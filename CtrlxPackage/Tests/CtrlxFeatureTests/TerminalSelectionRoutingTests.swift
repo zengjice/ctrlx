@@ -180,6 +180,146 @@
             pan.delegate = delegate
             view.addGestureRecognizer(pan)
             #expect(pan.delegate === delegate)
+
+            // Unrelated nil-delegate pans (e.g. SwiftTerm's mouse pan) must not
+            // be hijacked as the selection handle recognizer.
+            let unrelatedPan = UIPanGestureRecognizer()
+            view.addGestureRecognizer(unrelatedPan)
+            #expect(unrelatedPan.delegate == nil)
+        }
+
+        @Test("Selection handle pan rejects simultaneous taps, long-presses, and external recognizers")
+        func selectionPanExclusivityAndLinkLongPressGuard() async throws {
+            let (window, view) = await makeView()
+            defer { close(window, view) }
+            // Advance the cursor onto row 1 so double-tapping row 0 is outside the input row.
+            feed(view, "https://example.com hello world\r\n> input")
+            tap(view, count: 2, column: 21, row: 0)
+            #expect(view.selectionActive)
+            #expect(view.getSelection() == "hello")
+
+            let selectionPan = try #require(view.panSelectionGesture)
+            let recognizers = view.gestureRecognizers ?? []
+            let taps = recognizers.compactMap { $0 as? UITapGestureRecognizer }
+            let longPresses = recognizers.compactMap { $0 as? UILongPressGestureRecognizer }
+            #expect(!taps.isEmpty)
+            #expect(longPresses.count >= 2)
+
+            let externalDismissal = UITapGestureRecognizer()
+            for other in taps + longPresses + [externalDismissal, UIPanGestureRecognizer()] {
+                #expect(!view.gestureRecognizer(selectionPan, shouldRecognizeSimultaneouslyWith: other))
+                #expect(!view.gestureRecognizer(other, shouldRecognizeSimultaneouslyWith: selectionPan))
+            }
+
+            // CtrlX's URL long-press (0.5s, delegate == view) must not begin during active selection.
+            let urlLongPress = try #require(longPresses.first { $0.delegate === view })
+            let swiftTermLongPress = try #require(view.longPressGesture)
+            #expect(!view.gestureRecognizerShouldBegin(urlLongPress))
+            // Idle recognizer reports (0, 0), away from "hello" (cols 20..25), so SwiftTerm's
+            // own menu long-press remains available outside the handles.
+            #expect(view.gestureRecognizerShouldBegin(swiftTermLongPress))
+
+            // When the selection handle is at (0, 0), holding on the handle must not trigger
+            // SwiftTerm's 0.7s long-press and block a subsequent drag.
+            view.setSelectionRange(start: .init(col: 0, row: 0), end: .init(col: 5, row: 0))
+            #expect(!view.gestureRecognizerShouldBegin(urlLongPress))
+            #expect(!view.gestureRecognizerShouldBegin(swiftTermLongPress))
+
+            view.selectNone()
+            #expect(view.gestureRecognizerShouldBegin(urlLongPress))
+            #expect(view.gestureRecognizerShouldBegin(swiftTermLongPress))
+        }
+
+        @Test("Closing a sibling split terminal preserves another terminal's selection and deferred menu")
+        func closingSiblingTerminalPreservesActiveSelectionAndPendingMenu() async throws {
+            let (window, paneA) = await makeView()
+            defer { close(window, paneA) }
+            let paneB = InteractiveTerminalView(frame: CGRect(x: 0, y: 350, width: 400, height: 300), font: nil)
+            window.rootViewController?.view.addSubview(paneB)
+
+            feed(paneA, "hello world\r\n> input")
+            tap(paneA, count: 2, column: 1, row: 0)
+            #expect(paneA.selectionActive)
+
+            let drag = TerminalSelectionDrag()
+            drag.point = CGPoint(
+                x: CGFloat(paneA.selection.end.col) * paneA.cellDimension.width,
+                y: 0.5 * paneA.cellDimension.height
+            )
+            drag.state = .began
+            paneA.panSelectionHandler(drag)
+            drag.point.x = 11.5 * paneA.cellDimension.width
+            drag.state = .changed
+            paneA.panSelectionHandler(drag)
+            drag.state = .ended
+            paneA.panSelectionHandler(drag)
+
+            // Dismantling pane B must not cancel pane A's deferred menu or clear its selection.
+            paneB.invalidateInput()
+            paneB.removeFromSuperview()
+            paneB.updateUiClosed()
+
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+
+            #expect(paneA.selectionActive)
+            #expect(paneA.lastLongSelect == Position(col: 11, row: 0))
+            #expect(paneA.lastLongSelectRegion == paneA.makeContextMenuRegionForSelection())
+        }
+
+        @Test("Handle drag end defers the context menu and drops stale requests after selection clears")
+        func handleDragDefersContextMenu() async throws {
+            let (window, view) = await makeView()
+            defer { close(window, view) }
+            feed(view, "\u{1b}[5;1Hhello world\r\nsecond line")
+            tap(view, count: 2, column: 1, row: 4)
+            let initialPosition = view.lastLongSelect
+            let initialRegion = view.lastLongSelectRegion
+
+            let drag = TerminalSelectionDrag()
+            drag.point = CGPoint(
+                x: CGFloat(view.selection.end.col) * view.cellDimension.width,
+                y: 4.5 * view.cellDimension.height
+            )
+            drag.state = .began
+            view.panSelectionHandler(drag)
+            drag.point.x = 11.5 * view.cellDimension.width
+            drag.state = .changed
+            view.panSelectionHandler(drag)
+            drag.state = .ended
+            view.panSelectionHandler(drag)
+
+            // Presentation waits for the next main-queue turn so touch-end dismissal finishes first.
+            #expect(view.lastLongSelect == initialPosition)
+            #expect(view.lastLongSelectRegion == initialRegion)
+
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+
+            #expect(view.selectionActive)
+            #expect(view.lastLongSelectRegion == view.makeContextMenuRegionForSelection())
+            #expect(view.lastLongSelect != initialPosition)
+
+            // Clearing selection before the deferred turn runs cancels the stale presentation.
+            let sentinel = CGRect(x: 1, y: 2, width: 3, height: 4)
+            view.lastLongSelectRegion = sentinel
+            drag.state = .began
+            view.panSelectionHandler(drag)
+            drag.point.x = 8.5 * view.cellDimension.width
+            drag.state = .changed
+            view.panSelectionHandler(drag)
+            drag.state = .ended
+            view.panSelectionHandler(drag)
+            view.clearSelection()
+
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+
+            #expect(!view.selectionActive)
+            #expect(view.lastLongSelectRegion == sentinel)
         }
 
         final private class TerminalPanDelegate: NSObject, UIGestureRecognizerDelegate { }
@@ -1375,6 +1515,33 @@
                 XCTAssertTrue(sentKeys.isEmpty)
                 XCTAssertTrue(proxy.isFirstResponder)
             }
+        }
+
+        func testClosingSiblingTerminalPreservesVisibleMenu() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["CTRLX_MENU_UI_TESTS"] == "1")
+            let fixture = TerminalSelectionRoutingTests()
+            let (window, paneA) = await fixture.makeView()
+            defer { fixture.close(window, paneA) }
+
+            let paneB = InteractiveTerminalView(frame: CGRect(x: 0, y: 350, width: 400, height: 300), font: nil)
+            window.rootViewController?.view.addSubview(paneB)
+
+            paneA.feed(text: "hello world\r\n> input")
+            fixture.tap(paneA, count: 2, column: 1, row: 0)
+            try await Task.sleep(for: .milliseconds(300))
+
+            let menu = UIMenuController.shared
+            XCTAssertTrue(paneA.selectionActive)
+            XCTAssertTrue(menu.isMenuVisible)
+
+            // Detaching and closing pane B must use hideMenu(from: paneB) and leave pane A's menu intact.
+            paneB.invalidateInput()
+            paneB.removeFromSuperview()
+            paneB.updateUiClosed()
+            try await Task.sleep(for: .milliseconds(50))
+
+            XCTAssertTrue(paneA.selectionActive)
+            XCTAssertTrue(menu.isMenuVisible)
         }
     }
 

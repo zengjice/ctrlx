@@ -348,7 +348,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jicezeng/SwiftTerm.git",
       "state" : {
-        "revision" : "a2860913f95c3204a577be758f57d9e9e1fcf3d1"
+        "revision" : "d8b86fe35ada1f6ad8f28002892a16acb46b9461"
       }
     },
     {

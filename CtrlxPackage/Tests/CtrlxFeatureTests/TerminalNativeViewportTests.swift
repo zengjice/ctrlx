@@ -198,6 +198,31 @@
             #expect(fixture.terminal.selectionActive)
         }
 
+        @Test("Programmatic selection auto-scroll is preserved across Agent tab layouts")
+        func selectionAutoScrollPreservesViewportAcrossLayout() {
+            let fixture = makeViewport(rows: 57)
+            defer { fixture.close() }
+            fixture.terminal.feedTerminalData(Array("\u{1b}[?1049h\u{1b}[Hcomposer".utf8)[...])
+            fixture.viewport.requestInitialTailPresentation { fixture.terminal.presentCurrentTail() }
+            fixture.layout()
+            let initialBottom = fixture.viewport.contentOffset.y
+            #expect(initialBottom > 40)
+
+            // SwiftTerm edge auto-scroll moves the outer scroll view via setContentOffset
+            // without triggering UIScrollViewDelegate drag callbacks.
+            fixture.terminal.setSelectionRange(start: .init(col: 0, row: 0), end: .init(col: 8, row: 0))
+            fixture.viewport.setContentOffset(CGPoint(x: 0, y: 40), animated: false)
+            fixture.viewport.frame.size.height = 500
+            fixture.layout()
+            #expect(fixture.viewport.contentOffset.y == 40)
+            #expect(fixture.terminal.selectionActive)
+
+            // After selection ends, the synced anchor policy still preserves the scrolled offset.
+            fixture.terminal.clearSelection()
+            fixture.layout()
+            #expect(fixture.viewport.contentOffset.y == 40)
+        }
+
         @Test("Fit waits for native input presentation and the final viewport")
         func finalViewportMeasurement() throws {
             let fixture = makeViewport(rows: 57)
@@ -340,6 +365,9 @@
                 return terminal.convert(cursor, to: viewport).minY
             }
             viewport.isInputPresentationReady = { true }
+            viewport.isSelectionActive = { [weak terminal] in
+                terminal?.selectionActive == true
+            }
             return Fixture(window: window, viewport: viewport, terminal: terminal)
         }
 

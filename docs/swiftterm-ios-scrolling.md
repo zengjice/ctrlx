@@ -165,6 +165,42 @@ Release module with test-only access-check bypass, not a runnable test bundle.
 Brand/technical boundary checks and `git diff --check` passed. Logs:
 `/tmp/ctrlx-ios-viewport-{unit,build,typecheck}.log`. No installation was performed.
 
+### Selection handle menu stability (December 20, 2026)
+
+Dragging a selection handle after double-tap/triple-tap now keeps the context
+menu stable on release instead of flashing and dismissing:
+
+- **SwiftTerm (`d8b86fe`)**: `panSelectionGesture` is exposed (`public private(set)`)
+  and assigned before `addGestureRecognizer` so hosts match it by identity.
+  SwiftTerm's single-, double-, and triple-tap recognizers require
+  `panSelectionGesture` to fail, while `longPressGesture` stays independent
+  outside handles and is rejected in `gestureRecognizerShouldBegin` when
+  holding directly on a selection handle (so pausing before dragging never
+  blocks the handle pan). `panSelectionHandler` hides any existing menu on
+  `.began` and defers post-drag menu presentation to a generation-guarded
+  main-queue turn on `.ended`, dropping stale requests if selection clears, a
+  new drag starts, or the view closes/detaches. All menu dismissal uses
+  `UIMenuController.shared.hideMenu(from: self)` so closing a sibling split
+  pane cannot hide another pane's active menu.
+  `makeContextMenuRegionForSelection()` normalizes reversed/zero-width ranges,
+  anchors multiline rects at column 0, and clips to `visibleSelectionViewport()`.
+- **CtrlX (`InteractiveTerminalView`, `BottomAnchoredTerminalScrollView`)**:
+  `addGestureRecognizer` matches `panSelectionGesture` by identity and makes
+  both `mouseModePanGesture` and `contentTapGesture` require it to fail.
+  `gestureRecognizer(_:shouldRecognizeSimultaneouslyWith:)` returns `false` for
+  `panSelectionGesture` (keeping `TerminalSelectionNavigationGuard` working via
+  its `canBePrevented -> false` override), and `urlLongPressGesture` is gated
+  out while `selectionActive`. `BottomAnchoredTerminalScrollView` skips
+  `anchorToBottomIfNeeded()` during active selection and syncs `anchorPolicy`
+  when SwiftTerm's edge auto-scroll moves it programmatically via
+  `setContentOffset(_:animated:)`.
+
+Validation: SwiftTerm selection tests (15 XCTest, 45 Swift Testing), SwiftTerm
+iOS device-SDK compile + `IOSSelectionTapTests.swift` typecheck, 60 CtrlX
+focused package tests (8 suites), CtrlX `Debug` iOS device-SDK build, and
+device-SDK typecheck of six UIKit test sources passed. Real-touch menu
+presentation/dismissal timing on a physical iPhone requires manual acceptance.
+
 See `terminal-rendering-investigation.md` for the reproduced 5-row drift and the
 iOS-only regression suite. The sections below retain historical implementation
 examples; old minimum-terminal-height constraints, scroll-blocking flags and

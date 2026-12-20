@@ -364,6 +364,7 @@ enum TerminalCursorTapNavigation {
         private var urlHighlightLayer: CALayer?
         private var urlUnderlineLayers: [CALayer] = []
         private var fileLinkSnapshot = TerminalFileLinkSnapshot()
+        private var urlLongPressGesture: UILongPressGestureRecognizer?
         private var contentTapGesture: UITapGestureRecognizer?
 
         /// Cell size cached on first access to avoid recomputing CoreText
@@ -691,6 +692,7 @@ enum TerminalCursorTapNavigation {
             longPress.cancelsTouchesInView = false
             longPress.delegate = self
             addGestureRecognizer(longPress)
+            urlLongPressGesture = longPress
 
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleURLTap))
             tap.cancelsTouchesInView = false
@@ -764,11 +766,14 @@ enum TerminalCursorTapNavigation {
 
         override func addGestureRecognizer(_ gestureRecognizer: UIGestureRecognizer) {
             super.addGestureRecognizer(gestureRecognizer)
-            // SwiftTerm adds its selection pan lazily without a delegate.
-            // Route it through the inherited handle hit test so other drags scroll.
-            if gestureRecognizer is UIPanGestureRecognizer, gestureRecognizer.delegate == nil {
+            // SwiftTerm adds its selection handle pan lazily without a delegate.
+            // Match it by identity so mouse-mode pans aren't caught, route it
+            // through our delegate for exclusive handle ownership, and prevent
+            // mouse-mode scrolling or content taps from firing alongside a drag.
+            if gestureRecognizer === panSelectionGesture, gestureRecognizer.delegate == nil {
                 gestureRecognizer.delegate = self
                 mouseModePanGesture?.require(toFail: gestureRecognizer)
+                contentTapGesture?.require(toFail: gestureRecognizer)
             }
         }
 
@@ -854,6 +859,10 @@ enum TerminalCursorTapNavigation {
             // terminal cursor.
             if gestureRecognizer === contentTapGesture, selectionActive {
                 cancelCursorNavigation()
+                return false
+            }
+            // Keep link action sheets from intercepting a hold on a selection handle.
+            if gestureRecognizer === urlLongPressGesture, selectionActive {
                 return false
             }
             if gestureRecognizer === mouseModePanGesture {
@@ -1430,6 +1439,12 @@ enum TerminalCursorTapNavigation {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
+            // A selection handle drag must own its touch exclusively so taps,
+            // long-presses, and system edit-menu dismissal recognizers cannot
+            // race with the post-drag context menu.
+            if gestureRecognizer === panSelectionGesture || otherGestureRecognizer === panSelectionGesture {
+                return false
+            }
             // Block simultaneous long-press recognition to prevent SwiftTerm's
             // long-press (0.7s) from triggering the system link preview popover
             // when our long-press (0.5s) already handled the URL.

@@ -1786,6 +1786,9 @@
             scrollView.isInputPresentationReady = { [weak terminalView] in
                 terminalView?.isInputPresentationReady == true
             }
+            scrollView.isSelectionActive = { [weak terminalView] in
+                terminalView?.selectionActive == true
+            }
             scrollView.onViewportChange = { [weak coordinator = context.coordinator] size in
                 coordinator?.reportViewport(size)
             }
@@ -2135,6 +2138,7 @@
         private var initialTailPresentation: (() -> Void)?
         var cursorTop: (() -> CGFloat?)?
         var isInputPresentationReady: (() -> Bool)?
+        var isSelectionActive: (() -> Bool)?
         var onViewportChange: ((CGSize?) -> Void)?
         private var keyboardIsTransitioning = false
 
@@ -2200,7 +2204,21 @@
             requestScrollToBottom()
         }
 
+        override func setContentOffset(_ contentOffset: CGPoint, animated: Bool) {
+            super.setContentOffset(contentOffset, animated: animated)
+            // SwiftTerm's selection edge auto-scroll moves the outer scroll view
+            // programmatically without triggering UIScrollViewDelegate drag hooks.
+            // Sync the bottom-anchor policy so later layout passes preserve that offset.
+            if isSelectionActive?() == true {
+                anchorPolicy.userDidEndScrolling(
+                    currentOffset: Double(self.contentOffset.y),
+                    maximumOffset: Double(bottomOffset)
+                )
+            }
+        }
+
         private func anchorToBottomIfNeeded() {
+            guard isSelectionActive?() != true else { return }
             guard
                 let targetOffset = anchorPolicy.targetOffset(
                     maximumOffset: Double(bottomOffset),
