@@ -110,17 +110,19 @@ underlined targets. Explicit reinstall refreshes same-version native skills.
   The initial Hook reply cannot answer an already displayed permission dialog.
   A verified dialog can be answered through the remote form introduced in bridge 0.2.0.
   In native `auto` mode, agy can run its safety classifier after the hook and
-  ask again when that classifier has no verdict. The Host recognizes this
-  fallback from the pending native step-format-0 record, including its cause,
+  ask again, either without a verdict or with a concrete reason such as publishing
+  a remote default branch. The Host recognizes this auto-review from the pending
+  native step-format-0 record, including its cause,
   exact conversation/step/tool call, original command and decision history.
   It also requires a single pending native permission and the complete displayed
-  command to match that record (including ordinary terminal wrapping).
+  reason and command to match that record (including ordinary terminal wrapping).
   With current YOLO enabled it uses the existing verified native menu to approve
   **once**, after re-reading that record and checking the unchanged menu. It never
-  selects a conversation or persistent allow rule. Explicit Ask/Deny, force-ask
-  hooks, substantive safety denials, truncated/multiline commands, unknown record
-  formats and missing evidence
-  remain manual. Terminal text alone cannot authorize this fallback. A refused
+  selects a conversation or persistent allow rule. The native record and current
+  YOLO setting are rechecked before delivery; a moved cursor or amended menu stays
+  manual. Explicit Ask/Deny and administrator rules, force-ask hooks,
+  truncated/multiline commands, unknown record formats and missing evidence remain
+  manual. Terminal text alone cannot authorize this fallback. A refused
   or stale delivery retains the manual form and notification.
   Permission-menu discovery follows the current tool request rather than
   expiring after 15 seconds; polling slows after that initial interval. Matching

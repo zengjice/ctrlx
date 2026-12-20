@@ -49,11 +49,15 @@ private extension AntigravityPluginCore {
 }
 
 struct AntigravityFormDeliveryTests {
-    @Test(arguments: ["current", "missingEvidence", "replaced", "amended", "policyChanged", "navigated", "deliveryRefused"])
-    func automaticFallbackRechecksNativeEvidenceAndTheMenu(scenario: String) async throws {
+    @Test(arguments: ["current", "missingEvidence", "replaced", "amended", "policyChanged", "navigated", "alreadyNavigated", "deliveryRefused", "revokedDuringVerification"], [false, true])
+    func automaticFallbackRechecksNativeEvidenceAndTheMenu(scenario: String, reviewed: Bool) async throws {
         let core = AntigravityPluginCore(sidecar: EchoPluginCore())
-        let lines = ["Reason: the auto-run safety check did not reach a decision", "Requesting permission for:", "  printf fixture", "Run this command?", "> 1. Yes, run command", "2. Allow conversation", "3. Always allow", "4. No, cancel", "↑/↓ Navigate"]
+        let lines = reviewed ? AntigravityNativePermissionFixtures.reviewedLines : AntigravityNativePermissionFixtures.lines
+        let command = reviewed ? AntigravityNativePermissionFixtures.reviewedCommand : AntigravityNativePermissionFixtures.command
         let host = FormHost(lines)
+        if scenario == "alreadyNavigated" {
+            await host.setLines(lines.map { $0 == "> 1. Yes, run command" ? "1. Yes, run command" : $0 == "3. Always allow" ? "> 3. Always allow" : $0 })
+        }
         if scenario == "deliveryRefused" {
             await host.rejectPermissionKeys()
         }
@@ -61,18 +65,20 @@ struct AntigravityFormDeliveryTests {
             "conversationId": AntigravityNativePermissionFixtures.conversationID,
             "artifactDirectoryPath": "/private/fixture/brain/\(AntigravityNativePermissionFixtures.conversationID)", "stepIdx": 2,
         ], callID: AntigravityNativePermissionFixtures.callID))
-        let form = AntigravityNativeForm(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: "run_command", permission: true, questions: .init(questions: []), permissionSignature: AntigravityPluginCore.permissionSignature(lines, tool: "run_command"), nativePermission: native, inconclusiveAutoReview: true)
+        let form = AntigravityNativeForm(requestID: "request", conversationID: "conversation", sequence: 1, callID: "call", nativeTool: "run_command", permission: true, questions: .init(questions: []), permissionSignature: AntigravityPluginCore.permissionSignature(lines, tool: "run_command"), nativePermission: native, autoReview: true)
         await core.seed(form, host: host)
         await withDependencies {
-            $0[AntigravityNativePermissionClient.self].isInconclusiveAutoReview = { _, _ in
+            $0[AntigravityNativePermissionClient.self].isAutoReview = { _, _ in
                 if scenario == "replaced" {
                     await core.seed(.init(requestID: "replacement", conversationID: "conversation", sequence: 2, callID: "replacement", nativeTool: "run_command", permission: true, questions: .init(questions: [])), host: host)
                 } else if scenario == "amended" {
-                    await host.setLines(lines.map { $0 == "  printf fixture" ? "  printf amended" : $0 })
+                    await host.setLines(lines.map { $0 == "  " + command ? "  printf amended" : $0 })
                 } else if scenario == "policyChanged" {
                     await host.setLines(lines.map { $0.hasPrefix("Reason:") ? "Reason: explicit Ask rule" : $0 })
                 } else if scenario == "navigated" {
                     await host.setLines(lines.map { $0 == "> 1. Yes, run command" ? "1. Yes, run command" : $0 == "4. No, cancel" ? "> 4. No, cancel" : $0 })
+                } else if scenario == "revokedDuringVerification" {
+                    await host.rejectPermissionKeys()
                 }
                 return scenario != "missingEvidence"
             }

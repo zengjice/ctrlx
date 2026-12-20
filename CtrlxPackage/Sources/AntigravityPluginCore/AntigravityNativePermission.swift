@@ -27,15 +27,15 @@ struct AntigravityNativePermissionContext: Sendable {
 
 @DependencyClient
 struct AntigravityNativePermissionClient: Sendable {
-    var isInconclusiveAutoReview: @Sendable (AntigravityNativePermissionContext, [String]) async -> Bool = { _, _ in false }
+    var isAutoReview: @Sendable (AntigravityNativePermissionContext, [String]) async -> Bool = { _, _ in false }
     var isSettled: @Sendable (AntigravityNativePermissionContext) async -> Bool = { _ in false }
 }
 
 extension AntigravityNativePermissionClient: DependencyKey {
-    static let testValue = Self(isInconclusiveAutoReview: { _, _ in false }, isSettled: { _ in false })
-    static let liveValue = Self(isInconclusiveAutoReview: { context, lines in
+    static let testValue = Self(isAutoReview: { _, _ in false }, isSettled: { _ in false })
+    static let liveValue = Self(isAutoReview: { context, lines in
         guard let payload = readStep(context, solePendingPermission: true) else { return false }
-        return AntigravityNativePermission.isInconclusiveAutoReview(payload, context: context, lines: lines)
+        return AntigravityNativePermission.isAutoReview(payload, context: context, lines: lines)
     }, isSettled: { context in
         guard let payload = readStep(context) else { return false }
         return AntigravityNativePermission.isSettled(payload, context: context)
@@ -69,8 +69,6 @@ extension AntigravityNativePermissionClient: DependencyKey {
 }
 
 enum AntigravityNativePermission {
-    static let inconclusiveReason = "the auto-run safety check did not reach a decision"
-
     static func status(_ data: Data) -> UInt64? {
         AntigravityNativeFields(data)?.integer(4)
     }
@@ -90,10 +88,10 @@ enum AntigravityNativePermission {
         return step
     }
 
-    /// agy 1.5 native step format 0. Unknown schemas remain manual. Use the
-    /// persisted cause (5), not terminal text: Ask rules (1), review defaults
-    /// (2) and force-ask hooks (6) must keep their native policy.
-    static func isInconclusiveAutoReview(_ data: Data, context: AntigravityNativePermissionContext, lines: [String]) -> Bool {
+    /// Native step format 0: cause 5 is the auto-review after a hook approval.
+    /// Ask rules (1), review defaults (2), force-ask hooks (6) and unknown causes
+    /// keep their native policy regardless of the displayed reason.
+    static func isAutoReview(_ data: Data, context: AntigravityNativePermissionContext, lines: [String]) -> Bool {
         guard
             context.tool == "run_command", let step = matchingStep(data, context: context), step.integer(4) == 9,
             let metadata = step.message(5), let call = metadata.message(4),
@@ -105,24 +103,30 @@ enum AntigravityNativePermission {
             let confirmation = step.message(147), confirmation.values[2] == nil,
             let prompt = confirmation.message(1)?.message(21), let resource = prompt.message(1),
             resource.text(1) == "command", resource.text(2) == command,
-            prompt.message(6)?.integer(1) == 5, prompt.text(4) == inconclusiveReason,
+            prompt.message(6)?.integer(1) == 5, let reason = prompt.text(4), !reason.isEmpty,
             let decisions = metadata.values[34], decisions.count == 2,
             let first = AntigravityNativeFields(decisions[0]), first.text(4) == "auto_approve",
-            let last = AntigravityNativeFields(decisions[1]), last.text(4) == "ask", last.text(5) == inconclusiveReason else { return false }
-        return matchesCommand(command, lines: lines)
+            let last = AntigravityNativeFields(decisions[1]), last.text(4) == "ask", last.text(5) == reason else { return false }
+        return matchesCommand(command, reason: reason, lines: lines)
     }
 
     /// Match the complete visible command, allowing native display wrapping only.
     /// Multiline/control-character commands and truncated previews stay manual.
-    static func matchesCommand(_ command: String, lines: [String]) -> Bool {
+    static func matchesCommand(_ command: String, reason: String, lines: [String]) -> Bool {
         // capture-pane -N retains terminal padding; keep all interior whitespace.
         let lines = lines.map { String($0.reversed().drop(while: { $0 == " " }).reversed()) }
         guard
-            !command.isEmpty, command.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }),
+            !reason.isEmpty,
             let marker = lines.lastIndex(where: { $0 == "Requesting permission for:" }),
-            lines[..<marker].last(where: { !$0.isEmpty }) == "Reason: " + inconclusiveReason,
+            let reasonStart = lines[..<marker].lastIndex(where: { $0.hasPrefix("Reason: ") }),
+            matchesWrappedText("Reason: " + reason, lines: Array(lines[reasonStart..<marker]), indentation: ""),
             let end = lines[(marker + 1)...].firstIndex(where: { $0 == "Run this command?" }) else { return false }
-        var body = Array(lines[(marker + 1)..<end])
+        return matchesWrappedText(command, lines: Array(lines[(marker + 1)..<end]), indentation: "  ")
+    }
+
+    private static func matchesWrappedText(_ expected: String, lines: [String], indentation: String) -> Bool {
+        guard !expected.isEmpty, expected.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else { return false }
+        var body = lines
         while body.first == "" {
             body.removeFirst()
         }
@@ -130,12 +134,12 @@ enum AntigravityNativePermission {
             body.removeLast()
         }
         guard !body.isEmpty else { return false }
-        var remaining = command[...]
-        for (index, line) in body.enumerated() {
-            let text = line.hasPrefix("  ") ? String(line.dropFirst(2)) : line
+        let content = body.map { $0.hasPrefix(indentation) ? String($0.dropFirst(indentation.count)) : $0 }
+        var remaining = expected[...]
+        for (index, text) in content.enumerated() {
             guard !text.isEmpty, remaining.hasPrefix(text) else { return false }
             remaining = remaining.dropFirst(text.count)
-            if index < body.count - 1, remaining.first == " ", !remaining.hasPrefix("  ") {
+            if index < content.count - 1, remaining.first == " ", !remaining.hasPrefix("  "), !content[index + 1].hasPrefix(" ") {
                 remaining = remaining.dropFirst()
             }
         }

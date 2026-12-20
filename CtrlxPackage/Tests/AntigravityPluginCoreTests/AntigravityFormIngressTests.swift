@@ -176,7 +176,7 @@ struct AntigravityFormIngressTests {
         #expect(await host.events.isEmpty == false)
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: ["inconclusive", "explicitAsk", "forceAsk", "hookAsk", "otherCommand"], [false, true])
+    @Test(.timeLimit(.minutes(1)), arguments: ["inconclusive", "reviewed", "wrappedReview", "explicitAsk", "forceAsk", "hookAsk", "otherCommand"], [false, true])
     func nativeRecordFlowsThroughTheFormAndAllowOnce(scenario: String, yolo: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-form-chain-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -189,6 +189,8 @@ struct AntigravityFormIngressTests {
         case "explicitAsk": AntigravityNativePermissionFixtures.explicitAsk
         case "forceAsk": AntigravityNativePermissionFixtures.forceAsk
         case "hookAsk": AntigravityNativePermissionFixtures.hookAsk
+        case "reviewed",
+             "wrappedReview": AntigravityNativePermissionFixtures.reviewed
         default: AntigravityNativePermissionFixtures.inconclusive
         }
         let bytes = try #require(Data(base64Encoded: encoded))
@@ -206,7 +208,8 @@ struct AntigravityFormIngressTests {
         }
         let sidecar = FormTranslationSidecar(arrivals.continuation)
         let core = AntigravityPluginCore(sidecar: sidecar)
-        let host = FormIngressHost(AntigravityNativePermissionFixtures.lines.map {
+        let lines = scenario == "wrappedReview" ? AntigravityNativePermissionFixtures.wrappedReviewedLines : scenario == "reviewed" ? AntigravityNativePermissionFixtures.reviewedLines : AntigravityNativePermissionFixtures.lines
+        let host = FormIngressHost(lines.map {
             scenario == "otherCommand" && $0 == "  " + AntigravityNativePermissionFixtures.command ? "  printf another-command" : $0
         })
         await core.setFormIngressHost(host)
@@ -234,8 +237,9 @@ struct AntigravityFormIngressTests {
                 await core.shutdown()
                 return
             }
-            #expect(permission.isAutoApprovable == (scenario == "inconclusive"))
-            #expect(await host.permissionKeys == (yolo && scenario == "inconclusive" ? [[.enter]] : []))
+            let eligible = ["inconclusive", "reviewed", "wrappedReview"].contains(scenario)
+            #expect(permission.isAutoApprovable == eligible)
+            #expect(await host.permissionKeys == (yolo && eligible ? [[.enter]] : []))
             await core.shutdown()
             await task.value
         }

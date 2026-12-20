@@ -14,7 +14,7 @@ struct AntigravityNativeForm: Sendable {
     var permissionSignature: String?
     var permissionSuggestions: [PermissionSuggestionOption] = []
     var nativePermission: AntigravityNativePermissionContext?
-    var inconclusiveAutoReview = false
+    var autoReview = false
 }
 
 extension AntigravityPluginCore {
@@ -141,8 +141,8 @@ extension AntigravityPluginCore {
         }
         let suggestions = form.permission ? Self.permissionSuggestions(lines, tool: form.nativeTool) : []
         @Dependency(AntigravityNativePermissionClient.self) var native
-        let inconclusive: Bool = if let context = form.nativePermission {
-            await native.isInconclusiveAutoReview(context, lines)
+        let autoReview: Bool = if let context = form.nativePermission {
+            await native.isAutoReview(context, lines)
         } else {
             false
         }
@@ -150,12 +150,12 @@ extension AntigravityPluginCore {
         if form.permission {
             nativeForms[pane]?.permissionSignature = Self.permissionSignature(lines, tool: form.nativeTool)
             nativeForms[pane]?.permissionSuggestions = suggestions
-            nativeForms[pane]?.inconclusiveAutoReview = inconclusive
+            nativeForms[pane]?.autoReview = autoReview
         }
         await emit(.init(
             pluginID: Self.pluginID,
             sessionID: form.conversationID,
-            state: form.permission ? .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: inconclusive, suggestions: suggestions), requestID: form.requestID) : .awaitingReplies(form.questions, requestID: form.requestID),
+            state: form.permission ? .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: autoReview, suggestions: suggestions), requestID: form.requestID) : .awaitingReplies(form.questions, requestID: form.requestID),
             notification: base.notification ?? (form.permission ? .init(title: "Antigravity", body: "An action needs your permission.", kind: .approval) : nil),
             tmuxPane: pane,
             projectPath: base.projectPath,
@@ -319,7 +319,7 @@ extension AntigravityPluginCore {
     }
 
     public func autoApprovePermission(sessionID: String, requestID: String) async -> Bool {
-        guard let form = nativeForms[sessionID], form.requestID == requestID, form.permission, form.nativeTool == "run_command", form.inconclusiveAutoReview else { return false }
+        guard let form = nativeForms[sessionID], form.requestID == requestID, form.permission, form.nativeTool == "run_command", form.autoReview else { return false }
         return await deliverNativePermission(form, pane: sessionID, response: .permission(decision: .allow, appliedSuggestionID: nil), automatic: true)
     }
 
@@ -334,7 +334,7 @@ extension AntigravityPluginCore {
         if automatic {
             @Dependency(AntigravityNativePermissionClient.self) var native
             guard
-                cursor == 1, let context = form.nativePermission, await native.isInconclusiveAutoReview(context, lines),
+                cursor == 1, let context = form.nativePermission, await native.isAutoReview(context, lines),
                 !Task.isCancelled, nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane] != requestID else { return false }
             // A user may amend the native menu while its persisted cause is read.
             guard
