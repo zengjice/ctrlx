@@ -1407,7 +1407,7 @@ public struct MainView: View {
                 hasActiveWorkflow: !workflows.isEmpty,
                 hasWorkflowAttention: workflows.contains(where: \.needsAttention),
                 lastAgentActivityAt: session.windows.flatMap(\.panes).compactMap { windowManager.lastActivity(for: $0.paneId) }.max(),
-                sessionActivityAt: session.sessionActivityAt(paneStates: windowManager.paneStates),
+                lastUserInteractionAt: session.lastUserInteractionAt(paneStates: windowManager.paneStates),
                 localLastVisitedAt: settings.lastVisitedRoom(host: .local, sessionName: session.sessionName),
                 searchableTexts: searchable,
                 payload: .local(session)
@@ -1442,7 +1442,7 @@ public struct MainView: View {
                         hasActiveWorkflow: !workflows.isEmpty,
                         hasWorkflowAttention: workflows.contains(where: \.needsAttention),
                         lastAgentActivityAt: panes.compactMap(\.lastAgentActivityAt).max(),
-                        sessionActivityAt: room.sessionActivityAt,
+                        lastUserInteractionAt: room.lastUserInteractionAt,
                         localLastVisitedAt: settings.lastVisitedRoom(host: .remote(hostID: host.id), sessionName: room.sessionName),
                         searchableTexts: searchable,
                         payload: .remote(host: host, room: room)
@@ -2526,8 +2526,21 @@ public struct MainView: View {
         } else {
             let hostID = remote.hostId
             let manager = coordinator.viewerConnectionManager
-            WorkspaceFileBrowserView(tab: tab, source: .remote(hostID: hostID, paneID: tab.sourcePaneID, connection: connection)) {
-                .remote(hostID: hostID, paneID: nil, connection: manager?.connection(for: hostID))
+            WorkspaceFileBrowserView(
+                tab: tab,
+                source: .remote(
+                    hostID: hostID,
+                    paneID: tab.sourcePaneID,
+                    resourceSessionID: tab.hostTab?.resourceSessionID,
+                    connection: connection
+                )
+            ) {
+                .remote(
+                    hostID: hostID,
+                    paneID: tab.sourcePaneID,
+                    resourceSessionID: tab.hostTab?.resourceSessionID,
+                    connection: manager?.connection(for: hostID)
+                )
             }
         }
     }
@@ -2802,8 +2815,21 @@ public struct MainView: View {
         selectedBrowserTab: BrowserTab?
     ) -> some View {
         if let id = sessionTabs?.selectedFileTabId, let tab = sessionTabs?.directoryTabs[id] {
-            WorkspaceFileBrowserView(tab: tab, source: .local(paneID: tab.sourcePaneID, tmux: tmuxService, windows: windowManager))
-                .id(tab.id)
+            WorkspaceFileBrowserView(
+                tab: tab,
+                source: .local(
+                    paneID: tab.sourcePaneID,
+                    tmux: tmuxService,
+                    windows: windowManager
+                ) { operation in
+                    guard AppCoordinator.isFileBrowserUserInteraction(operation) else { return }
+                    coordinator.recordFileBrowserUserInteraction(
+                        paneID: tab.sourcePaneID,
+                        resourceSessionID: tab.hostTab?.resourceSessionID
+                    )
+                }
+            )
+            .id(tab.id)
         } else if
             let sessionTabs, let id = sessionTabs.selectedFileTabId,
             let tab = sessionTabs.openFileTabs.first(where: { $0.id == id }) {
@@ -3128,8 +3154,21 @@ public struct MainView: View {
             }
         case let .file(id):
             if let tab = sessionTabs.directoryTabs[id] {
-                WorkspaceFileBrowserView(tab: tab, source: .local(paneID: tab.sourcePaneID, tmux: tmuxService, windows: windowManager))
-                    .id(tab.id)
+                WorkspaceFileBrowserView(
+                    tab: tab,
+                    source: .local(
+                        paneID: tab.sourcePaneID,
+                        tmux: tmuxService,
+                        windows: windowManager
+                    ) { operation in
+                        guard AppCoordinator.isFileBrowserUserInteraction(operation) else { return }
+                        coordinator.recordFileBrowserUserInteraction(
+                            paneID: tab.sourcePaneID,
+                            resourceSessionID: tab.hostTab?.resourceSessionID
+                        )
+                    }
+                )
+                .id(tab.id)
             } else if let tab = sessionTabs.openFileTabs.first(where: { $0.id == id }) {
                 OpenFileTabContentView(tab: tab, sessionTabs: sessionTabs)
                     .id("right-\(tab.id)")
@@ -4272,6 +4311,11 @@ public struct MainView: View {
                         throw ViewerRelayClientError.commandFailed("Terminal created but not visible yet. Try selecting its tab again.")
                     }
                     windowManager.updatePaneStates(from: tmuxService.panes)
+                    coordinator.scheduleTerminalTargetUserInteraction(
+                        target: target.paneID,
+                        expectedWorkspacePane: target.workspacePane,
+                        scope: .pane
+                    )
                 }
                 guard
                     sidebarRoomSelection.wrappedValue == selection,
@@ -5752,6 +5796,7 @@ public struct MainView: View {
     private func selectLocalRoom(_ session: LocalRoom) {
         sidebarCycleSession = nil
         settings.recordRoomVisit(host: .local, sessionName: session.sessionName)
+        coordinator.recordLocalRoomInteraction(session)
         sidebarClockNow = Date()
         tabStore.userDidSelectRoom()
         selectedRemoteRoom = nil
@@ -8682,6 +8727,7 @@ public struct MainView: View {
                     throw NewAgentTabConfiguration.LaunchError("The room changed while creating the Agent. Select the restored room.")
                 }
                 adoptCreatedWindow(hostID: nil, windowID: window.stableId)
+                coordinator.recordRoomUserInteraction(paneID: paneID, sessionName: request.sessionName, sessionID: localIdentity?.sessionID ?? resourceID)
                 if currentLocalRoom()?.sessionName == request.sessionName {
                     selectTerminalWindow(stableId: window.stableId)
                 }
@@ -9422,6 +9468,8 @@ public struct MainView: View {
                     selectedRemoteRoom = nil
                     selectedRemoteWindowId = nil
                     selectedWindow = newWindow
+                    settings.recordRoomVisit(host: .local, sessionName: newWindow.sessionName)
+                    coordinator.recordRoomUserInteraction(paneID: created.paneId, sessionName: newWindow.sessionName)
                 } else {
                     // The pane never surfaced within the retry budget — surface it
                     // rather than leaving the user on a silent "Select a Window".

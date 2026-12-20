@@ -28,7 +28,13 @@ extension FileBrowserClient: DependencyKey {
 }
 
 extension FileBrowserSource {
-    static func local(paneID: String?, tmux: TmuxService, windows: MirrorWindowManager, expectedWorkspacePane: WorkspacePaneIdentity? = nil) -> Self {
+    static func local(
+        paneID: String?,
+        tmux: TmuxService,
+        windows: MirrorWindowManager,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        onUserInteraction: (@MainActor (FileBrowserOperation) -> Void)? = nil
+    ) -> Self {
         let identity = expectedWorkspacePane ?? paneID.flatMap { windows.paneStates[$0]?.workspaceIdentity }
         return Self(id: "local", paneID: paneID, createDirectory: { request in
             @Dependency(RoomDirectoryClient.self) var client
@@ -109,6 +115,7 @@ extension FileBrowserSource {
                 _ = try await sourceDirectory()
                 try Task.checkCancellation()
             }
+            onUserInteraction?(operation)
             return response
         }
     }

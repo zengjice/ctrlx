@@ -4,12 +4,75 @@ import Foundation
 
 extension AppCoordinator {
     func handleRoomNotes(_ request: ManageRoomNotes, senderID: String) async throws -> RoomNotesReply {
-        _ = try resourceRooms.resolve(request.roomID)
-        return try await agentNotes.handleRequest(request, senderID: senderID)
+        let room = try resourceRooms.resolve(request.roomID)
+        let reply = try await agentNotes.handleRequest(request, senderID: senderID)
+        if Self.isRoomNoteUserMutation(request.operation) {
+            recordRoomUserInteraction(sessionName: room.name, sessionID: room.id)
+        }
+        return reply
+    }
+
+    private static func isRoomNoteUserMutation(_ operation: ManageRoomNotes.Operation) -> Bool {
+        switch operation {
+        case .save,
+             .saveContent,
+             .savePatch,
+             .writeChunk,
+             .setCompleted,
+             .setStatus,
+             .setReminderDate,
+             .delete:
+            true
+        case .list,
+             .catalog,
+             .content,
+             .thumbnail,
+             .synchronize,
+             .readChanges,
+             .read,
+             .importChunk,
+             .importLegacy:
+            false
+        }
     }
 
     func roomNotesAccess(for scope: RoomNoteScope) -> RoomNotesAccess {
-        guard let hostID = scope.hostID else { return agentNotes.access(for: scope) }
+        guard let hostID = scope.hostID else {
+            let local = agentNotes.access(for: scope)
+            let recordIfMutation: @MainActor (ManageRoomNotes.Operation) -> Void = { [weak self] operation in
+                guard let self, Self.isRoomNoteUserMutation(operation) else { return }
+                let name = self.resourceRooms.sessions.first(where: { $0.id == scope.roomID })?.name
+                    ?? self.windowManager.paneStates.values.first(where: { $0.workspaceIdentity?.sessionID == scope.roomID })?.sessionName
+                    ?? self.tmuxService.panes.first(where: { $0.workspaceIdentity?.sessionID == scope.roomID })?.sessionName
+                    ?? ""
+                self.recordRoomUserInteraction(sessionName: name, sessionID: scope.roomID)
+            }
+            return RoomNotesAccess(
+                revision: local.revision,
+                isAvailable: local.isAvailable,
+                supportsImages: local.supportsImages,
+                supportsCompletion: local.supportsCompletion,
+                supportsStatus: local.supportsStatus,
+                supportsDates: local.supportsDates,
+                update: { operation, known in
+                    let result = try await local.update(operation, known)
+                    recordIfMutation(operation)
+                    return result
+                },
+                load: { operation in
+                    let result = try await local.load(operation)
+                    recordIfMutation(operation)
+                    return result
+                },
+                content: local.content,
+                thumbnail: local.thumbnail,
+                perform: { operation in
+                    let result = try await local.perform(operation)
+                    recordIfMutation(operation)
+                    return result
+                }
+            )
+        }
         let remote: () throws -> RoomNotesAccess = { [weak self] in
             guard let client = self?.viewerConnectionManager?.connection(for: hostID)?.relayClient else {
                 throw ViewerRelayClientError.notConnected

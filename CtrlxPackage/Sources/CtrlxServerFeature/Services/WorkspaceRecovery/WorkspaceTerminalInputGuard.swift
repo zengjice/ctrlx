@@ -21,7 +21,7 @@ struct TmuxCreatedPane: Sendable {
 /// Checked by tmux in the same command queue as the input. A separate metadata
 /// query would leave a gap in which a restarted server can reuse the target ID.
 enum WorkspaceTerminalInputGuard {
-    enum Scope { case pane, window, session }
+    enum Scope: Hashable, Sendable { case pane, window, session }
     static let rejection = "ctrlx-workspace-input-target-changed"
 
     static func batch(_ commands: [[String]], target: String, identity: WorkspacePaneIdentity?, scope: Scope) throws -> [String] {

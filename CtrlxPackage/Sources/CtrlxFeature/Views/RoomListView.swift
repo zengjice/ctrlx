@@ -70,7 +70,7 @@
                         hasActiveWorkflow: !workflows.isEmpty,
                         hasWorkflowAttention: workflows.contains(where: \.needsAttention),
                         lastAgentActivityAt: panes.compactMap(\.lastAgentActivityAt).max(),
-                        sessionActivityAt: room.sessionActivityAt,
+                        lastUserInteractionAt: room.lastUserInteractionAt,
                         localLastVisitedAt: settings.lastVisitedRoom(hostID: host.id, sessionName: room.sessionName),
                         searchableTexts: searchable,
                         payload: (host: host, room: room)

@@ -88,15 +88,16 @@ public struct RemoteRoom: Identifiable, Sendable {
         resourceRoom?.isPinned == true || windows.contains(where: \.isPinned)
     }
 
-    /// Quantized tmux `session_activity` timestamp for this room, if supplied by the Host.
-    public var sessionActivityAt: Date? {
-        windows.compactMap(\.sessionActivityAt).max()
+    /// Latest Host-side user interaction timestamp for this room, if supplied by the Host.
+    public var lastUserInteractionAt: Date? {
+        let paneInteraction = windows.compactMap(\.lastUserInteractionAt).max()
+        return [resourceRoom?.lastUserInteractionAt, paneInteraction].compactMap { $0 }.max()
     }
 
-    /// Latest known Host-side activity across agent task events and tmux session activity.
+    /// Latest known Host-side activity across agent task events and user interactions.
     public var latestHostActivityAt: Date? {
         let agent = windows.flatMap(\.panes).compactMap(\.lastAgentActivityAt).max()
-        return [agent, sessionActivityAt].compactMap { $0 }.max()
+        return [agent, lastUserInteractionAt].compactMap { $0 }.max()
     }
 
     /// Groups windows by session and returns sorted sessions

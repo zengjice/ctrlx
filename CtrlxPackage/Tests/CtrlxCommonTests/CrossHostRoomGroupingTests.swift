@@ -21,7 +21,7 @@ struct CrossHostRoomGroupingTests {
         hasActiveWorkflow: Bool = false,
         hasWorkflowAttention: Bool = false,
         lastAgentActivityAt: Date? = nil,
-        sessionActivityAt: Date? = nil,
+        lastUserInteractionAt: Date? = nil,
         localLastVisitedAt: Date? = nil,
         searchableTexts: [String]? = nil
     ) -> CrossHostRoomInput<String> {
@@ -38,7 +38,7 @@ struct CrossHostRoomGroupingTests {
             hasActiveWorkflow: hasActiveWorkflow,
             hasWorkflowAttention: hasWorkflowAttention,
             lastAgentActivityAt: lastAgentActivityAt,
-            sessionActivityAt: sessionActivityAt,
+            lastUserInteractionAt: lastUserInteractionAt,
             localLastVisitedAt: localLastVisitedAt,
             searchableTexts: searchableTexts ?? [session, hostName],
             payload: "\(hostName)/\(session)"
@@ -65,7 +65,7 @@ struct CrossHostRoomGroupingTests {
             makeInput(
                 host: .remote(hostID: "h1"), hostName: "MacBook Pro", hostOrder: 0,
                 session: "pinned-shell", isPinned: true, displayedState: nil,
-                sessionActivityAt: baseTime.addingTimeInterval(-3_600)
+                lastUserInteractionAt: baseTime.addingTimeInterval(-3_600)
             ),
             // Offline host must never enter Active or Recent even if cached as working/pinned.
             makeInput(
@@ -81,7 +81,7 @@ struct CrossHostRoomGroupingTests {
             ),
         ]
 
-        // Add 6 recent rooms (mix of agent activity, tmux session_activity, and local visits)
+        // Add 6 recent rooms (mix of agent activity, Host user interactions, and local visits)
         // to verify the 5-item cap and descending recency order.
         for index in 1...6 {
             inputs.append(makeInput(
@@ -90,7 +90,7 @@ struct CrossHostRoomGroupingTests {
                 hostOrder: index % 2 == 0 ? 1 : 0,
                 session: "recent-\(index)",
                 displayedState: index == 1 ? nil : .idle,
-                sessionActivityAt: index == 1 ? baseTime.addingTimeInterval(-TimeInterval(index * 60)) : nil,
+                lastUserInteractionAt: index == 1 ? baseTime.addingTimeInterval(-TimeInterval(index * 60)) : nil,
                 localLastVisitedAt: index != 1 ? baseTime.addingTimeInterval(-TimeInterval(index * 60)) : nil
             ))
         }
@@ -111,7 +111,7 @@ struct CrossHostRoomGroupingTests {
             "recent-4",
             "recent-5",
         ])
-        // Plain terminal with recent tmux session_activity enters Recent, never Active/Working.
+        // Plain terminal with recent Host user interaction enters Recent, never Active/Working.
         #expect(layout.recentRooms.first?.tier == .recent)
 
         let h1Summary = layout.summary(for: .remote(hostID: "h1"))
@@ -208,24 +208,25 @@ struct CrossHostRoomGroupingTests {
     }
 
     @MainActor
-    @Test("RoomStore tracks supportsSessionPinning capability and RemoteRoom sorts pinned and sessionActivityAt")
+    @Test("RoomStore tracks supportsSessionPinning capability and RemoteRoom sorts pinned and lastUserInteractionAt")
     func roomStoreCapabilityAndSorting() {
         let store = RoomStore()
         let t1 = Date(timeIntervalSince1970: 1_760_000_000)
-        let t2 = t1.addingTimeInterval(120)
+        let t2 = t1.addingTimeInterval(5)
+        let resourceID = UUID()
 
         let panes: [String: PaneState] = [
             "%1": PaneState(
-                paneId: "%1", target: "plain-old:0.0", sessionName: "plain-old",
-                isActive: true, isWindowActive: true, sessionActivityAt: t1
+                paneId: "%1", target: "callie:0.0", sessionName: "callie",
+                isActive: true, isWindowActive: true, lastUserInteractionAt: t1
             ),
             "%2": PaneState(
-                paneId: "%2", target: "plain-new:0.0", sessionName: "plain-new",
-                isActive: true, isWindowActive: true, sessionActivityAt: t2
+                paneId: "%2", target: "ctrlx:0.0", sessionName: "ctrlx",
+                isActive: true, isWindowActive: true, lastUserInteractionAt: t2
             ),
             "%3": PaneState(
                 paneId: "%3", target: "pinned-plain:0.0", sessionName: "pinned-plain",
-                isActive: true, isWindowActive: true, isPinned: true, sessionActivityAt: t1
+                isActive: true, isWindowActive: true, isPinned: true, lastUserInteractionAt: t1
             ),
             "%4": PaneState(
                 paneId: "%4", target: "working-agent:0.0", sessionName: "working-agent",
@@ -237,12 +238,25 @@ struct CrossHostRoomGroupingTests {
         store.handleStateUpdate(SessionStateMessage(
             pairId: "new-host",
             paneStates: panes,
-            supportsSessionPinning: true
+            supportsSessionPinning: true,
+            independentResources: .init(rooms: [
+                ResourceRoom(
+                    id: resourceID,
+                    name: "docs-only",
+                    directory: "/tmp",
+                    lastUserInteractionAt: t1.addingTimeInterval(10)
+                ),
+            ])
         ))
         #expect(store.hostsSupportingSessionPinning.contains("new-host"))
 
+        let rooms = store.rooms(for: "new-host")
+        let docsRoom = rooms.first { $0.sessionName == "docs-only" }
+        #expect(docsRoom?.lastUserInteractionAt == t1.addingTimeInterval(10))
+
+        // Second-level precision keeps `ctrlx` (t1 + 5s) ahead of alphabetically earlier `callie` (t1).
         let sorted = RoomSortData.sortedRemoteRooms(
-            store.rooms(for: "new-host"),
+            rooms,
             mode: .statusPriority,
             sidebarFields: SidebarField.defaultFields,
             sidebarTerminalFields: SidebarField.defaultTerminalFields,
@@ -251,8 +265,9 @@ struct CrossHostRoomGroupingTests {
         #expect(sorted.map(\.sessionName) == [
             "working-agent",
             "pinned-plain",
-            "plain-new",
-            "plain-old",
+            "docs-only",
+            "ctrlx",
+            "callie",
         ])
 
         // Legacy Host without supportsSessionPinning clears capability.
@@ -263,13 +278,22 @@ struct CrossHostRoomGroupingTests {
         #expect(!store.hostsSupportingSessionPinning.contains("new-host"))
     }
 
-    @Test("Wire models decode legacy JSON without isPinned, sessionActivityAt, or supportsSessionPinning")
+    @Test("Wire models preserve lastUserInteractionAt and ignore legacy sessionActivityAt noise")
     func legacyWireCompatibility() throws {
-        let pane = PaneState(paneId: "%1", sessionName: "alpha", isPinned: true, sessionActivityAt: baseTime)
+        let pane = PaneState(paneId: "%1", sessionName: "alpha", isPinned: true, lastUserInteractionAt: baseTime)
         let encodedPane = try JSONEncoder().encode(pane)
         let decodedPane = try JSONDecoder().decode(PaneState.self, from: encodedPane)
         #expect(decodedPane.isPinned == true)
-        #expect(decodedPane.sessionActivityAt == baseTime)
+        #expect(decodedPane.lastUserInteractionAt == baseTime)
+
+        // Older Host payload carrying noisy `sessionActivityAt` without `lastUserInteractionAt`
+        // must decode cleanly with `lastUserInteractionAt == nil`.
+        var legacyDict = try #require(JSONSerialization.jsonObject(with: encodedPane) as? [String: Any])
+        legacyDict.removeValue(forKey: "lastUserInteractionAt")
+        legacyDict["sessionActivityAt"] = baseTime.timeIntervalSinceReferenceDate
+        let legacyPaneData = try JSONSerialization.data(withJSONObject: legacyDict)
+        let decodedLegacyPane = try JSONDecoder().decode(PaneState.self, from: legacyPaneData)
+        #expect(decodedLegacyPane.lastUserInteractionAt == nil)
 
         let command = SetSessionPinned(sessionName: "alpha", pinned: true)
         let decodedCommand = try JSONDecoder().decode(CommandType.self, from: JSONEncoder().encode(command.commandType))
@@ -290,9 +314,20 @@ struct CrossHostRoomGroupingTests {
         #expect(forwarded.pairId == "h2")
         #expect(forwarded.supportsSessionPinning == true)
 
-        let resource = ResourceRoom(id: UUID(), name: "docs", directory: "/tmp", isPinned: true)
+        let resource = ResourceRoom(id: UUID(), name: "docs", directory: "/tmp", isPinned: true, lastUserInteractionAt: baseTime)
         let decodedResource = try JSONDecoder().decode(ResourceRoom.self, from: JSONEncoder().encode(resource))
         #expect(decodedResource.isPinned == true)
+        #expect(decodedResource.lastUserInteractionAt == baseTime)
+
+        // BrowseFiles carries optional resourceSessionID for independent Files tabs and decodes legacy JSON cleanly.
+        let filesRoomID = UUID()
+        let browse = BrowseFiles(.saveMarkdown(path: "/tmp/readme.md", revision: "1", data: Data("hi".utf8)), resourceSessionID: filesRoomID)
+        let decodedBrowse = try JSONDecoder().decode(BrowseFiles.self, from: JSONEncoder().encode(browse))
+        #expect(decodedBrowse.resourceSessionID == filesRoomID)
+        var legacyBrowseDict = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(browse)) as? [String: Any])
+        legacyBrowseDict.removeValue(forKey: "resourceSessionID")
+        let decodedLegacyBrowse = try JSONDecoder().decode(BrowseFiles.self, from: JSONSerialization.data(withJSONObject: legacyBrowseDict))
+        #expect(decodedLegacyBrowse.resourceSessionID == nil)
     }
 
     @Test("SidebarSortMode satisfies strict weak ordering when mixing pinned and unpinned rooms in the same status")
@@ -370,7 +405,7 @@ struct CrossHostRoomGroupingTests {
             makeInput(
                 host: .local, hostName: "This Mac",
                 session: "terminal-a", displayedState: nil,
-                sessionActivityAt: activity
+                lastUserInteractionAt: activity
             ),
         ]
 

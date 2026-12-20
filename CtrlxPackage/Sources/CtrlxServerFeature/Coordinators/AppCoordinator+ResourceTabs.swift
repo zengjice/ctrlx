@@ -18,11 +18,226 @@ extension AppCoordinator {
     }
 
     func updateResourceRooms(_ panes: [PaneInfo]) {
-        resourceRooms.update(panes)
+        resourceRooms.update(panes) { [windowManager] id in
+            windowManager.lastUserInteraction(forSessionID: id)
+        }
         refreshResourceRooms()
         hostFileTabs.updateResourceRooms(resourceRooms.sessions)
         agentBrowser.updateResourceRooms(resourceRooms.sessions)
         agentSimulator.updateResourceRooms(resourceRooms.sessions)
+    }
+
+    func recordLocalRoomInteraction(_ session: LocalRoom) {
+        guard !session.isOrbie else { return }
+        let sessionID = session.resourceRoom?.id
+            ?? session.windows.lazy.flatMap(\.panes).compactMap(\.workspaceIdentity?.sessionID).first
+        windowManager.recordUserInteraction(
+            sessionName: session.sessionName,
+            sessionID: sessionID,
+            isOrbie: false
+        )
+    }
+
+    func recordRoomUserInteraction(paneID: String, sessionName: String? = nil, sessionID: UUID? = nil) {
+        if let pane = tmuxService.panes.first(where: { $0.paneId == paneID && !$0.sessionName.isEmpty }) {
+            let resolvedID = sessionID ?? pane.workspaceIdentity?.sessionID
+            recordLivePaneUserInteraction(
+                sessionName: pane.sessionName,
+                sessionID: resolvedID,
+                orbieHostID: pane.orbieHostID
+            )
+            return
+        }
+        if let pane = windowManager.paneStates[paneID], !pane.sessionName.isEmpty {
+            let resolvedID = sessionID ?? pane.workspaceIdentity?.sessionID
+            recordLivePaneUserInteraction(
+                sessionName: pane.sessionName,
+                sessionID: resolvedID,
+                orbieHostID: pane.orbieHostID
+            )
+            return
+        }
+        if let sessionName, !sessionName.isEmpty {
+            recordRoomUserInteraction(sessionName: sessionName, sessionID: sessionID)
+        } else if let sessionID {
+            let resource = resourceRooms.sessions.first { $0.id == sessionID }
+            windowManager.recordUserInteraction(
+                sessionName: resource?.name ?? "",
+                sessionID: sessionID,
+                isOrbie: resource?.orbieHostID != nil
+            )
+        }
+    }
+
+    func recordRoomUserInteraction(sessionName: String, sessionID: UUID? = nil) {
+        let resolvedID = sessionID
+            ?? resourceRooms.sessions.first(where: { $0.name == sessionName })?.id
+        let isOrbie = isOrbieResourceRoom(id: resolvedID, name: sessionName)
+        windowManager.recordUserInteraction(
+            sessionName: sessionName,
+            sessionID: resolvedID,
+            isOrbie: isOrbie
+        )
+    }
+
+    struct TerminalInteractionProbeKey: Hashable, Sendable {
+        let target: String
+        let expectedWorkspacePane: WorkspacePaneIdentity?
+        let scope: WorkspaceTerminalInputGuard.Scope
+    }
+
+    /// Coalesces off-hot-path tmux ownership probes per target/identity/scope so
+    /// rapid typing does not fan out subprocesses while still capturing a move
+    /// that occurs while a prior probe is in flight.
+    @discardableResult
+    func scheduleTerminalTargetUserInteraction(
+        target: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        scope: WorkspaceTerminalInputGuard.Scope = .pane
+    ) -> Task<Void, Never> {
+        let key = TerminalInteractionProbeKey(
+            target: target,
+            expectedWorkspacePane: expectedWorkspacePane,
+            scope: scope
+        )
+        if let existing = terminalInteractionProbeTasks[key] {
+            pendingTerminalInteractionProbes.insert(key)
+            return existing
+        }
+        let task = Task { @MainActor [weak self] in
+            while let self {
+                await self.recordTerminalTargetUserInteraction(
+                    target: key.target,
+                    expectedWorkspacePane: key.expectedWorkspacePane,
+                    scope: key.scope
+                )
+                guard self.pendingTerminalInteractionProbes.remove(key) != nil else {
+                    self.terminalInteractionProbeTasks[key] = nil
+                    return
+                }
+            }
+        }
+        terminalInteractionProbeTasks[key] = task
+        return task
+    }
+
+    /// Queries tmux directly for the room that owns `target` (atomically guarded
+    /// by `expectedWorkspacePane` and `scope` when present) so interaction recency
+    /// never falls back to stale `panes` / `paneStates` after a `move-window`.
+    func recordTerminalTargetUserInteraction(
+        target: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        scope: WorkspaceTerminalInputGuard.Scope = .pane
+    ) async {
+        let interactionAt = windowManager.activityNow()
+        guard
+            let room = await tmuxService.terminalInteractionRoom(
+                target: target,
+                expectedWorkspacePane: expectedWorkspacePane,
+                scope: scope
+            ) else {
+            return
+        }
+        recordLivePaneUserInteraction(
+            sessionName: room.sessionName,
+            sessionID: room.sessionID,
+            orbieHostID: room.orbieHostID,
+            at: interactionAt
+        )
+    }
+
+    private func recordLivePaneUserInteraction(
+        sessionName: String,
+        sessionID: UUID?,
+        orbieHostID: UUID?,
+        at now: Date? = nil
+    ) {
+        let isOrbie = orbieHostID != nil || isOrbieResourceRoom(id: sessionID, name: sessionName)
+        windowManager.recordUserInteraction(
+            sessionName: sessionName,
+            sessionID: sessionID,
+            isOrbie: isOrbie,
+            at: now
+        )
+    }
+
+    /// Credits a Files mutation (Markdown save or finished upload) to either
+    /// a verified live resource room or its source terminal pane.
+    func recordFileBrowserUserInteraction(paneID: String?, resourceSessionID: UUID?) {
+        if let resourceSessionID, let room = try? resourceRooms.resolve(resourceSessionID) {
+            recordRoomUserInteraction(sessionName: room.name, sessionID: room.id)
+            return
+        }
+        if let paneID, !paneID.isEmpty {
+            recordRoomUserInteraction(paneID: paneID)
+        }
+    }
+
+    private func isOrbieResourceRoom(id: UUID?, name: String) -> Bool {
+        if let id, resourceRooms.sessions.first(where: { $0.id == id })?.orbieHostID != nil {
+            return true
+        }
+        return !name.isEmpty && resourceRooms.sessions.first(where: { $0.name == name })?.orbieHostID != nil
+    }
+
+    nonisolated static func isSimulatorUserInteraction(_ operation: RemoteSimulatorControlOperation) -> Bool {
+        switch operation {
+        case .takeControl,
+             .touch,
+             .copy,
+             .paste:
+            true
+        case .releaseControl,
+             .readClipboard:
+            false
+        }
+    }
+
+    nonisolated static func isBrowserUserInteraction(_ operation: RemoteBrowserOperation) -> Bool {
+        switch operation {
+        case .create,
+             .openPane,
+             .navigate,
+             .back,
+             .forward,
+             .reload,
+             .copy,
+             .paste,
+             .text,
+             .key,
+             .selectOption,
+             .networkPermission:
+            true
+        case let .pointer(pointer):
+            pointer.kind == .down
+        case .frame,
+             .takeControl,
+             .releaseControl,
+             .audio,
+             .close,
+             .fit,
+             .extensions,
+             .bookmarks:
+            false
+        }
+    }
+
+    nonisolated static func isFileBrowserUserInteraction(_ operation: FileBrowserOperation) -> Bool {
+        switch operation {
+        case .saveMarkdown,
+             .upload(.finish),
+             .tabs(.open):
+            true
+        case .upload,
+             .tabs,
+             .list,
+             .info,
+             .repositoryInfo,
+             .read,
+             .download,
+             .search:
+            false
+        }
     }
 
     func refreshResourceRooms() {
@@ -168,6 +383,7 @@ extension AppCoordinator {
                     hostFileTabs.close(file.id)
                     throw error
                 }
+                recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
                 return .init(file: file)
             case .browser:
                 let url: URL?
@@ -188,12 +404,15 @@ extension AppCoordinator {
                 guard let descriptor = agentBrowser.sharedBrowserTabs.first(where: { $0.id == tab.id }) else {
                     throw FileBrowserError.message("The browser tab closed while opening.")
                 }
+                recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
                 return .init(browser: descriptor)
             case .simulator:
-                return try await .init(simulator: agentSimulator.openResourceSimulator(session: session) { [weak self] in
+                let tab = try await agentSimulator.openResourceSimulator(session: session) { [weak self] in
                     guard let self else { throw CancellationError() }
                     _ = try self.resourceRooms.resolve(session.id)
-                })
+                }
+                recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
+                return .init(simulator: tab)
             }
         case .closeSession:
             try await closeResourceRoom(session)
@@ -211,14 +430,17 @@ extension AppCoordinator {
                 throw FileBrowserError.message("The file tab or chosen Agent changed. Choose the recipient again.")
             }
             try await tmuxService.loadAndPasteBuffer(target: pane.paneId, content: " \(content) ", bufferName: "ctrlx-path-\(UUID().uuidString)", expectedWorkspacePane: identity)
+            recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
             return .init()
         case .agents:
             return try await .init(agents: resourceAgents(in: session.id).map(\.agent))
         case let .authorize(kind, tabID, agentID):
             try await authorizeResource(kind, tabID: tabID, sessionID: session.id, agentID: agentID)
+            recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
             return .init()
         case let .revoke(kind, tabID):
             try revokeResource(kind, tabID: tabID, sessionID: session.id)
+            recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
             return .init()
         case let .returnControl(kind, tabID):
             let grant: ResourceTabGrant?
@@ -229,6 +451,7 @@ extension AppCoordinator {
             }
             guard let grant else { throw FileBrowserError.message("This tab has no active Agent authorization.") }
             try await authorizeResource(kind, tabID: tabID, sessionID: session.id, agentID: grant.agent.id)
+            recordRoomUserInteraction(sessionName: session.name, sessionID: session.id)
             return .init()
         }
     }
@@ -306,6 +529,7 @@ extension AppCoordinator {
             throw error
         }
         resourceRooms.remove(session.id)
+        windowManager.removeUserInteraction(forSessionID: session.id)
         let layoutRemoval = Result { try sessionTabLayouts.remove(session.id) }
         hostFileTabs.closeSession(session.id)
         agentBrowser.closeResourceRoom(session.id, including: browserIDs)

@@ -51,6 +51,8 @@ final public class ConnectedViewerManager {
     /// Returns nil if the command sends its own response.
     var onTerminalLayoutChanged: (@MainActor @Sendable () async -> Void)?
     public var onCommand: (@MainActor @Sendable (String, CommandMessage) async -> CommandResponseMessage?)?
+    /// Called after a viewer's connection-owned file upload finishes successfully.
+    var onFileUploadFinished: (@MainActor @Sendable (String, UUID?) -> Void)?
 
     /// Called when session state is requested by any viewer
     public var onSessionStateRequest: (@Sendable () async -> SessionStateMessage)?
@@ -521,6 +523,9 @@ final public class ConnectedViewerManager {
         connection.onTerminalLayoutChanged = { [weak self] in await self?.onTerminalLayoutChanged?() }
         connection.onCommand = { [weak self] command in
             await self?.onCommand?(viewerId, command)
+        }
+        connection.onFileUploadFinished = { [weak self] paneID, resourceSessionID in
+            self?.onFileUploadFinished?(paneID, resourceSessionID)
         }
 
         connection.onSessionStateRequest = { [weak self] in

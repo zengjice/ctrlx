@@ -105,7 +105,12 @@ public struct FileBrowserSource {
         return data
     }
 
-    public static func remote(hostID: String, paneID: String?, connection: ViewerConnection?) -> Self {
+    public static func remote(
+        hostID: String,
+        paneID: String?,
+        resourceSessionID: UUID? = nil,
+        connection: ViewerConnection?
+    ) -> Self {
         let reason: String? = if connection?.isHostConnected != true {
             "Host is offline. Reconnect to browse its files."
         } else if connection?.relayClient.hostSupportsFileBrowsing != true {
@@ -158,7 +163,12 @@ public struct FileBrowserSource {
             guard connection.relayClient.fileTransferEpoch == epoch else { throw FileBrowserError.message("Host connection changed. Try again.") }
             try Task.checkCancellation()
             let binding = operation.usesSourcePane ? inputBinding : nil
-            let response = try await connection.relayClient.sendCommand(BrowseFiles(operation), paneId: paneID ?? "", timeout: 10, inputBinding: binding).get()
+            let response = try await connection.relayClient.sendCommand(
+                BrowseFiles(operation, resourceSessionID: resourceSessionID),
+                paneId: paneID ?? "",
+                timeout: 10,
+                inputBinding: binding
+            ).get()
             try Task.checkCancellation()
             guard connection.relayClient.fileTransferEpoch == epoch else { throw FileBrowserError.message("Host connection changed. Try again.") }
             if let binding, let paneID {

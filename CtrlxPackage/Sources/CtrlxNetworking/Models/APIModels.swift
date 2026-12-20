@@ -7,7 +7,7 @@ public struct APISessionInfo: Codable, Sendable {
     public let windowCount: Int
     public let isAttached: Bool
     public let isPinned: Bool?
-    public let sessionActivityAt: Int?
+    public let lastUserInteractionAt: Int?
 
     public init(
         id: String,
@@ -15,14 +15,14 @@ public struct APISessionInfo: Codable, Sendable {
         windowCount: Int,
         isAttached: Bool,
         isPinned: Bool? = nil,
-        sessionActivityAt: Int? = nil
+        lastUserInteractionAt: Int? = nil
     ) {
         self.id = id
         self.name = name
         self.windowCount = windowCount
         self.isAttached = isAttached
         self.isPinned = isPinned
-        self.sessionActivityAt = sessionActivityAt
+        self.lastUserInteractionAt = lastUserInteractionAt
     }
 
     /// Encode this model into a JSONValue dictionary for JSON-RPC responses.
@@ -36,8 +36,8 @@ public struct APISessionInfo: Codable, Sendable {
         if let isPinned {
             result["pinned"] = .bool(isPinned)
         }
-        if let sessionActivityAt {
-            result["session_activity"] = .int(sessionActivityAt)
+        if let lastUserInteractionAt {
+            result["last_user_interaction_at"] = .int(lastUserInteractionAt)
         }
         return result
     }

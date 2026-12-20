@@ -203,15 +203,28 @@ struct WindowPaneLayoutView: View {
                                 print("Failed to select tmux pane \(target): \(error)")
                             }
                         }
+                    },
+                    onUserInteraction: { paneID, expectedWorkspacePane in
+                        coordinator.scheduleTerminalTargetUserInteraction(
+                            target: paneID,
+                            expectedWorkspacePane: expectedWorkspacePane,
+                            scope: .pane
+                        )
                     }
                 )
                 .overlay(alignment: .topTrailing) {
                     PaneSplitButtons { direction in
                         do {
+                            let identity = paneState.workspaceIdentity
                             _ = try await tmuxService.splitPane(
                                 paneInfo.paneId,
                                 horizontal: direction == .horizontal,
-                                expectedWorkspacePane: paneState.workspaceIdentity
+                                expectedWorkspacePane: identity
+                            )
+                            coordinator.scheduleTerminalTargetUserInteraction(
+                                target: paneInfo.paneId,
+                                expectedWorkspacePane: identity,
+                                scope: .pane
                             )
                         } catch {
                             print("Failed to split pane: \(error)")

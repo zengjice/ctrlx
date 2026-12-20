@@ -575,9 +575,11 @@ public struct PaneState: Codable, Sendable, Identifiable {
     /// `nil` or `false` means unpinned; omitted when unpinned or from older Hosts.
     public var isPinned: Bool?
 
-    /// Quantized (60s bucket) tmux `#{session_activity}` timestamp for this session.
-    /// Drives recent-activity sorting for plain terminals without treating output as `working`.
-    public var sessionActivityAt: Date?
+    /// Latest Host-side user interaction timestamp (1s precision) for this room.
+    /// Updated only on real user actions (terminal input, chat/prompt responses,
+    /// room selection/creation, resource mutations) — never by passive tmux output
+    /// or App restarts. Drives cross-device Recent ordering alongside `lastAgentActivityAt`.
+    public var lastUserInteractionAt: Date?
 
     // MARK: - Terminal State
 
@@ -720,7 +722,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         customColor: RoomColor? = nil,
         customEmoji: String? = nil,
         isPinned: Bool? = nil,
-        sessionActivityAt: Date? = nil,
+        lastUserInteractionAt: Date? = nil,
         terminalTitle: String? = nil,
         gitBranch: String? = nil,
         gitWorktreePath: String? = nil,
@@ -763,7 +765,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         self.customColor = customColor
         self.customEmoji = customEmoji
         self.isPinned = isPinned
-        self.sessionActivityAt = sessionActivityAt
+        self.lastUserInteractionAt = lastUserInteractionAt
         self.terminalTitle = terminalTitle
         self.gitBranch = gitBranch
         self.gitWorktreePath = gitWorktreePath

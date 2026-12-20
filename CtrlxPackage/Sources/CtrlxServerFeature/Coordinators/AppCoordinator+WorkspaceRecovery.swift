@@ -262,7 +262,9 @@ extension AppCoordinator {
         windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
         recoveredWorkspaceDrafts.restore(snapshot.drafts, sessions: live.sessions)
         updateResourceRooms(tmuxService.panes)
-        resourceRooms.restore(snapshot.resourceRooms ?? [])
+        resourceRooms.restore(snapshot.resourceRooms ?? []) { [windowManager] id in
+            windowManager.lastUserInteraction(forSessionID: id)
+        }
         hostFileTabs.restoreIndependent(snapshot.independentFileTabs ?? [], sessions: resourceRooms.sessions)
         refreshResourceRooms()
         hostFileTabs.restore(snapshot.fileTabs, sessions: live.sessions, serverID: live.serverID)

@@ -4,9 +4,12 @@ import Foundation
 public struct BrowseFiles: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
     public let operation: FileBrowserOperation
+    /// Optional owning Host room ID for independent Files tabs that have no source pane.
+    public let resourceSessionID: UUID?
 
-    public init(_ operation: FileBrowserOperation) {
+    public init(_ operation: FileBrowserOperation, resourceSessionID: UUID? = nil) {
         self.operation = operation
+        self.resourceSessionID = resourceSessionID
     }
 
     public var commandType: CommandType {

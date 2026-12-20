@@ -161,6 +161,8 @@
         @ObservationIgnored var agentHookTrustRequests: Set<String> = []
         @ObservationIgnored var skippedCodexHookReviews: [String: String] = [:]
         @ObservationIgnored var agentModelRequests: Set<String> = []
+        @ObservationIgnored var terminalInteractionProbeTasks: [TerminalInteractionProbeKey: Task<Void, Never>] = [:]
+        @ObservationIgnored var pendingTerminalInteractionProbes: Set<TerminalInteractionProbeKey> = []
         @ObservationIgnored let agentModelReads = AgentModelReadRequests()
         @ObservationIgnored let agentModelDisplayCache = AgentModelDisplayCache()
         @ObservationIgnored let agentModelSwitches = AgentModelSwitches()
@@ -567,6 +569,17 @@
                 editorSessionManager: editorManager
             )
             windowManager.defersWorkspaceLayoutInitialization = true
+            windowManager.onRoomInteractionUpdated = { [weak self] sessionID, sessionName, timestamp in
+                guard let self else { return }
+                let updated: Bool = if let sessionID {
+                    self.resourceRooms.setLastUserInteraction(timestamp, id: sessionID)
+                } else {
+                    self.resourceRooms.setLastUserInteraction(timestamp, for: sessionName)
+                }
+                if updated {
+                    self.refreshResourceRooms()
+                }
+            }
 
             // CRITICAL: Load E2EEService synchronously from Keychain BEFORE any view rendering.
             // This prevents createPairingManager() from generating temporary keys.
@@ -2640,6 +2653,9 @@
                         return delivered && self.currentPluginEventIsValid && self.windowManager.isYoloModeEnabled(for: sessionID)
                     }
                     await core.deliverResponse(sessionID: sessionID, requestID: requestID, response)
+                    if !automatic {
+                        self.recordRoomUserInteraction(paneID: sessionID)
+                    }
                     return true
                 }
             } catch {
@@ -2836,15 +2852,14 @@
                         let grouped = LocalRoom.groupWindows(allWindows, resources: tmux.resourceRooms)
                         return grouped.map { session in
                             let pinned = session.isPinned(paneStates: winManager.paneStates)
-                            let activity = session.sessionActivityAt(paneStates: winManager.paneStates)
-                                ?? tmux.latestSessionActivityBySession[session.sessionName]
+                            let interaction = session.lastUserInteractionAt(paneStates: winManager.paneStates)
                             return APISessionInfo(
                                 id: session.sessionName,
                                 name: session.sessionName,
                                 windowCount: session.windows.count,
                                 isAttached: attached.contains(session.sessionName),
                                 isPinned: pinned,
-                                sessionActivityAt: activity.map { Int($0.timeIntervalSince1970) }
+                                lastUserInteractionAt: interaction.map { Int($0.timeIntervalSince1970) }
                             ).toJSONValue()
                         }
                     }
@@ -2886,6 +2901,9 @@
                     if let color {
                         try await winManager.setSessionColor(color, for: sessionName, expectedWorkspacePane: target.identity)
                     }
+                    await MainActor.run { [weak self] in
+                        self?.recordRoomUserInteraction(paneID: created.paneId, sessionName: sessionName, sessionID: target.identity.sessionID)
+                    }
                     return LiveAPIRequestRouter.RoomCreateResult(
                         info: APISessionInfo(
                             id: sessionName,
@@ -2908,6 +2926,9 @@
                     // history.
                     let target = try await tmux.captureWorkspacePane(target: TmuxService.sessionTarget(sessionId))
                     try await tmux.selectSession(sessionId, expectedWorkspacePane: target.identity)
+                    await MainActor.run { [weak self] in
+                        self?.recordRoomUserInteraction(sessionName: sessionId, sessionID: target.identity.sessionID)
+                    }
                     // Drive the app's sidebar/detail selection so the UI
                     // actually switches to the requested session. `select-window`
                     // alone only moves tmux's active window *within* a session;
@@ -3898,7 +3919,19 @@
             }
 
             // Create command executor
-            let executor = TmuxCommandExecutor(tmuxService: tmuxService, didFit: { [weak paneStreamManager] in await paneStreamManager?.applyFittedDimensions($0) }) { [weak paneStreamManager] paneId, data, expectedWorkspacePane in
+            let executor = TmuxCommandExecutor(
+                tmuxService: tmuxService,
+                didFit: { [weak paneStreamManager] in await paneStreamManager?.applyFittedDimensions($0) },
+                onPaneUserInteraction: { [weak self] target, expectedWorkspacePane, scope in
+                    Task { @MainActor [weak self] in
+                        self?.scheduleTerminalTargetUserInteraction(
+                            target: target,
+                            expectedWorkspacePane: expectedWorkspacePane,
+                            scope: scope
+                        )
+                    }
+                }
+            ) { [weak paneStreamManager] paneId, data, expectedWorkspacePane in
                 guard let paneStreamManager else { return false }
                 return try await paneStreamManager.sendRawBytesIfConnected(paneId: paneId, data: data, expectedWorkspacePane: expectedWorkspacePane)
             }
@@ -4011,6 +4044,9 @@
                     guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
                         let result = try await self.agentSimulator.controlSimulator(spec, viewerID: viewerId)
+                        if Self.isSimulatorUserInteraction(spec.operation) {
+                            self.recordRoomUserInteraction(sessionName: spec.sessionName)
+                        }
                         return CommandResponseMessage(commandId: command.id, success: true, simulatorControl: result)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
@@ -4034,6 +4070,7 @@
                     guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
                         let tab = try await self.agentSimulator.openPaneSimulator(spec, expectedWorkspacePane: command.expectedWorkspacePane)
+                        self.recordRoomUserInteraction(paneID: spec.sourcePaneID, sessionName: spec.sessionName)
                         return CommandResponseMessage(commandId: command.id, success: true, simulatorTab: tab)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
@@ -4043,6 +4080,9 @@
                     }
                     do {
                         let result = try await self.agentBrowser.handleBrowser(spec, viewerID: viewerId)
+                        if Self.isBrowserUserInteraction(spec.operation) {
+                            self.recordRoomUserInteraction(sessionName: spec.sessionName)
+                        }
                         return CommandResponseMessage(commandId: command.id, success: true, browser: result)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
@@ -4063,10 +4103,19 @@
                         if case let .tabs(operation) = spec.operation {
                             guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
                             let response = try await self.hostFileTabs.handle(operation, paneID: command.paneId, expectedWorkspacePane: command.expectedWorkspacePane)
+                            if case .open = operation {
+                                self.recordRoomUserInteraction(paneID: command.paneId)
+                            }
                             return CommandResponseMessage(commandId: command.id, success: true, fileBrowser: response)
                         }
                         let source = FileBrowserSource.local(paneID: command.paneId, tmux: tmux, windows: winManager, expectedWorkspacePane: command.expectedWorkspacePane)
                         let response = try await source.request(spec.operation)
+                        if Self.isFileBrowserUserInteraction(spec.operation) {
+                            self?.recordFileBrowserUserInteraction(
+                                paneID: command.paneId,
+                                resourceSessionID: spec.resourceSessionID
+                            )
+                        }
                         return CommandResponseMessage(commandId: command.id, success: true, fileBrowser: response)
                     } catch {
                         return .failure(for: command.id, error: error.localizedDescription)
@@ -4155,6 +4204,12 @@
                             tmuxService: tmux
                         )
                         if response.success {
+                            if let paneId = response.paneId {
+                                let panes = await tmux.refreshPanes()
+                                self?.updateResourceRooms(panes)
+                                winManager.updatePaneStates(from: panes)
+                                self?.recordRoomUserInteraction(paneID: paneId)
+                            }
                             await self?.connectedViewerManager?.pushSessionStateToAll()
                         }
                         return response
@@ -4456,6 +4511,7 @@
                 if case let .submitEditorContent(spec) = command.command {
                     do {
                         try editorManager.handleRemoteSubmit(paneId: command.paneId, content: spec.content, expectedSessionID: spec.expectedSessionID)
+                        self?.recordRoomUserInteraction(paneID: command.paneId)
                         return .success(for: command.id)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
@@ -4474,12 +4530,16 @@
                 // buffer. Image pastes ride this flow too — the viewer wraps
                 // the clipboard image as a single synthetic `DroppedFile`.
                 if case let .sendDroppedFiles(spec) = command.command {
-                    return await Self.handleSendDroppedFiles(
+                    let response = await Self.handleSendDroppedFiles(
                         command: command,
                         spec: spec,
                         tmuxService: tmux,
                         currentPane: { winManager.paneStates[$0] }
                     )
+                    if response.success {
+                        self?.recordRoomUserInteraction(paneID: command.paneId)
+                    }
+                    return response
                 }
 
                 // Regular commands execute on the actor executor
@@ -4633,13 +4693,15 @@
                 await connectionManager?.pushSessionStateToAll()
             }
 
-            // Wake remote Viewers when a stale terminal becomes active or after
-            // the deferred activity interval elapses.
+            // Wake remote Viewers when a real user interaction updates room recency.
             connectionManager.onWillBuildSessionState = { [weak windowManager] in
                 windowManager?.sessionActivityRevision ?? 0
             }
             connectionManager.onDidBroadcastSessionState = { [weak windowManager] revision in
                 windowManager?.recordSessionStateBroadcast(coveringRevision: revision)
+            }
+            connectionManager.onFileUploadFinished = { [weak self] paneID, resourceSessionID in
+                self?.recordFileBrowserUserInteraction(paneID: paneID, resourceSessionID: resourceSessionID)
             }
             windowManager.onSessionActivityWakeup = { [weak connectionManager] in
                 connectionManager?.enqueueSessionStateBroadcast()
@@ -4681,9 +4743,6 @@
             updateResources: @escaping @MainActor ([PaneInfo]) -> Void = { _ in },
             pushSessionState: @escaping @MainActor @Sendable () async -> Void
         ) {
-            tmuxService.setSessionActivityChangedHandler { @MainActor [weak windowManager] activities in
-                windowManager?.updateSessionActivities(activities)
-            }
             tmuxService.setPanesChangedHandler { @MainActor [weak tmuxService, weak windowManager, weak agentSimulator, weak files, weak browser, weak editors] in
                 // External renames may only reach periodic discovery, without a layout event.
                 if let tmuxService {
@@ -5115,6 +5174,7 @@
                 if let initialization {
                     modelPreferences?.initialize(initialization, hostID: "local")
                 }
+                windowManager.recordUserInteraction(paneID: paneId)
                 await connectionManager?.pushSessionStateToAll()
                 return CommandResponseMessage(commandId: command.id, success: true, paneId: paneId, agentModelShortcuts: initialization)
             } catch {

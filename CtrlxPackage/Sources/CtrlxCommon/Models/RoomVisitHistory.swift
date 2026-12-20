@@ -31,7 +31,7 @@ public struct CrossHostRoomKey: Hashable, Sendable {
 }
 
 /// Device-local visit timestamps used alongside Host `lastAgentActivityAt` and
-/// `sessionActivityAt` so returning from a newly-handled room never makes it
+/// `lastUserInteractionAt` so returning from a newly-handled room never makes it
 /// vanish from the Recent section, including on older Hosts.
 public struct RoomVisitHistory: Equatable, Sendable {
     public static let retentionInterval: TimeInterval = 7 * 24 * 60 * 60

@@ -6,62 +6,43 @@ import Foundation
 import Testing
 @testable import CtrlxServerFeature
 
-@Suite("Host room pinning, session_activity quantization and sidebar settings")
+@Suite("Host room pinning, user interaction recency and sidebar settings")
 struct RoomPinAndActivityTests {
     @MainActor
-    @Test("PaneInfo merges session_activity and window_activity before 60s quantization without affecting structural equality")
-    func paneInfoPinAndQuantizedActivity() throws {
+    @Test("PaneInfo parses @ctrlx-pinned and TmuxService omits noisy tmux activity columns")
+    func paneInfoPinAndNoTmuxActivityPolling() throws {
         let sep = String(PaneInfo.fieldSeparator)
         let sessionID = UUID()
         let windowID = UUID()
         let paneID = UUID()
 
-        func line(pinned: String, sessionActivity: String, windowActivity: String? = nil) -> String {
+        func line(pinned: String, trailing: [String] = []) -> String {
             var fields = [
                 "%1", "dev", "0", "0", "zsh", "/tmp", "120", "40", "1",
                 "shell", "", "main", "1", "", "", "", "@0", "100:200",
                 sessionID.uuidString, windowID.uuidString, paneID.uuidString, "$0", "",
-                pinned, sessionActivity,
+                pinned,
             ]
-            if let windowActivity {
-                fields.append(windowActivity)
-            }
+            fields.append(contentsOf: trailing)
             return fields.joined(separator: sep)
         }
 
-        let first = try #require(PaneInfo(fromTmuxOutput: line(pinned: "1", sessionActivity: "1760000025")))
-        let sameBucket = try #require(PaneInfo(fromTmuxOutput: line(pinned: "1", sessionActivity: "1760000039")))
-        let nextBucket = try #require(PaneInfo(fromTmuxOutput: line(pinned: "1", sessionActivity: "1760000045")))
-        let unpinned = try #require(PaneInfo(fromTmuxOutput: line(pinned: "", sessionActivity: "1760000045")))
-        // Background terminal output can advance window_activity while session_activity stays older.
-        let newerWindowActivity = try #require(PaneInfo(
-            fromTmuxOutput: line(pinned: "1", sessionActivity: "1760000025", windowActivity: "1760000105")
-        ))
-        // Conversely, newer session_activity wins over older window_activity.
-        let newerSessionActivity = try #require(PaneInfo(
-            fromTmuxOutput: line(pinned: "1", sessionActivity: "1760000165", windowActivity: "1760000025")
-        ))
+        let pinned = try #require(PaneInfo(fromTmuxOutput: line(pinned: "1")))
+        let pinnedWithTrailing = try #require(PaneInfo(fromTmuxOutput: line(pinned: "1", trailing: ["1760000025", "1760000105"])))
+        let unpinned = try #require(PaneInfo(fromTmuxOutput: line(pinned: "")))
 
-        #expect(first.isPinned)
-        #expect(first.sessionActivityAt == Date(timeIntervalSince1970: 1_759_999_980))
-        #expect(sameBucket.sessionActivityAt == first.sessionActivityAt)
-        #expect(nextBucket.sessionActivityAt == Date(timeIntervalSince1970: 1_760_000_040))
-        #expect(newerWindowActivity.sessionActivityAt == Date(timeIntervalSince1970: 1_760_000_100))
-        #expect(newerSessionActivity.sessionActivityAt == Date(timeIntervalSince1970: 1_760_000_160))
+        #expect(pinned.isPinned)
+        #expect(pinnedWithTrailing.isPinned)
+        #expect(!unpinned.isPinned)
+        #expect(pinned == pinnedWithTrailing)
+        #expect(pinned != unpinned)
 
-        // Activity-only change must NOT break PaneInfo structural equality (avoids TmuxService.panes churn).
-        #expect(first == nextBucket)
-        #expect(first == newerWindowActivity)
-        #expect(Set([first]) == Set([nextBucket]))
+        // Plan A: TmuxService must NOT poll noisy tmux session_activity / window_activity.
+        #expect(!TmuxService.paneListFormat.contains("#{session_activity}"))
+        #expect(!TmuxService.paneListFormat.contains("#{window_activity}"))
+        #expect(TmuxService.paneListFormat.contains("#{@ctrlx-pinned}"))
 
-        // Pin change IS a structural metadata change.
-        #expect(nextBucket != unpinned)
-
-        // TmuxService.paneListFormat must query both session_activity and window_activity.
-        #expect(TmuxService.paneListFormat.contains("#{session_activity}"))
-        #expect(TmuxService.paneListFormat.contains("#{window_activity}"))
-
-        // Legacy 23-field tmux output without trailing pin/activity still parses cleanly.
+        // Legacy 23-field tmux output without trailing pin still parses cleanly.
         let legacyLine = [
             "%1", "dev", "0", "0", "zsh", "/tmp", "120", "40", "1",
             "shell", "", "main", "1", "", "", "", "@0", "100:200",
@@ -69,12 +50,11 @@ struct RoomPinAndActivityTests {
         ].joined(separator: sep)
         let legacy = try #require(PaneInfo(fromTmuxOutput: legacyLine))
         #expect(!legacy.isPinned)
-        #expect(legacy.sessionActivityAt == nil)
     }
 
     @MainActor
-    @Test("MirrorWindowManager throttles session_activity broadcasts: wakes stale rooms, suppresses noisy 60s ticks")
-    func sessionActivityBroadcastThrottling() {
+    @Test("MirrorWindowManager tracks 1s user interaction recency, coalesces same-room typing, and wakes immediately on room switch")
+    func userInteractionRecencyAndBroadcastThrottling() {
         let manager = withDependencies {
             $0[PreferencesService.self] = .inMemory()
         } operation: {
@@ -88,7 +68,7 @@ struct RoomPinAndActivityTests {
             )
         }
 
-        let base = Date(timeIntervalSince1970: 1_760_000_040)
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
         var currentTime = base
         manager.activityNow = { currentTime }
         // Hold scheduled timer sleeps indefinitely so this test verifies explicit tick semantics.
@@ -96,13 +76,28 @@ struct RoomPinAndActivityTests {
             try await Task.sleep(for: .seconds(3_600))
         }
 
-        let pane = PaneInfo(
-            paneId: "%1", target: "logs:0.0", sessionName: "logs",
-            windowIndex: 0, paneIndex: 0, command: "tail", currentPath: "/tmp",
+        let callieIdentity = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let ctrlxIdentity = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let orbieIdentity = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let calliePane = PaneInfo(
+            paneId: "%1", target: "callie:0.0", sessionName: "callie",
+            windowIndex: 0, paneIndex: 0, command: "agy", currentPath: "/tmp/callie",
             width: 80, height: 24, isActive: true, isWindowActive: true,
-            sessionActivityAt: base.addingTimeInterval(-3_600)
+            workspaceIdentity: callieIdentity
         )
-        manager.updatePaneStates(from: [pane])
+        let ctrlxPane = PaneInfo(
+            paneId: "%2", target: "ctrlx:0.0", sessionName: "ctrlx",
+            windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp/ctrlx",
+            width: 80, height: 24, isActive: true, isWindowActive: true,
+            workspaceIdentity: ctrlxIdentity
+        )
+        let orbiePane = PaneInfo(
+            paneId: "%3", target: "Orbie:0.0", sessionName: "Orbie",
+            windowIndex: 0, paneIndex: 0, command: "bash", currentPath: "/tmp",
+            width: 80, height: 24, isActive: true, isWindowActive: true,
+            workspaceIdentity: orbieIdentity, orbieHostID: UUID()
+        )
+        manager.updatePaneStates(from: [calliePane, ctrlxPane, orbiePane])
         manager.recordSessionStateBroadcast(at: base)
 
         var wakeups = 0
@@ -111,41 +106,58 @@ struct RoomPinAndActivityTests {
             manager.recordSessionStateBroadcast(at: currentTime)
         }
 
-        // Stale -> fresh jump (>= 15 min) after 35s triggers immediate wakeup once.
-        let wakeupTime = base.addingTimeInterval(35)
-        currentTime = wakeupTime
-        manager.updateSessionActivities(["logs": base.addingTimeInterval(60)], now: wakeupTime)
-        #expect(wakeups == 1)
-        #expect(manager.paneStates["%1"]?.sessionActivityAt == base.addingTimeInterval(60))
+        // Orbie system room interactions are ignored and never trigger wakeups.
+        currentTime = base.addingTimeInterval(10)
+        #expect(!manager.recordUserInteraction(paneID: "%3", at: currentTime))
+        #expect(manager.paneStates["%3"]?.lastUserInteractionAt == nil)
+        #expect(wakeups == 0)
 
-        // Continuous 60s output ticks during the next 4 minutes update local paneStates
-        // without triggering extra Relay broadcasts.
-        for minute in 2...4 {
-            let tick = wakeupTime.addingTimeInterval(TimeInterval((minute - 1) * 60))
-            currentTime = tick
-            manager.updateSessionActivities(["logs": base.addingTimeInterval(TimeInterval(minute * 60))], now: tick)
-            #expect(wakeups == 1)
-            #expect(manager.paneStates["%1"]?.sessionActivityAt == base.addingTimeInterval(TimeInterval(minute * 60)))
+        // Interact with `callie` at T+10s -> recorded & wakes Viewers immediately (elapsed >= 5s).
+        #expect(manager.recordUserInteraction(paneID: "%1", at: currentTime))
+        #expect(manager.paneStates["%1"]?.lastUserInteractionAt == base.addingTimeInterval(10))
+        #expect(wakeups == 1)
+
+        // Rapid typing inside `callie` at T+12s and T+14s (within 10s same-room cooldown) is coalesced.
+        currentTime = base.addingTimeInterval(12)
+        #expect(!manager.recordUserInteraction(paneID: "%1", at: currentTime))
+        currentTime = base.addingTimeInterval(14)
+        #expect(!manager.recordUserInteraction(paneID: "%1", at: currentTime))
+        #expect(manager.paneStates["%1"]?.lastUserInteractionAt == base.addingTimeInterval(10))
+        #expect(wakeups == 1)
+
+        // Switching to `ctrlx` at T+15s (only 5s later, same minute!) immediately records T+15s
+        // and wakes Viewers -> `ctrlx` (T+15s) strictly outranks `callie` (T+10s).
+        currentTime = base.addingTimeInterval(15)
+        #expect(manager.recordUserInteraction(paneID: "%2", at: currentTime))
+        #expect(manager.paneStates["%2"]?.lastUserInteractionAt == base.addingTimeInterval(15))
+        #expect(wakeups == 2)
+
+        // Continued typing in `ctrlx` every 15s updates local state after the 10s cooldown
+        // without triggering extra broadcasts until the 60s deferred interval elapses.
+        for offset in [30.0, 45.0, 60.0] {
+            currentTime = base.addingTimeInterval(offset)
+            #expect(manager.recordUserInteraction(paneID: "%2", at: currentTime))
+            #expect(manager.paneStates["%2"]?.lastUserInteractionAt == base.addingTimeInterval(offset))
+            #expect(wakeups == 2)
         }
 
-        // At +5 minutes with no intervening normal broadcast, one deferred broadcast fires.
-        let deferredTick = wakeupTime.addingTimeInterval(5 * 60)
-        currentTime = deferredTick
-        manager.updateSessionActivities(["logs": base.addingTimeInterval(6 * 60)], now: deferredTick)
-        #expect(wakeups == 2)
+        // At T+75s (60s after last broadcast at T+15s), one deferred broadcast fires.
+        currentTime = base.addingTimeInterval(75)
+        #expect(manager.recordUserInteraction(paneID: "%2", at: currentTime))
+        #expect(wakeups == 3)
 
-        // Recording a normal SessionStateMessage broadcast resets the deferred timer.
-        currentTime = deferredTick.addingTimeInterval(60)
-        manager.updateSessionActivities(["logs": base.addingTimeInterval(7 * 60)], now: currentTime)
-        currentTime = deferredTick.addingTimeInterval(120)
+        // A normal SessionStateMessage broadcast resets the deferred timer.
+        currentTime = base.addingTimeInterval(90)
+        #expect(manager.recordUserInteraction(paneID: "%2", at: currentTime))
+        currentTime = base.addingTimeInterval(100)
         manager.recordSessionStateBroadcast(at: currentTime)
-        currentTime = deferredTick.addingTimeInterval(300)
-        manager.updateSessionActivities(["logs": base.addingTimeInterval(8 * 60)], now: currentTime)
-        #expect(wakeups == 2)
+        currentTime = base.addingTimeInterval(140)
+        #expect(manager.recordUserInteraction(paneID: "%2", at: currentTime))
+        #expect(wakeups == 3)
     }
 
     @MainActor
-    @Test("Throttled cold wakeup schedules a coalesced delayed broadcast and ignores stale broadcast revisions")
+    @Test("Throttled room-switch wakeup schedules a coalesced delayed broadcast and ignores stale broadcast revisions")
     func throttledColdWakeupCoalescesDelayedBroadcast() async throws {
         final class ControlledSleep: @unchecked Sendable {
             private let lock = NSLock()
@@ -231,8 +243,7 @@ struct RoomPinAndActivityTests {
         let pane = PaneInfo(
             paneId: "%1", target: "bg:0.0", sessionName: "bg",
             windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp",
-            width: 80, height: 24, isActive: true, isWindowActive: true,
-            sessionActivityAt: base.addingTimeInterval(-3_600)
+            width: 80, height: 24, isActive: true, isWindowActive: true
         )
         manager.updatePaneStates(from: [pane])
         manager.recordSessionStateBroadcast(at: base)
@@ -244,10 +255,10 @@ struct RoomPinAndActivityTests {
             manager.recordSessionStateBroadcast(at: currentTime)
         }
 
-        // Cold wakeup arrives at t = +10s (inside 30s throttle window): must NOT fire immediately,
-        // and must schedule a coalesced sleep for the remaining 20s.
-        currentTime = base.addingTimeInterval(10)
-        manager.updateSessionActivities(["bg": base.addingTimeInterval(60)], now: currentTime)
+        // Interaction arrives at t = +2s (inside 5s immediate throttle window): must NOT fire immediately,
+        // and must schedule a coalesced sleep for the remaining 3s.
+        currentTime = base.addingTimeInterval(2)
+        #expect(manager.recordUserInteraction(paneID: "%1", at: currentTime))
         #expect(wakeups == 0)
         #expect(manager.sessionActivityRevision > preWakeupRevision)
 
@@ -256,21 +267,21 @@ struct RoomPinAndActivityTests {
             try await Task.sleep(for: .milliseconds(5))
         }
         try #require(controller.durations.count == 1)
-        #expect(controller.durations[0] == .seconds(20))
+        #expect(controller.durations[0] == .seconds(3))
 
         // An in-flight all-viewer broadcast that captured the older revision must NOT clear the pending wakeup.
-        currentTime = base.addingTimeInterval(12)
+        currentTime = base.addingTimeInterval(3)
         manager.recordSessionStateBroadcast(coveringRevision: preWakeupRevision, at: currentTime)
         for _ in 0..<100 where controller.durations.count < 2 {
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(wakeups == 0)
-        // Re-evaluated deadline from t = +12s is +30s (t = +42s).
+        // Re-evaluated deadline from t = +3s is +5s (t = +8s).
         try #require(controller.durations.count == 2)
-        #expect(controller.durations[1] == .seconds(30))
+        #expect(controller.durations[1] == .seconds(5))
 
-        // Advance clock to t = +42s and release the active timer continuation -> fires exactly once!
-        currentTime = base.addingTimeInterval(42)
+        // Advance clock to t = +8s and release the active timer continuation -> fires exactly once!
+        currentTime = base.addingTimeInterval(8)
         controller.resumeLatest()
         for _ in 0..<100 where wakeups < 1 {
             try await Task.sleep(for: .milliseconds(5))
@@ -565,7 +576,7 @@ struct RoomPinAndActivityTests {
             connections.onSessionStateRequest = { [weak windowManager] in
                 let paneStates = await MainActor.run { () -> [String: PaneState] in
                     let states = windowManager?.paneStates ?? [:]
-                    builtActivities.append(states["%1"]?.sessionActivityAt)
+                    builtActivities.append(states["%1"]?.lastUserInteractionAt)
                     return states
                 }
                 _ = await gate.enterBuild()
@@ -579,18 +590,22 @@ struct RoomPinAndActivityTests {
                 connections?.enqueueSessionStateBroadcast()
             }
 
-            let pane = PaneInfo(
+            let pane1 = PaneInfo(
                 paneId: "%1", target: "bg:0.0", sessionName: "bg",
                 windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp",
-                width: 80, height: 24, isActive: true, isWindowActive: true,
-                sessionActivityAt: base.addingTimeInterval(-3_600)
+                width: 80, height: 24, isActive: true, isWindowActive: true
             )
-            windowManager.updatePaneStates(from: [pane])
+            let pane2 = PaneInfo(
+                paneId: "%2", target: "other:0.0", sessionName: "other",
+                windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp",
+                width: 80, height: 24, isActive: true, isWindowActive: true
+            )
+            windowManager.updatePaneStates(from: [pane1, pane2])
             windowManager.recordSessionStateBroadcast(coveringRevision: 0, at: base)
 
             // Control: standalone single-viewer read does NOT record a global broadcast.
             let standalone = await connections.requestSingleViewerSessionState()
-            #expect(standalone.paneStates["%1"]?.sessionActivityAt == base.addingTimeInterval(-3_600))
+            #expect(standalone.paneStates["%1"]?.lastUserInteractionAt == nil)
             #expect(broadcastRevisions.isEmpty)
 
             // 1. Immediate wakeup overlapping an in-flight single-viewer snapshot (revision 0):
@@ -601,9 +616,9 @@ struct RoomPinAndActivityTests {
             }
             try #require(gate.heldCount == 1)
 
-            let freshActivity1 = base.addingTimeInterval(60)
-            currentTime = base.addingTimeInterval(35)
-            windowManager.updateSessionActivities(["bg": freshActivity1], now: currentTime)
+            let freshActivity1 = base.addingTimeInterval(10)
+            currentTime = freshActivity1
+            #expect(windowManager.recordUserInteraction(paneID: "%1", at: currentTime))
             #expect(windowManager.sessionActivityRevision == 1)
 
             // Release the held revision-0 build; the all-viewer broadcast must build and publish revision 1.
@@ -615,18 +630,9 @@ struct RoomPinAndActivityTests {
             #expect(broadcastRevisions.contains(1))
             #expect(builtActivities.last == freshActivity1)
 
-            // 2. Throttled delayed wakeup (t = +10s after last broadcast) overlapping another single-viewer read:
-            let staleReset = base.addingTimeInterval(-3_600)
-            let resetPane = PaneInfo(
-                paneId: "%1", target: "bg:0.0", sessionName: "bg",
-                windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp",
-                width: 80, height: 24, isActive: true, isWindowActive: true,
-                sessionActivityAt: staleReset
-            )
-            windowManager.updatePaneStates(from: [resetPane])
+            // 2. Throttled delayed wakeup (t = +2s after last broadcast) overlapping another single-viewer read:
+            // Switch to `other` first so switching back to `bg` triggers an immediate throttled wakeup.
             let broadcast2Base = currentTime
-            windowManager.recordSessionStateBroadcast(coveringRevision: 1, at: broadcast2Base)
-
             gate.holdNextBuild()
             let viewerRead2 = Task { await connections.requestSingleViewerSessionState() }
             for _ in 0..<100 where gate.heldCount < 1 {
@@ -634,21 +640,23 @@ struct RoomPinAndActivityTests {
             }
             try #require(gate.heldCount == 1)
 
-            // Arrive at +10s (throttled), then advance clock past +30s while single-viewer build is still held.
-            let freshActivity2 = base.addingTimeInterval(180)
-            currentTime = broadcast2Base.addingTimeInterval(10)
-            windowManager.updateSessionActivities(["bg": freshActivity2], now: currentTime)
-            #expect(windowManager.sessionActivityRevision == 2)
+            // Switch to `other` at +1s, then back to `bg` at +2s (inside 5s throttle window).
+            currentTime = broadcast2Base.addingTimeInterval(1)
+            #expect(windowManager.recordUserInteraction(paneID: "%2", at: currentTime))
+            let freshActivity2 = broadcast2Base.addingTimeInterval(2)
+            currentTime = freshActivity2
+            #expect(windowManager.recordUserInteraction(paneID: "%1", at: currentTime))
+            #expect(windowManager.sessionActivityRevision == 3)
 
-            currentTime = broadcast2Base.addingTimeInterval(35)
+            currentTime = broadcast2Base.addingTimeInterval(8)
             // Let the short injected sleep fire and enqueue the broadcast against the held build, then release.
             try await Task.sleep(for: .milliseconds(40))
             gate.releaseAll()
             _ = await viewerRead2.value
-            for _ in 0..<100 where broadcastRevisions.last != 2 {
+            for _ in 0..<100 where broadcastRevisions.last != 3 {
                 try await Task.sleep(for: .milliseconds(5))
             }
-            #expect(broadcastRevisions.contains(2))
+            #expect(broadcastRevisions.contains(3))
             #expect(builtActivities.last == freshActivity2)
         }
     }
@@ -773,7 +781,7 @@ struct RoomPinAndActivityTests {
                     hasActiveWorkflow: false,
                     hasWorkflowAttention: false,
                     lastAgentActivityAt: nil,
-                    sessionActivityAt: nil,
+                    lastUserInteractionAt: nil,
                     localLastVisitedAt: visits.lastVisited(host: .local, sessionName: "A"),
                     searchableTexts: ["A"],
                     payload: a
@@ -791,7 +799,7 @@ struct RoomPinAndActivityTests {
                     hasActiveWorkflow: false,
                     hasWorkflowAttention: false,
                     lastAgentActivityAt: nil,
-                    sessionActivityAt: nil,
+                    lastUserInteractionAt: nil,
                     localLastVisitedAt: visits.lastVisited(host: .remote(hostID: "h1"), sessionName: "B"),
                     searchableTexts: ["B"],
                     payload: b
@@ -809,7 +817,7 @@ struct RoomPinAndActivityTests {
                     hasActiveWorkflow: false,
                     hasWorkflowAttention: false,
                     lastAgentActivityAt: nil,
-                    sessionActivityAt: nil,
+                    lastUserInteractionAt: nil,
                     localLastVisitedAt: visits.lastVisited(host: .local, sessionName: "C"),
                     searchableTexts: ["C"],
                     payload: c
@@ -964,7 +972,7 @@ struct RoomPinAndActivityTests {
             var builtPinnedStates: [Bool] = []
             var broadcastCallbacks = 0
 
-            // Activity revision remains 0 throughout (resource pin is a metadata write, not session_activity).
+            // Activity revision remains 0 throughout (resource pin is a metadata write, not user interaction).
             connections.onWillBuildSessionState = { 0 }
             connections.onSessionStateRequest = {
                 let snapshot = await MainActor.run { () -> SessionStateMessage in
@@ -1375,5 +1383,1004 @@ struct RoomPinAndActivityTests {
         ))
         #expect(afterSortChange.selection == b)
         #expect(activityCycle?.orderContext == context3)
+    }
+
+    @MainActor
+    @Test("RoomInteractionStore persists across Host restart, follows renames, isolates recreated names, and keeps untouched rooms quiet")
+    func userInteractionPersistenceAndIdentityIsolation() {
+        let prefs = PreferencesService.inMemory()
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        let ctrlxSessionID = UUID()
+        let reelSessionID = UUID()
+        let recreatedCtrlxSessionID = UUID()
+
+        let ctrlxPane = PaneInfo(
+            paneId: "%1", target: "ctrlx:0.0", sessionName: "ctrlx",
+            windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp/ctrlx",
+            width: 80, height: 24, isActive: true, isWindowActive: true,
+            workspaceIdentity: .init(serverID: "srv", sessionID: ctrlxSessionID, windowID: UUID(), paneID: UUID())
+        )
+        let reelPane = PaneInfo(
+            paneId: "%2", target: "reel:0.0", sessionName: "reel",
+            windowIndex: 0, paneIndex: 0, command: "bash", currentPath: "/tmp/reel",
+            width: 80, height: 24, isActive: true, isWindowActive: true,
+            workspaceIdentity: .init(serverID: "srv", sessionID: reelSessionID, windowID: UUID(), paneID: UUID())
+        )
+
+        withDependencies {
+            $0[PreferencesService.self] = prefs
+        } operation: {
+            let tmux = TmuxService()
+            let manager = MirrorWindowManager(
+                settings: AppSettings(),
+                tmuxService: tmux,
+                paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                editorSessionManager: EditorSessionManager()
+            )
+            manager.updatePaneStates(from: [ctrlxPane, reelPane])
+            #expect(manager.recordUserInteraction(paneID: "%1", at: base.addingTimeInterval(42)))
+        }
+
+        // Simulate Host restart with fresh MirrorWindowManager sharing the same PreferencesService.
+        withDependencies {
+            $0[PreferencesService.self] = prefs
+        } operation: {
+            let tmux = TmuxService()
+            let restarted = MirrorWindowManager(
+                settings: AppSettings(),
+                tmuxService: tmux,
+                paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                editorSessionManager: EditorSessionManager()
+            )
+            // Rename `ctrlx` -> `ctrlx-v2` while keeping the same durable sessionID.
+            let renamedCtrlx = PaneInfo(
+                paneId: "%1", target: "ctrlx-v2:0.0", sessionName: "ctrlx-v2",
+                windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp/ctrlx",
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: ctrlxPane.workspaceIdentity
+            )
+            // Recreate a brand-new session named `ctrlx` with a new sessionID.
+            let recreatedCtrlx = PaneInfo(
+                paneId: "%9", target: "ctrlx:0.0", sessionName: "ctrlx",
+                windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp/ctrlx-new",
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: .init(serverID: "srv", sessionID: recreatedCtrlxSessionID, windowID: UUID(), paneID: UUID())
+            )
+            restarted.updatePaneStates(from: [renamedCtrlx, reelPane, recreatedCtrlx])
+
+            // Interacted room restores its persisted timestamp across restart and rename.
+            #expect(restarted.paneStates["%1"]?.lastUserInteractionAt == base.addingTimeInterval(42))
+            // Untouched room stays quiet (nil) across restart — never polluted by App startup.
+            #expect(restarted.paneStates["%2"]?.lastUserInteractionAt == nil)
+            // Brand-new room reusing the old name never inherits the old room's interaction time.
+            #expect(restarted.paneStates["%9"]?.lastUserInteractionAt == nil)
+
+            // LocalRoom.lastUserInteractionAt guards against stale pane ID reuse with mismatched identity.
+            let foreignIdentity = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let localWithReusedPaneID = LocalRoom(
+                sessionName: "ctrlx-v2",
+                windows: [LocalTmuxWindow(
+                    id: "ctrlx-v2:0",
+                    sessionName: "ctrlx-v2",
+                    windowIndex: 0,
+                    windowName: "main",
+                    windowLayout: "",
+                    isWindowActive: true,
+                    panes: [PaneInfo(
+                        paneId: "%1", target: "ctrlx-v2:0.0", sessionName: "ctrlx-v2",
+                        windowIndex: 0, paneIndex: 0, command: "zsh", currentPath: "/tmp",
+                        width: 80, height: 24, isActive: true, isWindowActive: true,
+                        workspaceIdentity: foreignIdentity
+                    )]
+                )]
+            )
+            #expect(localWithReusedPaneID.lastUserInteractionAt(paneStates: restarted.paneStates) == nil)
+        }
+    }
+
+    @MainActor
+    @Test("Pure resource-only room syncs lastUserInteractionAt synchronously before broadcast and survives pane updates")
+    func resourceOnlyRoomUserInteractionSync() throws {
+        let prefs = PreferencesService.inMemory()
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        let roomID = UUID()
+
+        try withDependencies {
+            $0[PreferencesService.self] = prefs
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let coordinator = AppCoordinator(settings: AppSettings())
+            coordinator.windowManager.activityNow = { base.addingTimeInterval(30) }
+            let docsRoom = ResourceRoom(id: roomID, name: "docs", directory: "/tmp")
+            coordinator.resourceRooms.restore([docsRoom])
+            _ = try coordinator.hostFileTabs.open(session: docsRoom, directory: "/tmp")
+            coordinator.refreshResourceRooms()
+
+            var resourceTimestampAtWakeup: Date?
+            coordinator.windowManager.onSessionActivityWakeup = {
+                resourceTimestampAtWakeup = coordinator.independentResourceCatalog.rooms
+                    .first { $0.id == roomID }?.lastUserInteractionAt
+            }
+
+            coordinator.recordRoomUserInteraction(sessionName: "docs", sessionID: roomID)
+
+            // ResourceRoom must already hold the new timestamp synchronously when wakeup fires.
+            #expect(resourceTimestampAtWakeup == base.addingTimeInterval(30))
+            #expect(coordinator.resourceRooms.sessions.first { $0.id == roomID }?.lastUserInteractionAt == base.addingTimeInterval(30))
+            #expect(coordinator.tmuxService.resourceRooms.first { $0.id == roomID }?.lastUserInteractionAt == base.addingTimeInterval(30))
+
+            // LocalRoom exposes resource-only interaction recency even with zero tmux panes.
+            let localDocs = LocalRoom(
+                sessionName: "docs",
+                windows: [],
+                resourceRoom: coordinator.resourceRooms.sessions.first { $0.id == roomID }
+            )
+            #expect(localDocs.lastUserInteractionAt(paneStates: [:]) == base.addingTimeInterval(30))
+
+            // Subsequent pane refreshes preserve the persisted interaction timestamp on ResourceRoom.
+            coordinator.updateResourceRooms([])
+            #expect(coordinator.resourceRooms.sessions.first { $0.id == roomID }?.lastUserInteractionAt == base.addingTimeInterval(30))
+        }
+    }
+
+    @Test("Terminal and resource interaction filters exclude passive focus, scroll, and read-only operations")
+    func userInteractionClassificationFilters() {
+        // Real terminal editing/navigation commands count as user interaction.
+        #expect(TmuxCommandExecutor.isUserInteraction(.sendKeystroke(.init([.text("a")]))))
+        #expect(TmuxCommandExecutor.isUserInteraction(.pasteTerminalText(.init(text: "hello"))))
+        #expect(TmuxCommandExecutor.isUserInteraction(.sendRawInput(.init(data: Data("ls\n".utf8)))))
+        #expect(TmuxCommandExecutor.isUserInteraction(.sendRawInput(.init(data: Data("\u{1b}[<0;10;5M".utf8))))) // mouse click
+        #expect(TmuxCommandExecutor.isUserInteraction(.cancelOperation))
+        #expect(TmuxCommandExecutor.isUserInteraction(.splitTmuxPane(.init(direction: .horizontal))))
+        #expect(TmuxCommandExecutor.isUserInteraction(.selectTmuxPane))
+        #expect(TmuxCommandExecutor.isUserInteraction(.selectTmuxWindow))
+        #expect(TmuxCommandExecutor.isUserInteraction(.resizeTmuxPane(.init(width: 120, height: 40, userInitiated: true))))
+
+        // Passive focus reports, scroll wheel, mouse hover, empty input, automatic resize, and probes do NOT count.
+        #expect(!TmuxCommandExecutor.isUserInteraction(.sendKeystroke(.init([]))))
+        #expect(!TmuxCommandExecutor.isUserInteraction(.pasteTerminalText(.init(text: ""))))
+        #expect(!TmuxCommandExecutor.isUserInteraction(.sendRawInput(.init(data: Data("\u{1b}[I".utf8))))) // focus in
+        #expect(!TmuxCommandExecutor.isUserInteraction(.sendRawInput(.init(data: Data("\u{1b}[O".utf8))))) // focus out
+        #expect(!TmuxCommandExecutor.isUserInteraction(.sendRawInput(.init(data: Data("\u{1b}[<64;10;5M".utf8))))) // wheel up
+        #expect(!TmuxCommandExecutor.isUserInteraction(.sendRawInput(.init(data: Data("\u{1b}[<35;10;5M".utf8))))) // mouse move
+        #expect(!TmuxCommandExecutor.isUserInteraction(.resizeTmuxPane(.init(width: 120, height: 40, userInitiated: false))))
+        #expect(!TmuxCommandExecutor.isUserInteraction(.startTerminalStream(.init(leaseId: UUID()))))
+        #expect(!TmuxCommandExecutor.isUserInteraction(.stopTerminalStream(.init(leaseId: UUID()))))
+        #expect(!TmuxCommandExecutor.isUserInteraction(.expandCodexQuestions(.init(expectedCount: 1, expectedQuestionID: "q1"))))
+
+        // Resource operation predicates separate user mutations from passive frame/list/release operations.
+        #expect(AppCoordinator.isBrowserUserInteraction(.navigate("https://example.com")))
+        #expect(AppCoordinator.isBrowserUserInteraction(.text("hi")))
+        #expect(AppCoordinator.isBrowserUserInteraction(.pointer(.init(.down, x: 10, y: 10, button: .left))))
+        #expect(!AppCoordinator.isBrowserUserInteraction(.takeControl))
+        #expect(!AppCoordinator.isBrowserUserInteraction(.pointer(.init(.move, x: 10, y: 10))))
+        #expect(!AppCoordinator.isBrowserUserInteraction(.pointer(.init(.scroll, x: 10, y: 10, deltaY: 20))))
+        #expect(!AppCoordinator.isBrowserUserInteraction(.pointer(.init(.up, x: 10, y: 10, button: .left))))
+        #expect(!AppCoordinator.isBrowserUserInteraction(.frame))
+        #expect(!AppCoordinator.isBrowserUserInteraction(.releaseControl))
+        #expect(!AppCoordinator.isBrowserUserInteraction(.fit(width: 800, height: 600)))
+
+        #expect(AppCoordinator.isSimulatorUserInteraction(.takeControl))
+        #expect(AppCoordinator.isSimulatorUserInteraction(.copy))
+        #expect(!AppCoordinator.isSimulatorUserInteraction(.releaseControl))
+        #expect(!AppCoordinator.isSimulatorUserInteraction(.readClipboard))
+
+        #expect(AppCoordinator.isFileBrowserUserInteraction(.saveMarkdown(path: "/tmp/a.md", revision: "1", data: Data())))
+        #expect(AppCoordinator.isFileBrowserUserInteraction(.upload(.finish(id: UUID(), sha256: "abc"))))
+        #expect(AppCoordinator.isFileBrowserUserInteraction(.tabs(.open(sessionName: "dev", new: false))))
+        #expect(!AppCoordinator.isFileBrowserUserInteraction(.upload(.begin(id: UUID(), directory: "/tmp", name: "a.txt", size: 4))))
+        #expect(!AppCoordinator.isFileBrowserUserInteraction(.upload(.append(id: UUID(), offset: 0, data: Data("test".utf8)))))
+        #expect(!AppCoordinator.isFileBrowserUserInteraction(.upload(.cancel(id: UUID()))))
+        #expect(!AppCoordinator.isFileBrowserUserInteraction(.list(path: "/tmp", offset: 0, includeHidden: false)))
+        #expect(!AppCoordinator.isFileBrowserUserInteraction(.read(path: "/tmp/a.md", offset: 0, revision: "1")))
+    }
+
+    @MainActor
+    @Test("Linked pane changing session ownership never leaks prior room interaction timestamp into the new room (P2-01)")
+    func linkedPaneSessionChangeIsolatesInteractionHistory() {
+        let prefs = PreferencesService.inMemory()
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        let sessionA = UUID()
+        let sessionB = UUID()
+        let sharedWindowID = UUID()
+        let sharedPaneUUID = UUID()
+        let preIdentitySession = UUID()
+
+        withDependencies {
+            $0[PreferencesService.self] = prefs
+        } operation: {
+            let tmux = TmuxService()
+            let manager = MirrorWindowManager(
+                settings: AppSettings(),
+                tmuxService: tmux,
+                paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                editorSessionManager: EditorSessionManager()
+            )
+
+            // Room A has an interaction on shared physical pane `%5`.
+            let paneInA = PaneInfo(
+                paneId: "%5", target: "roomA:0.0", sessionName: "roomA",
+                windowIndex: 0, tmuxWindowId: "@5", paneIndex: 0, command: "zsh", currentPath: "/tmp/a",
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: .init(serverID: "srv", sessionID: sessionA, windowID: sharedWindowID, paneID: sharedPaneUUID)
+            )
+            // Control: pane with no identity yet interacts before identity assignment.
+            let preIdentityPane = PaneInfo(
+                paneId: "%8", target: "pre:0.0", sessionName: "pre",
+                windowIndex: 0, tmuxWindowId: "@8", paneIndex: 0, command: "zsh", currentPath: "/tmp/pre",
+                width: 80, height: 24, isActive: true, isWindowActive: true
+            )
+            manager.updatePaneStates(from: [paneInA, preIdentityPane])
+            #expect(manager.recordUserInteraction(paneID: "%5", at: base.addingTimeInterval(100)))
+            #expect(manager.recordUserInteraction(paneID: "%8", at: base.addingTimeInterval(110)))
+
+            // Now tmux unlinks `%5` from roomA so it is owned by untouched roomB (same physical paneID, new sessionID).
+            // Simultaneously, `%8` receives its first durable identity for `"pre"`.
+            let paneInB = PaneInfo(
+                paneId: "%5", target: "roomB:0.0", sessionName: "roomB",
+                windowIndex: 0, tmuxWindowId: "@5", paneIndex: 0, command: "zsh", currentPath: "/tmp/a",
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: .init(serverID: "srv", sessionID: sessionB, windowID: sharedWindowID, paneID: sharedPaneUUID)
+            )
+            let preWithIdentity = PaneInfo(
+                paneId: "%8", target: "pre:0.0", sessionName: "pre",
+                windowIndex: 0, tmuxWindowId: "@8", paneIndex: 0, command: "zsh", currentPath: "/tmp/pre",
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: .init(serverID: "srv", sessionID: preIdentitySession, windowID: UUID(), paneID: UUID())
+            )
+            manager.updatePaneStates(from: [paneInB, preWithIdentity])
+
+            // Room B must remain untouched (nil), NOT inherit Room A's timestamp.
+            #expect(manager.paneStates["%5"]?.lastUserInteractionAt == nil)
+            #expect(manager.lastUserInteraction(forSessionID: sessionB) == nil)
+            // Room A keeps its persisted record; pre-identity room migrated cleanly on first identity assignment.
+            #expect(manager.lastUserInteraction(forSessionID: sessionA) == base.addingTimeInterval(100))
+            #expect(manager.paneStates["%8"]?.lastUserInteractionAt == base.addingTimeInterval(110))
+            #expect(manager.lastUserInteraction(forSessionID: preIdentitySession) == base.addingTimeInterval(110))
+        }
+
+        // Reloading after Host restart confirms Room B was never persisted with Room A's interaction time.
+        withDependencies {
+            $0[PreferencesService.self] = prefs
+        } operation: {
+            let tmux = TmuxService()
+            let reloaded = MirrorWindowManager(
+                settings: AppSettings(),
+                tmuxService: tmux,
+                paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                editorSessionManager: EditorSessionManager()
+            )
+            #expect(reloaded.lastUserInteraction(forSessionID: sessionB) == nil)
+            #expect(reloaded.lastUserInteraction(forSessionID: sessionA) == base.addingTimeInterval(100))
+            #expect(reloaded.lastUserInteraction(forSessionID: preIdentitySession) == base.addingTimeInterval(110))
+        }
+    }
+
+    @MainActor
+    @Test("Window-level remote commands (selectTmuxWindow, resizeTmuxPane) record room interaction via live tmux target resolution (P2-03, P2-09)")
+    func windowTargetUserInteractionResolution() async {
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        var now = base
+        let devSessionID = UUID()
+        let orbieSessionID = UUID()
+        let orbieHostID = UUID()
+        let devIdentity = WorkspacePaneIdentity(serverID: "100:200", sessionID: devSessionID, windowID: UUID(), paneID: UUID())
+        let staleIdentity = WorkspacePaneIdentity(serverID: "100:200", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let mismatchedPaneSameWindow = WorkspacePaneIdentity(
+            serverID: "100:200",
+            sessionID: devSessionID,
+            windowID: devIdentity.windowID,
+            paneID: UUID()
+        )
+        let shouldFailTmux = LockIsolated(false)
+
+        await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                if shouldFailTmux.value {
+                    return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("can't find target\n".utf8))
+                }
+                if arguments.contains("if-shell") {
+                    guard
+                        let targetFlag = arguments.firstIndex(of: "-t"),
+                        targetFlag + 2 < arguments.count else {
+                        return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("bad args".utf8))
+                    }
+                    let target = arguments[targetFlag + 1]
+                    let condition = arguments[targetFlag + 2]
+                    if target == "%99" {
+                        return ProcessResult(
+                            exitCode: 0,
+                            stdout: Data("orbie\u{1F}\(orbieSessionID.uuidString)\u{1F}\(orbieHostID.uuidString)\n".utf8),
+                            stderr: Data()
+                        )
+                    }
+                    let paneMatched = condition.contains(devIdentity.paneID.uuidString)
+                    let windowMatched = condition.contains(devIdentity.windowID.uuidString)
+                    if (target == "%7" && paneMatched) || (target == "@4" && windowMatched) {
+                        return ProcessResult(
+                            exitCode: 0,
+                            stdout: Data("dev\u{1F}\(devSessionID.uuidString)\u{1F}\n".utf8),
+                            stderr: Data()
+                        )
+                    }
+                    return ProcessResult(
+                        exitCode: 0,
+                        stdout: Data("\(WorkspaceTerminalInputGuard.rejection)\n".utf8),
+                        stderr: Data()
+                    )
+                }
+                if arguments.contains("display-message") {
+                    guard let targetFlag = arguments.firstIndex(of: "-t"), targetFlag + 1 < arguments.count else {
+                        return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("bad args".utf8))
+                    }
+                    let target = arguments[targetFlag + 1]
+                    if target == "@4" || target == "dev:2" || target == "%7" {
+                        return ProcessResult(
+                            exitCode: 0,
+                            stdout: Data("dev\u{1F}\(devSessionID.uuidString)\u{1F}\n".utf8),
+                            stderr: Data()
+                        )
+                    }
+                }
+                return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("unhandled".utf8))
+            }
+        } operation: {
+            let coordinator = AppCoordinator(settings: AppSettings())
+            coordinator.windowManager.activityNow = { now }
+
+            let pane = PaneInfo(
+                paneId: "%7", target: "dev:2.0", sessionName: "dev",
+                windowIndex: 2, tmuxWindowId: "@4", paneIndex: 0, command: "zsh", currentPath: "/tmp/dev",
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: devIdentity
+            )
+            coordinator.windowManager.updatePaneStates(from: [pane])
+
+            // 1. Stale/unknown workspace identity must NOT fall through and falsely credit the live room on `@4`.
+            now = base.addingTimeInterval(10)
+            await coordinator.recordTerminalTargetUserInteraction(target: "@4", expectedWorkspacePane: staleIdentity, scope: .window)
+            #expect(coordinator.windowManager.paneStates["%7"]?.lastUserInteractionAt == nil)
+
+            // 1b. Pane-scoped command with same sessionID & windowID but mismatched paneID must NOT credit the room.
+            await coordinator.recordTerminalTargetUserInteraction(target: "%7", expectedWorkspacePane: mismatchedPaneSameWindow, scope: .pane)
+            #expect(coordinator.windowManager.paneStates["%7"]?.lastUserInteractionAt == nil)
+
+            // 1c. Orbie room ownership returned by tmux is filtered out.
+            await coordinator.recordTerminalTargetUserInteraction(target: "%99", expectedWorkspacePane: devIdentity, scope: .pane)
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: orbieSessionID) == nil)
+
+            // 1d. Failed live tmux query never falls back to potentially stale in-memory caches.
+            shouldFailTmux.setValue(true)
+            await coordinator.recordTerminalTargetUserInteraction(target: "%7", expectedWorkspacePane: devIdentity, scope: .pane)
+            #expect(coordinator.windowManager.paneStates["%7"]?.lastUserInteractionAt == nil)
+            shouldFailTmux.setValue(false)
+
+            // 2. Modern Viewer window command (`@4` + verified window identity, even if captured paneID closed) records interaction.
+            now = base.addingTimeInterval(20)
+            await coordinator.recordTerminalTargetUserInteraction(target: "@4", expectedWorkspacePane: mismatchedPaneSameWindow, scope: .window)
+            #expect(coordinator.windowManager.paneStates["%7"]?.lastUserInteractionAt == base.addingTimeInterval(20))
+
+            // 3. Legacy Viewer window command (`@4` without identity) resolves via tmux display-message.
+            now = base.addingTimeInterval(35)
+            await coordinator.recordTerminalTargetUserInteraction(target: "@4", expectedWorkspacePane: nil, scope: .window)
+            #expect(coordinator.windowManager.paneStates["%7"]?.lastUserInteractionAt == base.addingTimeInterval(35))
+
+            // 4. Legacy Viewer `session:windowIndex` target resolves via tmux display-message.
+            now = base.addingTimeInterval(50)
+            await coordinator.recordTerminalTargetUserInteraction(target: "dev:2", expectedWorkspacePane: nil, scope: .window)
+            #expect(coordinator.windowManager.paneStates["%7"]?.lastUserInteractionAt == base.addingTimeInterval(50))
+
+            // 5. Direct pane ID target (`%7`) continues to work.
+            now = base.addingTimeInterval(65)
+            await coordinator.recordTerminalTargetUserInteraction(target: "%7", expectedWorkspacePane: nil, scope: .pane)
+            #expect(coordinator.windowManager.paneStates["%7"]?.lastUserInteractionAt == base.addingTimeInterval(65))
+        }
+    }
+
+    @MainActor
+    @Test("TmuxCommandExecutor forwards window targets and identity on selectTmuxWindow and resizeTmuxPane (P2-03)")
+    func tmuxCommandExecutorWindowInteractionEndToEnd() async throws {
+        guard let tmuxPath = TmuxBinaryLocator.liveValue.find() else { return }
+        let tempDir = URL(fileURLWithPath: "/tmp/cx-win-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let socketPath = tempDir.appendingPathComponent("tmux.sock").path
+        defer {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tmuxPath)
+            process.arguments = ["-S", socketPath, "kill-server"]
+            try? process.run()
+            process.waitUntilExit()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        var now = base
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self] = .liveValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = tmuxPath
+            settings.tmuxSocket = socketPath
+            let coordinator = AppCoordinator(settings: settings)
+            coordinator.windowManager.activityNow = { now }
+
+            let created = try await coordinator.tmuxService.createSession(
+                baseName: "win-act",
+                width: 100,
+                height: 30,
+                workingDirectory: tempDir.path
+            )
+            let panes = await coordinator.tmuxService.refreshPanes()
+            coordinator.windowManager.updatePaneStates(from: panes)
+            let pane = try #require(panes.first(where: { $0.paneId == created.paneId }))
+            let windowID = try #require(pane.tmuxWindowId)
+
+            let callbacks = LockIsolated<[(String, WorkspacePaneIdentity?, WorkspaceTerminalInputGuard.Scope)]>([])
+            let executor = TmuxCommandExecutor(
+                tmuxService: coordinator.tmuxService,
+                didFit: { _ in },
+                onPaneUserInteraction: { target, identity, scope in
+                    callbacks.withValue { $0.append((target, identity, scope)) }
+                },
+                sendRawInputIfConnected: { _, _, _ in false }
+            )
+
+            // 1. selectTmuxWindow with window ID (`@0`) and expectedWorkspacePane:
+            now = base.addingTimeInterval(20)
+            let selectResp = await executor.execute(CommandMessage(
+                paneId: windowID,
+                command: .selectTmuxWindow,
+                expectedWorkspacePane: pane.workspaceIdentity
+            ))
+            #expect(selectResp.success)
+            let selectCallback = try #require(callbacks.value.last)
+            #expect(selectCallback.0 == windowID)
+            #expect(selectCallback.1 == pane.workspaceIdentity)
+            #expect(selectCallback.2 == .window)
+            await coordinator.recordTerminalTargetUserInteraction(
+                target: selectCallback.0,
+                expectedWorkspacePane: selectCallback.1,
+                scope: selectCallback.2
+            )
+            #expect(coordinator.windowManager.paneStates[pane.paneId]?.lastUserInteractionAt == base.addingTimeInterval(20))
+
+            // 2. resizeTmuxPane (userInitiated: true) via executeTerminal with window ID (`@0`):
+            now = base.addingTimeInterval(40)
+            let fitResult = await executor.executeTerminal(CommandMessage(
+                paneId: windowID,
+                command: .resizeTmuxPane(.init(width: 110, height: 32, userInitiated: true)),
+                expectedWorkspacePane: pane.workspaceIdentity
+            ))
+            #expect(fitResult.response.success)
+            let fitCallback = try #require(callbacks.value.last)
+            #expect(fitCallback.0 == windowID)
+            #expect(fitCallback.1 == pane.workspaceIdentity)
+            #expect(fitCallback.2 == .window)
+            await coordinator.recordTerminalTargetUserInteraction(
+                target: fitCallback.0,
+                expectedWorkspacePane: fitCallback.1,
+                scope: fitCallback.2
+            )
+            #expect(coordinator.windowManager.paneStates[pane.paneId]?.lastUserInteractionAt == base.addingTimeInterval(40))
+        }
+    }
+
+    @MainActor
+    @Test("Moved window commands before and after pane refresh credit the destination room, never the original room (P2-09)")
+    func movedWindowPreMoveBindingCreditsDestinationRoom() async throws {
+        guard let tmuxPath = TmuxBinaryLocator.liveValue.find() else { return }
+        let tempDir = URL(fileURLWithPath: "/tmp/cx-move-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let socketPath = tempDir.appendingPathComponent("tmux.sock").path
+        defer {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tmuxPath)
+            process.arguments = ["-S", socketPath, "kill-server"]
+            try? process.run()
+            process.waitUntilExit()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let prefs = PreferencesService.inMemory()
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        var now = base
+
+        try await withDependencies {
+            $0[PreferencesService.self] = prefs
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self] = .liveValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = tmuxPath
+            settings.tmuxSocket = socketPath
+            let coordinator = AppCoordinator(settings: settings)
+            coordinator.windowManager.activityNow = { now }
+
+            // Create Room A with two windows and untouched Room B.
+            let roomA = try await coordinator.tmuxService.createSession(
+                baseName: "roomA",
+                width: 100,
+                height: 30,
+                workingDirectory: tempDir.path
+            )
+            let movedCreatedPaneID = try await coordinator.tmuxService.newWindow(
+                sessionName: roomA.sessionName,
+                workingDirectory: tempDir.path
+            )
+            let roomB = try await coordinator.tmuxService.createSession(
+                baseName: "roomB",
+                width: 100,
+                height: 30,
+                workingDirectory: tempDir.path
+            )
+
+            let beforeMovePanes = await coordinator.tmuxService.refreshPanes()
+            coordinator.windowManager.updatePaneStates(from: beforeMovePanes)
+            let stayingAPane = try #require(beforeMovePanes.first(where: { $0.paneId == roomA.paneId }))
+            let movingPaneBefore = try #require(beforeMovePanes.first(where: { $0.paneId == movedCreatedPaneID }))
+            let roomBBasePane = try #require(beforeMovePanes.first(where: { $0.paneId == roomB.paneId }))
+
+            let preMoveIdentity = try #require(movingPaneBefore.workspaceIdentity)
+            let stayingAIdentity = try #require(stayingAPane.workspaceIdentity)
+            let roomBSessionID = try #require(roomBBasePane.workspaceIdentity?.sessionID)
+            let movedWindowID = try #require(movingPaneBefore.tmuxWindowId)
+            #expect(preMoveIdentity.sessionID == stayingAIdentity.sessionID)
+            #expect(preMoveIdentity.sessionID != roomBSessionID)
+
+            // Move the second window from Room A to Room B while preserving physical window/pane UUIDs.
+            // Deliberately do NOT call `refreshPanes()` or `updatePaneStates(from:)` yet!
+            let moveProc = Process()
+            moveProc.executableURL = URL(fileURLWithPath: tmuxPath)
+            moveProc.arguments = ["-S", socketPath, "move-window", "-s", movedWindowID, "-t", "\(roomB.sessionName):"]
+            try moveProc.run()
+            moveProc.waitUntilExit()
+            try #require(moveProc.terminationStatus == 0)
+
+            // Confirm Host caches are still stale and attribute the moved pane to Room A.
+            #expect(coordinator.tmuxService.panes.first(where: { $0.paneId == movedCreatedPaneID })?.sessionName == roomA.sessionName)
+            #expect(coordinator.windowManager.paneStates[movedCreatedPaneID]?.sessionName == roomA.sessionName)
+
+            let scheduled = LockIsolated<[Task<Void, Never>]>([])
+            let executor = TmuxCommandExecutor(
+                tmuxService: coordinator.tmuxService,
+                didFit: { _ in },
+                onPaneUserInteraction: { [weak coordinator] target, identity, scope in
+                    let hop = Task { @MainActor [weak coordinator] in
+                        guard let coordinator else { return }
+                        await coordinator.scheduleTerminalTargetUserInteraction(
+                            target: target,
+                            expectedWorkspacePane: identity,
+                            scope: scope
+                        ).value
+                    }
+                    scheduled.withValue { $0.append(hop) }
+                },
+                sendRawInputIfConnected: { _, _, _ in false }
+            )
+
+            func drainScheduledInteractions() async {
+                let tasks = scheduled.withValue { current -> [Task<Void, Never>] in
+                    let copy = current
+                    current.removeAll()
+                    return copy
+                }
+                for task in tasks {
+                    await task.value
+                }
+            }
+
+            // 1. Pre-refresh queued Viewer keystroke carrying pre-move identity (stale sessionID == roomA):
+            //    must credit roomB only even while `panes` and `paneStates` still point at roomA.
+            now = base.addingTimeInterval(20)
+            let keyResp = await executor.execute(CommandMessage(
+                paneId: movedCreatedPaneID,
+                command: .sendKeystroke(.init([.text("a")])),
+                expectedWorkspacePane: preMoveIdentity
+            ))
+            #expect(keyResp.success)
+            await drainScheduledInteractions()
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(20))
+            #expect(coordinator.windowManager.paneStates[roomB.paneId]?.lastUserInteractionAt == base.addingTimeInterval(20))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+            #expect(coordinator.windowManager.paneStates[roomA.paneId]?.lastUserInteractionAt == nil)
+
+            // 2. Pre-refresh queued Viewer selectTmuxWindow carrying pre-move identity:
+            now = base.addingTimeInterval(40)
+            let selectResp = await executor.execute(CommandMessage(
+                paneId: movedWindowID,
+                command: .selectTmuxWindow,
+                expectedWorkspacePane: preMoveIdentity
+            ))
+            #expect(selectResp.success)
+            await drainScheduledInteractions()
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(40))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+
+            // 3. Pre-refresh queued Viewer resizeTmuxPane (userInitiated) carrying pre-move identity:
+            now = base.addingTimeInterval(60)
+            let fitResult = await executor.executeTerminal(CommandMessage(
+                paneId: movedWindowID,
+                command: .resizeTmuxPane(.init(width: 112, height: 34, userInitiated: true)),
+                expectedWorkspacePane: preMoveIdentity
+            ))
+            #expect(fitResult.response.success)
+            await drainScheduledInteractions()
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(60))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+
+            // 4. Refresh panes after the pre-refresh commands and verify persisted ownership survives Host reload.
+            let afterMovePanes = await coordinator.tmuxService.refreshPanes()
+            coordinator.windowManager.updatePaneStates(from: afterMovePanes)
+            let movedPaneAfter = try #require(afterMovePanes.first(where: { $0.paneId == movedCreatedPaneID }))
+            let postMoveIdentity = try #require(movedPaneAfter.workspaceIdentity)
+            #expect(movedPaneAfter.sessionName == roomB.sessionName)
+            #expect(postMoveIdentity.sessionID == roomBSessionID)
+            #expect(coordinator.windowManager.paneStates[movedCreatedPaneID]?.lastUserInteractionAt == base.addingTimeInterval(60))
+            #expect(coordinator.windowManager.paneStates[roomA.paneId]?.lastUserInteractionAt == nil)
+
+            let reloadedManager = MirrorWindowManager(
+                settings: settings,
+                tmuxService: coordinator.tmuxService,
+                paneStreamManager: coordinator.paneStreamManager,
+                editorSessionManager: coordinator.editorSessionManager
+            )
+            #expect(reloadedManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(60))
+            #expect(reloadedManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+
+            // 5. Post-refresh keystroke with pre-move binding continues to credit roomB only.
+            now = base.addingTimeInterval(80)
+            let postRefreshKeyResp = await executor.execute(CommandMessage(
+                paneId: movedCreatedPaneID,
+                command: .sendKeystroke(.init([.text("c")])),
+                expectedWorkspacePane: preMoveIdentity
+            ))
+            #expect(postRefreshKeyResp.success)
+            await drainScheduledInteractions()
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(80))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+
+            // 6. Control: completely replaced pane/window identity (even with roomA's sessionID) is rejected and updates neither room.
+            now = base.addingTimeInterval(100)
+            let replacedIdentity = WorkspacePaneIdentity(
+                serverID: preMoveIdentity.serverID,
+                sessionID: stayingAIdentity.sessionID,
+                windowID: UUID(),
+                paneID: UUID()
+            )
+            await coordinator.recordTerminalTargetUserInteraction(
+                target: movedCreatedPaneID,
+                expectedWorkspacePane: replacedIdentity,
+                scope: .pane
+            )
+            await coordinator.recordTerminalTargetUserInteraction(
+                target: movedWindowID,
+                expectedWorkspacePane: replacedIdentity,
+                scope: .window
+            )
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(80))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+
+            // 7. Control: operating on Room A's own surviving pane still credits Room A normally.
+            now = base.addingTimeInterval(120)
+            let roomAResp = await executor.execute(CommandMessage(
+                paneId: roomA.paneId,
+                command: .sendKeystroke(.init([.text("b")])),
+                expectedWorkspacePane: stayingAIdentity
+            ))
+            #expect(roomAResp.success)
+            await drainScheduledInteractions()
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == base.addingTimeInterval(120))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(80))
+        }
+    }
+
+    @MainActor
+    @Test("Mac local Note paste and pane splits before pane refresh credit the destination room, never the original room (P2-09)")
+    func movedWindowMacLocalNotePasteAndSplitCreditDestinationRoom() async throws {
+        guard let tmuxPath = TmuxBinaryLocator.liveValue.find() else { return }
+        let tempDir = URL(fileURLWithPath: "/tmp/cx-local-move-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let socketPath = tempDir.appendingPathComponent("tmux.sock").path
+        defer {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tmuxPath)
+            process.arguments = ["-S", socketPath, "kill-server"]
+            try? process.run()
+            process.waitUntilExit()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let prefs = PreferencesService.inMemory()
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        var now = base
+
+        try await withDependencies {
+            $0[PreferencesService.self] = prefs
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self] = .liveValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[RoomNotePasteClient.self] = .liveValue
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = tmuxPath
+            settings.tmuxSocket = socketPath
+            let coordinator = AppCoordinator(settings: settings)
+            coordinator.windowManager.activityNow = { now }
+
+            let roomA = try await coordinator.tmuxService.createSession(
+                baseName: "roomA",
+                width: 100,
+                height: 30,
+                workingDirectory: tempDir.path
+            )
+            let movedCreatedPaneID = try await coordinator.tmuxService.newWindow(
+                sessionName: roomA.sessionName,
+                workingDirectory: tempDir.path
+            )
+            let roomB = try await coordinator.tmuxService.createSession(
+                baseName: "roomB",
+                width: 100,
+                height: 30,
+                workingDirectory: tempDir.path
+            )
+
+            let beforeMovePanes = await coordinator.tmuxService.refreshPanes()
+            coordinator.windowManager.updatePaneStates(from: beforeMovePanes)
+            let stayingAPane = try #require(beforeMovePanes.first(where: { $0.paneId == roomA.paneId }))
+            let movingPaneBefore = try #require(beforeMovePanes.first(where: { $0.paneId == movedCreatedPaneID }))
+            let roomBBasePane = try #require(beforeMovePanes.first(where: { $0.paneId == roomB.paneId }))
+            let stalePaneState = try #require(coordinator.windowManager.paneStates[movedCreatedPaneID])
+
+            let preMoveIdentity = try #require(stalePaneState.workspaceIdentity)
+            let stayingAIdentity = try #require(stayingAPane.workspaceIdentity)
+            let roomBSessionID = try #require(roomBBasePane.workspaceIdentity?.sessionID)
+            let movedWindowID = try #require(movingPaneBefore.tmuxWindowId)
+
+            // Move the second window from Room A to Room B without refreshing Host caches.
+            let moveProc = Process()
+            moveProc.executableURL = URL(fileURLWithPath: tmuxPath)
+            moveProc.arguments = ["-S", socketPath, "move-window", "-s", movedWindowID, "-t", "\(roomB.sessionName):"]
+            try moveProc.run()
+            moveProc.waitUntilExit()
+            try #require(moveProc.terminationStatus == 0)
+
+            // Verify Host caches are still stale and point the moved pane at Room A.
+            #expect(coordinator.tmuxService.panes.first(where: { $0.paneId == movedCreatedPaneID })?.sessionName == roomA.sessionName)
+            #expect(coordinator.windowManager.paneStates[movedCreatedPaneID]?.sessionName == roomA.sessionName)
+
+            // 1. Mac local Note paste via TerminalContainerView.Coordinator + WindowPaneLayoutView callback wiring:
+            now = base.addingTimeInterval(20)
+            let noteInteractionTask = LockIsolated<Task<Void, Never>?>(nil)
+            let terminalCoordinator = TerminalContainerView.Coordinator()
+            defer { terminalCoordinator.stop() }
+            terminalCoordinator.start(
+                paneState: stalePaneState,
+                tmuxService: coordinator.tmuxService,
+                paneStreamManager: coordinator.paneStreamManager,
+                settings: settings,
+                onStateChange: nil,
+                onTitleChange: nil,
+                onUserInteraction: { paneID, expectedWorkspacePane in
+                    let task = coordinator.scheduleTerminalTargetUserInteraction(
+                        target: paneID,
+                        expectedWorkspacePane: expectedWorkspacePane,
+                        scope: .pane
+                    )
+                    noteInteractionTask.setValue(task)
+                }
+            )
+            let notePaste = try #require(terminalCoordinator.terminalView.onNotePaste)
+            notePaste(RoomNoteContent(blocks: [.text("local-note-p209")]))
+            for _ in 0..<200 where noteInteractionTask.value == nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let pastedTask = try #require(noteInteractionTask.value)
+            await pastedTask.value
+
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(20))
+            #expect(coordinator.windowManager.paneStates[roomB.paneId]?.lastUserInteractionAt == base.addingTimeInterval(20))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+            #expect(coordinator.windowManager.paneStates[roomA.paneId]?.lastUserInteractionAt == nil)
+
+            // 2. Mac floating PaneSplitButtons split (still BEFORE pane refresh):
+            now = base.addingTimeInterval(40)
+            let splitPaneID = try await coordinator.tmuxService.splitPane(
+                stalePaneState.paneId,
+                horizontal: true,
+                expectedWorkspacePane: preMoveIdentity
+            )
+            #expect(!splitPaneID.isEmpty)
+            await coordinator.scheduleTerminalTargetUserInteraction(
+                target: stalePaneState.paneId,
+                expectedWorkspacePane: preMoveIdentity,
+                scope: .pane
+            ).value
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(40))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+
+            // 3. Mac menu/shortcut split (`createTerminalBelow` with stale `target.workspacePane` after refresh):
+            now = base.addingTimeInterval(60)
+            let belowPaneID = try await coordinator.tmuxService.splitPane(
+                stalePaneState.paneId,
+                horizontal: false,
+                sizeFraction: 1.0 / 6.0,
+                expectedWorkspacePane: preMoveIdentity
+            )
+            let afterMovePanes = await coordinator.tmuxService.refreshPanes()
+            coordinator.windowManager.updatePaneStates(from: afterMovePanes)
+            #expect(afterMovePanes.first(where: { $0.paneId == splitPaneID })?.sessionName == roomB.sessionName)
+            #expect(afterMovePanes.first(where: { $0.paneId == belowPaneID })?.sessionName == roomB.sessionName)
+            await coordinator.scheduleTerminalTargetUserInteraction(
+                target: stalePaneState.paneId,
+                expectedWorkspacePane: preMoveIdentity,
+                scope: .pane
+            ).value
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(60))
+            #expect(coordinator.windowManager.paneStates[movedCreatedPaneID]?.lastUserInteractionAt == base.addingTimeInterval(60))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+            #expect(coordinator.windowManager.paneStates[roomA.paneId]?.lastUserInteractionAt == nil)
+
+            // 4. Reload persisted store to confirm Room A stayed unpolluted across Host restart.
+            let reloadedManager = MirrorWindowManager(
+                settings: settings,
+                tmuxService: coordinator.tmuxService,
+                paneStreamManager: coordinator.paneStreamManager,
+                editorSessionManager: coordinator.editorSessionManager
+            )
+            #expect(reloadedManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(60))
+            #expect(reloadedManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == nil)
+
+            // 5. Control: splitting Room A's own unmoved pane still credits Room A normally.
+            now = base.addingTimeInterval(80)
+            _ = try await coordinator.tmuxService.splitPane(
+                roomA.paneId,
+                horizontal: true,
+                expectedWorkspacePane: stayingAIdentity
+            )
+            await coordinator.scheduleTerminalTargetUserInteraction(
+                target: roomA.paneId,
+                expectedWorkspacePane: stayingAIdentity,
+                scope: .pane
+            ).value
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: stayingAIdentity.sessionID) == base.addingTimeInterval(80))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomBSessionID) == base.addingTimeInterval(60))
+        }
+    }
+
+    @MainActor
+    @Test("Mac local Note mutations record room interaction while reads stay silent (P2-04)")
+    func localRoomNoteMutationRecordsInteraction() async throws {
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        var now = base
+        let roomID = UUID()
+        let noteID = UUID()
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0.date = .constant(base)
+        } operation: {
+            let coordinator = AppCoordinator(settings: AppSettings())
+            coordinator.windowManager.activityNow = { now }
+            let room = ResourceRoom(id: roomID, name: "notes-room", directory: "/tmp")
+            coordinator.resourceRooms.restore([room])
+            _ = try coordinator.hostFileTabs.open(session: room, directory: "/tmp")
+            coordinator.refreshResourceRooms()
+
+            let access = coordinator.roomNotesAccess(for: RoomNoteScope(hostID: nil, roomID: roomID))
+
+            // Read-only list must not record interaction.
+            now = base.addingTimeInterval(10)
+            _ = try await access.load(.list)
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomID) == nil)
+
+            // Saving a local note via `update` records interaction on the owning room.
+            now = base.addingTimeInterval(25)
+            _ = try await access.update(.save(id: noteID, text: "Plan A note", expectedText: nil), [])
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomID) == base.addingTimeInterval(25))
+            #expect(coordinator.resourceRooms.sessions.first { $0.id == roomID }?.lastUserInteractionAt == base.addingTimeInterval(25))
+
+            // Completing a local note via `perform` after cooldown updates the timestamp again.
+            now = base.addingTimeInterval(45)
+            _ = try await access.perform(.setCompleted(id: noteID, completed: true))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: roomID) == base.addingTimeInterval(45))
+        }
+    }
+
+    @MainActor
+    @Test("Independent Files Markdown save and verified resourceSessionID/paneID interaction recording (P2-06, P2-07)")
+    func independentFilesInteractionRecording() async throws {
+        let tempDir = URL(fileURLWithPath: "/tmp/cx-files-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mdFile = tempDir.appendingPathComponent("note.md")
+        try Data("# initial\n".utf8).write(to: mdFile)
+
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        var now = base
+        let resourceRoomID = UUID()
+        let terminalSessionID = UUID()
+        let closedRoomID = UUID()
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self] = .liveValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[FileBrowserClient.self] = .liveValue
+            $0.continuousClock = ContinuousClock()
+        } operation: {
+            let coordinator = AppCoordinator(settings: AppSettings())
+            coordinator.windowManager.activityNow = { now }
+
+            let docsRoom = ResourceRoom(id: resourceRoomID, name: "docs-only", directory: tempDir.path)
+            coordinator.resourceRooms.restore([docsRoom])
+            _ = try coordinator.hostFileTabs.open(session: docsRoom, directory: tempDir.path)
+            coordinator.refreshResourceRooms()
+
+            let termPane = PaneInfo(
+                paneId: "%3", target: "code:0.0", sessionName: "code",
+                windowIndex: 0, tmuxWindowId: "@3", paneIndex: 0, command: "zsh", currentPath: tempDir.path,
+                width: 80, height: 24, isActive: true, isWindowActive: true,
+                workspaceIdentity: .init(serverID: "srv", sessionID: terminalSessionID, windowID: UUID(), paneID: UUID())
+            )
+            coordinator.windowManager.updatePaneStates(from: [termPane])
+
+            // 1. Local independent Files tab (paneID == nil, resourceSessionID == resourceRoomID):
+            let localSource = FileBrowserSource.local(
+                paneID: nil,
+                tmux: coordinator.tmuxService,
+                windows: coordinator.windowManager
+            ) { operation in
+                guard AppCoordinator.isFileBrowserUserInteraction(operation) else { return }
+                coordinator.recordFileBrowserUserInteraction(
+                    paneID: nil,
+                    resourceSessionID: resourceRoomID
+                )
+            }
+
+            // Reading file info does NOT record interaction.
+            now = base.addingTimeInterval(10)
+            guard case let .info(entry) = try await localSource.request(.info(path: mdFile.path)) else {
+                Issue.record("Expected file info response")
+                return
+            }
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: resourceRoomID) == nil)
+
+            // Saving Markdown updates the pure resource room's lastUserInteractionAt.
+            now = base.addingTimeInterval(25)
+            _ = try await localSource.request(.saveMarkdown(
+                path: entry.path,
+                revision: entry.revision,
+                data: Data("# updated\n".utf8)
+            ))
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: resourceRoomID) == base.addingTimeInterval(25))
+            #expect(coordinator.resourceRooms.sessions.first { $0.id == resourceRoomID }?.lastUserInteractionAt == base.addingTimeInterval(25))
+
+            // 2. Remote/upload interaction attribution rejects unknown/closed resourceSessionIDs.
+            now = base.addingTimeInterval(40)
+            coordinator.recordFileBrowserUserInteraction(paneID: "", resourceSessionID: closedRoomID)
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: closedRoomID) == nil)
+
+            // 3. Remote/upload finish with live resourceSessionID and empty paneID credits the resource room.
+            now = base.addingTimeInterval(55)
+            coordinator.recordFileBrowserUserInteraction(paneID: "", resourceSessionID: resourceRoomID)
+            #expect(coordinator.windowManager.lastUserInteraction(forSessionID: resourceRoomID) == base.addingTimeInterval(55))
+
+            // 4. Legacy Viewer upload/save with paneID and nil resourceSessionID still credits the pane's room.
+            now = base.addingTimeInterval(70)
+            coordinator.recordFileBrowserUserInteraction(paneID: "%3", resourceSessionID: nil)
+            #expect(coordinator.windowManager.paneStates["%3"]?.lastUserInteractionAt == base.addingTimeInterval(70))
+        }
     }
 }

@@ -519,11 +519,13 @@
                     WorkspaceFileBrowserView(tab: tab, source: .remote(
                         hostID: hostId,
                         paneID: tab.sourcePaneID,
+                        resourceSessionID: tab.hostTab?.resourceSessionID,
                         connection: connectionManager.connection(for: hostId)
                     ))
                     .safeAreaInset(edge: .top, spacing: 0) {
                         SharedFilesImportBar(tab: tab, source: .remote(
                             hostID: hostId, paneID: tab.sourcePaneID,
+                            resourceSessionID: tab.hostTab?.resourceSessionID,
                             connection: connectionManager.connection(for: hostId)
                         ))
                     }

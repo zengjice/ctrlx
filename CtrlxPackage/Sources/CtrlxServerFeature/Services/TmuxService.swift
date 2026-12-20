@@ -774,13 +774,6 @@ final public class TmuxService {
     /// Handler called when the pane list changes (after refreshPanes detects a change)
     private var onPanesChanged: (@Sendable () async -> Void)?
 
-    /// Latest quantized `#{session_activity}` timestamp per session, kept out
-    /// of SwiftUI observation so 60s ticks never rebuild `panes` / `LocalTmuxWindow`.
-    @ObservationIgnored public private(set) var latestSessionActivityBySession: [String: Date] = [:]
-
-    /// Handler called when quantized `session_activity` changes without a structural pane diff.
-    private var onSessionActivityChanged: (@MainActor @Sendable ([String: Date]) -> Void)?
-
     /// Error from the last refresh attempt, if any
     public private(set) var lastError: String?
 
@@ -849,11 +842,6 @@ final public class TmuxService {
         onPanesChanged = handler
     }
 
-    /// Sets a handler called when quantized `session_activity` changes on a quiet refresh.
-    public func setSessionActivityChangedHandler(_ handler: @escaping @MainActor @Sendable ([String: Date]) -> Void) {
-        onSessionActivityChanged = handler
-    }
-
     /// Whether the tmux server socket file is missing from disk.
     /// When the last session is closed, tmux removes the socket. A missing socket
     /// definitively means no server is running, disambiguating connection errors
@@ -898,7 +886,6 @@ final public class TmuxService {
         let oldPanes = panes
         let oldLayoutPanes = layoutPanes
         let hadAuthoritativeSnapshot = hasAuthoritativePaneSnapshot
-        let oldSessionActivities = latestSessionActivityBySession
         let questionIDsAtRefreshStart = codexQuestionIDs
 
         defer {
@@ -919,9 +906,6 @@ final public class TmuxService {
                 Task {
                     await handler()
                 }
-            } else if !structureChanged, latestSessionActivityBySession != oldSessionActivities, let activityHandler = onSessionActivityChanged {
-                let snapshot = latestSessionActivityBySession
-                activityHandler(snapshot)
             }
         }
 
@@ -937,7 +921,6 @@ final public class TmuxService {
                 ])
             }
             layoutPanes = []
-            latestSessionActivityBySession = [:]
             publishPanesIfChanged([], questionIDsAtRefreshStart: questionIDsAtRefreshStart)
             return panes
         }
@@ -954,13 +937,6 @@ final public class TmuxService {
             if lastError != nil {
                 lastError = nil
             }
-            var activities: [String: Date] = [:]
-            for pane in newPanes {
-                if let activity = pane.sessionActivityAt {
-                    activities[pane.sessionName] = max(activities[pane.sessionName] ?? .distantPast, activity)
-                }
-            }
-            latestSessionActivityBySession = activities
             if Set(layoutPanes) != Set(routes) {
                 layoutPanes = routes
             }
@@ -983,7 +959,6 @@ final public class TmuxService {
                 ])
             }
             layoutPanes = []
-            latestSessionActivityBySession = [:]
             publishPanesIfChanged([], questionIDsAtRefreshStart: questionIDsAtRefreshStart)
         case let .keep(reason, err):
             if !oldPanes.isEmpty {
@@ -1049,7 +1024,7 @@ final public class TmuxService {
     static var paneListFormat: String {
         // Keep live routing and UI parsing on the same field contract.
         let sep = String(PaneInfo.fieldSeparator)
-        return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}\(sep)#{\(WorkspaceTmuxRecovery.orbieHostKey)}\(sep)#{\(Self.pinnedOptionKey)}\(sep)#{session_activity}\(sep)#{window_activity}"
+        return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}\(sep)#{\(WorkspaceTmuxRecovery.orbieHostKey)}\(sep)#{\(Self.pinnedOptionKey)}"
     }
 
     /// Queries tmux and folds every signal into a single `RefreshOutcome`.
@@ -1662,6 +1637,12 @@ final public class TmuxService {
         )
     }
 
+    struct TerminalInteractionRoom: Equatable, Sendable {
+        let sessionName: String
+        let sessionID: UUID?
+        let orbieHostID: UUID?
+    }
+
     nonisolated func paneStreamTarget(_ paneID: String) async throws -> (sessionName: String, serverID: String, persistentPaneID: UUID?) {
         let format = "#{session_name}\u{1F}#{pid}:#{start_time}\u{1F}#{\(WorkspaceTmuxRecovery.paneKey)}"
         let result = try await runTmuxCommand(["display-message", "-p", "-t", paneID, format])
@@ -1670,6 +1651,38 @@ final public class TmuxService {
             throw TmuxError.invalidPane(target: paneID)
         }
         return (fields[0], fields[1], UUID(uuidString: fields[2]))
+    }
+
+    /// Queries tmux directly for the room currently owning `target`, verifying
+    /// `expectedWorkspacePane` atomically when present so interaction recency
+    /// stays accurate even before `refreshPanes()` observes a `move-window`.
+    nonisolated func terminalInteractionRoom(
+        target: String,
+        expectedWorkspacePane: WorkspacePaneIdentity?,
+        scope: WorkspaceTerminalInputGuard.Scope
+    ) async -> TerminalInteractionRoom? {
+        guard !target.isEmpty else { return nil }
+        let format = "#{session_name}\u{1F}#{\(WorkspaceTmuxRecovery.sessionKey)}\u{1F}#{\(WorkspaceTmuxRecovery.orbieHostKey)}"
+        guard
+            let result = try? await runWorkspaceCommand(
+                [["display-message", "-p", "-t", target, format]],
+                target: target,
+                identity: expectedWorkspacePane,
+                scope: scope
+            ) else {
+            return nil
+        }
+        let fields = result.stdoutString
+            .trimmingCharacters(in: .newlines)
+            .components(separatedBy: "\u{1F}")
+        guard fields.count == 3, !fields[0].isEmpty else {
+            return nil
+        }
+        return TerminalInteractionRoom(
+            sessionName: fields[0],
+            sessionID: UUID(uuidString: fields[1]),
+            orbieHostID: UUID(uuidString: fields[2])
+        )
     }
 
     /// Captures pane content for streaming using control mode commands.

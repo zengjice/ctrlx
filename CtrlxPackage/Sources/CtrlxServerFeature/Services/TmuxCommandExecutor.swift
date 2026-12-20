@@ -13,6 +13,7 @@ public actor TmuxCommandExecutor {
     private let tmuxService: TmuxService
     private let didFit: @Sendable ([FittedTerminalPane]) async -> Void
     private let sendRawInputIfConnected: @Sendable (String, Data, WorkspacePaneIdentity?) async throws -> Bool
+    private let onPaneUserInteraction: @Sendable (String, WorkspacePaneIdentity?, WorkspaceTerminalInputGuard.Scope) -> Void
 
     // MARK: - Initialization
 
@@ -22,17 +23,53 @@ public actor TmuxCommandExecutor {
     ) {
         self.didFit = { _ in }
         self.tmuxService = tmuxService
+        self.onPaneUserInteraction = { _, _, _ in }
         self.sendRawInputIfConnected = sendRawInputIfConnected
     }
 
     init(
         tmuxService: TmuxService,
         didFit: @escaping @Sendable ([FittedTerminalPane]) async -> Void,
+        onPaneUserInteraction: @escaping @Sendable (String, WorkspacePaneIdentity?, WorkspaceTerminalInputGuard.Scope) -> Void = { _, _, _ in },
         sendRawInputIfConnected: @escaping @Sendable (String, Data, WorkspacePaneIdentity?) async throws -> Bool
     ) {
         self.tmuxService = tmuxService
         self.didFit = didFit
+        self.onPaneUserInteraction = onPaneUserInteraction
         self.sendRawInputIfConnected = sendRawInputIfConnected
+    }
+
+    /// Distinguishes genuine user terminal interactions from passive probes,
+    /// focus reports, and mouse-scroll/hover tracking sequences.
+    nonisolated static func isUserInteraction(_ command: CommandType) -> Bool {
+        switch command {
+        case let .sendKeystroke(spec):
+            !spec.keystrokes.isEmpty
+        case let .pasteTerminalText(spec):
+            !spec.text.isEmpty
+        case let .sendRawInput(spec):
+            spec.data.map { !$0.isEmpty && AgentWorkflowInputGate.editsInput($0) } == true
+        case .cancelOperation,
+             .splitTmuxPane,
+             .selectTmuxPane,
+             .selectTmuxWindow:
+            true
+        case let .resizeTmuxPane(spec):
+            spec.userInitiated == true
+        default:
+            false
+        }
+    }
+
+    /// Matches the `WorkspaceTerminalInputGuard` scope used when validating the command.
+    nonisolated static func interactionScope(for command: CommandType) -> WorkspaceTerminalInputGuard.Scope {
+        switch command {
+        case .selectTmuxWindow,
+             .resizeTmuxPane:
+            .window
+        default:
+            .pane
+        }
     }
 
     /// Called synchronously on authenticated input, before waiting for a
@@ -64,6 +101,7 @@ public actor TmuxCommandExecutor {
             do {
                 let result = try await tmuxService.commitWindowFit(command.paneId, width: spec.width, height: spec.height, expectedWorkspacePane: command.expectedWorkspacePane)
                 await didFit(result.panes)
+                onPaneUserInteraction(command.paneId, command.expectedWorkspacePane, .window)
                 return (.success(for: command.id), result.changed)
             } catch { return (.failure(for: command.id, error: error.localizedDescription), false) }
         }
@@ -152,6 +190,7 @@ public actor TmuxCommandExecutor {
                 if spec.sizeFraction != nil {
                     _ = await tmuxService.refreshPanes()
                 }
+                onPaneUserInteraction(command.paneId, command.expectedWorkspacePane, .pane)
                 return .success(for: command.id, paneId: newPaneId)
 
             case .selectTmuxPane:
@@ -213,6 +252,13 @@ public actor TmuxCommandExecutor {
                 logger.warning("Command should be handled by AppCoordinator, not executor")
             }
 
+            if Self.isUserInteraction(command.command) {
+                onPaneUserInteraction(
+                    command.paneId,
+                    command.expectedWorkspacePane,
+                    Self.interactionScope(for: command.command)
+                )
+            }
             logger.info("Command executed successfully", metadata: ["commandId": "\(command.id)"])
             return .success(for: command.id)
 

@@ -109,5 +109,6 @@ extension AppCoordinator {
             await paneStreamManager.startMonitoring(panes: [moved])
         }
         try sessionTabLayouts.recordMove(from: sourceID, to: room.id, window: identity.windowID, catalogs: roomTabCatalogs)
+        recordRoomUserInteraction(paneID: moved.paneId, sessionName: moved.sessionName, sessionID: room.id)
     }
 }

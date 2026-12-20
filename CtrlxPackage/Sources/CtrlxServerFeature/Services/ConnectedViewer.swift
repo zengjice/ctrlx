@@ -214,6 +214,8 @@ final public class ConnectedViewer: Identifiable {
     /// Called when a command is received from viewer
     var onTerminalLayoutChanged: (@MainActor @Sendable () async -> Void)?
     public var onCommand: (@MainActor @Sendable (CommandMessage) async -> CommandResponseMessage?)?
+    /// Called after a connection-owned file upload finishes successfully.
+    var onFileUploadFinished: (@MainActor @Sendable (String, UUID?) -> Void)?
 
     /// Called when session state is requested by viewer
     public var onSessionStateRequest: (@Sendable () async -> SessionStateMessage)?
@@ -1042,6 +1044,13 @@ final public class ConnectedViewer: Identifiable {
                         if case let .browseFiles(spec) = command.command, case let .upload(operation) = spec.operation {
                             do {
                                 let response = try await uploads.request(operation)
+                                if case .finish = operation {
+                                    let paneID = command.paneId
+                                    let resourceSessionID = spec.resourceSessionID
+                                    Task { @MainActor [weak self] in
+                                        self?.onFileUploadFinished?(paneID, resourceSessionID)
+                                    }
+                                }
                                 return CommandResponseMessage(commandId: command.id, success: true, fileBrowser: response)
                             } catch { return .failure(for: command.id, error: error.localizedDescription) }
                         }

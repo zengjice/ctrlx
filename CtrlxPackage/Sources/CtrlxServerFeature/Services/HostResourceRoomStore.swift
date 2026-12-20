@@ -19,7 +19,10 @@ final class HostResourceRoomStore {
         sessions.filter { !closedIDs.contains($0.id) }
     }
 
-    func update(_ panes: [PaneInfo]) {
+    func update(_ panes: [PaneInfo], interactionAt: (UUID) -> Date? = { _ in nil }) {
+        let existingInteractions = Dictionary(uniqueKeysWithValues: sessions.compactMap { room in
+            room.lastUserInteractionAt.map { (room.id, $0) }
+        })
         var live: [UUID: ResourceRoom] = [:]
         var routes: [UUID: WorkspacePaneIdentity] = [:]
         for pane in panes {
@@ -31,16 +34,24 @@ final class HostResourceRoomStore {
                     noteOnlyIDs.insert(old.sessionID)
                 }
             }
+            let interaction = [interactionAt(id), existingInteractions[id]].compactMap { $0 }.max()
             if live[id]?.directory.hasPrefix("/") != true {
                 live[id] = .init(
                     id: id,
                     name: pane.sessionName,
                     directory: pane.currentPath,
                     orbieHostID: pane.orbieHostID,
-                    isPinned: pane.isPinned ? true : nil
+                    isPinned: pane.isPinned ? true : nil,
+                    lastUserInteractionAt: interaction
                 )
-            } else if pane.isPinned {
-                live[id]?.isPinned = true
+            } else {
+                if pane.isPinned {
+                    live[id]?.isPinned = true
+                }
+                if let interaction {
+                    let existing = live[id]?.lastUserInteractionAt ?? .distantPast
+                    live[id]?.lastUserInteractionAt = max(existing, interaction)
+                }
             }
         }
         paneRoutes = routes
@@ -61,12 +72,36 @@ final class HostResourceRoomStore {
         // Reserve names even while their new session's directory is unavailable.
         // A later tmux session with a reused name cannot inherit human resources.
         for index in retained.indices {
+            if let interaction = interactionAt(retained[index].id) {
+                let existing = retained[index].lastUserInteractionAt ?? .distantPast
+                retained[index].lastUserInteractionAt = max(existing, interaction)
+            }
             if names.contains(retained[index].name) {
                 retained[index].name += " · " + retained[index].id.uuidString.prefix(8)
             }
             names.insert(retained[index].name)
         }
         sessions = (Array(live.values) + retained).sorted { $0.name < $1.name }
+    }
+
+    @discardableResult
+    func setLastUserInteraction(_ date: Date, id: UUID) -> Bool {
+        guard !closedIDs.contains(id), let index = sessions.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        guard date > (sessions[index].lastUserInteractionAt ?? .distantPast) else { return false }
+        sessions[index].lastUserInteractionAt = date
+        return true
+    }
+
+    @discardableResult
+    func setLastUserInteraction(_ date: Date, for sessionName: String) -> Bool {
+        guard let index = sessions.firstIndex(where: { $0.name == sessionName && !closedIDs.contains($0.id) }) else {
+            return false
+        }
+        guard date > (sessions[index].lastUserInteractionAt ?? .distantPast) else { return false }
+        sessions[index].lastUserInteractionAt = date
+        return true
     }
 
     @discardableResult
@@ -93,8 +128,11 @@ final class HostResourceRoomStore {
         prune()
     }
 
-    func restore(_ saved: [ResourceRoom]) {
+    func restore(_ saved: [ResourceRoom], interactionAt: (UUID) -> Date? = { _ in nil }) {
         for var session in saved where !closedIDs.contains(session.id) && !sessions.contains(where: { $0.id == session.id }) {
+            if let interaction = interactionAt(session.id) {
+                session.lastUserInteractionAt = max(session.lastUserInteractionAt ?? .distantPast, interaction)
+            }
             if sessions.contains(where: { $0.name == session.name }) {
                 session.name += " · " + session.id.uuidString.prefix(8)
             }

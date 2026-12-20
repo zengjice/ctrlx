@@ -7,13 +7,22 @@ public struct ResourceRoom: Codable, Sendable, Hashable, Identifiable {
     public var directory: String
     public var orbieHostID: UUID?
     public var isPinned: Bool?
+    public var lastUserInteractionAt: Date?
 
-    public init(id: UUID, name: String, directory: String, orbieHostID: UUID? = nil, isPinned: Bool? = nil) {
+    public init(
+        id: UUID,
+        name: String,
+        directory: String,
+        orbieHostID: UUID? = nil,
+        isPinned: Bool? = nil,
+        lastUserInteractionAt: Date? = nil
+    ) {
         self.id = id
         self.name = name
         self.directory = directory
         self.orbieHostID = orbieHostID
         self.isPinned = isPinned
+        self.lastUserInteractionAt = lastUserInteractionAt
     }
 }
 

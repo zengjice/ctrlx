@@ -802,10 +802,15 @@ struct FileBrowserConnectionTests {
             let viewer = ViewerRelayClient()
             var waiters: [CheckedContinuation<Void, Never>] = []
             var finishedCancelled: [Bool] = []
+            var finishedUploads: [(paneID: String, resourceSessionID: UUID?)] = []
+            let uploadRoomID = UUID()
             let downloadsEnabled = LockIsolated(false)
             defer { for waiter in waiters {
                 waiter.resume()
             } }
+            host.onFileUploadFinished = { paneID, resourceSessionID in
+                finishedUploads.append((paneID, resourceSessionID))
+            }
             host.onSessionStateRequest = {
                 .init(
                     pairId: "",
@@ -918,13 +923,17 @@ struct FileBrowserConnectionTests {
                     Issue.record("Reconnected Host reused an old upload")
                 }
                 let newID = UUID(), content = Data([4, 5, 6])
-                let freshBegin = BrowseFiles(.upload(.begin(id: newID, directory: uploadRoot.path, name: "complete", size: content.count)))
-                #expect(try await viewer.sendCommand(freshBegin, paneId: "").get().success)
-                let freshAppend = BrowseFiles(.upload(.append(id: newID, offset: 0, data: content)))
-                #expect(try await viewer.sendCommand(freshAppend, paneId: "").get().success)
-                let finish = BrowseFiles(.upload(.finish(id: newID, sha256: SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined())))
+                let freshBegin = BrowseFiles(.upload(.begin(id: newID, directory: uploadRoot.path, name: "complete", size: content.count)), resourceSessionID: uploadRoomID)
+                #expect(try await viewer.sendCommand(freshBegin, paneId: "%7").get().success)
+                let freshAppend = BrowseFiles(.upload(.append(id: newID, offset: 0, data: content)), resourceSessionID: uploadRoomID)
+                #expect(try await viewer.sendCommand(freshAppend, paneId: "%7").get().success)
+                #expect(finishedUploads.isEmpty, "Begin and append chunks must not trigger room interaction")
+                let finish = BrowseFiles(.upload(.finish(id: newID, sha256: SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined())), resourceSessionID: uploadRoomID)
                 let savedPath = uploadRoot.appendingPathComponent("complete").path
-                #expect(try await viewer.sendCommand(finish, paneId: "").get().fileBrowser == .uploaded(offset: 3, path: savedPath))
+                #expect(try await viewer.sendCommand(finish, paneId: "%7").get().fileBrowser == .uploaded(offset: 3, path: savedPath))
+                try await waitUntil { finishedUploads.count == 1 }
+                #expect(finishedUploads.first?.paneID == "%7")
+                #expect(finishedUploads.first?.resourceSessionID == uploadRoomID)
                 #expect(try Data(contentsOf: URL(fileURLWithPath: savedPath)) == content)
                 #expect(finishedCancelled.isEmpty, "New work must enter before old I/O finishes")
                 let pending = waiters

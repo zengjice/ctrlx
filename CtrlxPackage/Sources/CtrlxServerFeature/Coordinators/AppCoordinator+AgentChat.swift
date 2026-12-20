@@ -73,11 +73,13 @@ extension AppCoordinator {
         case let .navigate(key):
             guard let selection = request.expectedNavigationSelection else { throw AgentWorkflowError("The navigation source is missing.") }
             try await navigateAgentChat(key, instance: current, target: request.target, selection: selection)
+            recordRoomUserInteraction(paneID: current.paneID, sessionID: current.workspacePane.sessionID)
             return response
         case let .stageAttachments(files):
             response.attachmentPaths = try await performChatStageAttachments(files, expected: current) { [self] in
                 try await agentChatInstance(request.target)
             }
+            recordRoomUserInteraction(paneID: current.paneID, sessionID: current.workspacePane.sessionID)
             return response
         case let .insertCommand(text):
             let terminal = try await inspectWorkflowInput(current)
@@ -111,6 +113,7 @@ extension AppCoordinator {
                     }
                 }
             }
+            recordRoomUserInteraction(paneID: current.paneID, sessionID: current.workspacePane.sessionID)
             return response
         case let .send(id, text):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= AgentChatWire.maximumInputBytes else {
@@ -152,6 +155,9 @@ extension AppCoordinator {
             response.models = try await handleAgentModels(.init(workspacePane: current.workspacePane, runtimeID: runtimeID, selection: selection, expectedSelection: expectedSelection, refresh: refresh), paneID: current.paneID, expectedConversationID: current.conversationID)
         case .snapshot,
              .text: break
+        }
+        if request.operation.isMutation {
+            recordRoomUserInteraction(paneID: current.paneID, sessionID: current.workspacePane.sessionID)
         }
         let query: ChatIndexRequest
         switch request.operation {

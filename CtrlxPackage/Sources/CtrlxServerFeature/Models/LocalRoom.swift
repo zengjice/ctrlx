@@ -35,10 +35,16 @@ public struct LocalRoom: Identifiable, Sendable, Hashable {
         }
     }
 
-    public func sessionActivityAt(paneStates: [String: PaneState]) -> Date? {
-        windows.flatMap(\.panes).compactMap { pane in
-            [pane.sessionActivityAt, paneStates[pane.paneId]?.sessionActivityAt].compactMap { $0 }.max()
+    public func lastUserInteractionAt(paneStates: [String: PaneState]) -> Date? {
+        let paneTimestamp = windows.flatMap(\.panes).compactMap { pane -> Date? in
+            guard
+                let state = paneStates[pane.paneId],
+                state.sessionName == pane.sessionName,
+                pane.workspaceIdentity == nil || state.workspaceIdentity == pane.workspaceIdentity
+            else { return nil }
+            return state.lastUserInteractionAt
         }.max()
+        return [resourceRoom?.lastUserInteractionAt, paneTimestamp].compactMap { $0 }.max()
     }
 
     public var id: String {

@@ -80,8 +80,8 @@ public struct TmuxWindow: Identifiable, Sendable {
         panes.contains { $0.isPinned == true }
     }
 
-    public var sessionActivityAt: Date? {
-        panes.compactMap(\.sessionActivityAt).max()
+    public var lastUserInteractionAt: Date? {
+        panes.compactMap(\.lastUserInteractionAt).max()
     }
 
     /// Groups pane states by window and returns sorted windows

@@ -46,7 +46,7 @@ public struct CrossHostRoomInput<Payload> {
     public let hasActiveWorkflow: Bool
     public let hasWorkflowAttention: Bool
     public let lastAgentActivityAt: Date?
-    public let sessionActivityAt: Date?
+    public let lastUserInteractionAt: Date?
     public let localLastVisitedAt: Date?
     public let searchableTexts: [String]
     public let payload: Payload
@@ -64,7 +64,7 @@ public struct CrossHostRoomInput<Payload> {
         hasActiveWorkflow: Bool,
         hasWorkflowAttention: Bool,
         lastAgentActivityAt: Date?,
-        sessionActivityAt: Date?,
+        lastUserInteractionAt: Date?,
         localLastVisitedAt: Date?,
         searchableTexts: [String],
         payload: Payload
@@ -81,14 +81,14 @@ public struct CrossHostRoomInput<Payload> {
         self.hasActiveWorkflow = hasActiveWorkflow
         self.hasWorkflowAttention = hasWorkflowAttention
         self.lastAgentActivityAt = lastAgentActivityAt
-        self.sessionActivityAt = sessionActivityAt
+        self.lastUserInteractionAt = lastUserInteractionAt
         self.localLastVisitedAt = localLastVisitedAt
         self.searchableTexts = searchableTexts
         self.payload = payload
     }
 
     public var effectiveRecencyTimestamp: Date? {
-        [lastAgentActivityAt, sessionActivityAt, localLastVisitedAt].compactMap { $0 }.max()
+        [lastAgentActivityAt, lastUserInteractionAt, localLastVisitedAt].compactMap { $0 }.max()
     }
 }
 

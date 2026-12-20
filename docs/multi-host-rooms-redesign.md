@@ -5,7 +5,7 @@
 **目标**　解决多 Host、多 Room 场景下（尤其是 iOS 小屏）活跃 Room 被大量休眠 Room 淹没的问题：
 1. 在 `CtrlxCommon` 建立跨 Host 统一活跃度分层与排序模型，**iOS 完整改版 + macOS 侧边栏与 `Cmd+K` 同步联动**；
 2. 保持界面**简洁无顶部筛选胶囊**，首屏直接呈现跨 Host「活跃中」与独立可折叠的「最近活跃」，下方各 Host 默认折叠并保留全部 Host 级能力；
-3. 新增**跨端同步的 Room 置顶（`@ctrlx-pinned`）**与 **tmux `session_activity` 时间戳透传**，让纯终端与 Agent Room 都能准确参与活跃感知，同时严格控制 Relay 流量与老 Host 兼容边界。
+3. 新增**跨端同步的 Room 置顶（`@ctrlx-pinned`）**与 **Host 侧真实用户交互时间（`lastUserInteractionAt`）透传**，让纯终端、纯资源与 Agent Room 都能基于高信噪比信号准确参与活跃感知，彻底避免后台空闲 TUI 重绘或 App 重启污染 `Recent`，同时严格控制 Relay 流量与老 Host 兼容边界。
 
 现行相关参考：[Architecture](architecture.md)、[Services](services-reference.md)、[Room naming migration](room-migration-design.md)、[Workspace recovery](workspace-recovery-design.md)、[Relay communication audit](relay-communication-audit.md)。
 
@@ -31,7 +31,7 @@
 | D1 | 落地范围 | `CtrlxCommon` 抽共享跨 Host 活跃模型；**iOS 完整改版 + macOS 侧边栏（含 `Cmd+K` 切换器）同步支持** |
 | D2 | 「最近活跃」形态 | 作为「活跃中」紧下方的**独立可折叠小节**（`Recent`，30 分钟内有活动或本机刚打开过的 Room，最多 5 条），解决 `markHandled()` 导致刚读完的 Room 瞬间跳走的问题 |
 | D3 | Pin 存储方式 | **跨端同步**：Host 侧以 tmux session 级选项 `@ctrlx-pinned` 持久化（同步覆盖 `ResourceRoom` 与工作现场恢复），经 `SetSessionPinned` 命令读写并由能力位 `supportsSessionPinning` 门控 |
-| D4 | 纯终端活跃时间 | **透传 tmux `#{session_activity}` 时间戳**（60 秒量化分桶 + 防流量放大推送策略），仅参与「最近活跃」与排序，不误判为 `Working` |
+| D4 | 纯终端与跨端最近活跃时间 | **高信噪比真实业务信号（方案 A）**：去除 tmux `#{session_activity}` / `#{window_activity}` 原始输出采集，改为由 Host 记录并持久化 **真实用户交互时间 `lastUserInteractionAt`**（1 秒精度，覆盖终端输入、Chat/审批回复、新建/切换 Room 与资源变更，随 `SessionState` 跨端同步），仅参与「最近活跃」与排序，不误判为 `Working` |
 | D5 | 界面形态 | **简洁的无胶囊版**：不增加顶部横向 Host 筛选胶囊条；采用「跨 Host 活跃中 + 可折叠最近活跃 + 可折叠 Host 目录 + 原生 `.searchable` 搜索 + 顶部统一 `+`」 |
 | D6 | Orbie 系统 Room | 沿用现有定位：各 Host 折叠头右侧保留 `✨` Orbie 入口；`isOrbie` 底层 Room 默认不占「活跃中 / 最近活跃」坑位，**仅当其本身处于 `needsAttention`（等待用户回复/审批）时浮出提醒** |
 
@@ -50,15 +50,15 @@ flowchart LR
     end
 
     subgraph Wire["Wire & Models (CtrlxNetworking)"]
-        PS["PaneState (+ isPinned, sessionActivityAt)"]
-        RM["ResourceRoom (+ isPinned)"]
+        PS["PaneState (+ isPinned, lastUserInteractionAt)"]
+        RM["ResourceRoom (+ isPinned, lastUserInteractionAt)"]
         SM["SessionStateMessage (+ supportsSessionPinning)"]
         CM["SetSessionPinned CommandSpec"]
     end
 
     subgraph Common["Shared Logic (CtrlxCommon)"]
         RS["RoomStore (+ hostsSupportingSessionPinning)"]
-        VT["RoomVisitTracker (localLastVisitedAt)"]
+        VT["RoomVisitHistory (localLastVisitedAt)"]
         CG["CrossHostRoomGrouping / RoomActivityTier"]
     end
 
@@ -67,8 +67,8 @@ flowchart LR
         MAC["macOS MainView Sidebar + RoomSwitcherView"]
     end
 
-    TM -->|"@ctrlx-pinned, session_activity(60s)"| MW
-    RR -->|"isPinned"| AC
+    TM -->|"@ctrlx-pinned"| MW
+    RR -->|"isPinned, lastUserInteractionAt"| AC
     MW --> AC
     MW <--> WR
     AC <--> Wire
@@ -106,40 +106,44 @@ flowchart LR
 4. **Wire 模型与命令**（[RelayMessages](../CtrlxPackage/Sources/CtrlxNetworking/Models/RelayMessages.swift)、[CommandModels](../CtrlxPackage/Sources/CtrlxNetworking/Models/CommandModels.swift)）：
    - `PaneState` 新增：
      - `public var isPinned: Bool?`（仅在置顶时为 `true`，未置顶为 `nil`，不增加普通 pane 体积）；
-     - `public var sessionActivityAt: Date?`（Unix 秒级时间戳，已按 60 秒量化）。
+     - `public var lastUserInteractionAt: Date?`（Unix 秒级时间戳，与 ISO-8601 线精度一致）。
+   - `ResourceRoom` 同步新增 `public var lastUserInteractionAt: Date?`，使纯资源 Room 也能跨端同步最近交互时间。
    - `SessionStateMessage` 新增能力位：
      - `public let supportsSessionPinning: Bool?`（新 Host 返回 `true`，老 Host 缺省为 `nil`）。
    - `CommandModels` 新增 `SetSessionPinned(sessionName: String, pinned: Bool)`（以及 `RemoteCommand.setSessionPinned`），复用 `expectedWorkspacePane` 身份绑定校验；[AppCoordinator](../CtrlxPackage/Sources/CtrlxServerFeature/Coordinators/AppCoordinator.swift) 中按 `setSessionEmoji` 同模式处理并通过 `onSessionMetadataChanged` 广播 `pushSessionStateToAll()`。
    - `RoomStore` 新增 `public private(set) var hostsSupportingSessionPinning: Set<String> = []` 并在接收 `SessionStateMessage` 时维护。
    - `RemoteRoom` / `TmuxWindow` / `LocalRoom` / `RoomSidebarData` 暴露统一计算属性：
      - `isPinned: Bool`（任意 pane 为 `true` 或 `resourceRoom?.isPinned == true`）；
-     - `sessionActivityAt: Date?`（所有 pane 的 `sessionActivityAt` 最大值）。
+     - `lastUserInteractionAt: Date?`（结合 `resourceRoom?.lastUserInteractionAt` 与身份校验后的 pane `lastUserInteractionAt` 最大值）。
 
 5. **CLI 对齐（可选随阶段 1 补齐）**（[RoomCommands](../CtrlxPackage/Sources/CtrlxCLI/Commands/RoomCommands.swift)）：
-   - 本地 JSON-RPC 新增 `session.setPinned`（以及 `ctrlx set-room-pinned` 或 `ctrlx room pin` / `unpin`），并在 `list-rooms --json` 中输出 `pinned` 与 `session_activity`。
+   - 本地 JSON-RPC 新增 `session.setPinned`（以及 `ctrlx set-room-pinned` 或 `ctrlx room pin` / `unpin`），并在 `list-rooms --json` 中输出 `pinned` 与 `last_user_interaction_at`。
 
 6. **老 Host / 老 Viewer 兼容规则**：
-   - **新 Viewer 连老 Host**：`supportsSessionPinning != true` 时，界面**不发送 `SetSessionPinned`**（隐藏或禁用远端 Pin 操作，避免本地/远端双真相源冲突）；`sessionActivityAt == nil` 时自动降级使用 `lastAgentActivityAt` + 本机 `localLastVisitedAt`。
+   - **新 Viewer 连老 Host**：`supportsSessionPinning != true` 时，界面**不发送 `SetSessionPinned`**（隐藏或禁用远端 Pin 操作，避免本地/远端双真相源冲突）；`lastUserInteractionAt == nil` 时自动降级使用 `lastAgentActivityAt` + 本机 `localLastVisitedAt`，同时忽略老版本可能携带的噪声 `sessionActivityAt`。
    - **老 Viewer 连新 Host**：所有新增 Wire 字段均为可选属性，老 Viewer 自动忽略未知 JSON key，零破坏。
 
-### 4.2 tmux `#{session_activity}` 透传与防流量放大策略
+### 4.2 Host 侧真实用户交互时间（`lastUserInteractionAt`）与防流量放大策略
 
-tmux 的 `#{session_activity}` 在任意输出或输入发生时每秒递增。如果按原始秒级变化直接触发 `TmuxService.panes` 差异和 `pushSessionStateToAll()`，会在持续输出（例如构建日志、`tail -f`、Agent 流式输出）期间引起每秒级全量 `SessionStateMessage` 广播，违背 [Relay 通信审计](relay-communication-audit.md) 的带宽与限速约束，并导致 UI 高频抖动。
+最初设计曾考虑透传 tmux 的 `#{session_activity}` / `#{window_activity}`，但在真实环境中验证发现两类严重噪声：
+1. 空闲运行的 TUI（例如 `agy`、`htop`、带时钟状态栏等）会每秒向 PTY 重绘，导致未使用的 Room 的 `#{window_activity}` 永远保持为 `now`，且 60 秒分桶后与真正在用的 Room 时间打平并退化为字母序；
+2. Mac App 重启重连 tmux 时，tmux 会把全部 session 的 `#{session_activity}` 集体刷新为重启时刻，导致长期休眠的 Room 误入 `Recent`。
 
-因此制定三道防护：
+因此改为**高信噪比真实业务信号（方案 A）**，完全移除 tmux 原始活动时间戳采集，改由 `RoomInteractionStore` + `MirrorWindowManager` 维护 `lastUserInteractionAt`：
 
-1. **60 秒向下量化分桶（Quantization）**：
-   - 在 `PaneInfo` 解析 `#{session_activity}` 时，将合法正整数 Unix 时间戳向下取整到分钟边界：`floor(epoch / 60) * 60`（以 `Date(timeIntervalSince1970:)` 存储）。
-   - 对于「30 分钟内最近活跃」与 `2m ago` 这类展示精度，分钟级完全足够，且直接消除 60 倍秒级抖动。
-2. **与结构性 `PaneInfo` 变更解耦**：
-   - `TmuxService.paneListFormat` 末尾追加 `#{session_activity}`。
-   - `PaneInfo.Equatable` / `Hashable` **不把 `sessionActivityAt` 当作结构变更条件**（或将每轮刷新解析出的 `[sessionName: Date]` 单独传入 `MirrorWindowManager.updateSessionActivity(_:)`），从而避免仅因时间桶前进就让 `TmuxService.panes` 重建整套 `LocalTmuxWindow` 树与终端流监控。
-3. **Host → Viewer 广播节流与搭便车（Piggyback）**：
-   - 在 `MirrorWindowManager` 中更新 `PaneState.sessionActivityAt` 时，比较该 session 的旧桶时间 `previous` 与新桶时间 `current`：
-     - **冷启动唤醒（Stale → Fresh）**：当 `previous == nil` 或 `current - previous >= 15 分钟`（说明一个久未活跃的纯终端刚刚有新活动），立即调用一次节流合并广播（全局至少间隔 **30 秒**，复用 `enqueueSessionStateBroadcast`），让 iOS/Mac Viewer 在数秒内感知它进入「最近活跃」；
-     - **持续输出期间（Already Fresh）**：该 session 已经在最近窗口内，更新内存中 `PaneState.sessionActivityAt`，**不单独触发 Relay 推送**，随下一次正常 `SessionStateMessage`（Agent 状态变化、layout/metadata 变更、Viewer 切前台刷新）自然搭便车同步；仅当存在已连接 Viewer 且距离上次因 activity 推送超过 **5 分钟** 时可补发一次低频刷新。
+1. **持久化与身份隔离（`RoomInteractionStore`）**：
+   - 按持久 Room `sessionID: UUID` 存储 1 秒精度时间戳（与线上的 ISO-8601 精度完全一致），避免 60 秒分桶把不同时刻的真实操作抹平打成字母序；
+   - Room 重命名自动保留，关闭重建同名 Room（新 `sessionID`）不会继承旧时间；Mac App 重启后精准恢复历史交互时间，未触碰的 Room 保持静默；
+   - 保留 30 天 / 上限 500 条裁剪，跨 Room 切换立即落盘，同 Room 连续输入至少 5 秒节流落盘。
+2. **仅记录真实用户交互，严格排除噪声**：
+   - **记录来源**：Mac 本地切房/新建 Room/新建窗口/终端编辑输入（键入、粘贴、文件拖入、Note 粘贴、分屏）、远端 Viewer 终端编辑输入（`TmuxCommandExecutor` 非阻塞回调，通过 `AgentWorkflowInputGate.editsInput` 过滤焦点报告 `ESC[I`/`ESC[O` 与滚轮/悬停）、Agent Tab Chat 变更操作、人工审批/问答回复（排除 `automatic == true` 的 yolo 自动审批）、资源标签与 Note 变更、CLI 创建/切换 Room；
+   - **明确排除**：后台 tmux PTY 输出、定期刷新与 App 重启重连、只读轮询（列表/帧拉取/快照查询）、Orbie 系统 Room。
+3. **同房防抖与 Host → Viewer 合并广播节流**：
+   - **同 Room 连续输入冷却（10 秒）**：在同一个 Room 内连续打字时，10 秒内不重复改写 `paneStates`、不触发 SwiftUI 侧栏重绘也不触发广播；一旦切换到另一 Room，立即突破冷却按秒级精度记录，保证先后顺序严格准确；
+   - **广播节流**：切换 Room 或空闲恢复触发立即合并广播（全局最小间隔 **5 秒**，复用 `sessionActivityRevision` + `enqueueSessionStateBroadcast` 防止与单端快照竞态）；同 Room 持续输入最多每 **60 秒** 补发一次低频刷新；
+   - **纯资源 Room 同步**：写入 `paneStates` 后、调度广播前同步更新 `HostResourceRoomStore` 中的 `ResourceRoom.lastUserInteractionAt`。
 4. **语义隔离**：
-   - `sessionActivityAt` **只用于「最近活跃」判断和列表时间排序**，永远不把普通 shell 误标为 `Working` 或 `Waiting`，确保后台 `tail -f` 日志不会污染顶部「活跃中」区块。
+   - `lastUserInteractionAt` **只用于「最近活跃」判断和列表时间排序**，永远不把普通 shell 误标为 `Working` 或 `Waiting`。
 
 ---
 
@@ -170,7 +174,7 @@ tmux 的 `#{session_activity}` 在任意输出或输入发生时每秒递增。�
 | 5 | `.quiet` | 其余休眠/纯终端 Room，或离线 Host 的缓存 Room | 仅在对应 **Host 目录** 中展示 |
 
 其中：
-- `effectiveRecencyTimestamp = max(lastAgentActivityAt, sessionActivityAt, localLastVisitedAt)`（取非空最大值）。
+- `effectiveRecencyTimestamp = max(lastAgentActivityAt, lastUserInteractionAt, localLastVisitedAt)`（取非空最大值）。
 - **Orbie 规则**：当 `room.isOrbie == true` 时：
   - 若 `tier == .needsAttention`：进入 **活跃中（Active）**，确保 Orbie 提问/审批不会被漏掉；
   - 其他状态：不进入 `Active` / `Recent`，继续通过 Host 头部的 `✨` 入口或展开 Host 后列表底部的 Orbie 项访问。
@@ -285,7 +289,7 @@ tmux 的 `#{session_activity}` 在任意输出或输入发生时每秒递增。�
 6. **单 Host 降级简化（`pairedHosts.count <= 1`）**：
    - 不强制把唯一一台 Host 折叠进 `HOSTS` 折叠行：上方正常展示 `ACTIVE` / `RECENT`（有内容时），下方直接展开该唯一 Host 的区块（保留其 Host Header、`✨`、`+`、Worktree 与 Usage），避免单机用户多点一次展开。
 7. **`Grouped by Host` 经典模式**：
-   - 用户通过 `⋯` 菜单切回后，按 Host 分区直接展开展示，但仍保留本次新增的：Host 可折叠、跨 Host 搜索、顶栏 `+`、跨端 Pin 与 `session_activity` 排序。
+   - 用户通过 `⋯` 菜单切回后，按 Host 分区直接展开展示，但仍保留本次新增的：Host 可折叠、跨 Host 搜索、顶栏 `+`、跨端 Pin 与 `lastUserInteractionAt` 排序。
 
 ---
 
@@ -318,7 +322,7 @@ tmux 的 `#{session_activity}` 在任意输出或输入发生时每秒递增。�
   - 列表项默认按 `CrossHostRoomsLayout` 顺序排列（`needsAttention` → `working` → `pinned` → `recent` → `quiet`），空查询时直接把跨 Host 活跃 Room 置顶；
   - 每行左侧展示 `RoomStatusIndicator`（或终端图标）与 `pin.fill` 标记，一眼识别当前正在等待或运行中的 Room。
 - **`MenuBarExtraView`**：
-  - 保持现有顶部 `Needs attention` + `All Rooms` 结构，通过 `RoomSortData` 自动继承 `isPinned` 与 `sessionActivityAt` 的统一排序逻辑，不在菜单栏增加额外复杂度。
+  - 保持现有顶部 `Needs attention` + `All Rooms` 结构，通过 `RoomSortData` 自动继承 `isPinned` 与 `lastUserInteractionAt` 的统一排序逻辑，不在菜单栏增加额外复杂度。
 
 ---
 
@@ -329,10 +333,10 @@ tmux 的 `#{session_activity}` 在任意输出或输入发生时每秒递增。�
 | 多 Host 同名 Room（如两台 Mac 都有 `ctrlx`） | 跨 Host `Active` / `Recent` / 搜索结果均以 `(hostKey, sessionName)` 为 ID，行内清晰标出各自 Host 名（重名 Host 附 `@username`），点击路由、Pin、Rename 均严格作用于目标 Host |
 | 查看 `doneWorking` Room 后返回 | `markHandled()` 使其转为 `idle`，但因 `localLastVisitedAt` 与 `lastAgentActivityAt` 均在 30 分钟内，该 Room 平滑落入 `RECENT` 首条，不会突然消失 |
 | 某台 Host 突然断网/离线 | 其 Room 立即退出顶部 `ACTIVE` / `RECENT`，在 `HOSTS` 列表显示红色/黄色状态点与 `Offline`；重连并收到新快照后自动恢复 |
-| 后台纯终端持续输出 `tail -f` | `sessionActivityAt` 按 60 秒分桶且仅进入 `RECENT`（上限 5 条、可折叠），不会挤进 `ACTIVE`，也不会每秒触发 Relay 全量广播 |
-| Room 重命名 | `@ctrlx-pinned` 附着在 tmux session 上自动跟随；`RoomVisitTracker` 在重命名成功后迁移 `(hostKey, oldName) → (hostKey, newName)` |
-| 仅有独立资源标签、无 tmux pane 的 Room | Pin 持久化在 `ResourceRoom.isPinned`（`HostResourceRoomStore`）；参与 `ACTIVE`（置顶）与 `RECENT`（本机访问）展示 |
-| 连接旧版本 Host | `supportsSessionPinning` 缺失 → 隐藏/禁用远端 Pin，永不发送未知命令；`sessionActivityAt` 缺失 → 回退到 `lastAgentActivityAt` + `localLastVisitedAt` |
+| 后台纯终端或空闲 TUI 持续输出（如 `agy` 重绘、`tail -f`） | 不采集 tmux 原始 `window_activity` / `session_activity`，后台输出既不会挤进 `ACTIVE` 也不会污染 `RECENT`，且零 Relay 广播 |
+| Room 重命名 | `@ctrlx-pinned` 附着在 tmux session 上自动跟随；`RoomInteractionStore` 按持久 `sessionID` 存储自动跟随；`RoomVisitHistory` 在重命名成功后迁移 `(hostKey, oldName) → (hostKey, newName)` |
+| 仅有独立资源标签、无 tmux pane 的 Room | Pin 与交互时间持久化在 `ResourceRoom.isPinned` / `ResourceRoom.lastUserInteractionAt`（`HostResourceRoomStore` + `RoomInteractionStore`）；参与 `ACTIVE`（置顶）与 `RECENT` 跨端展示 |
+| 连接旧版本 Host | `supportsSessionPinning` 缺失 → 隐藏/禁用远端 Pin，永不发送未知命令；`lastUserInteractionAt` 缺失 → 回退到 `lastAgentActivityAt` + `localLastVisitedAt`，并自动忽略老版本可能发送的噪声 `sessionActivityAt` |
 | 单 Host 用户 | iOS 不额外折叠唯一 Host；macOS 默认保持展开，不引入多余操作层级 |
 | `RECENT` 30 分钟过期刷新 | 仅在 Rooms 视图可见且 `recentRooms` 非空时启用 60 秒低频刷新，后台零唤醒 |
 

@@ -56,6 +56,9 @@ struct TerminalContainerView: NSViewRepresentable {
     /// Fires whenever this terminal becomes the window's first responder.
     /// Used to mirror focus back to tmux so external clients see the same active pane.
     var onFocus: (@MainActor () -> Void)?
+    /// Fires after real user input (keystrokes, clicks, paste, file drop) is delivered
+    /// to tmux, excluding focus/scroll-only sequences.
+    var onUserInteraction: (@MainActor (String, WorkspacePaneIdentity?) -> Void)?
 
     @Environment(AppSettings.self) private var settings
     @Environment(TmuxService.self) private var tmuxService
@@ -97,7 +100,8 @@ struct TerminalContainerView: NSViewRepresentable {
             paneStreamManager: paneStreamManager,
             settings: settings,
             onStateChange: onStateChange,
-            onTitleChange: onTitleChange
+            onTitleChange: onTitleChange,
+            onUserInteraction: onUserInteraction
         )
 
         // URL-click handler is set on every layout pass so it picks up fresh
@@ -141,6 +145,7 @@ struct TerminalContainerView: NSViewRepresentable {
         // added or removed, so the target (e.g., "session:0.1") can change.
         // The coordinator must track the current target for key routing.
         coordinator.updatePaneState(paneState)
+        coordinator.onUserInteraction = onUserInteraction
 
         // Update settings if changed
         coordinator.updateSettings(settings)
@@ -208,6 +213,7 @@ struct TerminalContainerView: NSViewRepresentable {
 
         private var onStateChange: TerminalStateChangeHandler?
         private var onTitleChange: TerminalTitleChangeHandler?
+        var onUserInteraction: (@MainActor (String, WorkspacePaneIdentity?) -> Void)?
 
         /// Track initial scroll state
         private var hasScrolledInitial = false
@@ -254,6 +260,7 @@ struct TerminalContainerView: NSViewRepresentable {
                         batch.keys,
                         paneId: paneState.paneId,
                         target: paneState.target,
+                        expectedWorkspacePane: paneState.workspaceIdentity,
                         metricsToken: token
                     )
                 }
@@ -297,7 +304,8 @@ struct TerminalContainerView: NSViewRepresentable {
             paneStreamManager: PaneStreamManager,
             settings: AppSettings,
             onStateChange: TerminalStateChangeHandler?,
-            onTitleChange: TerminalTitleChangeHandler?
+            onTitleChange: TerminalTitleChangeHandler?,
+            onUserInteraction: (@MainActor (String, WorkspacePaneIdentity?) -> Void)? = nil
         ) {
             self.paneState = paneState
             terminalView.scrollingAgentID = paneState.agentSession?.pluginID
@@ -306,6 +314,7 @@ struct TerminalContainerView: NSViewRepresentable {
             self.tmuxService = tmuxService
             self.onStateChange = onStateChange
             self.onTitleChange = onTitleChange
+            self.onUserInteraction = onUserInteraction
             quickActionEndpoint = TerminalQuickActionEndpoint(
                 hostID: nil, paneID: paneState.paneId,
                 isVisible: { [weak self] in
@@ -398,7 +407,11 @@ struct TerminalContainerView: NSViewRepresentable {
                     self.transportMetrics.recordLocalInput(token, stage: .sendStarted)
                     await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
                         await self.sendRawBytesToTmux(
-                            data, paneId: paneState.paneId, target: paneState.target, metricsToken: token
+                            data,
+                            paneId: paneState.paneId,
+                            target: paneState.target,
+                            expectedWorkspacePane: paneState.workspaceIdentity,
+                            metricsToken: token
                         )
                     }
                 }
@@ -414,7 +427,12 @@ struct TerminalContainerView: NSViewRepresentable {
                 let receivedAt = ContinuousClock.now
                 Task {
                     await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
-                        await self.handleLocalFileDrop(urls: urls, target: paneState.target)
+                        await self.handleLocalFileDrop(
+                            urls: urls,
+                            paneId: paneState.paneId,
+                            target: paneState.target,
+                            expectedWorkspacePane: paneState.workspaceIdentity
+                        )
                     }
                 }
             }
@@ -439,6 +457,7 @@ struct TerminalContainerView: NSViewRepresentable {
                                 try await tmux.loadAndPasteBuffer(target: pane.paneId, content: part, bufferName: "ctrlx-note-\(UUID())", preserveLineFeeds: true, expectedWorkspacePane: pane.workspaceIdentity)
                             }
                         }
+                        self.onUserInteraction?(pane.paneId, pane.workspaceIdentity)
                     } catch is CancellationError {
                         return
                     } catch { self.terminalView.presentError(error) }
@@ -471,6 +490,7 @@ struct TerminalContainerView: NSViewRepresentable {
             _ keys: [TmuxKey],
             paneId: String,
             target: String,
+            expectedWorkspacePane: WorkspacePaneIdentity?,
             metricsToken: TerminalTransportMetrics.LocalInputToken
         ) async {
             guard let tmuxService else {
@@ -497,6 +517,7 @@ struct TerminalContainerView: NSViewRepresentable {
                 }
                 transportMetrics.recordLocalInput(metricsToken, stage: .tmuxAcknowledged)
                 consecutiveKeyFailures = 0
+                onUserInteraction?(paneId, expectedWorkspacePane)
             } catch is AgentRestartError {
                 // Exit started after the callback. The transport is still healthy.
                 transportMetrics.discardLocalInput(metricsToken)
@@ -515,6 +536,7 @@ struct TerminalContainerView: NSViewRepresentable {
             _ data: Data,
             paneId: String,
             target: String,
+            expectedWorkspacePane: WorkspacePaneIdentity?,
             metricsToken: TerminalTransportMetrics.LocalInputToken
         ) async {
             guard let tmuxService else {
@@ -542,6 +564,9 @@ struct TerminalContainerView: NSViewRepresentable {
                 }
                 transportMetrics.recordLocalInput(metricsToken, stage: .tmuxAcknowledged)
                 consecutiveKeyFailures = 0
+                if AgentWorkflowInputGate.editsInput(data) {
+                    onUserInteraction?(paneId, expectedWorkspacePane)
+                }
             } catch is AgentRestartError {
                 transportMetrics.discardLocalInput(metricsToken)
             } catch {
@@ -555,7 +580,12 @@ struct TerminalContainerView: NSViewRepresentable {
             }
         }
 
-        private func handleLocalFileDrop(urls: [URL], target: String) async {
+        private func handleLocalFileDrop(
+            urls: [URL],
+            paneId: String,
+            target: String,
+            expectedWorkspacePane: WorkspacePaneIdentity?
+        ) async {
             guard
                 let tmuxService,
                 let content = DroppedPathFormatter.format(urls: urls)
@@ -573,6 +603,7 @@ struct TerminalContainerView: NSViewRepresentable {
                     content: content,
                     bufferName: "ctrlx-drop-\(UUID().uuidString.prefix(8))"
                 )
+                onUserInteraction?(paneId, expectedWorkspacePane)
             } catch {
                 print("Failed to paste dropped files into tmux: \(error)")
             }

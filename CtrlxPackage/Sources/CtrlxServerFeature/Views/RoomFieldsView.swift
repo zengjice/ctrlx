@@ -137,14 +137,14 @@ extension RoomSortData {
             gitBranch: metadata.gitBranch
         )
 
-        // Recency = the latest persisted task event or quantized tmux session activity.
+        // Recency = the latest persisted task event or Host-side user interaction.
         // Not `.lazy`: max() consumes every element anyway, and a lazy chain
         // would escape the non-escaping `lastActivity` closure.
         let latestAgentActivity = session.windows
             .flatMap(\.panes)
             .compactMap { lastActivity($0.paneId) }
             .max()
-        let latestActivity = [latestAgentActivity, session.sessionActivityAt(paneStates: paneStates)]
+        let latestActivity = [latestAgentActivity, session.lastUserInteractionAt(paneStates: paneStates)]
             .compactMap { $0 }
             .max()
 
