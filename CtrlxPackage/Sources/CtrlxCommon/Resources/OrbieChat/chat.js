@@ -915,6 +915,8 @@
           row.reply.append(row.author, row.body, row.issue);
           row.status.append(row.statusActions);
           element.append(row.user, row.status, row.reply, row.activity, row.actions, row.recovery, row.delegations);
+          row.suggestion = node("div", "bot-suggestion");
+          element.append(row.suggestion);
           row.delegations.setAttribute("aria-live", "polite");
           row.recovery.setAttribute("role", "status");
           row.recovery.setAttribute("aria-live", "polite");
@@ -1031,11 +1033,15 @@
         row.issue.textContent = model.pending ? '' : model.issue || (!model.answer ? 'Stopped waiting. Check the Agent tab for work still in progress.' : '');
         if (!previous || JSON.stringify(previous.actions) !== JSON.stringify(model.actions) || previous.pending !== model.pending || !!previous.answer !== !!model.answer) {
           row.actions.replaceChildren();
+          row.suggestion.replaceChildren();
           row.statusActions.replaceChildren();
           const options = menu('Reply options');
           for (const action of model.actions) {
             const invoke = () => send({ kind: 'action', messageID: model.id, target: action.id });
-            if (action.id === 'stop' && model.pending) row.statusActions.append(iconButton(action.title, 'stop', invoke));
+            if (action.id === 'preview-bot') {
+              row.suggestion.append(node('strong', '', 'Save “' + action.title + '” as an Orbiter?'), button('Review & Create', invoke));
+            } else if (action.id === 'dismiss-bot') row.suggestion.append(button(action.title, invoke));
+            else if (action.id === 'stop' && model.pending) row.statusActions.append(iconButton(action.title, 'stop', invoke));
             else if (action.id === 'copy' && !waiting) row.actions.append(iconButton(action.title, 'copy', invoke));
             else options.items.append(button(action.title, invoke));
           }

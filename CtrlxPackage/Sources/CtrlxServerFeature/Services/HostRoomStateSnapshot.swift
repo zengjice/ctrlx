@@ -14,7 +14,7 @@
             }
             for record in orbiters {
                 if let agentID = record.agentID, !targets.contains(where: { $0.agentID == agentID }) {
-                    targets.append(.init(agentID: agentID, conversationID: record.id))
+                    targets.append(.init(agentID: agentID, conversationID: record.vocabularyBotID.map { OrbiterBot(id: $0).conversationID } ?? record.id))
                 }
             }
             return targets

@@ -27,8 +27,13 @@ struct RoomNavigation: Hashable, Sendable {
         )
     }
 
-    static func notification(agentID: AgentID?, hostID: String, catalog: ViewerWorkspaceCatalog?) -> Self? {
-        guard let agentID, let catalog else { return nil }
+    static func notification(agentID: AgentID?, hostID: String, catalog: ViewerWorkspaceCatalog?, orbiter: OrbiterNotificationTarget? = nil) -> Self? {
+        guard let catalog else { return nil }
+        if let orbiter {
+            guard let conversation = catalog.orbieConversation(orbiter: orbiter, pairID: hostID) else { return nil }
+            return .init(sessionName: "", hostId: hostID, orbieConversationID: conversation)
+        }
+        guard let agentID else { return nil }
         if let conversation = catalog.orbieConversation(agentID: agentID, pairID: hostID) {
             return .init(sessionName: "", hostId: hostID, orbieConversationID: conversation)
         }

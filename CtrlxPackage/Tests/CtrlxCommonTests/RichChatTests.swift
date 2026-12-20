@@ -88,6 +88,34 @@
         }
 
         @Test
+        func orbiterProposalStaysInlineAndRequiresAnExplicitAction() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer(), id = UUID()
+            var actions: [(UUID, String)] = []
+            renderer.onAction = { actions.append(($0, $1)) }
+            let manual = RichChatMessage.Action(id: "save-bot", title: "Save as Orbiter…")
+            let proposal = RichChatMessage.Action(id: "preview-bot", title: "<b>Watcher</b>")
+            let dismiss = RichChatMessage.Action(id: "dismiss-bot", title: "Not now")
+            renderer.update(messages: [.init(id: id, text: "Track", answer: "Verified report", actions: [manual, proposal, dismiss])], title: "Orbie", dark: false)
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer { renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelectorAll('.bot-suggestion button').length === 2")
+            #expect(actions.isEmpty)
+            #expect(try await bool(web, "document.querySelector('.bot-suggestion b') === null && document.querySelector('.bot-suggestion').textContent.includes('<b>Watcher</b>')"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.bot-suggestion button:last-child').click();true")
+            let deadline = ContinuousClock.now + .seconds(2)
+            while actions.isEmpty, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(actions.count == 1 && actions.first?.0 == id && actions.first?.1 == "dismiss-bot")
+            renderer.update(messages: [.init(id: id, text: "Track", answer: "Verified report", actions: [manual])], title: "Orbie", dark: false)
+            try await wait(web, "document.querySelector('.bot-suggestion button') === null && document.body.textContent.includes('Verified report') && document.body.textContent.includes('Save as Orbiter')")
+        }
+
+        @Test
         func truncatedSkillLoadsCompleteTextAndKeepsExpansion() async throws {
             _ = NSApplication.shared
             let renderer = RichChatRenderer(), id = UUID()

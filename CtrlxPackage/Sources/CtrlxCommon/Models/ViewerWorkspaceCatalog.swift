@@ -15,6 +15,7 @@ public struct ViewerWorkspaceCatalog: Equatable, Sendable {
     public let scope: WorkspaceIdentityScope
     public let routes: [UUID: Route]
     public let resourceRooms: [ResourceRoom]
+    private let supportsOrbieChat: Bool
     private let orbieChatTargets: [OrbieChatTarget]
 
     public init?(state: SessionStateMessage) {
@@ -48,7 +49,8 @@ public struct ViewerWorkspaceCatalog: Equatable, Sendable {
         self.pairID = state.pairId
         self.scope = scope
         self.routes = routes
-        self.orbieChatTargets = state.orbieChatVersion == OrbieChatWire.version ? state.orbieChatTargets ?? [] : []
+        self.supportsOrbieChat = state.orbieChatVersion == OrbieChatWire.version
+        self.orbieChatTargets = state.orbieChatTargets ?? []
     }
 
     public func reference(paneID: String) -> ViewerWorkspaceReference? {
@@ -100,11 +102,18 @@ public struct ViewerWorkspaceCatalog: Equatable, Sendable {
         return .found(route)
     }
 
+    public func orbieConversation(orbiter: OrbiterNotificationTarget, pairID: String) -> String? {
+        guard supportsOrbieChat, pairID == self.pairID, orbiter.hostID == scope.hostID else { return nil }
+        return orbiter.conversationID
+    }
+
     public func orbieConversation(agentID: AgentID, pairID: String) -> String? {
         guard
-            pairID == self.pairID, agentID.hostID == scope.hostID,
+            supportsOrbieChat, pairID == self.pairID, agentID.hostID == scope.hostID,
             let target = agentID.resolve(in: orbieChatTargets, identity: { $0.agentID }).value,
-            target.conversationID == OrbieChatWire.mainConversation || target.conversationID == "\(agentID.hostID.uuidString)/\(agentID.paneID.uuidString)" else { return nil }
+            target.conversationID == OrbieChatWire.mainConversation ||
+            (target.conversationID.hasPrefix("bot/") && UUID(uuidString: String(target.conversationID.dropFirst(4))) != nil) ||
+            target.conversationID == "\(agentID.hostID.uuidString)/\(agentID.paneID.uuidString)" else { return nil }
         return target.conversationID
     }
 }

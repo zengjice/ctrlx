@@ -134,6 +134,11 @@ class NotificationService: UNNotificationServiceExtension {
                 }
                 content.threadIdentifier = NotificationDelivery.threadIdentifier(workflow)
             }
+            if let target = notificationContent.orbiter {
+                for (key, value) in target.userInfo {
+                    content.userInfo[key] = value
+                }
+            }
             if let agentID = notificationContent.agentID {
                 for (key, value) in agentID.notificationUserInfo {
                     content.userInfo[key] = value

@@ -11,6 +11,8 @@ struct OrbieDelegation: Codable, Equatable, Sendable {
     let fingerprint: Data
     let notify: Bool
     let summarize: Bool
+    var launchToken: UUID?
+    var botID: String?
     var target: AgentID?
     var targetRuntimeID: String?
     var targetConversationID: String?
@@ -76,7 +78,8 @@ extension AgentMessageStore {
             target == "\(child.agentID.hostID)/\(child.agentID.paneID)",
             let link = try message(parentID)?.delegations?.first(where: { $0.messageID == id }),
             link.target == child.agentID, link.targetRuntimeID == child.instance.processRuntimeID,
-            link.targetConversationID == child.instance.conversationID else {
+            link.targetConversationID == child.instance.conversationID ||
+            (link.targetConversationID == "" && child.nativeEvent != nil && !child.instance.conversationID.isEmpty) else {
             throw AgentWorkflowError("This message does not belong to the selected Agent and Orbie request.")
         }
         return child
@@ -135,7 +138,7 @@ extension AgentMessageStore {
 
     func delegationReports(_ parent: AgentMessage) throws -> [OrbieDelegationReport] {
         try (parent.delegations ?? []).map { link in
-            let destination = link.target.map { "\($0.hostID.uuidString)/\($0.paneID.uuidString)" }
+            let destination = link.botID ?? link.target.map { "\($0.hostID.uuidString)/\($0.paneID.uuidString)" }
             func report(_ text: String, finished: Bool = false, attention: Bool = false) -> OrbieDelegationReport {
                 .init(messageID: link.messageID, destination: destination, text: text, finished: finished, attention: attention)
             }
@@ -215,13 +218,13 @@ extension OrbieManagementService {
         let digest = try Data(SHA256.hash(data: encoder.encode(p)))
         let store = interaction.store
         let link = try await store.reserveDelegation(parentID: parentID, caller: caller, request: .init(
-            requestID: requestID, messageID: UUID(), fingerprint: digest, notify: p["notify"]?.boolValue ?? false, summarize: p["summarize"]?.boolValue ?? true
+            requestID: requestID, messageID: UUID(), fingerprint: digest, notify: p["notify"]?.boolValue ?? false, summarize: p["summarize"]?.boolValue ?? true, botID: p["id"]?.stringValue?.hasPrefix("bot/") == true ? p["id"]?.stringValue : nil
         ))
         func response(_ saved: AgentMessage) throws -> [String: JSONValue] {
             try [
                 "requestID": .string(requestID.uuidString),
                 "messageID": .string(saved.id.uuidString),
-                "id": .string("\(saved.agentID.hostID.uuidString)/\(saved.agentID.paneID.uuidString)"),
+                "id": .string(link.botID ?? "\(saved.agentID.hostID.uuidString)/\(saved.agentID.paneID.uuidString)"),
                 "message": OrbieAPIParameters.encode(OrbieMessageSummary(saved)),
             ]
         }
@@ -233,33 +236,51 @@ extension OrbieManagementService {
         }
         do {
             let id: String
+            var preparedBot: AgentWorkflowInstance?
             if existing {
                 id = try OrbieAPIParameters.string(p, "id")
                 await orbiters.refresh()
+                if id.hasPrefix("bot/") {
+                    guard
+                        let bot = orbiters.record(forChatID: id)?.bot, bot.directory == directory,
+                        bot.kind != .vocabulary else {
+                        throw AgentWorkflowError("Refresh the Bot and its workspace. Use vocabulary collect for the preset.")
+                    }
+                    if p["conversationID"] == nil, p["runtimeID"] == nil {
+                        guard p["sourceMessageID"] == nil else { throw AgentWorkflowError("Provide the verified conversation and runtime to continue a specific message.") }
+                        preparedBot = try await orbiters.prepareBot(id, revision: bot.revision)
+                    }
+                }
             } else {
                 let draft = try OrbiterDraft(id: requestID, title: OrbieAPIParameters.string(p, "title"), goal: text, directory: directory)
-                guard !orbiters.agents.contains(where: { $0.creation?.id == requestID && $0.creation?.delegatedMessageID != link.messageID }) else {
-                    throw AgentWorkflowError("This creation belongs to a different request.")
-                }
+                try draft.validate()
                 let pluginID = try OrbieAPIParameters.string(p, "pluginID")
-                id = try await orbiters.create(
-                    pluginID: pluginID,
-                    providerID: p["providerID"]?.stringValue,
-                    configuration: draft,
-                    reuseCreation: true,
-                    delegatedMessageID: link.messageID
-                )
+                // The parent owns a one-off launch token. Never register a Bot or
+                // repeat a launch whose reply may have been lost.
+                let token = link.launchToken ?? UUID()
+                let pane: WorkspacePaneIdentity
+                do {
+                    pane = try await orbiters.projectPane(
+                        token: token, resume: link.launchToken != nil, draft: draft, pluginID: pluginID, providerID: p["providerID"]?.stringValue
+                    ) {
+                        try await store.changeLink(parentID: parentID, messageID: link.messageID) { $0.launchToken = token }
+                    }
+                } catch let error as OrbieSessionPlacement.NotStarted {
+                    try await store.changeLink(parentID: parentID, messageID: link.messageID) { $0.launchToken = nil }
+                    throw error
+                }
+                id = "\(caller.hostID)/\(pane.paneID)"
                 let deadline = ContinuousClock.now.advanced(by: .seconds(30))
                 while ContinuousClock.now < deadline {
-                    if let agent = orbiters.record(forChatID: id), let current = orbiters.currentInstance(agent) {
-                        guard current.pluginID == pluginID else { throw AgentWorkflowError("The new Orbiter's engine changed.") }
+                    await orbiters.refresh()
+                    if let current = orbiters.instances.first(where: { $0.agentID.paneID == pane.paneID && $0.hostID == caller.hostID }) {
+                        guard current.pluginID == pluginID else { throw AgentWorkflowError("The new Agent's engine changed.") }
                         try await store.bindDelegation(parentID: parentID, messageID: link.messageID, caller: caller, target: current)
                         if ![.unavailable, .busy].contains(current.readiness) || current.capabilityIssue != nil {
                             break
                         }
                     }
                     try await Task.sleep(for: .milliseconds(500))
-                    await orbiters.refresh()
                 }
             }
             let record = orbiters.record(forChatID: id)
@@ -276,7 +297,11 @@ extension OrbieManagementService {
                 throw AgentWorkflowError("The target is not ready or its directory changed. Check the original request.")
             }
             if existing {
-                try expected(p, current)
+                if let preparedBot {
+                    guard preparedBot.matchesBinding(current) else { throw AgentWorkflowError("The Bot changed before dispatch.") }
+                } else {
+                    try expected(p, current)
+                }
                 if p["sourceMessageID"] != nil {
                     let sourceID = try OrbieAPIParameters.uuid(p, "sourceMessageID")
                     guard
@@ -285,11 +310,8 @@ extension OrbieManagementService {
                         throw AgentWorkflowError("The source conversation or project changed. Restore it or clarify the target.")
                     }
                 }
-            } else {
-                guard
-                    let record,
-                    record.creation?.pluginID == current.pluginID, record.creation?.delegatedMessageID == link.messageID, record.messageIDs.isEmpty,
-                    orbiters.drafts[record.id] == text else { throw AgentWorkflowError("The new Orbiter or its first draft changed.") }
+            } else if record != nil || current.pluginID != p["pluginID"]?.stringValue {
+                throw AgentWorkflowError("The new Agent changed. Nothing was sent.")
             }
             try await store.bindDelegation(parentID: parentID, messageID: link.messageID, caller: caller, target: current)
             let interaction = interaction
@@ -299,9 +321,9 @@ extension OrbieManagementService {
                 _ = try await store.checkParent(parentID, caller: caller)
             }
             if let record {
-                try await orbiters.send(record.id, text: text, messageID: link.messageID, expected: current, consumesDraft: !existing, delegationParent: parentID, validate: validate)
+                try await orbiters.send(record.id, text: text, messageID: link.messageID, expected: current, consumesDraft: false, delegationParent: parentID, botRevision: record.bot?.revision, validate: validate)
             } else {
-                try await orbiters.sendToProjectAgent(current, text: text, messageID: link.messageID, parentID: parentID, validate: validate)
+                try await orbiters.sendToProjectAgent(current, text: text, messageID: link.messageID, parentID: parentID, newlyCreated: !existing, validate: validate)
             }
             guard let saved = try await store.message(link.messageID) else { throw AgentWorkflowError("Check the original delivery before retrying.") }
             return try response(saved)

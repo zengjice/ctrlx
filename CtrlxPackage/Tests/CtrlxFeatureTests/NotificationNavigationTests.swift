@@ -33,6 +33,20 @@ struct NotificationNavigationTests {
         #expect(RoomNavigation.notification(agentID: agent, hostID: "office", catalog: closed)?.orbieConversationID == conversation)
     }
 
+    @Test
+    func botStartupNotificationRequiresTheOriginalHostButNoTab() throws {
+        let (agent, ordinary) = try fixture()
+        let target = OrbiterNotificationTarget(hostID: agent.hostID, botID: UUID())
+        let catalog = try #require(ViewerWorkspaceCatalog(state: .init(
+            pairId: "office", paneStates: [:], orbieChatVersion: OrbieChatWire.version, workspaceIdentity: ordinary.scope
+        )))
+        let destination = RoomNavigation.notification(agentID: nil, hostID: "office", catalog: catalog, orbiter: target)
+        #expect(destination?.orbieConversationID == target.conversationID)
+        #expect(RoomNavigation.notification(agentID: nil, hostID: "home", catalog: catalog, orbiter: target) == nil)
+        #expect(RoomNavigation.notification(agentID: nil, hostID: "office", catalog: catalog, orbiter: .init(hostID: UUID(), botID: target.botID)) == nil)
+        #expect(RoomNavigation.notification(agentID: nil, hostID: "office", catalog: ordinary, orbiter: target) == nil)
+    }
+
     private func fixture(paneID: String = "%2", pairID: String = "office", session: String = "work", agentID: AgentID = .init(hostID: UUID(), paneID: UUID())) throws -> (AgentID, ViewerWorkspaceCatalog) {
         var pane = PaneState(paneId: paneID, sessionName: session)
         pane.tmuxWindowId = "@2"

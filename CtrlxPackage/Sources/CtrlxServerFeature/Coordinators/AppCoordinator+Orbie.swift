@@ -57,7 +57,7 @@ extension AppCoordinator {
     func consolidateOrbieTabs(additional: [AgentID] = []) async throws {
         guard let placement = orbieSessionPlacement else { return }
         let main = orbie?.record?.target.map { [$0.agentID] } ?? []
-        let agents = main + (orbiters?.agents.compactMap(\.agentID) ?? []) + additional
+        let agents = main + (orbiters?.agents.filter { $0.bot != nil || $0.vocabularyBotID != nil }.compactMap(\.agentID) ?? []) + additional
         guard !agents.isEmpty else { return }
         try await placement.consolidate(agents, anchor: orbieSessionAnchor)
         await publishOrbiePanes()

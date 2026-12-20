@@ -44,11 +44,11 @@ public struct OrbieChatEndpoint {
 
     public func request(
         _ operation: ManageOrbieChat.Operation, hostID: UUID? = nil,
-        creationID: UUID? = nil, instance: AgentWorkflowInstance? = nil
+        creationID: UUID? = nil, instance: AgentWorkflowInstance? = nil, botRevision: Int? = nil
     ) async throws -> OrbieChatResponse {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Your draft is kept on this device.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to use Orbie on this device.") }
-        let request = ManageOrbieChat(operation, expectedHostID: hostID, expectedCreationID: creationID, expectedInstance: instance)
+        let request = ManageOrbieChat(operation, expectedHostID: hostID, expectedCreationID: creationID, expectedInstance: instance, expectedBotRevision: botRevision)
         guard try JSONEncoder().encode(request).count <= request.maximumEncodedBytes else {
             throw AgentWorkflowError("The Orbie request is too large.")
         }
@@ -59,6 +59,24 @@ public struct OrbieChatEndpoint {
             throw AgentWorkflowError("The Host or Orbie protocol changed. Reload before continuing.")
         }
         return response
+    }
+
+    public func prepareToSend(_ snapshot: OrbieChatSnapshot) async throws -> OrbieChatSnapshot {
+        guard snapshot.botVersion == 1, let revision = snapshot.botRevision else { throw AgentWorkflowError("Update the Host Mac to start this Orbiter.") }
+        let response = try await request(.prepareBot(id: snapshot.conversationID, revision: revision), hostID: snapshot.hostID)
+        guard
+            let ready = response.snapshot, ready.conversationID == snapshot.conversationID, ready.botRevision == revision,
+            ready.instance != nil, ready.availability == nil else { throw AgentWorkflowError("Check this Orbiter before sending. Your draft is kept.") }
+        return ready
+    }
+
+    public static func delegatedAgent(_ action: String, hostID: UUID) -> AgentID? {
+        guard action.hasPrefix("executor:") else { return nil }
+        let parts = action.dropFirst("executor:".count).split(separator: "/", omittingEmptySubsequences: false)
+        guard
+            parts.count == 2, UUID(uuidString: String(parts[0])) == hostID,
+            let paneID = UUID(uuidString: String(parts[1])) else { return nil }
+        return .init(hostID: hostID, paneID: paneID)
     }
 
     public static func remote(_ host: PairedHost, manager: ViewerConnectionManager) -> Self {

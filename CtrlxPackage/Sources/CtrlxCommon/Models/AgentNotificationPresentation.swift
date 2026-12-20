@@ -12,6 +12,7 @@ public struct AgentNotificationPresentation: Equatable, Sendable {
     public let body: String
     public let agentID: AgentID?
     public let eventType: String?
+    public let orbiter: OrbiterNotificationTarget?
     public let workflow: AgentWorkflowNotificationTarget?
 
     public init(
@@ -21,10 +22,12 @@ public struct AgentNotificationPresentation: Equatable, Sendable {
         paneState: PaneState?,
         agentID: AgentID? = nil,
         eventType: String? = nil,
+        orbiter: OrbiterNotificationTarget? = nil,
         workflow: AgentWorkflowNotificationTarget? = nil
     ) {
         self.agentID = agentID
         self.eventType = eventType
+        self.orbiter = orbiter
         self.workflow = workflow
         guard let paneState, workflow == nil, eventType?.hasPrefix("agent.") != true else {
             self.title = title

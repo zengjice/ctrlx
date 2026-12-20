@@ -35,12 +35,12 @@ enum NotificationNavigation {
     /// fresh snapshot after connection, including when its contents are unchanged.
     @MainActor
     static func resolve(
-        agentID: AgentID?, hostID: String,
+        agentID: AgentID?, hostID: String, orbiter: OrbiterNotificationTarget? = nil,
         snapshot: () -> Snapshot,
         requestSnapshot: () async -> Bool
     ) async throws -> Result<RoomNavigation, Issue> {
         try Task.checkCancellation()
-        guard let agentID else { return .failure(.missingIdentity) }
+        guard agentID != nil || orbiter != nil else { return .failure(.missingIdentity) }
         @Dependency(\.continuousClock) var continuousClock
         let clock = AnyClock(continuousClock)
         let deadline = clock.now.advanced(by: .seconds(15))
@@ -58,7 +58,7 @@ enum NotificationNavigation {
             }
             let refreshed = snapshot()
             if requested, refreshed.isConnected, let id = refreshed.id, id != previousSnapshotID, let catalog = refreshed.catalog {
-                if let destination = RoomNavigation.notification(agentID: agentID, hostID: hostID, catalog: catalog) {
+                if let destination = RoomNavigation.notification(agentID: agentID, hostID: hostID, catalog: catalog, orbiter: orbiter) {
                     return .success(destination)
                 }
                 return .failure(.targetUnavailable)

@@ -493,10 +493,13 @@ struct OrbiePanelTests {
             try await f.complete(#require(orbie.messages.last), answer: "This is the original Orbie reply.")
             await orbie.refresh(inspect: false)
             let orbiters = await f.orbiters()
-            orbiters.draft = .init(title: "Research Orbiter", goal: "Research", directory: f.root.path)
-            let id = try await orbiters.create(pluginID: "codex", providerID: nil)
+            let id = try await f.startSavedBot(orbiters, title: "Research Orbiter", draft: "Research")
             try await orbiters.send(id)
             try await f.complete(#require(orbiters.messages.last), answer: "This is the selected Orbiter reply.")
+            orbiters.draft = .init(title: "Legacy expert", goal: "Research", directory: f.root.path)
+            let legacy = try await orbiters.create(pluginID: "codex", providerID: nil)
+            try await orbiters.send(legacy)
+            try await f.complete(#require(orbiters.messages.last), answer: "This is the earlier Agent reply.")
             await orbiters.refresh(inspect: false)
             orbie.draft = "Orbie private draft"
             orbiters.drafts[id] = "Orbiter private draft"
@@ -535,7 +538,7 @@ struct OrbiePanelTests {
                     }
                     try await Task.sleep(for: .milliseconds(10))
                 }
-                throw AgentWorkflowError("The selected reply did not render.")
+                throw AgentWorkflowError("The selected reply did not render for \(coordinator.orbiePanel.selectedAgentID ?? "Orbie").")
             }
             _ = try await waitForReply("This is the selected Orbiter reply.")
             let main = try #require(find("orbie-sidebar-orbie", in: hosting))
@@ -556,10 +559,11 @@ struct OrbiePanelTests {
             #expect(renderer(in: hosting) === web && mainEditor.string == "Orbie private draft")
             toggle.perform(NSSelectorFromString("accessibilityPerformPress"))
             try await Task.sleep(for: .milliseconds(80))
-            let creation = try #require(orbiters.record(forChatID: id)?.creation)
+            #expect(find("orbie-sidebar-\(legacy)", in: hosting) == nil)
+            let creation = try #require(orbiters.record(forChatID: legacy)?.creation)
             coordinator.orbiePanel.selectedAgentID = "creation/\(creation.id.uuidString)"
-            _ = try await waitForReply("This is the selected Orbiter reply.")
-            #expect(orbiters.historyAgentID == id)
+            _ = try await waitForReply("This is the earlier Agent reply.")
+            #expect(orbiters.historyAgentID == legacy)
             #expect(orbiters.drafts[id] == "Orbiter private draft" && f.writes == writes)
             coordinator.orbiePanel.selectedAgentID = nil
             let currentWeb = try await waitForReply("This is the original Orbie reply.")

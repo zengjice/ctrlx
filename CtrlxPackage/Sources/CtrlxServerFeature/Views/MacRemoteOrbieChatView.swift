@@ -42,6 +42,7 @@ struct RemoteOrbieConversation: View {
     @State private var refreshing = false
     @State private var working = false
     @State private var issue: String?
+    @State private var botRoute: OrbiterManagerRoute?
     @State private var originalRequestID: UUID?
     @State private var operation: Task<Void, Never>?
     @State private var fileTask: Task<Void, Never>?
@@ -128,8 +129,13 @@ struct RemoteOrbieConversation: View {
         (snapshot?.conversations ?? [.init(id: conversation, title: "Orbie")]).map { .init(id: $0.id, title: $0.title) }
     }
 
+    private var showBots: ((OrbiterManagerRoute.Page) -> Void)? {
+        guard snapshot?.botVersion == 1, canOperate else { return nil }
+        return { botRoute = .init($0) }
+    }
+
     private var canSend: Bool {
-        canOperate && !switchingModel && snapshot?.instance != nil && snapshot?.availability == nil && draft.attempt == nil
+        canOperate && !switchingModel && (snapshot?.instance != nil || snapshot?.botRevision != nil) && snapshot?.availability == nil && draft.attempt == nil
             && !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.text.utf8.count <= OrbieChatWire.maximumInputBytes
     }
 
@@ -137,7 +143,7 @@ struct RemoteOrbieConversation: View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
                 if showsSidebar, geometry.size.width >= 840 {
-                    OrbieChatSidebar(items: conversations, selection: conversation, select: select)
+                    OrbieChatSidebar(items: conversations, selection: conversation, select: select, create: showBots.map { show in { show(.create) } }, manage: showBots.map { show in { show(.directory) } })
                 }
                 content(sidebarAvailable: geometry.size.width >= 840)
             }
@@ -170,6 +176,11 @@ struct RemoteOrbieConversation: View {
                 stopMessage = nil
             }
         } message: { Text("This does not stop the Agent or resend the message.") }
+        .sheet(item: $botRoute) { route in
+            if let snapshot {
+                OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint, select: select)
+            }
+        }
         .sheet(item: $artifact, onDismiss: {
             if let link = previewFileLink, let preview = previewFiles {
                 previewFileLink = nil
@@ -212,7 +223,7 @@ struct RemoteOrbieConversation: View {
                     Button { showsSidebar.toggle() } label: { Label("Toggle conversations", symbol: .sidebarLeft) }
                         .labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
-                OrbieChatPicker(items: conversations, selection: conversation, title: snapshot?.title ?? "Orbie", subtitle: host.displayName, select: select)
+                OrbieChatPicker(items: conversations, selection: conversation, title: snapshot?.title ?? "Orbie", subtitle: host.displayName, select: select, showBots: showBots)
                     .frame(maxWidth: 320, alignment: .leading)
                 Spacer()
                 Button {
@@ -222,6 +233,12 @@ struct RemoteOrbieConversation: View {
                 } label: { Label("Open Agent Tab", symbol: .terminal) }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("Open Agent Tab").disabled(snapshot?.instance == nil)
                 Menu {
+                    if snapshot?.botVersion == 1 {
+                        Button("Create Orbiter…") { botRoute = .init(.create) }.disabled(!canOperate || snapshot?.enabled != true)
+                        Button("Manage Orbiters…") { botRoute = .init(.directory) }.disabled(!canOperate)
+                    } else {
+                        Text("Update the Host Mac to manage Orbiters.")
+                    }
                     Button("Original Replies") { originalRequestID = UUID() }
                     Button("Refresh") { Task { await refresh() } }.disabled(refreshing || !endpoint.isConnected)
                     Button("Earlier Messages") { forward = false
@@ -304,6 +321,24 @@ struct RemoteOrbieConversation: View {
 
     private func send() {
         guard canSend, let snapshot else { return }
+        if snapshot.instance == nil {
+            let initial = draft
+            working = true
+            operation = Task {
+                do {
+                    let ready = try await endpoint.prepareToSend(snapshot)
+                    working = false
+                    try Task.checkCancellation()
+                    guard conversation == snapshot.conversationID, initial == draft, canOperate else { return }
+                    try adopt(ready, requested: snapshot.conversationID)
+                    try submit(drafts.beginSend(host: host.id, snapshot: ready))
+                } catch {
+                    working = false
+                    issue = error.localizedDescription
+                }
+            }
+            return
+        }
         do { try submit(drafts.beginSend(host: host.id, snapshot: snapshot)) }
         catch { issue = error.localizedDescription }
     }
@@ -374,7 +409,7 @@ struct RemoteOrbieConversation: View {
                     request,
                     hostID: attempt?.hostID ?? captured.hostID,
                     creationID: attempt?.creationID ?? captured.creationID,
-                    instance: attempt?.instance ?? captured.instance
+                    instance: attempt?.instance ?? captured.instance, botRevision: attempt?.botRevision
                 )
                 try Task.checkCancellation()
                 if let state = response.snapshot {
@@ -394,6 +429,9 @@ struct RemoteOrbieConversation: View {
     private func action(_ id: UUID, _ action: String) {
         guard let captured = snapshot, let message = captured.messages.first(where: { $0.id == id }) else { return }
         switch action {
+        case "save-bot",
+             "preview-bot": botRoute = .init(.reply(captured.conversationID, id))
+        case "dismiss-bot": run(.dismissOrbiterSuggestion(messageID: id))
         case "copy": clipboard.setString(message.answer ?? "")
         case "stop": stopMessage = id
         case "give":
@@ -419,7 +457,9 @@ struct RemoteOrbieConversation: View {
                 catch { issue = error.localizedDescription }
             }
         default:
-            if action.hasPrefix("orbiter:") {
+            if let target = OrbieChatEndpoint.delegatedAgent(action, hostID: captured.hostID) {
+                coordinator.revealAgentTab(target, pairID: host.id)
+            } else if action.hasPrefix("orbiter:") {
                 select(String(action.dropFirst("orbiter:".count)))
             } else if action.hasPrefix("workflow:"), let id = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                 coordinator.workflowNavigation.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: id)]

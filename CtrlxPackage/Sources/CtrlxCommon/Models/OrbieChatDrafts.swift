@@ -8,6 +8,7 @@ public struct OrbieChatSendAttempt: Codable, Equatable, Sendable {
     public let text: String
     public let hostID: UUID
     public let creationID: UUID?
+    public let botRevision: Int?
     public let instance: AgentWorkflowInstance
 }
 
@@ -96,10 +97,10 @@ final public class ChatDrafts {
 
     public func beginSend(host: String, snapshot: OrbieChatSnapshot) throws -> OrbieChatSendAttempt {
         guard let instance = snapshot.instance else { throw AgentWorkflowError("Wait for the Agent to be ready.") }
-        return try beginSend(host: host, conversation: snapshot.conversationID, hostID: snapshot.hostID, instance: instance, creationID: snapshot.creationID)
+        return try beginSend(host: host, conversation: snapshot.conversationID, hostID: snapshot.hostID, instance: instance, creationID: snapshot.creationID, botRevision: snapshot.botRevision)
     }
 
-    public func beginSend(host: String, conversation: String, hostID: UUID, instance: AgentWorkflowInstance, creationID: UUID? = nil, clearComposer: Bool = false) throws -> OrbieChatSendAttempt {
+    public func beginSend(host: String, conversation: String, hostID: UUID, instance: AgentWorkflowInstance, creationID: UUID? = nil, botRevision: Int? = nil, clearComposer: Bool = false) throws -> OrbieChatSendAttempt {
         var draft = draft(host: host, conversation: conversation)
         guard draft.attempt == nil else { throw AgentWorkflowError("Check or retry the previous message before sending another one.") }
         guard
@@ -107,7 +108,7 @@ final public class ChatDrafts {
             draft.messageText.utf8.count <= OrbieChatWire.maximumInputBytes else {
             throw AgentWorkflowError("Enter a message no larger than 32 KB and wait for the Agent to be ready.")
         }
-        let attempt = OrbieChatSendAttempt(id: UUID(), text: draft.messageText, hostID: hostID, creationID: creationID, instance: instance)
+        let attempt = OrbieChatSendAttempt(id: UUID(), text: draft.messageText, hostID: hostID, creationID: creationID, botRevision: botRevision, instance: instance)
         draft.attempt = attempt
         if clearComposer {
             draft.submitted = .init(text: draft.text, attachments: draft.attachments)

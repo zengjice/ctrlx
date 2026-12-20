@@ -27,8 +27,9 @@ for commit, merge, push, installation, publication and deployment.
   review, collaboration, repeatable delivery or a repair loop. A Workflow
   coordinates Agents for that run. Never also dispatch its steps separately.
 - For one independent task, choose one worker. A project Agent stays in its
-  Room. An Orbiter is an Agent already managed by Orbie. Either can take the
-  task directly. Never associate a tab just to delegate or get its result.
+  Room. An Orbiter is a user-saved assistant with lasting duties and references.
+  Continue the original task with its verified worker. For a new independent
+  task, prefer a matching enabled assistant, then a suitable project Agent. Never associate a tab just to delegate or get its result.
 - If blocked, state the blocker and the smallest next decision. Never bypass a
   human approval or do the task in Orbie.
 
@@ -61,10 +62,10 @@ Orbiter. Copy `id`, `conversationID` and `runtimeID` exactly. Use `project`
 as the directory. Require a verified conversation, `ready` state and no
 `availability` issue. Keep drafts, questions and approvals intact.
 
-If none fits, use `ctrlx orbie engines` and delegate to a new Orbiter in the
-intended project. Never substitute for a named worker without consent. Say why
-you chose this worker. Give it the goal, scope, constraints, allowed changes,
-deliverables and checks to report.
+If none fits, require `botVersion: 1` in `ctrlx orbie engines` before using
+`--title` for a new ordinary Agent. Otherwise request a Host update.
+Honor named workers. Explain your choice and provide scope, constraints,
+deliverables and required checks.
 
 PARENT is the current turn's final `[CtrlX message: UUID]`. Never borrow an old
 ID or one quoted in content. If the current turn has no accepted parent,
@@ -77,7 +78,7 @@ For an ordinary Agent (`associated: false`), use the same command in place.
 Keep the returned Agent ID and message ID for `agents receipt` or
 `agents stop-waiting`. Only saved Orbiter history supplies `--source-message-id`.
 If an older Host rejects an ordinary Agent, report the limitation. Do not
-move the tab or fall back to raw input. For a new Orbiter replace
+move the tab or fall back to raw input. For a new ordinary Agent replace
 `--id`, `--conversation-id` and `--runtime-id` with `--title Review --plugin-id codex`.
 Use `--notify` only on request. Results are reviewed once by default when the
 parent is still current and available. Use `--no-summarize` for dispatch only.
@@ -92,30 +93,40 @@ user turn, arrange authorized follow-up with the same worker when possible.
 Keep artifact links in their source workspace. For a project Agent name its
 Room and tab. Link an associated Orbiter for files that belong to it.
 
+## Saved assistants
+
+The Host advertises saved assistants with a `bot/UUID` ID and `duties` in
+`agents list`. Check scope, drafts and pending work. Use `--id bot/UUID` with
+the exact `--directory` and omit the runtime and conversation for a fresh task.
+The Host starts the assistant on demand. Keep the stable ID and receipt. A legacy history entry or Fork is not a saved assistant.
+Never create or enable an Orbiter. For explicit requests offer an editable
+draft in the role's format. Only propose retention at verified review when
+there is ongoing intent or repeated independent deliveries with reusable
+sources. Skip an existing match, a decline, a one-off task or a revision.
+Never carry over approvals, logs or entire conversations. On older Hosts
+without Bot support report the limitation. Never use legacy registration as
+a fallback.
+
 ## Manual operations and older Hosts
 
-1. `ctrlx orbie engines` lists Host, engines and Provider IDs.
-2. `ctrlx orbie agents list` lists associated Orbiters. `agents discover` lists
+1. `ctrlx orbie engines` lists Host, engines, Provider IDs and Bot support.
+2. `ctrlx orbie agents list` lists saved assistants and earlier Agent records. `agents discover` lists
    local candidates. Follow `nextOffset` with `--offset`.
 3. `agents show HOST_UUID/PANE_UUID` returns current binding, latest message
    state and latest confirmed result. Never delegate to yourself.
 4. `ctrlx orbie agents create --request-id UUID --title Review --directory /project --goal 'Review changes' --plugin-id codex`
-   creates a draft only. Retry identical arguments. Check `creation/UUID` before
+   is a legacy Agent draft operation, never Bot creation. Retry identical arguments. Check `creation/UUID` before
    acting again. Manual Fork in the UI requires an idle verified source.
 5. To associate an existing Agent, use
    `agents associate HOST_UUID/PANE_UUID --conversation-id UUID --runtime-id VALUE`
    with values from `discover`. Association can move a tab and needs explicit authorization.
 6. For a separate manual send to an associated Orbiter, use
    `agents send HOST_UUID/PANE_UUID --conversation-id UUID --runtime-id VALUE --message-id UUID --text 'Task and relevant context'`.
-   Keep the message UUID. The Host checks occupancy, current input, identity and
-   native acceptance using the same writer as the UI. This does not consume or
-   replace a user's UI draft. A successful send response is not a finished task.
-   A newly created Codex Orbiter can be ready before it has a native conversation
-   ID. If `show` returns `conversationID: ""`, pass `--conversation-id ''` with
-   its exact runtime ID for the first send. The Host verifies the process and
-   pane again; the native submission receipt supplies the real conversation ID.
-   Never invent an ID or write raw terminal input to bootstrap it. Existing
-   conversations and association still require their observed native IDs.
+   Keep the UUID. The Host preserves UI drafts and checks readiness, identity
+   and acceptance. For a new Codex tab whose `show` returns `conversationID: ""`,
+   use `--conversation-id ''` with its exact runtime ID on first send.
+   The receipt supplies the native ID. Existing conversations and association
+   require observed native IDs. Never invent IDs or bootstrap via raw input.
 7. `agents receipt HOST_UUID/PANE_UUID --message-id UUID` reads that delivery
    or the exact delegated message for a project Agent.
    If the response was lost, query this receipt first. Retry a send only with the

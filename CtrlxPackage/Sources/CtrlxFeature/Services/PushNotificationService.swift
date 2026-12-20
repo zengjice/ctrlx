@@ -92,6 +92,7 @@
         public struct DeepLinkInfo: Equatable {
             public let paneId: String
             public var agentID: AgentID? = nil
+            public var orbiter: OrbiterNotificationTarget? = nil
             public let hostId: String
         }
 
@@ -211,7 +212,7 @@
             pendingWorkflow = nil
             guard let hostId = userInfo["pairId"] as? String else { return }
             pendingDashboard = false
-            pendingDeepLink = DeepLinkInfo(paneId: userInfo["paneId"] as? String ?? "", agentID: AgentID(notificationUserInfo: userInfo), hostId: hostId)
+            pendingDeepLink = DeepLinkInfo(paneId: userInfo["paneId"] as? String ?? "", agentID: AgentID(notificationUserInfo: userInfo), orbiter: OrbiterNotificationTarget(userInfo: userInfo), hostId: hostId)
         }
 
         /// Consume the pending deep link, returning and clearing the deep link info.

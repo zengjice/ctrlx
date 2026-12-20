@@ -320,6 +320,7 @@ final public class ConnectedViewerManager {
         isQuestion: Bool? = nil,
         agentID: AgentID? = nil,
         eventType: String? = nil,
+        orbiter: OrbiterNotificationTarget? = nil,
         workflow: AgentWorkflowNotificationTarget? = nil
     ) async {
         await withTaskGroup(of: Void.self) { group in
@@ -334,6 +335,7 @@ final public class ConnectedViewerManager {
                         isQuestion: isQuestion,
                         agentID: agentID,
                         eventType: eventType,
+                        orbiter: orbiter,
                         workflow: workflow
                     )
                 }

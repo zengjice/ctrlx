@@ -77,6 +77,9 @@ and Orbiters reuse ordinary tmux Agent lifecycles, New Agent and native Fork.
 The [Orbie work context and delegation guide](orbie-work-context-and-delegation.md)
 covers answering questions, delegating to project Agents in place or to
 Orbiters, and returning verified replies to the original request.
+The [lightweight Orbiter Bot design](orbiter-bot-design.md) describes
+user-confirmed Bots, one-off delegation to ordinary Agents, and optional
+scheduled work. It covers migration, scope and acceptance criteria.
 The [mixed-reply rendering design](v3.1.0/orbie/RICH_CONTENT_RENDERING.md) records
 the confirmed Mac chat scope, open-source component choices, inline HTML/JavaScript
 isolation and current implementation evidence.

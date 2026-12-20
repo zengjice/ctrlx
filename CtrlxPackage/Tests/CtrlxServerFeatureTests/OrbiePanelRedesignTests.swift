@@ -207,8 +207,7 @@ struct OrbiePanelRedesignTests {
             let main = await f.orbie()
             try await main.create(pluginID: "codex", providerID: nil)
             let service = await f.orbiters()
-            service.draft = .init(title: "Expert", goal: "Review the panel", directory: f.root.path)
-            let id = try await service.create(pluginID: "codex", providerID: nil)
+            let id = try await f.startSavedBot(service, title: "Expert", draft: "Review the panel")
             try await service.send(id)
             let message = try #require(service.messages.first)
             try await f.complete(message, answer: String(repeating: "A verified reply that remains visible during refresh.\n", count: 20))
@@ -441,8 +440,7 @@ struct OrbiePanelRedesignTests {
             try await main.create(pluginID: "codex", providerID: nil)
             main.draft = "Orbie draft"
             let service = await f.orbiters()
-            service.draft = .init(title: "Expert", goal: "Orbiter draft", directory: f.root.path)
-            let id = try await service.create(pluginID: "codex", providerID: nil)
+            let id = try await f.startSavedBot(service, title: "Expert", draft: "Orbiter draft")
             let coordinator = AppCoordinator()
             coordinator.orbie = main
             coordinator.orbiters = service
@@ -508,8 +506,7 @@ struct OrbiePanelRedesignTests {
                 await service.refresh(inspect: false)
             }
             let orbiters = await f.orbiters()
-            orbiters.draft = .init(title: "Expert", goal: "Expert question", directory: f.root.path)
-            let orbiterID = try await orbiters.create(pluginID: "codex", providerID: nil)
+            let orbiterID = try await f.startSavedBot(orbiters, title: "Expert", draft: "Expert question")
             try await orbiters.send(orbiterID)
             try await f.complete(#require(orbiters.messages.last), answer: String(repeating: "Expert reply\n", count: 30))
             await orbiters.refresh(inspect: false)

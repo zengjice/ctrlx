@@ -31,7 +31,7 @@ struct OrbieVocabularyPresetCommand: OrbieRPCCommand {
 }
 
 struct OrbieVocabularyCollectCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "collect", abstract: "Create and start a built-in Vocabulary Orbiter; reuse both UUIDs to retry")
+    static let configuration = CommandConfiguration(commandName: "collect", abstract: "Run one batch with the enabled Vocabulary assistant. Reuse both UUIDs to retry.")
     @Option(transform: parseOrbieUUID) var requestID: UUID
     @Option(transform: parseOrbieUUID) var messageID: UUID
     @Option var pluginID: String
@@ -191,10 +191,10 @@ struct OrbieAgentsPendingCommand: OrbieRPCCommand {
 }
 
 struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "delegate", abstract: "Delegate once to an existing project Agent or Orbiter in place, or create an Orbiter with a title and plugin.")
+    static let configuration = CommandConfiguration(commandName: "delegate", abstract: "Delegate once to an existing project Agent or Orbiter in place, or start a one-off Agent with a title and plugin.")
     @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID
     @Option(name: .customLong("request-id"), transform: parseOrbieUUID) var requestID: UUID
-    @Option(help: "HOST_UUID/PANE_UUID from agents discover or show. Project Agents stay in their Room.") var id: String?
+    @Option(help: "HOST_UUID/PANE_UUID for an Agent or bot/UUID for a saved Orbiter. Project Agents stay in their Room.") var id: String?
     @Option(name: .customLong("source-message-id"), help: "Optional saved Orbiter message from agents history. Native tab rows are not delivery receipts.", transform: parseOrbieUUID) var sourceMessageID: UUID?
     @Option(name: .customLong("conversation-id")) var conversationID: String?
     @Option(name: .customLong("runtime-id")) var runtimeID: String?
@@ -218,7 +218,9 @@ struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
             "parentMessageID": .string(parentMessageID.uuidString), "requestID": .string(requestID.uuidString),
             "text": .string(text), "directory": .string(directory), "notify": .bool(notify), "summarize": .bool(summarize),
         ]
-        if let id, validOrbieAgentID(id), !id.hasPrefix("creation/"), let conversationID, !conversationID.isEmpty, let runtimeID, !runtimeID.isEmpty, title == nil, pluginID == nil, providerID == nil {
+        if let id, validOrbieAgentID(id), id.hasPrefix("bot/"), conversationID == nil, runtimeID == nil, title == nil, pluginID == nil, providerID == nil, sourceMessageID == nil {
+            p["id"] = .string(id)
+        } else if let id, validOrbieAgentID(id), !id.hasPrefix("creation/"), let conversationID, !conversationID.isEmpty, let runtimeID, !runtimeID.isEmpty, title == nil, pluginID == nil, providerID == nil {
             p["id"] = .string(id)
             p["conversationID"] = .string(conversationID)
             p["runtimeID"] = .string(runtimeID)
@@ -323,7 +325,7 @@ private func validateOrbieTargets(_ options: GlobalOptions) throws {
 
 private func validOrbieAgentID(_ id: String) -> Bool {
     let parts = id.split(separator: "/")
-    return parts.count == 2 && UUID(uuidString: String(parts[1])) != nil && (parts[0] == "creation" || UUID(uuidString: String(parts[0])) != nil)
+    return parts.count == 2 && UUID(uuidString: String(parts[1])) != nil && (parts[0] == "bot" || parts[0] == "creation" || UUID(uuidString: String(parts[0])) != nil)
 }
 
 protocol OrbieRPCCommand: ParsableCommand {
@@ -361,7 +363,7 @@ struct OrbieAgentsDiscoverCommand: ParsableCommand {
 }
 
 struct OrbieAgentsCreateCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "create", abstract: "Create a new Orbiter and keep its goal as a draft; does not send")
+    static let configuration = CommandConfiguration(commandName: "create", abstract: "Prepare a legacy Agent draft without registering a saved Bot or sending")
     @Option(transform: parseOrbieUUID) var requestID: UUID
     @Option var title: String
     @Option var directory: String

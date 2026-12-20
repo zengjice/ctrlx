@@ -217,6 +217,7 @@
 
         var orbie: OrbieService?
         var orbiters: OrbiterService?
+        @ObservationIgnored var orbiterScheduleTask: Task<Void, Never>?
         @ObservationIgnored var orbieDelegationTask: Task<Void, Never>?
         @ObservationIgnored var orbieQueries: OrbieQueryService?
 
@@ -2170,6 +2171,9 @@
                 let runtimeID = pane.agentSession?.processRuntimeID, let conversationID = pane.claudeSessionID,
                 let store = agentWorkflowStore {
                 do {
+                    if try await orbiters?.ownsScheduledProgress(agentID: agentID, runtimeID: runtimeID, conversationID: conversationID, pane: pane) == true {
+                        return
+                    }
                     if try await agentMessages?.store.isDelegatedProgress(agentID: agentID, runtimeID: runtimeID, conversationID: conversationID) == true {
                         return
                     }
@@ -2266,6 +2270,7 @@
                 isQuestion: isQuestion ? true : nil,
                 agentID: presentation.agentID,
                 eventType: presentation.eventType,
+                orbiter: presentation.orbiter,
                 workflow: presentation.workflow
             )
         }
@@ -4712,8 +4717,8 @@
         /// Reveals the owning native window for local and remote panes.
         private func setupNotificationTapHandler() {
             ForegroundNotificationDelegate.install()
-            ForegroundNotificationDelegate.shared.onTapped = { [weak self] agentID, hostId in
-                self?.openAgentNotification(agentID, pairID: hostId)
+            ForegroundNotificationDelegate.shared.onTapped = { [weak self] agentID, hostId, orbiter in
+                self?.openAgentNotification(agentID, pairID: hostId, orbiter: orbiter)
             }
 
             ForegroundNotificationDelegate.shared.onWorkflowTapped = { [weak self] target, pairID in
@@ -4791,7 +4796,20 @@
             HostRoomStateSnapshot.orbieChatTargets(orbie: orbie?.record, orbiters: orbiters?.agents ?? [])
         }
 
-        func openAgentNotification(_ agentID: AgentID?, pairID: String?) {
+        func openAgentNotification(_ agentID: AgentID?, pairID: String?, orbiter: OrbiterNotificationTarget? = nil) {
+            if let orbiter {
+                let valid: Bool = if let pairID {
+                    remoteRoomStore?.workspaceCatalogsByHost[pairID]?.orbieConversation(orbiter: orbiter, pairID: pairID) != nil
+                } else {
+                    orbiters?.index?.hostID == orbiter.hostID && orbiters?.record(forChatID: orbiter.conversationID)?.bot?.id == orbiter.botID
+                }
+                guard valid else {
+                    showUnavailableNotificationTarget(hostID: pairID)
+                    return
+                }
+                openChatNotification(orbiter.conversationID, hostID: orbiter.hostID, pairID: pairID)
+                return
+            }
             guard let agentID else {
                 showUnavailableNotificationTarget(hostID: pairID)
                 return
@@ -4809,11 +4827,15 @@
                 showUnavailableNotificationTarget(hostID: pairID)
                 return
             }
+            openChatNotification(conversation, hostID: agentID.hostID, pairID: pairID)
+        }
+
+        private func openChatNotification(_ conversation: String, hostID: UUID, pairID: String?) {
             paneActivationTask?.cancel()
             pendingMenuBarSelection = nil
             detachedWindows.mainTabs.pendingPaneSelection = nil
             if let pairID {
-                remoteOrbieChat = .init(pairID: pairID, conversationID: conversation, hostID: agentID.hostID)
+                remoteOrbieChat = .init(pairID: pairID, conversationID: conversation, hostID: hostID)
                 NSApp.setActivationPolicy(.regular)
                 openRemoteOrbieChatAction?()
                 NSApp.activate()
@@ -5430,6 +5452,7 @@
                         paneState: paneState,
                         agentID: notification.agentID,
                         eventType: notification.eventType,
+                        orbiter: notification.orbiter,
                         workflow: notification.workflow
                     )
                     self.terminalNotificationService.showNotification(

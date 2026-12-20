@@ -25,7 +25,7 @@ public struct MacOrbiePanelView: View {
     }
 
     @State private var stopMessage: AgentMessage?
-    @State private var orbitersSheet: OrbitersSheet?
+    @State private var orbitersSheet: OrbiterManagerRoute?
     @State private var sending = false
     @State private var retryingStartup = false
     @State private var mountsConversation = true
@@ -71,8 +71,8 @@ public struct MacOrbiePanelView: View {
     }
 
     private var conversations: [OrbieChatSidebar.Item] {
-        [.init(id: "orbie", title: "Orbie")] + (coordinator.orbiters?.agents ?? []).map {
-            .init(id: $0.id, title: $0.title, detail: $0.creation?.vocabularyTask != nil ? "Built-in · Vocabulary" : $0.directory)
+        [.init(id: "orbie", title: "Orbie")] + (coordinator.orbiters?.contacts ?? []).map {
+            .init(id: $0.id, title: $0.title, detail: $0.bot?.kind == .vocabulary ? "Built-in · Vocabulary" : $0.directory)
         }
     }
 
@@ -152,7 +152,7 @@ public struct MacOrbiePanelView: View {
     }
 
     private var serviceIssue: String? {
-        (selectedID == nil ? coordinator.orbie?.issue ?? coordinator.orbie?.legacyIssue : coordinator.orbiters?.issue) ?? coordinator.orbieSessionPlacementIssue
+        (selectedID == nil ? coordinator.orbie?.issue ?? coordinator.orbie?.legacyIssue : coordinator.orbiters?.issue ?? record?.collectionIssue ?? record?.scheduleIssue) ?? coordinator.orbieSessionPlacementIssue
     }
 
     private var startupIssue: String? {
@@ -168,14 +168,14 @@ public struct MacOrbiePanelView: View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
                 if showsSidebar, geometry.size.width >= 840 {
-                    OrbieChatSidebar(items: conversations, selection: selectedID ?? "orbie", select: { selectAgent($0 == "orbie" ? nil : $0) }, manage: { showOrbiters(selection: selectedID) })
+                    OrbieChatSidebar(items: conversations, selection: selectedID ?? "orbie", select: { selectAgent($0 == "orbie" ? nil : $0) }, create: { showOrbiters(.create) }, manage: { showOrbiters() })
                 }
                 VStack(spacing: 0) {
                     header(sidebarAvailable: geometry.size.width >= 840)
                     historyControls
                     if showsConversation {
                         if mountsConversation, !messages.isEmpty {
-                            OrbieConversationView(messages: messages, title: title, orbiterID: selectedID, onStop: { stopMessage = $0 }, onGiveToOrbie: giveToOrbie, onSelectOrbiter: { selectAgent($0) }, originalRequestID: originalRequestID, latestRequestID: latestRequestID, isLatestPage: page.newerPageEndID == nil)
+                            OrbieConversationView(messages: messages, title: title, orbiterID: selectedID, onStop: { stopMessage = $0 }, onGiveToOrbie: giveToOrbie, onSelectOrbiter: { selectAgent($0) }, onSaveBot: { showOrbiters(.reply(selectedID ?? "orbie", $0)) }, originalRequestID: originalRequestID, latestRequestID: latestRequestID, isLatestPage: page.newerPageEndID == nil)
                                 .id(selectedID ?? "orbie")
                                 .accessibilityIdentifier("orbie-panel-conversation")
                                 .frame(maxHeight: .infinity)
@@ -196,6 +196,15 @@ public struct MacOrbiePanelView: View {
                             }
                             .foregroundStyle(.secondary).padding(.horizontal, 20)
                         }
+                    } else if let bot = record?.bot {
+                        VStack(spacing: 10) {
+                            Text(bot.icon).font(.largeTitle)
+                            Text(bot.name).font(.headline)
+                            Text(bot.instructions).lineLimit(4).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                            if bot.kind == .vocabulary {
+                                Text("Send /collect followed by comma-separated words.").font(.callout).textSelection(.enabled)
+                            }
+                        }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         Spacer(minLength: 0)
                     }
@@ -245,7 +254,7 @@ public struct MacOrbiePanelView: View {
         }
         .onChange(of: coordinator.showsOrbitersRequested, initial: true) { _, requested in
             if requested {
-                showOrbiters(selection: selectedID)
+                showOrbiters()
                 coordinator.showsOrbitersRequested = false
             }
         }
@@ -269,9 +278,11 @@ public struct MacOrbiePanelView: View {
         .confirmationDialog("Detach the old Orbie binding?", isPresented: $confirmsRebuild) {
             Button("Set Up Orbie Again") { Task { await coordinator.orbie?.resetBinding() } }
         } message: { Text("Orbie’s existing tab, messages and files will be kept. You can create a new Orbie afterward.") }
-        .sheet(item: $orbitersSheet) { request in
-            if let service = coordinator.orbiters {
-                MacOrbitersView(service: service, initialSelection: request.selection, initialSource: request.source, requestedForkSource: request.forkSource)
+        .sheet(item: $orbitersSheet) { route in
+            if let hostID = coordinator.orbie?.record?.hostID {
+                OrbiterBotManager(route: route, hostID: hostID, endpoint: coordinator.localBotEndpoint) { id in
+                    selectAgent(id)
+                }
             }
         }
         .confirmationDialog("Stop waiting for this reply?", isPresented: Binding(get: { stopMessage != nil }, set: {
@@ -428,7 +439,7 @@ public struct MacOrbiePanelView: View {
                         agentChoice(id: nil, title: "Orbie", subtitle: nil)
                     }
                     if let service = coordinator.orbiters {
-                        let entries = OrbieAgentCatalog.search(OrbieAgentCatalog.summaries(agents: service.agents, messages: service.messages, instances: service.instances), query: query, limit: service.agents.count)
+                        let entries = OrbieAgentCatalog.search(OrbieAgentCatalog.summaries(agents: service.contacts, messages: service.messages, instances: service.instances), query: query, limit: service.contacts.count)
                         ForEach(entries) { entry in agentChoice(id: entry.id, title: entry.title, subtitle: entry.project) }
                         if entries.isEmpty {
                             Text("No matching Orbiters").font(.caption).foregroundStyle(.secondary).padding(8)
@@ -437,8 +448,8 @@ public struct MacOrbiePanelView: View {
                 }
             }.frame(maxHeight: 250)
             Divider()
-            Button("New Orbiter…") { showOrbiters(selection: nil) }
-            Button("Manage Orbiters…") { showOrbiters(selection: selectedID) }
+            Button("Create Orbiter…") { showOrbiters(.create) }
+            Button("Manage Orbiters…") { showOrbiters() }
         }.padding(12).frame(width: 320)
     }
 
@@ -465,11 +476,9 @@ public struct MacOrbiePanelView: View {
     private var actions: some View {
         Button("Original Replies") { originalRequestID = UUID() }
         Button(openTabTitle, action: openTerminal).disabled(!canOpenTerminal)
-        Button("Manage Orbiters…") { showOrbiters(selection: selectedID) }
+        Button("Manage Orbiters…") { showOrbiters() }
         Divider()
-        Button("New Orbiter…") { showOrbiters(selection: nil) }
-        Button("Fork Current Conversation…") { showOrbiters(selection: nil, forkSource: instance) }
-            .disabled(operationBusy || availability != nil || instance == nil)
+        Button("Create Orbiter…") { showOrbiters(.create) }
         Divider()
         if let older = page.olderPageEndID {
             Button("Earlier Messages") { Task { await loadHistory(endingAt: older) } }.disabled(operationBusy)
@@ -618,7 +627,7 @@ public struct MacOrbiePanelView: View {
         return { message in
             perform {
                 guard let orbie = coordinator.orbie else { throw AgentWorkflowError("Orbie is unavailable.") }
-                try await orbie.stageReport(OrbieAgentCatalog.reportDraft(title: record.title, message: message))
+                try await orbie.stageReport(OrbieAgentCatalog.reportDraft(title: record.title, message: message, botID: record.bot?.conversationID))
                 selectAgent(nil)
             }
         }
@@ -642,12 +651,9 @@ public struct MacOrbiePanelView: View {
         }
     }
 
-    private func showOrbiters(selection: String?, forkSource: AgentWorkflowInstance? = nil) {
+    private func showOrbiters(_ page: OrbiterManagerRoute.Page = .directory) {
         showsSwitcher = false
-        orbitersSheet = .init(
-            selection: selection, source: forkSource == nil ? .newConversation : .fork,
-            forkSource: selectedID == nil ? nil : forkSource
-        )
+        orbitersSheet = .init(page)
     }
 
     private func dismissOrCloseMenu() {
@@ -663,11 +669,4 @@ public struct MacOrbiePanelView: View {
         notice = nil
         Task { do { try await operation() } catch { notice = error.localizedDescription } }
     }
-}
-
-private struct OrbitersSheet: Identifiable {
-    let id = UUID()
-    let selection: String?
-    let source: MacOrbitersView.CreationSource
-    let forkSource: AgentWorkflowInstance?
 }

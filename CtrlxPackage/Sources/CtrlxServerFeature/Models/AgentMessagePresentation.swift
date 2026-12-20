@@ -3,10 +3,11 @@ import CtrlxNetworking
 import Foundation
 
 enum AgentMessagePresentation {
-    static func make(_ message: AgentMessage, agentTitles: [String: String], offersGiveToOrbie: Bool, waitingForUser: [AgentWorkflowInstance] = []) -> RichChatMessage {
+    static func make(_ message: AgentMessage, agentTitles: [String: String], offersGiveToOrbie: Bool, waitingForUser: [AgentWorkflowInstance] = [], botPolicy: OrbiterSuggestionPolicy? = nil) -> RichChatMessage {
         var actions: [RichChatMessage.Action] = []
         if message.answer != nil {
             actions.append(.init(id: "copy", title: "Copy Reply"))
+            actions += botPolicy?.actions(for: message) ?? []
             if offersGiveToOrbie {
                 actions.append(.init(id: "give", title: "Give to Orbie…"))
             }
@@ -22,6 +23,9 @@ enum AgentMessagePresentation {
         for report in message.delegationReports {
             if let id = report.destination, let title = agentTitles[id], !actions.contains(where: { $0.id == "orbiter:\(id)" }) {
                 actions.append(.init(id: "orbiter:\(id)", title: title))
+            } else if let id = report.destination, agentTitles[id] == nil, !id.hasPrefix("bot/"), !actions.contains(where: { $0.id == "executor:\(id)" }) {
+                let title = String(report.text.prefix(while: { $0 != "·" }).prefix(40))
+                actions.append(.init(id: "executor:\(id)", title: "Open Agent Tab · \(title)"))
             }
         }
         if message.attachments?.isEmpty == false {

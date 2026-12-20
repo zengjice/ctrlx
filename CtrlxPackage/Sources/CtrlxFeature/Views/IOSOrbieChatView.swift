@@ -37,9 +37,7 @@
         @State private var pendingAttachment: OrbieChatAttachment?
         @State private var modelTarget: OrbieChatSnapshot?
         @State private var showsModels = false
-        @State private var orbiterOptions: AgentWorkflowAgentCreation?
-        @State private var orbiterTarget: OrbieChatSnapshot?
-        @State private var showsOrbiters = false
+        @State private var botRoute: OrbiterManagerRoute?
         @FocusState private var composing: Bool
 
         init(
@@ -79,7 +77,7 @@
         }
 
         private var canSend: Bool {
-            canOperate && snapshot?.availability == nil && snapshot?.instance != nil && localDraft.attempt == nil
+            canOperate && snapshot?.availability == nil && (snapshot?.instance != nil || snapshot?.botRevision != nil) && localDraft.attempt == nil
                 && !localDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && localDraft.text.utf8.count <= OrbieChatWire.maximumInputBytes
         }
@@ -130,6 +128,8 @@
                             ForEach(snapshot?.conversations ?? [.init(id: OrbieChatWire.mainConversation, title: "Orbie")]) { item in
                                 Button(item.title) { select(item.id) }
                             }
+                            Divider()
+                            botActions
                         } label: {
                             HStack(spacing: 4) {
                                 OrbieChatIdentity(title: snapshot?.title ?? "Orbie", subtitle: host.displayName, isOrbiter: conversation != OrbieChatWire.mainConversation)
@@ -198,18 +198,9 @@
                 .sheet(isPresented: $showsModels) {
                     modelSheet
                 }
-                .sheet(isPresented: $showsOrbiters) {
-                    if let state = orbiterTarget, let options = orbiterOptions {
-                        IOSOrbieOrbitersView(host: host, endpoint: endpoint, workflowEndpoint: .remote(host, manager: connections), snapshot: state, options: options) { response, text in
-                            if let id = response.createdConversationID {
-                                if let text {
-                                    drafts.setText(text, host: host.id, conversation: id)
-                                }
-                                select(id)
-                                snapshot = response.snapshot
-                            }
-                            showsOrbiters = false
-                        }
+                .sheet(item: $botRoute) { route in
+                    if let snapshot {
+                        OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint, select: select)
                     }
                 }
                 .confirmationDialog("Set up Orbie again?", isPresented: $confirmsReset, titleVisibility: .visible) {
@@ -309,12 +300,8 @@
                         .lineLimit(1...6).textFieldStyle(.plain).focused($composing)
                         .padding(.leading, 8).padding(.vertical, 6).frame(minHeight: 44)
                         .accessibilityIdentifier("orbie-composer")
-                    OrbieSendButton(enabled: canSend) {
-                        guard let snapshot else { return }
-                        do { try submit(drafts.beginSend(host: host.id, snapshot: snapshot)) }
-                        catch { self.error = error.localizedDescription }
-                    }
-                    .accessibilityIdentifier("orbie-send")
+                    OrbieSendButton(enabled: canSend, send: send)
+                        .accessibilityIdentifier("orbie-send")
                 }.orbieComposerSurface()
                 if localDraft.text.utf8.count > OrbieChatWire.maximumInputBytes {
                     Text("Message exceeds 32 KB.").font(.caption).foregroundStyle(.red)
@@ -330,7 +317,7 @@
             Menu {
                 Button { Task { await refresh() } } label: { Label("Refresh", symbol: .arrowClockwise) }
                 Button { openAgent() } label: { Label("Open Agent Tab", symbol: .terminal) }.disabled(snapshot?.instance == nil || working)
-                Button("New Orbiter / Add Existing…") { prepareOrbiters() }.disabled(!canOperate || snapshot?.enabled != true)
+                botActions
                 if conversation == OrbieChatWire.mainConversation, let snapshot {
                     Toggle("Enabled on Host", isOn: Binding(get: { snapshot.enabled }, set: { run(.setEnabled($0)) })).disabled(!canOperate)
                     if snapshot.hasCreation {
@@ -429,7 +416,7 @@
                         .send(conversationID: selected, id: attempt.id, text: attempt.text),
                         hostID: attempt.hostID,
                         creationID: attempt.creationID,
-                        instance: attempt.instance
+                        instance: attempt.instance, botRevision: attempt.botRevision
                     )
                     let current = try response.snapshot.map { try adopt($0, requested: selected) } ?? selected
                     acknowledge(response, conversation: current)
@@ -447,6 +434,9 @@
         private func action(_ id: UUID, _ action: String) {
             guard let captured = snapshot, let message = captured.messages.first(where: { $0.id == id }) else { return }
             switch action {
+            case "save-bot",
+                 "preview-bot": botRoute = .init(.reply(captured.conversationID, id))
+            case "dismiss-bot": run(.dismissOrbiterSuggestion(messageID: id))
             case "copy": clipboard.setString(message.answer ?? "")
             case "stop": run(.stop(conversationID: conversation, messageID: id))
             case "give",
@@ -468,7 +458,9 @@
                     catch { self.error = error.localizedDescription }
                 }
             default:
-                if action.hasPrefix("orbiter:") {
+                if let target = OrbieChatEndpoint.delegatedAgent(action, hostID: captured.hostID) {
+                    openAgent(target)
+                } else if action.hasPrefix("orbiter:") {
                     select(String(action.dropFirst("orbiter:".count)))
                 } else if action.hasPrefix("workflow:"), let id = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                     workflowNavigation?.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: id)]
@@ -500,25 +492,51 @@
             }
         }
 
-        private func prepareOrbiters() {
-            guard let snapshot else { return }
-            do {
-                orbiterOptions = try .remote(hostID: snapshot.hostID, pairID: host.id, connection: connection, store: sessions)
-                orbiterTarget = snapshot
-                showsOrbiters = true
-            } catch { self.error = error.localizedDescription }
+        @ViewBuilder
+        private var botActions: some View {
+            if snapshot?.botVersion == 1 {
+                Button("Create Orbiter…") { botRoute = .init(.create) }.disabled(!canOperate || snapshot?.enabled != true)
+                Button("Manage Orbiters…") { botRoute = .init(.directory) }.disabled(!canOperate)
+            } else {
+                Text("Update the Host Mac to manage Orbiters.")
+            }
         }
 
-        private func openAgent() {
-            guard let instance = snapshot?.instance else { return }
+        private func send() {
+            guard canSend, let captured = snapshot else { return }
+            if captured.instance != nil {
+                do { try submit(drafts.beginSend(host: host.id, snapshot: captured)) }
+                catch { self.error = error.localizedDescription }
+                return
+            }
+            let initial = localDraft
+            history.invalidateRequests()
+            working = true
+            Task {
+                do {
+                    let ready = try await endpoint.prepareToSend(captured)
+                    working = false
+                    guard conversation == captured.conversationID, localDraft == initial, canOperate else { return }
+                    _ = try adopt(ready, requested: captured.conversationID)
+                    try submit(drafts.beginSend(host: host.id, snapshot: ready))
+                } catch {
+                    working = false
+                    self.error = error.localizedDescription
+                }
+            }
+        }
+
+        private func openAgent(_ target: AgentID? = nil) {
+            guard let agent = target ?? snapshot?.instance?.agentID else { return }
             working = true
             presentationTask?.cancel()
             presentationTask = Task {
                 defer { working = false }
                 do {
-                    let current = try await AgentWorkflowEndpoint.remote(host, manager: connections).currentInstance(instance)
+                    let available = try await AgentWorkflowEndpoint.remote(host, manager: connections).instances(hostID: agent.hostID)
                     try Task.checkCancellation()
                     guard
+                        let current = agent.resolve(in: available, identity: { $0.agentID }).value, current.readiness != .unavailable,
                         let catalog = workspaces.catalogs[host.id], catalog.scope.hostID == current.hostID,
                         let reference = catalog.reference(paneID: current.paneID), let route = catalog.resolve(reference),
                         route.identity.isSamePane(as: current.workspacePane),

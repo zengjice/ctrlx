@@ -245,6 +245,8 @@ struct OrbieChatReviewTests {
     @Test(arguments: ["selected-management", "new-management", "alias-management", "other-management"])
     func managementPreservesTheUnifiedChatHistory(surface: String) async throws {
         try await withFixture { coordinator, f, orbie in
+            coordinator.agentRuntimeCatalog = f.catalog
+            coordinator.agentMessages = f.interaction
             var service = await f.orbiters()
             service.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
             let id = try await service.create(pluginID: "codex", providerID: nil)
@@ -284,7 +286,9 @@ struct OrbieChatReviewTests {
                 try press(await control("Manage Orbiters…", in: main))
                 try await wait { !window.sheets.isEmpty }
                 let sheet = try #require(window.sheets.first)
-                try await browseManagementHistory(sheet, title: "Expert")
+                _ = try await control("Expert", in: sheet)
+                _ = try await control("Create Orbiter…", in: sheet)
+                #expect(service.contacts.isEmpty && coordinator.orbiePanel.selectedAgentID == id)
                 try press(await control("Close", in: sheet))
                 try await wait { window.sheets.isEmpty }
             } else if surface == "new-management" || surface == "alias-management" {
@@ -406,8 +410,13 @@ struct OrbieChatReviewTests {
         let (mode, orbiter) = scenario
         try await withFixture { coordinator, f, original in
             let service = await f.orbiters()
-            service.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
-            let id = try await service.create(pluginID: "codex", providerID: nil)
+            let id: String
+            if mode == "alias" {
+                service.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
+                id = try await service.create(pluginID: "codex", providerID: nil)
+            } else {
+                id = try await f.startSavedBot(service, draft: "Investigate")
+            }
             let expert = try #require(service.agents.first)
             let expertInstance = try #require(service.currentInstance(expert))
             var otherID: String?
@@ -663,8 +672,7 @@ struct OrbieChatReviewTests {
                 let service = await f.orbiters()
                 var id = "orbie"
                 if isOrbiter {
-                    service.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
-                    id = try await service.create(pluginID: "codex", providerID: nil)
+                    id = try await f.startSavedBot(service, draft: "Investigate")
                     let record = try #require(service.agents.first)
                     instance = try #require(service.currentInstance(record))
                     service.historyAgentID = id

@@ -1,4 +1,5 @@
 import CodexPluginCore
+import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -171,6 +172,7 @@ extension AppCoordinator {
             for await _ in await messages.store.changes() {
                 guard !Task.isCancelled, let self, let orbie = self.orbie else { return }
                 do {
+                    await self.publishBotOutcomes()
                     try await orbie.reconcileDelegations { notice, paneID in
                         await self.deliverNotification(notice, paneID: paneID)
                     }
@@ -182,5 +184,34 @@ extension AppCoordinator {
             }
         }
         await refreshOrbieSessionPlacement()
+        orbiterScheduleTask?.cancel()
+        orbiterScheduleTask = Task { [weak self, weak orbiters] in
+            while !Task.isCancelled, orbiters != nil {
+                await self?.publishBotOutcomes()
+                await orbiters?.runDueBots()
+                // Launch failures have no message-store event to wake the observer.
+                await self?.publishBotOutcomes()
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+    }
+
+    private func publishBotOutcomes() async {
+        do {
+            for outcome in try await orbiters?.consumeBotOutcomes() ?? [] {
+                if outcome.quiet, let message = outcome.message {
+                    let instance = message.instance
+                    let handled = MarkHandled(expectedInstance: instance, expectedCompletion: message.completionTurn)
+                    if windowManager.markRoomHandled(paneId: instance.paneID, completion: handled) {
+                        await connectedViewerManager?.pushSessionStateToAll()
+                        await broadcastBadgeDecreaseIfNeeded()
+                    }
+                } else {
+                    let notice = AgentNotificationPresentation(title: outcome.title, body: outcome.failure ?? "Scheduled check complete. Open the conversation to read the result.", paneState: nil, agentID: outcome.message?.agentID, eventType: "orbie.scheduled", orbiter: outcome.target)
+                    await deliverNotification(notice, paneID: outcome.message?.instance.paneID)
+                }
+            }
+        } catch is CancellationError { return }
+        catch { Logger(label: "com.jicezeng.ctrlx.agent-messages").error("Failed to reconcile scheduled reply: \(error.localizedDescription)") }
     }
 }

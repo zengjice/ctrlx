@@ -1,3 +1,4 @@
+import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
@@ -52,6 +53,7 @@ final class AgentInteractionTestSupport {
     var writes: [String] = []
     var launches: [UUID: WorkspacePaneIdentity] = [:]
     var lostCreateReply = false
+    var rejectLaunch = false
     var newConversationHasIdentity = true
     var lostWriteReply = false
     var beforeWrite: (() -> Void)?
@@ -166,6 +168,9 @@ final class AgentInteractionTestSupport {
     }
 
     func create(_ id: UUID, pluginID: String, title: String, directory: String) throws -> WorkspacePaneIdentity {
+        if rejectLaunch {
+            throw OrbieSessionPlacement.NotStarted(reason: "Engine unavailable")
+        }
         let pane = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let pid = Int32(100 + launches.count)
         launches[id] = pane
@@ -196,7 +201,7 @@ final class AgentInteractionTestSupport {
     }
 
     func orbiters(source: AgentWorkflowInstance? = nil, recovery: AgentRoleRecovery? = nil) async -> OrbiterService {
-        let service = OrbiterService(store: .init(paths: paths, hostID: hostID), interaction: interaction, recovery: recovery, enabled: { true }, forkSource: {
+        let service = OrbiterService(store: .init(paths: paths, hostID: hostID), interaction: interaction, recovery: recovery, vocabulary: .fileBacked(url: root.appendingPathComponent("vocabulary.json")), enabled: { true }, forkSource: {
             guard let source else { throw AgentWorkflowError("Orbie is unavailable") }
             return source
         }, launch: { [self] creation in
@@ -204,6 +209,17 @@ final class AgentInteractionTestSupport {
         }, locateCreation: { [self] in launches[$0] })
         await service.refresh()
         return service
+    }
+
+    func startSavedBot(_ service: OrbiterService, title: String = "Expert", draft: String = "") async throws -> String {
+        var bot = OrbiterBot()
+        bot.name = title
+        bot.directory = root.path
+        bot.instructions = "Review assigned work"
+        let record = try await service.saveBot(bot)
+        _ = try await service.prepareBot(record.id, revision: #require(record.bot?.revision))
+        service.drafts[record.id] = draft
+        return record.id
     }
 
     func complete(_ message: AgentMessage, answer: String = "verified answer", failure: Bool = false) async throws {

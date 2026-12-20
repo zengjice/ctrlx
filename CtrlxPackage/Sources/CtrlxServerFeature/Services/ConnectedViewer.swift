@@ -453,6 +453,7 @@ final public class ConnectedViewer: Identifiable {
         isQuestion: Bool? = nil,
         agentID: AgentID? = nil,
         eventType: String? = nil,
+        orbiter: OrbiterNotificationTarget? = nil,
         workflow: AgentWorkflowNotificationTarget? = nil,
         includeLiveNotification: Bool = true
     ) async -> Bool {
@@ -474,6 +475,7 @@ final public class ConnectedViewer: Identifiable {
             pairId: id,
             paneId: paneId,
             agentID: agentID,
+            orbiter: orbiter,
             workflow: workflow,
             timestamp: Date(),
             action: action
@@ -524,6 +526,7 @@ final public class ConnectedViewer: Identifiable {
                 isQuestion: isQuestion,
                 agentID: content.agentID,
                 eventType: content.eventType,
+                orbiter: content.orbiter,
                 workflow: content.workflow
             )
         )

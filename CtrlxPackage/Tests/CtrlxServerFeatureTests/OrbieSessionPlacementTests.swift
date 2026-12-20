@@ -304,7 +304,7 @@ struct OrbieSessionPlacementTests {
                 let old = try await tmux.captureWorkspacePane(target: legacy.paneId)
                 let linked = try await tmux.runTmuxCommand(["link-window", "-s", legacy.paneId, "-t", TmuxService.sessionTarget(other.sessionName)])
                 try #require(linked.isSuccess)
-                let oldRecord = OrbiterRecord(agentID: .init(hostID: f.hostID, paneID: old.identity.paneID), pane: old.identity)
+                let oldRecord = OrbiterRecord(bot: OrbiterBot(), agentID: .init(hostID: f.hostID, paneID: old.identity.paneID), pane: old.identity)
                 try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [oldRecord]))
                 let coordinator = makeCoordinator(f, socket: socket)
                 coordinator.orbieSessionPlacement = placement
@@ -431,7 +431,7 @@ struct OrbieSessionPlacementTests {
     }
 
     @Test(arguments: [false, true])
-    func legacyOrbitersWithoutAMainBindingEstablishOneOwnedSession(concurrentLaunch: Bool) async throws {
+    func savedOrbitersWithoutAMainBindingEstablishOneOwnedSession(concurrentLaunch: Bool) async throws {
         try await withTmux { tmux, _, socket in
             let f = try await AgentInteractionTestSupport()
             do {
@@ -443,7 +443,7 @@ struct OrbieSessionPlacementTests {
                     let created = try await tmux.createSession(baseName: name, width: 120, height: 40)
                     let source = try await tmux.captureWorkspacePane(target: created.paneId)
                     original.append(source.identity)
-                    records.append(OrbiterRecord(agentID: .init(hostID: f.hostID, paneID: source.identity.paneID), pane: source.identity))
+                    records.append(OrbiterRecord(bot: OrbiterBot(), agentID: .init(hostID: f.hostID, paneID: source.identity.paneID), pane: source.identity))
                     pids[created.paneId] = try await tmux.runTmuxCommand(["display-message", "-p", "-t", created.paneId, "#{pane_pid}"]).stdoutString
                 }
                 try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: records))
@@ -580,10 +580,10 @@ struct OrbieSessionPlacementTests {
             defer { release.finish() }
             do {
                 var records: [OrbiterRecord] = []
-                for name in ["Expert", "Reviewer"] {
+                for name in ["Expert", "Reviewer", "Legacy"] {
                     let created = try await tmux.createSession(baseName: name, width: 120, height: 40)
                     let source = try await tmux.captureWorkspacePane(target: created.paneId)
-                    records.append(OrbiterRecord(agentID: .init(hostID: f.hostID, paneID: source.identity.paneID), pane: source.identity))
+                    records.append(OrbiterRecord(bot: name == "Legacy" ? nil : OrbiterBot(), agentID: .init(hostID: f.hostID, paneID: source.identity.paneID), pane: source.identity))
                 }
                 try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: records))
                 let firstRead = LockIsolated(false), failing = LockIsolated(mode != "in-flight")
@@ -636,13 +636,15 @@ struct OrbieSessionPlacementTests {
                         } operation: {
                             try await self.linkedPaneLocations(tmux)
                         }
-                        #expect(Set(beforeRetry.map(\.sessionName)) == ["Expert", "Reviewer"])
+                        #expect(Set(beforeRetry.map(\.sessionName)) == ["Expert", "Reviewer", "Legacy"])
                         failing.setValue(false)
                         await coordinator.refreshOrbieSessionPlacement()
                     }
                     #expect(coordinator.orbieSessionPlacementIssue == nil)
                     let final = try await linkedPaneLocations(tmux)
-                    #expect(Set(final.compactMap { $0.workspaceIdentity?.sessionID }).count == 1)
+                    #expect(Set(final.compactMap { $0.workspaceIdentity?.sessionID }).count == 2)
+                    let legacy = try #require(records.last?.pane)
+                    #expect(final.first { $0.workspaceIdentity?.paneID == legacy.paneID }?.workspaceIdentity?.sessionID == legacy.sessionID)
                     #expect(Set(final.compactMap { $0.workspaceIdentity?.paneID }) == Set(records.compactMap { $0.agentID?.paneID }))
                     await coordinator.orbiters?.shutdown()
                     coordinator.orbiters = nil
@@ -770,7 +772,7 @@ struct OrbieSessionPlacementTests {
                 let old = try await tmux.captureWorkspacePane(target: legacy.paneId)
                 let linked = try await tmux.runTmuxCommand(["link-window", "-s", legacy.paneId, "-t", TmuxService.sessionTarget(other.sessionName)])
                 try #require(linked.isSuccess)
-                let oldRecord = OrbiterRecord(agentID: .init(hostID: f.hostID, paneID: old.identity.paneID), pane: old.identity)
+                let oldRecord = OrbiterRecord(bot: OrbiterBot(), agentID: .init(hostID: f.hostID, paneID: old.identity.paneID), pane: old.identity)
                 try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [oldRecord]))
                 let marker = f.root.appendingPathComponent("resumed")
                 let executable = f.root.appendingPathComponent("fixture-codex")

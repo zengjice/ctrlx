@@ -11,6 +11,7 @@ struct OrbieChatSidebar: View {
     let items: [Item]
     let selection: String
     let select: (String) -> Void
+    var create: (() -> Void)? = nil
     var manage: (() -> Void)? = nil
     @State private var query = ""
 
@@ -44,6 +45,9 @@ struct OrbieChatSidebar: View {
             }
             if let manage {
                 Divider()
+                if let create {
+                    Button("Create Orbiter…", action: create).buttonStyle(.plain)
+                }
                 Button("Manage Orbiters…", action: manage).buttonStyle(.plain).padding(.vertical, 6)
             }
         }.padding(12).frame(width: 224).background(.quaternary.opacity(0.25))
@@ -58,6 +62,7 @@ struct OrbieChatPicker: View {
     let title: String
     let subtitle: String?
     let select: (String) -> Void
+    var showBots: ((OrbiterManagerRoute.Page) -> Void)? = nil
     @State private var presented = false
 
     var body: some View {
@@ -72,10 +77,18 @@ struct OrbieChatPicker: View {
         .accessibilityLabel("Choose Orbie or Orbiter")
         .accessibilityIdentifier("orbie-conversation-picker")
         .popover(isPresented: $presented, arrowEdge: .bottom) {
-            OrbieChatSidebar(items: items, selection: selection, select: { id in
-                presented = false
-                select(id)
-            }).frame(height: 300)
+            OrbieChatSidebar(
+                items: items,
+                selection: selection,
+                select: { id in
+                    presented = false
+                    select(id)
+                },
+                create: showBots.map { show in { presented = false
+                    show(.create) } },
+                manage: showBots.map { show in { presented = false
+                    show(.directory) } }
+            ).frame(height: 300)
         }
     }
 }

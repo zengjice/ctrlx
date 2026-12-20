@@ -24,6 +24,75 @@ struct OrbieChatHostTests {
     }
 
     @Test
+    func remoteBotRequiresConfirmationAndVerifiesItsFirstDelivery() async throws {
+        let f = try await AgentInteractionTestSupport()
+        let service = await f.orbie()
+        try await service.create(pluginID: "codex", providerID: "inherited")
+        let host = coordinator(f, service: service)
+        host.orbiters = await f.orbiters()
+        let client = host.localBotEndpoint
+        let info = try await client.request(.orbiterDirectory(offset: 0), hostID: f.hostID)
+        #expect(info.directory?.providerID == "inherited")
+        let id = UUID()
+        try await service.send(text: "Track the releases", id: id)
+        let message = try #require(try await f.interaction.store.message(id))
+        try await f.complete(message, answer: "Confirmed sources\n" + OrbiterSuggestion.format)
+        let preview = try await client.request(.orbiterDraft(conversationID: "orbie", messageID: id), hostID: f.hostID)
+        let draft = try #require(preview.bot)
+        #expect(host.orbiters?.contacts.isEmpty == true && draft.sourceMessageID == id)
+        await #expect(throws: AgentWorkflowError.self) { try await client.request(.saveBot(draft)) }
+        for _ in 1...2 {
+            let saved = try await client.request(.saveBot(draft), hostID: f.hostID)
+            #expect(saved.createdConversationID == draft.conversationID)
+        }
+        #expect(host.orbiters?.contacts.count == 1 && f.launches.count == 1)
+        let page = try await client.request(.snapshot(conversationID: draft.conversationID, endingAt: nil), hostID: f.hostID)
+        let state = try #require(page.snapshot)
+        #expect(state.botVersion == 1 && state.instance == nil && state.availability == nil)
+        let ready = try await client.prepareToSend(state)
+        let preferences = PreferencesService.inMemory()
+        let drafts = OrbieChatDrafts(preferences: preferences)
+        drafts.setText("Update", host: "viewer", conversation: state.conversationID)
+        _ = try drafts.beginSend(host: "viewer", snapshot: ready)
+        var edited = try #require(host.orbiters?.contacts.first?.bot)
+        edited.instructions = "Only track production releases"
+        let updated = try await client.request(.saveBot(edited), hostID: f.hostID)
+        let attempt = try #require(OrbieChatDrafts(preferences: preferences).draft(host: "viewer", conversation: state.conversationID).attempt)
+        #expect(attempt.botRevision == 1 && updated.bot?.revision == 2)
+        let request = ManageOrbieChat.Operation.send(conversationID: state.conversationID, id: attempt.id, text: attempt.text)
+        for revision in [nil, attempt.botRevision] {
+            await #expect(throws: AgentWorkflowError.self) {
+                try await client.request(request, hostID: state.hostID, instance: attempt.instance, botRevision: revision)
+            }
+        }
+        #expect(f.writes.count == 1 && host.orbiters?.contacts.first?.messageIDs.isEmpty == true)
+        let fresh = try await client.request(.snapshot(conversationID: state.conversationID, endingAt: nil), hostID: f.hostID)
+        let current = try #require(fresh.snapshot)
+        for _ in 1...2 {
+            let receipt = try await client.request(request, hostID: state.hostID, instance: current.instance, botRevision: current.botRevision)
+            #expect(receipt.acceptedMessageFailed == false && f.writes.count == 2)
+        }
+        try await f.cleanup()
+    }
+
+    @Test
+    func scheduledFailureOpensTheBotWithoutLaunchingATab() async throws {
+        let f = try await AgentInteractionTestSupport()
+        let host = await coordinator(f, service: f.orbie())
+        let orbiters = await f.orbiters()
+        host.orbiters = orbiters
+        var bot = OrbiterBot()
+        bot.name = "Watcher"
+        bot.instructions = "Check releases"
+        let saved = try await orbiters.saveBot(bot)
+        host.orbiePanel.start { }
+        defer { host.orbiePanel.stop() }
+        host.openAgentNotification(nil, pairID: nil, orbiter: .init(hostID: f.hostID, botID: bot.id))
+        #expect(host.orbiePanel.selectedAgentID == saved.id && f.launches.isEmpty)
+        try await f.cleanup()
+    }
+
+    @Test
     func remoteSendAndRetryWriteOnceWithoutConsumingMacDraft() async throws {
         let f = try await AgentInteractionTestSupport()
         let service = await f.orbie()

@@ -12,6 +12,7 @@ struct OrbieConversationView: View {
     var onHeight: (CGFloat) -> Void = { _ in }
     var onGiveToOrbie: ((AgentMessage) -> Void)?
     var onSelectOrbiter: ((String) -> Void)?
+    var onSaveBot: ((UUID) -> Void)?
     var originalRequestID: UUID?
     var latestRequestID: UUID?
     var isLatestPage = true
@@ -29,10 +30,11 @@ struct OrbieConversationView: View {
         let agentTitles: [String: String]
         let waitingForUser: [AgentWorkflowInstance]
         let offersGiveToOrbie: Bool
+        let botPolicy: OrbiterSuggestionPolicy?
     }
 
     private var presentationInput: PresentationInput {
-        .init(messages: messages, agentTitles: Dictionary(uniqueKeysWithValues: (coordinator.orbiters?.agents ?? []).map { ($0.id, $0.title) }), waitingForUser: coordinator.orbiters?.instances.filter { $0.readiness == .awaitingHuman } ?? [], offersGiveToOrbie: onGiveToOrbie != nil)
+        .init(messages: messages, agentTitles: Dictionary(uniqueKeysWithValues: (coordinator.orbiters?.agents ?? []).map { ($0.id, $0.title) }), waitingForUser: coordinator.orbiters?.instances.filter { $0.readiness == .awaitingHuman } ?? [], offersGiveToOrbie: onGiveToOrbie != nil, botPolicy: onSaveBot == nil ? nil : .init(index: coordinator.orbiters?.index, main: orbiterID == nil))
     }
 
     private var conversationInstance: AgentWorkflowInstance? {
@@ -41,6 +43,13 @@ struct OrbieConversationView: View {
             return service?.record(forChatID: orbiterID).flatMap { service?.currentInstance($0) }
         }
         return coordinator.orbie?.instance
+    }
+
+    private var replyInstance: AgentWorkflowInstance? {
+        guard
+            let orbiterID, let service = coordinator.orbiters,
+            let record = service.record(forChatID: orbiterID), let last = messages.last else { return conversationInstance }
+        return service.sourceInstance(for: last, in: record)
     }
 
     private var pendingStatus: RichChatPendingStatus {
@@ -61,8 +70,8 @@ struct OrbieConversationView: View {
                 request = FileRequest(messageID: id, path: path)
             }, imageLoader: loadImage, htmlLoader: loadHTML, onHeight: onHeight, originalRequestID: originalRequestID, latestRequestID: latestRequestID, pendingStatus: pendingStatus)
                 .onAgentReplyRead(
-                    instance: conversationInstance,
-                    pane: conversationInstance.flatMap { coordinator.windowManager.paneStates[$0.paneID] },
+                    instance: replyInstance,
+                    pane: replyInstance.flatMap { coordinator.windowManager.paneStates[$0.paneID] },
                     message: presentedMessages.last, isLatestPage: isLatestPage
                 ) { completion in
                     guard
@@ -80,7 +89,7 @@ struct OrbieConversationView: View {
         .task(id: presentationInput) {
             let input = presentationInput
             let work = Task.detached(priority: .userInitiated) {
-                input.messages.map { AgentMessagePresentation.make($0, agentTitles: input.agentTitles, offersGiveToOrbie: input.offersGiveToOrbie, waitingForUser: input.waitingForUser) }
+                input.messages.map { AgentMessagePresentation.make($0, agentTitles: input.agentTitles, offersGiveToOrbie: input.offersGiveToOrbie, waitingForUser: input.waitingForUser, botPolicy: input.botPolicy) }
             }
             let result = await withTaskCancellationHandler {
                 await work.value
@@ -137,9 +146,17 @@ struct OrbieConversationView: View {
     private func action(_ id: UUID, _ action: String) {
         guard let message = messages.first(where: { $0.id == id }) else { return }
         switch action {
+        case "save-bot",
+             "preview-bot": onSaveBot?(id)
+        case "dismiss-bot":
+            guard let hostID = coordinator.orbie?.record?.hostID else { return }
+            Task {
+                do { _ = try await coordinator.localBotEndpoint.request(.dismissOrbiterSuggestion(messageID: id), hostID: hostID) }
+                catch { issue = error.localizedDescription }
+            }
         case "copy":
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(message.answer ?? "", forType: .string)
+            NSPasteboard.general.setString(OrbieAgentCatalog.displayAnswer(message.answer ?? ""), forType: .string)
         case "give": onGiveToOrbie?(message)
         case "stop": onStop(message)
         case "attachments":
@@ -147,7 +164,9 @@ struct OrbieConversationView: View {
         default:
             Task {
                 do {
-                    if action.hasPrefix("orbiter:") {
+                    if let target = OrbieChatEndpoint.delegatedAgent(action, hostID: message.instance.hostID) {
+                        coordinator.revealAgentTab(target, pairID: nil)
+                    } else if action.hasPrefix("orbiter:") {
                         let id = String(action.dropFirst("orbiter:".count))
                         if let onSelectOrbiter {
                             onSelectOrbiter(id)
@@ -168,7 +187,7 @@ struct OrbieConversationView: View {
 
     private func source(for message: AgentMessage) async throws -> (RepositoryFileContext, FileBrowserSource, PaneState) {
         let current: AgentWorkflowInstance? = if let orbiterID, let record = coordinator.orbiters?.agents.first(where: { $0.id == orbiterID }) {
-            coordinator.orbiters?.currentInstance(record)
+            coordinator.orbiters?.sourceInstance(for: message, in: record)
         } else if orbiterID == nil {
             coordinator.orbie?.instance
         } else {
