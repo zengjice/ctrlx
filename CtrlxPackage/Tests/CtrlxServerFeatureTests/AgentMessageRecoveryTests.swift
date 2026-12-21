@@ -396,7 +396,7 @@ struct AgentMessageRecoveryTests {
             await coordinator.handleAgentWorkflowEvent(event, peer: peer)
         }, onUnconfirmedSubmission: { event, peer in
             await coordinator.handleAgentWorkflowEvent(event, peer: peer, unconfirmedSubmission: true)
-        }, withCurrentEvent: { _, _, operation in
+        }, withCurrentEvent: { _, _, _, operation in
             guard paneAvailable.value else { return false }
             await operation()
             return true

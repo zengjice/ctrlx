@@ -490,9 +490,9 @@ struct AgentWorkflowNativeEventsTests {
         }, onUnconfirmedSubmission: { event, peer in
             do { try await router.receiveUnconfirmedSubmission(event, peer: peer) }
             catch { Issue.record(Comment(rawValue: error.localizedDescription)) }
-        }, withCurrentEvent: { event, peer, operation in
+        }, withCurrentEvent: { event, peer, recordSequence, operation in
             // The process can retain both writers after /new.
-            guard conversation.withValue({ $0.accept(event, nativeConversationID: nil, source: peer?.processes.first) }) else { return false }
+            guard conversation.withValue({ $0.accept(event, nativeConversationID: nil, source: peer?.processes.first, recordSequence: recordSequence) }) else { return false }
             await operation()
             return true
         })
@@ -581,7 +581,7 @@ struct AgentWorkflowNativeEventsTests {
         }, onUnconfirmedSubmission: { event, peer in
             do { try await router.receiveUnconfirmedSubmission(event, peer: peer) }
             catch { Issue.record(Comment(rawValue: error.localizedDescription)) }
-        }, withCurrentEvent: { _, _, operation in
+        }, withCurrentEvent: { _, _, _, operation in
             guard writerAvailable.value else { return false }
             await operation()
             return true

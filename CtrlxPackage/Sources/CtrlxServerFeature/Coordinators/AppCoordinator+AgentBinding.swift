@@ -17,7 +17,12 @@ extension AppCoordinator {
         return context.matches(windowManager.paneStates[context.binding.paneID], runtimeID: identities.runtimeID)
     }
 
-    func withCurrentPluginEvent(_ event: PluginEvent, peer: PluginIngressPeer?, operation: @escaping @Sendable () async -> Void) async -> Bool {
+    func withCurrentPluginEvent(
+        _ event: PluginEvent,
+        peer: PluginIngressPeer?,
+        recordSequence: Bool = true,
+        operation: @escaping @Sendable () async -> Void
+    ) async -> Bool {
         guard let peer, let paneID = event.tmuxPane, let registry = pluginRegistry else { return false }
         guard windowManager.paneStates[paneID] != nil else { return false }
         let previous = windowManager.currentAgentBinding(forPane: paneID)
@@ -39,9 +44,18 @@ extension AppCoordinator {
         if CodexProcessSessionReader.supports(pluginID: event.pluginID), windowManager.paneStates[paneID]?.claudeSessionID != event.sessionID {
             nativeConversationID = await identities.codexSessionID(binding.processID, binding.runtimeID)
         }
-        guard let context = windowManager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: nativeConversationID) else { return false }
-        windowManager.recordNativeApprovalCompletion(event, context: context)
-        windowManager.recordLocalRound(event, runtimeID: binding.runtimeID)
+        guard
+            let context = windowManager.acceptCurrentEvent(
+                event,
+                binding: binding,
+                peer: peer,
+                nativeConversationID: nativeConversationID,
+                recordSequence: recordSequence
+            ) else { return false }
+        if recordSequence {
+            windowManager.recordNativeApprovalCompletion(event, context: context)
+            windowManager.recordLocalRound(event, runtimeID: binding.runtimeID)
+        }
         await AgentEventContext.$current.withValue(context) { await operation() }
         return true
     }

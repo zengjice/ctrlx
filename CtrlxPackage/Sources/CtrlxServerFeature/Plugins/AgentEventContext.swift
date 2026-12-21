@@ -55,7 +55,12 @@ struct AgentConversationEvidence {
         completedNativeStateRevision = max(revision, completedNativeStateRevision ?? revision)
     }
 
-    mutating func accept(_ event: PluginEvent, nativeConversationID: String?, source: PluginIngressPeer.Process? = nil) -> Bool {
+    mutating func accept(
+        _ event: PluginEvent,
+        nativeConversationID: String?,
+        source: PluginIngressPeer.Process? = nil,
+        recordSequence: Bool = true
+    ) -> Bool {
         guard nativeConversationID == nil || nativeConversationID == event.sessionID else { return false }
         let sameSource = source != nil && source?.runtimeID == latestSource?.runtimeID
         // A resident bridge keeps its counter across extension reloads. Once
@@ -69,10 +74,7 @@ struct AgentConversationEvidence {
             incoming.startSeconds < $0.startSeconds || (incoming.startSeconds == $0.startSeconds && incoming.startMicroseconds < $0.startMicroseconds)
         }} ?? false
         if event.sessionID == conversationID {
-            if !older, let source {
-                latestSource = source
-                latestSequence = event.sourceSequence
-            }
+            recordAcceptedSource(source, sequence: event.sourceSequence, older: older, sameSource: sameSource, recordSequence: recordSequence)
             return true
         }
         guard verifiedConversation || !older else { return false }
@@ -88,10 +90,24 @@ struct AgentConversationEvidence {
                     && (event.conversationStarted == true || event.workflow?.kind == .submitted)
             ) else { return false }
         switchConversation(to: event.sessionID)
-        if !older, let source {
-            latestSource = source
-            latestSequence = event.sourceSequence
-        }
+        recordAcceptedSource(source, sequence: event.sourceSequence, older: older, sameSource: sameSource, recordSequence: recordSequence)
         return true
+    }
+
+    private mutating func recordAcceptedSource(
+        _ source: PluginIngressPeer.Process?,
+        sequence: UInt64?,
+        older: Bool,
+        sameSource: Bool,
+        recordSequence: Bool
+    ) {
+        guard !older, let source else { return }
+        if recordSequence {
+            latestSource = source
+            latestSequence = sequence
+        } else if !sameSource {
+            latestSource = source
+            latestSequence = nil
+        }
     }
 }

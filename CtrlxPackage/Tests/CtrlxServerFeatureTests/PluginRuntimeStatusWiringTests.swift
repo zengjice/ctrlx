@@ -49,7 +49,7 @@
         func questionResolutionRequiresCurrentEvent(current: Bool) async {
             let manager = makeWindowManager()
             manager.applyQuestions(.init(pluginID: "antigravity", sessionID: "native", notification: .init(title: "Question", body: "Which?", isQuestion: true, questionID: "native:call"), tmuxPane: "%7", sourceSequence: 10))
-            let dispatcher = PluginEventDispatcher(onQuestions: { await manager.applyQuestions($0) }, withCurrentEvent: { _, _, operation in
+            let dispatcher = PluginEventDispatcher(onQuestions: { await manager.applyQuestions($0) }, withCurrentEvent: { _, _, _, operation in
                 guard current else { return false }
                 await operation()
                 return true
@@ -87,8 +87,8 @@
                 started.continuation.yield()
                 var wait = release.stream.makeAsyncIterator()
                 _ = await wait.next()
-            }, withCurrentEvent: { event, peer, operation in
-                let accepted = evidence.withValue { $0.accept(event, nativeConversationID: nil, source: peer?.processes.first) }
+            }, withCurrentEvent: { event, peer, recordSequence, operation in
+                let accepted = evidence.withValue { $0.accept(event, nativeConversationID: nil, source: peer?.processes.first, recordSequence: recordSequence) }
                 if event.sourceSequence == 10 {
                     oldAccepted.setValue(accepted)
                 }

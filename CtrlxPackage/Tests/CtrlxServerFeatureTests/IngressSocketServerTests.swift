@@ -1,4 +1,5 @@
 #if os(macOS)
+    import CtrlxCommon
     import CtrlxNetworking
     import CtrlxPluginProtocol
     import Darwin
@@ -93,6 +94,105 @@
         func shutdown() async {
             await base.shutdown()
         }
+    }
+
+    private actor DeferredToolPermissionCore: PluginCore, PluginDeferredIngress {
+        private var pending: (pane: String, conversation: String, sequence: UInt64, emit: @Sendable (PluginEvent) async -> Void)?
+
+        func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) -> Bool {
+            guard
+                frame.pluginID == "antigravity",
+                let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
+                payload["hookEventName"] as? String == "PreToolUse",
+                let conversation = payload["conversationId"] as? String,
+                let pane = frame.tmuxPane,
+                let sequence = (payload["sourceSequence"] as? NSNumber)?.uint64Value else { return false }
+            pending = (pane, conversation, sequence, emit)
+            return true
+        }
+
+        func emitDeferredPermission(isAutoApprovable: Bool, clearPending: Bool = true) async {
+            guard let item = pending else { return }
+            if clearPending {
+                pending = nil
+            }
+            await item.emit(PluginEvent(
+                pluginID: "antigravity",
+                sessionID: item.conversation,
+                state: .awaitingPermission(
+                    .init(title: "Run command", description: "rsync -az --delete", isAutoApprovable: isAutoApprovable),
+                    requestID: "req-\(item.sequence)"
+                ),
+                notification: .init(title: "Antigravity", body: "An action needs your permission.", kind: .approval),
+                tmuxPane: item.pane,
+                sourceSequence: item.sequence
+            ))
+        }
+
+        func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
+            guard
+                let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
+                let conversation = payload["conversationId"] as? String,
+                let pane = frame.tmuxPane else { return nil }
+            let sequence = (payload["sourceSequence"] as? NSNumber)?.uint64Value
+            if frame.pluginID == "codex", payload["hook_event_name"] as? String == "PermissionRequest" {
+                return PluginEvent(
+                    pluginID: "codex",
+                    sessionID: conversation,
+                    state: .awaitingPermission(.init(title: "Bash", description: "echo", isAutoApprovable: true), requestID: "codex-req"),
+                    tmuxPane: pane,
+                    sourceSequence: sequence
+                )
+            }
+            if payload["hookEventName"] as? String == "SessionStart" {
+                return PluginEvent(
+                    pluginID: frame.pluginID,
+                    sessionID: conversation,
+                    state: .idle,
+                    tmuxPane: pane,
+                    conversationStarted: true,
+                    sourceSequence: sequence
+                )
+            }
+            if payload["hookEventName"] as? String == "PreInvocation" {
+                return PluginEvent(
+                    pluginID: frame.pluginID,
+                    sessionID: conversation,
+                    state: .working,
+                    tmuxPane: pane,
+                    workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: "/tmp/native.jsonl", text: "Prompt"),
+                    sourceSequence: sequence
+                )
+            }
+            return PluginEvent(
+                pluginID: frame.pluginID,
+                sessionID: conversation,
+                tmuxPane: pane,
+                sourceSequence: sequence
+            )
+        }
+
+        func initialize(_: PluginEnv, host _: any PluginHost) { }
+        func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) { }
+        func refreshProjects() { }
+        func commandForLaunch(projectPath _: String) -> LaunchCommand? {
+            nil
+        }
+
+        func install(configRoot _: String?) -> InstallResult {
+            .alreadyInstalled
+        }
+
+        func uninstall(configRoot _: String?) { }
+        func installStatus(configRoot _: String?) -> PluginInstallStatus {
+            .notInstalled
+        }
+
+        func applySettings(_: Data) -> SettingsResult {
+            .applied
+        }
+
+        func shutdown() { }
     }
 
     @Suite("IngressSocketServer")
@@ -220,7 +320,7 @@
                         #expect(pane == "%1")
                         return mode != "off"
                     },
-                    withCurrentEvent: { _, _, operation in
+                    withCurrentEvent: { _, _, _, operation in
                         guard mode != "stale" else { return false }
                         await operation()
                         return true
@@ -245,6 +345,392 @@
             }
         }
 
+        @Test(
+            "Antigravity deferred permission prompt survives PreToolUse policy check under real conversation evidence",
+            arguments: ["yolo", "yoloFirstHook", "manual", "stale"]
+        )
+        func antigravityDeferredPermissionSurvivesPreToolAutoApproval(mode: String) async throws {
+            let livePeer = try #require(PluginIngressPeerClient.liveValue.captureProcess(getpid()))
+            let process = try #require(livePeer.processes.first)
+            let activeConversation = UUID().uuidString.lowercased()
+            let eventConversation = mode == "stale" ? UUID().uuidString.lowercased() : activeConversation
+            let yoloEnabled = mode == "yolo" || mode == "yoloFirstHook" || mode == "stale"
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[PluginIngressPeerClient.self] = .liveValue
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in process.runtimeID }
+            } operation: {
+                let manager = await MainActor.run {
+                    let tmux = TmuxService()
+                    let settings = AppSettings()
+                    let manager = MirrorWindowManager(
+                        settings: settings, tmuxService: tmux,
+                        paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                        editorSessionManager: EditorSessionManager()
+                    )
+                    manager.setPaneStatesForPreview([.init(
+                        paneId: "%1", sessionName: "work", tmuxWindowId: "@1",
+                        workspaceIdentity: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                    )])
+                    manager.reconcileDetectedAgentSessions(["%1": .init(path: "/fixture", pluginID: "antigravity", processIDs: ["\(process.processID)"])])
+                    manager.setYoloMode(enabled: yoloEnabled, for: "%1")
+                    return manager
+                }
+                let binding = try #require(await MainActor.run { manager.currentAgentBinding(forPane: "%1") })
+                if mode != "yoloFirstHook" {
+                    let seed = PluginEvent(pluginID: "antigravity", sessionID: activeConversation, state: .working, tmuxPane: "%1", sourceSequence: 100)
+                    let seeded = await MainActor.run {
+                        manager.acceptCurrentEvent(seed, binding: binding, peer: livePeer, nativeConversationID: nil) != nil
+                    }
+                    #expect(seeded)
+                }
+
+                let approvals = Mutex<[String]>([])
+                let states = Mutex<[AgentState]>([])
+                let notifications = Mutex<Int>(0)
+                let logs = Mutex<[LogLine]>([])
+                let dispatcher = PluginEventDispatcher(
+                    onState: { _, _, state, _, _, _ in states.withLock { $0.append(state) } },
+                    onNotification: { _, _, _, _ in notifications.withLock { $0 += 1 } },
+                    onAutoApprove: { _, _, requestID in
+                        approvals.withLock { $0.append(requestID) }
+                        return true
+                    },
+                    isYoloModeEnabled: { pane in
+                        await MainActor.run {
+                            guard let context = AgentEventContext.current else { return false }
+                            return context.matches(manager.paneStates[pane], runtimeID: { _ in process.runtimeID })
+                                && manager.isYoloModeEnabled(for: pane)
+                        }
+                    },
+                    withCurrentEvent: { event, peer, recordSequence, operation in
+                        guard let peer else { return false }
+                        let context = await MainActor.run {
+                            manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: nil, recordSequence: recordSequence)
+                        }
+                        guard let context else { return false }
+                        await AgentEventContext.$current.withValue(context) { await operation() }
+                        return true
+                    }
+                )
+                let core = DeferredToolPermissionCore()
+                let server = IngressSocketServer(
+                    socketPath: makeSocketPath(),
+                    coreLookup: { _ in core },
+                    dispatcher: dispatcher,
+                    timingLog: { line in logs.withLock { $0.append(line) } }
+                )
+                try await server.start()
+                defer { Task { await server.stop() } }
+
+                let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(fd) }
+                let payload: [String: Any] = [
+                    "conversationId": eventConversation,
+                    "hookEventName": "PreToolUse",
+                    "sourceSequence": 200,
+                    "toolCall": ["id": "call-1", "name": "run_command"],
+                ]
+                let frame = try IngressFrame(
+                    pluginID: "antigravity",
+                    context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1", "CTRLX_NATIVE_TOOL_PERMISSION": "1"],
+                    payload: JSONSerialization.data(withJSONObject: payload)
+                )
+                try #require(writeAll(fd, frame.encodeFrame()))
+                try await awaitIngressAcknowledgement(fd, expected: (mode == "yolo" || mode == "yoloFirstHook") ? 2 : 1)
+                try await server.waitForPendingFrames()
+
+                // Simulate delayed safety-classifier permission dialog from the same PreToolUse frame.
+                await core.emitDeferredPermission(isAutoApprovable: true, clearPending: false)
+                let stagesAfterFirst = logs.withLock { lines in
+                    lines.compactMap { line -> String? in
+                        let json = try? JSONSerialization.jsonObject(with: Data(line.message.dropFirst("hook_timing ".count).utf8)) as? [String: Any]
+                        return json?["stage"] as? String
+                    }
+                }
+
+                switch mode {
+                case "yolo",
+                     "yoloFirstHook":
+                    #expect(!stagesAfterFirst.contains("rejected"))
+                    #expect(approvals.withLock { $0 } == ["req-200"])
+                    #expect(states.withLock { $0 } == [.working])
+                    #expect(notifications.withLock { $0 } == 0)
+
+                    // A replay of the same deferred frame after dispatch must still be rejected.
+                    await core.emitDeferredPermission(isAutoApprovable: true, clearPending: true)
+                    let stagesAfterReplay = logs.withLock { lines in
+                        lines.compactMap { line -> String? in
+                            let json = try? JSONSerialization.jsonObject(with: Data(line.message.dropFirst("hook_timing ".count).utf8)) as? [String: Any]
+                            return json?["stage"] as? String
+                        }
+                    }
+                    #expect(stagesAfterReplay.contains("rejected"))
+                    #expect(approvals.withLock { $0 } == ["req-200"])
+                case "manual":
+                    #expect(!stagesAfterFirst.contains("rejected"))
+                    #expect(approvals.withLock { $0 }.isEmpty)
+                    if case .awaitingPermission = states.withLock({ $0.last }) {
+                        // Expected manual form for non-YOLO pane.
+                    } else {
+                        Issue.record("Expected awaitingPermission state for non-YOLO deferred prompt")
+                    }
+                    #expect(notifications.withLock { $0 } == 1)
+                default: // stale
+                    #expect(stagesAfterFirst.contains("rejected"))
+                    #expect(approvals.withLock { $0 }.isEmpty)
+                    #expect(states.withLock { $0 }.isEmpty)
+                    #expect(notifications.withLock { $0 } == 0)
+                }
+
+                await server.stop()
+            }
+        }
+
+        @Test(
+            "Delayed older hook after PreToolUse policy check cannot rewind conversation across initial states",
+            arguments: ["firstBinding", "existingB", "retiredA"],
+            ["sessionStart", "submitted"]
+        )
+        func delayedOlderHookAfterPreToolPolicyCheckDoesNotRewindConversation(initialState: String, delayedKind: String) async throws {
+            let agentProcess = PluginIngressPeer.Process(processID: 100, parentProcessID: 1, userID: 501, startSeconds: 1, startMicroseconds: 0)
+            let conversationA = UUID().uuidString.lowercased()
+            let conversationB = UUID().uuidString.lowercased()
+
+            func syntheticHookPeer(pid: Int32, startedAt seconds: UInt64) throws -> PluginIngressPeer {
+                try #require(PluginIngressPeer.capture(peerPID: pid, userID: agentProcess.userID) { value in
+                    if value == pid {
+                        return .init(processID: pid, parentProcessID: agentProcess.processID, userID: agentProcess.userID, startSeconds: seconds, startMicroseconds: 0)
+                    }
+                    if value == agentProcess.processID {
+                        return agentProcess
+                    }
+                    return nil
+                })
+            }
+
+            let seedPeerA = try syntheticHookPeer(pid: 40_001, startedAt: 5)
+            let seedPeerB = try syntheticHookPeer(pid: 40_002, startedAt: 10)
+            let olderHookA = try syntheticHookPeer(pid: 40_003, startedAt: 20)
+            let preToolHookB = try syntheticHookPeer(pid: 40_004, startedAt: 30)
+            let newerHookA = try syntheticHookPeer(pid: 40_005, startedAt: 40)
+            let incomingPeers = Mutex<[PluginIngressPeer]>([preToolHookB, olderHookA, newerHookA])
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[PluginIngressPeerClient.self].capture = { _ in
+                    incomingPeers.withLock { queue in
+                        queue.isEmpty ? nil : queue.removeFirst()
+                    }
+                }
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in agentProcess.runtimeID }
+            } operation: {
+                let manager = await MainActor.run {
+                    let tmux = TmuxService()
+                    let manager = MirrorWindowManager(
+                        settings: AppSettings(), tmuxService: tmux,
+                        paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                        editorSessionManager: EditorSessionManager()
+                    )
+                    manager.setPaneStatesForPreview([.init(
+                        paneId: "%1", sessionName: "work", tmuxWindowId: "@1",
+                        workspaceIdentity: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                    )])
+                    manager.reconcileDetectedAgentSessions(["%1": .init(path: "/fixture", pluginID: "antigravity", processIDs: ["\(agentProcess.processID)"])])
+                    manager.setYoloMode(enabled: true, for: "%1")
+                    return manager
+                }
+                let binding = try #require(await MainActor.run { manager.currentAgentBinding(forPane: "%1") })
+                if initialState == "retiredA" {
+                    let seededA = await MainActor.run {
+                        manager.acceptCurrentEvent(
+                            .init(pluginID: "antigravity", sessionID: conversationA, state: .idle, tmuxPane: "%1", conversationStarted: true, sourceSequence: 50),
+                            binding: binding, peer: seedPeerA, nativeConversationID: nil
+                        ) != nil
+                    }
+                    #expect(seededA)
+                }
+                if initialState != "firstBinding" {
+                    let seededB = await MainActor.run {
+                        manager.acceptCurrentEvent(
+                            .init(pluginID: "antigravity", sessionID: conversationB, state: .idle, tmuxPane: "%1", conversationStarted: true, sourceSequence: 100),
+                            binding: binding, peer: seedPeerB, nativeConversationID: nil
+                        ) != nil
+                    }
+                    #expect(seededB)
+                }
+
+                let approvals = Mutex<[String]>([])
+                let states = Mutex<[AgentState]>([])
+                let dispatcher = PluginEventDispatcher(
+                    onState: { _, _, state, _, _, _ in states.withLock { $0.append(state) } },
+                    onAutoApprove: { _, _, requestID in
+                        approvals.withLock { $0.append(requestID) }
+                        return true
+                    },
+                    isYoloModeEnabled: { pane in
+                        await MainActor.run {
+                            guard let context = AgentEventContext.current else { return false }
+                            return context.matches(manager.paneStates[pane], runtimeID: { _ in agentProcess.runtimeID })
+                                && manager.isYoloModeEnabled(for: pane)
+                        }
+                    },
+                    withCurrentEvent: { event, peer, recordSequence, operation in
+                        guard let peer else { return false }
+                        let context = await MainActor.run {
+                            manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: nil, recordSequence: recordSequence)
+                        }
+                        guard let context else { return false }
+                        await AgentEventContext.$current.withValue(context) { await operation() }
+                        return true
+                    }
+                )
+                let core = DeferredToolPermissionCore()
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher)
+                try await server.start()
+                defer { Task { await server.stop() } }
+
+                // 1. PreToolUse for B (started at t=30) passes policy check and registers deferred watcher.
+                let preToolFd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(preToolFd) }
+                let preToolFrame = try IngressFrame(
+                    pluginID: "antigravity",
+                    context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1", "CTRLX_NATIVE_TOOL_PERMISSION": "1"],
+                    payload: JSONSerialization.data(withJSONObject: [
+                        "conversationId": conversationB,
+                        "hookEventName": "PreToolUse",
+                        "sourceSequence": 300,
+                        "toolCall": ["id": "call-b", "name": "run_command"],
+                    ])
+                )
+                try #require(writeAll(preToolFd, preToolFrame.encodeFrame()))
+                try await awaitIngressAcknowledgement(preToolFd, expected: 2)
+                try await server.waitForPendingFrames()
+
+                // 2. Delayed older hook for A (started at t=20) arrives before B's deferred form publishes.
+                let olderAFd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(olderAFd) }
+                let olderAFrame = try IngressFrame(
+                    pluginID: "antigravity",
+                    context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1"],
+                    payload: JSONSerialization.data(withJSONObject: [
+                        "conversationId": conversationA,
+                        "hookEventName": delayedKind == "sessionStart" ? "SessionStart" : "PreInvocation",
+                        "sourceSequence": 200,
+                    ])
+                )
+                try #require(writeAll(olderAFd, olderAFrame.encodeFrame()))
+                try await awaitIngressAcknowledgement(olderAFd, expected: 1)
+                try await server.waitForPendingFrames()
+
+                #expect(await MainActor.run { manager.paneStates["%1"]?.claudeSessionID } == conversationB)
+
+                // 3. B's deferred permission prompt publishes once and auto-approves; replay is rejected.
+                await core.emitDeferredPermission(isAutoApprovable: true, clearPending: false)
+                #expect(approvals.withLock { $0 } == ["req-300"])
+                #expect(states.withLock { $0 } == [.working])
+                await core.emitDeferredPermission(isAutoApprovable: true, clearPending: true)
+                #expect(approvals.withLock { $0 } == ["req-300"])
+
+                // 4. Control: a genuinely newer hook for A (started at t=40) still switches away from B.
+                let newerAFd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(newerAFd) }
+                let newerAFrame = try IngressFrame(
+                    pluginID: "antigravity",
+                    context: ["TMUX_PANE": "%1", "CTRLX_INGRESS_ACK": "1"],
+                    payload: JSONSerialization.data(withJSONObject: [
+                        "conversationId": conversationA,
+                        "hookEventName": "SessionStart",
+                        "sourceSequence": 400,
+                    ])
+                )
+                try #require(writeAll(newerAFd, newerAFrame.encodeFrame()))
+                try await awaitIngressAcknowledgement(newerAFd, expected: 1)
+                try await server.waitForPendingFrames()
+                #expect(await MainActor.run { manager.paneStates["%1"]?.claudeSessionID } == conversationA)
+
+                await server.stop()
+            }
+        }
+
+        @Test("Codex native permission with sourceSequence still publishes after synchronous decision")
+        func codexNativePermissionWithSequenceSurvivesPublication() async throws {
+            let livePeer = try #require(PluginIngressPeerClient.liveValue.captureProcess(getpid()))
+            let process = try #require(livePeer.processes.first)
+            let conversation = UUID().uuidString.lowercased()
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[ProcessRunner.self] = .previewValue
+                $0[LoginItemService.self] = .previewValue
+                $0[PluginIngressPeerClient.self] = .liveValue
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in process.runtimeID }
+            } operation: {
+                let manager = await MainActor.run {
+                    let tmux = TmuxService()
+                    let manager = MirrorWindowManager(
+                        settings: AppSettings(), tmuxService: tmux,
+                        paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
+                        editorSessionManager: EditorSessionManager()
+                    )
+                    manager.setPaneStatesForPreview([.init(
+                        paneId: "%1", sessionName: "work", tmuxWindowId: "@1",
+                        workspaceIdentity: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                    )])
+                    manager.reconcileDetectedAgentSessions(["%1": .init(path: "/fixture", pluginID: "codex", processIDs: ["\(process.processID)"])])
+                    manager.setYoloMode(enabled: true, for: "%1")
+                    return manager
+                }
+                let binding = try #require(await MainActor.run { manager.currentAgentBinding(forPane: "%1") })
+                let seeded = await MainActor.run {
+                    manager.acceptCurrentEvent(.init(pluginID: "codex", sessionID: conversation, state: .working, tmuxPane: "%1", sourceSequence: 10), binding: binding, peer: livePeer, nativeConversationID: conversation) != nil
+                }
+                #expect(seeded)
+
+                let states = Mutex<[AgentState]>([])
+                let dispatcher = PluginEventDispatcher(
+                    onState: { _, _, state, _, _, _ in states.withLock { $0.append(state) } },
+                    isYoloModeEnabled: { pane in await MainActor.run { manager.isYoloModeEnabled(for: pane) } },
+                    withCurrentEvent: { event, peer, recordSequence, operation in
+                        guard let peer else { return false }
+                        let context = await MainActor.run {
+                            manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: conversation, recordSequence: recordSequence)
+                        }
+                        guard let context else { return false }
+                        await AgentEventContext.$current.withValue(context) { await operation() }
+                        return true
+                    }
+                )
+                let core = DeferredToolPermissionCore()
+                let server = IngressSocketServer(socketPath: makeSocketPath(), coreLookup: { _ in core }, dispatcher: dispatcher)
+                try await server.start()
+                defer { Task { await server.stop() } }
+
+                let fd = try #require(connectClient(to: await server.boundSocketPath, deadline: Date().addingTimeInterval(2)))
+                defer { close(fd) }
+                let payload: [String: Any] = [
+                    "conversationId": conversation,
+                    "hook_event_name": "PermissionRequest",
+                    "sourceSequence": 50,
+                ]
+                let frame = try IngressFrame(
+                    pluginID: "codex",
+                    context: ["TMUX_PANE": "%1", "CTRLX_NATIVE_PERMISSION": "1", "CTRLX_PERMISSION_REQUEST_ID": UUID().uuidString],
+                    payload: JSONSerialization.data(withJSONObject: payload)
+                )
+                try #require(writeAll(fd, frame.encodeFrame()))
+                try await awaitIngressAcknowledgement(fd, expected: 2)
+                try await server.waitForPendingFrames()
+                #expect(states.withLock { $0 } == [.working])
+                await server.stop()
+            }
+        }
+
         @Test("Codex native replies require current peer, pane, YOLO and plugin eligibility", arguments: ["on", "off", "stale", "missingPeer", "wrongPane", "ineligible", "invalidToken", "unavailable"])
         func codexNativePermission(mode: String) async throws {
             try await withDependencies {
@@ -260,7 +746,7 @@
                         return true
                     },
                     isYoloModeEnabled: { _ in mode != "off" },
-                    withCurrentEvent: { _, _, operation in
+                    withCurrentEvent: { _, _, _, operation in
                         guard mode != "stale" else { return false }
                         await operation()
                         return true
@@ -342,7 +828,7 @@
                 let dispatcher = PluginEventDispatcher(
                     onState: { _, session, _, _, _, _ in current.withLock { $0 = session } },
                     isYoloModeEnabled: { _ in true },
-                    withCurrentEvent: { event, _, operation in
+                    withCurrentEvent: { event, _, _, operation in
                         guard event.sessionID != "native" || current.withLock({ $0 == event.sessionID }) else { return false }
                         await operation()
                         return true
@@ -529,7 +1015,7 @@
                 let core = DeferredEchoCore()
                 let dispatcher = PluginEventDispatcher(onState: { plugin, session, state, pane, project, _ in
                     await collector.record(.init(pluginID: plugin, sessionID: session, state: state, tmuxPane: pane, projectPath: project))
-                }, withCurrentEvent: { event, peer, operation in
+                }, withCurrentEvent: { event, peer, _, operation in
                     if event.sessionID == "deferred" {
                         delivered.withLock { $0 = peer }
                     }

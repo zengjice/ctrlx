@@ -992,8 +992,8 @@
                 nativePermissionCheck: { [weak self] event, request, eligible in
                     await self?.windowManager.nativePermissionDecision(event, request: request, eligible: eligible) ?? false
                 },
-                withCurrentEvent: { [weak self] event, peer, operation in
-                    await self?.withCurrentPluginEvent(event, peer: peer, operation: operation) ?? false
+                withCurrentEvent: { [weak self] event, peer, recordSequence, operation in
+                    await self?.withCurrentPluginEvent(event, peer: peer, recordSequence: recordSequence, operation: operation) ?? false
                 }
             )
             pluginDispatcher = dispatcher

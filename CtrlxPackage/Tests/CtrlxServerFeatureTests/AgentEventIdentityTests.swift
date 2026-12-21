@@ -35,6 +35,118 @@ struct AgentEventIdentityTests {
         #expect(evidence.conversationID == "A" && evidence.latestSequence == 5)
     }
 
+    @Test("Pre-dispatch policy check records latest source without consuming the frame's sequence")
+    func policyCheckDoesNotConsumeSequenceForDeferredDispatch() {
+        let earlier = PluginIngressPeer.Process(processID: 20, parentProcessID: 10, userID: 501, startSeconds: 20, startMicroseconds: 0)
+        let hook = PluginIngressPeer.Process(processID: 21, parentProcessID: 10, userID: 501, startSeconds: 21, startMicroseconds: 0)
+        var evidence = AgentConversationEvidence(runtimeID: "runtime", conversationID: "A", latestSource: earlier, latestSequence: 100)
+
+        // Same-process policy check preserves the existing monotonic counter.
+        let sameSourceCheck = PluginEvent(pluginID: "antigravity", sessionID: "A", tmuxPane: "%1", sourceSequence: 150)
+        let sameSourceAccepted = evidence.accept(sameSourceCheck, nativeConversationID: nil, source: earlier, recordSequence: false)
+        #expect(sameSourceAccepted)
+        #expect(evidence.latestSource == earlier)
+        #expect(evidence.latestSequence == 100)
+
+        // New hook process advances latestSource while deferring sequence consumption.
+        let preTool = PluginEvent(pluginID: "antigravity", sessionID: "A", tmuxPane: "%1", sourceSequence: 200)
+        let policyAccepted = evidence.accept(preTool, nativeConversationID: nil, source: hook, recordSequence: false)
+        #expect(policyAccepted)
+        #expect(evidence.latestSource == hook)
+        #expect(evidence.latestSequence == nil)
+
+        // A stale conversation is still rejected during policy checks.
+        let wrongConversation = PluginEvent(pluginID: "antigravity", sessionID: "stale", tmuxPane: "%1", sourceSequence: 201)
+        let staleAccepted = evidence.accept(wrongConversation, nativeConversationID: nil, source: hook, recordSequence: false)
+        #expect(!staleAccepted)
+
+        // Deferred dispatch from the exact same hook process and sequence succeeds once.
+        let deferredPermission = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: "A",
+            state: .awaitingPermission(.init(title: "Run command", description: "rsync", isAutoApprovable: true), requestID: "req-1"),
+            tmuxPane: "%1",
+            sourceSequence: 200
+        )
+        let deferredAccepted = evidence.accept(deferredPermission, nativeConversationID: nil, source: hook, recordSequence: true)
+        #expect(deferredAccepted)
+        #expect(evidence.latestSource == hook)
+        #expect(evidence.latestSequence == 200)
+
+        // Replaying the same source and sequence after dispatch is still rejected.
+        let replayAccepted = evidence.accept(deferredPermission, nativeConversationID: nil, source: hook, recordSequence: true)
+        #expect(!replayAccepted)
+        let replayPolicyAccepted = evidence.accept(preTool, nativeConversationID: nil, source: hook, recordSequence: false)
+        #expect(!replayPolicyAccepted)
+    }
+
+    @Test(
+        "Delayed older hook cannot rewind conversation after policy check, while a genuinely newer hook switches",
+        arguments: [false, true],
+        ["sessionStart", "submitted"]
+    )
+    func delayedOlderHookCannotRewindAfterPolicyCheck(retiredA: Bool, delayedKind: String) {
+        let earlierB = PluginIngressPeer.Process(processID: 20, parentProcessID: 10, userID: 501, startSeconds: 10, startMicroseconds: 0)
+        let olderA = PluginIngressPeer.Process(processID: 21, parentProcessID: 10, userID: 501, startSeconds: 20, startMicroseconds: 0)
+        let preToolB = PluginIngressPeer.Process(processID: 22, parentProcessID: 10, userID: 501, startSeconds: 30, startMicroseconds: 0)
+        let newerA = PluginIngressPeer.Process(processID: 23, parentProcessID: 10, userID: 501, startSeconds: 40, startMicroseconds: 0)
+
+        var evidence = AgentConversationEvidence(
+            runtimeID: "runtime",
+            conversationID: "B",
+            retired: retiredA ? ["A"] : [],
+            latestSource: earlierB,
+            latestSequence: 100
+        )
+
+        let preTool = PluginEvent(pluginID: "antigravity", sessionID: "B", tmuxPane: "%1", sourceSequence: 300)
+        let policyAccepted = evidence.accept(preTool, nativeConversationID: nil, source: preToolB, recordSequence: false)
+        #expect(policyAccepted)
+        #expect(evidence.latestSource == preToolB)
+
+        let switchEvent: PluginEvent = delayedKind == "sessionStart"
+            ? .init(pluginID: "antigravity", sessionID: "A", state: .idle, tmuxPane: "%1", conversationStarted: true, sourceSequence: 200)
+            : .init(
+                pluginID: "antigravity",
+                sessionID: "A",
+                state: .working,
+                tmuxPane: "%1",
+                workflow: .init(kind: .submitted, nativeTurnID: "step-0", transcriptPath: "/tmp/a.jsonl", text: "Old"),
+                sourceSequence: 200
+            )
+        let olderAccepted = evidence.accept(switchEvent, nativeConversationID: nil, source: olderA, recordSequence: true)
+        #expect(!olderAccepted)
+        #expect(evidence.conversationID == "B")
+
+        let deferredForm = PluginEvent(
+            pluginID: "antigravity",
+            sessionID: "B",
+            state: .awaitingPermission(.init(title: "Run command", description: "rsync", isAutoApprovable: true), requestID: "req-b"),
+            tmuxPane: "%1",
+            sourceSequence: 300
+        )
+        let formAccepted = evidence.accept(deferredForm, nativeConversationID: nil, source: preToolB, recordSequence: true)
+        #expect(formAccepted)
+        let replayAccepted = evidence.accept(deferredForm, nativeConversationID: nil, source: preToolB, recordSequence: true)
+        #expect(!replayAccepted)
+
+        // Control: a genuinely newer hook for A still switches away from B and blocks stale B events.
+        var switchEvidence = AgentConversationEvidence(
+            runtimeID: "runtime",
+            conversationID: "B",
+            retired: retiredA ? ["A"] : [],
+            latestSource: earlierB,
+            latestSequence: 100
+        )
+        let preTool2 = switchEvidence.accept(preTool, nativeConversationID: nil, source: preToolB, recordSequence: false)
+        #expect(preTool2)
+        let newerAccepted = switchEvidence.accept(switchEvent, nativeConversationID: nil, source: newerA, recordSequence: true)
+        #expect(newerAccepted)
+        #expect(switchEvidence.conversationID == "A")
+        let staleFormAccepted = switchEvidence.accept(deferredForm, nativeConversationID: nil, source: preToolB, recordSequence: true)
+        #expect(!staleFormAccepted)
+    }
+
     @Test("A claimed sequence is scoped to the authenticated sender")
     func sequenceRequiresMatchingKernelSource() {
         let source = PluginIngressPeer.Process(processID: 20, parentProcessID: 10, userID: 501, startSeconds: 20, startMicroseconds: 0)

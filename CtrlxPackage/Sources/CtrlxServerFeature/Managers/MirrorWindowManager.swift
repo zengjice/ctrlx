@@ -814,7 +814,13 @@ final public class MirrorWindowManager {
     }
 
     /// Called on the main actor with no suspension between revalidation and mutation.
-    func acceptCurrentEvent(_ event: PluginEvent, binding: AgentProcessBinding, peer: PluginIngressPeer, nativeConversationID: String?) -> AgentEventContext? {
+    func acceptCurrentEvent(
+        _ event: PluginEvent,
+        binding: AgentProcessBinding,
+        peer: PluginIngressPeer,
+        nativeConversationID: String?,
+        recordSequence: Bool = true
+    ) -> AgentEventContext? {
         guard
             nativeConversationID == nil || nativeConversationID == event.sessionID,
             let current = currentAgentBinding(forPane: binding.paneID),
@@ -829,7 +835,7 @@ final public class MirrorWindowManager {
                 !evidence.acceptsWorkingObservation(revision) {
                 return nil
             }
-            guard evidence.accept(event, nativeConversationID: nativeConversationID, source: peer.processes.first) else { return nil }
+            guard evidence.accept(event, nativeConversationID: nativeConversationID, source: peer.processes.first, recordSequence: recordSequence) else { return nil }
             conversationEvidence[binding.paneID] = evidence
         } else {
             let previous = pane.claudeSessionID
@@ -838,7 +844,12 @@ final public class MirrorWindowManager {
                 event.conversationStarted != true, event.workflow?.kind != .submitted {
                 return nil
             }
-            conversationEvidence[binding.paneID] = .init(runtimeID: binding.runtimeID, conversationID: event.sessionID, latestSource: peer.processes.first, latestSequence: event.sourceSequence)
+            conversationEvidence[binding.paneID] = .init(
+                runtimeID: binding.runtimeID,
+                conversationID: event.sessionID,
+                latestSource: peer.processes.first,
+                latestSequence: recordSequence ? event.sourceSequence : nil
+            )
         }
         if CodexProcessSessionReader.supports(pluginID: event.pluginID), let workflow = event.workflow, workflow.kind == .submitted {
             conversationEvidence[binding.paneID]?.submittedTurnID = UUID(uuidString: workflow.nativeTurnID)

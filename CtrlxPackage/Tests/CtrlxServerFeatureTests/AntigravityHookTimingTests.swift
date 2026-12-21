@@ -65,7 +65,7 @@ struct AntigravityHookTimingTests {
         let timing = try #require(context)
         let dispatcher = PluginEventDispatcher(onState: { _, _, _, _, _, _ in
             Issue.record("Rejected events must not reach the state sink")
-        }, withCurrentEvent: { _, _, _ in false })
+        }, withCurrentEvent: { _, _, _, _ in false })
         await AntigravityHookTiming.$current.withValue(timing) {
             await dispatcher.dispatch(.init(pluginID: "antigravity", sessionID: conversation.uuidString, state: .working))
         }

@@ -76,7 +76,12 @@
         private let onWorkflow: WorkflowSink
         private let onUnconfirmedSubmission: WorkflowSink
         private let shouldSuppressAgentCompletion: @Sendable (PluginEvent, PluginIngressPeer) async -> Bool
-        public typealias CurrentEventSink = @Sendable (PluginEvent, PluginIngressPeer?, @escaping @Sendable () async -> Void) async -> Bool
+        public typealias CurrentEventSink = @Sendable (
+            _ event: PluginEvent,
+            _ peer: PluginIngressPeer?,
+            _ recordSequence: Bool,
+            _ operation: @escaping @Sendable () async -> Void
+        ) async -> Bool
         private let withCurrentEvent: CurrentEventSink
         public typealias NativePermissionCheck = @Sendable (PluginEvent, NativePermissionRequest, Bool) async -> Bool
         private let nativePermissionCheck: NativePermissionCheck
@@ -94,7 +99,7 @@
             onUnconfirmedSubmission: @escaping WorkflowSink = { _, _ in },
             shouldSuppressAgentCompletion: @escaping @Sendable (PluginEvent, PluginIngressPeer) async -> Bool = { _, _ in false },
             nativePermissionCheck: NativePermissionCheck? = nil,
-            withCurrentEvent: @escaping CurrentEventSink = { _, _, operation in
+            withCurrentEvent: @escaping CurrentEventSink = { _, _, _, operation in
                 await operation()
                 return true
             }
@@ -121,7 +126,10 @@
             guard let ingressPeer, let pane = event.tmuxPane else { return false }
             let decision = Mutex(false)
             let check = isYoloModeEnabled
-            let current = await withCurrentEvent(event, ingressPeer) {
+            // Pre-dispatch policy check: do not consume (peer, sourceSequence),
+            // otherwise the same PreToolUse frame's deferred permission prompt
+            // is rejected as a replay when it later dispatches.
+            let current = await withCurrentEvent(event, ingressPeer, false) {
                 let enabled = await check(pane)
                 decision.withLock { $0 = enabled }
             }
@@ -135,7 +143,7 @@
                 let ingressPeer, event.tmuxPane != nil,
                 case let .awaitingPermission(permission, _) = event.state else { return false }
             let decision = Mutex(false)
-            let current = await withCurrentEvent(event, ingressPeer) {
+            let current = await withCurrentEvent(event, ingressPeer, false) {
                 let allowed = await self.nativePermissionCheck(event, request, permission.isAutoApprovable)
                 decision.withLock { $0 = allowed }
             }
@@ -150,7 +158,7 @@
                 await dispatch(event, ingressPeer: ingressPeer)
                 return
             }
-            _ = await withCurrentEvent(event, ingressPeer) {
+            _ = await withCurrentEvent(event, ingressPeer, true) {
                 let manual = PermissionRequest(
                     title: permission.title,
                     description: permission.description,
@@ -202,7 +210,7 @@
                 return
             }
 
-            let isCurrent = await withCurrentEvent(event, ingressPeer) {
+            let isCurrent = await withCurrentEvent(event, ingressPeer, true) {
                 await self.dispatchCurrent(event, ingressPeer: ingressPeer, quietCompletion: quietCompletion)
             }
             if !isCurrent {

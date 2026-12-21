@@ -118,8 +118,8 @@ struct AgentYoloDefaultsTests {
                     return true
                 },
                 isYoloModeEnabled: { await manager.isYoloModeEnabled(for: $0) },
-                withCurrentEvent: { event, _, operation in
-                    guard await manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: event.sessionID) != nil else { return false }
+                withCurrentEvent: { event, _, recordSequence, operation in
+                    guard await manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: event.sessionID, recordSequence: recordSequence) != nil else { return false }
                     await operation()
                     return true
                 }
