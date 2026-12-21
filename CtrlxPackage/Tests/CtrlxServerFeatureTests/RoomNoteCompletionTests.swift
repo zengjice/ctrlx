@@ -290,8 +290,10 @@ struct RoomNoteCompletionTests {
     @Test("Completion preserves text/images, survives reloads and merges with later edits", arguments: [false, true])
     func persistence(images: Bool) async throws {
         let preferences = PreferencesService.inMemory()
+        let storage = RoomNotesStorageClient.inMemory()
         try await withDependencies {
             $0[PreferencesService.self] = preferences
+            $0[RoomNotesStorageClient.self] = storage
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let store = AgentNotesStore(), room = UUID(), id = UUID()
@@ -313,7 +315,8 @@ struct RoomNoteCompletionTests {
             let note = try #require(done.first { $0.id == id })
             #expect(note.isCompleted && note.content == content)
             #expect(AgentNotesStore().notes(for: scope) == done)
-            let archive = try #require(preferences.data(AgentNotesStore.storageKey))
+            let archive = try #require(try storage.load())
+            #expect(preferences.data(AgentNotesStore.storageKey) == nil)
             #expect(try (JSONSerialization.jsonObject(with: archive) as? [String: Any])?["version"] as? Int == 4)
             let revision = store.revision
             #expect(try await access.perform(.setCompleted(id: id, completed: true)) == done)
@@ -355,6 +358,7 @@ struct RoomNoteCompletionTests {
         try await withMainSerialExecutor {
             try await withDependencies {
                 $0[PreferencesService.self] = .inMemory()
+                $0[RoomNotesStorageClient.self] = .inMemory()
                 $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
             } operation: {
                 _ = NSApplication.shared

@@ -76,6 +76,13 @@
                 let fit = CommandMessage(paneId: pane, command: .resizeTmuxPane(.init(width: 100, height: 30, userInitiated: true)))
                 try await relay.sendCommand(fit)
                 try await wait { hasResponse(fit.id, in: relay) }
+                let selectPane = CommandMessage(paneId: pane, command: .selectTmuxPane)
+                try await relay.sendCommand(selectPane)
+                try await wait { hasResponse(selectPane.id, in: relay) }
+                let windowID = try await runner.run(tmux, ["-S", socket, "display-message", "-p", "-t", pane, "#{window_id}"], nil, 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                let selectWindow = CommandMessage(paneId: windowID, command: .selectTmuxWindow)
+                try await relay.sendCommand(selectWindow)
+                try await wait { hasResponse(selectWindow.id, in: relay) }
                 #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("unblocked").path))
                 print("Host terminal completed during 8s UI stall; transportV2=\(supportsTransport), elapsed=\(started.duration(to: .now))")
                 let dimensions = try await runner.run(tmux, ["-S", socket, "display-message", "-p", "-t", pane, "#{window_width}x#{window_height}"], nil, 5)

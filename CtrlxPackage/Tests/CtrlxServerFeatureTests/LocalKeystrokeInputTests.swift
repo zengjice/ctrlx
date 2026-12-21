@@ -64,7 +64,7 @@
             #expect(commands == ["send-keys -t %7 Escape BSpace"])
         }
 
-        @Test("Control mode preserves mixed input order")
+        @Test("Control mode preserves mixed input order and named modifier keys")
         func controlModePreservesMixedInputOrder() {
             let commands = TmuxControlInputEncoder.commands(
                 paneId: "%7",
@@ -74,7 +74,8 @@
             #expect(commands == [
                 "send-keys -t %7 -H 61",
                 "send-keys -t %7 Left",
-                "send-keys -t %7 -H 62 03 1b 64 1b 18",
+                "send-keys -t %7 -H 62",
+                "send-keys -t %7 C-c M-d C-M-x",
             ])
         }
 
@@ -82,6 +83,9 @@
         func controlModeDeclinesFallbackCases() {
             #expect(TmuxControlInputEncoder.commands(paneId: "session:0.0", keys: [.text("a")]) == nil)
             #expect(TmuxControlInputEncoder.commands(paneId: "%7", keys: [.ctrl("中")]) == nil)
+            #expect(TmuxControlInputEncoder.commands(paneId: "%7", keys: [.ctrl("@")]) == nil)
+            #expect(TmuxControlInputEncoder.commands(paneId: "%7", keys: [.ctrl(";")]) == nil)
+            #expect(TmuxControlInputEncoder.commands(paneId: "%7", keys: [.alt(" ")]) == nil)
             #expect(TmuxControlInputEncoder.commands(paneId: "%7", keys: [.delay(1)]) == nil)
             #expect(
                 TmuxControlInputEncoder.commands(

@@ -12,6 +12,7 @@ public actor TmuxCommandExecutor {
     private let logger = Logger(label: "com.jicezeng.ctrlx.commandexecutor")
     private let tmuxService: TmuxService
     private let didFit: @Sendable ([FittedTerminalPane]) async -> Void
+    private let sendKeystrokesIfConnected: @Sendable (String, [TmuxKey], WorkspacePaneIdentity?) async throws -> Bool
     private let sendRawInputIfConnected: @Sendable (String, Data, WorkspacePaneIdentity?) async throws -> Bool
     private let onPaneUserInteraction: @Sendable (String, WorkspacePaneIdentity?, WorkspaceTerminalInputGuard.Scope) -> Void
 
@@ -24,6 +25,7 @@ public actor TmuxCommandExecutor {
         self.didFit = { _ in }
         self.tmuxService = tmuxService
         self.onPaneUserInteraction = { _, _, _ in }
+        self.sendKeystrokesIfConnected = { _, _, _ in false }
         self.sendRawInputIfConnected = sendRawInputIfConnected
     }
 
@@ -31,11 +33,13 @@ public actor TmuxCommandExecutor {
         tmuxService: TmuxService,
         didFit: @escaping @Sendable ([FittedTerminalPane]) async -> Void,
         onPaneUserInteraction: @escaping @Sendable (String, WorkspacePaneIdentity?, WorkspaceTerminalInputGuard.Scope) -> Void = { _, _, _ in },
+        sendKeystrokesIfConnected: @escaping @Sendable (String, [TmuxKey], WorkspacePaneIdentity?) async throws -> Bool = { _, _, _ in false },
         sendRawInputIfConnected: @escaping @Sendable (String, Data, WorkspacePaneIdentity?) async throws -> Bool
     ) {
         self.tmuxService = tmuxService
         self.didFit = didFit
         self.onPaneUserInteraction = onPaneUserInteraction
+        self.sendKeystrokesIfConnected = sendKeystrokesIfConnected
         self.sendRawInputIfConnected = sendRawInputIfConnected
     }
 
@@ -94,18 +98,59 @@ public actor TmuxCommandExecutor {
         return gate.admitEdit(paneID: command.paneId, receivedAt: receivedAt)
     }
 
+    enum TerminalProjection: Equatable, Sendable {
+        case none
+        case localPanes
+        case layoutAndBroadcast
+    }
+
+    struct TerminalExecutionResult: Sendable {
+        let response: CommandResponseMessage
+        let projection: TerminalProjection
+
+        var layoutChanged: Bool {
+            projection == .layoutAndBroadcast
+        }
+    }
+
     /// Terminal I/O has no dependency on an observable Host UI model refresh.
-    func executeTerminal(_ command: CommandMessage) async -> (response: CommandResponseMessage, layoutChanged: Bool) {
-        if case let .resizeTmuxPane(spec) = command.command {
-            guard spec.userInitiated == true else { return (.failure(for: command.id, error: "Terminal resize requires explicit user action"), false) }
+    func executeTerminal(_ command: CommandMessage) async -> TerminalExecutionResult {
+        switch command.command {
+        case let .resizeTmuxPane(spec):
+            guard spec.userInitiated == true else {
+                return .init(response: .failure(for: command.id, error: "Terminal resize requires explicit user action"), projection: .none)
+            }
             do {
                 let result = try await tmuxService.commitWindowFit(command.paneId, width: spec.width, height: spec.height, expectedWorkspacePane: command.expectedWorkspacePane)
                 await didFit(result.panes)
                 onPaneUserInteraction(command.paneId, command.expectedWorkspacePane, .window)
-                return (.success(for: command.id), result.changed)
-            } catch { return (.failure(for: command.id, error: error.localizedDescription), false) }
+                return .init(response: .success(for: command.id), projection: result.changed ? .layoutAndBroadcast : .none)
+            } catch { return .init(response: .failure(for: command.id, error: error.localizedDescription), projection: .none) }
+
+        case .selectTmuxPane:
+            do {
+                try await tmuxService.selectPane(
+                    command.paneId,
+                    expectedWorkspacePane: command.expectedWorkspacePane,
+                    refresh: false
+                )
+                onPaneUserInteraction(command.paneId, command.expectedWorkspacePane, .pane)
+                return .init(response: .success(for: command.id), projection: .localPanes)
+            } catch { return .init(response: .failure(for: command.id, error: error.localizedDescription), projection: .none) }
+
+        case .selectTmuxWindow:
+            do {
+                try await tmuxService.selectWindow(
+                    command.paneId,
+                    expectedWorkspacePane: command.expectedWorkspacePane
+                )
+                onPaneUserInteraction(command.paneId, command.expectedWorkspacePane, .window)
+                return .init(response: .success(for: command.id), projection: .localPanes)
+            } catch { return .init(response: .failure(for: command.id, error: error.localizedDescription), projection: .none) }
+
+        default:
+            return .init(response: await execute(command), projection: .none)
         }
-        return (await execute(command), false)
     }
 
     // MARK: - Command Execution
@@ -123,7 +168,11 @@ public actor TmuxCommandExecutor {
         do {
             switch command.command {
             case let .sendKeystroke(spec):
-                try await tmuxService.sendKeystrokes(command.paneId, keys: spec.keystrokes, expectedWorkspacePane: command.expectedWorkspacePane)
+                // Fall back to a tmux subprocess only when no control-mode command
+                // was written, never on error (bytes may already have reached the pane).
+                if try await !sendKeystrokesIfConnected(command.paneId, spec.keystrokes, command.expectedWorkspacePane) {
+                    try await tmuxService.sendKeystrokes(command.paneId, keys: spec.keystrokes, expectedWorkspacePane: command.expectedWorkspacePane)
+                }
 
             case let .pasteTerminalText(spec):
                 guard spec.text.utf8.count <= PasteTerminalText.maximumUTF8Bytes else {
@@ -194,7 +243,7 @@ public actor TmuxCommandExecutor {
                 return .success(for: command.id, paneId: newPaneId)
 
             case .selectTmuxPane:
-                try await tmuxService.selectPane(command.paneId, expectedWorkspacePane: command.expectedWorkspacePane)
+                try await tmuxService.selectPane(command.paneId, expectedWorkspacePane: command.expectedWorkspacePane, refresh: false)
 
             case .selectTmuxWindow:
                 try await tmuxService.selectWindow(command.paneId, expectedWorkspacePane: command.expectedWorkspacePane)

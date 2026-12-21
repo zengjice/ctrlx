@@ -62,7 +62,7 @@ final class RemoteTerminalViewCache {
     private var owners: [RemoteTerminalRetentionKey: ObjectIdentifier] = [:]
     private var expiration: Task<Void, Never>?
 
-    init(capacity: Int = 2, lifetime: Duration = .seconds(60)) {
+    init(capacity: Int = 8, lifetime: Duration = .seconds(60)) {
         self.capacity = max(0, capacity)
         self.lifetime = lifetime
     }

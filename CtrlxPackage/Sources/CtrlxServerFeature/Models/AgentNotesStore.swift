@@ -19,18 +19,18 @@ final class AgentNotesStore {
         let rooms: Set<UUID>
     }
 
-    private struct Collection: Codable {
+    fileprivate struct Collection: Codable, Sendable {
         let scope: RoomNoteScope
         var notes: [AgentNote]
         var importedIDs: Set<UUID>?
     }
 
-    private struct LegacyScope: Codable, Hashable {
+    fileprivate struct LegacyScope: Codable, Hashable, Sendable {
         let hostID: String?
         let paneID: UUID
     }
 
-    private struct LegacyCollection: Codable {
+    fileprivate struct LegacyCollection: Codable, Sendable {
         let scope: LegacyScope
         var notes: [AgentNote]
     }
@@ -43,10 +43,40 @@ final class AgentNotesStore {
         let version: Int
     }
 
-    private struct Archive: Codable {
+    fileprivate struct Archive: Codable, Sendable {
         let version: Int
         var collections: [Collection]
         var pendingPaneCollections: [LegacyCollection]?
+    }
+
+    fileprivate struct DecodedState: Equatable, Sendable {
+        var collections: [RoomNoteScope: [AgentNote]]
+        var importedIDs: [RoomNoteScope: Set<UUID>]
+        var pendingPaneNotes: [LegacyScope: [AgentNote]]
+
+        static let empty = Self(collections: [:], importedIDs: [:], pendingPaneNotes: [:])
+    }
+
+    fileprivate enum LoadOutcome: Sendable {
+        case loaded(state: DecodedState, pendingLegacyCleanup: Data?)
+        case failed(String)
+    }
+
+    fileprivate struct PinnedLegacyPaneTarget: Codable, Sendable, Equatable {
+        let scope: LegacyScope
+        let roomID: UUID
+    }
+
+    private struct PendingReconcile: Equatable {
+        var rooms: Set<UUID>
+        /// First unambiguous `paneID -> roomID` mapping observed for pending legacy pane notes.
+        var firstPaneRooms: [UUID: UUID]
+    }
+
+    private struct MutationPlan: Equatable {
+        let collections: [RoomNoteScope: [AgentNote]]
+        let pending: [LegacyScope: [AgentNote]]
+        let imports: [RoomNoteScope: Set<UUID>]
     }
 
     private struct Snapshot {
@@ -73,63 +103,342 @@ final class AgentNotesStore {
     @ObservationIgnored private var changeSnapshots: [ImportKey: Snapshot] = [:]
     @ObservationIgnored private var pendingImports: [ImportKey: PendingImport] = [:]
     @ObservationIgnored private let readCache = RoomNotesReadCache()
+    @ObservationIgnored private let persistenceWriter = RoomNotesPersistenceWriter()
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingMutationTail: Task<Void, Never>?
+    @ObservationIgnored private var activeReconcileTask: Task<Void, Never>?
+    @ObservationIgnored private var activeReconcileTasks: [String?: Task<Void, Never>] = [:]
+    @ObservationIgnored private var inFlightReconcileBatch: [String?: PendingReconcile] = [:]
+    @ObservationIgnored private var mutationSequence: UInt64 = 0
+    @ObservationIgnored private var reconcileSequences: [String?: UInt64] = [:]
+    @ObservationIgnored private var pendingReconciles: [String?: PendingReconcile] = [:]
+    @ObservationIgnored private var pinnedLegacyPaneTargets: [LegacyScope: UUID] = [:]
+    @ObservationIgnored private var reconcileScheduled = false
+    @ObservationIgnored private var diskDivergedFromMemory = false
+    /// Distinguishes an unreadable/future archive on disk (never overwrite) from
+    /// retryable write failures during reconciliation or rollback (R11, R19).
+    private(set) var isArchiveUnreadable = false
+    /// Legacy `UserDefaults` bytes waiting to be cleared once a deferred disk save succeeds.
+    /// Cleared only when `preferences.data(Self.storageKey)` still matches byte-for-byte.
+    @ObservationIgnored private var pendingLegacyCleanupData: Data?
 
     static let storageKey = "agentNotes.v1"
+    static let legacyPaneTargetsKey = "agentNotes.legacyPaneTargets.v1"
+    private(set) var isLoaded: Bool
+    /// True only when saved notes were loaded cleanly (false while loading or when
+    /// the saved archive could not be read, so callers never mistake missing data for empty).
+    var hasReadableCatalog: Bool {
+        isLoaded && !isArchiveUnreadable
+    }
+
     private(set) var revision = UUID()
     private(set) var issue: String?
     @ObservationIgnored var onChange: (() -> Void)?
+    @ObservationIgnored var onLoadCompleted: (() -> Void)?
     @ObservationIgnored private var importedIDs: [RoomNoteScope: Set<UUID>] = [:]
     private var collections: [RoomNoteScope: [AgentNote]] = [:]
-    @ObservationIgnored private var pendingPaneNotes: [LegacyScope: [AgentNote]] = [:]
+    private var pendingPaneNotes: [LegacyScope: [AgentNote]] = [:]
     @ObservationIgnored private var roomCatalogs: [String?: RoomCatalog] = [:]
     @ObservationIgnored @Dependency(PreferencesService.self) private var preferences
+    @ObservationIgnored @Dependency(RoomNotesStorageClient.self) private var storage
     @ObservationIgnored @Dependency(\.date.now) private var now
 
-    init() {
-        guard let data = preferences.data(Self.storageKey) else { return }
+    init(loadsAsynchronously: Bool = false) {
+        if loadsAsynchronously {
+            self.isLoaded = false
+            let storage = self.storage
+            let preferences = self.preferences
+            let writer = persistenceWriter
+            let task = Task { @MainActor [weak self] in
+                let outcome = await writer.loadAndMigrate(
+                    storage: storage,
+                    preferences: preferences,
+                    storageKey: Self.storageKey
+                )
+                self?.applyLoadOutcome(outcome, notify: true)
+            }
+            self.loadTask = task
+            self.pendingMutationTail = task
+            mutationSequence &+= 1
+        } else {
+            self.isLoaded = true
+            let outcome = Self.performLoadAndMigrate(
+                storage: storage,
+                preferences: preferences,
+                storageKey: Self.storageKey
+            )
+            applyLoadOutcome(outcome, notify: false)
+        }
+    }
+
+    func ensureLoaded() async {
+        await loadTask?.value
+    }
+
+    func flushPersistence() async {
+        await loadTask?.value
+        while let tail = pendingMutationTail {
+            let target = mutationSequence
+            await tail.value
+            if mutationSequence == target {
+                break
+            }
+        }
+    }
+
+    private func applyLoadOutcome(_ outcome: LoadOutcome, notify: Bool) {
+        switch outcome {
+        case let .loaded(state, pendingLegacyCleanup):
+            if notify, !collections.isEmpty || !importedIDs.isEmpty || !pendingPaneNotes.isEmpty {
+                let current = DecodedState(
+                    collections: collections,
+                    importedIDs: importedIDs,
+                    pendingPaneNotes: pendingPaneNotes
+                )
+                applyLoadedState(Self.merge(state, with: current))
+            } else {
+                applyLoadedState(state)
+            }
+            pendingLegacyCleanupData = pendingLegacyCleanup
+            isArchiveUnreadable = false
+            issue = nil
+            // Restore any pinned legacy pane targets saved during an earlier failed migration (R15).
+            restorePersistedLegacyPaneTargets()
+            // Pin any first unambiguous legacy pane mappings captured before initial load completed (R15),
+            // and drop ordinary non-legacy panes from pending reconcile maps once loaded (R20).
+            var pinnedAny = false
+            for (hostID, pending) in pendingReconciles {
+                var filtered: [UUID: UUID] = [:]
+                for scope in pendingPaneNotes.keys where scope.hostID == hostID {
+                    if pinnedLegacyPaneTargets[scope] == nil, let target = pending.firstPaneRooms[scope.paneID] {
+                        pinnedLegacyPaneTargets[scope] = target
+                        pinnedAny = true
+                    }
+                    if let target = pinnedLegacyPaneTargets[scope] {
+                        filtered[scope.paneID] = target
+                    }
+                }
+                pendingReconciles[hostID] = PendingReconcile(rooms: pending.rooms, firstPaneRooms: filtered)
+            }
+            if pinnedAny {
+                persistPinnedLegacyPaneTargets()
+            }
+        case let .failed(message):
+            collections = [:]
+            importedIDs = [:]
+            pendingPaneNotes = [:]
+            pendingLegacyCleanupData = nil
+            isArchiveUnreadable = true
+            issue = message
+        }
+        isLoaded = true
+        if notify {
+            if !collections.isEmpty || !importedIDs.isEmpty || !pendingPaneNotes.isEmpty {
+                revision = UUID()
+                onChange?()
+            } else {
+                onLoadCompleted?()
+            }
+        }
+    }
+
+    fileprivate nonisolated static func performLoadAndMigrate(
+        storage: RoomNotesStorageClient,
+        preferences: PreferencesService,
+        storageKey: String
+    ) -> LoadOutcome {
+        let fileData: Data?
         do {
-            let decoder = JSONDecoder()
-            let version = try decoder.decode(ArchiveVersion.self, from: data).version
-            let archive: Archive
-            switch version {
-            case 1:
-                let legacy = try decoder.decode(LegacyArchive.self, from: data)
-                archive = Archive(version: 2, collections: [], pendingPaneCollections: legacy.collections)
-            case 2,
-                 3,
-                 4,
-                 5,
-                 6:
-                archive = try decoder.decode(Archive.self, from: data)
-            default:
-                throw NoteError("These notes were saved by a newer version of CtrlX.")
-            }
-            for collection in archive.collections {
-                guard
-                    collections[collection.scope] == nil,
-                    Set(collection.notes.map(\.id)).count == collection.notes.count else {
-                    throw NoteError("The saved notes contain duplicate entries.")
+            fileData = try storage.load()
+        } catch {
+            return .failed("Saved notes could not be read. The original data has been kept. \(error.localizedDescription)")
+        }
+        let legacyData = preferences.data(storageKey)
+        do {
+            switch (fileData, legacyData) {
+            case (nil, nil):
+                return .loaded(state: .empty, pendingLegacyCleanup: nil)
+
+            case let (nil, legacy?):
+                let state = try Self.decodeArchive(legacy)
+                // Migrate validated legacy UserDefaults bytes to disk once, and
+                // clear UserDefaults only after the atomic file write succeeds.
+                if (try? storage.save(legacy)) != nil {
+                    preferences.setData(nil, storageKey)
+                    return .loaded(state: state, pendingLegacyCleanup: nil)
                 }
-                collections[collection.scope] = collection.notes
-                importedIDs[collection.scope] = collection.importedIDs
-            }
-            for collection in archive.pendingPaneCollections ?? [] {
-                guard
-                    pendingPaneNotes[collection.scope] == nil,
-                    Set(collection.notes.map(\.id)).count == collection.notes.count else {
-                    throw NoteError("The saved notes contain duplicate entries.")
+                return .loaded(state: state, pendingLegacyCleanup: legacy)
+
+            case let (file?, nil):
+                let state = try Self.decodeArchive(file)
+                return .loaded(state: state, pendingLegacyCleanup: nil)
+
+            case let (file?, legacy?):
+                let fileState = try Self.decodeArchive(file)
+                if legacy == file {
+                    preferences.setData(nil, storageKey)
+                    return .loaded(state: fileState, pendingLegacyCleanup: nil)
                 }
-                pendingPaneNotes[collection.scope] = collection.notes
+                let legacyState = try Self.decodeArchive(legacy)
+                let merged = Self.merge(fileState, with: legacyState)
+                let archive = try Self.makeArchive(
+                    collections: merged.collections,
+                    pending: merged.pendingPaneNotes,
+                    imports: merged.importedIDs
+                )
+                let encoded = try archive.map { try JSONEncoder().encode($0) }
+                if (try? storage.save(encoded)) != nil {
+                    preferences.setData(nil, storageKey)
+                    return .loaded(state: merged, pendingLegacyCleanup: nil)
+                }
+                return .loaded(state: merged, pendingLegacyCleanup: legacy)
             }
         } catch {
-            self.collections = [:]
-            self.pendingPaneNotes = [:]
-            self.issue = "Saved notes could not be read. The original data has been kept. \(error.localizedDescription)"
+            return .failed("Saved notes could not be read. The original data has been kept. \(error.localizedDescription)")
+        }
+    }
+
+    private func applyLoadedState(_ state: DecodedState) {
+        collections = state.collections
+        importedIDs = state.importedIDs
+        pendingPaneNotes = state.pendingPaneNotes
+    }
+
+    private nonisolated static func decodeArchive(_ data: Data) throws -> DecodedState {
+        let decoder = JSONDecoder()
+        let version = try decoder.decode(ArchiveVersion.self, from: data).version
+        let archive: Archive
+        switch version {
+        case 1:
+            let legacy = try decoder.decode(LegacyArchive.self, from: data)
+            archive = Archive(version: 2, collections: [], pendingPaneCollections: legacy.collections)
+        case 2,
+             3,
+             4,
+             5,
+             6:
+            archive = try decoder.decode(Archive.self, from: data)
+        default:
+            throw NoteError("These notes were saved by a newer version of CtrlX.")
+        }
+        var decodedCollections: [RoomNoteScope: [AgentNote]] = [:]
+        var decodedImports: [RoomNoteScope: Set<UUID>] = [:]
+        var decodedPending: [LegacyScope: [AgentNote]] = [:]
+        for collection in archive.collections {
+            guard
+                decodedCollections[collection.scope] == nil,
+                Set(collection.notes.map(\.id)).count == collection.notes.count else {
+                throw NoteError("The saved notes contain duplicate entries.")
+            }
+            decodedCollections[collection.scope] = collection.notes
+            decodedImports[collection.scope] = collection.importedIDs
+        }
+        for collection in archive.pendingPaneCollections ?? [] {
+            guard
+                decodedPending[collection.scope] == nil,
+                Set(collection.notes.map(\.id)).count == collection.notes.count else {
+                throw NoteError("The saved notes contain duplicate entries.")
+            }
+            decodedPending[collection.scope] = collection.notes
+        }
+        return DecodedState(
+            collections: decodedCollections,
+            importedIDs: decodedImports,
+            pendingPaneNotes: decodedPending
+        )
+    }
+
+    private nonisolated static func merge(_ primary: DecodedState, with secondary: DecodedState) -> DecodedState {
+        var mergedCollections = primary.collections
+        for (scope, otherNotes) in secondary.collections {
+            mergedCollections[scope] = mergeNotes(mergedCollections[scope] ?? [], with: otherNotes)
+        }
+        var mergedImports = primary.importedIDs
+        for (scope, otherIDs) in secondary.importedIDs {
+            if let existing = mergedImports[scope] {
+                mergedImports[scope] = existing.union(otherIDs)
+            } else {
+                mergedImports[scope] = otherIDs
+            }
+        }
+        var mergedPending = primary.pendingPaneNotes
+        for (scope, otherNotes) in secondary.pendingPaneNotes {
+            mergedPending[scope] = mergeNotes(mergedPending[scope] ?? [], with: otherNotes)
+        }
+        return DecodedState(
+            collections: mergedCollections,
+            importedIDs: mergedImports,
+            pendingPaneNotes: mergedPending
+        )
+    }
+
+    private nonisolated static func mergeNotes(_ primary: [AgentNote], with secondary: [AgentNote]) -> [AgentNote] {
+        var byID: [UUID: AgentNote] = [:]
+        for note in primary {
+            byID[note.id] = note
+        }
+        for note in secondary {
+            if let existing = byID[note.id] {
+                if note.updatedAt > existing.updatedAt {
+                    byID[note.id] = note
+                }
+            } else {
+                byID[note.id] = note
+            }
+        }
+        return byID.values.sorted {
+            if $0.updatedAt != $1.updatedAt {
+                return $0.updatedAt > $1.updatedAt
+            }
+            return $0.id.uuidString < $1.id.uuidString
         }
     }
 
     func notes(for scope: RoomNoteScope) -> [AgentNote] {
         collections[scope] ?? []
+    }
+
+    /// True when `scope` already holds published notes or has pending legacy pane
+    /// notes pinned to it awaiting background migration persistence (R15).
+    func hasNotesOrPendingMigration(for scope: RoomNoteScope) -> Bool {
+        if !(collections[scope]?.isEmpty ?? true) {
+            return true
+        }
+        return hasPendingLegacyMigration(for: scope)
+    }
+
+    /// True while `paneID` still has unpersisted legacy pane notes whose migration
+    /// to a Room UUID has not yet been durably written to disk (R15).
+    func hasPendingLegacyMigration(forPaneID paneID: UUID, hostID: String? = nil) -> Bool {
+        !(pendingPaneNotes[LegacyScope(hostID: hostID, paneID: paneID)]?.isEmpty ?? true)
+    }
+
+    private func hasPendingLegacyMigration(for scope: RoomNoteScope) -> Bool {
+        pendingPaneNotes.contains { legacyScope, notes in
+            legacyScope.hostID == scope.hostID
+                && !notes.isEmpty
+                && pinnedLegacyPaneTargets[legacyScope] == scope.roomID
+        }
+    }
+
+    /// Waits for initial load and any confirmed pending migration targeting `scope`
+    /// without chasing unrelated later writes or other Rooms on the same Host (R17, R20).
+    func legacyNotesReadyForImport(for scope: RoomNoteScope) async throws -> [AgentNote] {
+        await ensureLoaded()
+        while
+            issue == nil,
+            hasPendingLegacyMigration(for: scope),
+            let task = activeReconcileTasks[scope.hostID] {
+            let target = reconcileSequences[scope.hostID] ?? 0
+            await task.value
+            if (reconcileSequences[scope.hostID] ?? 0) == target {
+                break
+            }
+        }
+        if let issue {
+            throw NoteError(issue)
+        }
+        return notes(for: scope)
     }
 
     /// A captured editor remains valid until a later confirmed catalog closes its room.
@@ -185,51 +494,256 @@ final class AgentNotesStore {
     /// Only call with a complete, current room catalog; disconnects are not closes.
     func reconcile(hostID: String?, livePanes: [WorkspacePaneIdentity], resourceRoomIDs: Set<UUID> = []) {
         let rooms = Set(livePanes.map(\.sessionID)).union(resourceRoomIDs)
+        let incomingPaneRooms = Self.unambiguousPaneRooms(from: livePanes)
         pruneTransfers()
         snapshots = snapshots.filter { $0.key.hostID != hostID || rooms.contains($0.key.roomID) }
         pendingImports = pendingImports.filter { $0.value.scope.hostID != hostID || rooms.contains($0.value.scope.roomID) }
-        roomCatalogs[hostID] = RoomCatalog(rooms: rooms)
-        var updated = collections.filter { $0.key.hostID != hostID || rooms.contains($0.key.roomID) }
-        var pending = pendingPaneNotes
-        let paneRooms = Dictionary(grouping: livePanes, by: \.paneID).compactMapValues { identities -> UUID? in
-            let rooms = Set(identities.map(\.sessionID))
-            return rooms.count == 1 ? rooms.first : nil
+
+        if roomCatalogs[hostID]?.rooms != rooms {
+            roomCatalogs[hostID] = RoomCatalog(rooms: rooms)
         }
-        for (scope, notes) in pendingPaneNotes where scope.hostID == hostID {
-            guard let roomID = paneRooms[scope.paneID] else { continue }
-            let destination = RoomNoteScope(hostID: hostID, roomID: roomID)
-            updated[destination, default: []].append(contentsOf: notes)
-            updated[destination]?.sort {
-                if $0.updatedAt != $1.updatedAt {
-                    return $0.updatedAt > $1.updatedAt
+
+        // Pin each legacy pane's first unambiguous target room so a later tab move
+        // before persistence finishes cannot redirect migration to another Room (R15).
+        var addedNewPaneTarget = false
+        if isLoaded {
+            for scope in pendingPaneNotes.keys where scope.hostID == hostID {
+                if pinnedLegacyPaneTargets[scope] == nil, let target = incomingPaneRooms[scope.paneID] {
+                    pinnedLegacyPaneTargets[scope] = target
+                    addedNewPaneTarget = true
                 }
-                return $0.id.uuidString < $1.id.uuidString
             }
-            pending.removeValue(forKey: scope)
+            if addedNewPaneTarget {
+                persistPinnedLegacyPaneTargets()
+            }
         }
-        let imports = importedIDs.filter { $0.key.hostID != hostID || rooms.contains($0.key.roomID) }
-        guard updated != collections || pending != pendingPaneNotes || imports != importedIDs else { return }
-        do { try commit(updated, pending: pending, imports: imports) }
-        catch { issue = error.localizedDescription }
+
+        var mergedPaneRooms = pendingReconciles[hostID]?.firstPaneRooms ?? [:]
+        if !isLoaded {
+            for (paneID, roomID) in incomingPaneRooms where mergedPaneRooms[paneID] == nil {
+                mergedPaneRooms[paneID] = roomID
+                addedNewPaneTarget = true
+            }
+        } else {
+            for scope in pendingPaneNotes.keys where scope.hostID == hostID {
+                if mergedPaneRooms[scope.paneID] == nil, let target = pinnedLegacyPaneTargets[scope] {
+                    mergedPaneRooms[scope.paneID] = target
+                }
+            }
+        }
+
+        let candidate = PendingReconcile(rooms: rooms, firstPaneRooms: mergedPaneRooms)
+        // If an active reconcile drain is already processing this exact catalog for `hostID`,
+        // avoid queueing a redundant task behind unrelated later writes (R20).
+        if
+            isLoaded,
+            reconcileScheduled,
+            pendingReconciles[hostID] == nil,
+            inFlightReconcileBatch[hostID] == candidate,
+            !diskDivergedFromMemory {
+            return
+        }
+
+        let hasCollectionsToPrune = collections.keys.contains { $0.hostID == hostID && !rooms.contains($0.roomID) }
+        let hasImportsToPrune = importedIDs.keys.contains { $0.hostID == hostID && !rooms.contains($0.roomID) }
+        let hasPendingLegacyForHost = !isLoaded ? false : pendingPaneNotes.keys.contains { scope in
+            scope.hostID == hostID && pinnedLegacyPaneTargets[scope] != nil
+        }
+        // Skip scheduling persistence when the directory neither changes persisted notes nor heals disk (R13).
+        let needsPersistence = !isLoaded
+            || pendingReconciles[hostID] != nil
+            || addedNewPaneTarget
+            || hasPendingLegacyForHost
+            || hasCollectionsToPrune
+            || hasImportsToPrune
+            || diskDivergedFromMemory
+
+        guard needsPersistence else { return }
+
+        pendingReconciles[hostID] = candidate
+        scheduleReconcilePersistence(for: hostID)
     }
 
-    func access(for scope: RoomNoteScope) -> RoomNotesAccess {
-        let available = availability(for: scope)
-        let apply: (ManageRoomNotes.Operation) throws -> [RoomNote] = { operation in
-            guard available() else { throw NoteError("This Room was closed.") }
-            return try self.apply(operation, for: scope)
+    private static func unambiguousPaneRooms(from livePanes: [WorkspacePaneIdentity]) -> [UUID: UUID] {
+        Dictionary(grouping: livePanes, by: \.paneID).compactMapValues { identities -> UUID? in
+            let paneSessionIDs = Set(identities.map(\.sessionID))
+            return paneSessionIDs.count == 1 ? paneSessionIDs.first : nil
+        }
+    }
+
+    private func scheduleReconcilePersistence(for hostID: String?) {
+        reconcileSequences[hostID, default: 0] &+= 1
+        if reconcileScheduled, let current = activeReconcileTask {
+            activeReconcileTasks[hostID] = current
+            return
+        }
+        reconcileScheduled = true
+        let previous = pendingMutationTail
+        mutationSequence &+= 1
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            // Keep `reconcileScheduled` true through the entire drain so updates
+            // arriving mid-drain are absorbed by this task instead of spawning a
+            // redundant trailing task behind unrelated local writes (R20).
+            defer { self.reconcileScheduled = false }
+            await self.drainPendingReconciles()
+        }
+        pendingMutationTail = task
+        activeReconcileTask = task
+        activeReconcileTasks[hostID] = task
+    }
+
+    private func mergePendingReconcile(_ incoming: PendingReconcile, into existing: PendingReconcile?) -> PendingReconcile {
+        var merged = existing?.firstPaneRooms ?? [:]
+        for (paneID, roomID) in incoming.firstPaneRooms where merged[paneID] == nil {
+            merged[paneID] = roomID
+        }
+        return PendingReconcile(rooms: incoming.rooms, firstPaneRooms: merged)
+    }
+
+    private func drainPendingReconciles() async {
+        defer { inFlightReconcileBatch.removeAll() }
+        while !pendingReconciles.isEmpty || diskDivergedFromMemory {
+            if isArchiveUnreadable {
+                pendingReconciles.removeAll()
+                return
+            }
+            var batch = pendingReconciles
+            pendingReconciles.removeAll()
+            inFlightReconcileBatch = batch
+            while true {
+                let plan = plannedReconcile(batch)
+                let changed = plan.collections != collections
+                    || plan.pending != pendingPaneNotes
+                    || plan.imports != importedIDs
+                guard changed || diskDivergedFromMemory else {
+                    if !isArchiveUnreadable {
+                        issue = nil
+                    }
+                    break
+                }
+                do {
+                    let archive = try Self.makeArchive(
+                        collections: plan.collections,
+                        pending: plan.pending,
+                        imports: plan.imports
+                    )
+                    let encoded = try await persistenceWriter.encode(archive)
+                    if !pendingReconciles.isEmpty {
+                        for (hostID, entry) in pendingReconciles {
+                            batch[hostID] = mergePendingReconcile(entry, into: batch[hostID])
+                        }
+                        pendingReconciles.removeAll()
+                        inFlightReconcileBatch = batch
+                        // Only re-encode when the newer catalog actually alters the archive plan (R13).
+                        if plannedReconcile(batch) != plan {
+                            continue
+                        }
+                    }
+                    guard !isArchiveUnreadable else {
+                        pendingReconciles.removeAll()
+                        return
+                    }
+                    if let stage = storage.stage {
+                        let staged = try await persistenceWriter.stage(encoded, using: stage)
+                        if !pendingReconciles.isEmpty {
+                            for (hostID, entry) in pendingReconciles {
+                                batch[hostID] = mergePendingReconcile(entry, into: batch[hostID])
+                            }
+                            pendingReconciles.removeAll()
+                            inFlightReconcileBatch = batch
+                            if plannedReconcile(batch) != plan {
+                                await persistenceWriter.discard(staged)
+                                continue
+                            }
+                        }
+                        guard !isArchiveUnreadable else {
+                            await persistenceWriter.discard(staged)
+                            pendingReconciles.removeAll()
+                            return
+                        }
+                        try staged.commit()
+                    } else {
+                        try await persistenceWriter.write(encoded, using: storage)
+                    }
+                    diskDivergedFromMemory = false
+                    issue = nil
+                    if changed {
+                        publish(plan)
+                    }
+                    break
+                } catch {
+                    // Retain unapplied catalogs and pinned legacy targets so recovery
+                    // heals disk or survives restart without misattribution (R11, R15).
+                    for (hostID, entry) in batch {
+                        if let newer = pendingReconciles[hostID] {
+                            pendingReconciles[hostID] = mergePendingReconcile(newer, into: entry)
+                        } else {
+                            pendingReconciles[hostID] = entry
+                        }
+                    }
+                    if !pinnedLegacyPaneTargets.isEmpty {
+                        persistPinnedLegacyPaneTargets()
+                    }
+                    issue = error.localizedDescription
+                    return
+                }
+            }
+        }
+    }
+
+    private func plannedReconcile(_ batch: [String?: PendingReconcile]) -> MutationPlan {
+        var updated = collections
+        var pending = pendingPaneNotes
+        var imports = importedIDs
+        for (hostID, entry) in batch {
+            // Migrate legacy pane notes into their first pinned Room before applying
+            // the latest room survival filter, preserving synchronous migration semantics (R15).
+            for (scope, notes) in pending where scope.hostID == hostID {
+                guard let roomID = pinnedLegacyPaneTargets[scope] ?? entry.firstPaneRooms[scope.paneID] else { continue }
+                let destination = RoomNoteScope(hostID: hostID, roomID: roomID)
+                updated[destination] = Self.mergeNotes(updated[destination] ?? [], with: notes)
+                pending.removeValue(forKey: scope)
+            }
+            updated = updated.filter { $0.key.hostID != hostID || entry.rooms.contains($0.key.roomID) }
+            imports = imports.filter { $0.key.hostID != hostID || entry.rooms.contains($0.key.roomID) }
+        }
+        return MutationPlan(collections: updated, pending: pending, imports: imports)
+    }
+
+    func access(
+        for scope: RoomNoteScope,
+        isAvailable extraAvailable: (@MainActor () -> Bool)? = nil
+    ) -> RoomNotesAccess {
+        let catalogAvailable = availability(for: scope)
+        let available: @MainActor () -> Bool = {
+            catalogAvailable() && (extraAvailable?() ?? true)
+        }
+        let applyOperation: @MainActor (ManageRoomNotes.Operation) async throws -> [RoomNote] = { operation in
+            try await self.applyAsync(operation, for: scope, isAvailable: available)
         }
         return .init(revision: { self.revision }, isAvailable: available, update: { operation, _ in
-            try (apply(operation), self.revision)
-        }) { try apply($0) }
+            let notes = try await applyOperation(operation)
+            return (notes, self.revision)
+        }) { try await applyOperation($0) }
     }
 
-    func handleRequest(_ request: ManageRoomNotes, senderID: String) async throws -> RoomNotesReply {
+    func handleRequest(
+        _ request: ManageRoomNotes,
+        senderID: String,
+        isAvailable: (@MainActor () -> Bool)? = nil
+    ) async throws -> RoomNotesReply {
         try RoomNotesWire.validate(request)
+        let scope = RoomNoteScope(hostID: nil, roomID: request.roomID)
+        let catalogAvailable = availability(for: scope)
+        let effectiveAvailable: @MainActor () -> Bool = {
+            catalogAvailable() && (isAvailable?() ?? true)
+        }
+        await ensureLoaded()
         if let issue {
             throw NoteError(issue)
         }
-        let scope = RoomNoteScope(hostID: nil, roomID: request.roomID)
         let data: Data
         let offset: Int
         switch request.operation {
@@ -257,6 +771,42 @@ final class AgentNotesStore {
                 throw NoteError("This note image changed. Refresh Notes to try again.")
             }
             return .thumbnail(imageID: imageID, image: thumbnail)
+        case let .importChunk(transferID, offset, total, chunkData),
+             let .writeChunk(transferID, offset, total, chunkData):
+            guard effectiveAvailable() else {
+                throw NoteError("This Room was closed.")
+            }
+            pruneTransfers()
+            let contentWrite: Bool
+            if case .writeChunk = request.operation {
+                contentWrite = true
+            } else {
+                contentWrite = false
+            }
+            if
+                let operation = try receiveTransferChunk(
+                    scope: scope,
+                    senderID: senderID,
+                    transferID: transferID,
+                    offset: offset,
+                    total: total,
+                    data: chunkData,
+                    contentWrite: contentWrite
+                ) {
+                _ = try await applyAsync(operation, for: scope, isAvailable: effectiveAvailable)
+            }
+            return .acknowledged
+        case .save,
+             .saveContent,
+             .savePatch,
+             .setCompleted,
+             .setStatus,
+             .setReminderDate,
+             .delete,
+             .importLegacy:
+            pruneTransfers()
+            _ = try await applyAsync(request.operation, for: scope, isAvailable: effectiveAvailable)
+            return .acknowledged
         default:
             return try handle(request, senderID: senderID)
         }
@@ -304,40 +854,17 @@ final class AgentNotesStore {
             } else {
                 contentWrite = false
             }
-            guard
-                total > 0, offset >= 0, offset < total,
-                !data.isEmpty, data.count <= RoomNotesWire.chunkBytes,
-                data.count <= total - offset,
-                !contentWrite || total <= RoomNotesWire.maximumContentWriteBytes else { throw NoteError("Invalid notes transfer chunk.") }
-            let key = ImportKey(senderID: senderID, transferID: transferID)
-            if offset == 0 {
-                guard pendingImports[key] != nil || pendingImports.keys.filter({ $0.senderID == senderID }).count < 8 else {
-                    throw NoteError("Too many notes transfers. Please retry shortly.")
-                }
-                pendingImports[key] = .init(scope: scope, total: total, contentWrite: contentWrite, data: Data(), lastWrite: now)
-            }
-            guard
-                var transfer = pendingImports.removeValue(forKey: key), transfer.scope == scope,
-                transfer.total == total, transfer.contentWrite == contentWrite, transfer.data.count == offset else {
-                throw NoteError("The notes transfer expired or changed. Retry to keep transferring your local notes.")
-            }
-            transfer.data.append(data)
-            transfer.lastWrite = now
-            if transfer.data.count == total {
-                pendingImports.removeValue(forKey: key)
-                if contentWrite {
-                    let operation = try JSONDecoder().decode(ManageRoomNotes.Operation.self, from: transfer.data)
-                    switch operation {
-                    case .saveContent,
-                         .savePatch: break
-                    default: throw NoteError("Invalid note write.")
-                    }
-                    _ = try apply(operation, for: scope)
-                } else {
-                    _ = try apply(.importLegacy(RoomNotesWire.decode(transfer.data)), for: scope)
-                }
-            } else {
-                pendingImports[key] = transfer
+            if
+                let operation = try receiveTransferChunk(
+                    scope: scope,
+                    senderID: senderID,
+                    transferID: transferID,
+                    offset: offset,
+                    total: total,
+                    data: data,
+                    contentWrite: contentWrite
+                ) {
+                _ = try apply(operation, for: scope)
             }
             return .acknowledged
         case .save,
@@ -351,6 +878,49 @@ final class AgentNotesStore {
             _ = try apply(request.operation, for: scope)
             return .acknowledged
         }
+    }
+
+    private func receiveTransferChunk(
+        scope: RoomNoteScope,
+        senderID: String,
+        transferID: UUID,
+        offset: Int,
+        total: Int,
+        data: Data,
+        contentWrite: Bool
+    ) throws -> ManageRoomNotes.Operation? {
+        guard
+            total > 0, offset >= 0, offset < total,
+            !data.isEmpty, data.count <= RoomNotesWire.chunkBytes,
+            data.count <= total - offset,
+            !contentWrite || total <= RoomNotesWire.maximumContentWriteBytes else { throw NoteError("Invalid notes transfer chunk.") }
+        let key = ImportKey(senderID: senderID, transferID: transferID)
+        if offset == 0 {
+            guard pendingImports[key] != nil || pendingImports.keys.filter({ $0.senderID == senderID }).count < 8 else {
+                throw NoteError("Too many notes transfers. Please retry shortly.")
+            }
+            pendingImports[key] = .init(scope: scope, total: total, contentWrite: contentWrite, data: Data(), lastWrite: now)
+        }
+        guard
+            var transfer = pendingImports.removeValue(forKey: key), transfer.scope == scope,
+            transfer.total == total, transfer.contentWrite == contentWrite, transfer.data.count == offset else {
+            throw NoteError("The notes transfer expired or changed. Retry to keep transferring your local notes.")
+        }
+        transfer.data.append(data)
+        transfer.lastWrite = now
+        guard transfer.data.count == total else {
+            pendingImports[key] = transfer
+            return nil
+        }
+        if contentWrite {
+            let operation = try JSONDecoder().decode(ManageRoomNotes.Operation.self, from: transfer.data)
+            switch operation {
+            case .saveContent,
+                 .savePatch: return operation
+            default: throw NoteError("Invalid note write.")
+            }
+        }
+        return try .importLegacy(RoomNotesWire.decode(transfer.data))
     }
 
     private func snapshot(for scope: RoomNoteScope, offset: Int, expectedRevision: UUID?) throws -> RoomNotesReply {
@@ -396,11 +966,55 @@ final class AgentNotesStore {
     }
 
     func apply(_ operation: ManageRoomNotes.Operation, for scope: RoomNoteScope) throws -> [RoomNote] {
+        guard let plan = try plannedApply(operation, for: scope) else {
+            return notes(for: scope)
+        }
+        try commit(plan.collections, pending: plan.pending, imports: plan.imports)
+        return notes(for: scope)
+    }
+
+    /// Runs note archive encoding and atomic disk persistence off MainActor while
+    /// preserving FIFO mutation order, revision checks, Room liveness checks, and
+    /// atomic failure semantics.
+    func applyAsync(
+        _ operation: ManageRoomNotes.Operation,
+        for scope: RoomNoteScope,
+        expectedRevision: UUID? = nil,
+        isAvailable: (@MainActor () -> Bool)? = nil
+    ) async throws -> [RoomNote] {
+        try await withSerializedMutation {
+            while true {
+                if !pendingReconciles.isEmpty || diskDivergedFromMemory {
+                    await drainPendingReconciles()
+                }
+                if let isAvailable, !isAvailable() {
+                    throw NoteError("This Room was closed.")
+                }
+                if let expectedRevision, revision != expectedRevision {
+                    throw NoteError("Notes changed. Refresh the list or note and retry with its revision.")
+                }
+                guard let plan = try plannedApply(operation, for: scope) else {
+                    return notes(for: scope)
+                }
+                let committed = try await persistAndPublish(
+                    plan,
+                    expectedRevision: expectedRevision,
+                    isAvailable: isAvailable
+                )
+                if committed {
+                    return notes(for: scope)
+                }
+            }
+        }
+    }
+
+    private func plannedApply(_ operation: ManageRoomNotes.Operation, for scope: RoomNoteScope) throws -> MutationPlan? {
         if let issue {
             throw NoteError(issue)
         }
         switch operation {
-        case .list: break
+        case .list:
+            return nil
         case .catalog,
              .content,
              .thumbnail,
@@ -408,13 +1022,14 @@ final class AgentNotesStore {
              .synchronize,
              .readChanges,
              .writeChunk,
-             .importChunk: throw NoteError("Use the Host notes transfer API to transfer chunks.")
+             .importChunk:
+            throw NoteError("Use the Host notes transfer API to transfer chunks.")
         case let .save(id, text, expectedText):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw NoteError("A note cannot be empty.") }
             var notes = notes(for: scope)
             if let index = notes.firstIndex(where: { $0.id == id }) {
                 if notes[index].text == text {
-                    return notes
+                    return nil
                 }
                 guard notes[index].richContent == nil else { throw NoteError("Update CtrlX to edit notes with images.") }
                 guard notes[index].text == expectedText else { throw NoteError("This note changed on another device. Reopen it from the notes list before editing.") }
@@ -428,7 +1043,7 @@ final class AgentNotesStore {
             }
             var updated = collections
             updated[scope] = notes
-            try commit(updated)
+            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
         case let .savePatch(id, patch, expectedContentID):
             let existing = notes(for: scope).first { $0.id == id }
             let content = try patch.materialize(from: existing?.content)
@@ -436,14 +1051,14 @@ final class AgentNotesStore {
                 throw NoteError("This note changed on another device. Reopen it from the notes list before editing.")
             }
             guard existing != nil || expectedContentID == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
-            return try apply(.saveContent(id: id, content: content, expectedContent: existing?.content), for: scope)
+            return try plannedApply(.saveContent(id: id, content: content, expectedContent: existing?.content), for: scope)
         case let .saveContent(id, content, expectedContent):
             try content.validate()
             var notes = notes(for: scope)
             let richContent = content.images.isEmpty ? nil : content
             if let index = notes.firstIndex(where: { $0.id == id }) {
                 if notes[index].content == content {
-                    return notes
+                    return nil
                 }
                 guard notes[index].content == expectedContent else { throw NoteError("This note changed on another device. Reopen it from the notes list before editing.") }
                 var note = notes.remove(at: index)
@@ -457,30 +1072,37 @@ final class AgentNotesStore {
             }
             var updated = collections
             updated[scope] = notes
-            try commit(updated)
+            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
         case let .setCompleted(id, completed):
-            return try apply(.setStatus(id: id, status: completed ? .done : .active), for: scope)
+            return try plannedApply(.setStatus(id: id, status: completed ? .done : .active), for: scope)
         case let .setStatus(id, status):
             var notes = notes(for: scope)
             guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
-            guard notes[index].status != status else { return notes }
+            guard notes[index].status != status else { return nil }
             notes[index].completedAt = status == .done ? now : nil
             notes[index].pendingAcceptanceAt = status == .pendingAcceptance ? now : nil
             notes[index].updatedAt = now
             var updated = collections
             updated[scope] = notes
-            try commit(updated)
+            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
         case let .setReminderDate(id, date, expectedDate):
             var notes = notes(for: scope)
             guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
-            guard notes[index].reminderDate != date else { return notes }
+            guard notes[index].reminderDate != date else { return nil }
             guard notes[index].reminderDate == expectedDate else { throw NoteError("This note’s reminder date changed on another device. Reopen it from the notes list before editing.") }
             notes[index].reminderDate = date
             notes[index].updatedAt = now
             var updated = collections
             updated[scope] = notes
-            try commit(updated)
-        case let .delete(id): try delete(id, for: scope)
+            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
+        case let .delete(id):
+            var updated = collections
+            updated[scope]?.removeAll { $0.id == id }
+            if updated[scope]?.isEmpty == true {
+                updated.removeValue(forKey: scope)
+            }
+            guard updated != collections else { return nil }
+            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
         case let .importLegacy(legacy):
             var notes = notes(for: scope)
             var imported = importedIDs
@@ -496,9 +1118,9 @@ final class AgentNotesStore {
             notes.sort { $0.updatedAt == $1.updatedAt ? $0.id.uuidString < $1.id.uuidString : $0.updatedAt > $1.updatedAt }
             var updated = collections
             updated[scope] = notes
-            try commit(updated, imports: imported)
+            guard updated != collections || imported != importedIDs else { return nil }
+            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: imported)
         }
-        return notes(for: scope)
     }
 
     /// Remove only the exact local copies confirmed by the Host.
@@ -511,19 +1133,247 @@ final class AgentNotesStore {
         try commit(updated)
     }
 
+    func removeImportedAsync(_ notes: [RoomNote], for scope: RoomNoteScope) async throws {
+        try await withSerializedMutation {
+            while true {
+                if !pendingReconciles.isEmpty || diskDivergedFromMemory {
+                    await drainPendingReconciles()
+                }
+                if let issue {
+                    throw NoteError(issue)
+                }
+                var updated = collections
+                updated[scope]?.removeAll { notes.contains($0) }
+                if updated[scope]?.isEmpty == true {
+                    updated.removeValue(forKey: scope)
+                }
+                guard updated != collections else { return }
+                let plan = MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
+                if try await persistAndPublish(plan) {
+                    return
+                }
+            }
+        }
+    }
+
+    private func withSerializedMutation<T>(
+        _ operation: @MainActor () async throws -> T
+    ) async throws -> T {
+        let previous = pendingMutationTail
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        mutationSequence &+= 1
+        pendingMutationTail = Task {
+            for await _ in stream { }
+        }
+        await previous?.value
+        defer { continuation.finish() }
+        return try await operation()
+    }
+
+    private func persistAndPublish(
+        _ plan: MutationPlan,
+        expectedRevision: UUID? = nil,
+        isAvailable: (@MainActor () -> Bool)? = nil
+    ) async throws -> Bool {
+        if let issue {
+            throw NoteError(issue)
+        }
+        guard plan.collections != collections || plan.pending != pendingPaneNotes || plan.imports != importedIDs else {
+            return true
+        }
+        let baselineRevision = revision
+        let archive = try Self.makeArchive(
+            collections: plan.collections,
+            pending: plan.pending,
+            imports: plan.imports
+        )
+
+        // Phase 1: Encode off @MainActor before touching disk.
+        let encoded = try await persistenceWriter.encode(archive)
+
+        if !pendingReconciles.isEmpty || diskDivergedFromMemory {
+            await drainPendingReconciles()
+        }
+        if let issue {
+            throw NoteError(issue)
+        }
+        if let isAvailable, !isAvailable() {
+            throw NoteError("This Room was closed.")
+        }
+        if let expectedRevision, revision != expectedRevision {
+            throw NoteError("Notes changed. Refresh the list or note and retry with its revision.")
+        }
+        guard revision == baselineRevision else {
+            return false
+        }
+
+        // Phase 2: Prefer two-phase staging (temp file off @MainActor, revalidate synchronously
+        // before atomic rename) so rejected writes never touch the live archive (R11).
+        if let stage = storage.stage {
+            let staged = try await persistenceWriter.stage(encoded, using: stage)
+
+            if !pendingReconciles.isEmpty || diskDivergedFromMemory {
+                let effectivePlan = plannedReconcile(pendingReconciles)
+                let reconcileChangesArchive = effectivePlan.collections != collections
+                    || effectivePlan.pending != pendingPaneNotes
+                    || effectivePlan.imports != importedIDs
+                    || diskDivergedFromMemory
+                if reconcileChangesArchive {
+                    await persistenceWriter.discard(staged)
+                    await drainPendingReconciles()
+                    if let issue {
+                        throw NoteError(issue)
+                    }
+                    if let isAvailable, !isAvailable() {
+                        throw NoteError("This Room was closed.")
+                    }
+                    if let expectedRevision, revision != expectedRevision {
+                        throw NoteError("Notes changed. Refresh the list or note and retry with its revision.")
+                    }
+                    return false
+                }
+                pendingReconciles.removeAll()
+            }
+
+            if let issue {
+                await persistenceWriter.discard(staged)
+                throw NoteError(issue)
+            }
+            if let isAvailable, !isAvailable() {
+                await persistenceWriter.discard(staged)
+                throw NoteError("This Room was closed.")
+            }
+            if let expectedRevision, revision != expectedRevision {
+                await persistenceWriter.discard(staged)
+                throw NoteError("Notes changed. Refresh the list or note and retry with its revision.")
+            }
+            guard revision == baselineRevision else {
+                await persistenceWriter.discard(staged)
+                return false
+            }
+
+            try staged.commit()
+            diskDivergedFromMemory = false
+            publish(plan)
+            return true
+        }
+
+        // Fallback for custom `save`-only storage clients without two-phase staging.
+        try await persistenceWriter.write(encoded, using: storage)
+
+        let availableAfterWrite = isAvailable?() ?? true
+        let revisionMatches = revision == baselineRevision && (expectedRevision == nil || revision == expectedRevision)
+        let reconcileChangesArchive: Bool
+        if pendingReconciles.isEmpty {
+            reconcileChangesArchive = false
+        } else {
+            let effectivePlan = plannedReconcile(pendingReconciles)
+            reconcileChangesArchive = effectivePlan.collections != collections
+                || effectivePlan.pending != pendingPaneNotes
+                || effectivePlan.imports != importedIDs
+            if !reconcileChangesArchive {
+                pendingReconciles.removeAll()
+            }
+        }
+
+        if availableAfterWrite, revisionMatches, !reconcileChangesArchive, issue == nil {
+            diskDivergedFromMemory = false
+            publish(plan)
+            return true
+        }
+
+        // Disk holds un-published bytes from `plan`; restore disk to authoritative state
+        // before returning or throwing so closed Rooms or stale mutations never persist.
+        diskDivergedFromMemory = true
+        await drainPendingReconciles()
+
+        if let issue {
+            throw NoteError(issue)
+        }
+        if !availableAfterWrite {
+            throw NoteError("This Room was closed.")
+        }
+        if let expectedRevision, revision != expectedRevision {
+            throw NoteError("Notes changed. Refresh the list or note and retry with its revision.")
+        }
+        return false
+    }
+
     private func commit(_ updated: [RoomNoteScope: [AgentNote]], pending: [LegacyScope: [AgentNote]]? = nil, imports: [RoomNoteScope: Set<UUID>]? = nil) throws {
         if let issue {
             throw NoteError(issue)
         }
-        guard updated.values.allSatisfy({ Set($0.map(\.id)).count == $0.count }) else {
-            throw NoteError("The saved notes contain duplicate entries.")
-        }
         let pending = pending ?? pendingPaneNotes
         let imports = imports ?? importedIDs
         guard updated != collections || pending != pendingPaneNotes || imports != importedIDs else { return }
+        let archive = try Self.makeArchive(collections: updated, pending: pending, imports: imports)
+        let data = try archive.map { try JSONEncoder().encode($0) }
+        try storage.save(data)
+        publish(MutationPlan(collections: updated, pending: pending, imports: imports))
+    }
+
+    private func publish(_ plan: MutationPlan) {
+        clearMigratedLegacyPreferencesIfMatching()
+        collections = plan.collections
+        pendingPaneNotes = plan.pending
+        importedIDs = plan.imports
+        let updatedTargets = pinnedLegacyPaneTargets.filter { plan.pending[$0.key] != nil }
+        if updatedTargets != pinnedLegacyPaneTargets {
+            pinnedLegacyPaneTargets = updatedTargets
+            persistPinnedLegacyPaneTargets()
+        }
+        revision = UUID()
+        snapshots.removeAll()
+        changeSnapshots.removeAll()
+        onChange?()
+    }
+
+    private func restorePersistedLegacyPaneTargets() {
+        guard let data = preferences.data(Self.legacyPaneTargetsKey) else { return }
+        guard let entries = try? JSONDecoder().decode([PinnedLegacyPaneTarget].self, from: data) else {
+            return
+        }
+        var restored: [LegacyScope: UUID] = [:]
+        for entry in entries where pendingPaneNotes[entry.scope] != nil {
+            restored[entry.scope] = entry.roomID
+        }
+        pinnedLegacyPaneTargets = restored
+        if restored.isEmpty {
+            preferences.setData(nil, Self.legacyPaneTargetsKey)
+        }
+    }
+
+    private func persistPinnedLegacyPaneTargets() {
+        if pinnedLegacyPaneTargets.isEmpty {
+            preferences.setData(nil, Self.legacyPaneTargetsKey)
+            return
+        }
+        let entries = pinnedLegacyPaneTargets.map { PinnedLegacyPaneTarget(scope: $0.key, roomID: $0.value) }
+        if let encoded = try? JSONEncoder().encode(entries) {
+            preferences.setData(encoded, Self.legacyPaneTargetsKey)
+        }
+    }
+
+    private func clearMigratedLegacyPreferencesIfMatching() {
+        guard let expected = pendingLegacyCleanupData else { return }
+        if preferences.data(Self.storageKey) == expected {
+            preferences.setData(nil, Self.storageKey)
+        }
+        pendingLegacyCleanupData = nil
+    }
+
+    private nonisolated static func makeArchive(
+        collections updated: [RoomNoteScope: [AgentNote]],
+        pending: [LegacyScope: [AgentNote]],
+        imports: [RoomNoteScope: Set<UUID>]
+    ) throws -> Archive? {
+        guard updated.values.allSatisfy({ Set($0.map(\.id)).count == $0.count }) else {
+            throw NoteError("The saved notes contain duplicate entries.")
+        }
         let scopes = Set(updated.keys).union(imports.keys)
         let entries = scopes.map { Collection(scope: $0, notes: updated[$0] ?? [], importedIDs: imports[$0]) }
         let legacy = pending.map { LegacyCollection(scope: $0.key, notes: $0.value) }
+        guard !entries.isEmpty || !legacy.isEmpty else { return nil }
         // Older Hosts must refuse archives whose state they cannot preserve.
         let hasImages = entries.contains { $0.notes.contains { $0.richContent != nil } }
             || legacy.contains { $0.notes.contains { $0.richContent != nil } }
@@ -533,15 +1383,11 @@ final class AgentNotesStore {
             || legacy.contains { $0.notes.contains { $0.pendingAcceptanceAt != nil } }
         let hasReminderDates = entries.contains { $0.notes.contains { $0.reminderDate != nil } }
             || legacy.contains { $0.notes.contains { $0.reminderDate != nil } }
-        let data = try JSONEncoder().encode(Archive(version: hasReminderDates ? 6 : hasPendingAcceptance ? 5 : hasCompleted ? 4 : hasImages ? 3 : 2, collections: entries, pendingPaneCollections: legacy.isEmpty ? nil : legacy))
-        preferences.setData(entries.isEmpty && legacy.isEmpty ? nil : data, Self.storageKey)
-        collections = updated
-        pendingPaneNotes = pending
-        importedIDs = imports
-        revision = UUID()
-        snapshots.removeAll()
-        changeSnapshots.removeAll()
-        onChange?()
+        return Archive(
+            version: hasReminderDates ? 6 : hasPendingAcceptance ? 5 : hasCompleted ? 4 : hasImages ? 3 : 2,
+            collections: entries,
+            pendingPaneCollections: legacy.isEmpty ? nil : legacy
+        )
     }
 
     struct NoteError: Error, LocalizedError {
@@ -553,5 +1399,39 @@ final class AgentNotesStore {
         var errorDescription: String? {
             message
         }
+    }
+}
+
+/// Runs archive loading, migration, JSON encoding, and atomic disk persistence off `@MainActor`.
+private actor RoomNotesPersistenceWriter {
+    func loadAndMigrate(
+        storage: RoomNotesStorageClient,
+        preferences: PreferencesService,
+        storageKey: String
+    ) -> AgentNotesStore.LoadOutcome {
+        AgentNotesStore.performLoadAndMigrate(
+            storage: storage,
+            preferences: preferences,
+            storageKey: storageKey
+        )
+    }
+
+    func encode(_ archive: AgentNotesStore.Archive?) throws -> Data? {
+        try archive.map { try JSONEncoder().encode($0) }
+    }
+
+    func write(_ data: Data?, using storage: RoomNotesStorageClient) throws {
+        try storage.save(data)
+    }
+
+    func stage(
+        _ data: Data?,
+        using stage: @Sendable (_ data: Data?) throws -> RoomNotesStorageClient.StagedWrite
+    ) throws -> RoomNotesStorageClient.StagedWrite {
+        try stage(data)
+    }
+
+    func discard(_ staged: RoomNotesStorageClient.StagedWrite) {
+        staged.discard()
     }
 }

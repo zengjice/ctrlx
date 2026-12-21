@@ -127,7 +127,7 @@ Mac and iOS discard frames for an obsolete lease; capable Hosts cannot fall back
 to untagged frames. The optional fields preserve old-peer decoding and the
 legacy Host path.
 
-Each Mac workbench retains at most two recently detached remote terminal views
+Each Mac workbench retains at most eight recently detached remote terminal views
 for 60 seconds without further navigation. Their existing subscriptions remain
 live, so returning does not request another bootstrap or rebuild SwiftTerm's
 buffer. Hidden views cannot receive user input, handle clipboard updates or own
@@ -377,11 +377,11 @@ forwarding ACKs and ordered terminal-command dispatch off MainActor.
 order before crossing its actor boundary. Terminal/audio producers advance on
 socket writes while ACKs retain the four in-flight credits.
 
-Established terminal start/stop, raw/key/paste input, Questions expansion, cancel
-and explicit Fit share the ordered terminal inbox rather than the UI command
-dispatcher. Questions expansion retains its MainActor state checks, but waits
-for preceding input to finish and completes before later input starts.
-Other commands use a bounded UI inbox
+Established terminal start/stop, raw/key/paste input, Questions expansion,
+pane/window selection, cancel and explicit Fit share the ordered terminal inbox
+rather than the UI command dispatcher. Questions expansion retains its MainActor
+state checks, but waits for preceding input to finish and completes before later
+input starts. Other commands use a bounded UI inbox
 (1,024 queued events / 4MiB including the current payload); the ordered terminal
 inbox is bounded separately (256 queued requests / 4MiB including the current payload). Overflow closes the connection rather
 than silently dropping input. Epoch validation rejects queued work from a replaced
@@ -390,7 +390,10 @@ callbacks. Existing input gates and workspace/server identity guards still apply
 
 Fit reads all resulting split dimensions in its guarded tmux command queue and
 installs the runtime geometry/resync boundary before replying. UI pane refresh
-and session-state broadcast run afterward without delaying the reply. Fit refresh
+and session-state broadcast run afterward without delaying the reply. Pane and
+window selection run `nonisolated` in the same ordered terminal queue and share
+that single post-reply projection worker, running local pane refresh without an
+explicit Fit broadcast unless coalesced with a pending Fit. Fit/selection refresh
 has a separate worker with one running refresh and one latest pending request;
 it never occupies the UI request inbox. Peer suspension clears the pending request
 and cancels the worker; a replacement refresh waits for the old worker to finish.

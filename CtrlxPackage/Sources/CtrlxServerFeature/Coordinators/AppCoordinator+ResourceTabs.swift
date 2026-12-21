@@ -244,13 +244,18 @@ extension AppCoordinator {
         let ids = hostFileTabs.tabs.compactMap(\.resourceSessionID)
             + agentBrowser.sharedBrowserTabs.compactMap(\.resourceSessionID)
             + agentSimulator.sharedSimulatorTabs.compactMap(\.resourceSessionID)
-        let roomsWithNotes = resourceRooms.sessions.compactMap { room in
-            agentNotes.notes(for: .init(hostID: nil, roomID: room.id)).isEmpty ? nil : room.id
+        let roomsWithNotes: Set<UUID> = if agentNotes.hasReadableCatalog {
+            Set(resourceRooms.sessions.compactMap { room in
+                agentNotes.hasNotesOrPendingMigration(for: .init(hostID: nil, roomID: room.id)) ? room.id : nil
+            })
+        } else {
+            // Preserve persisted resource Rooms until saved notes load cleanly (R7, R19).
+            Set(resourceRooms.sessions.map(\.id))
         }
-        resourceRooms.retainResources(in: Set(ids), roomsWithNotes: Set(roomsWithNotes))
+        resourceRooms.retainResources(in: Set(ids), roomsWithNotes: roomsWithNotes)
         tmuxService.resourceRooms = resourceRooms.sessions.filter { (try? resourceRooms.resolve($0.id)) != nil }
         let panes = tmuxService.layoutPanes
-        if workspaceRecoveryReady, tmuxService.hasAuthoritativePaneSnapshot, panes.allSatisfy({ $0.workspaceIdentity != nil }) {
+        if agentNotes.hasReadableCatalog, workspaceRecoveryReady, tmuxService.hasAuthoritativePaneSnapshot, panes.allSatisfy({ $0.workspaceIdentity != nil }) {
             var retainedRooms = Set(tmuxService.resourceRooms.map(\.id))
             if let recovery = workspaceRecovery, recovery.phase != .ready || recovery.snapshot?.recovery != nil {
                 retainedRooms.formUnion(recovery.snapshot?.sessions.map(\.id) ?? [])

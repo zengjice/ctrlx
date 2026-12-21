@@ -94,6 +94,45 @@
             }
         }
 
+        @Test("Keystroke fast path falls back only on explicit no-write, never on error", arguments: [0, 1, 2, 3, 4])
+        func keystrokeFastPathAndFallback(mode: Int) async {
+            let processes = LockIsolated<[[String]]>([])
+            let calls = LockIsolated(0)
+            let keys: [TmuxKey] = [.text("hi"), .enter]
+            let expectedPane = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            await withDependencies {
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    processes.withValue { $0.append(args) }
+                    return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+            } operation: {
+                let executor = TmuxCommandExecutor(
+                    tmuxService: TmuxService(tmuxPath: "/unused"),
+                    didFit: { _ in },
+                    sendKeystrokesIfConnected: { pane, batch, identity in
+                        #expect(pane == "%7")
+                        #expect(batch == keys)
+                        #expect(identity == expectedPane)
+                        calls.withValue { $0 += 1 }
+                        switch mode {
+                        case 0: return true
+                        case 1: return false
+                        case 2: throw TmuxControlError.timeout
+                        case 3: throw CocoaError(.fileWriteUnknown)
+                        default: throw TmuxControlError.commandFailed(message: "rejected")
+                        }
+                    },
+                    sendRawInputIfConnected: { _, _, _ in false }
+                )
+                let response = await executor.execute(
+                    CommandMessage(paneId: "%7", command: SendKeystroke(keys).commandType, expectedWorkspacePane: expectedPane)
+                )
+                #expect(response.success == (mode <= 1))
+            }
+            #expect(calls.value == 1)
+            #expect(processes.value.isEmpty == (mode != 1))
+        }
+
         @Test("Timeout, write failure and command rejection never replay input", arguments: [0, 1, 2])
         func ambiguousFailureDoesNotFallback(failure: Int) async {
             let processes = LockIsolated(0)

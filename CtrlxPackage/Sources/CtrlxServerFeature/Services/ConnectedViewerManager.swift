@@ -50,6 +50,7 @@ final public class ConnectedViewerManager {
     /// Parameters are the viewer pair ID and command.
     /// Returns nil if the command sends its own response.
     var onTerminalLayoutChanged: (@MainActor @Sendable () async -> Void)?
+    var onTerminalSelectionChanged: (@MainActor @Sendable () async -> Void)?
     public var onCommand: (@MainActor @Sendable (String, CommandMessage) async -> CommandResponseMessage?)?
     /// Called after a viewer's connection-owned file upload finishes successfully.
     var onFileUploadFinished: (@MainActor @Sendable (String, UUID?) -> Void)?
@@ -523,6 +524,7 @@ final public class ConnectedViewerManager {
         let viewerId = connection.id
 
         connection.onTerminalLayoutChanged = { [weak self] in await self?.onTerminalLayoutChanged?() }
+        connection.onTerminalSelectionChanged = { [weak self] in await self?.onTerminalSelectionChanged?() }
         connection.onCommand = { [weak self] command in
             await self?.onCommand?(viewerId, command)
         }

@@ -85,8 +85,10 @@ struct RoomNoteImageTests {
     func imageOnlyEditorSave(failFirst: Bool) async throws {
         let content = try RoomNoteContent(blocks: [.image(image())])
         let preferences = PreferencesService.inMemory()
+        let storage = RoomNotesStorageClient.inMemory()
         try await withDependencies {
             $0[PreferencesService.self] = preferences
+            $0[RoomNotesStorageClient.self] = storage
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
             $0[RoomNoteClipboardClient.self] = .init(hasContent: { true }, read: { content }, write: { _ in })
         } operation: {
@@ -130,7 +132,8 @@ struct RoomNoteImageTests {
             let saved = try #require(store.notes(for: scope).first)
             #expect(saved.content == content && saved.richContent == content)
             #expect(AgentNotesStore().notes(for: scope).first == saved)
-            let data = try #require(preferences.data(AgentNotesStore.storageKey))
+            let data = try #require(try storage.load())
+            #expect(preferences.data(AgentNotesStore.storageKey) == nil)
             #expect(try (JSONSerialization.jsonObject(with: data) as? [String: Any])?["version"] as? Int == 3)
             #expect(throws: AgentNotesStore.NoteError.self) {
                 try store.apply(.save(id: saved.id, text: "old Viewer replacement", expectedText: saved.text), for: scope)
@@ -143,6 +146,7 @@ struct RoomNoteImageTests {
     func remoteTransfer() async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let store = AgentNotesStore(), room = UUID(), id = UUID()

@@ -35,6 +35,7 @@ struct RoomNotesTransferTests {
     func largeCollectionCRUD() async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let host = AgentNotesStore(), room = UUID()
@@ -72,6 +73,7 @@ struct RoomNotesTransferTests {
     func largeLegacyNoteAndLostAcknowledgement() async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let host = AgentNotesStore(), room = UUID()
@@ -146,6 +148,7 @@ struct RoomNotesTransferTests {
     func oversizedWrite() async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let host = AgentNotesStore(), room = UUID()

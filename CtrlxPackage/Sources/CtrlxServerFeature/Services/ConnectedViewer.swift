@@ -213,6 +213,7 @@ final public class ConnectedViewer: Identifiable {
 
     /// Called when a command is received from viewer
     var onTerminalLayoutChanged: (@MainActor @Sendable () async -> Void)?
+    var onTerminalSelectionChanged: (@MainActor @Sendable () async -> Void)?
     public var onCommand: (@MainActor @Sendable (CommandMessage) async -> CommandResponseMessage?)?
     /// Called after a connection-owned file upload finishes successfully.
     var onFileUploadFinished: (@MainActor @Sendable (String, UUID?) -> Void)?
@@ -809,7 +810,8 @@ final public class ConnectedViewer: Identifiable {
                     guard let self, let task else { return }
                     await self.handleDisconnection(failedTask: task)
                 },
-                fitCommitted: { [weak self] in await self?.onTerminalLayoutChanged?() }
+                fitCommitted: { [weak self] in await self?.onTerminalLayoutChanged?() },
+                selectionCommitted: { [weak self] in await self?.onTerminalSelectionChanged?() }
             )
             terminalConnection = connection
             await terminalConnections?.register(connection, viewerID: id)

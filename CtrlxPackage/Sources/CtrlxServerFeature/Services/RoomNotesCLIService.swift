@@ -81,8 +81,21 @@ final class RoomNotesCLIService {
         if let issue = store.issue {
             throw RoomNotesWire.Failure(issue)
         }
+        // Pin the target Room UUID before any suspension (including initial async archive load)
+        // so a renamed Room or moved pane cannot retarget an in-flight request (R14).
         let room = try resolve(p)
         let scope = RoomNoteScope(hostID: nil, roomID: room.id)
+        let storeAvailable = store.availability(for: scope)
+        let isAvailable: @MainActor () -> Bool = { [rooms] in
+            rooms().contains(where: { $0.id == room.id }) && storeAvailable()
+        }
+        await store.ensureLoaded()
+        if let issue = store.issue {
+            throw RoomNotesWire.Failure(issue)
+        }
+        guard isAvailable() else {
+            throw RoomNotesWire.Failure("This Room was closed.")
+        }
         let revision = store.revision
         let existing = store.notes(for: scope)
         if request.method == "notes.list" {
@@ -136,9 +149,14 @@ final class RoomNotesCLIService {
             operation = .setReminderDate(id: id, date: date, expectedDate: note.reminderDate)
         default: operation = .delete(id: id)
         }
-        guard rooms().contains(where: { $0.id == room.id }) else { throw RoomNotesWire.Failure("This Room was closed.") }
+        guard isAvailable() else { throw RoomNotesWire.Failure("This Room was closed.") }
         guard expected == nil || expected == store.revision else { throw RoomNotesWire.Failure("Notes changed. Refresh the list or note and retry with its revision.") }
-        _ = try store.apply(operation, for: scope)
+        _ = try await store.applyAsync(
+            operation,
+            for: scope,
+            expectedRevision: expected,
+            isAvailable: isAvailable
+        )
         return ["room_id": .string(room.id.uuidString), "id": .string(id.uuidString), "revision": .string(store.revision.uuidString)]
     }
 

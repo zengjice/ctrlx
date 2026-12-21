@@ -214,9 +214,15 @@
             var width: Int
             var height: Int
             var subscriberIds: Set<UUID>
-            /// Last terminal title detected via OSC 0/2 or seeded from tmux's
+            /// Last stabilized terminal title detected via OSC 0/2 or seeded from tmux's
             /// `pane_title`. Cleared only when the reader is torn down.
             var terminalTitle: String?
+            /// Last title published downstream to `onTitleChange` / subscribers.
+            var lastPublishedTitle: String?
+            /// Whether a newer title arrived during the trailing-edge throttle window.
+            var hasPendingTitle = false
+            /// Subscriber to exclude if every pending title update came from it.
+            var pendingTitleExcluding: UUID?
             /// Whether `controlClientManager.registerPaneDimensions` has been
             /// called for this pane. Registered on first subscriber so the
             /// dimension-change callback is wired before any subscriber needs
@@ -231,6 +237,9 @@
         private let controlClientManager: TmuxControlClientManager
         @ObservationIgnored private nonisolated let scrollbackLineLimit: OSAllocatedUnfairLock<Int>
         private let fifoDirectory: URL
+        private let titlePublishInterval: Duration
+        private let titleClock: any Clock<Duration>
+        private var titleCooldownTasks: [String: Task<Void, Never>] = [:]
 
         private var configuredScrollbackLineLimit: Int {
             TerminalScrollbackPolicy.normalizedLineLimit(scrollbackLineLimit.withLock { $0 })
@@ -330,25 +339,31 @@
             return (context.width, context.height)
         }
 
-        /// Get current terminal title for a pane (if a title has been seen).
+        /// Get the last published terminal title for a pane.
+        ///
+        /// Exposes `lastPublishedTitle` rather than an unthrottled pending
+        /// title so subscribers joining mid-cooldown stay consistent with
+        /// trailing-edge deduplication.
         public func terminalTitle(for paneId: String) -> String? {
-            readers[paneId]?.terminalTitle
+            readers[paneId]?.lastPublishedTitle
         }
 
-        /// Sends local interactive input through the pane's existing control client.
+        /// Sends interactive input through the pane's existing control client.
         /// Returns `false` when the reader or connection is not ready so the caller
         /// can safely use the process-based tmux fallback.
         func sendKeystrokesIfConnected(
             paneId: String,
             keys: [TmuxKey],
-            onFirstCommandWritten: (@Sendable () -> Void)? = nil
+            onFirstCommandWritten: (@Sendable () -> Void)? = nil,
+            expectedWorkspacePane: WorkspacePaneIdentity? = nil
         ) async throws -> Bool {
             guard let context = readers[paneId] else { return false }
             return try await controlClientManager.sendKeystrokesIfConnected(
                 paneId: paneId,
                 sessionName: context.sessionName,
                 keys: keys,
-                onFirstCommandWritten: onFirstCommandWritten
+                onFirstCommandWritten: onFirstCommandWritten,
+                expectedWorkspacePane: expectedWorkspacePane
             )
         }
 
@@ -402,12 +417,16 @@
             tmuxService: TmuxService,
             controlClientManager: TmuxControlClientManager,
             scrollbackLineLimit: Int = TerminalScrollbackPolicy.defaultLineLimit,
-            fifoDirectory: URL = FileManager.default.temporaryDirectory
+            fifoDirectory: URL = FileManager.default.temporaryDirectory,
+            titlePublishInterval: Duration = .milliseconds(500),
+            titleClock: (any Clock<Duration>)? = nil
         ) {
             self.tmuxService = tmuxService
             self.controlClientManager = controlClientManager
             self.scrollbackLineLimit = OSAllocatedUnfairLock(initialState: scrollbackLineLimit)
             self.fifoDirectory = fifoDirectory
+            self.titlePublishInterval = titlePublishInterval
+            self.titleClock = titleClock ?? ContinuousClock()
         }
 
         private var callbacksWired = false
@@ -459,6 +478,14 @@
         /// Whether a pane title from tmux is a custom title (not a default hostname variant).
         private func isCustomPaneTitle(_ title: String) -> Bool {
             !title.isEmpty && !defaultPaneTitles.contains(title)
+        }
+
+        /// Returns a stabilized custom tmux pane title, stripping transient spinner
+        /// prefixes before entering reader or UI state.
+        private func stabilizedCustomPaneTitle(_ title: String) -> String? {
+            guard isCustomPaneTitle(title) else { return nil }
+            let stable = TerminalTitleStabilizer.stabilize(title)
+            return isCustomPaneTitle(stable) ? stable : nil
         }
 
         // MARK: - Public API
@@ -680,7 +707,7 @@
             let width = readyContext.width
             let height = readyContext.height
 
-            if let title = readyContext.terminalTitle, let cb = onTitleChange {
+            if let title = readyContext.lastPublishedTitle, let cb = onTitleChange {
                 cb(title)
             }
 
@@ -814,18 +841,7 @@
         ///   - title: The new terminal title
         ///   - fromSubscription: The subscription ID reporting the change (excluded from forwarding)
         public func reportTitleChange(paneId: String, title: String, fromSubscription: UUID) {
-            guard var context = readers[paneId] else { return }
-            guard !title.isEmpty, context.terminalTitle != title else { return }
-            context.terminalTitle = title
-            readers[paneId] = context
-
-            // Notify global handler so MirrorWindowManager stays in sync
-            // even when the pane is streamed without a local mirror window
-            if let callback = onTitleChange {
-                Task { @MainActor in callback(paneId, context.target, title) }
-            }
-
-            forwardTitleChange(paneId: paneId, title: title, excludingSubscription: fromSubscription)
+            publishTitleChange(paneId: paneId, title: title, excludingSubscription: fromSubscription)
         }
 
         /// Captures current content for a pane that is already streaming.
@@ -1026,6 +1042,10 @@
             pendingResyncRequests.removeAll()
             resyncingPaneIds.removeAll()
             resyncBootstraps.removeAll()
+            for task in titleCooldownTasks.values {
+                task.cancel()
+            }
+            titleCooldownTasks.removeAll()
             paneRefreshTask?.cancel()
             paneRefreshTask = nil
             logger.info("Disconnected all pane readers")
@@ -1037,7 +1057,7 @@
         /// startup after initial pane discovery.
         public func startMonitoring(panes: [PaneInfo]) async {
             for pane in panes {
-                let seedTitle = isCustomPaneTitle(pane.paneTitle) ? pane.paneTitle : nil
+                let seedTitle = stabilizedCustomPaneTitle(pane.paneTitle)
                 await ensureReader(
                     paneId: pane.paneId,
                     sessionName: pane.sessionName,
@@ -1095,7 +1115,7 @@
 
             var acceptedPaneIDs: Set<String> = []
             for pane in panes {
-                let seedTitle = isCustomPaneTitle(pane.paneTitle) ? pane.paneTitle : nil
+                let seedTitle = stabilizedCustomPaneTitle(pane.paneTitle)
                 let ready = await ensureReader(
                     paneId: pane.paneId,
                     sessionName: pane.sessionName,
@@ -1123,15 +1143,11 @@
             }
 
             // Seed/update custom titles missed by the OSC reader (e.g. titles
-            // tmux already had before pipe-pane attached).
-            for pane in panes where acceptedPaneIDs.contains(pane.paneId) && isCustomPaneTitle(pane.paneTitle) {
-                guard var context = readers[pane.paneId] else { continue }
-                guard context.terminalTitle != pane.paneTitle else { continue }
-                context.terminalTitle = pane.paneTitle
-                readers[pane.paneId] = context
-                if let callback = onTitleChange {
-                    Task { @MainActor in callback(pane.paneId, pane.target, pane.paneTitle) }
-                }
+            // tmux already had before pipe-pane attached), keeping both local
+            // observers and remote subscribers in sync.
+            for pane in panes where acceptedPaneIDs.contains(pane.paneId) {
+                guard let stableTitle = stabilizedCustomPaneTitle(pane.paneTitle) else { continue }
+                publishTitleChange(paneId: pane.paneId, title: stableTitle, excludingSubscription: nil)
             }
 
             for paneId in acceptedPaneIDs {
@@ -1289,6 +1305,7 @@
                     height: initialHeight,
                     subscriberIds: [],
                     terminalTitle: seedTitle,
+                    lastPublishedTitle: seedTitle,
                     hasRegisteredDimensions: false
                 )
                 if let seedTitle {
@@ -1308,6 +1325,9 @@
         }
 
         private func tearDownReader(paneId: String) async {
+            if let task = titleCooldownTasks.removeValue(forKey: paneId) {
+                task.cancel()
+            }
             if let task = readerRecoveryTasks.removeValue(forKey: paneId) {
                 task.cancel()
                 _ = await task.value
@@ -1697,18 +1717,85 @@
         /// Handle title change detected by the per-pane reader (from raw pipe-pane data).
         /// Updates the reader context and forwards to all subscribers and the global handler.
         private func handleStreamTitleChange(paneId: String, title: String) {
-            guard var context = readers[paneId] else { return }
-            guard !title.isEmpty, context.terminalTitle != title else { return }
-            context.terminalTitle = title
-            readers[paneId] = context
+            publishTitleChange(paneId: paneId, title: title, excludingSubscription: nil)
+        }
 
-            // Notify global handler (MirrorWindowManager)
-            if let callback = onTitleChange {
-                Task { @MainActor in callback(paneId, context.target, title) }
+        private func publishTitleChange(paneId: String, title: String, excludingSubscription: UUID?) {
+            let stableTitle = TerminalTitleStabilizer.stabilize(title)
+            guard var context = readers[paneId] else { return }
+            guard !stableTitle.isEmpty, context.terminalTitle != stableTitle else { return }
+            context.terminalTitle = stableTitle
+
+            guard titleCooldownTasks[paneId] == nil else {
+                if context.hasPendingTitle, context.pendingTitleExcluding != excludingSubscription {
+                    context.pendingTitleExcluding = nil
+                } else if !context.hasPendingTitle {
+                    context.pendingTitleExcluding = excludingSubscription
+                }
+                context.hasPendingTitle = true
+                readers[paneId] = context
+                return
             }
 
-            // Forward to all subscribers
-            forwardTitleChange(paneId: paneId, title: title, excludingSubscription: nil)
+            context.lastPublishedTitle = stableTitle
+            context.hasPendingTitle = false
+            context.pendingTitleExcluding = nil
+            readers[paneId] = context
+            emitTitleChange(
+                paneId: paneId,
+                target: context.target,
+                title: stableTitle,
+                excludingSubscription: excludingSubscription
+            )
+            scheduleTitleCooldown(paneId: paneId, reader: context.reader)
+        }
+
+        private func emitTitleChange(
+            paneId: String,
+            target: String,
+            title: String,
+            excludingSubscription: UUID?
+        ) {
+            if let callback = onTitleChange {
+                Task { @MainActor in callback(paneId, target, title) }
+            }
+            forwardTitleChange(paneId: paneId, title: title, excludingSubscription: excludingSubscription)
+        }
+
+        private func scheduleTitleCooldown(paneId: String, reader: PipePaneReader) {
+            guard titlePublishInterval > .zero else { return }
+            let interval = titlePublishInterval
+            let clock = titleClock
+            titleCooldownTasks[paneId] = Task { @TerminalIOActor [weak self] in
+                do {
+                    try await clock.sleep(for: interval)
+                } catch {
+                    return
+                }
+                self?.finishTitleCooldown(paneId: paneId, reader: reader)
+            }
+        }
+
+        private func finishTitleCooldown(paneId: String, reader: PipePaneReader) {
+            titleCooldownTasks.removeValue(forKey: paneId)
+            guard !Task.isCancelled, var context = readers[paneId], context.reader === reader else { return }
+            guard context.hasPendingTitle, let latestTitle = context.terminalTitle else { return }
+            let excluding = context.pendingTitleExcluding
+            context.hasPendingTitle = false
+            context.pendingTitleExcluding = nil
+            guard latestTitle != context.lastPublishedTitle else {
+                readers[paneId] = context
+                return
+            }
+            context.lastPublishedTitle = latestTitle
+            readers[paneId] = context
+            emitTitleChange(
+                paneId: paneId,
+                target: context.target,
+                title: latestTitle,
+                excludingSubscription: excluding
+            )
+            scheduleTitleCooldown(paneId: paneId, reader: reader)
         }
 
         private func forwardClipboard(paneId: String, content: String) {

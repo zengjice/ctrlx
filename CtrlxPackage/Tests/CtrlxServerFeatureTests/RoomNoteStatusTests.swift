@@ -10,8 +10,10 @@ struct RoomNoteStatusTests {
     @Test("Pending acceptance survives edits, reloads and chunked sharing without changing note identity", arguments: [false, true])
     func persistenceAndSharing(images: Bool) async throws {
         let preferences = PreferencesService.inMemory()
+        let storage = RoomNotesStorageClient.inMemory()
         try await withDependencies {
             $0[PreferencesService.self] = preferences
+            $0[RoomNotesStorageClient.self] = storage
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let store = AgentNotesStore(), roomID = UUID(), noteID = UUID()
@@ -33,7 +35,8 @@ struct RoomNoteStatusTests {
             #expect(note.status == .pendingAcceptance && !note.isCompleted && note.content == content)
             #expect(note.pendingAcceptanceAt != nil && note.completedAt == nil)
             #expect(AgentNotesStore().notes(for: scope) == pending)
-            let archive = try #require(preferences.data(AgentNotesStore.storageKey))
+            let archive = try #require(try storage.load())
+            #expect(preferences.data(AgentNotesStore.storageKey) == nil)
             #expect(try (JSONSerialization.jsonObject(with: archive) as? [String: Any])?["version"] as? Int == 5)
             let revision = store.revision
             #expect(try await access.perform(.setStatus(id: noteID, status: .pendingAcceptance)) == pending)

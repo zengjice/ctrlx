@@ -163,6 +163,10 @@ final class HostResourceRoomStore {
         prune()
     }
 
+    func isClosing(_ id: UUID) -> Bool {
+        closedIDs.contains(id)
+    }
+
     func beginClosing(_ id: UUID) {
         closedIDs.insert(id)
     }

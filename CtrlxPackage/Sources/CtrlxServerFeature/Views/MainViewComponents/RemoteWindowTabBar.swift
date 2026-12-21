@@ -89,7 +89,7 @@ struct RemoteWindowTabBar: View {
         return visible + sourcePanes.filter { !seen.contains($0.paneId) }
     }
 
-    private var effectiveTabOrder: [TabDragPayload] {
+    private func computeEffectiveTabOrder(panes: [PaneState]) -> [TabDragPayload] {
         let order = TabDragPayload.reconciledOrder(
             windowIds: windows.map(\.stableId),
             fileTabIds: sessionTabs?.openFileTabs.map(\.id) ?? [],
@@ -98,32 +98,26 @@ struct RemoteWindowTabBar: View {
             includeFileExplorer: false,
             includeGit: false
         )
-        return sessionTabs?.presentedTabOrder(order, panes: groupPanes, layout: workbenchContext?.sharedTabLayout?.snapshot) ?? order
+        return sessionTabs?.presentedTabOrder(order, panes: panes, layout: workbenchContext?.sharedTabLayout?.snapshot) ?? order
     }
 
-    private var persistableTabOrder: [TabDragPayload]? {
-        hasCurrentHostState ? effectiveTabOrder : nil
-    }
-
-    /// Effective order restricted to entries visible on the left section in
-    /// split mode (everything that hasn't been dragged into the right pane).
-    private var leftSectionOrder: [TabDragPayload] {
-        effectiveTabOrder.filter { !isOnRight($0) }
-    }
-
-    /// Effective order restricted to entries visible on the right section in
-    /// split mode.
-    private var rightSectionOrder: [TabDragPayload] {
-        effectiveTabOrder.filter { isOnRight($0) }
+    private var effectiveTabOrder: [TabDragPayload] {
+        computeEffectiveTabOrder(panes: groupPanes)
     }
 
     var body: some View {
+        let panes = groupPanes
+        let tabOrder = computeEffectiveTabOrder(panes: panes)
+        let paneOrder = RoomFileTabsState.paneOrder(for: tabOrder, panes: panes)
+        let persistableOrder = hasCurrentHostState ? tabOrder : nil
         Group {
             if isSplit {
+                let leftOrder = tabOrder.filter { !isOnRight($0) }
+                let rightOrder = tabOrder.filter { isOnRight($0) }
                 HStack(spacing: SplitLayout.dividerWidth) {
-                    leftSection
+                    leftSection(order: leftOrder, sessionOrder: tabOrder, panes: panes, paneOrder: paneOrder)
                         .frame(width: max(0, splitRowWidth * splitRatio - SplitLayout.dividerWidth / 2))
-                    rightSection
+                    rightSection(order: rightOrder, sessionOrder: tabOrder, panes: panes, paneOrder: paneOrder)
                         .frame(maxWidth: .infinity)
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -137,7 +131,7 @@ struct RemoteWindowTabBar: View {
                     tabBarDivider
                 }
             } else {
-                singleSection
+                singleSection(order: tabOrder, panes: panes, paneOrder: paneOrder)
                     .background(settings.theme.chromeBackgroundColor)
                     .overlay(alignment: .bottom) {
                         tabBarDivider
@@ -151,7 +145,7 @@ struct RemoteWindowTabBar: View {
         // Persist the reconciled order so newly-appended windows / browsers
         // and pruned entries survive view rebuilds and session switches. The
         // computed value is idempotent so this can't loop.
-        .onChange(of: persistableTabOrder, initial: true) { _, new in
+        .onChange(of: persistableOrder, initial: true) { _, new in
             // Disconnect clears the live pane list, not the saved tab order.
             guard let new else { return }
             sessionTabs?.reconcileLocalTabGroups(visible: new)
@@ -169,12 +163,12 @@ struct RemoteWindowTabBar: View {
         }
     }
 
-    private var singleSection: some View {
+    private func singleSection(order: [TabDragPayload], panes: [PaneState], paneOrder: [String]) -> some View {
         HStack(spacing: 0) {
             newWindowButton.padding(.leading, 8)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
-                    tabStrip(order: effectiveTabOrder, section: .single)
+                    tabStrip(order: order, sessionOrder: order, panes: panes, paneOrder: paneOrder, section: .single)
                 }
                 .padding(.trailing, 8)
                 .fixedSize(horizontal: false, vertical: true)
@@ -184,12 +178,17 @@ struct RemoteWindowTabBar: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var leftSection: some View {
+    private func leftSection(
+        order: [TabDragPayload],
+        sessionOrder: [TabDragPayload],
+        panes: [PaneState],
+        paneOrder: [String]
+    ) -> some View {
         HStack(spacing: 0) {
             newWindowButton.padding(.leading, 8)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
-                    tabStrip(order: leftSectionOrder, section: .left)
+                    tabStrip(order: order, sessionOrder: sessionOrder, panes: panes, paneOrder: paneOrder, section: .left)
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -198,10 +197,15 @@ struct RemoteWindowTabBar: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var rightSection: some View {
+    private func rightSection(
+        order: [TabDragPayload],
+        sessionOrder: [TabDragPayload],
+        panes: [PaneState],
+        paneOrder: [String]
+    ) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 0) {
-                tabStrip(order: rightSectionOrder, section: .right)
+                tabStrip(order: order, sessionOrder: sessionOrder, panes: panes, paneOrder: paneOrder, section: .right)
             }
             .padding(.trailing, 8)
             .fixedSize(horizontal: false, vertical: true)
@@ -218,13 +222,19 @@ struct RemoteWindowTabBar: View {
         }
     }
 
-    private func tabStrip(order: [TabDragPayload], section: TabSection) -> some View {
+    private func tabStrip(
+        order: [TabDragPayload],
+        sessionOrder: [TabDragPayload],
+        panes: [PaneState],
+        paneOrder: [String],
+        section: TabSection
+    ) -> some View {
         let rightSide = section == .right
         let leftSelection: TabDragPayload? = sessionTabs?.selectedFileTabId.map(TabDragPayload.file)
             ?? selectedBrowserTabId.map(TabDragPayload.browser) ?? selectedWindow.map { .window($0.stableId) }
         return PaneLinkedTabStrip(
-            order: order, sessionOrder: effectiveTabOrder, tabs: sessionTabs, panes: groupPanes,
-            paneOrder: RoomFileTabsState.paneOrder(for: effectiveTabOrder, panes: groupPanes), selection: rightSide ? selectedRight : leftSelection,
+            order: order, sessionOrder: sessionOrder, tabs: sessionTabs, panes: panes,
+            paneOrder: paneOrder, selection: rightSide ? selectedRight : leftSelection,
             rightSide: rightSide, title: tabTitle, onSelect: selectTab, onDrop: handleDrop,
             onEndDrop: { handleEndDrop(payloads: $0, section: section, placement: $1) },
             onUngroup: ungroup, onGroupMoved: { _ in }, trailingDropID: "remote-tab-trailing-drop-\(section.rawValue)"
