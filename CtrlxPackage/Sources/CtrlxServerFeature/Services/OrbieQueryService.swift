@@ -79,21 +79,39 @@ actor OrbieQueryService {
             try OrbieAPIParameters.only(p, [])
             return try ["templates": .array(AgentWorkflowScenario.allCases.map { scenario in
                 let definition = try scenario.definition(hostID: caller.hostID)
+                let roleNames = Dictionary(uniqueKeysWithValues: definition.agents.map { ($0.id, $0.name) })
                 return .object([
                     "id": .string(scenario.id), "title": .string(scenario.title), "group": .string(scenario.group.rawValue),
+                    "version": .int(AgentWorkflowScenario.currentVersion),
                     "goal": .string(scenario.goal), "impact": .string(scenario.impact), "taskHint": .string(scenario.taskHint),
-                    "deliverable": .string(scenario.deliverable), "roles": .array(definition.agents.map { .string($0.name) }),
+                    "deliverable": .string(scenario.deliverable),
+                    "options": .array(scenario.supportedOptions.map(JSONValue.string)),
+                    "loopMaxRounds": definition.loop.map { .int($0.maximumRounds) } ?? .null,
+                    "roles": .array(definition.agents.map { .string($0.name) }),
+                    "steps": .array(definition.nodes.map { node in
+                        .object([
+                            "name": .string(node.name),
+                            "kind": .string(node.kind.rawValue),
+                            "role": node.agentInstanceID.flatMap { roleNames[$0] }.map(JSONValue.string) ?? .null,
+                            "completion": .string(node.completion.rawValue),
+                        ])
+                    }),
                 ])
             })]
         }
         if method == "orbie.workflows.template" {
-            try OrbieAPIParameters.only(p, ["scenario", "commit", "publish"])
+            try OrbieAPIParameters.only(p, ["scenario", "commit", "publish", "requiresArtifacts"])
             guard
                 let scenario = try AgentWorkflowScenario(rawValue: OrbieAPIParameters.string(p, "scenario")),
-                ["commit", "publish"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }) else {
+                ["commit", "publish", "requiresArtifacts"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }) else {
                 throw AgentWorkflowError("Choose a supported scenario and boolean action flags.")
             }
-            let definition = try scenario.definition(hostID: caller.hostID, commit: p["commit"]?.boolValue ?? false, publish: p["publish"]?.boolValue ?? false)
+            let definition = try scenario.definition(
+                hostID: caller.hostID,
+                commit: p["commit"]?.boolValue ?? false,
+                publish: p["publish"]?.boolValue ?? false,
+                requiresArtifacts: p["requiresArtifacts"]?.boolValue ?? true
+            )
             return try ["definition": OrbieAPIParameters.encode(definition)]
         }
         if method == "orbie.tabs.list" {
@@ -214,9 +232,21 @@ actor OrbieQueryService {
                 return try ["definition": OrbieAPIParameters.encode(definition)]
             }
             if method == "orbie.workflows.run", let run = archive.runs.first(where: { $0.id == id }) {
-                return try ["run": OrbieAPIParameters.encode(AgentWorkflowRunState(run, currentInstances: archive.instances)), "results": .array(run.invocations.filter { $0.round == run.round }.compactMap { invocation in
+                let nodesByID = Dictionary(uniqueKeysWithValues: run.definition.nodes.map { ($0.id, $0) })
+                let rolesByID = Dictionary(uniqueKeysWithValues: run.definition.agents.map { ($0.id, $0.name) })
+                return try ["run": OrbieAPIParameters.encode(AgentWorkflowRunState(run, currentInstances: archive.instances)), "results": .array(run.reportedInvocations.compactMap { invocation in
                     guard invocation.approval == nil, let result = invocation.result else { return nil }
-                    return .object(["invocationID": .string(invocation.id.uuidString), "text": .string(OrbieAgentCatalog.replyExcerpt(result.text)), "truncated": .bool(result.text.utf8.count > 6_000)])
+                    let node = nodesByID[invocation.nodeID]
+                    let role = node?.agentInstanceID.flatMap { rolesByID[$0] }
+                    return .object([
+                        "invocationID": .string(invocation.id.uuidString),
+                        "nodeID": .string(invocation.nodeID.uuidString),
+                        "nodeName": .string(node?.name ?? "Step"),
+                        "roleName": role.map(JSONValue.string) ?? .null,
+                        "round": .int(invocation.round),
+                        "text": .string(OrbieAgentCatalog.replyExcerpt(result.text)),
+                        "truncated": .bool(result.text.utf8.count > 6_000),
+                    ])
                 })]
             }
             throw AgentWorkflowError("Workflow or run not found on this Host.")

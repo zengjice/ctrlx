@@ -59,15 +59,37 @@ struct AgentWorkflowDiagram: View {
         }.accessibilityElement(children: .combine)
     }
 
+    private func roleColor(for node: AgentWorkflowNode) -> Color {
+        switch node.kind {
+        case .approval: return .orange
+        case .content: return .teal
+        case .agent:
+            let palette: [Color] = [.blue, .purple, .indigo, .pink, .mint, .cyan]
+            if let roleID = node.agentInstanceID, let roleIndex = definition.agents.firstIndex(where: { $0.id == roleID }) {
+                return palette[roleIndex % palette.count]
+            }
+            return .blue
+        }
+    }
+
+    private func cardSubtitle(for node: AgentWorkflowNode) -> String {
+        guard node.kind == .agent else { return node.kind.stepTitle }
+        return definition.agents.first { $0.id == node.agentInstanceID }?.name ?? node.kind.stepTitle
+    }
+
     private func card(_ node: AgentWorkflowNode, index: Int) -> some View {
-        let colors: [Color] = [.blue, .teal, .indigo, .orange, .pink, .purple]
-        let color = colors[Int(node.id.uuid.0) % colors.count]
+        let color = roleColor(for: node)
         let current = state?.nodes.first { $0.id == node.id }
-        let statusColor: Color = switch current?.invocation?.status {
-        case .succeeded: .green
-        case .failed: .red
-        case .uncertain: .orange
-        default: color
+        let awaitingReply = current?.invocation?.awaitingStepCompletion == true
+        let statusColor: Color = if awaitingReply {
+            .orange
+        } else {
+            switch current?.invocation?.status {
+            case .succeeded: .green
+            case .failed: .red
+            case .uncertain: .orange
+            default: color
+            }
         }
         return HStack(alignment: .top, spacing: 8) {
             Text("\(index + 1)")
@@ -82,8 +104,8 @@ struct AgentWorkflowDiagram: View {
                     Text(Self.statusTitle(current, in: state))
                         .font(.caption2).foregroundStyle(statusColor).lineLimit(2)
                 } else {
-                    Label(node.kind.stepTitle, symbol: node.kind.stepSymbol)
-                        .font(.caption2).foregroundStyle(.secondary)
+                    Label(cardSubtitle(for: node), symbol: node.kind.stepSymbol)
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
@@ -91,7 +113,7 @@ struct AgentWorkflowDiagram: View {
         .padding(11)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 13))
-        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(statusColor.opacity(0.38), lineWidth: current?.invocation?.status == .running ? 2 : 1) }
+        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(statusColor.opacity(0.38), lineWidth: current?.invocation?.status == .running || awaitingReply ? 2 : 1) }
         .opacity(current?.isSkipped == true ? 0.55 : 1)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("workflow-diagram-step-\(node.id)")

@@ -25,11 +25,64 @@ struct AgentWorkflowApprovalView: View {
                     LabeledContent("Directory", value: approval.target.workingDirectory)
                     LabeledContent("Expires", value: approval.expiresAt.formatted())
                 }.textSelection(.enabled)
-                Section("Proposed action and evidence") {
-                    if let proposal {
-                        Text(verbatim: proposal).textSelection(.enabled)
-                    } else if error == nil {
-                        ProgressView("Loading proposal…")
+                if let proposal, let sections = AgentWorkflowCandidate.extractProposal(from: proposal) {
+                    Section("Action to authorize") {
+                        Text(verbatim: sections.action)
+                        if let initialTask = sections.initialTask {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Initial task").font(.caption).foregroundStyle(.secondary)
+                                Text(verbatim: initialTask)
+                            }
+                        }
+                    }.textSelection(.enabled)
+                    Section(approval.artifactsVerified == true ? "Verified release candidate" : "Declared release candidate") {
+                        LabeledContent("Target", value: sections.candidate.target)
+                        LabeledContent("Commit") {
+                            Text(verbatim: sections.candidate.commit).font(.caption.monospaced())
+                        }
+                    }.textSelection(.enabled)
+                    Section {
+                        ForEach(sections.candidate.artifacts, id: \.path) { artifact in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: artifact.path).font(.subheadline.monospaced())
+                                Text(verbatim: artifact.sha256).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            }
+                        }
+                    } header: {
+                        Text(approval.artifactsVerified == true
+                            ? "Verified artifacts (\(sections.candidate.artifacts.count))"
+                            : "Declared artifacts (\(sections.candidate.artifacts.count)) · not verified by Host")
+                    } footer: {
+                        Text(approval.artifactsVerified == true
+                            ? "The Host verified these artifact SHA-256 hashes and clean tracked Git HEAD before approval, and will verify them again on approval and before delivery."
+                            : "Host file and Git HEAD verification is disabled for this approval. Verify the declared paths, hashes and commit yourself before approving.")
+                    }.textSelection(.enabled)
+                    Section("Evidence, risk & rollback") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Evidence").font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: sections.candidate.evidence)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Risk").font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: sections.candidate.risk)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Rollback").font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: sections.candidate.rollback)
+                        }
+                    }.textSelection(.enabled)
+                    Section {
+                        DisclosureGroup("Raw proposal") {
+                            Text(verbatim: proposal).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                } else {
+                    Section("Proposed action and evidence") {
+                        if let proposal {
+                            Text(verbatim: proposal).textSelection(.enabled)
+                        } else if error == nil {
+                            ProgressView("Loading proposal…")
+                        }
                     }
                 }
                 if let error {

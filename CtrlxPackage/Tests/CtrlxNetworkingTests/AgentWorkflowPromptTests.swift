@@ -127,4 +127,142 @@ struct AgentWorkflowPromptTests {
         #expect(preview.attachmentIDs == [preset, initial])
         #expect(!preview.text.contains("assigned when"))
     }
+
+    @Test
+    func firstRoundOnlyScopeIncludesInitialTaskAndImagesOnlyOnRoundOne() {
+        let image = UUID()
+        let dev = AgentWorkflowNode(name: "Fix", agentInstanceID: UUID(), input: .init(text: "Fix bug"), initialTask: .textAndAttachments)
+        let review = AgentWorkflowNode(name: "Review", agentInstanceID: UUID(), input: .init(text: "Review fix"), initialTask: .textAndAttachments, initialTaskScope: .firstRoundOnly)
+        let definition = AgentWorkflowDefinition(
+            name: "Scoped", hostID: UUID(), nodes: [dev, review],
+            edges: [.init(source: dev.id, target: review.id)],
+            entryNodeID: dev.id, initialInput: .init(text: "Bug details", attachmentIDs: [image]),
+            loop: .init(finalNodeID: review.id, maximumRounds: 3, entryNodeID: review.id)
+        )
+        let r1 = AgentWorkflowPrompt.preview(definition: definition, node: review, round: 1)
+        let r2 = AgentWorkflowPrompt.preview(definition: definition, node: review, round: 2)
+        #expect(r1.text.contains("Initial task:\nBug details") && r1.attachmentIDs == [image])
+        #expect(!r2.text.contains("Initial task:") && r2.attachmentIDs.isEmpty)
+    }
+
+    @Test
+    func candidateParserAcceptsRawOrSingleFencedJsonAndRejectsAmbiguousProse() throws {
+        let hash = String(repeating: "a", count: 64)
+        let commit = String(repeating: "b", count: 40)
+        let json = """
+        {"target":"prod","commit":"\(commit)","artifacts":[{"path":"dist/app.zip","sha256":"\(hash)"}],"evidence":"tested","risk":"low","rollback":"revert"}
+        """
+        let raw = try AgentWorkflowCandidate.parse(from: json)
+        let fenced = try AgentWorkflowCandidate.parse(from: "```json\n\(json)\n```")
+        let bareFenced = try AgentWorkflowCandidate.parse(from: "```\n\(json)\n```")
+        #expect(raw == fenced && raw == bareFenced)
+        #expect(throws: AgentWorkflowError.self) {
+            try AgentWorkflowCandidate.parse(from: "Here is the manifest:\n```json\n\(json)\n```")
+        }
+        let proposal = "Action: Publish once\nPublish.\n\nAuthorize.\n\nOutput from Verify candidate (round 1):\n```json\n\(json)\n```\n\nInitial task:\nRelease 1.0"
+        #expect(AgentWorkflowCandidate.extract(fromProposal: proposal) == raw)
+        let sections = try #require(AgentWorkflowCandidate.extractProposal(from: proposal))
+        #expect(sections.action == "Action: Publish once\nPublish.\n\nAuthorize.")
+        #expect(sections.candidate == raw)
+        #expect(sections.initialTask == "Release 1.0")
+    }
+
+    @Test
+    func togglingApprovalArtifactVerificationAlignsTemplatesAndInjectsSchemaForCustomPrompts() throws {
+        var draft = try AgentWorkflowScenario.release.definition(hostID: UUID(), publish: true, requiresArtifacts: false)
+        let verifyID = draft.nodes[2].id
+        let gateID = draft.nodes[3].id
+        #expect(draft.approvalArtifactPromptNotice(for: gateID) == nil)
+        #expect(!draft.nodes[2].input.text.contains("\"artifacts\""))
+
+        // Toggling ON updates unmodified Release template prompts.
+        draft.setRequiresArtifacts(true, for: gateID)
+        #expect(draft.nodes[3].requiresArtifacts == true)
+        #expect(draft.nodes[2].input.text == AgentWorkflowScenario.releaseVerifyPrompt(requiresArtifacts: true))
+        #expect(draft.nodes[3].input.text == AgentWorkflowScenario.releaseApprovalPrompt(requiresArtifacts: true))
+        #expect(draft.nodes[4].input.text == AgentWorkflowScenario.releasePublishPrompt(requiresArtifacts: true))
+        #expect(draft.approvalArtifactPromptNotice(for: gateID) == nil)
+
+        // Built-in Release template does not duplicate the JSON schema when composed.
+        draft.setRequiresArtifacts(true, for: gateID)
+        let defaultVerifyNode = try #require(draft.nodes.first { $0.id == verifyID })
+        let defaultComposed = AgentWorkflowPrompt.compose(
+            definition: draft,
+            node: defaultVerifyNode,
+            answers: [],
+            invocationReference: "inv-default",
+            publisherWorkingDirectory: "/work/repo"
+        )
+        #expect(defaultComposed.text.contains("Publisher working directory (for relative artifact paths and Git HEAD): /work/repo"))
+        #expect(!defaultComposed.text.contains("Host artifact verification is enabled."))
+
+        // Toggling OFF restores non-artifact template prompts.
+        draft.setRequiresArtifacts(false, for: gateID)
+        #expect(draft.nodes[3].requiresArtifacts == false)
+        #expect(draft.nodes[2].input.text == AgentWorkflowScenario.releaseVerifyPrompt(requiresArtifacts: false))
+        #expect(draft.nodes[3].input.text == AgentWorkflowScenario.releaseApprovalPrompt(requiresArtifacts: false))
+        #expect(draft.nodes[4].input.text == AgentWorkflowScenario.releasePublishPrompt(requiresArtifacts: false))
+        #expect(draft.approvalArtifactPromptNotice(for: gateID) == nil)
+
+        // Custom upstream prompts are never overwritten, and turning verification ON always injects
+        // the authoritative schema — even if the custom text already mentions `"artifacts"`.
+        draft.nodes[2].input.text = "Return sha256 digests and \"artifacts\" JSON."
+        let warningNotice = try #require(draft.approvalArtifactPromptNotice(for: gateID))
+        #expect(warningNotice.isWarning)
+        let nonArtifactVerify = try #require(draft.nodes.first { $0.id == verifyID })
+        let nonArtifactComposed = AgentWorkflowPrompt.compose(
+            definition: draft,
+            node: nonArtifactVerify,
+            answers: [],
+            invocationReference: "inv-off",
+            publisherWorkingDirectory: nil
+        )
+        #expect(!nonArtifactComposed.text.contains("Host artifact verification is enabled."))
+
+        draft.setRequiresArtifacts(true, for: gateID)
+        #expect(draft.nodes[2].input.text == "Return sha256 digests and \"artifacts\" JSON.")
+        let infoNotice = try #require(draft.approvalArtifactPromptNotice(for: gateID))
+        #expect(!infoNotice.isWarning)
+        let partialCustomVerify = try #require(draft.nodes.first { $0.id == verifyID })
+        let composed = AgentWorkflowPrompt.compose(
+            definition: draft,
+            node: partialCustomVerify,
+            answers: [],
+            invocationReference: "inv-on",
+            publisherWorkingDirectory: "/work/repo"
+        )
+        #expect(composed.text.contains("Host artifact verification is enabled."))
+        #expect(composed.text.contains("when exiting the loop for approval"))
+        #expect(composed.text.contains("\"target\"") && composed.text.contains("\"commit\"") && composed.text.contains("\"rollback\""))
+    }
+
+    @Test
+    func chainedApprovalPreviewIncludesDownstreamManifestContract() throws {
+        let signer = UUID(), publisher = UUID()
+        let prepare = AgentWorkflowNode(name: "Prepare", agentInstanceID: signer, input: .init(text: "Build binary"))
+        let sign = AgentWorkflowNode(name: "Sign", agentInstanceID: signer, input: .init(text: "Sign binary and record sha256"))
+        let publish = AgentWorkflowNode(name: "Publish", agentInstanceID: publisher, input: .init(text: "Publish binary once"))
+        var definition = AgentWorkflowDefinition(
+            name: "Chained approvals",
+            hostID: UUID(),
+            nodes: [prepare, sign, publish],
+            edges: [
+                .init(source: prepare.id, target: sign.id),
+                .init(source: sign.id, target: publish.id),
+            ],
+            entryNodeID: prepare.id
+        )
+        try definition.insertApproval(before: sign.id)
+        try definition.insertApproval(before: publish.id)
+        let publishGate = try #require(definition.nodes.first { $0.kind == .approval && definition.approvalAction(for: $0.id)?.id == publish.id })
+        definition.setRequiresArtifacts(true, for: publishGate.id)
+        try AgentWorkflowWire.validate(definition)
+
+        let signGate = try #require(definition.nodes.first { $0.kind == .approval && definition.approvalAction(for: $0.id)?.id == sign.id })
+        let preview = AgentWorkflowPrompt.preview(definition: definition, node: signGate, round: 1)
+        #expect(preview.text.contains("Action: Sign"))
+        #expect(preview.text.contains("Publisher working directory (for relative artifact paths and Git HEAD): <publisher Agent's working directory>"))
+        #expect(preview.text.contains("Host artifact verification is enabled."))
+        #expect(preview.text.contains("\"rollback\""))
+    }
 }

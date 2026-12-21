@@ -44,7 +44,7 @@ actor AgentWorkflowNotificationDelivery {
                 delivery.attempts += 1
                 delivery.lastAttemptAt = timestamp
                 do {
-                    try await send(event, delivery.destination)
+                    try await send(current, delivery.destination)
                     delivery.submittedAt = timestamp
                     delivery.error = nil
                 } catch {

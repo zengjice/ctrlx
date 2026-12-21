@@ -31,6 +31,8 @@ public struct AgentWorkflowResult: Codable, Equatable, Identifiable, Sendable {
     public let attachmentIDs: [UUID]
     public let completedAt: Date
     public let operatorConfirmedAt: Date?
+    /// Set by the Host only after verifying an artifact-required release manifest.
+    public var candidateVerified: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -39,7 +41,8 @@ public struct AgentWorkflowResult: Codable, Equatable, Identifiable, Sendable {
         text: String,
         attachmentIDs: [UUID] = [],
         completedAt: Date,
-        operatorConfirmedAt: Date? = nil
+        operatorConfirmedAt: Date? = nil,
+        candidateVerified: Bool? = nil
     ) {
         self.id = id
         self.invocationID = invocationID
@@ -48,6 +51,7 @@ public struct AgentWorkflowResult: Codable, Equatable, Identifiable, Sendable {
         self.attachmentIDs = attachmentIDs
         self.completedAt = completedAt
         self.operatorConfirmedAt = operatorConfirmedAt
+        self.candidateVerified = candidateVerified
     }
 }
 
@@ -204,6 +208,19 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
 
     public var activeNodeIDs: Set<UUID> {
         hasExitedLoop ? definition.afterLoopNodeIDs : definition.activeNodeIDs(round: round)
+    }
+
+    public var awaitingStepCompletionCalls: [AgentWorkflowInvocation] {
+        guard status == .running else { return [] }
+        return invocations.filter {
+            $0.round == round && $0.status == .running
+                && $0.stepTurn?.stopped == true && $0.stepTurn?.completionRequested == false
+                && $0.hasAskedQuestion != true
+        }
+    }
+
+    public var hasAwaitingStepCompletion: Bool {
+        !awaitingStepCompletionCalls.isEmpty
     }
 
     public func instance(for invocation: AgentWorkflowInvocation) -> AgentWorkflowInstance? {

@@ -12,6 +12,7 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
     public let verifying: Bool
     public let needsAttention: Bool
     public let canContinueInterruptedStep: Bool?
+    public let awaitingStepCompletion: Bool?
 
     public init(run: AgentWorkflowRun, hostID: UUID, needsAttention: Bool = false, paneID: UUID? = nil) {
         self.hostID = hostID
@@ -20,7 +21,11 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         self.status = run.status
         self.round = run.round
         self.issue = run.issue
-        self.needsAttention = needsAttention
+        let awaiting = run.awaitingStepCompletionCalls.contains { call in
+            paneID == nil || run.instance(for: call)?.workspacePane.paneID == paneID
+        }
+        self.awaitingStepCompletion = awaiting ? true : nil
+        self.needsAttention = needsAttention || awaiting
         let current = run.invocations.filter { $0.round == run.round }
         self.canContinueInterruptedStep = run.status == .paused && current.contains { call in
             call.status == .running && call.interruptedTurnID != nil && call.interruptionResumeRequested != true
@@ -35,7 +40,7 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
 
     public var title: String {
         switch status {
-        case .running: verifying ? "Verifying" : "Running"
+        case .running: verifying ? "Verifying" : (awaitingStepCompletion == true ? "Waiting for reply" : "Running")
         case .finishing: "Finishing"
         case .paused: needsAttention ? "Needs attention" : "Paused"
         case .completed: "Completed"

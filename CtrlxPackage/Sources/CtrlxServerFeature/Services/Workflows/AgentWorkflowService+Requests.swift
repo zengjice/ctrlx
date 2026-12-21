@@ -86,6 +86,9 @@ extension AgentWorkflowService {
             response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
         case let .pause(id, revision):
             response.run = try AgentWorkflowRunState(await pause(runID: id, expectedRevision: revision), currentInstances: archive.instances)
+        case let .remindStep(runID, invocationID, revision):
+            let run = try await remindStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
+            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
         case let .backgroundResult(runID, invocationID, offset):
             guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()

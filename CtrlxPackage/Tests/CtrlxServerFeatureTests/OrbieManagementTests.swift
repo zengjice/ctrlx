@@ -103,14 +103,30 @@ struct OrbieManagementTests {
             return
         }
         #expect(templates.count == 8)
+        for item in templates {
+            guard case let .object(entry) = item else {
+                Issue.record("Expected template object")
+                continue
+            }
+            #expect(entry["version"] == .int(AgentWorkflowScenario.currentVersion))
+            #expect(entry["options"] != nil && entry["steps"] != nil)
+        }
         for scenario in AgentWorkflowScenario.allCases {
             let response = await x.call("workflows.template", ["scenario": .string(scenario.id), "publish": .bool(scenario == .release)])
             let value = try #require(response.result?["definition"])
             let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(value))
             #expect(draft.hostID == x.f.hostID && draft.agentTargets == nil)
+            #expect(draft.template?.scenarioID == scenario.id && draft.template?.version == AgentWorkflowScenario.currentVersion)
             #expect(await x.call("workflows.validate", ["definition": value]).ok)
             #expect(draft.nodes.contains(where: { $0.kind == .approval }) == (scenario == .release))
         }
+        let remoteRelease = await x.call("workflows.template", ["scenario": .string("release"), "publish": .bool(true), "requiresArtifacts": .bool(false)])
+        #expect(remoteRelease.ok)
+        let remoteValue = try #require(remoteRelease.result?["definition"])
+        let remoteDraft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(remoteValue))
+        #expect(remoteDraft.nodes.first(where: { $0.kind == .approval })?.requiresArtifacts == false)
+        #expect(await x.call("workflows.validate", ["definition": remoteValue]).ok)
+        #expect(await !x.call("workflows.template", ["scenario": .string("release"), "publish": .bool(false), "requiresArtifacts": .bool(false)]).ok)
         #expect(await !x.call("workflows.template", ["scenario": .string("code-review"), "commit": .bool(true)]).ok)
         #expect(await !x.call("workflows.template", ["scenario": .string("release"), "autoApprove": .bool(true)]).ok)
         #expect(await !x.call("workflows.decideApproval").ok)

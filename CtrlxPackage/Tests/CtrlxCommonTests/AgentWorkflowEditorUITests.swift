@@ -179,7 +179,57 @@
             let definition = try #require(saved)
             #expect(definition.initialInput == task)
             #expect(definition.name == AgentWorkflowScenario.bugfix.title && definition.loop?.maximumRounds == 5)
-            #expect(start?.id == definition.id && start?.revision == 7)
+            #expect(definition.template?.scenarioID == AgentWorkflowScenario.bugfix.id)
+            #expect(definition.tags == [AgentWorkflowScenario.bugfix.id])
+            #expect(start?.id == definition.id && start?.revision == 7 && start?.scenarioID == AgentWorkflowScenario.bugfix.id)
+        }
+
+        @Test
+        func switchingScenarioPreservesMatchingRoleBindings() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let agents = ["Dev Tab", "Review Tab"].enumerated().map { index, name in
+                AgentWorkflowInstance(
+                    hostID: hostID, pluginID: "codex", processID: Int32(42 + index), processRuntimeID: "rt-\(index)",
+                    workspacePane: .init(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(index)", conversationID: "c-\(index)", displayName: name, workingDirectory: "/work",
+                    capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+                )
+            }
+            var initial = try AgentWorkflowScenario.bugfix.definition(hostID: hostID)
+            initial.bind(agents[0].target, to: initial.agents[0].id)
+            initial.bind(agents[1].target, to: initial.agents[1].id)
+            var saved: AgentWorkflowDefinition?
+            let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .catalog: response.instances = .init(items: agents, nextOffset: nil)
+                case .attachments: response.attachments = []
+                case let .save(definition, _):
+                    saved = definition
+                    response.definition = definition
+                default: Issue.record("Unexpected request")
+                }
+                return response
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 1_400), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: AgentWorkflowEditor(endpoint: endpoint, definition: initial, isNew: true, createAgent: nil, initialInstances: agents))
+            window.orderBack(nil)
+            defer { window.close() }
+            try await click("workflow-scenarios", in: window)
+            try await wait { !window.sheets.isEmpty }
+            let library = try #require(window.sheets.first)
+            try await click("workflow-scenario-hotfix", in: library)
+            try await click("workflow-apply-scenario", in: library)
+            try await wait { window.sheets.isEmpty }
+            try await click("workflow-editor-save", in: window)
+            try await wait { saved != nil }
+            let value = try #require(saved)
+            #expect(value.template?.scenarioID == AgentWorkflowScenario.hotfix.id && value.loop?.maximumRounds == 2)
+            #expect(value.instance(for: value.agents[0].id, in: agents)?.id == agents[0].id)
+            #expect(value.instance(for: value.agents[1].id, in: agents)?.id == agents[1].id)
         }
 
         @Test(arguments: [

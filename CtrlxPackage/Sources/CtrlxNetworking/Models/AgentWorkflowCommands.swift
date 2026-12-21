@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AgentWorkflowWire {
-    public static let version = 12
+    public static let version = 13
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -68,6 +68,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case acceptBackgroundResult(runID: UUID, invocationID: UUID, expectedRevision: Int, sha256: String)
         case decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool)
         case pause(UUID, expectedRevision: Int)
+        case remindStep(runID: UUID, invocationID: UUID, expectedRevision: Int)
         case resume(UUID, expectedRevision: Int, roundLimit: Int?)
         case renewAndResume(UUID, expectedRevision: Int, roundLimit: Int?, authorizationExpiresAt: Date)
         case end(UUID, expectedRevision: Int)
@@ -84,6 +85,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .deleteDefinition,
                  .start,
                  .pause,
+                 .remindStep,
                  .resume,
                  .acceptBackgroundResult,
                  .decideApproval,
@@ -137,6 +139,7 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
     public let revision: Int
     public let nodeCount: Int
     public let tags: [String]?
+    public let scenarioID: String?
     /// Stable role bindings supplied by Host list requests; older Hosts omit them.
     public let agentIDs: [AgentID]?
 
@@ -150,6 +153,7 @@ public struct AgentWorkflowDefinitionSummary: Codable, Equatable, Identifiable, 
         self.revision = definition.revision
         self.nodeCount = definition.nodes.count
         self.tags = definition.tags
+        self.scenarioID = definition.template?.scenarioID
         self.agentIDs = includingAgents ? definition.agents.filter { definition.agentInstanceIDs.contains($0.id) }.compactMap { definition.agentTargets?[$0.id]?.agentID } : nil
     }
 }
@@ -178,6 +182,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let automaticRetry: AgentWorkflowRetryStatus?
     public let pendingApprovalID: UUID?
     public let blockedApprovedAction: Bool?
+    public let awaitingStepCompletion: Bool?
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
     public let agentIDs: [AgentID]?
@@ -203,6 +208,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.automaticRetry = automaticRetry
         self.pendingApprovalID = run.pendingApproval?.id
         self.blockedApprovedAction = run.hasBlockedApprovedAction ? true : nil
+        self.awaitingStepCompletion = run.hasAwaitingStepCompletion ? true : nil
         self.agentNames = run.instances.map(\.displayName)
         self.agentIDs = includingAgents ? run.instances.map(\.agentID) : nil
         self.initialTaskPreview = includingInitialTask ? NotificationContent.truncatedContext(run.definition.initialInput.text, maximumUTF8Bytes: 4 * 1_024) : nil

@@ -67,6 +67,33 @@ struct AgentWorkflowRunView: View {
                 } else if state.summary.blockedApprovedAction == true {
                     Text("Check the approved action directly. It cannot be repeated in this run.").foregroundStyle(.orange)
                 }
+                if state.summary.status == .running, state.summary.awaitingStepCompletion == true {
+                    let waiting = state.nodes.filter { $0.invocation?.awaitingStepCompletion == true }
+                    if !waiting.isEmpty {
+                        Section("Waiting for reply or completion") {
+                            ForEach(waiting) { node in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("\(node.name) stopped without completing the step. Reply in its Agent tab or send a completion reminder.")
+                                        .font(.callout).foregroundStyle(.orange)
+                                    HStack(spacing: 12) {
+                                        if let instance = node.instance {
+                                            Button("Open Agent tab") { openAgent(instance) }
+                                                .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
+                                        }
+                                        if let invocation = node.invocation {
+                                            Button("Remind to complete step") {
+                                                change(.remindStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
+                                            }
+                                            .disabled(changing || !endpoint.isReady)
+                                            .accessibilityIdentifier("workflow-remind-step-\(invocation.id)")
+                                        }
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+                }
                 if let output = latestOutput {
                     AgentWorkflowRunOutputView(
                         endpoint: endpoint, hostID: hostID, runID: runID, invocation: output,

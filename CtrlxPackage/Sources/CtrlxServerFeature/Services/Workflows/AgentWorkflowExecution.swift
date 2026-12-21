@@ -237,8 +237,14 @@ struct AgentWorkflowExecution: Sendable {
         }
         // Public correlation marker, not a credential. The adapter verifies the
         // submitted prompt and native conversation before trusting an event.
+        let artifactProducerID = node.kind == .approval ? run.definition.approvalAction(for: node.id)?.id : node.id
+        let publisherDirectory: String? = artifactProducerID
+            .flatMap { run.definition.approvalRequiringArtifacts(fedBy: $0) }
+            .flatMap { run.definition.approvalAction(for: $0.id) }
+            .flatMap { run.definition.instance(for: $0.agentInstanceID, in: run.instances)?.workingDirectory }
         let input = AgentWorkflowPrompt.compose(
-            definition: run.definition, node: node, answers: answers, invocationReference: invocationID.uuidString
+            definition: run.definition, node: node, answers: answers, invocationReference: invocationID.uuidString,
+            round: run.round, publisherWorkingDirectory: publisherDirectory
         )
         guard input.attachmentIDs.count <= AgentWorkflowWire.maximumAttachments else {
             throw AgentWorkflowError("The combined input exceeds 32 attachments. Nothing was sent.")
@@ -278,7 +284,13 @@ struct AgentWorkflowExecution: Sendable {
                 input.attachmentIDs.isEmpty else {
                 throw AgentWorkflowError("Approval needs a bound Agent and a text-only proposal. Exclude images from the action.")
             }
-            created.approval = .init(actionID: action.id, target: target, expiresAt: run.authorizationExpiresAt)
+            let artifactsVerified = node.requiresArtifacts == true && upstream.count == 1 && upstream[0].result?.candidateVerified == true
+            created.approval = .init(
+                actionID: action.id,
+                target: target,
+                expiresAt: run.authorizationExpiresAt,
+                artifactsVerified: artifactsVerified ? true : nil
+            )
             run.status = .paused
             run.automaticRetrySuppressed = true
             run.issue = "Waiting for human approval: \(node.name)"

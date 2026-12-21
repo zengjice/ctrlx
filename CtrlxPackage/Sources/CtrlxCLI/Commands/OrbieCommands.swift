@@ -269,6 +269,8 @@ struct OrbieWorkflowsTemplateCommand: OrbieRPCCommand {
     @Argument(help: "Scenario ID from workflows templates") var scenario: String
     @Flag(help: "Include a local commit after review for development scenarios") var commit = false
     @Flag(help: "Include human approval, publication and verification for Release") var publish = false
+    @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification for Release publication while keeping human approval") var noArtifacts = false
+    @Option(name: .customLong("output"), help: "Write the unwrapped definition JSON directly to a file for validate/save") var output: String?
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.workflows.template"
@@ -276,7 +278,36 @@ struct OrbieWorkflowsTemplateCommand: OrbieRPCCommand {
 
     func parameters() throws -> [String: JSONValue] {
         guard !scenario.isEmpty, !(commit && publish) else { throw ValidationError("Choose a scenario and at most one optional action.") }
-        return ["scenario": .string(scenario), "commit": .bool(commit), "publish": .bool(publish)]
+        guard !noArtifacts || publish else { throw ValidationError("Use --no-artifacts only with --publish.") }
+        var p: [String: JSONValue] = ["scenario": .string(scenario), "commit": .bool(commit), "publish": .bool(publish)]
+        if noArtifacts {
+            p["requiresArtifacts"] = .bool(false)
+        }
+        return p
+    }
+
+    static func writeDefinition(from response: JSONRPCResponse, to path: String) throws -> String {
+        guard let definition = response.result?["definition"] else {
+            throw ValidationError("The Host response did not include a workflow definition.")
+        }
+        let resolved = localCLIPath(path)
+        let url = URL(fileURLWithPath: resolved)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(definition).write(to: url, options: .atomic)
+        return resolved
+    }
+
+    func run() throws {
+        try validateOrbieTargets(options)
+        let response = try executeRequest(method: method, params: parameters(), options: options, timeoutSeconds: 120, responseLimit: 1_024 * 1_024)
+        if let output {
+            let written = try Self.writeDefinition(from: response, to: output)
+            printResponse(.init(id: response.id, result: ["written": .string(written), "scenario": .string(scenario)]), json: true)
+        } else {
+            printResponse(response, json: true)
+        }
     }
 }
 

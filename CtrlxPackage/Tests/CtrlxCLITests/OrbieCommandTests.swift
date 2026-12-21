@@ -29,9 +29,22 @@ struct OrbieCommandTests {
         #expect(list.method == "orbie.workflows.templates")
         let draft = try #require(CtrlxCLI.parseAsRoot(["orbie", "workflows", "template", "release", "--publish"]) as? OrbieWorkflowsTemplateCommand)
         #expect(try draft.parameters() == ["scenario": .string("release"), "commit": .bool(false), "publish": .bool(true)])
+        let remoteDraft = try #require(CtrlxCLI.parseAsRoot(["orbie", "workflows", "template", "release", "--publish", "--no-artifacts"]) as? OrbieWorkflowsTemplateCommand)
+        #expect(try remoteDraft.parameters() == ["scenario": .string("release"), "commit": .bool(false), "publish": .bool(true), "requiresArtifacts": .bool(false)])
+        let noArtifactsWithoutPublish = try OrbieWorkflowsTemplateCommand.parse(["release", "--no-artifacts"])
+        #expect(throws: ValidationError.self) { try noArtifactsWithoutPublish.parameters() }
         let invalid = try OrbieWorkflowsTemplateCommand.parse(["release", "--commit", "--publish"])
         #expect(throws: ValidationError.self) { try invalid.parameters() }
         #expect(throws: (any Error).self) { try CtrlxCLI.parseAsRoot(["orbie", "workflows", "approve"]) }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let outPath = dir.appendingPathComponent("draft.json").path
+        let response = JSONRPCResponse(id: "1", result: ["definition": .object(["name": .string("Bugfix"), "revision": .int(1)])])
+        let written = try OrbieWorkflowsTemplateCommand.writeDefinition(from: response, to: outPath)
+        #expect(written == outPath)
+        let saved = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: URL(fileURLWithPath: written)))
+        #expect(saved == .object(["name": .string("Bugfix"), "revision": .int(1)]))
     }
 
     @Test

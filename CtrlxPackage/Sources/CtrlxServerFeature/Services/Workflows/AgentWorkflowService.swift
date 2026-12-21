@@ -356,6 +356,41 @@ actor AgentWorkflowService {
         }
     }
 
+    func remindStep(runID: UUID, invocationID: UUID, expectedRevision: Int) async throws -> AgentWorkflowRun {
+        guard
+            let original = try await store.snapshot().runs.first(where: { $0.id == runID }),
+            original.revision == expectedRevision, original.status == .running else {
+            throw AgentWorkflowError("The workflow changed. Reload before reminding this step.")
+        }
+        guard original.authorizationExpiresAt > now() else {
+            throw AgentWorkflowError("This workflow authorization has expired. Pause and renew authorization first.")
+        }
+        guard
+            let call = original.awaitingStepCompletionCalls.first(where: { $0.id == invocationID }),
+            let turn = call.stepTurn,
+            let node = original.definition.nodes.first(where: { $0.id == call.nodeID }) else {
+            throw AgentWorkflowError("This step is no longer waiting for completion.")
+        }
+        guard call.continuationTurnID != turn.id else {
+            throw AgentWorkflowError("A completion reminder was already sent for this turn. Check the Agent tab.")
+        }
+        let instances = try await refreshInstancesCatalog()
+        let latest = try await store.snapshot()
+        guard
+            let current = latest.runs.first(where: { $0.id == runID }), current.status == .running,
+            current.controlRevision == original.controlRevision,
+            let active = current.awaitingStepCompletionCalls.first(where: { $0.id == invocationID }),
+            active.stepTurn?.id == turn.id, active.continuationTurnID != turn.id,
+            let agent = current.definition.instance(for: node.agentInstanceID, in: instances) else {
+            throw AgentWorkflowError("This step changed. Reload before reminding it.")
+        }
+        guard agent.readiness == .ready else {
+            throw AgentWorkflowError("\(agent.displayName) is not ready to receive input yet.")
+        }
+        try await resumeStep(active, agent)
+        return try await store.snapshot().runs.first(where: { $0.id == runID }) ?? current
+    }
+
     func resume(runID: UUID, expectedRevision: Int, roundLimit: Int? = nil, authorizationExpiresAt: Date? = nil, automaticRetry: AgentWorkflowRetryPolicy.Candidate? = nil) async throws -> AgentWorkflowRun {
         let configuration = await retryConfiguration()
         guard

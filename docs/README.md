@@ -148,6 +148,9 @@ comparisons remain tracked in [ACCEPTANCE.md](v3.1.0/agent-identity/ACCEPTANCE.m
 [Workflow scenario templates](workflow-scenario-templates-design.md) covers the
 eight built-in engineering workflows, Orbie selection, human approval and
 candidate verification. Users maintain project conventions independently.
+See the [template optimization design](workflow-templates-optimization-design.md)
+for the Wire v13 / Ledger v16 topology, explicit-step attention, pre-approval
+manifest verification, metadata and Orbie ergonomics overhaul.
 
 The [multi-agent collaboration design](multi-agent-design.md) separates fixed Agent
 participants from execution steps. Ordered steps can reuse one Agent, dependencies

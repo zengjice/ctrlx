@@ -393,4 +393,253 @@ struct OrbieWorkflowResultsTests {
         try await observer.value
         try await x.f.cleanup()
     }
+
+    @Test
+    func multiRoundRunReportsBaselineAndFinalDeliverableWithStepLabels() async throws {
+        let x = try await Fixture()
+        var draft = try AgentWorkflowScenario.bugfix.definition(hostID: x.f.hostID)
+        let dev = try x.f.create(UUID(), pluginID: "codex", title: "Dev", directory: x.f.root.path)
+        let rev = try x.f.create(UUID(), pluginID: "codex", title: "Rev", directory: x.f.root.path)
+        let instances = try await x.workflow.refreshInstancesCatalog()
+        let devInst = try #require(instances.first { $0.workspacePane.paneID == dev.paneID })
+        let revInst = try #require(instances.first { $0.workspacePane.paneID == rev.paneID })
+        draft.bind(devInst.target, to: draft.agents[0].id)
+        draft.bind(revInst.target, to: draft.agents[1].id)
+        let saved = try await x.workflow.save(draft, expectedRevision: nil)
+        let runID = UUID()
+        _ = try await x.workflow.start(
+            definitionID: saved.id, expectedRevision: saved.revision, requestID: runID,
+            authorizationExpiresAt: .now.addingTimeInterval(3_600), initialInput: .init(text: "Fix crash")
+        )
+        let nodes = saved.nodes
+        func record(_ node: AgentWorkflowNode, round: Int, text: String, exit: Bool = false) async throws {
+            _ = try await x.workflowStore.update(runID: runID) { execution in
+                let call = try execution.prepareInvocation(nodeID: node.id, now: .now)
+                let agent = try #require(call.instance)
+                try execution.beginWriting(invocationID: call.id, instance: agent, now: .now)
+                try execution.didWrite(invocationID: call.id)
+                try execution.accept(invocationID: call.id, instance: agent, nativeTurnID: call.id.uuidString, transcriptPath: "/mock/t.jsonl")
+                if node.completion == .explicit {
+                    try execution.requestStepCompletion(invocationID: call.id, instance: agent, turnID: call.id.uuidString, now: .now)
+                }
+                if exit {
+                    try execution.requestFinish(invocationID: call.id, instance: agent, reason: "Verified", now: .now, exitsLoop: true)
+                }
+                try execution.succeed(.init(invocationID: call.id, nativeTurnID: call.id.uuidString, text: text, completedAt: .now), instance: agent, now: .now)
+            }
+        }
+        try await record(nodes[0], round: 1, text: "Round-1 baseline failure trace")
+        try await record(nodes[1], round: 1, text: String(repeating: "Intermediate fix log. ", count: 300))
+        try await record(nodes[2], round: 1, text: "P1 finding")
+        try await record(nodes[3], round: 1, text: "Accepted P1")
+        try await record(nodes[4], round: 1, text: "Repaired P1")
+        try await record(nodes[2], round: 2, text: "Round-2 review approved", exit: true)
+        try await record(nodes[5], round: 2, text: "FINAL_DELIVERY_SUMMARY: root cause fixed and verified.")
+
+        let query = await x.call("workflows.run", ["id": .string(runID.uuidString)])
+        #expect(query.ok)
+        guard case let .array(results)? = query.result?["results"] else {
+            Issue.record("Missing run results")
+            return
+        }
+        let stepNames = results.compactMap { entry -> String? in
+            guard case let .object(obj) = entry else { return nil }
+            return obj["nodeName"]?.stringValue
+        }
+        #expect(stepNames.contains("Reproduce") && stepNames.contains("Delivery"))
+        let run = try #require(try await x.workflow.snapshot().runs.first { $0.id == runID })
+        let report = OrbieWorkflowReport(run: run)
+        #expect(report.text.contains("FINAL_DELIVERY_SUMMARY"))
+        #expect(report.text.contains("[Reproduce · round 1]"))
+        let list = await x.call("workflows.list")
+        if case let .array(items)? = list.result?["workflows"], case let .object(first)? = items.first {
+            #expect(first["scenarioID"] == .string("bugfix"))
+        } else {
+            Issue.record("Expected workflow list entry with scenarioID")
+        }
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func reportPreservesFinalDeliverableBeyondTwelveStepsAndKeepsLongTailVerdict() throws {
+        // 1. 13-item two-round run (1 round-1 baseline + 11 round-2 intermediates + 1 final Delivery):
+        //    must include #13 Delivery and the overflow notice within 6,000 bytes.
+        let hostID = UUID()
+        let baseline = AgentWorkflowNode(name: "Baseline", content: .init(text: "Base"))
+        let intermediates = (1...11).map { AgentWorkflowNode(name: "Step \($0)", content: .init(text: "Work \($0)")) }
+        let delivery = AgentWorkflowNode(name: "Delivery", content: .init(text: "Done"))
+        let allNodes = [baseline] + intermediates + [delivery]
+        var edges: [AgentWorkflowEdge] = []
+        for (a, b) in zip(allNodes, allNodes.dropFirst()) {
+            edges.append(.init(source: a.id, target: b.id))
+        }
+        let firstIntermediate = try #require(intermediates.first)
+        let lastIntermediate = try #require(intermediates.last)
+        let definition = AgentWorkflowDefinition(
+            name: "Thirteen Steps",
+            hostID: hostID,
+            nodes: allNodes,
+            edges: edges,
+            entryNodeID: baseline.id,
+            loop: .init(finalNodeID: lastIntermediate.id, maximumRounds: 2, entryNodeID: firstIntermediate.id, exitNodeID: delivery.id)
+        )
+        let runID = UUID()
+        func succeededCall(_ node: AgentWorkflowNode, round: Int, text: String) -> AgentWorkflowInvocation {
+            let id = UUID()
+            var call = AgentWorkflowInvocation(
+                id: id,
+                nodeID: node.id,
+                round: round,
+                delivery: .init(runID: runID, round: round, invocationID: id, toAgentID: nil, sources: [], input: .init(text: "In")),
+                createdAt: .now
+            )
+            call.status = .succeeded
+            call.result = .init(invocationID: id, nativeTurnID: id.uuidString, text: text, completedAt: .now)
+            return call
+        }
+        var invocations = [succeededCall(baseline, round: 1, text: "BASELINE_ROUND_1")]
+        invocations += intermediates.enumerated().map { idx, node in
+            succeededCall(node, round: 2, text: "Intermediate \(idx + 1) output.")
+        }
+        invocations.append(succeededCall(delivery, round: 2, text: "FINAL_DELIVERY_ITEM_13"))
+        var thirteenRun = AgentWorkflowRun(
+            id: runID,
+            definition: definition,
+            instances: [],
+            createdAt: .now,
+            authorizationExpiresAt: .now.addingTimeInterval(3_600)
+        )
+        thirteenRun.invocations = invocations
+        thirteenRun.round = 2
+        thirteenRun.roundLimit = 2
+        thirteenRun.status = .completed
+        let thirteenReport = OrbieWorkflowReport(run: thirteenRun)
+        #expect(thirteenReport.text.utf8.count <= 6_000)
+        #expect(thirteenReport.text.contains("[Baseline · round 1]"))
+        #expect(thirteenReport.text.contains("BASELINE_ROUND_1"))
+        #expect(thirteenReport.text.contains("[Delivery · round 2]"))
+        #expect(thirteenReport.text.contains("FINAL_DELIVERY_ITEM_13"))
+        #expect(thirteenReport.text.contains("Additional results are available in the Workflow run."))
+
+        // 2. Two-round Bugfix with a long (>6,000-byte) final Delivery ending in a conclusion marker:
+        //    must stay <= 6,000 UTF-8 bytes while preserving baseline, opening, AND closing verdict marker.
+        let bugfix = try AgentWorkflowScenario.bugfix.definition(hostID: hostID)
+        let longBody = "OPENING_DELIVERY_HEAD\n" + String(repeating: "Detailed verification evidence line.\n", count: 220) + "CLOSING_VERDICT_MARKER: ALL_CHECKS_PASSED"
+        var bugfixRun = AgentWorkflowRun(
+            id: UUID(),
+            definition: bugfix,
+            instances: [],
+            createdAt: .now,
+            authorizationExpiresAt: .now.addingTimeInterval(3_600)
+        )
+        bugfixRun.invocations = [
+            succeededCall(bugfix.nodes[0], round: 1, text: "BASELINE_FAILURE_TRACE"),
+            succeededCall(bugfix.nodes[2], round: 2, text: "Review approved"),
+            succeededCall(bugfix.nodes[5], round: 2, text: longBody),
+        ]
+        bugfixRun.round = 2
+        bugfixRun.roundLimit = 5
+        bugfixRun.status = .completed
+        let longReport = OrbieWorkflowReport(run: bugfixRun)
+        #expect(longReport.text.utf8.count <= 6_000)
+        #expect(longReport.text.contains("[Reproduce · round 1]"))
+        #expect(longReport.text.contains("[Delivery · round 2]"))
+        #expect(longReport.text.contains("OPENING_DELIVERY_HEAD"))
+        #expect(longReport.text.contains("CLOSING_VERDICT_MARKER: ALL_CHECKS_PASSED"))
+    }
+
+    @Test
+    func parallelExplicitFinishPreservesVerdictOverLaterCreatedMetrics() throws {
+        let hostID = UUID()
+        let baseTime = Date()
+        func succeededCall(_ node: AgentWorkflowNode, runID: UUID, text: String, completedAt: Date) -> AgentWorkflowInvocation {
+            let id = UUID()
+            var call = AgentWorkflowInvocation(
+                id: id,
+                nodeID: node.id,
+                round: 1,
+                delivery: .init(runID: runID, round: 1, invocationID: id, toAgentID: nil, sources: [], input: .init(text: "In")),
+                createdAt: baseTime
+            )
+            call.status = .succeeded
+            call.result = .init(invocationID: id, nativeTurnID: id.uuidString, text: text, completedAt: completedAt)
+            return call
+        }
+
+        // 1. 11 short predecessors + parallel Verdict (created 12th, finishes later with finishRequest)
+        //    + Metrics (created 13th, finishes earlier): report must include Verdict and overflow notice.
+        let predecessors = (1...11).map { AgentWorkflowNode(name: "Prep \($0)", content: .init(text: "P\($0)")) }
+        let verdict = AgentWorkflowNode(name: "Verdict", agentInstanceID: UUID(), input: .init(text: "Decide"), allowsFinish: true)
+        let metrics = AgentWorkflowNode(name: "Metrics", agentInstanceID: UUID(), input: .init(text: "Collect"))
+        var edges: [AgentWorkflowEdge] = []
+        for (a, b) in zip(predecessors, predecessors.dropFirst()) {
+            edges.append(.init(source: a.id, target: b.id))
+        }
+        let lastPrep = try #require(predecessors.last)
+        edges.append(.init(source: lastPrep.id, target: verdict.id))
+        edges.append(.init(source: lastPrep.id, target: metrics.id))
+        let firstPrep = try #require(predecessors.first)
+        let definition1 = AgentWorkflowDefinition(
+            name: "Parallel 13",
+            hostID: hostID,
+            nodes: predecessors + [verdict, metrics],
+            edges: edges,
+            entryNodeID: firstPrep.id
+        )
+        let run1ID = UUID()
+        let prepCalls = predecessors.enumerated().map { idx, node in
+            succeededCall(node, runID: run1ID, text: "p\(idx + 1)", completedAt: baseTime.addingTimeInterval(Double(idx)))
+        }
+        let verdictCall = succeededCall(verdict, runID: run1ID, text: "VERDICT_DECISION: DO_NOT_SHIP", completedAt: baseTime.addingTimeInterval(20))
+        let metricsCall = succeededCall(metrics, runID: run1ID, text: "metrics=ok", completedAt: baseTime.addingTimeInterval(15))
+        var run1 = AgentWorkflowRun(id: run1ID, definition: definition1, instances: [], createdAt: baseTime, authorizationExpiresAt: baseTime.addingTimeInterval(3_600))
+        run1.invocations = prepCalls + [verdictCall, metricsCall]
+        run1.finishRequest = .init(invocationID: verdictCall.id, reason: "Blocking issue", requestedAt: baseTime.addingTimeInterval(19))
+        run1.status = .completed
+
+        let report1 = OrbieWorkflowReport(run: run1)
+        #expect(report1.text.utf8.count <= 6_000)
+        #expect(report1.text.contains("[Verdict]"))
+        #expect(report1.text.contains("VERDICT_DECISION: DO_NOT_SHIP"))
+        #expect(report1.text.contains("Additional results are available in the Workflow run."))
+
+        // 2. 3 steps where Metrics is very long (>5,500 bytes) and Verdict ends the run with BLOCKED_DO_NOT_SHIP:
+        //    Verdict must receive final deliverable budget so BLOCKED_DO_NOT_SHIP is preserved.
+        let start = AgentWorkflowNode(name: "Start", content: .init(text: "Kickoff"))
+        let definition2 = AgentWorkflowDefinition(
+            name: "Parallel 3",
+            hostID: hostID,
+            nodes: [start, verdict, metrics],
+            edges: [.init(source: start.id, target: verdict.id), .init(source: start.id, target: metrics.id)],
+            entryNodeID: start.id
+        )
+        let run2ID = UUID()
+        let startCall = succeededCall(start, runID: run2ID, text: "Started", completedAt: baseTime)
+        let verdictCall2 = succeededCall(
+            verdict, runID: run2ID,
+            text: "Summary of findings.\n" + String(repeating: "Evidence detail.\n", count: 30) + "BLOCKED_DO_NOT_SHIP",
+            completedAt: baseTime.addingTimeInterval(20)
+        )
+        let longMetricsCall = succeededCall(
+            metrics, runID: run2ID,
+            text: String(repeating: "metric_row=1234567890 latency_ms=42\n", count: 200),
+            completedAt: baseTime.addingTimeInterval(10)
+        )
+        var run2 = AgentWorkflowRun(id: run2ID, definition: definition2, instances: [], createdAt: baseTime, authorizationExpiresAt: baseTime.addingTimeInterval(3_600))
+        run2.invocations = [startCall, verdictCall2, longMetricsCall]
+        run2.finishRequest = .init(invocationID: verdictCall2.id, reason: "Blocked", requestedAt: baseTime.addingTimeInterval(19))
+        run2.status = .completed
+
+        let report2 = OrbieWorkflowReport(run: run2)
+        #expect(report2.text.utf8.count <= 6_000)
+        #expect(report2.text.contains("[Verdict]"))
+        #expect(report2.text.contains("BLOCKED_DO_NOT_SHIP"))
+
+        // 3. Parallel branches without finishRequest: later-completed Branch A wins over earlier-completed Branch B.
+        var run3 = run2
+        run3.finishRequest = nil
+        let report3 = OrbieWorkflowReport(run: run3)
+        #expect(report3.text.utf8.count <= 6_000)
+        #expect(report3.text.contains("BLOCKED_DO_NOT_SHIP"))
+    }
 }

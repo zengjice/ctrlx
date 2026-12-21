@@ -24,6 +24,18 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
     }
 
     public enum Kind: String, Codable, Sendable { case agent, content, approval }
+    public enum InitialTaskScope: String, Codable, CaseIterable, Sendable {
+        case everyRound
+        case firstRoundOnly
+
+        public var title: String {
+            switch self {
+            case .everyRound: "Every round"
+            case .firstRoundOnly: "First round only"
+            }
+        }
+    }
+
     public enum InitialTask: String, Codable, CaseIterable, Sendable {
         case omit
         case text
@@ -48,6 +60,8 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
     public var modelSelection: AgentModelSelection?
     /// Nil preserves the input policy of configurations saved before steps.
     public var initialTask: InitialTask?
+    /// Nil preserves every-round initial task delivery for existing configurations.
+    public var initialTaskScope: InitialTaskScope?
     public var requiresArtifacts: Bool?
     /// Keep the protected action paired when an editor rewires or removes steps.
     public var approvalID: UUID?
@@ -70,6 +84,7 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
         input: AgentWorkflowInput = .init(),
         allowsFinish: Bool = false,
         initialTask: InitialTask? = nil,
+        initialTaskScope: InitialTaskScope? = nil,
         completion: Completion = .replyEnded,
         modelSelection: AgentModelSelection? = nil
     ) {
@@ -81,10 +96,11 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
         self.allowsFinish = allowsFinish
         self.completion = completion
         self.initialTask = initialTask
+        self.initialTaskScope = initialTaskScope
         self.modelSelection = modelSelection
     }
 
-    public init(id: UUID = UUID(), name: String, content: AgentWorkflowInput = .init(), initialTask: InitialTask? = nil) {
+    public init(id: UUID = UUID(), name: String, content: AgentWorkflowInput = .init(), initialTask: InitialTask? = nil, initialTaskScope: InitialTaskScope? = nil) {
         self.id = id
         self.kind = .content
         self.name = name
@@ -93,10 +109,11 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
         self.allowsFinish = false
         self.completion = .replyEnded
         self.initialTask = initialTask
+        self.initialTaskScope = initialTaskScope
         self.modelSelection = nil
     }
 
-    private enum CodingKeys: String, CodingKey { case id, kind, name, agentInstanceID, input, allowsFinish, initialTask, completion, modelSelection, requiresArtifacts, approvalID }
+    private enum CodingKeys: String, CodingKey { case id, kind, name, agentInstanceID, input, allowsFinish, initialTask, initialTaskScope, completion, modelSelection, requiresArtifacts, approvalID }
 
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -108,6 +125,7 @@ public struct AgentWorkflowNode: Codable, Equatable, Identifiable, Sendable {
         self.allowsFinish = try values.decode(Bool.self, forKey: .allowsFinish)
         self.completion = try values.decodeIfPresent(Completion.self, forKey: .completion) ?? .replyEnded
         self.initialTask = try values.decodeIfPresent(InitialTask.self, forKey: .initialTask)
+        self.initialTaskScope = try values.decodeIfPresent(InitialTaskScope.self, forKey: .initialTaskScope)
         self.requiresArtifacts = try values.decodeIfPresent(Bool.self, forKey: .requiresArtifacts)
         self.approvalID = try values.decodeIfPresent(UUID.self, forKey: .approvalID)
         self.modelSelection = try values.decodeIfPresent(AgentModelSelection.self, forKey: .modelSelection)
@@ -186,6 +204,20 @@ public struct AgentWorkflowSessionReference: Codable, Equatable, Hashable, Senda
     }
 }
 
+/// Provenance metadata copied when a built-in template is applied. The scheduler
+/// does not dispatch on scenario IDs; this informs start hints, upgrades and discovery.
+public struct AgentWorkflowTemplateSource: Codable, Equatable, Sendable {
+    public let scenarioID: String
+    public let version: Int
+    public var taskHint: String?
+
+    public init(scenarioID: String, version: Int, taskHint: String? = nil) {
+        self.scenarioID = scenarioID
+        self.version = version
+        self.taskHint = taskHint
+    }
+}
+
 /// A run keeps a value copy; later template edits never change an in-flight task.
 public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
@@ -206,6 +238,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     public var tags: [String]?
     /// Absent or false sends only the workflow's completion notification.
     public var notifyOnAgentCompletion: Bool?
+    public var template: AgentWorkflowTemplateSource?
 
     public init(
         id: UUID = UUID(),
@@ -329,6 +362,13 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         node.initialTask ?? (node.id == entryNodeID ? .textAndAttachments : (node.kind == .agent ? .text : .omit))
     }
 
+    public func initialTask(for node: AgentWorkflowNode, round: Int) -> AgentWorkflowNode.InitialTask {
+        if round > 1, node.initialTaskScope == .firstRoundOnly {
+            return .omit
+        }
+        return initialTask(for: node)
+    }
+
     public func entryNodeID(round: Int) -> UUID {
         round > 1 ? (loop?.entryNodeID ?? entryNodeID) : entryNodeID
     }
@@ -369,6 +409,16 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         }
         guard revision > 0, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AgentWorkflowError("A workflow needs a name and a positive revision.")
+        }
+        if let template {
+            guard
+                template.version > 0,
+                !template.scenarioID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                template.scenarioID.utf8.count <= 64,
+                !template.scenarioID.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                template.taskHint.map({ $0.utf8.count <= 1_024 && !$0.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && $0 != "\n" }) }) ?? true else {
+                throw AgentWorkflowError("Workflow template metadata needs a valid scenario ID, positive version and bounded hint.")
+            }
         }
         let nodeIDs = Set(nodes.map(\.id))
         guard !nodes.isEmpty, nodeIDs.count == nodes.count, nodeIDs.contains(entryNodeID) else {

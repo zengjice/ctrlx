@@ -43,6 +43,9 @@ struct AgentWorkflowStartView: View {
                         }
                     }
                     Section {
+                        if let hint = definition.template?.taskHint, !hint.isEmpty {
+                            Text(hint).font(.callout).foregroundStyle(.secondary)
+                        }
                         AgentWorkflowImageInput(
                             endpoint: endpoint,
                             hostID: hostID,
@@ -55,14 +58,26 @@ struct AgentWorkflowStartView: View {
                             totalImageCount: Set(definition.nodes.flatMap { $0.input.attachmentIDs }).union(input.attachmentIDs).count
                         )
                         .disabled(busy || pendingStart != nil)
+                        if !input.text.isEmpty || !input.attachmentIDs.isEmpty {
+                            Button("Clear task") {
+                                input = .init()
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(busy || importing || pendingStart != nil)
+                            .accessibilityIdentifier("workflow-start-clear-task")
+                        }
                     } header: { Text("Initial task") } footer: { Text("Used for this run. The saved configuration stays available for the next task.") }
                     Section {
                         Text("\(definition.name) · \(definition.nodes.count) steps")
                         LabeledContent("Host", value: endpoint.name)
                         DisclosureGroup("Workflow map and actions") {
                             AgentWorkflowDiagram(definition: definition)
-                            ForEach(definition.nodes) { node in
-                                DisclosureGroup(node.name) { Text(verbatim: node.input.text).textSelection(.enabled) }
+                            ForEach(Array(definition.nodes.enumerated()), id: \.element.id) { index, node in
+                                DisclosureGroup {
+                                    Text(verbatim: node.input.text).textSelection(.enabled)
+                                } label: {
+                                    AgentWorkflowStepPreviewHeader(index: index, node: node, definition: definition)
+                                }
                             }
                         }
                         ForEach(definition.agents) { role in

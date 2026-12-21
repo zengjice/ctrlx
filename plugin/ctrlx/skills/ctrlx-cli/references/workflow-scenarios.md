@@ -24,17 +24,26 @@ gate to work around a blocked action.
 
 ## Preview a workflow
 
-- `workflows templates` lists scenario IDs, goals, roles, expected evidence and effects.
+- `workflows templates` lists scenario IDs, versions, goals, roles, supported
+  options, steps, loop round limits, expected evidence and effects.
 - `workflows template SCENARIO` returns an unbound `definition` on this Host.
   Choose `feature`, `bugfix`, `hotfix`, `refactor`, `performance`, `release`,
   `investigation` or `code-review`. Use `--commit` only for authorized local
-  commits in development scenarios. Only `release --publish` adds a mandatory
-  human approval, one publication and read-only verification. Save just the
-  `definition` object to the validation file. Previewing does not save or start.
-  Project conventions stay with the user and their workspace.
+  commits in development scenarios. Only `release --publish` adds a verification
+  loop, mandatory human approval, one publication and read-only verification;
+  add `--no-artifacts` only for remote or container releases without local
+  files/Git manifest checks (human approval remains mandatory). Pass
+  `--output PATH` to write the unwrapped `definition` JSON directly for
+  `workflows validate --file` and `workflows save --file`. Previewing does not
+  save or start. Project conventions stay with the user and their workspace.
+- `workflows list` reports `scenarioID` when a saved configuration came from a
+  built-in template. `workflows run` returns round-1 pre-loop baseline results
+  alongside final-round results labeled with `nodeName`, `roleName` and `round`.
 - If `run.summary.pendingApprovalID` is present, direct the user to Review
-  proposed action in the run. Never issue Continue to approve. If publication
-  is uncertain, inspect the destination and report the gap without repeating it.
+  proposed action in the run. Never issue Continue to approve. If
+  `run.summary.awaitingStepCompletion` is true, notify the user that the step
+  stopped and is waiting for a reply or completion. If publication is uncertain,
+  inspect the destination and report the gap without repeating it.
 
 ## Choose Agents for each run
 

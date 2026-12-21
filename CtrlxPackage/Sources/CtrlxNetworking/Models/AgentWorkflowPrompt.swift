@@ -27,23 +27,30 @@ public enum AgentWorkflowPrompt {
 
     public static func compose(
         definition: AgentWorkflowDefinition, node: AgentWorkflowNode,
-        answers: [Answer], invocationReference: String
+        answers: [Answer], invocationReference: String,
+        round: Int = 1, publisherWorkingDirectory: String? = nil
     ) -> AgentWorkflowInput {
         if node.kind != .agent {
-            var input = contentOutput(definition: definition, node: node, answers: answers)
+            var input = contentOutput(definition: definition, node: node, answers: answers, round: round)
             if node.kind == .approval, let action = definition.approvalAction(for: node.id) {
-                let task = definition.initialTask(for: action)
-                if task != .omit && definition.initialTask(for: node) == .omit {
+                let task = definition.initialTask(for: action, round: round)
+                if task != .omit && definition.initialTask(for: node, round: round) == .omit {
                     input.text += "\n\nInitial task:\n\(definition.initialInput.text)"
                 }
-                input.text = "Action: \(action.name)\n\(action.input.text)\n\n\(input.text)"
+                let manifestLines = artifactManifestContext(
+                    definition: definition,
+                    producer: action,
+                    publisherWorkingDirectory: publisherWorkingDirectory
+                )
+                let actionSection = (["Action: \(action.name)\n\(action.input.text)"] + manifestLines).joined(separator: "\n\n")
+                input.text = "\(actionSection)\n\n\(input.text)"
             }
             return input
         }
         if let approved = answers.first, approved.kind == .approval {
             return .init(text: "Operator approved this action once:\n\(approved.text)\n\n[CtrlX workflow invocation: \(invocationReference)]")
         }
-        let initial = definition.initialTask(for: node)
+        let initial = definition.initialTask(for: node, round: round)
         var sections = [node.input.text]
         var attachments = node.input.attachmentIDs
         if initial != .omit {
@@ -56,7 +63,12 @@ public enum AgentWorkflowPrompt {
             sections.append("\(answer.kind == .content ? "Content" : "Answer") from \(answer.role) (round \(answer.round)):\n\(answer.text)")
             attachments += answer.attachmentIDs
         }
-        var context = ["[CtrlX workflow invocation: \(invocationReference)]"]
+        var context = artifactManifestContext(
+            definition: definition,
+            producer: node,
+            publisherWorkingDirectory: publisherWorkingDirectory
+        )
+        context.append("[CtrlX workflow invocation: \(invocationReference)]")
         if node.completion == .explicit {
             context.append("This step may span multiple replies. When its task is complete, run: ctrlx workflow complete-step --invocation \(invocationReference). Then provide the final result. Discussion or a proposal alone does not hand off the step.")
         }
@@ -103,11 +115,11 @@ public enum AgentWorkflowPrompt {
     /// Content nodes forward task material only. Invocation helper commands
     /// are added when a later Agent task is composed.
     private static func contentOutput(
-        definition: AgentWorkflowDefinition, node: AgentWorkflowNode, answers: [Answer]
+        definition: AgentWorkflowDefinition, node: AgentWorkflowNode, answers: [Answer], round: Int = 1
     ) -> AgentWorkflowInput {
         var sections = [node.input.text]
         var attachments = node.input.attachmentIDs
-        let initial = definition.initialTask(for: node)
+        let initial = definition.initialTask(for: node, round: round)
         if initial != .omit {
             if !definition.initialInput.text.isEmpty {
                 sections.append("Initial task:\n\(definition.initialInput.text)")
@@ -143,11 +155,35 @@ public enum AgentWorkflowPrompt {
         let placeholder = node.kind == .approval || node.approvalID != nil
             ? "<The full text will be inserted here without attachments.>"
             : "<Full output and attachments will be inserted here after this node completes.>"
+        let artifactProducerID = node.kind == .approval ? definition.approvalAction(for: node.id)?.id : node.id
+        let publisherDirectory = artifactProducerID.flatMap { definition.approvalRequiringArtifacts(fedBy: $0) } != nil
+            ? "<publisher Agent's working directory>"
+            : nil
         return compose(
             definition: definition, node: node,
             answers: sources.map {
                 .init(role: $0.name, round: sourceRound, text: placeholder, kind: $0.kind)
-            }, invocationReference: "<assigned when this task is created>"
+            }, invocationReference: "<assigned when this task is created>",
+            round: round, publisherWorkingDirectory: publisherDirectory
         )
+    }
+
+    private static func artifactManifestContext(
+        definition: AgentWorkflowDefinition,
+        producer: AgentWorkflowNode,
+        publisherWorkingDirectory: String?
+    ) -> [String] {
+        guard let publisherWorkingDirectory, !publisherWorkingDirectory.isEmpty else { return [] }
+        var lines = ["Publisher working directory (for relative artifact paths and Git HEAD): \(publisherWorkingDirectory)"]
+        if !AgentWorkflowDefinition.hasCompleteArtifactManifestPrompt(producer.input.text) {
+            let requirement = definition.loopExit?.source == producer.id
+                ? "when exiting the loop for approval, return only one JSON object without credentials:"
+                : "return only one JSON object without credentials:"
+            lines.append("""
+            Host artifact verification is enabled. Confirm the publisher's Git HEAD matches the candidate with no uncommitted tracked changes, list 1–32 regular files relative to the publisher's working directory, and \(requirement)
+            {"target":"channel, version and components","commit":"full Git HEAD hash","artifacts":[{"path":"relative/path","sha256":"64 hex digits"}],"evidence":"checks and release notes","risk":"impact","rollback":"recovery steps"}
+            """)
+        }
+        return lines
     }
 }

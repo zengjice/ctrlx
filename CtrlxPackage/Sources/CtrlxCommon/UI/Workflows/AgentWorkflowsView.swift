@@ -142,22 +142,27 @@ private struct AgentWorkflowHostView: View {
     }
 
     private func runStatusLabel(_ run: AgentWorkflowRunSummary) -> some View {
-        let (symbol, color): (Symbols, Color) = switch run.status {
-        case .running: (.playFill, .blue)
-        case .paused: (.pause, .orange)
-        case .finishing: (.hourglass, .blue)
-        case .completed: (.checkmarkCircle, .green)
-        case .ended: (.stopFill, .secondary)
+        let awaitingReply = run.status == .running && run.awaitingStepCompletion == true
+        let (symbol, color): (Symbols, Color) = if awaitingReply {
+            (.bubbleLeftAndExclamationmarkBubbleRight, .orange)
+        } else {
+            switch run.status {
+            case .running: (.playFill, .blue)
+            case .paused: (.pause, .orange)
+            case .finishing: (.hourglass, .blue)
+            case .completed: (.checkmarkCircle, .green)
+            case .ended: (.stopFill, .secondary)
+            }
         }
         return HStack(spacing: 6) {
             symbol.image
                 .frame(minWidth: 12)
                 .foregroundStyle(color.opacity(0.8))
                 .accessibilityHidden(true)
-            Text("\(run.status.title) · round \(run.round)")
+            Text("\(awaitingReply ? "Waiting for reply" : run.status.title) · round \(run.round)")
         }
         .font(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(awaitingReply ? .orange : .secondary)
     }
 
     private func runAgentsLabel(_ run: AgentWorkflowRunSummary) -> some View {
@@ -275,7 +280,10 @@ private struct AgentWorkflowHostView: View {
             savedForStart = nil
             Task { await refresh() }
         }) { draft in
-            AgentWorkflowEditor(endpoint: endpoint, definition: draft, isNew: true, createAgent: createAgent, onStart: { savedForStart = $0 })
+            AgentWorkflowEditor(
+                endpoint: endpoint, definition: draft, isNew: true, createAgent: createAgent,
+                existingConfigurations: configurations?.items ?? [], onStart: { savedForStart = $0 }
+            )
         }
         .sheet(item: $starting, onDismiss: { Task { await refresh() } }) { definition in
             if let hostID = configurations?.hostID {
@@ -537,7 +545,8 @@ struct AgentWorkflowConfigurationView: View {
                 Text("\(source): \(edge.includesResult ? "output and attachments" : "completion only")")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text("Original task: \(definition.initialTask(for: node).title)").font(.caption).foregroundStyle(.secondary)
+            let scope = node.initialTaskScope == .firstRoundOnly ? " · First round only" : ""
+            Text("Original task: \(definition.initialTask(for: node).title)\(scope)").font(.caption).foregroundStyle(.secondary)
             if !node.input.text.isEmpty {
                 Text(verbatim: node.input.text)
             }

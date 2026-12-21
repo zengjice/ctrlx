@@ -190,7 +190,7 @@ extension PluginWorkflowEvent {
 }
 
 struct AgentWorkflowArchive: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 15
+    static let currentSchemaVersion = 16
     var schemaVersion = Self.currentSchemaVersion
     let hostID: UUID
     var definitions: [AgentWorkflowDefinition] = []
@@ -1496,6 +1496,7 @@ actor AgentWorkflowStore {
             for run in updated.runs {
                 guard let old = previous.runs.first(where: { $0.id == run.id }) else { continue }
                 let kind: AgentWorkflowNotification.Kind?
+                var awaitingInvocation: AgentWorkflowInvocation?
                 if override?.target.runID == run.id {
                     kind = override?.kind
                 } else if run.status == .completed, old.status != .completed {
@@ -1504,6 +1505,41 @@ actor AgentWorkflowStore {
                     run.status == .paused, old.status != .paused || run.issue != old.issue,
                     (run.controlRevision ?? 0) == (old.controlRevision ?? 0) {
                     kind = .attention
+                } else if
+                    run.status == .running,
+                    (run.controlRevision ?? 0) == (old.controlRevision ?? 0) {
+                    let oldAwaiting = old.awaitingStepCompletionCalls
+                    let newAwaiting = run.awaitingStepCompletionCalls
+                    let added = newAwaiting.filter { call in
+                        !oldAwaiting.contains { $0.id == call.id && $0.stepTurn?.id == call.stepTurn?.id }
+                    }
+                    let existing = updated.notifications?[run.id]
+                    let existingStillWaiting = existing?.awaitingStepReply == true && existing.map { event in
+                        if let id = event.invocationID {
+                            return newAwaiting.contains { $0.id == id && $0.stepTurn?.id == event.stepTurnID }
+                        }
+                        return !newAwaiting.isEmpty
+                    } == true
+                    if let target = added.last {
+                        kind = .attention
+                        awaitingInvocation = target
+                    } else if existing?.awaitingStepReply == true, !existingStillWaiting, let remaining = newAwaiting.last {
+                        kind = .attention
+                        awaitingInvocation = remaining
+                    } else {
+                        if existingStillWaiting, oldAwaiting.count != newAwaiting.count, var current = existing {
+                            let targetCall = current.invocationID.flatMap { id in newAwaiting.first { $0.id == id } }
+                            current.subtitle = AgentWorkflowNotification.subtitle(
+                                run: run,
+                                kind: current.kind,
+                                hostName: notificationHostName,
+                                call: targetCall,
+                                awaitingStepReply: true
+                            )
+                            updated.notifications?[run.id] = current
+                        }
+                        kind = nil
+                    }
                 } else {
                     kind = nil
                 }
@@ -1511,14 +1547,29 @@ actor AgentWorkflowStore {
                     if updated.notifications == nil {
                         updated.notifications = [:]
                     }
-                    let notification = override.flatMap { $0.target.runID == run.id ? $0 : nil } ?? AgentWorkflowNotification(run: run, hostID: updated.hostID, kind: kind, hostName: notificationHostName)
+                    let awaitingDetail = awaitingInvocation.flatMap { updated.pendingReceipts?[$0.id]?.completion?.text }
+                    let notification = override.flatMap { $0.target.runID == run.id ? $0 : nil }
+                        ?? AgentWorkflowNotification(
+                            run: run, hostID: updated.hostID, kind: kind, hostName: notificationHostName,
+                            invocationID: awaitingInvocation?.id, awaitingStepReply: awaitingInvocation != nil, detail: awaitingDetail
+                        )
                     updated.notifications?[run.id] = notification
                     addedNotification = true
                 }
             }
         }
         updated.notifications = updated.notifications?.filter { id, event in
-            updated.runs.contains { $0.id == id && (event.kind == .completed || $0.status == .paused) }
+            updated.runs.contains { run in
+                guard run.id == id else { return false }
+                if event.kind == .completed || run.status == .paused {
+                    return true
+                }
+                guard event.awaitingStepReply == true else { return false }
+                if let invocationID = event.invocationID {
+                    return run.awaitingStepCompletionCalls.contains { $0.id == invocationID && $0.stepTurn?.id == event.stepTurnID }
+                }
+                return run.hasAwaitingStepCompletion
+            }
         }
         if let receipts = updated.pendingReceipts {
             let waiting = Set(updated.runs.flatMap { run in

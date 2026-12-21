@@ -1041,10 +1041,10 @@ Vocabulary changes require a verified built-in Orbiter result. The direct
 | `agents history` | `orbie.agents.history` | `id`, optional `endingAt`, `limit` |
 | `agents restore/open` | `orbie.agents.restore/open` | `id` |
 | `agents stop-waiting` | `orbie.agents.stopWaiting` | Same scope as receipt. Stops observation only |
-| `workflows templates` | `orbie.workflows.templates` | No parameters. Returns eight scenario IDs with goals, role names, effects, task hints and expected evidence |
-| `workflows template SCENARIO` | `orbie.workflows.template` | `scenario`, optional boolean `commit` (development) or `publish` (release with human approval). Returns a new editable `definition` on this Host without saving, binding or starting it |
-| `workflows list` | `orbie.workflows.list` | `query`, `limit`, `offset`, `since`, `tag` |
-| `workflows show/run` | `orbie.workflows.show/run` | `id` (definition/run respectively) |
+| `workflows templates` | `orbie.workflows.templates` | No parameters. Returns eight scenario IDs with version, goals, role names, supported options, loop round limits, step summaries, effects, task hints and expected evidence |
+| `workflows template SCENARIO` | `orbie.workflows.template` | `scenario`, optional boolean `commit` (development), `publish` (release with human approval), and `requiresArtifacts` (default `true`; set `false` via `--no-artifacts` only with `publish` for non-local/remote releases). CLI `--output PATH` writes the unwrapped `definition` JSON directly for validate/save |
+| `workflows list` | `orbie.workflows.list` | `query`, `limit`, `offset`, `since`, `tag`. Includes `scenarioID` when created from a template |
+| `workflows show/run` | `orbie.workflows.show/run` | `id` (definition/run respectively). `run` returns round-1 pre-loop baseline results and final-round results with `nodeID`, `nodeName`, `roleName` and `round` |
 | `workflows runs` | `orbie.workflows.runs` | optional definition `id`, `query`, `limit`, `offset`, `since` |
 | `workflows validate/save` | `orbie.workflows.validate/save` | `definition` JSON; save accepts expected `revision` |
 | `workflows start` | `orbie.workflows.start` | definition `id`, `revision`, `requestID`, `expiresAt` (ISO-8601), optional `initialInput` and `roleBindings` |

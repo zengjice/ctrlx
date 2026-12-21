@@ -85,6 +85,29 @@ struct AgentWorkflowNotificationCopyTests {
         #expect(NotificationCopy.preview("# Result\n- --flag stays\n```swift\nprint(1)\n```", maximumUTF8Bytes: 100) == "Result --flag stays print(1)")
     }
 
+    @Test
+    func awaitingStepReplyNotificationAndPaneStatusSurfaceWaitingState() {
+        var run = run(names: ["Developer"])
+        let node = AgentWorkflowNode(name: "Define acceptance", agentInstanceID: run.instances[0].id, completion: .explicit)
+        run.definition.nodes = [node]
+        run.definition.entryNodeID = node.id
+        let callID = UUID()
+        var call = AgentWorkflowInvocation(id: callID, nodeID: node.id, round: 1, delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: run.instances[0].id, sources: [], input: .init()), createdAt: .now)
+        call.instance = run.instances[0]
+        call.status = .running
+        call.nativeTurnID = "t1"
+        var turn = AgentWorkflowStepTurn(id: "t1", transcriptPath: "/mock", prompt: "Define")
+        turn.stopped = true
+        call.stepTurn = turn
+        run.invocations = [call]
+        #expect(run.hasAwaitingStepCompletion)
+        let event = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .attention, hostName: "Office Mac", invocationID: callID, awaitingStepReply: true, detail: "Which option do you prefer?")
+        #expect(event.title == "Waiting for reply · Bugfix")
+        #expect(event.body == "Which option do you prefer?")
+        let status = AgentWorkflowPaneStatus(run: run, hostID: run.definition.hostID, paneID: run.instances[0].workspacePane.paneID)
+        #expect(status.awaitingStepCompletion == true && status.needsAttention && status.title == "Waiting for reply")
+    }
+
     private func run(names: [String]) -> AgentWorkflowRun {
         let hostID = UUID()
         let node = AgentWorkflowNode(name: "Task", content: .init(text: "Done"))

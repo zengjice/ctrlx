@@ -12,6 +12,7 @@ struct AgentWorkflowEditor: View {
     let endpoint: AgentWorkflowEndpoint
     let isNew: Bool
     let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
+    var existingConfigurations: [AgentWorkflowDefinitionSummary] = []
     var onStart: ((AgentWorkflowDefinitionSummary) -> Void)?
     @State private var showingScenarios = false
     @State private var scenario: AgentWorkflowScenario?
@@ -52,11 +53,13 @@ struct AgentWorkflowEditor: View {
     init(
         endpoint: AgentWorkflowEndpoint, definition: AgentWorkflowDefinition, isNew: Bool,
         createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?,
+        existingConfigurations: [AgentWorkflowDefinitionSummary] = [],
         onStart: ((AgentWorkflowDefinitionSummary) -> Void)? = nil,
         initialInstances: [AgentWorkflowInstance]? = nil,
         readInstances: ((Bool) async throws -> [AgentWorkflowInstance])? = nil,
         readAttachments: (() async throws -> [UUID: AgentWorkflowAttachment])? = nil
     ) {
+        self.existingConfigurations = existingConfigurations
         self.onStart = onStart
         self.endpoint = endpoint
         self.isNew = isNew
@@ -89,11 +92,11 @@ struct AgentWorkflowEditor: View {
                         set: { draft.notifyOnAgentCompletion = $0 ? true : nil }
                     ))
                     DisclosureGroup(isExpanded: expansion($showingInitialTask)) {
-                        if let scenario {
-                            Text(scenario.taskHint).font(.callout).foregroundStyle(.secondary)
+                        if let hint = scenario?.taskHint ?? draft.template?.taskHint, !hint.isEmpty {
+                            Text(hint).font(.callout).foregroundStyle(.secondary)
                         }
-                        taskInput("Initial task", input: $draft.initialInput)
-                        Text("Optional default task and attachments. You can also set the task when starting a run.")
+                        taskInput("Default task (optional)", input: $draft.initialInput)
+                        Text("Optional default task saved with this configuration. Leave blank for reusable templates and fill the task when starting each run.")
                             .font(.caption).foregroundStyle(.secondary)
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
@@ -111,13 +114,13 @@ struct AgentWorkflowEditor: View {
                 }
                 if isNew {
                     Section("Quick start") {
-                        Button("Browse 8 scenario templates…") { showingScenarios = true }
+                        Button("Browse templates…") { showingScenarios = true }
                             .disabled(importing)
                             .accessibilityIdentifier("workflow-scenarios")
                         if draft.nodes.isEmpty, !blank {
                             Button("Blank workflow") { blank = true }
                         } else if !draft.nodes.isEmpty {
-                            Text("Switching keeps the task and images. Previous steps are available as drafts until you save or close.")
+                            Text("Switching keeps your task, images and matching role assignments. Previous steps stay available as drafts until you save or close.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         ForEach(alternatives.map { $0.draft }) { item in
@@ -127,14 +130,6 @@ struct AgentWorkflowEditor: View {
                                 apply(previous.draft, previous.scenario, restoring: true)
                             }.disabled(importing)
                         }
-                    }
-                }
-                if draft.nodes.isEmpty, !blank {
-                    Section("General") {
-                        Button("Develop, review and repair…") { AgentWorkflowReviewTemplate.apply(to: &draft) }
-                            .accessibilityIdentifier("workflow-review-template")
-                        Text("Adds Developer and Reviewer roles. Assign their Agents below, then prepare, develop, review and repair. Commit after approval.")
-                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Section {
@@ -205,8 +200,20 @@ struct AgentWorkflowEditor: View {
                                 }
                             } else if node.kind == .approval {
                                 Label("Human approval", symbol: .shield)
-                                Text(node.requiresArtifacts == true ? "The Host checks the upstream manifest, Git commit and artifact hashes at approval and before delivery." : "Only the operator can authorize the following action. Approval forwards text only. Rejecting ends the run.")
+                                let hasSingleUpstreamAgent = draft.upstream(of: node.id).count == 1 && draft.upstream(of: node.id).first?.kind == .agent
+                                Toggle("Verify local Git HEAD and artifact SHA-256", isOn: Binding(
+                                    get: { node.requiresArtifacts == true },
+                                    set: { draft.setRequiresArtifacts($0, for: node.id) }
+                                ))
+                                .accessibilityIdentifier("workflow-approval-requires-artifacts-\(node.id)")
+                                .disabled(!hasSingleUpstreamAgent && node.requiresArtifacts != true)
+                                Text(node.requiresArtifacts == true ? "The Host checks the upstream JSON manifest, clean tracked Git HEAD and artifact SHA-256 hashes before approval, on approval and before delivery." : "Only the operator can authorize the following action. Approval forwards text only. Rejecting ends the run.")
                                     .font(.caption).foregroundStyle(.secondary)
+                                if let notice = draft.approvalArtifactPromptNotice(for: node.id) {
+                                    Text(notice.message)
+                                        .font(.caption)
+                                        .foregroundStyle(notice.isWarning ? .orange : .secondary)
+                                }
                             } else {
                                 Label("Content step", symbol: .docTextFill).font(.caption).foregroundStyle(.secondary)
                                 Text("Prepares text and attachments without calling an Agent. Connect an Agent step to send this material.")
@@ -224,6 +231,14 @@ struct AgentWorkflowEditor: View {
                                     node.initialTask != .omit
                                 }, set: { node.initialTask = $0 ? .textAndAttachments : .omit }))
                                     .accessibilityIdentifier("workflow-step-initial-task-\(node.id)")
+                                if node.initialTask != .omit, draft.loop != nil, draft.activeNodeIDs(round: 2).contains(node.id) {
+                                    Toggle("First round only", isOn: Binding(get: {
+                                        node.initialTaskScope == .firstRoundOnly
+                                    }, set: { node.initialTaskScope = $0 ? .firstRoundOnly : nil }))
+                                        .accessibilityIdentifier("workflow-step-initial-task-scope-\(node.id)")
+                                    Text("Sends the initial task and images only on round 1 instead of repeating them each round.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                                 Text(node.initialTask == .text
                                     ? "Currently includes text only. Turn off and on to also include attachments."
                                     : "When enabled, includes all task text and attachments.")
@@ -253,10 +268,14 @@ struct AgentWorkflowEditor: View {
                                     Text(instance.workingDirectory).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                                 }
                                 if !draft.requiresApproval(node.id) {
+                                    let approvalIssue = draft.approvalInsertionIssue(before: node.id)
                                     Button("Require human approval before this step") {
                                         do { try draft.insertApproval(before: node.id) }
                                         catch { self.error = error.localizedDescription }
-                                    }.disabled(importing)
+                                    }.disabled(importing || approvalIssue != nil)
+                                    if let approvalIssue {
+                                        Text(approvalIssue).font(.caption).foregroundStyle(.secondary)
+                                    }
                                 }
                                 AgentWorkflowModelSettings(endpoint: endpoint, hostID: draft.hostID, instance: draft.instance(for: node.agentInstanceID, in: instances), selection: $node.modelSelection)
                                     .accessibilityIdentifier("workflow-model-\(node.id)")
@@ -427,7 +446,14 @@ struct AgentWorkflowEditor: View {
             await activeImport.perform()
         }
         .sheet(isPresented: $showingScenarios) {
-            AgentWorkflowScenarios(hostID: draft.hostID) { apply($0, $1) }
+            AgentWorkflowScenarios(
+                hostID: draft.hostID,
+                existingConfigurations: existingConfigurations,
+                startExisting: onStart.map { start in { saved in
+                    start(saved)
+                    dismiss()
+                } }
+            ) { apply($0, $1) }
         }
         .sheet(isPresented: $showingCreation, onDismiss: { creation = nil }) {
             VStack {
@@ -657,17 +683,42 @@ struct AgentWorkflowEditor: View {
         if !draft.nodes.isEmpty {
             alternatives.append((draft, scenario))
         }
-        if !restoring, !draft.name.isEmpty, draft.name != scenario?.title {
+        let previousTemplateTitle = scenario?.title ?? (draft.template?.scenarioID == "review-loop" ? "Develop, review and repair" : nil)
+        if !restoring, !draft.name.isEmpty, draft.name != previousTemplateTitle {
             copy.name = draft.name
         }
+        if !restoring, let previousTargets = draft.agentTargets, !previousTargets.isEmpty {
+            let targetsByName: [String: AgentWorkflowTarget] = Dictionary(
+                draft.agents.compactMap { role in
+                    previousTargets[role.id].map { (role.name.lowercased(), $0) }
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for role in copy.agents {
+                if let matched = targetsByName[role.name.lowercased()] {
+                    copy.bind(matched, to: role.id)
+                }
+            }
+        }
         copy.initialInput = draft.initialInput
-        copy.tags = draft.tags
+        if !restoring {
+            let previousDefaultTag = scenario?.id
+            let customTags = (draft.tags ?? []).filter { tag in
+                previousDefaultTag.map { tag.caseInsensitiveCompare($0) != .orderedSame } ?? true
+            }
+            let merged = (copy.tags ?? []) + customTags
+            var seen = Set<String>()
+            let unique = merged.filter { seen.insert($0.lowercased()).inserted }
+            copy.tags = unique.isEmpty ? nil : Array(unique.prefix(8))
+        } else {
+            copy.tags = draft.tags
+        }
         copy.notifyOnAgentCompletion = draft.notifyOnAgentCompletion
         copy.creationSession = draft.creationSession
         draft = copy
         scenario = selection
         expandedStepID = nil
-        showingInitialTask = true
+        showingInitialTask = !draft.initialInput.text.isEmpty || !draft.initialInput.attachmentIDs.isEmpty
         showingAgents = true
         error = nil
     }

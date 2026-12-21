@@ -68,7 +68,29 @@ actor AgentWorkflowRunner {
         runID: UUID, result: AgentWorkflowResult, instance: AgentWorkflowInstance,
         nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd? = nil
     ) async throws {
-        try await store.recordVerifiedAnswer(runID: runID, result: result, instance: instance, nativeEnd: nativeEnd, now: now())
+        var verifiedResult = result
+        if
+            !AgentAuthenticationFailure.matches(pluginID: instance.pluginID, text: result.text),
+            let run = try await store.snapshot().runs.first(where: { $0.id == runID }),
+            let call = run.invocations.first(where: { $0.id == result.invocationID }) {
+            do {
+                if try await run.verifyCandidateResult(result.text, fromNode: call.nodeID, invocationID: call.id) {
+                    verifiedResult.candidateVerified = true
+                }
+            } catch {
+                guard let turnID = result.nativeTurnID, !turnID.isEmpty else { throw error }
+                try await failed(
+                    runID: runID,
+                    invocationID: call.id,
+                    instance: instance,
+                    nativeTurnID: turnID,
+                    reason: error.localizedDescription,
+                    nativeEnd: nativeEnd
+                )
+                return
+            }
+        }
+        try await store.recordVerifiedAnswer(runID: runID, result: verifiedResult, instance: instance, nativeEnd: nativeEnd, now: now())
         acknowledgements.removeValue(forKey: result.invocationID)?.cancel()
         schedule(runID: runID)
     }

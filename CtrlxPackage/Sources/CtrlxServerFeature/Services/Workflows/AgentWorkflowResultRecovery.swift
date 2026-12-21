@@ -110,18 +110,27 @@ struct AgentWorkflowResultRecovery: Sendable {
             }
             try Task.checkCancellation()
             let result: AgentWorkflowTranscriptOutcome?
+            var candidateVerified = false
             if case let .succeeded(answer) = outcome, AgentAuthenticationFailure.matches(pluginID: live.pluginID, text: answer) {
                 result = .failed(answer)
             } else if case .succeeded = outcome, !canSucceed {
                 // Explicit steps can accept the delivery and wait for a completion request.
                 result = nil
+            } else if case let .succeeded(answer) = outcome {
+                do {
+                    candidateVerified = try await run.verifyCandidateResult(answer, fromNode: invocation.nodeID, invocationID: invocation.id)
+                    result = outcome
+                } catch {
+                    result = .failed(error.localizedDescription)
+                }
             } else {
                 result = outcome
             }
             run = try await store.recoverResult(
                 invocation: invocation, in: run, turn: turn, instance: verified,
                 catalogConversation: archive.instances.first(where: { $0.matchesProcess(verified) })?.conversationID,
-                completion: completion, outcome: result, nativeEnd: nativeEnd, now: Date(), discoveredSubmission: discovered
+                completion: completion, outcome: result, nativeEnd: nativeEnd, now: Date(), discoveredSubmission: discovered,
+                candidateVerified: candidateVerified
             )
             if run.hasNewFailure(since: original) {
                 return run
@@ -280,7 +289,8 @@ extension AgentWorkflowStore {
         instance: AgentWorkflowInstance, catalogConversation: String?,
         completion: PluginWorkflowEvent?, outcome: AgentWorkflowTranscriptOutcome?,
         nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?, now: Date,
-        discoveredSubmission: AgentWorkflowTranscriptFile.VerifiedSubmission? = nil
+        discoveredSubmission: AgentWorkflowTranscriptFile.VerifiedSubmission? = nil,
+        candidateVerified: Bool = false
     ) throws -> AgentWorkflowRun {
         var archive = try load()
         let changed = AgentWorkflowError("The workflow run changed. Reload before applying this action.")
@@ -380,7 +390,10 @@ extension AgentWorkflowStore {
         }
         switch outcome {
         case let .succeeded(text)?:
-            try execution.succeed(.init(invocationID: invocation.id, nativeTurnID: turn.nativeTurnID, text: text, completedAt: now), instance: instance, now: now)
+            try execution.succeed(
+                .init(invocationID: invocation.id, nativeTurnID: turn.nativeTurnID, text: text, completedAt: now, candidateVerified: candidateVerified ? true : nil),
+                instance: instance, now: now
+            )
         case let .failed(reason)?:
             try execution.fail(invocationID: invocation.id, instance: instance, nativeTurnID: turn.nativeTurnID, reason: reason)
         case let .interrupted(reason)?:

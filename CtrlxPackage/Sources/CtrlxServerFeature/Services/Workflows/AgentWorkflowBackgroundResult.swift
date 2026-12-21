@@ -95,14 +95,31 @@ extension AgentWorkflowResultRecovery {
             throw AgentWorkflowError("The saved reply or workflow changed. Review the reply again before confirming it.")
         }
         try Task.checkCancellation()
-        return try await store.acceptBackgroundResult(proof, originalProcessHasExited: originalProcessHasExited, now: Date())
+        let candidateVerified: Bool
+        let manifestFailure: String?
+        do {
+            candidateVerified = try await proof.run.verifyCandidateResult(proof.text, fromNode: proof.invocation.nodeID, invocationID: proof.invocation.id)
+            manifestFailure = nil
+        } catch {
+            candidateVerified = false
+            manifestFailure = error.localizedDescription
+        }
+        return try await store.acceptBackgroundResult(
+            proof,
+            originalProcessHasExited: originalProcessHasExited,
+            now: Date(),
+            candidateVerified: candidateVerified,
+            manifestFailure: manifestFailure
+        )
     }
 }
 
 extension AgentWorkflowStore {
     func acceptBackgroundResult(
         _ proof: AgentWorkflowBackgroundResultProof,
-        originalProcessHasExited: @Sendable (AgentWorkflowInstance) -> Bool, now: Date
+        originalProcessHasExited: @Sendable (AgentWorkflowInstance) -> Bool, now: Date,
+        candidateVerified: Bool = false,
+        manifestFailure: String? = nil
     ) throws -> AgentWorkflowRun {
         var archive = try load()
         guard
@@ -115,12 +132,16 @@ extension AgentWorkflowStore {
         }
         try proof.nativeEnd.validate()
         var execution = try AgentWorkflowExecution(validating: proof.run)
-        let accepted = try execution.succeed(.init(
-            invocationID: proof.invocation.id, nativeTurnID: proof.turn.nativeTurnID, text: proof.text,
-            completedAt: now, operatorConfirmedAt: now
-        ), instance: proof.original, now: now)
-        guard accepted else { throw AgentWorkflowError("This step cannot accept the saved reply.") }
-        execution.pause(reason: "Saved background reply confirmed by operator. Continue when ready.", operatorInitiated: true)
+        if let manifestFailure {
+            try execution.fail(invocationID: proof.invocation.id, instance: proof.original, nativeTurnID: proof.turn.nativeTurnID, reason: manifestFailure)
+        } else {
+            let accepted = try execution.succeed(.init(
+                invocationID: proof.invocation.id, nativeTurnID: proof.turn.nativeTurnID, text: proof.text,
+                completedAt: now, operatorConfirmedAt: now, candidateVerified: candidateVerified ? true : nil
+            ), instance: proof.original, now: now)
+            guard accepted else { throw AgentWorkflowError("This step cannot accept the saved reply.") }
+            execution.pause(reason: "Saved background reply confirmed by operator. Continue when ready.", operatorInitiated: true)
+        }
         archive.runs[index] = execution.run
         archive.pendingReceipts?.removeValue(forKey: proof.invocation.id)
         try commit(archive)

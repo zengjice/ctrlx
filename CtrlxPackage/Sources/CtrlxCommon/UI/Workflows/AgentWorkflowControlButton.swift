@@ -14,6 +14,7 @@ public struct WorkflowPaneStatusLabel: View {
         case .completed: .checkmarkCircleFill
         case .ended: .stopCircleFill
         case .paused: status.needsAttention ? .exclamationmarkTriangle : .pause
+        case .running where status.awaitingStepCompletion == true: .bubbleLeftAndExclamationmarkBubbleRight
         case .running,
              .finishing: .flowchart
         }
@@ -22,7 +23,7 @@ public struct WorkflowPaneStatusLabel: View {
     public var body: some View {
         Label("Workflow · \(status.title) · \(status.detail)", symbol: symbol)
             .font(.caption)
-            .foregroundStyle(status.status == .completed ? Color.green : .secondary)
+            .foregroundStyle(status.status == .completed ? Color.green : (status.awaitingStepCompletion == true ? Color.orange : .secondary))
             .lineLimit(2)
             .accessibilityIdentifier("workflow-pane-status")
     }
@@ -135,6 +136,8 @@ enum WorkflowToolbarBadge: Equatable {
 
     init?(run: AgentWorkflowRunState, viewedCompletion: Bool) {
         switch run.summary.status {
+        case .running where run.summary.awaitingStepCompletion == true:
+            self = .attention
         case .running,
              .finishing: self = .running
         case .paused: self = run.notification?.needsAttention == true ? .attention : .paused
@@ -150,6 +153,9 @@ public extension AgentWorkflowRunState {
     var progressTitle: String {
         if summary.status == .paused, let notification, notification.needsAttention {
             return notification.approvalRequestID == nil ? "Needs attention" : "Needs approval"
+        }
+        if summary.status == .running, summary.awaitingStepCompletion == true {
+            return "Waiting for reply"
         }
         if
             !summary.status.isTerminal, summary.status != .paused,

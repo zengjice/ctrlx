@@ -30,42 +30,54 @@ extension AgentWorkflowRun {
         }
     }
 
+    /// Validates an upstream Agent reply before committing success when it feeds
+    /// an artifact-verified approval gate, so malformed manifests remain retryable.
+    /// Returns true only when local artifact verification actually ran and passed.
+    @discardableResult
+    func verifyCandidateResult(_ text: String, fromNode nodeID: UUID, invocationID: UUID) async throws -> Bool {
+        guard let gate = definition.approvalRequiringArtifacts(fedBy: nodeID) else { return false }
+        if definition.loopExit?.target == gate.id {
+            guard loopExitRequest?.invocationID == invocationID else { return false }
+        }
+        if
+            let node = definition.nodes.first(where: { $0.id == nodeID }), node.completion == .explicit,
+            invocations.first(where: { $0.id == invocationID })?.stepTurn?.completionRequested != true {
+            return false
+        }
+        guard
+            let action = definition.approvalAction(for: gate.id),
+            let publisher = definition.instance(for: action.agentInstanceID, in: instances) else {
+            throw AgentWorkflowError("The approved publisher Agent is unavailable.")
+        }
+        let candidate = try AgentWorkflowCandidate.parse(from: text)
+        try await candidate.verify(in: publisher.workingDirectory)
+        return true
+    }
+
     func verifyCandidate(for request: AgentWorkflowInvocation) async throws {
         guard definition.nodes.first(where: { $0.id == request.nodeID })?.requiresArtifacts == true else { return }
         guard
             let approval = request.approval, let source = request.delivery.sources.first,
             let evidence = invocations.first(where: { $0.status == .succeeded && $0.nodeID == source.nodeID && $0.result?.id == source.resultID })?.result,
-            request.delivery.input.text.contains(evidence.text),
-            let candidate = try? JSONDecoder().decode(AgentWorkflowCandidate.self, from: Data(evidence.text.utf8)) else {
+            request.delivery.input.text.contains(evidence.text) else {
             throw AgentWorkflowError("A verified JSON release manifest is required. Reject this proposal and prepare a new candidate.")
         }
+        let candidate = try AgentWorkflowCandidate.parse(from: evidence.text)
         try await candidate.verify(in: approval.target.workingDirectory)
     }
 }
 
-struct AgentWorkflowCandidate: Decodable, Sendable {
-    struct Artifact: Decodable, Sendable {
-        let path, sha256: String
-    }
-
-    let target, commit, evidence, risk, rollback: String
-    let artifacts: [Artifact]
-
+extension AgentWorkflowCandidate {
     func verify(in directory: String) async throws {
-        guard
-            directory.hasPrefix("/"),
-            [target, evidence, risk, rollback].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
-            [40, 64].contains(commit.utf8.count), commit.allSatisfy(\.isHexDigit),
-            (1...32).contains(artifacts.count), Set(artifacts.map(\.path)).count == artifacts.count else {
-            throw AgentWorkflowError("Incomplete release manifest. Check the target, commit, artifacts, evidence, risk and rollback.")
+        guard directory.hasPrefix("/") else {
+            throw AgentWorkflowError("Incomplete release manifest. Check the publisher's working directory.")
         }
+        try validateStructure()
         let root = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
         for artifact in artifacts {
             let file = root.appendingPathComponent(artifact.path).standardizedFileURL.resolvingSymlinksInPath()
             guard
-                !artifact.path.hasPrefix("/"), !artifact.path.split(separator: "/").contains(".."),
-                artifact.path.rangeOfCharacter(from: .controlCharacters) == nil,
-                file.path.hasPrefix(root.path + "/"), artifact.sha256.utf8.count == 64,
+                file.path.hasPrefix(root.path + "/"),
                 try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
                 throw AgentWorkflowError("Expected a regular release artifact inside the publisher's working directory.")
             }
@@ -84,6 +96,10 @@ struct AgentWorkflowCandidate: Decodable, Sendable {
         let head = try await processes.runOrThrow(executable: "/usr/bin/git", arguments: ["-C", root.path, "rev-parse", "--verify", "HEAD"], timeout: 15)
         guard head.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) == commit.lowercased() else {
             throw AgentWorkflowError("The candidate commit changed. Prepare a fresh proposal.")
+        }
+        let status = try await processes.runOrThrow(executable: "/usr/bin/git", arguments: ["-C", root.path, "status", "--porcelain", "--untracked-files=no"], timeout: 15)
+        guard status.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AgentWorkflowError("The publisher's working tree has uncommitted tracked changes. Commit or clean them before preparing a release candidate.")
         }
     }
 }

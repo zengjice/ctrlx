@@ -72,9 +72,21 @@ enum OrbieAgentCatalog {
     }
 
     static func replyExcerpt(_ text: String) -> String {
-        guard text.utf8.count > 6_000 else { return text }
-        let tail = String(decoding: text.utf8.suffix(2_990).drop(while: { $0 & 0xC0 == 0x80 }), as: UTF8.self)
-        return bounded(text, bytes: 3_000) + "\n…\n" + tail
+        excerpt(text, maximumBytes: 6_000)
+    }
+
+    static func excerpt(_ text: String, maximumBytes: Int) -> String {
+        guard maximumBytes > 0 else { return "" }
+        guard text.utf8.count > maximumBytes else { return text }
+        let separator = "\n…\n"
+        let separatorBytes = separator.utf8.count
+        guard maximumBytes > separatorBytes + 20 else {
+            return bounded(text, bytes: maximumBytes)
+        }
+        let contentBudget = maximumBytes - separatorBytes
+        let headBudget = contentBudget / 2
+        let tailBudget = contentBudget - headBudget
+        return bounded(text, bytes: headBudget) + separator + boundedSuffix(text, bytes: tailBudget)
     }
 
     static func bounded(_ text: String, bytes: Int) -> String {
@@ -86,6 +98,20 @@ enum OrbieAgentCatalog {
             remaining -= count
         }
         return result
+    }
+
+    static func boundedSuffix(_ text: String, bytes: Int) -> String {
+        guard bytes > 0 else { return "" }
+        guard text.utf8.count > bytes else { return text }
+        var characters: [Character] = []
+        var remaining = bytes
+        for character in text.reversed() {
+            let count = String(character).utf8.count
+            guard count <= remaining else { break }
+            characters.append(character)
+            remaining -= count
+        }
+        return String(characters.reversed())
     }
 
     static func candidates(in text: String) -> [String] {
