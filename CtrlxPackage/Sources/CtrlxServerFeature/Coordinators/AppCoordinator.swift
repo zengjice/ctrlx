@@ -168,7 +168,7 @@
         @ObservationIgnored let agentModelSwitches = AgentModelSwitches()
         @ObservationIgnored let localOrbieDrafts = ChatDrafts(namespace: "orbie.local.chat.draft.")
         let agentModelPreferences: AgentModelPreferences
-        let agentNotes = AgentNotesStore()
+        let agentNotes = AgentNotesStore(loadsAsynchronously: true)
         @ObservationIgnored private lazy var notesCLI = RoomNotesCLIService(store: agentNotes, rooms: { [weak self] in self?.resourceRooms.availableSessions ?? [] }, roomForPane: { [weak self] pane in self?.windowManager.paneStates[pane]?.workspaceIdentity?.sessionID })
         @ObservationIgnored private lazy var agentCLI = AgentCLIService(
             instances: { [weak self] in
@@ -579,6 +579,20 @@
                 }
                 if updated {
                     self.refreshResourceRooms()
+                }
+            }
+
+            agentNotes.onLoadCompleted = { [weak self] in
+                guard let self else { return }
+                self.refreshResourceRooms()
+                if self.agentTabMoveCatalog != nil {
+                    Task { await self.connectedViewerManager?.pushSessionStateToAll() }
+                }
+            }
+            agentNotes.onChange = { [weak self] in
+                Task {
+                    self?.refreshResourceRooms()
+                    await self?.connectedViewerManager?.pushSessionStateToAll()
                 }
             }
 
@@ -3735,13 +3749,6 @@
             )
             connectedViewerManager = connectionManager
 
-            agentNotes.onChange = { [weak self] in
-                Task {
-                    self?.refreshResourceRooms()
-                    await self?.connectedViewerManager?.pushSessionStateToAll()
-                }
-            }
-
             ctrlXAppUpdateService.onStateChange = { [weak self] in
                 guard let self, let connectionManager = self.connectedViewerManager else { return }
                 Task { await connectionManager.pushSessionStateToAll() }
@@ -3935,6 +3942,14 @@
                             scope: scope
                         )
                     }
+                },
+                sendKeystrokesIfConnected: { [weak paneStreamManager] paneId, keys, expectedWorkspacePane in
+                    guard let paneStreamManager else { return false }
+                    return try await paneStreamManager.sendKeystrokesIfConnected(
+                        paneId: paneId,
+                        keys: keys,
+                        expectedWorkspacePane: expectedWorkspacePane
+                    )
                 }
             ) { [weak paneStreamManager] paneId, data, expectedWorkspacePane in
                 guard let paneStreamManager else { return false }
@@ -3950,6 +3965,12 @@
                 await self.paneStreamManager.updateMonitoring(panes: panes)
                 guard !Task.isCancelled else { return }
                 connectionManager?.enqueueSessionStateBroadcast()
+            }
+            connectionManager.onTerminalSelectionChanged = { [weak self] in
+                guard !Task.isCancelled, let self else { return }
+                let panes = await self.tmuxService.refreshPanes()
+                guard !Task.isCancelled else { return }
+                self.windowManager.updatePaneStates(from: panes)
             }
 
             // Set up command handler - called when any viewer sends a command

@@ -4839,8 +4839,7 @@ public struct MainView: View {
 
     private func agentTabMoveOptions(_ pane: PaneState, pairID: String?) -> AgentTabMoveOptions? {
         if let pairID {
-            guard let client = coordinator.viewerConnectionManager?.connection(for: pairID)?.relayClient, client.isHostConnected else { return nil }
-            return client.workspaceInputState.agentTabMoveOptions(for: pane)
+            return coordinator.remoteAgentTabMoveOptions(for: pane, pairID: pairID)
         }
         guard let hostID = coordinator.workspaceRecovery?.hostID else { return nil }
         return .init(pane: pane, hostID: hostID, rooms: coordinator.resourceRooms.availableSessions, moves: coordinator.agentTabMoveCatalog)
@@ -4881,10 +4880,7 @@ public struct MainView: View {
             defer { movingAgentTab = false }
             do {
                 if let pairID {
-                    guard let connections = coordinator.viewerConnectionManager, let store = coordinator.remoteRoomStore else {
-                        throw ViewerRelayClientError.notConnected
-                    }
-                    _ = try await connections.moveAgentTab(request, pairID: pairID, store: store)
+                    try await coordinator.moveRemoteAgentTab(request, pairID: pairID)
                 } else {
                     try await coordinator.moveAgentTab(request)
                 }

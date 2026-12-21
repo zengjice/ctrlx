@@ -1516,7 +1516,9 @@ final public class MirrorWindowManager {
     ///   - paneId: The tmux pane ID
     ///   - title: The new terminal title
     public func updateTerminalTitle(paneId: String, title: String) {
-        paneStates[paneId]?.terminalTitle = title
+        let stableTitle = TerminalTitleStabilizer.stabilize(title)
+        guard let current = paneStates[paneId], current.terminalTitle != stableTitle else { return }
+        paneStates[paneId]?.terminalTitle = stableTitle
     }
 
     /// Updates the `OSC 9;4` progress signal for a pane. `.removed` clears it.

@@ -187,6 +187,9 @@ struct TmuxPaneMirrorApp: App {
                         .appendingPathComponent("ctrlx-e2e-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
                 }
                 $0[FileBrowserDownloadClient.self] = .live(root: testRoot.appendingPathComponent("file-download-cache", isDirectory: true))
+                $0[RoomNotesStorageClient.self] = restartStorage != nil
+                    ? .fileBacked(url: testRoot.appendingPathComponent("agent-notes.json"))
+                    : .inMemory()
                 // Project lists now come from the plugin cores via
                 // `PluginHost.setProjects` (the per-agent scanners moved into the
                 // cores). E2E project-list determinism is handled by the plugin

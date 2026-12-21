@@ -4,7 +4,9 @@ import Foundation
 
 extension AppCoordinator {
     var agentTabMoveCatalog: AgentTabMoveCatalog? {
-        guard workspaceRecovery?.hostID != nil, workspaceRecovery?.phase == .ready, tmuxService.hasAuthoritativePaneSnapshot else { return nil }
+        guard
+            agentNotes.hasReadableCatalog, workspaceRecovery?.hostID != nil, workspaceRecovery?.phase == .ready,
+            tmuxService.hasAuthoritativePaneSnapshot else { return nil }
         let routes = tmuxService.layoutPanes
         let roles = Set(orbieChatTargets.map { $0.agentID.paneID })
         let excluded = Set(routes.compactMap { pane -> UUID? in
@@ -15,6 +17,7 @@ extension AppCoordinator {
         let sources = TmuxService.movableAgentPanes(routes).compactMap { pane -> UUID? in
             guard
                 let identity = pane.workspaceIdentity, ordinary.contains(identity.sessionID),
+                !agentNotes.hasPendingLegacyMigration(forPaneID: identity.paneID),
                 let state = windowManager.paneStates[pane.paneId], state.workspaceIdentity == identity,
                 state.agentSession != nil else { return nil }
             return identity.paneID
@@ -25,9 +28,40 @@ extension AppCoordinator {
             + resources.simulators.compactMap(\.resourceSessionID))
         let counts = Dictionary(grouping: routes.compactMap { $0.workspaceIdentity?.sessionID }, by: { $0 })
         let empty = ordinary.filter { id in
-            counts[id]?.count == 1 && !retained.contains(id) && agentNotes.notes(for: .init(hostID: nil, roomID: id)).isEmpty
+            counts[id]?.count == 1
+                && !retained.contains(id)
+                && !agentNotes.hasNotesOrPendingMigration(for: .init(hostID: nil, roomID: id))
         }
         return .init(paneIDs: Set(sources), roomIDs: ordinary, disappearingRoomIDs: empty)
+    }
+
+    func remoteAgentTabMoveBlockReason(paneID: UUID, pairID: String) -> String? {
+        guard agentNotes.hasReadableCatalog else {
+            return agentNotes.issue ?? "Room notes are still loading. Try moving this tab again shortly."
+        }
+        if agentNotes.hasPendingLegacyMigration(forPaneID: paneID, hostID: pairID) {
+            return "Finish migrating this tab’s saved Room notes before moving it to another Room."
+        }
+        return nil
+    }
+
+    func remoteAgentTabMoveOptions(for pane: PaneState, pairID: String) -> AgentTabMoveOptions? {
+        guard
+            let client = viewerConnectionManager?.connection(for: pairID)?.relayClient,
+            client.isHostConnected,
+            let paneID = pane.workspaceIdentity?.paneID,
+            remoteAgentTabMoveBlockReason(paneID: paneID, pairID: pairID) == nil else { return nil }
+        return client.workspaceInputState.agentTabMoveOptions(for: pane)
+    }
+
+    func moveRemoteAgentTab(_ request: MoveAgentTab, pairID: String) async throws {
+        if let reason = remoteAgentTabMoveBlockReason(paneID: request.source.paneID, pairID: pairID) {
+            throw ViewerRelayClientError.commandFailed(reason)
+        }
+        guard let connections = viewerConnectionManager, let store = remoteRoomStore else {
+            throw ViewerRelayClientError.notConnected
+        }
+        _ = try await connections.moveAgentTab(request, pairID: pairID, store: store)
     }
 
     func moveAgentTab(_ request: MoveAgentTab) async throws {

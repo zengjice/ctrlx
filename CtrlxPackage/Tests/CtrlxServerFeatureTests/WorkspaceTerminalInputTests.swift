@@ -132,6 +132,226 @@ struct WorkspaceTerminalInputTests {
         }
     }
 
+    @Test("Agent tab move catalog waits for async note loading before advertising empty-room disappearance (R16)")
+    func agentTabMoveCatalogWaitsForAsyncNotesLoad() async throws {
+        final class Signal: @unchecked Sendable {
+            private let condition = NSCondition()
+            private var fired = false
+
+            func fire() {
+                condition.lock()
+                fired = true
+                condition.broadcast()
+                condition.unlock()
+            }
+
+            func wait() {
+                condition.lock()
+                while !fired {
+                    condition.wait()
+                }
+                condition.unlock()
+            }
+        }
+
+        try await withTmux { _, _, run in
+            let source = try await setup(run, paneID: UUID())
+            let socket = try await run(["display-message", "-p", "-t", "%0", "#{socket_path}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            try #require(socket.hasSuffix("/tmux.sock") && socket.contains("ctrlx-input-identity-"))
+            let binary = try #require(TmuxBinaryLocator.liveValue.find())
+
+            let enteredLoad = Signal()
+            let releaseLoad = Signal()
+            let holdLoad = LockIsolated(true)
+            let box = LockIsolated<Data?>(nil)
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[RoomNotesStorageClient.self] = .init(
+                    load: {
+                        let shouldHold = holdLoad.withValue { value in
+                            let current = value
+                            value = false
+                            return current
+                        }
+                        if shouldHold {
+                            enteredLoad.fire()
+                            releaseLoad.wait()
+                        }
+                        return box.value
+                    },
+                    save: { data in box.setValue(data) }
+                )
+                $0.date.now = Date(timeIntervalSince1970: 1_000)
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = binary
+                settings.tmuxSocket = socket
+                let coordinator = AppCoordinator(settings: settings)
+                await Task.detached { enteredLoad.wait() }.value
+
+                let recovery = WorkspaceRecoveryController(
+                    store: .inMemory(), tmux: coordinator.tmuxService.workspaceRecoveryClient(), system: .liveValue,
+                    mode: { .layoutAndAgents }, captureExtras: { $0 }, present: { _, _ in },
+                    resumeAgents: { source, _, _, _ in (source, []) }
+                )
+                coordinator.workspaceRecovery = recovery
+                await recovery.start(periodic: false)
+                coordinator.workspaceRecoveryReady = true
+                let pane = try #require(await coordinator.tmuxService.refreshPanes().first)
+                try #require(pane.workspaceIdentity == source)
+                coordinator.updateResourceRooms([pane])
+                var state = pane.makePaneState()
+                state.agentSession = .init(paneId: "%0", pluginID: "codex", state: .working)
+                coordinator.windowManager.setPaneStatesForPreview([state])
+
+                // Before notes finish loading, move catalog must not advertise an inaccurate disappearingRoomIDs set.
+                #expect(!coordinator.agentNotes.isLoaded)
+                #expect(coordinator.agentTabMoveCatalog == nil)
+
+                releaseLoad.fire()
+                await coordinator.agentNotes.ensureLoaded()
+
+                let catalog = try #require(coordinator.agentTabMoveCatalog)
+                #expect(catalog.disappearingRoomIDs.contains(source.sessionID))
+            }
+        }
+    }
+
+    @Test("Moving a pane with unpersisted legacy notes is deferred while migration fails, then preserves attribution across restart (R15)")
+    func movingLastTabDuringPendingLegacyMigrationRetainsRoomAndNotes() async throws {
+        try await withTmux { _, _, run in
+            let source = try await setup(run, paneID: UUID())
+            let destRoomID = UUID()
+            let destPaneID = UUID()
+            let destWindowID = UUID()
+            _ = try await run([
+                "new-session", "-d", "-s", "dest", "/bin/cat", ";",
+                "set-option", "-t", "dest", WorkspaceTmuxRecovery.sessionKey, destRoomID.uuidString, ";",
+                "set-option", "-w", "-t", "dest:0", WorkspaceTmuxRecovery.windowKey, destWindowID.uuidString, ";",
+                "set-option", "-p", "-t", "dest:0.0", WorkspaceTmuxRecovery.paneKey, destPaneID.uuidString,
+            ])
+            let socket = try await run(["display-message", "-p", "-t", "%0", "#{socket_path}"]).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+            try #require(socket.hasSuffix("/tmux.sock") && socket.contains("ctrlx-input-identity-"))
+            let binary = try #require(TmuxBinaryLocator.liveValue.find())
+
+            // Seed a v1 legacy archive for `source.paneID` in a directory that becomes read-only (0500).
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r15-move-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                _ = chmod(dir.path, 0o700)
+                try? FileManager.default.removeItem(at: dir)
+            }
+            let file = dir.appendingPathComponent("agent-notes.json")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let legacyJSON: [String: Any] = [
+                "version": 1,
+                "collections": [[
+                    "scope": ["paneID": source.paneID.uuidString],
+                    "notes": [[
+                        "id": UUID().uuidString,
+                        "text": "Pending legacy note",
+                        "createdAt": Date(timeIntervalSince1970: 100).timeIntervalSinceReferenceDate,
+                        "updatedAt": Date(timeIntervalSince1970: 200).timeIntervalSinceReferenceDate,
+                    ]],
+                ]],
+            ]
+            try JSONSerialization.data(withJSONObject: legacyJSON).write(to: file, options: .atomic)
+            try #require(chmod(dir.path, 0o500) == 0)
+
+            let scopeA = RoomNoteScope(hostID: nil, roomID: source.sessionID)
+            let scopeB = RoomNoteScope(hostID: nil, roomID: destRoomID)
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[WorkspaceRecoverySystem.self] = .liveValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[RoomNotesStorageClient.self] = .fileBacked(url: file)
+                $0.date.now = Date(timeIntervalSince1970: 1_000)
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = binary
+                settings.tmuxSocket = socket
+                let coordinator = AppCoordinator(settings: settings)
+                await coordinator.agentNotes.ensureLoaded()
+
+                let recovery = WorkspaceRecoveryController(
+                    store: .inMemory(), tmux: coordinator.tmuxService.workspaceRecoveryClient(), system: .liveValue,
+                    mode: { .layoutAndAgents }, captureExtras: { $0 }, present: { _, _ in },
+                    resumeAgents: { source, _, _, _ in (source, []) }
+                )
+                coordinator.workspaceRecovery = recovery
+                await recovery.start(periodic: false)
+                coordinator.workspaceRecoveryReady = true
+                let host = try #require(recovery.hostID)
+                let panes = await coordinator.tmuxService.refreshPanes()
+                let sourcePane = try #require(panes.first { $0.paneId == "%0" })
+                let destPane = try #require(panes.first { $0.sessionName == "dest" })
+                try #require(sourcePane.workspaceIdentity == source)
+                coordinator.updateResourceRooms(panes)
+                var sourceState = sourcePane.makePaneState()
+                sourceState.agentSession = .init(paneId: sourcePane.paneId, pluginID: "codex", state: .working)
+                var destState = destPane.makePaneState()
+                destState.agentSession = .init(paneId: destPane.paneId, pluginID: "codex", state: .working)
+                coordinator.windowManager.setPaneStatesForPreview([sourceState, destState])
+
+                // Wait for the failed migration attempt against the read-only directory.
+                await coordinator.agentNotes.flushPersistence()
+                #expect(coordinator.agentNotes.hasReadableCatalog)
+                #expect(coordinator.agentNotes.issue != nil)
+                #expect(coordinator.agentNotes.hasPendingLegacyMigration(forPaneID: source.paneID))
+                #expect(!coordinator.agentNotes.hasPendingLegacyMigration(forPaneID: destPaneID))
+
+                // Pane with unpersisted legacy notes cannot move (prevents cross-restart misattribution to B),
+                // while unrelated panes without pending legacy notes stay movable.
+                let blockedCatalog = try #require(coordinator.agentTabMoveCatalog)
+                #expect(!blockedCatalog.paneIDs.contains(source.paneID))
+                #expect(blockedCatalog.paneIDs.contains(destPaneID))
+                let moveRequest = MoveAgentTab(hostID: host, paneID: "%0", source: source, destination: .room(destRoomID))
+                await #expect(throws: (any Error).self) {
+                    try await coordinator.moveAgentTab(moveRequest)
+                }
+
+                // Restore directory write permission so migration commits durably to disk.
+                try #require(chmod(dir.path, 0o700) == 0)
+                coordinator.refreshResourceRooms()
+                await coordinator.agentNotes.flushPersistence()
+                #expect(coordinator.agentNotes.issue == nil)
+                #expect(!coordinator.agentNotes.hasPendingLegacyMigration(forPaneID: source.paneID))
+                #expect(coordinator.agentNotes.notes(for: scopeA).map(\.text) == ["Pending legacy note"])
+
+                // Once durably migrated, moving P to B succeeds, keeps A alive, and survives restart.
+                let readyCatalog = try #require(coordinator.agentTabMoveCatalog)
+                #expect(readyCatalog.paneIDs.contains(source.paneID))
+                #expect(!readyCatalog.disappearingRoomIDs.contains(source.sessionID))
+                try await coordinator.moveAgentTab(moveRequest)
+                #expect(coordinator.resourceRooms.sessions.contains { $0.id == source.sessionID })
+
+                // Simulate restart after moving P to B: Room A retains the migrated note and B stays empty.
+                let postMovePanes = await coordinator.tmuxService.refreshPanes().compactMap(\.workspaceIdentity)
+                let restarted = AgentNotesStore()
+                restarted.reconcile(
+                    hostID: nil,
+                    livePanes: postMovePanes,
+                    resourceRoomIDs: Set(coordinator.resourceRooms.sessions.map(\.id))
+                )
+                await restarted.flushPersistence()
+                #expect(restarted.notes(for: scopeA).map(\.text) == ["Pending legacy note"])
+                #expect(restarted.notes(for: scopeB).isEmpty)
+
+                // Contrast: explicit closure of Room A still removes its notes cleanly.
+                coordinator.resourceRooms.remove(source.sessionID)
+                coordinator.refreshResourceRooms()
+                await coordinator.agentNotes.flushPersistence()
+                #expect(AgentNotesStore().notes(for: scopeA).isEmpty)
+                #expect(AgentNotesStore().notes(for: scopeB).isEmpty)
+            }
+        }
+    }
+
     @Test(arguments: [true, false])
     func agentTabMovePreservesLiveProcessAndRecoveryIdentity(newRoom: Bool) async throws {
         try await withTmux { tmux, _, run in
@@ -1206,6 +1426,133 @@ struct WorkspaceTerminalInputTests {
             #expect(screen.stdoutString.contains("before"))
             #expect(screen.stdoutString.contains("after"))
             #expect(!screen.stdoutString.contains("STALE"))
+        }
+    }
+
+    @Test("Control-mode keystroke input checks identity without a process fallback")
+    func controlKeystrokeInput() async throws {
+        try await withTmux { _, manager, run in
+            let original = try await setup(run, paneID: UUID())
+            try await manager.registerPaneDimensions(paneId: "%0", sessionName: "input", dimensions: (120, 30))
+            #expect(try await manager.sendKeystrokesIfConnected(
+                paneId: "%0", sessionName: "input", keys: [.text("before"), .enter], expectedWorkspacePane: original
+            ))
+            _ = try await run(["set-option", "-p", "-t", "%0", WorkspaceTmuxRecovery.paneKey, UUID().uuidString])
+            await #expect(throws: (any Error).self) {
+                try await manager.sendKeystrokesIfConnected(
+                    paneId: "%0", sessionName: "input", keys: [.text("STALE"), .enter], expectedWorkspacePane: original
+                )
+            }
+            let sentinel = try await manager.sendCommand("display-message -p after-key-guard", sessionName: "input")
+            #expect(sentinel.output == "after-key-guard" && !sentinel.isError)
+            _ = try await run(["set-option", "-p", "-t", "%0", WorkspaceTmuxRecovery.paneKey, original.paneID.uuidString])
+            #expect(try await manager.sendKeystrokesIfConnected(
+                paneId: "%0", sessionName: "input", keys: [.text("after"), .enter], expectedWorkspacePane: original
+            ))
+            try await Task.sleep(for: .milliseconds(100))
+            let screen = try await run(["capture-pane", "-p", "-t", "%0"])
+            #expect(screen.stdoutString.contains("before"))
+            #expect(screen.stdoutString.contains("after"))
+            #expect(!screen.stdoutString.contains("STALE"))
+        }
+    }
+
+    @Test("Control-mode modifier keys match tmux extended-keys encoding on both guarded and unguarded paths (R2)", arguments: [false, true])
+    func controlModifierKeysPreserveExtendedKeysEncoding(guarded: Bool) async throws {
+        try await withTmux { tmux, manager, run in
+            let logFile = URL(fileURLWithPath: "/tmp/ctrlx-extkeys-\(UUID().uuidString).log")
+            defer { try? FileManager.default.removeItem(at: logFile) }
+            let script = """
+            stty raw -echo
+            printf '\\033[>4;2mREADY\\n'
+            python3 -u -c '
+            import os, sys, select
+            log = open(sys.argv[1], "a")
+            while True:
+                r, _, _ = select.select([0], [], [], 10)
+                if not r:
+                    break
+                chunk = os.read(0, 1024)
+                if not chunk:
+                    break
+                log.write(chunk.hex() + "\\n")
+                log.flush()
+            ' '\(logFile.path)'
+            """
+            let created = try await run(["new-session", "-d", "-s", "extkeys", "-x", "120", "-y", "30", "/bin/cat"])
+            #expect(created.isSuccess)
+            #expect(try await run(["set-option", "-s", "extended-keys", "on"]).isSuccess)
+            #expect(try await run(["set-option", "-s", "extended-keys-format", "xterm"]).isSuccess)
+            #expect(try await run(["respawn-pane", "-k", "-t", "%0", "/bin/sh", "-c", script]).isSuccess)
+            let server = try await run(["display-message", "-p", "-t", "%0", "#{pid}:#{start_time}"])
+            let identity = WorkspacePaneIdentity(
+                serverID: server.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines),
+                sessionID: UUID(), windowID: UUID(), paneID: UUID()
+            )
+            _ = try await run(["set-option", "-p", "-t", "%0", WorkspaceTmuxRecovery.paneKey, identity.paneID.uuidString])
+            _ = try await run(["set-option", "-w", "-t", "@0", WorkspaceTmuxRecovery.windowKey, identity.windowID.uuidString])
+            _ = try await run(["set-option", "-t", "extkeys", WorkspaceTmuxRecovery.sessionKey, identity.sessionID.uuidString])
+            let expectedPane: WorkspacePaneIdentity? = guarded ? identity : nil
+
+            let readyDeadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < readyDeadline {
+                let pane = try await run(["capture-pane", "-p", "-t", "%0"])
+                if pane.stdoutString.contains("READY") {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+
+            try await manager.registerPaneDimensions(paneId: "%0", sessionName: "extkeys", dimensions: (120, 30))
+
+            func readHexLines() -> [String] {
+                guard let text = try? String(contentsOf: logFile, encoding: .utf8) else { return [] }
+                return text.split(separator: "\n").map(String.init)
+            }
+
+            func waitForLineCount(_ target: Int) async throws -> String {
+                let deadline = ContinuousClock.now + .seconds(5)
+                while readHexLines().count < target, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+                let lines = readHexLines()
+                try #require(lines.count >= target)
+                return lines[target - 1]
+            }
+
+            let samples: [[TmuxKey]] = [[.ctrl("m")], [.ctrl("i")], [.ctrl("c")], [.alt("b")], [.ctrlAlt("x")]]
+            for keys in samples {
+                let baseCount = readHexLines().count
+                try await tmux.sendKeystrokes("%0", keys: keys, expectedWorkspacePane: expectedPane)
+                let processHex = try await waitForLineCount(baseCount + 1)
+
+                let sent = try await manager.sendKeystrokesIfConnected(
+                    paneId: "%0",
+                    sessionName: "extkeys",
+                    keys: keys,
+                    expectedWorkspacePane: expectedPane
+                )
+                #expect(sent)
+                let controlHex = try await waitForLineCount(baseCount + 2)
+                #expect(controlHex == processHex)
+                if keys == [.ctrl("m")] {
+                    // Must not collapse Ctrl+M to raw CR (0x0d) under modifyOtherKeys=2.
+                    #expect(controlHex != "0d")
+                }
+                if keys == [.ctrl("i")] {
+                    // Must not collapse Ctrl+I to raw Tab (0x09) under modifyOtherKeys=2.
+                    #expect(controlHex != "09")
+                }
+            }
+
+            // Unsafe punctuation modifier keys decline control mode as a whole batch for process fallback.
+            let fallback = try await manager.sendKeystrokesIfConnected(
+                paneId: "%0",
+                sessionName: "extkeys",
+                keys: [.text("x"), .ctrl("@")],
+                expectedWorkspacePane: expectedPane
+            )
+            #expect(!fallback)
         }
     }
 

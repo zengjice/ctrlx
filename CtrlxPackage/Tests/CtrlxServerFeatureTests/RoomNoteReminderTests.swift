@@ -11,8 +11,10 @@ struct RoomNoteReminderTests {
     @Test("Reminder dates persist and synchronize without replacing note content or status", arguments: ["full", "incremental", "catalog"], [false, true])
     func persistenceAndSharing(mode: String, images: Bool) async throws {
         let preferences = PreferencesService.inMemory()
+        let storage = RoomNotesStorageClient.inMemory()
         try await withDependencies {
             $0[PreferencesService.self] = preferences
+            $0[RoomNotesStorageClient.self] = storage
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let store = AgentNotesStore(), roomID = UUID(), noteID = UUID()
@@ -46,7 +48,8 @@ struct RoomNoteReminderTests {
             #expect(bodyReads == readsBeforeChange)
             #expect(store.notes(for: scope).map(\.id) == order)
             #expect(AgentNotesStore().notes(for: scope) == store.notes(for: scope))
-            let archive = try #require(preferences.data(AgentNotesStore.storageKey))
+            let archive = try #require(try storage.load())
+            #expect(preferences.data(AgentNotesStore.storageKey) == nil)
             #expect(try (JSONSerialization.jsonObject(with: archive) as? [String: Any])?["version"] as? Int == 6)
             let revision = store.revision
             _ = try store.apply(.setReminderDate(id: noteID, date: date, expectedDate: nil), for: scope)

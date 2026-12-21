@@ -36,10 +36,12 @@ actor HostTerminalConnection {
         let command: CommandMessage
         let admittedAt: ContinuousClock.Instant
         let epoch: UUID
+        let broadcast: Bool
     }
 
     private var uiMessages: [UIMessage] = []
     private let fitCommitted: @MainActor @Sendable () async -> Void
+    private let selectionCommitted: @MainActor @Sendable () async -> Void
     private var pendingFit: FitProjection?
     private var fitWorker: Task<Void, Never>?
     private var uiBytes = 0
@@ -64,7 +66,8 @@ actor HostTerminalConnection {
         pongTimeout: Int,
         deliver: @escaping @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?, ContinuousClock.Instant) async -> Void,
         failed: @escaping @MainActor @Sendable () async -> Void,
-        fitCommitted: @escaping @MainActor @Sendable () async -> Void
+        fitCommitted: @escaping @MainActor @Sendable () async -> Void,
+        selectionCommitted: @escaping @MainActor @Sendable () async -> Void = { }
     ) {
         self.pingInterval = pingInterval
         self.pongTimeout = pongTimeout
@@ -77,6 +80,7 @@ actor HostTerminalConnection {
         self.deliver = deliver
         self.failed = failed
         self.fitCommitted = fitCommitted
+        self.selectionCommitted = selectionCommitted
     }
 
     func configure(ready: Bool, transport: Bool, peer: ViewerConnectedMessage?, expectedEpoch: UUID?) {
@@ -207,6 +211,8 @@ actor HostTerminalConnection {
              .pasteTerminalText,
              .expandCodexQuestions,
              .resizeTmuxPane,
+             .selectTmuxPane,
+             .selectTmuxWindow,
              .cancelOperation: true
         default: false
         }
@@ -226,7 +232,7 @@ actor HostTerminalConnection {
             let requestEpoch = epoch
             let started = ContinuousClock.now
             let response: CommandResponseMessage
-            var layoutChanged = false
+            var projection: TmuxCommandExecutor.TerminalProjection = .none
             do {
                 guard admitted else { throw AgentWorkflowInputGate.rejectedInput }
                 switch command.command {
@@ -247,7 +253,7 @@ actor HostTerminalConnection {
                         await executor?.executeTerminal(command)
                     }
                     response = result?.response ?? .failure(for: command.id, error: "Host unavailable.")
-                    layoutChanged = result?.layoutChanged == true
+                    projection = result?.projection ?? .none
                 }
             } catch {
                 response = .failure(for: command.id, error: error.localizedDescription)
@@ -257,8 +263,10 @@ actor HostTerminalConnection {
                 let replying = ContinuousClock.now
                 _ = await sendEncrypted(.commandResponse(response))
                 HostTerminalRequestMetrics.record(command, stage: "replyForwarded", since: replying)
-                if active, ready, requestEpoch == epoch, response.success, layoutChanged {
-                    pendingFit = .init(command: command, admittedAt: .now, epoch: requestEpoch)
+                if active, ready, requestEpoch == epoch, response.success, projection != .none {
+                    let requiresBroadcast = projection == .layoutAndBroadcast
+                        || (pendingFit?.epoch == requestEpoch && pendingFit?.broadcast == true)
+                    pendingFit = .init(command: command, admittedAt: .now, epoch: requestEpoch, broadcast: requiresBroadcast)
                     startFitProjection()
                 }
             }
@@ -320,7 +328,11 @@ actor HostTerminalConnection {
     private func projectFit(_ pending: FitProjection) async {
         guard !Task.isCancelled else { return }
         HostTerminalRequestMetrics.record(pending.command, stage: "uiProjectionQueue", since: pending.admittedAt)
-        await fitCommitted()
+        if pending.broadcast {
+            await fitCommitted()
+        } else {
+            await selectionCommitted()
+        }
         guard !Task.isCancelled else { return }
         HostTerminalRequestMetrics.record(pending.command, stage: "uiProjection", since: pending.admittedAt)
     }

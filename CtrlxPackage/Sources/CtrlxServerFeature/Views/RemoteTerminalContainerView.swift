@@ -75,6 +75,7 @@ struct RemoteTerminalContainerView: View {
                     streamHeight = height
                 },
                 onTitleChange: { title in
+                    guard windowKey != nil, terminalTitle != title else { return }
                     terminalTitle = title
                 },
                 onImagePaste: { image in

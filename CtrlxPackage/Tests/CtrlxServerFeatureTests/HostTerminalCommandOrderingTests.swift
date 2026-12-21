@@ -50,7 +50,7 @@
                     try gate.validate(claim)
                     try await relay.sendCommand(edit)
                     // A later UI message proves Host receipt while the input FIFO is blocked.
-                    try await relay.sendCommand(.init(paneId: "%7", command: .selectTmuxPane))
+                    try await relay.sendCommand(.init(paneId: "%7", command: .markHandled))
                     try await wait { await trace.events.last == "marker" }
                     if dedicated {
                         #expect(throws: AgentWorkflowError.self) { try gate.validate(claim) }
@@ -74,7 +74,7 @@
         @Test("A file drop during exit is rejected before a busy UI worker can delay it")
         func dropBehindUICommandDuringExit() async throws {
             try await withConnection(supportsTransport: true, dedicated: true) { relay, trace, gate in
-                try await relay.sendCommand(.init(paneId: "%hold", command: .selectTmuxPane))
+                try await relay.sendCommand(.init(paneId: "%hold", command: .markHandled))
                 try await wait { await trace.events.first == "input-start:first" }
                 let drop = SendDroppedFiles(files: [.init(name: "test.png", data: Data([1]))])
                 let old = CommandMessage(paneId: "%7", command: drop.commandType)
@@ -160,7 +160,7 @@
                         await trace.record("drop")
                         return .success(for: command.id)
                     }
-                    if case .selectTmuxPane = command.command {
+                    if case .markHandled = command.command {
                         if command.paneId == "%hold" {
                             _ = await trace.input(Data("first".utf8))
                         }

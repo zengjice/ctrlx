@@ -11,6 +11,7 @@ struct SharedRoomNotesTests {
     func sharedCRUD() async throws {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let host = AgentNotesStore()
@@ -53,9 +54,10 @@ struct SharedRoomNotesTests {
     }
 
     @Test("Viewer migration preserves IDs and cannot restore a deleted note on retry")
-    func legacyMigration() throws {
-        try withDependencies {
+    func legacyMigration() async throws {
+        try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let host = AgentNotesStore()
@@ -73,6 +75,7 @@ struct SharedRoomNotesTests {
             #expect(try AgentNotesStore().apply(.importLegacy(old), for: local).isEmpty)
             #expect(AgentNotesStore().notes(for: local).isEmpty)
             host.reconcile(hostID: nil, livePanes: [])
+            await host.flushPersistence()
             #expect(AgentNotesStore().notes(for: local).isEmpty)
         }
     }

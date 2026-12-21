@@ -248,4 +248,356 @@ struct RoomNotesCLIServiceTests {
             #expect(await f.api.handle(.init(id: "test", method: "notes.list", params: ["pane_id": .string("%1")])).ok)
         }
     }
+
+    @Test("Stale CLI delete and setStatus queued behind an in-flight edit are rejected (R10)")
+    func staleRevisionDeleteAndSetStatusQueuedBehindInFlightEditAreRejected() async throws {
+        final class Signal: @unchecked Sendable {
+            private let condition = NSCondition()
+            private var fired = false
+
+            func fire() {
+                condition.lock()
+                fired = true
+                condition.broadcast()
+                condition.unlock()
+            }
+
+            func wait() {
+                condition.lock()
+                while !fired {
+                    condition.wait()
+                }
+                condition.unlock()
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-cli-r10-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("agent-notes.json")
+        let baseStorage = RoomNotesStorageClient.fileBacked(url: file)
+        let enteredEditSave = Signal()
+        let releaseEditSave = Signal()
+        let holdNextSave = LockIsolated(false)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .init(
+                load: { try baseStorage.load() },
+                save: { data in
+                    let shouldHold = holdNextSave.withValue { value in
+                        let current = value
+                        value = false
+                        return current
+                    }
+                    if shouldHold {
+                        enteredEditSave.fire()
+                        releaseEditSave.wait()
+                    }
+                    try baseStorage.save(data)
+                }
+            )
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let f = Fixture()
+            let scope = RoomNoteScope(hostID: nil, roomID: f.room.id)
+            let noteID = UUID()
+            #expect(await f.call("create", ["id": .string(noteID.uuidString), "text": .string("Original")]).ok)
+            let staleRevision = f.store.revision
+            let access = f.store.access(for: scope)
+
+            holdNextSave.setValue(true)
+            let inFlightEdit = Task { @MainActor in
+                try await access.perform(.save(id: noteID, text: "Edited concurrently", expectedText: "Original"))
+            }
+            await Task.detached { enteredEditSave.wait() }.value
+
+            // Queue stale CLI delete and setStatus with the pre-edit revision while the edit is writing.
+            let staleDelete = Task { @MainActor in
+                await f.call("delete", ["id": .string(noteID.uuidString), "revision": .string(staleRevision.uuidString)])
+            }
+            let staleStatus = Task { @MainActor in
+                await f.call("setStatus", ["id": .string(noteID.uuidString), "revision": .string(staleRevision.uuidString), "status": .string("done")])
+            }
+            await Task.megaYield()
+            releaseEditSave.fire()
+
+            let edited = try await inFlightEdit.value
+            let deleteResponse = await staleDelete.value
+            let statusResponse = await staleStatus.value
+
+            #expect(edited.first?.text == "Edited concurrently")
+            #expect(!deleteResponse.ok)
+            #expect(!statusResponse.ok)
+            #expect(f.store.notes(for: scope).first?.text == "Edited concurrently")
+            #expect(f.store.notes(for: scope).first?.status == .active)
+
+            let reloaded = AgentNotesStore()
+            #expect(reloaded.notes(for: scope).first?.text == "Edited concurrently")
+            #expect(reloaded.notes(for: scope).first?.status == .active)
+
+            // Using the fresh revision afterwards succeeds normally.
+            #expect(await f.call("setStatus", ["id": .string(noteID.uuidString), "revision": .string(f.store.revision.uuidString), "status": .string("done")]).ok)
+            #expect(await f.call("delete", ["id": .string(noteID.uuidString), "revision": .string(f.store.revision.uuidString)]).ok)
+            #expect(AgentNotesStore().notes(for: scope).isEmpty)
+        }
+    }
+
+    @Test("Closing an empty Room while CLI notes.create is queued rejects the write (R12)")
+    func closingEmptyRoomWhileCreateIsQueuedRejectsWrite() async throws {
+        final class Signal: @unchecked Sendable {
+            private let condition = NSCondition()
+            private var fired = false
+
+            func fire() {
+                condition.lock()
+                fired = true
+                condition.broadcast()
+                condition.unlock()
+            }
+
+            func wait() {
+                condition.lock()
+                while !fired {
+                    condition.wait()
+                }
+                condition.unlock()
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-cli-r12-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("agent-notes.json")
+        let baseStorage = RoomNotesStorageClient.fileBacked(url: file)
+        let enteredRoomASave = Signal()
+        let releaseRoomASave = Signal()
+        let holdNextSave = LockIsolated(true)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .init(
+                load: { try baseStorage.load() },
+                save: { data in
+                    let shouldHold = holdNextSave.withValue { value in
+                        let current = value
+                        value = false
+                        return current
+                    }
+                    if shouldHold {
+                        enteredRoomASave.fire()
+                        releaseRoomASave.wait()
+                    }
+                    try baseStorage.save(data)
+                }
+            )
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let f = Fixture()
+            let emptyRoom = ResourceRoom(id: UUID(), name: "empty-room", directory: "/fixture/empty")
+            f.catalog.restore([emptyRoom])
+            let scopeA = RoomNoteScope(hostID: nil, roomID: f.room.id)
+            let scopeEmpty = RoomNoteScope(hostID: nil, roomID: emptyRoom.id)
+            f.store.reconcile(hostID: nil, livePanes: [], resourceRoomIDs: [f.room.id, emptyRoom.id])
+            await f.store.flushPersistence()
+
+            let saveA = Task { @MainActor in
+                try await f.store.access(for: scopeA).perform(.save(id: UUID(), text: "Keep A", expectedText: nil))
+            }
+            await Task.detached { enteredRoomASave.wait() }.value
+
+            // Queue CLI create on empty Room B while Room A's write is in flight.
+            let queuedCreateB = Task { @MainActor in
+                await f.api.handle(.init(
+                    id: "create-b",
+                    method: "notes.create",
+                    params: [
+                        "room": .string(emptyRoom.id.uuidString),
+                        "id": .string(UUID().uuidString),
+                        "text": .string("Orphan note"),
+                    ]
+                ))
+            }
+            await Task.megaYield()
+
+            // Close empty Room B (archive revision stays unchanged because B has 0 notes).
+            f.catalog.beginClosing(emptyRoom.id)
+            f.store.reconcile(hostID: nil, livePanes: [], resourceRoomIDs: [f.room.id])
+            releaseRoomASave.fire()
+
+            _ = try await saveA.value
+            let createBResponse = await queuedCreateB.value
+            await f.store.flushPersistence()
+
+            #expect(!createBResponse.ok)
+            #expect(f.store.notes(for: scopeA).map(\.text) == ["Keep A"])
+            #expect(f.store.notes(for: scopeEmpty).isEmpty)
+
+            let reloaded = AgentNotesStore()
+            #expect(reloaded.notes(for: scopeA).map(\.text) == ["Keep A"])
+            #expect(reloaded.notes(for: scopeEmpty).isEmpty)
+        }
+    }
+
+    @Test("CLI pins target Room UUID before async archive loading finishes across name, pane, and UUID lookups (R14)")
+    func cliPinsTargetRoomUUIDBeforeAsyncArchiveLoadFinishes() async throws {
+        final class Signal: @unchecked Sendable {
+            private let condition = NSCondition()
+            private var fired = false
+
+            func fire() {
+                condition.lock()
+                fired = true
+                condition.broadcast()
+                condition.unlock()
+            }
+
+            func wait() {
+                condition.lock()
+                while !fired {
+                    condition.wait()
+                }
+                condition.unlock()
+            }
+        }
+
+        // Subcase 1: Room A replaced by same-named Room B and pane moved to B while load is paused.
+        let enteredLoad = Signal()
+        let releaseLoad = Signal()
+        let holdLoad = LockIsolated(true)
+        let box = LockIsolated<Data?>(nil)
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .init(
+                load: {
+                    let shouldHold = holdLoad.withValue { value in
+                        let current = value
+                        value = false
+                        return current
+                    }
+                    if shouldHold {
+                        enteredLoad.fire()
+                        releaseLoad.wait()
+                    }
+                    return box.value
+                },
+                save: { data in box.setValue(data) }
+            )
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let store = AgentNotesStore(loadsAsynchronously: true)
+            await Task.detached { enteredLoad.wait() }.value
+
+            let roomA = ResourceRoom(id: UUID(), name: "work", directory: "/fixture/a")
+            let roomB = ResourceRoom(id: UUID(), name: "work", directory: "/fixture/b")
+            var currentRooms = [roomA]
+            var paneTarget: UUID? = roomA.id
+            let api = RoomNotesCLIService(
+                store: store,
+                rooms: { currentRooms },
+                roomForPane: { $0 == "%1" ? paneTarget : nil }
+            )
+
+            let byName = Task { @MainActor in
+                await api.handle(.init(
+                    id: "by-name",
+                    method: "notes.create",
+                    params: ["room": .string("work"), "id": .string(UUID().uuidString), "text": .string("Name target")]
+                ))
+            }
+            let byPane = Task { @MainActor in
+                await api.handle(.init(
+                    id: "by-pane",
+                    method: "notes.create",
+                    params: ["pane_id": .string("%1"), "id": .string(UUID().uuidString), "text": .string("Pane target")]
+                ))
+            }
+            let byUUID = Task { @MainActor in
+                await api.handle(.init(
+                    id: "by-uuid",
+                    method: "notes.create",
+                    params: ["room": .string(roomA.id.uuidString), "id": .string(UUID().uuidString), "text": .string("UUID target")]
+                ))
+            }
+            await Task.megaYield()
+
+            // Retarget "work" and "%1" from Room A to Room B before initial load finishes.
+            currentRooms = [roomB]
+            paneTarget = roomB.id
+            releaseLoad.fire()
+
+            let nameReply = await byName.value
+            let paneReply = await byPane.value
+            let uuidReply = await byUUID.value
+            #expect(!nameReply.ok)
+            #expect(!paneReply.ok)
+            #expect(!uuidReply.ok)
+            #expect(store.notes(for: .init(hostID: nil, roomID: roomA.id)).isEmpty)
+            #expect(store.notes(for: .init(hostID: nil, roomID: roomB.id)).isEmpty)
+            let reloaded = AgentNotesStore()
+            #expect(reloaded.notes(for: .init(hostID: nil, roomID: roomA.id)).isEmpty)
+            #expect(reloaded.notes(for: .init(hostID: nil, roomID: roomB.id)).isEmpty)
+        }
+
+        // Subcase 2: Positive control — when Room A stays open during load, all three lookup modes succeed.
+        let enteredPositive = Signal()
+        let releasePositive = Signal()
+        let holdPositive = LockIsolated(true)
+        let positiveBox = LockIsolated<Data?>(nil)
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .init(
+                load: {
+                    let shouldHold = holdPositive.withValue { value in
+                        let current = value
+                        value = false
+                        return current
+                    }
+                    if shouldHold {
+                        enteredPositive.fire()
+                        releasePositive.wait()
+                    }
+                    return positiveBox.value
+                },
+                save: { data in positiveBox.setValue(data) }
+            )
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let store = AgentNotesStore(loadsAsynchronously: true)
+            await Task.detached { enteredPositive.wait() }.value
+
+            let roomA = ResourceRoom(id: UUID(), name: "work", directory: "/fixture/a")
+            let api = RoomNotesCLIService(
+                store: store,
+                rooms: { [roomA] },
+                roomForPane: { $0 == "%1" ? roomA.id : nil }
+            )
+            let byName = Task { @MainActor in
+                await api.handle(.init(
+                    id: "ok-name",
+                    method: "notes.create",
+                    params: ["room": .string("work"), "id": .string(UUID().uuidString), "text": .string("OK name")]
+                ))
+            }
+            let byPane = Task { @MainActor in
+                await api.handle(.init(
+                    id: "ok-pane",
+                    method: "notes.create",
+                    params: ["pane_id": .string("%1"), "id": .string(UUID().uuidString), "text": .string("OK pane")]
+                ))
+            }
+            let byUUID = Task { @MainActor in
+                await api.handle(.init(
+                    id: "ok-uuid",
+                    method: "notes.create",
+                    params: ["room": .string(roomA.id.uuidString), "id": .string(UUID().uuidString), "text": .string("OK uuid")]
+                ))
+            }
+            await Task.megaYield()
+            releasePositive.fire()
+
+            #expect(await byName.value.ok)
+            #expect(await byPane.value.ok)
+            #expect(await byUUID.value.ok)
+            #expect(Set(store.notes(for: .init(hostID: nil, roomID: roomA.id)).map(\.text)) == ["OK name", "OK pane", "OK uuid"])
+        }
+    }
 }

@@ -128,6 +128,7 @@ struct RoomNotesCatalogTests {
         let preferences = PreferencesService.inMemory()
         try await withDependencies {
             $0[PreferencesService.self] = preferences
+            $0[RoomNotesStorageClient.self] = .inMemory()
             $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
         } operation: {
             let host = AgentNotesStore(), room = UUID(), id = UUID()

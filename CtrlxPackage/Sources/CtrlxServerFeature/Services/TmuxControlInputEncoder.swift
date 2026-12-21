@@ -9,7 +9,7 @@
     /// delays, and unsupported control characters return `nil` and stay on the
     /// existing process-based path.
     enum TmuxControlInputEncoder {
-        static let maximumHexBytes = 4096
+        static let maximumHexBytes = 4_096
 
         private enum Segment {
             case hexadecimal([UInt8])
@@ -44,22 +44,16 @@
                     appendHexadecimal(bytes, to: &segments)
 
                 case let .ctrl(character):
-                    guard let byte = controlByte(for: character) else { return nil }
-                    guard hexadecimalByteCount < maximumHexBytes else { return nil }
-                    hexadecimalByteCount += 1
-                    appendHexadecimal([byte], to: &segments)
+                    guard let name = safeModifierKeyName(prefix: "C-", character: character) else { return nil }
+                    appendNamed(name, to: &segments)
 
                 case let .alt(character):
-                    let bytes = [UInt8(0x1B)] + Array(String(character).utf8)
-                    guard hexadecimalByteCount + bytes.count <= maximumHexBytes else { return nil }
-                    hexadecimalByteCount += bytes.count
-                    appendHexadecimal(bytes, to: &segments)
+                    guard let name = safeModifierKeyName(prefix: "M-", character: character) else { return nil }
+                    appendNamed(name, to: &segments)
 
                 case let .ctrlAlt(character):
-                    guard let byte = controlByte(for: character) else { return nil }
-                    guard hexadecimalByteCount + 2 <= maximumHexBytes else { return nil }
-                    hexadecimalByteCount += 2
-                    appendHexadecimal([0x1B, byte], to: &segments)
+                    guard let name = safeModifierKeyName(prefix: "C-M-", character: character) else { return nil }
+                    appendNamed(name, to: &segments)
 
                 default:
                     guard let name = namedKey(for: key) else { return nil }
@@ -118,32 +112,34 @@
             case .end: "End"
             case .pageUp: "PageUp"
             case .pageDown: "PageDown"
-            case .text, .ctrl, .alt, .ctrlAlt, .delay: nil
+            case .text,
+                 .ctrl,
+                 .alt,
+                 .ctrlAlt,
+                 .delay: nil
             }
         }
 
-        private static func controlByte(for character: Character) -> UInt8? {
+        /// Only ASCII alphanumeric characters produce unambiguous, unquoted tmux
+        /// modifier key tokens (`C-a`, `M-d`, `C-M-x`) that preserve tmux
+        /// `extended-keys` / `modifyOtherKeys` encoding and cannot break
+        /// control-mode or `if-shell` tokenization. Other characters fall back
+        /// as a whole batch to the process path.
+        private static func safeModifierKeyName(prefix: String, character: Character) -> String? {
             let scalars = String(character).unicodeScalars
-            guard scalars.count == 1, let value = scalars.first?.value, value <= 0x7F else { return nil }
-
-            switch value {
-            case 0x20, 0x40, 0x60:
-                return 0
-            case 0x41 ... 0x5F:
-                return UInt8(value - 0x40)
-            case 0x61 ... 0x7A:
-                return UInt8(value - 0x60)
-            case 0x3F:
-                return 0x7F
-            default:
-                return nil
-            }
+            guard scalars.count == 1, let value = scalars.first?.value else { return nil }
+            let isASCIIAlphanumeric =
+                (0x30...0x39).contains(value)
+                    || (0x41...0x5A).contains(value)
+                    || (0x61...0x7A).contains(value)
+            guard isASCIIAlphanumeric else { return nil }
+            return "\(prefix)\(character)"
         }
 
         private static func isPaneId(_ value: String) -> Bool {
             let bytes = Array(value.utf8)
             guard bytes.count > 1, bytes[0] == UInt8(ascii: "%") else { return false }
-            return bytes.dropFirst().allSatisfy { (UInt8(ascii: "0") ... UInt8(ascii: "9")).contains($0) }
+            return bytes.dropFirst().allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
         }
     }
 #endif

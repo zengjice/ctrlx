@@ -1,6 +1,7 @@
 import CSQLite
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Darwin
 import Dependencies
 import DependenciesMacros
 import Foundation
@@ -13,32 +14,387 @@ struct AntigravityNativeStateClient: Sendable {
 
 extension AntigravityNativeStateClient: DependencyKey {
     static let testValue = Self(workingRevision: { _, _ in nil }, idleRevision: { _, _ in nil })
-    static let liveValue = Self(workingRevision: { root, id in
-        guard UUID(uuidString: id) != nil else { return nil }
-        let file = URL(fileURLWithPath: root).appendingPathComponent("antigravity-cli/conversation_summaries.db")
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
+    static let liveValue: Self = liveCached()
+
+    static func liveCached(cache: AntigravityNativeStateCache = .init()) -> Self {
+        Self(
+            workingRevision: { root, id in
+                try await cache.workingRevision(root: root, conversationID: id)
+            },
+            idleRevision: { root, id in
+                try await cache.idleRevision(root: root, conversationID: id)
+            }
+        )
+    }
+}
+
+/// Version-gated SQLite and stat-gated transcript cache for Antigravity native state polling.
+///
+/// The observation loop polls every 500 ms per active `agy` pane. A persistent
+/// read-only SQLite handle checks `PRAGMA data_version` before querying so
+/// concurrent WAL commits can never be masked by a stale file `stat`, while
+/// unchanged databases and transcripts skip repeated schema parsing, table
+/// scans, and 2 MiB JSONL reads.
+actor AntigravityNativeStateCache {
+    struct Metrics: Equatable, Sendable {
+        var databaseOpens = 0
+        var summaryQueries = 0
+        var transcriptReads = 0
+        var committedErrorChecks = 0
+    }
+
+    private struct FileStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+
+        static func read(path: String) -> Self? {
+            var info = stat()
+            guard stat(path, &info) == 0 else { return nil }
+            return Self(
+                device: info.st_dev,
+                inode: info.st_ino,
+                size: info.st_size,
+                modifiedSeconds: info.st_mtimespec.tv_sec,
+                modifiedNanoseconds: info.st_mtimespec.tv_nsec
+            )
+        }
+    }
+
+    private struct WorkingRow: Equatable {
+        let step: Int64
+        let time: String
+    }
+
+    private struct IdleRow: Equatable {
+        let step: Int64
+        let count: Int64
+        let modified: String
+    }
+
+    private enum QueryOutcome<Row> {
+        case row(Row)
+        case missing
+        case schemaUnavailable
+        case transientError
+    }
+
+    private struct SummaryKey: Hashable {
+        let root: String
+        let conversationID: String
+    }
+
+    private struct VersionedRow<Row> {
+        let handleToken: UUID
+        let dataVersion: Int64
+        let row: Row?
+    }
+
+    private struct TranscriptCacheEntry {
+        let stamp: FileStamp
+        let step: Int64
+        let tail: Int64?
+    }
+
+    final private class SummaryDatabaseHandle {
+        let token = UUID()
+        let device: dev_t
+        let inode: ino_t
+        private var db: OpaquePointer?
+        private var dataVersionStatement: OpaquePointer?
+        private var workingStatement: OpaquePointer?
+        private var idleStatement: OpaquePointer?
+
+        init?(path: String, device: dev_t, inode: ino_t) {
+            var connection: OpaquePointer?
+            guard sqlite3_open_v2(path, &connection, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let connection else {
+                if let connection {
+                    sqlite3_close(connection)
+                }
+                return nil
+            }
+            sqlite3_busy_timeout(connection, 50)
+            guard sqlite3_exec(connection, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else {
+                sqlite3_close(connection)
+                return nil
+            }
+            var versionStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(connection, "PRAGMA data_version", -1, &versionStmt, nil) == SQLITE_OK, let versionStmt else {
+                sqlite3_close(connection)
+                return nil
+            }
+            self.device = device
+            self.inode = inode
+            self.db = connection
+            self.dataVersionStatement = versionStmt
+        }
+
+        deinit {
+            if let workingStatement {
+                sqlite3_finalize(workingStatement)
+            }
+            if let idleStatement {
+                sqlite3_finalize(idleStatement)
+            }
+            if let dataVersionStatement {
+                sqlite3_finalize(dataVersionStatement)
+            }
             if let db {
                 sqlite3_close(db)
             }
+        }
+
+        func dataVersion() -> Int64? {
+            guard let statement = dataVersionStatement else { return nil }
+            sqlite3_reset(statement)
+            defer { sqlite3_reset(statement) }
+            guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+            return sqlite3_column_int64(statement, 0)
+        }
+
+        func queryWorking(conversationID id: String) -> QueryOutcome<WorkingRow> {
+            guard let statement = preparedWorkingStatement() else {
+                return .schemaUnavailable
+            }
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+            defer {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+            }
+            return id.withCString { pointer in
+                guard sqlite3_bind_text(statement, 1, pointer, -1, nil) == SQLITE_OK else {
+                    return .transientError
+                }
+                let rc = sqlite3_step(statement)
+                if rc == SQLITE_ROW {
+                    guard let timePtr = sqlite3_column_text(statement, 1) else {
+                        return .missing
+                    }
+                    return .row(WorkingRow(
+                        step: sqlite3_column_int64(statement, 0),
+                        time: String(cString: timePtr)
+                    ))
+                }
+                return rc == SQLITE_DONE ? .missing : .transientError
+            }
+        }
+
+        func queryIdle(conversationID id: String) -> QueryOutcome<IdleRow> {
+            guard let statement = preparedIdleStatement() else {
+                return .schemaUnavailable
+            }
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+            defer {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+            }
+            return id.withCString { pointer in
+                guard sqlite3_bind_text(statement, 1, pointer, -1, nil) == SQLITE_OK else {
+                    return .transientError
+                }
+                let rc = sqlite3_step(statement)
+                if rc == SQLITE_ROW {
+                    guard let modifiedPtr = sqlite3_column_text(statement, 2) else {
+                        return .missing
+                    }
+                    return .row(IdleRow(
+                        step: sqlite3_column_int64(statement, 0),
+                        count: sqlite3_column_int64(statement, 1),
+                        modified: String(cString: modifiedPtr)
+                    ))
+                }
+                return rc == SQLITE_DONE ? .missing : .transientError
+            }
+        }
+
+        private func preparedWorkingStatement() -> OpaquePointer? {
+            if let workingStatement {
+                return workingStatement
+            }
+            guard let db else { return nil }
+            var statement: OpaquePointer?
+            let sql = "SELECT last_user_input_step_index,last_user_input_time FROM conversation_summaries WHERE conversation_id=? AND status='CASCADE_RUN_STATUS_RUNNING' AND last_user_input_step_index>=0"
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                return nil
+            }
+            workingStatement = statement
+            return statement
+        }
+
+        private func preparedIdleStatement() -> OpaquePointer? {
+            if let idleStatement {
+                return idleStatement
+            }
+            guard let db else { return nil }
+            var statement: OpaquePointer?
+            let sql = "SELECT last_user_input_step_index,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=? AND status='CASCADE_RUN_STATUS_IDLE' AND not_fully_idle=0 AND last_user_input_step_index>=0"
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                return nil
+            }
+            idleStatement = statement
+            return statement
+        }
+    }
+
+    private static let maxCachedEntries = 128
+
+    private var handles: [String: SummaryDatabaseHandle] = [:]
+    private var workingCache: [SummaryKey: VersionedRow<WorkingRow>] = [:]
+    private var idleCache: [SummaryKey: VersionedRow<IdleRow>] = [:]
+    private var transcriptCache: [String: TranscriptCacheEntry] = [:]
+    private var metricsValue = Metrics()
+
+    func metrics() -> Metrics {
+        metricsValue
+    }
+
+    func workingRevision(root: String, conversationID id: String) throws -> String? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        guard let row = workingRow(root: root, conversationID: id) else { return nil }
+        let path = URL(fileURLWithPath: root).appendingPathComponent("antigravity-cli/brain/\(id)/.system_generated/logs/transcript.jsonl")
+        guard try explicitInputTail(path: path, step: row.step) != nil else { return nil }
+        return "\(row.step):\(row.time)"
+    }
+
+    func idleRevision(root: String, conversationID id: String) throws -> String? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        guard let row = idleRow(root: root, conversationID: id) else { return nil }
+        let cli = URL(fileURLWithPath: root).appendingPathComponent("antigravity-cli")
+        let file = cli.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
+        guard let tail = try explicitInputTail(path: file, step: row.step) else { return nil }
+        if row.count != tail + 1 {
+            // Native ERROR rows can be committed without appearing in JSONL.
+            guard
+                row.count == tail + 2,
+                committedError(file: cli.appendingPathComponent("conversations/\(id).db"), step: row.count - 1)
+            else { return nil }
+        }
+        return "\(row.step):\(row.count):\(row.modified)"
+    }
+
+    private func summaryHandle(root: String) -> (handle: SummaryDatabaseHandle, dataVersion: Int64)? {
+        let dbPath = URL(fileURLWithPath: root).appendingPathComponent("antigravity-cli/conversation_summaries.db").path
+        guard let databaseStamp = FileStamp.read(path: dbPath) else {
+            invalidateRoot(root)
             return nil
         }
-        defer { sqlite3_close(db) }
-        guard sqlite3_exec(db, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else { return nil }
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT last_user_input_step_index,last_user_input_time FROM conversation_summaries WHERE conversation_id=? AND status='CASCADE_RUN_STATUS_RUNNING' AND last_user_input_step_index>=0", -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
-        return try id.withCString { pointer in
-            defer { sqlite3_finalize(statement) }
-            guard sqlite3_bind_text(statement, 1, pointer, -1, nil) == SQLITE_OK, sqlite3_step(statement) == SQLITE_ROW else { return nil }
-            guard let time = sqlite3_column_text(statement, 1) else { return nil }
-            let step = sqlite3_column_int64(statement, 0)
-            let path = URL(fileURLWithPath: root).appendingPathComponent("antigravity-cli/brain/\(id)/.system_generated/logs/transcript.jsonl")
-            guard try AntigravityNativeStateClient.hasExplicitInput(path, step: step) else { return nil }
-            return "\(step):\(String(cString: time))"
+
+        let handle: SummaryDatabaseHandle
+        if let existing = handles[root], existing.device == databaseStamp.device, existing.inode == databaseStamp.inode {
+            handle = existing
+        } else {
+            invalidateRoot(root)
+            metricsValue.databaseOpens += 1
+            guard let opened = SummaryDatabaseHandle(path: dbPath, device: databaseStamp.device, inode: databaseStamp.inode) else {
+                return nil
+            }
+            handles[root] = opened
+            handle = opened
         }
-    }, idleRevision: { root, id in
-        try settledIdleRevision(root: root, conversationID: id)
-    })
+
+        // Read `PRAGMA data_version` before executing SELECT. Caching the query
+        // result under this pre-read version guarantees that any concurrent WAL
+        // commit advances the next poll's version and self-heals immediately.
+        guard let version = handle.dataVersion() else {
+            invalidateRoot(root)
+            return nil
+        }
+        return (handle, version)
+    }
+
+    private func invalidateRoot(_ root: String) {
+        handles.removeValue(forKey: root)
+        workingCache = workingCache.filter { $0.key.root != root }
+        idleCache = idleCache.filter { $0.key.root != root }
+    }
+
+    private func workingRow(root: String, conversationID id: String) -> WorkingRow? {
+        guard let (handle, version) = summaryHandle(root: root) else { return nil }
+        let key = SummaryKey(root: root, conversationID: id)
+        if let cached = workingCache[key], cached.handleToken == handle.token, cached.dataVersion == version {
+            return cached.row
+        }
+        metricsValue.summaryQueries += 1
+        switch handle.queryWorking(conversationID: id) {
+        case let .row(row):
+            if workingCache.count >= Self.maxCachedEntries {
+                workingCache.removeAll(keepingCapacity: true)
+            }
+            workingCache[key] = VersionedRow(handleToken: handle.token, dataVersion: version, row: row)
+            return row
+        case .missing:
+            if workingCache.count >= Self.maxCachedEntries {
+                workingCache.removeAll(keepingCapacity: true)
+            }
+            workingCache[key] = VersionedRow(handleToken: handle.token, dataVersion: version, row: nil)
+            return nil
+        case .schemaUnavailable:
+            return nil
+        case .transientError:
+            invalidateRoot(root)
+            return nil
+        }
+    }
+
+    private func idleRow(root: String, conversationID id: String) -> IdleRow? {
+        guard let (handle, version) = summaryHandle(root: root) else { return nil }
+        let key = SummaryKey(root: root, conversationID: id)
+        if let cached = idleCache[key], cached.handleToken == handle.token, cached.dataVersion == version {
+            return cached.row
+        }
+        metricsValue.summaryQueries += 1
+        switch handle.queryIdle(conversationID: id) {
+        case let .row(row):
+            if idleCache.count >= Self.maxCachedEntries {
+                idleCache.removeAll(keepingCapacity: true)
+            }
+            idleCache[key] = VersionedRow(handleToken: handle.token, dataVersion: version, row: row)
+            return row
+        case .missing:
+            if idleCache.count >= Self.maxCachedEntries {
+                idleCache.removeAll(keepingCapacity: true)
+            }
+            idleCache[key] = VersionedRow(handleToken: handle.token, dataVersion: version, row: nil)
+            return nil
+        case .schemaUnavailable:
+            return nil
+        case .transientError:
+            invalidateRoot(root)
+            return nil
+        }
+    }
+
+    private func explicitInputTail(path: URL, step: Int64) throws -> Int64? {
+        let key = path.path
+        guard let stamp = FileStamp.read(path: key) else {
+            transcriptCache.removeValue(forKey: key)
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        if let cached = transcriptCache[key], cached.stamp == stamp, cached.step == step {
+            return cached.tail
+        }
+        metricsValue.transcriptReads += 1
+        let tail = try AntigravityNativeStateClient.explicitInputTail(path, step: step)
+        if transcriptCache.count >= Self.maxCachedEntries {
+            transcriptCache.removeAll(keepingCapacity: true)
+        }
+        transcriptCache[key] = TranscriptCacheEntry(stamp: stamp, step: step, tail: tail)
+        return tail
+    }
+
+    private func committedError(file: URL, step: Int64) -> Bool {
+        // Always re-verify the per-conversation DB on the rare missing-tail path
+        // so in-place rewinds that reuse a step index cannot report stale Idle.
+        guard FileStamp.read(path: file.path) != nil else {
+            return false
+        }
+        metricsValue.committedErrorChecks += 1
+        return AntigravityNativeStateClient.committedError(file, step: step) == true
+    }
 }
 
 extension AntigravityNativeStateClient {
@@ -46,7 +402,7 @@ extension AntigravityNativeStateClient {
         try explicitInputTail(path, step: step) != nil
     }
 
-    private static func explicitInputTail(_ path: URL, step: Int64) throws -> Int64? {
+    fileprivate static func explicitInputTail(_ path: URL, step: Int64) throws -> Int64? {
         let source = try FileHandle(forReadingFrom: path)
         defer { try? source.close() }
         let end = try source.seekToEnd()
@@ -66,52 +422,26 @@ extension AntigravityNativeStateClient {
         return nil
     }
 
-    private static func settledIdleRevision(root: String, conversationID id: String) throws -> String? {
-        guard UUID(uuidString: id) != nil else { return nil }
-        let cli = URL(fileURLWithPath: root).appendingPathComponent("antigravity-cli")
+    fileprivate static func committedError(_ file: URL, step: Int64) -> Bool? {
         var db: OpaquePointer?
-        guard sqlite3_open_v2(cli.appendingPathComponent("conversation_summaries.db").path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
+        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
             if let db {
                 sqlite3_close(db)
             }
             return nil
         }
         defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 50)
         guard sqlite3_exec(db, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else { return nil }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT last_user_input_step_index,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=? AND status='CASCADE_RUN_STATUS_IDLE' AND not_fully_idle=0 AND last_user_input_step_index>=0", -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
+        guard sqlite3_prepare_v2(db, "SELECT step_type,status FROM steps WHERE idx=?", -1, &statement, nil) == SQLITE_OK, let statement else { return nil }
         defer { sqlite3_finalize(statement) }
-        return try id.withCString { pointer in
-            guard
-                sqlite3_bind_text(statement, 1, pointer, -1, nil) == SQLITE_OK, sqlite3_step(statement) == SQLITE_ROW,
-                let modified = sqlite3_column_text(statement, 2) else { return nil }
-            let step = sqlite3_column_int64(statement, 0), count = sqlite3_column_int64(statement, 1)
-            let revision = String(cString: modified)
-            let file = cli.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
-            guard let tail = try explicitInputTail(file, step: step) else { return nil }
-            if count != tail + 1 {
-                // Native ERROR rows can be committed without appearing in JSONL.
-                guard count == tail + 2, committedError(cli.appendingPathComponent("conversations/\(id).db"), step: count - 1) else { return nil }
-            }
-            return "\(step):\(count):\(revision)"
+        guard sqlite3_bind_int64(statement, 1, step) == SQLITE_OK else { return nil }
+        let rc = sqlite3_step(statement)
+        if rc == SQLITE_ROW {
+            return sqlite3_column_int(statement, 0) == 17 && sqlite3_column_int(statement, 1) == 3
         }
-    }
-
-    private static func committedError(_ file: URL, step: Int64) -> Bool {
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK, let db else {
-            if let db {
-                sqlite3_close(db)
-            }
-            return false
-        }
-        defer { sqlite3_close(db) }
-        guard sqlite3_exec(db, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else { return false }
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT step_type,status FROM steps WHERE idx=?", -1, &statement, nil) == SQLITE_OK, let statement else { return false }
-        defer { sqlite3_finalize(statement) }
-        return sqlite3_bind_int64(statement, 1, step) == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW
-            && sqlite3_column_int(statement, 0) == 17 && sqlite3_column_int(statement, 1) == 3
+        return rc == SQLITE_DONE ? false : nil
     }
 }
 

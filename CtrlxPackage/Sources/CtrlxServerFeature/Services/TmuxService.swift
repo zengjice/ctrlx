@@ -3014,24 +3014,33 @@ final public class TmuxService {
     }
 
     /// Selects (focuses) a tmux pane
-    /// - Parameter target: The pane target to select (e.g., "%5")
-    public func selectPane(_ target: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+    /// - Parameters:
+    ///   - target: The pane target to select (e.g., "%5")
+    ///   - expectedWorkspacePane: Optional workspace identity guard
+    ///   - refresh: Whether to synchronously refresh the cached pane list after selection
+    public nonisolated func selectPane(
+        _ target: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        refresh: Bool = true
+    ) async throws {
         _ = try await runWorkspaceCommand([[
             "select-pane",
             "-t", target,
         ]], target: target, identity: expectedWorkspacePane)
 
-        // Sync the local cache so `pane_active` reflects the change before the
-        // 5-second polling timer next fires. Without this, switching sessions
-        // and returning to a multi-pane window can render with the previous
-        // `activePane`, which echoes a stale `select-pane` back through the
-        // auto-focus path.
-        await refreshPanes()
+        if refresh {
+            // Sync the local cache so `pane_active` reflects the change before the
+            // 5-second polling timer next fires. Without this, switching sessions
+            // and returning to a multi-pane window can render with the previous
+            // `activePane`, which echoes a stale `select-pane` back through the
+            // auto-focus path.
+            await refreshPanes()
+        }
     }
 
     /// Selects (switches to) a tmux window
     /// - Parameter target: The window target to select (e.g., "session:0")
-    public func selectWindow(_ target: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
+    public nonisolated func selectWindow(_ target: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
         _ = try await runWorkspaceCommand([[
             "select-window",
             "-t", target,

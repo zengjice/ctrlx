@@ -5,7 +5,13 @@ import Foundation
 extension AppCoordinator {
     func handleRoomNotes(_ request: ManageRoomNotes, senderID: String) async throws -> RoomNotesReply {
         let room = try resourceRooms.resolve(request.roomID)
-        let reply = try await agentNotes.handleRequest(request, senderID: senderID)
+        let reply = try await agentNotes.handleRequest(
+            request,
+            senderID: senderID,
+            isAvailable: { [weak self] in
+                (try? self?.resourceRooms.resolve(request.roomID)) != nil
+            }
+        )
         if Self.isRoomNoteUserMutation(request.operation) {
             recordRoomUserInteraction(sessionName: room.name, sessionID: room.id)
         }
@@ -38,7 +44,9 @@ extension AppCoordinator {
 
     func roomNotesAccess(for scope: RoomNoteScope) -> RoomNotesAccess {
         guard let hostID = scope.hostID else {
-            let local = agentNotes.access(for: scope)
+            let local = agentNotes.access(for: scope, isAvailable: { [weak self] in
+                !(self?.resourceRooms.isClosing(scope.roomID) ?? false)
+            })
             let recordIfMutation: @MainActor (ManageRoomNotes.Operation) -> Void = { [weak self] operation in
                 guard let self, Self.isRoomNoteUserMutation(operation) else { return }
                 let name = self.resourceRooms.sessions.first(where: { $0.id == scope.roomID })?.name
@@ -82,13 +90,10 @@ extension AppCoordinator {
         let load: (ManageRoomNotes.Operation) async throws -> RoomNotesAccess.LoadedCatalog = { [weak self] operation in
             let access = try remote()
             if case .list = operation, let self {
-                if let issue = self.agentNotes.issue {
-                    throw AgentNotesStore.NoteError(issue)
-                }
-                let legacy = self.agentNotes.notes(for: scope)
+                let legacy = try await self.agentNotes.legacyNotesReadyForImport(for: scope)
                 if !legacy.isEmpty {
                     let loaded = try await access.load(.importLegacy(legacy))
-                    try self.agentNotes.removeImported(legacy, for: scope)
+                    try await self.agentNotes.removeImportedAsync(legacy, for: scope)
                     return loaded
                 }
             }
@@ -100,13 +105,10 @@ extension AppCoordinator {
             }
             let access = client.roomNotesAccess(roomID: scope.roomID)
             if case .list = operation {
-                if let issue = self.agentNotes.issue {
-                    throw AgentNotesStore.NoteError(issue)
-                }
-                let legacy = self.agentNotes.notes(for: scope)
+                let legacy = try await self.agentNotes.legacyNotesReadyForImport(for: scope)
                 if !legacy.isEmpty {
                     let loaded = try await access.update(.importLegacy(legacy), known)
-                    try self.agentNotes.removeImported(legacy, for: scope)
+                    try await self.agentNotes.removeImportedAsync(legacy, for: scope)
                     return loaded
                 }
             }

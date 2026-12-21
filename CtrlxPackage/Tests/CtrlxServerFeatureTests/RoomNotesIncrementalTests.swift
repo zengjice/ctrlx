@@ -31,6 +31,7 @@ struct RoomNotesIncrementalTests {
     func patchConcurrency() throws {
         try withDependencies {
             $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
             $0.date.now = .distantPast
         } operation: {
             let host = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID()), id = UUID()

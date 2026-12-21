@@ -26,22 +26,41 @@ struct RemoteTerminalViewCacheTests {
         coordinator.stop()
     }
 
-    @Test("Only the two most recently detached terminals remain cached")
+    @Test("Default cache retains up to eight recently detached terminals and evicts the oldest")
     func capacity() {
         let cache = RemoteTerminalViewCache()
-        let values = (0..<3).map { _ in RemoteTerminalNSView.Coordinator() }
+        let values = (0..<9).map { _ in RemoteTerminalNSView.Coordinator() }
         for (index, value) in values.enumerated() {
             value.terminalView.onInput = { _ in }
             let key = key(cache, pane: "%\(index)")
             cache.claim(value, for: key)
             cache.release(value, for: key, reusable: true)
         }
-        #expect(cache.count == 2)
+        #expect(cache.count == 8)
         #expect(values[0].terminalView.onInput == nil)
-        #expect(values[1].terminalView.onInput != nil)
+        for index in 1..<9 {
+            #expect(values[index].terminalView.onInput != nil)
+        }
         cache.removeAll()
-        #expect(values[1].terminalView.onInput == nil)
-        #expect(values[2].terminalView.onInput == nil)
+        for index in 1..<9 {
+            #expect(values[index].terminalView.onInput == nil)
+        }
+
+        // Explicit small capacities still enforce LRU eviction strictly.
+        let small = RemoteTerminalViewCache(capacity: 2)
+        let smallValues = (0..<3).map { _ in RemoteTerminalNSView.Coordinator() }
+        for (index, value) in smallValues.enumerated() {
+            value.terminalView.onInput = { _ in }
+            let key = key(small, pane: "%\(index)")
+            small.claim(value, for: key)
+            small.release(value, for: key, reusable: true)
+        }
+        #expect(small.count == 2)
+        #expect(smallValues[0].terminalView.onInput == nil)
+        #expect(smallValues[1].terminalView.onInput != nil)
+        small.removeAll()
+        #expect(smallValues[1].terminalView.onInput == nil)
+        #expect(smallValues[2].terminalView.onInput == nil)
     }
 
     @Test("A predecessor cannot retain its terminal after a new presentation claims the same route")

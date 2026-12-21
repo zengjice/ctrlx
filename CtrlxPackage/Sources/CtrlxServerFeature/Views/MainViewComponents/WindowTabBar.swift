@@ -119,28 +119,24 @@ struct WindowTabBar: View {
         sessionTabs.localTabPanes(sessionName: session.sessionName, windows: session.windows, paneStates: windowManager.paneStates)
     }
 
-    private var effectiveTabOrder: [TabDragPayload] {
+    private func computeEffectiveTabOrder(panes: [PaneState]) -> [TabDragPayload] {
         sessionTabs.localPresentedTabOrder(
-            windows: session.windows, panes: groupPanes, layout: workbenchContext?.sharedTabLayout?.snapshot
+            windows: session.windows, panes: panes, layout: workbenchContext?.sharedTabLayout?.snapshot
         )
     }
 
-    /// Effective order restricted to entries visible on the left section in
-    /// split mode (everything that hasn't been dragged into the right pane).
-    private var leftSectionOrder: [TabDragPayload] {
-        effectiveTabOrder.filter { !isOnRight($0) }
-    }
-
-    /// Effective order restricted to entries visible on the right section in
-    /// split mode (anything flipped to the right side — windows, the file
-    /// explorer, file tabs, or browser tabs).
-    private var rightSectionOrder: [TabDragPayload] {
-        effectiveTabOrder.filter { isOnRight($0) }
+    private var effectiveTabOrder: [TabDragPayload] {
+        computeEffectiveTabOrder(panes: groupPanes)
     }
 
     var body: some View {
+        let panes = groupPanes
+        let tabOrder = computeEffectiveTabOrder(panes: panes)
+        let paneOrder = RoomFileTabsState.paneOrder(for: tabOrder, panes: panes)
         Group {
             if isSplit {
+                let leftOrder = tabOrder.filter { !isOnRight($0) }
+                let rightOrder = tabOrder.filter { isOnRight($0) }
                 // Use `spacing:` for the visual gap so the row's height is
                 // driven by the `ScrollView(.horizontal)` siblings' intrinsic
                 // (content-based) vertical size instead of being inflated by
@@ -148,9 +144,9 @@ struct WindowTabBar: View {
                 // the HStack reports that intrinsic height upward so the
                 // VStack parent still gives the detail area the remainder.
                 HStack(spacing: SplitLayout.dividerWidth) {
-                    leftSection
+                    leftSection(order: leftOrder, sessionOrder: tabOrder, panes: panes, paneOrder: paneOrder)
                         .frame(width: max(0, splitRowWidth * splitRatio - SplitLayout.dividerWidth / 2))
-                    rightSection
+                    rightSection(order: rightOrder, sessionOrder: tabOrder, panes: panes, paneOrder: paneOrder)
                         .frame(maxWidth: .infinity)
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -164,7 +160,7 @@ struct WindowTabBar: View {
                     tabBarDivider
                 }
             } else {
-                singleSection
+                singleSection(order: tabOrder, panes: panes, paneOrder: paneOrder)
                     .background(settings.theme.chromeBackgroundColor)
                     .overlay(alignment: .bottom) {
                         tabBarDivider
@@ -179,7 +175,7 @@ struct WindowTabBar: View {
         // pruned entries survive view rebuilds and session switches. The
         // computed value is idempotent (`reconcile(reconcile(x)) == reconcile(x)`)
         // so this can't loop.
-        .onChange(of: effectiveTabOrder, initial: true) { _, order in
+        .onChange(of: tabOrder, initial: true) { _, order in
             sessionTabs.reconcileLocalTabGroups(visible: order)
             sessionTabs.recordVisibleTabOrder(order)
         }
@@ -195,12 +191,12 @@ struct WindowTabBar: View {
         }
     }
 
-    private var singleSection: some View {
+    private func singleSection(order: [TabDragPayload], panes: [PaneState], paneOrder: [String]) -> some View {
         HStack(spacing: 0) {
             newWindowButton.padding(.leading, 8)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
-                    tabStrip(order: effectiveTabOrder, section: .single)
+                    tabStrip(order: order, sessionOrder: order, panes: panes, paneOrder: paneOrder, section: .single)
                 }
                 .padding(.trailing, 8)
                 // Keep the trailing drop zone from stretching the tab row vertically.
@@ -213,12 +209,17 @@ struct WindowTabBar: View {
 
     /// Left section of the split-aware tab strip: the "+" button plus every
     /// entry in the unified order that hasn't been sent to the right pane.
-    private var leftSection: some View {
+    private func leftSection(
+        order: [TabDragPayload],
+        sessionOrder: [TabDragPayload],
+        panes: [PaneState],
+        paneOrder: [String]
+    ) -> some View {
         HStack(spacing: 0) {
             newWindowButton.padding(.leading, 8)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
-                    tabStrip(order: leftSectionOrder, section: .left)
+                    tabStrip(order: order, sessionOrder: sessionOrder, panes: panes, paneOrder: paneOrder, section: .left)
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -229,10 +230,15 @@ struct WindowTabBar: View {
 
     /// Right section of the split-aware tab strip: file / browser tabs that
     /// have been flipped to the right pane, in their unified-order position.
-    private var rightSection: some View {
+    private func rightSection(
+        order: [TabDragPayload],
+        sessionOrder: [TabDragPayload],
+        panes: [PaneState],
+        paneOrder: [String]
+    ) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 0) {
-                tabStrip(order: rightSectionOrder, section: .right)
+                tabStrip(order: order, sessionOrder: sessionOrder, panes: panes, paneOrder: paneOrder, section: .right)
             }
             .padding(.trailing, 8)
             .fixedSize(horizontal: false, vertical: true)
@@ -251,13 +257,19 @@ struct WindowTabBar: View {
         }
     }
 
-    private func tabStrip(order: [TabDragPayload], section: TabSection) -> some View {
+    private func tabStrip(
+        order: [TabDragPayload],
+        sessionOrder: [TabDragPayload],
+        panes: [PaneState],
+        paneOrder: [String],
+        section: TabSection
+    ) -> some View {
         let rightSide = section == .right
         let leftSelection: TabDragPayload? = sessionTabs.selectedFileTabId.map(TabDragPayload.file)
             ?? selectedBrowserTabId.map(TabDragPayload.browser) ?? (isGitBrowserSelected ? .git : nil) ?? (!isAnyFileViewActive ? selectedWindow.map { .window($0.stableId) } : nil)
         return PaneLinkedTabStrip(
-            order: order, sessionOrder: effectiveTabOrder, tabs: sessionTabs, panes: groupPanes,
-            paneOrder: RoomFileTabsState.paneOrder(for: effectiveTabOrder, panes: groupPanes), selection: rightSide ? selectedRight : leftSelection,
+            order: order, sessionOrder: sessionOrder, tabs: sessionTabs, panes: panes,
+            paneOrder: paneOrder, selection: rightSide ? selectedRight : leftSelection,
             rightSide: rightSide, title: tabTitle, onSelect: selectTab, onDrop: handleDrop,
             onEndDrop: { handleEndDrop(payloads: $0, section: section, placement: $1) },
             onUngroup: ungroup, onGroupMoved: { $0.forEach(onMoveTab) }, trailingDropID: "tab-trailing-drop-\(section.rawValue)"

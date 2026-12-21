@@ -285,13 +285,23 @@
             paneId: String,
             sessionName: String,
             keys: [TmuxKey],
-            onFirstCommandWritten: (@Sendable () -> Void)? = nil
+            onFirstCommandWritten: (@Sendable () -> Void)? = nil,
+            expectedWorkspacePane: WorkspacePaneIdentity? = nil
         ) async throws -> Bool {
             guard let commands = TmuxControlInputEncoder.commands(paneId: paneId, keys: keys) else {
                 return false
             }
+            let guardedCommands = try guardInputCommands(
+                commands,
+                paneId: paneId,
+                expectedWorkspacePane: expectedWorkspacePane
+            )
             return try await sendInputCommandsIfConnected(
-                commands, paneID: paneId, sessionName: sessionName, onFirstCommandWritten: onFirstCommandWritten
+                guardedCommands,
+                paneID: paneId,
+                sessionName: sessionName,
+                onFirstCommandWritten: onFirstCommandWritten,
+                checksWorkspaceIdentity: expectedWorkspacePane != nil
             )
         }
 
@@ -308,24 +318,32 @@
             guard let commands = TmuxControlInputEncoder.commands(paneId: paneId, rawBytes: data) else {
                 return false
             }
-            let guardedCommands: [String]
-            if let expectedWorkspacePane {
-                guardedCommands = try commands.map { command in
-                    // The raw-byte encoder emits only a numeric pane target
-                    // and hexadecimal bytes, so these tokens need no parsing.
-                    try WorkspaceTerminalInputGuard.arguments(
-                        target: paneId, identity: expectedWorkspacePane,
-                        commands: [command.split(separator: " ").map(String.init)]
-                    ).map(\.posixSingleQuoted).joined(separator: " ")
-                }
-            } else {
-                guardedCommands = commands
-            }
+            let guardedCommands = try guardInputCommands(
+                commands,
+                paneId: paneId,
+                expectedWorkspacePane: expectedWorkspacePane
+            )
             return try await sendInputCommandsIfConnected(
                 guardedCommands, paneID: paneId, sessionName: sessionName, onFirstCommandWritten: onFirstCommandWritten,
                 editsInput: AgentWorkflowInputGate.editsInput(data),
                 checksWorkspaceIdentity: expectedWorkspacePane != nil
             )
+        }
+
+        private func guardInputCommands(
+            _ commands: [String],
+            paneId: String,
+            expectedWorkspacePane: WorkspacePaneIdentity?
+        ) throws -> [String] {
+            guard let expectedWorkspacePane else { return commands }
+            return try commands.map { command in
+                // Both control-mode encoders emit only a numeric pane target,
+                // hexadecimal bytes, or fixed ASCII key names, so tokens need no quoting parse.
+                try WorkspaceTerminalInputGuard.arguments(
+                    target: paneId, identity: expectedWorkspacePane,
+                    commands: [command.split(separator: " ").map(String.init)]
+                ).map(\.posixSingleQuoted).joined(separator: " ")
+            }
         }
 
         private func sendInputCommandsIfConnected(

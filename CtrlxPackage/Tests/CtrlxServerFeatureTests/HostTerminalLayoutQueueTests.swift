@@ -165,6 +165,115 @@
             }
         }
 
+        @Test("Remote tab and pane selection runs off the UI queue and uses selection projection unless coalesced with Fit")
+        func selectionRunsOffMainActorAndCoalesces() async throws {
+            let layoutRefresh = HeldFitRefresh()
+            let selectionRefresh = HeldFitRefresh()
+            let inputs = InputCount()
+            try await withDependencies {
+                $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                    if arguments.contains("select-pane") || arguments.contains("select-window") {
+                        return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                    }
+                    if arguments.contains("#{window_id}\t#{window_layout}") {
+                        return ProcessResult(exitCode: 0, stdout: Data("@1\t80x24,0,0,1\n".utf8), stderr: Data())
+                    }
+                    if arguments.contains("list-panes") {
+                        return ProcessResult(exitCode: 0, stdout: Data("1:1\t%1\t100\t30\n".utf8), stderr: Data())
+                    }
+                    throw CocoaError(.fileReadUnknown)
+                }
+            } operation: {
+                let app = try await Application.make(.testing)
+                let relay = RelayStreamTestPeer(supportsTransport: true, acknowledgementDelay: .zero)
+                let (incoming, continuation) = AsyncStream<(WebSocket, Data)>.makeStream()
+                app.webSocket("api", "ws") { _, socket in
+                    socket.onBinary { socket, buffer in continuation.yield((socket, Data(buffer.readableBytesView))) }
+                }
+                let receiver = Task {
+                    for await (socket, data) in incoming {
+                        do { try await relay.receive(data, from: socket) }
+                        catch { Issue.record(error) }
+                    }
+                }
+                defer {
+                    layoutRefresh.releaseAll()
+                    selectionRefresh.releaseAll()
+                    continuation.finish()
+                    receiver.cancel()
+                    relay.cancelAcknowledgements()
+                }
+                let crypto = E2EEService(keyPair: .generateNew())
+                let host = ConnectedViewer(pairedViewer: .init(
+                    id: "selection-queue-pair", deviceName: "Viewer",
+                    partnerPublicKey: relay.crypto.publicKey.base64EncodedString(), partnerPublicKeyId: relay.crypto.keyId
+                ), e2eeService: crypto)
+                let tmux = TmuxService(tmuxPath: "/must/not/run")
+                let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+                let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+                let connections = HostTerminalConnections()
+                let streams = TerminalStreamService(streamSender: connections, paneStreamManager: panes)
+                let executor = TmuxCommandExecutor(tmuxService: tmux) { _, _, _ in
+                    await inputs.increment()
+                    return true
+                }
+                host.configureTerminalRuntime(streams, executor: executor, connections: connections)
+                host.onTerminalLayoutChanged = { await layoutRefresh.run() }
+                host.onTerminalSelectionChanged = { await selectionRefresh.run() }
+                host.onCommand = { command in
+                    Issue.record("Selection must not enter UI onCommand: \(command.command.diagnosticDescription)")
+                    return .failure(for: command.id, error: "Unexpected UI command")
+                }
+                do {
+                    try await app.asyncBoot()
+                    try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                    let port = try #require(app.http.server.shared.localAddress?.port)
+                    try await host.connect(
+                        serverURL: #require(URL(string: "ws://127.0.0.1:\(port)")), deviceId: "host", deviceName: "Host", username: "fixture",
+                        publicKey: crypto.publicKey.base64EncodedString(), publicKeyId: crypto.keyId
+                    )
+                    try await wait { host.isViewerConnected }
+
+                    let selectWindow = CommandMessage(paneId: "@1", command: .selectTmuxWindow)
+                    let selectPane = CommandMessage(paneId: "%1", command: .selectTmuxPane)
+                    try await relay.sendCommand(selectWindow)
+                    try await relay.sendCommand(selectPane)
+                    try await relay.sendCommand(.init(paneId: "%1", command: .sendRawInput(.init(data: Data("ok".utf8)))))
+                    try await wait {
+                        let count = await inputs.value
+                        return hasResponse(selectWindow.id, relay: relay)
+                            && hasResponse(selectPane.id, relay: relay)
+                            && count == 1
+                            && selectionRefresh.started == 1
+                    }
+                    #expect(layoutRefresh.started == 0)
+
+                    // A Fit followed by another selection while a refresh is held must
+                    // preserve broadcast = true for the coalesced follow-up refresh.
+                    let fitCommand = fit()
+                    let trailingSelect = CommandMessage(paneId: "@2", command: .selectTmuxWindow)
+                    try await relay.sendCommand(fitCommand)
+                    try await relay.sendCommand(trailingSelect)
+                    try await wait { hasResponse(fitCommand.id, relay: relay) && hasResponse(trailingSelect.id, relay: relay) }
+
+                    selectionRefresh.releaseAll()
+                    try await wait { layoutRefresh.started == 1 }
+                    layoutRefresh.releaseAll()
+                    try await wait { layoutRefresh.finished == 1 && selectionRefresh.finished == 1 }
+                } catch {
+                    await host.disconnect()
+                    layoutRefresh.releaseAll()
+                    selectionRefresh.releaseAll()
+                    await app.server.shutdown()
+                    try await app.asyncShutdown()
+                    throw error
+                }
+                await host.disconnect()
+                await app.server.shutdown()
+                try await app.asyncShutdown()
+            }
+        }
+
         private func fit() -> CommandMessage {
             .init(paneId: "%1", command: .resizeTmuxPane(.init(width: 100, height: 30, userInitiated: true)))
         }
