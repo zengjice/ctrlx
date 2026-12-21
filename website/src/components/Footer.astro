@@ -1,23 +1,31 @@
 ---
 const links = [
   { href: "/docs/", label: "Docs" },
-  { href: "/pricing/", label: "Pricing" },
   { href: "/security/", label: "Security" },
+  { href: "/pricing/", label: "Pricing" },
   { href: "/docs/privacy", label: "Privacy" },
 ];
-const path = Astro.url.pathname;
 ---
 
 <footer class="footer">
   <div class="container footer-inner">
-    <span class="mono text-muted">CtrlX</span>
-    <div style="flex:1;"></div>
-    {
-      links
-        .filter((l) => l.href !== path)
-        .map((l) => <a href={l.href}>{l.label}</a>)
-    }
-    <a href="https://github.com/jicezeng/CtrlX">GitHub</a>
-    <span class="text-muted">AGPL-3.0 licensed</span>
+    <div class="footer-brand">
+      <span class="footer-name">CtrlX</span>
+      <span>GNU AGPL-3.0</span>
+    </div>
+
+    <nav class="footer-links" aria-label="Footer navigation">
+      {links.map((l) => <a href={l.href}>{l.label}</a>)}
+      <a
+        href="https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552"
+        target="_blank"
+        rel="noopener noreferrer"
+      >App Store</a>
+      <a
+        href="https://github.com/zengjice/ctrlx"
+        target="_blank"
+        rel="noopener noreferrer"
+      >GitHub</a>
+    </nav>
   </div>
 </footer>

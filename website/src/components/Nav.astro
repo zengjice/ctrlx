@@ -1,24 +1,43 @@
 ---
 const links = [
+  { href: "/#workbench", label: "Workbench" },
   { href: "/docs/", label: "Docs" },
-  { href: "/pricing/", label: "Pricing" },
   { href: "/security/", label: "Security" },
+  { href: "/pricing/", label: "Pricing" },
 ];
 const path = Astro.url.pathname;
 ---
 
-<nav class="nav container">
-  <a href="/" class="nav-brand">
-    <img src="/logo.png" alt="CtrlX" width="28" height="28" />
-    CtrlX
-  </a>
-  {
-    links.map((l) => (
-      <a href={l.href} aria-current={path === l.href ? "page" : undefined}>
-        {l.label}
-      </a>
-    ))
-  }
-  <a href="https://github.com/jicezeng/CtrlX">GitHub</a>
-  <a href="/#download" class="btn btn-primary">Download</a>
-</nav>
+<header class="site-header">
+  <div class="container nav">
+    <a href="/" class="nav-brand">
+      <img src="/media/app-icon.webp" alt="" width="28" height="28" decoding="async" />
+      <span>CtrlX</span>
+    </a>
+
+    <nav class="nav-links" aria-label="Primary navigation">
+      {
+        links.map((l) => (
+          <a
+            href={l.href}
+            aria-current={
+              l.href !== "/#workbench" &&
+              (path === l.href || (l.href === "/docs/" && path.startsWith("/docs/")))
+                ? "page"
+                : undefined
+            }
+          >
+            {l.label}
+          </a>
+        ))
+      }
+      <a
+        href="https://github.com/zengjice/ctrlx"
+        target="_blank"
+        rel="noopener noreferrer"
+      >GitHub</a>
+    </nav>
+
+    <a href="/#install" class="btn btn-primary btn-primary--nav">Install</a>
+  </div>
+</header>

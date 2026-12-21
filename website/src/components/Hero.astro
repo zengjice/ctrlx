@@ -1,6 +1,6 @@
 ---
 interface Props {
-  eyebrow: string;
+  eyebrow?: string;
   title: string;
   lede?: string;
   class?: string;
@@ -9,7 +9,6 @@ interface Props {
 }
 
 const {
-  eyebrow,
   title,
   lede,
   class: className,
@@ -19,19 +18,24 @@ const {
 ---
 
 <header class:list={["container", "page-hero", className]}>
-  <p class="eyebrow">{eyebrow}</p>
   <h1 style={titleMaxWidth ? `max-width:${titleMaxWidth}` : undefined}>
     {title}
   </h1>
   {
     lede && (
       <p
-        class="text-muted lede"
+        class="lede"
         style={ledeMaxWidth ? `max-width:${ledeMaxWidth}` : undefined}
       >
         {lede}
       </p>
     )
   }
-  <slot />
+  {
+    Astro.slots.has("default") && (
+      <div class="page-hero-actions">
+        <slot />
+      </div>
+    )
+  }
 </header>

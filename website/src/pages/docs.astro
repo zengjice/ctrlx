@@ -3,68 +3,84 @@ import Base from "../layouts/Base.astro";
 import Hero from "../components/Hero.astro";
 
 const steps = [
-  { n: "01", title: "Install the Mac app", body: "Download the DMG and drag CtrlX to Applications. It lives in your menu bar and needs tmux — if tmux is missing, the app walks you through installing it.", code: null },
-  { n: "02", title: "Connect your agents", body: "Open Settings → Agents. Claude Code and Codex CLI work out of the box; add opencode, pi, omp or any other agent by installing its sidecar plugin.", code: null },
-  { n: "03", title: "Pair your iPhone", body: "Install the iOS app, then enter the 6-character code shown on your Mac. Keys are exchanged directly between devices — this is the whole setup.", code: null },
-  { n: "04", title: "Start a self-hosted relay", body: "CtrlX does not ship a public relay yet. Start your own, then point both apps at its HTTPS domain in Settings → Remote Access.", code: "git clone https://github.com/jicezeng/CtrlX\ncd CtrlX\n./sbin/auto-env.sh\n./sbin/start_server.sh" },
+  {
+    n: "01",
+    title: "Install the Mac app",
+    body: "On an Apple Silicon Mac (macOS 26+), install tmux and run the official notarized Mac installer. CtrlX works completely standalone on a single Mac.",
+    code: "brew install tmux\ncurl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh | bash",
+  },
+  {
+    n: "02",
+    title: "Connect your agents",
+    body: "Open Settings > Agents. Codex, Claude Code, and Traex work with built-in cores; Antigravity, OpenCode, pi, and omp connect through bundled sidecar plugins.",
+    code: null,
+  },
+  {
+    n: "03",
+    title: "Pair your iPhone or iPad (optional)",
+    body: "Download CtrlX from the US App Store (iOS / iPadOS 18+) or build from source with Xcode, then enter the one-time code from your Mac. X25519 keys exchange directly between devices.",
+    code: null,
+  },
+  {
+    n: "04",
+    title: "Self-host your own Relay (optional)",
+    body: "Prefer your own infrastructure? Spin up the lightweight Swift Vapor relay with Docker Compose and point both apps at its domain in Settings > Relay.",
+    code: "git clone https://github.com/zengjice/ctrlx\ncd ctrlx\n./sbin/auto-env.sh && ./sbin/start_server.sh",
+  },
 ];
 
 const guides = [
   { href: "/docs/self-hosting/", title: "Self-hosting the relay", body: "Docker Compose, TLS via Caddy, and optional APNs push notifications on your own server." },
-  { href: "/docs/agent-plugins/", title: "Agent plugins", body: "How the Claude Code, Codex, opencode, pi and omp integrations hook session events." },
-  { href: "/security/", title: "Security model", body: "X25519 pairing, HKDF key derivation, and what the relay can and can't see." },
-  { href: "/docs/push-notifications/", title: "Push notifications", body: "When they fire, how badges aggregate, and delivering them through a self-hosted relay." },
-  { href: "/docs/multi-pane-layouts/", title: "Multi-pane layouts", body: "Splitting and resizing on the Mac, live mirroring on iPhone, and per-project persistence." },
-  { href: "/docs/cli/", title: "The ctrlx CLI", body: "Script sessions, panes and notifications from the shell — everything the app does, from your terminal." },
-  { href: "/docs/token-cost-meter/", title: "Token & cost meter", body: "Live per-session tokens, cost and latency from each agent's telemetry — zero setup for Claude Code." },
-  { href: "/docs/file-git-browser/", title: "File & git browser", body: "Review agent diffs beside the terminal: file tree, content search, and a full git workbench." },
-  { href: "/docs/prompt-editor/", title: "The prompt editor (Ctrl-G)", body: "Open long prompts in a real editor overlay instead of the terminal input line." },
-  { href: "/docs/troubleshooting/", title: "Troubleshooting", body: "Pairing issues, connection problems, missing notifications, and sleep." },
+  { href: "/docs/agent-plugins/", title: "Agent plugins", body: "How built-in cores and sidecar plugins hook session lifecycle events and telemetry." },
+  { href: "/security/", title: "Security model", body: "X25519 pairing, HKDF key derivation, ChaCha20-Poly1305 sealing, and relay boundaries." },
+  { href: "/docs/push-notifications/", title: "Push notifications", body: "When alerts fire, how badges aggregate, and delivering APNs through a self-hosted relay." },
+  { href: "/docs/multi-pane-layouts/", title: "Multi-pane layouts", body: "Splitting and resizing on Mac, live mirroring on iPhone, and per-project persistence." },
+  { href: "/docs/cli/", title: "The ctrlx CLI", body: "Script Rooms, panes, browser actions, handoffs, and push notifications from your shell." },
+  { href: "/docs/token-cost-meter/", title: "Token and cost meter", body: "Live per-session tokens, cost, and latency from each agent's OpenTelemetry stream." },
+  { href: "/docs/file-git-browser/", title: "File and git browser", body: "Inspect diffs, file trees, rich Markdown previews, and worktree commit counts beside the terminal." },
+  { href: "/docs/prompt-editor/", title: "The prompt editor (Ctrl-G)", body: "Draft multiline prompts in your preferred editor overlay instead of a single terminal input line." },
+  { href: "/docs/troubleshooting/", title: "Troubleshooting", body: "Pairing issues, connection recovery, push alerts, and Host wake behavior." },
 ];
 ---
 
 <Base
-  title="Docs — CtrlX"
-  description="Install the Mac app, start a self-hosted relay, pair your phone, and point it at your agents."
+  title="Docs | CtrlX"
+  description="Install the Mac app, connect your CLI agents, pair your iPhone or iPad, and optionally self-host the encrypted Relay."
 >
   <Hero
-    eyebrow="Documentation"
-    title="Up and running in five minutes"
-    lede="Install the Mac app, start your relay, pair your phone, and point it at your agents."
+    title="Up and running in five minutes."
+    lede="Install the Mac workbench, connect your existing CLI agents, pair your phone, or run your own Relay."
   />
 
-  <div class="container" style="padding:0 var(--space-4) var(--space-6);">
-    <div style="max-width:800px;">
+  <section class="container" aria-label="Quick start steps">
+    <div class="steps-list">
       {
         steps.map((s) => (
-          <div style="border-top:2px solid var(--color-divider);padding:var(--space-4) 0 var(--space-6);display:grid;grid-template-columns:64px 1fr;gap:var(--space-4);">
-            <div class="mono" style="font-size:15px;color:var(--color-accent);font-weight:600;">{s.n}</div>
-            <div>
-              <h4 style="font-size:17px;margin:0 0 var(--space-2);">{s.title}</h4>
-              <p class="text-muted" style="font-size:14.5px;line-height:1.7;margin:0 0 var(--space-3);">{s.body}</p>
-              {s.code && (
-                <div class="mono" style="font-size:13px;line-height:1.9;background:var(--color-surface);border:1px solid var(--color-divider);padding:var(--space-3) var(--space-4);overflow-x:auto;white-space:pre;">{s.code}</div>
-              )}
+          <div class="step-row">
+            <div class="step-num">{s.n}</div>
+            <div class="step-body">
+              <h3>{s.title}</h3>
+              <p>{s.body}</p>
+              {s.code && <pre class="code-panel">{s.code}</pre>}
             </div>
           </div>
         ))
       }
     </div>
-  </div>
+  </section>
 
-  <div class="container" style="padding:0 var(--space-4) var(--space-8);">
-    <hr class="hr" style="margin:0 0 var(--space-6);" />
-    <h2 style="margin-bottom:var(--space-4);">Guides</h2>
-    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-3);">
+  <section class="container guides-section" aria-labelledby="guides-heading">
+    <h2 id="guides-heading">Guides</h2>
+    <div class="guides-grid">
       {
         guides.map((g) => (
-          <a href={g.href} class="card" style="padding:var(--space-4);color:inherit;text-decoration:none;">
-            <div class="card-title" style="font-size:15px;">{g.title}</div>
-            <p class="card-body" style="font-size:13px;line-height:1.6;">{g.body}</p>
-            <div class="card-meta" style="color:var(--color-accent);">Read →</div>
+          <a href={g.href} class="card" style="text-decoration:none;">
+            <div class="card-title">{g.title}</div>
+            <p class="card-body">{g.body}</p>
+            <div class="card-meta">Read guide →</div>
           </a>
         ))
       }
     </div>
-  </div>
+  </section>
 </Base>

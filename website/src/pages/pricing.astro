@@ -4,108 +4,56 @@ import Hero from "../components/Hero.astro";
 ---
 
 <Base
-  title="Pricing — CtrlX"
-  description="CtrlX's Mac app, iOS app and relay are open source under AGPL-3.0."
+  title="Pricing | CtrlX"
+  description="CtrlX Mac app, iOS app, and Relay are open source under GNU AGPL-3.0."
 >
   <Hero
-    eyebrow="Pricing"
-    title="The software is free. The relay is a choice."
-    lede="The Mac app, iOS app and relay are open source under AGPL-3.0."
-    ledeMaxWidth="620px"
+    title="The software is free. The relay is your choice."
+    lede="The Mac app, iOS app, and Vapor relay are open source under GNU AGPL-3.0. Bring your existing CLI logins or API providers."
+    ledeMaxWidth="640px"
   />
 
-  <div
-    class="container"
-    style="padding:0 var(--space-4) var(--space-8);display:grid;grid-template-columns:1fr 1fr;gap:var(--space-4);align-items:stretch;"
-  >
-    <div class="card" style="padding:var(--space-6);gap:0;">
-      <div
-        class="card-kicker"
-        style="color:var(--color-neutral-700);margin-bottom:var(--space-3);"
-      >
-        Self-hosted
-      </div>
-      <div
-        style="font-family:var(--font-heading);font-weight:var(--font-heading-weight);font-size:44px;"
-      >
-        $0
-      </div>
-      <div class="text-muted" style="font-size:13.5px;margin-bottom:var(--space-6);">
-        forever · no license keys
-      </div>
-      <ul
-        style="list-style:none;margin:0 0 var(--space-6);padding:0;display:grid;gap:var(--space-3);font-size:14.5px;flex:1;"
-      >
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>Full Mac + iOS apps, every feature
-        </li>
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>Run the relay on your own server
-        </li>
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>Push notifications (with your APNs key)
-        </li>
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>Unlimited devices &amp; sessions
-        </li>
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>512MB RAM is plenty
-        </li>
+  <section class="container pricing-grid">
+    <div class="card pricing-card pricing-card--featured">
+      <div class="pricing-label">Self-hosted and standalone</div>
+      <div class="pricing-value">$0</div>
+      <div class="pricing-sub">Forever · no license keys · GNU AGPL-3.0</div>
+      <ul class="pricing-list">
+        <li><span class="bullet">→</span>Full Mac, iOS, and iPadOS workbench features</li>
+        <li><span class="bullet">→</span>Works completely standalone on a single Apple Silicon Mac</li>
+        <li><span class="bullet">→</span>Run the open-source Vapor relay on your own server</li>
+        <li><span class="bullet">→</span>Optional APNs push notifications with your own Apple key</li>
+        <li><span class="bullet">→</span>Unlimited paired devices, Rooms, and agent sessions</li>
       </ul>
-      <a href="/docs/" class="btn btn-secondary btn-block">Read the self-hosting guide</a>
+      <a href="/docs/self-hosting/" class="btn btn-primary btn-block">Read the self-hosting guide</a>
     </div>
 
-    <div
-      class="card"
-      style="padding:var(--space-6);gap:0;border:2px solid var(--color-accent);background:var(--color-bg);"
-    >
-      <div class="card-kicker" style="margin-bottom:var(--space-3);">
-        Hosted relay
-      </div>
-      <div
-        style="font-family:var(--font-heading);font-weight:var(--font-heading-weight);font-size:44px;"
-      >
-        Not offered
-      </div>
-      <div class="text-muted" style="font-size:13.5px;margin-bottom:var(--space-6);">
-        no checkout · no production service implied
-      </div>
-      <ul
-        style="list-style:none;margin:0 0 var(--space-6);padding:0;display:grid;gap:var(--space-3);font-size:14.5px;flex:1;"
-      >
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>CtrlX currently ships for self-hosting
-        </li>
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>No inherited upstream account or license service
-        </li>
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>Push requires your own Apple credentials
-        </li>
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>A hosted offering needs separate security review
-        </li>
-        <li style="display:flex;gap:var(--space-2);">
-          <span style="color:var(--color-accent);">—</span>No purchase link until that service exists
-        </li>
+    <div class="card pricing-card">
+      <div class="pricing-label">Hosted relay</div>
+      <div class="pricing-value">Operator managed</div>
+      <div class="pricing-sub">Optional · no account required for self-hosting</div>
+      <ul class="pricing-list">
+        <li><span class="bullet">→</span>End-to-end encrypted routing (same X25519 + ChaCha20 protocol)</li>
+        <li><span class="bullet">→</span>Built-in iOS push notification delivery without your own APNs setup</li>
+        <li><span class="bullet">→</span>Access keys and traffic quotas follow the operator's policy</li>
+        <li><span class="bullet">→</span>Switch to a self-hosted relay URL anytime in Settings</li>
+        <li><span class="bullet">→</span>Full source published for audit and reproducibility</li>
       </ul>
-      <a href="https://github.com/jicezeng/CtrlX" class="btn btn-secondary btn-block"
-        >View source</a
-      >
+      <a
+        href="https://github.com/zengjice/ctrlx"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="btn btn-secondary btn-block"
+      >Browse source on GitHub</a>
     </div>
-  </div>
+  </section>
 
-  <div class="container" style="padding:0 var(--space-4) var(--space-8);">
-    <div
-      style="border-top:2px solid var(--color-divider);padding-top:var(--space-4);max-width:800px;font-size:14.5px;line-height:1.7;"
-    >
-      <strong style="font-family:var(--font-heading);">Why is there a hosted option at all?</strong
-      ><br />
-      <span class="text-muted"
-        >A managed relay changes the operational, privacy and support boundary. CtrlX does not
-        advertise one until the infrastructure and policies actually exist. The self-hosted relay
-        only forwards ciphertext — see the <a href="/security/">security model</a>.</span
-      >
-    </div>
-  </div>
+  <section class="container pricing-note">
+    <h3>Where do model costs go?</h3>
+    <p>
+      CtrlX does not proxy or mark up AI tokens. Every agent CLI runs locally on your Mac against
+      your own official subscriptions or custom compatible API providers. See the{" "}
+      <a href="/security/">security model</a> for exact trust boundaries.
+    </p>
+  </section>
 </Base>

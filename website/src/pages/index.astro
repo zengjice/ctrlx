@@ -1,633 +1,2081 @@
 ---
-import Base from "../layouts/Base.astro";
-import Hero from "../components/Hero.astro";
+const canonical = new URL("/", Astro.site);
+const ogImage = new URL("/og-logo.png", Astro.site);
 
-const macScreenshots = [
+const agents = [
   {
-    src: "/screenshots/macos/01-orbie-working.png",
-    title: "Orbie, at work",
-    description: "Keep your request and its execution state in the same conversation.",
-    alt: "Orbie on Mac with a user message, Working status and a Stop button.",
-    width: 2000,
-    height: 1600,
+    name: "Codex",
+    archEn: "Built-in core",
+    archZh: "内置核心",
+    hooksEn: "Native hooks, approvals and questions",
+    hooksZh: "原生 Hook、权限审批与提问通知",
+    handoffEn: "3x3 Handoff, Worktree, Agent Chat",
+    handoffZh: "3x3 交接、Worktree、Agent Chat",
   },
   {
-    src: "/screenshots/macos/02-orbie-result.png",
-    title: "Results with room to shine",
-    description: "Open a rich HTML result directly from your conversation.",
-    alt: "An Orbie HTML result displaying colorful Design, Build and Ship cards.",
-    width: 2544,
-    height: 1600,
+    name: "Claude Code",
+    archEn: "Built-in core",
+    archZh: "内置核心",
+    hooksEn: "Native hooks, approvals and questions",
+    hooksZh: "原生 Hook、权限审批与提问通知",
+    handoffEn: "3x3 Handoff, Worktree, Agent Chat",
+    handoffZh: "3x3 交接、Worktree、Agent Chat",
   },
   {
-    src: "/screenshots/macos/03-agent-browser.png",
-    title: "Agent result + Browser",
-    description: "Keep the agent's answer visible while exploring a page in the built-in browser.",
-    alt: "CtrlX split view with a completed Codex task-tracker answer on the left and the Orbit Notes demo website on the right.",
-    width: 3600,
-    height: 2000,
+    name: "Antigravity (agy)",
+    archEn: "Core + sidecar",
+    archZh: "核心 + Sidecar",
+    hooksEn: "Native hooks, forms and token telemetry",
+    hooksZh: "原生 Hook、表单与 Token 遥测",
+    handoffEn: "3x3 Handoff, Worktree, Agent Chat",
+    handoffZh: "3x3 交接、Worktree、Agent Chat",
   },
   {
-    src: "/screenshots/macos/04-agent-simulator.png",
-    title: "Agent result + iOS Simulator",
-    description: "Put a running native app beside the terminal, in the same workbench.",
-    alt: "CtrlX split view with the Codex answer on the left and an iPhone simulator running the native Orbit Notes demo app on the right.",
-    width: 3600,
-    height: 2000,
-  },
-];
-
-const features = [
-  {
-    kicker: "Notifications",
-    title: "Pings that matter",
-    body: "Get notified only when an agent needs permission, asks a question, or finishes — not for every token it prints.",
+    name: "Traex",
+    archEn: "Built-in core",
+    archZh: "内置核心",
+    hooksEn: "Native hooks and question alerts",
+    hooksZh: "原生 Hook 与提问提醒",
+    handoffEn: "Native Fork, Resume, Agent Chat",
+    handoffZh: "原生 Fork、Resume、Agent Chat",
   },
   {
-    kicker: "Layouts",
-    title: "Multi-pane, multi-window",
-    body: "Split, resize and reorder panes on your Mac — your iPhone mirrors the layout live and can split panes too. Layouts persist per project.",
+    name: "OpenCode",
+    archEn: "Core + sidecar",
+    archZh: "核心 + Sidecar",
+    hooksEn: "Plugin bridge, forms and OTLP telemetry",
+    hooksZh: "插件桥接、审批表单与 OTLP 遥测",
+    handoffEn: "Same-directory Fork and Resume",
+    handoffZh: "同目录 Fork 与 Resume",
   },
   {
-    kicker: "Review",
-    title: "Built-in file & git browser",
-    body: "Review the diff an agent just produced without leaving CtrlX: browse files, inspect git status and staged changes right next to the terminal.",
+    name: "pi",
+    archEn: "Core + sidecar",
+    archZh: "核心 + Sidecar",
+    hooksEn: "Extension bridge and OTLP telemetry",
+    hooksZh: "扩展桥接与 OTLP 遥测",
+    handoffEn: "Native Fork and thinking levels",
+    handoffZh: "原生 Fork 与思考档位切换",
   },
   {
-    kicker: "Telemetry",
-    title: "Token & cost meter",
-    body: "A live per-session meter of tokens, cost and latency, fed by each agent's OpenTelemetry stream — know what a session cost at a glance.",
+    name: "omp",
+    archEn: "Sidecar",
+    archZh: "Sidecar",
+    hooksEn: "Extension bridge, forms and OTLP telemetry",
+    hooksZh: "扩展桥接、审批表单与 OTLP 遥测",
+    handoffEn: "Native terminal lifecycle control",
+    handoffZh: "原生终端生命周期托管",
   },
   {
-    kicker: "Infrastructure",
-    title: "Self-hostable relay",
-    body: "One lightweight Vapor server, one docker compose up. Your traffic never touches infrastructure you don't own.",
-  },
-  {
-    kicker: "License",
-    title: "Open source",
-    body: "The Mac app, iOS app and relay are all open source under AGPL-3.0. Audit the crypto, file issues, or fork the whole thing.",
+    name: "Any tmux CLI",
+    archEn: "Plain tmux",
+    archZh: "原生 tmux",
+    hooksEn: "Full PTY streaming and live mirroring",
+    hooksZh: "完整 PTY 流式渲染与跨端镜像",
+    handoffEn: "Rooms, splits and custom sidecar contract",
+    handoffZh: "Room、分屏与开放 Sidecar 协议",
   },
 ];
 
 const faqs = [
   {
-    q: "Which coding agents does CtrlX support?",
-    a: "Claude Code and Codex CLI work out of the box; opencode, pi and omp are supported through sidecar plugins. Anything that runs in tmux can still be mirrored and streamed as a plain terminal.",
+    qEn: "Do I need an iPhone or iPad to use CtrlX?",
+    aEn: "No. A single Apple Silicon Mac gives you the complete workbench: real tmux terminals, seven agent integrations, Orbie, visual Workflows, the built-in Chromium browser, and the private iOS Simulator. Pairing a phone or second Mac is optional.",
+    qZh: "必须配合 iPhone 或 iPad 才能使用 CtrlX 吗？",
+    aZh: "不需要。单台 Apple Silicon Mac 就能使用完整工作台：真实 tmux 终端、7 款 Agent 深度集成、Orbie 全局助理、可视化 Workflow、内置 Chromium 浏览器与私有 iOS 模拟器。配对手机或第二台 Mac 完全可选。",
   },
   {
-    q: "Do I need an account?",
-    a: "No accounts, no email. Pairing is a short one-time code between your Mac and iPhone — the relay just routes encrypted blobs between the two paired devices.",
+    qEn: "Can the Relay server read my code, terminal output, or files?",
+    aEn: "No. Paired devices exchange X25519 keys during pairing and derive symmetric session keys with HKDF. Terminal streams, keystrokes, file contents, and hook events are sealed with ChaCha20-Poly1305 before leaving your device. The Relay only routes ciphertext and pairing metadata.",
+    qZh: "中继服务器能看到我的代码、终端输出或文件吗？",
+    aZh: "不能。两端在配对时交换 X25519 公钥并通过 HKDF 派生会话密钥，所有终端流、按键、文件内容与事件均在离开设备前通过 ChaCha20-Poly1305 端到端加密，Relay 只负责路由密文与配对元数据。",
   },
   {
-    q: "What can the relay server see?",
-    a: "Ciphertext, timing and the pairing metadata it needs to route — device IDs and names, public keys, push tokens. Terminal content, keystrokes, file paths and hook events are all encrypted end-to-end with keys that exist only on your devices.",
+    qEn: "Where do agents run, and what does CtrlX cost?",
+    aEn: "Your agent CLIs, codebase, browser, and simulator run locally on your Mac using your existing CLI logins or API providers. The Mac app, iOS app, and Relay are free and open source under GNU AGPL-3.0, and you can self-host your own Relay anytime.",
+    qZh: "Agent 在哪里运行？CtrlX 怎么收费？",
+    aZh: "所有 Agent CLI、代码库、浏览器和模拟器都在你自己的 Mac 本地运行，直接复用你已有的 CLI 账号或自定义 Provider。CtrlX Mac 端、iOS 端与 Relay 均按 GNU AGPL-3.0 全栈开源，也支持随时自建中继。",
   },
   {
-    q: "Does my Mac need to stay awake?",
-    a: "Yes, for remote access. By default, CtrlX prevents idle sleep while it runs, even after your sessions end. To allow idle sleep again, quit CtrlX or turn off Keep this Mac awake under Settings → General → Behavior.",
+    qEn: "What happens when my Mac sleeps or I lock my phone?",
+    aEn: "Locking or disconnecting your phone never interrupts running agents. For remote access, the Host Mac must stay awake, online, and running CtrlX. Enabling Keep this Mac awake in settings prevents idle sleep during long runs.",
+    qZh: "手机锁屏或 Mac 休眠会中断任务吗？",
+    aZh: "手机锁屏或断网完全不会中断正在运行的 Agent。远程接管期间 Host Mac 需保持唤醒、联网并运行 CtrlX，在设置中开启「防止 Mac 休眠」可避免长任务期间自动进入空闲睡眠。",
   },
   {
-    q: "What does it cost?",
-    a: "The apps and relay are free and open source under AGPL-3.0. CtrlX does not currently offer a hosted relay.",
-  },
-  {
-    q: "Is this a chat wrapper around the agents?",
-    a: "No — it's the real terminal. Full PTY streams over tmux, with scrollback, mouse support and multi-pane layouts, mirrored bit-for-bit to your phone.",
-  },
-  {
-    q: "Why is it called CtrlX?",
-    a: "CtrlX is a compact reminder that the terminal stays under your control. The project is an independent distribution derived from Gallager; it is not affiliated with or endorsed by the upstream project.",
+    qEn: "How do I install on iOS outside the US App Store?",
+    aEn: "The initial iOS and iPadOS App Store release is listed on the US App Store. In other regions, you can build and sign the open-source app with Xcode or install a device-signed IPA from the Mac app via File > Install IPA on iPhone.",
+    qZh: "非美区如何安装 iOS / iPadOS 客户端？",
+    aZh: "当前 iOS / iPadOS 客户端首发上架于美区 App Store。其他地区或需要本地调试时，可直接用 Xcode 编译签名开源工程，或通过 Mac 端 File > Install IPA on iPhone 直接安装签名 IPA。",
   },
 ];
 ---
 
-<Base
-  title="CtrlX — command center for your coding agents"
-  description="Run every Claude Code, Codex, opencode, pi and omp session on your Mac from one command center — and from your iPhone, end-to-end encrypted."
->
-  <Hero
-    class="page-hero--display"
-    eyebrow="Open source · Mac + iOS"
-    title="Run a fleet of coding agents. Carry them in your pocket."
-    lede="CtrlX puts every Claude Code, Codex, opencode, pi and omp session on your Mac into one command center — then streams them to your iPhone over an end-to-end encrypted connection that pairs in seconds."
-  >
-    <div
-      id="download"
-      style="display:flex;gap:var(--space-3);align-items:center;flex-wrap:wrap;"
-    >
-      <a
-        href="https://github.com/jicezeng/CtrlX"
-        class="btn btn-primary"
-        style="padding:var(--space-3) var(--space-6);font-size:15px;"
-        >Build for Mac</a
-      >
-      <a
-        href="https://github.com/jicezeng/CtrlX"
-        class="btn btn-secondary"
-        style="padding:var(--space-3) var(--space-6);font-size:15px;"
-        >Build for iOS</a
-      >
-      <span class="mono text-muted" style="font-size:13px;"
-        >free · self-hostable · AGPL-3.0</span
-      >
-    </div>
-  </Hero>
+<!doctype html>
+<html lang="en" data-lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CtrlX | AI Agent Workbench for Mac and iOS</title>
+    <meta
+      name="description"
+      content="One open-source AI Agent workbench for real tmux terminals, built-in Chromium browser, and private iOS Simulator. Run on Mac, take over from anywhere."
+    />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="sitemap" href="/sitemap-index.xml" />
+    <link
+      rel="preload"
+      href="/fonts/archivo-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="CtrlX | AI Agent Workbench for Mac and iOS" />
+    <meta
+      property="og:description"
+      content="Run Codex, Claude Code, Antigravity, and 4+ CLI agents beside a built-in browser and iOS Simulator. Take over from iPhone over E2EE."
+    />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={ogImage} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#06070a" />
+  </head>
+  <body>
+    <div id="nav-sentinel" aria-hidden="true"></div>
 
-  <section class="container mac-showcase" aria-labelledby="mac-showcase-title">
-    <div class="mac-showcase-heading">
-      <p class="eyebrow">Inside CtrlX · Mac</p>
-      <h2 id="mac-showcase-title">A conversation. A result. Room to explore.</h2>
-      <p class="text-muted">Follow Orbie's work, open a colorful result, and keep your agent beside the tools you use.</p>
-    </div>
-    <div class="mac-showcase-grid">
-      {
-        macScreenshots.map((shot, index) => (
-          <figure class:list={["mac-shot", { "mac-shot-wide": index > 1 }]}>
-            <a class="mac-shot-image" href={shot.src} aria-label={`View full-size screenshot: ${shot.title}`}>
+    <header class="site-header" id="site-header">
+      <div class="shell header-inner">
+        <a href="/" class="brand" aria-label="CtrlX home">
+          <img
+            src="/media/app-icon.webp"
+            alt=""
+            width="28"
+            height="28"
+            decoding="async"
+          />
+          <span>CtrlX</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#workbench" data-i18n-en="Workbench" data-i18n-zh="工作台">Workbench</a>
+          <a href="#handoff" data-i18n-en="Handoff" data-i18n-zh="跨端交接">Handoff</a>
+          <a href="#agents" data-i18n-en="Agents" data-i18n-zh="支持 Agent">Agents</a>
+          <a href="/docs/" data-i18n-en="Docs" data-i18n-zh="文档">Docs</a>
+          <a href="/security/" data-i18n-en="Security" data-i18n-zh="安全">Security</a>
+          <a
+            href="https://github.com/zengjice/ctrlx"
+            target="_blank"
+            rel="noopener noreferrer"
+          >GitHub</a>
+        </nav>
+
+        <div class="header-actions">
+          <div class="seg-control seg-control--compact" role="group" aria-label="Language">
+            <button type="button" class="seg-btn is-active" data-lang-btn="en" aria-pressed="true">EN</button>
+            <button type="button" class="seg-btn" data-lang-btn="zh" aria-pressed="false">中文</button>
+          </div>
+          <a
+            href="#install"
+            class="btn-primary btn-primary--nav"
+            data-i18n-en="Install"
+            data-i18n-zh="安装"
+          >Install</a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero" id="workbench">
+        <div class="hero-ambient" aria-hidden="true"></div>
+        <div class="shell hero-inner">
+          <h1
+            class="hero-title"
+            data-i18n-en="Run on Mac. Take over anywhere."
+            data-i18n-zh="Mac 全力跑，手机随时接手。"
+          >
+            Run on Mac. Take over anywhere.
+          </h1>
+          <p
+            class="hero-lede"
+            data-i18n-en="One open-source AI Agent workbench for your real tmux terminals, built-in browser, and private iOS Simulator."
+            data-i18n-zh="把真实 tmux 终端、内置 Chromium 浏览器与私有 iOS 模拟器装进同一个开源工作台。"
+          >
+            One open-source AI Agent workbench for your real tmux terminals, built-in browser, and private iOS Simulator.
+          </p>
+
+          <div class="hero-cta">
+            <a
+              href="#install"
+              class="btn-primary"
+              data-i18n-en="Install for Mac and iOS"
+              data-i18n-zh="安装 Mac 与 iOS 端"
+            >Install for Mac and iOS</a>
+          </div>
+
+          <div class="stage-controls" aria-label="Workbench view controls">
+            <div class="seg-control" role="tablist" aria-label="Workbench view">
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn is-active"
+                aria-selected="true"
+                data-stage-view="browser"
+                data-i18n-en="Built-in Browser"
+                data-i18n-zh="内置浏览器"
+              >Built-in Browser</button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                aria-selected="false"
+                data-stage-view="simulator"
+                data-i18n-en="iOS Simulator"
+                data-i18n-zh="iOS 模拟器"
+              >iOS Simulator</button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                aria-selected="false"
+                data-stage-view="orbie"
+                data-i18n-en="Orbie Reports"
+                data-i18n-zh="Orbie 报告"
+              >Orbie Reports</button>
+            </div>
+
+            <div class="seg-control" role="group" aria-label="Theme preview">
+              <button
+                type="button"
+                class="seg-btn is-active"
+                aria-pressed="true"
+                data-stage-theme="dark"
+                data-i18n-en="Dark"
+                data-i18n-zh="深色"
+              >Dark</button>
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed="false"
+                data-stage-theme="light"
+                data-i18n-en="Light"
+                data-i18n-zh="浅色"
+              >Light</button>
+            </div>
+          </div>
+
+          <figure class="workbench-stage" id="workbench-stage">
+            <div class="stage-frame">
               <img
-                src={shot.src}
-                alt={shot.alt}
-                width={shot.width}
-                height={shot.height}
-                loading={index === 0 ? "eager" : "lazy"}
+                id="stage-img"
+                src="/media/mac-browser-dark.webp"
+                alt="CtrlX Mac workbench showing Codex running in a split terminal beside the built-in Chromium browser previewing Orbit Notes."
+                width="1920"
+                height="1067"
+                loading="eager"
                 decoding="async"
+                fetchpriority="high"
               />
-            </a>
-            <figcaption>
-              <span class="mac-shot-number mono">0{index + 1}</span>
-              <div>
-                <h3>{shot.title}</h3>
-                <p>{shot.description}</p>
-              </div>
+            </div>
+            <figcaption class="stage-caption" id="stage-caption">
+              Split real tmux output beside the Host Chromium browser. Agents open localhost, click flows, and hand control to you anytime.
             </figcaption>
           </figure>
-        ))
-      }
-    </div>
-    <p class="mac-showcase-note text-muted">Actual CtrlX captures. The split views show independent demo projects: a Python task tracker and Orbit Notes, a sample website and app.</p>
-  </section>
+        </div>
+      </section>
 
-  <div class="container section-rule"><hr class="hr" /></div>
+      <section class="band band--rule" id="remote">
+        <div class="shell split-editorial">
+          <div class="editorial-copy">
+            <h2
+              data-i18n-en="Agents test what they build. You step in anytime."
+              data-i18n-zh="Agent 亲自验货，你随时接管。"
+            >
+              Agents test what they build. You step in anytime.
+            </h2>
+            <p
+              class="body-copy"
+              data-i18n-en="Stop guessing whether a terminal command actually fixed the UI. CtrlX mounts real web and native iOS surfaces directly beside the terminal, mirrored to your phone over an encrypted connection."
+              data-i18n-zh="不必再盲猜终端里那句已修复到底对不对。CtrlX 将网页与原生 iOS 界面直接放在终端旁，并通过端到端加密实时同步到手机。"
+            >
+              Stop guessing whether a terminal command actually fixed the UI. CtrlX mounts real web and native iOS surfaces directly beside the terminal, mirrored to your phone over an encrypted connection.
+            </p>
 
-  <section
-    class="container section"
-    style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-8);align-items:center;"
-  >
-    <div>
-      <p class="eyebrow" style="color:var(--color-accent);margin-bottom:var(--space-3);">
-        01 · On your desk
-      </p>
-      <h2 style="margin-bottom:var(--space-3);">
-        Every agent in one place, not twelve terminal tabs
-      </h2>
-      <p
-        class="text-muted"
-        style="font-size:15px;line-height:1.7;margin-bottom:var(--space-4);text-wrap:pretty;"
-      >
-        CtrlX mirrors your tmux panes into native macOS windows and hooks
-        directly into each agent's lifecycle. See which sessions are working,
-        which are waiting on you, and which are done — at a glance.
-      </p>
-      <ul style="list-style:none;margin:0;padding:0;display:grid;gap:var(--space-3);font-size:15px;">
-        <li style="display:flex;gap:var(--space-3);">
-          <span style="color:var(--color-accent);">—</span>Multi-pane,
-          multi-window layouts that persist across restarts
-        </li>
-        <li style="display:flex;gap:var(--space-3);">
-          <span style="color:var(--color-accent);">—</span>Live status per
-          session: working, needs permission, idle, done
-        </li>
-        <li style="display:flex;gap:var(--space-3);">
-          <span style="color:var(--color-accent);">—</span>Approve tool
-          permissions and answer agent questions inline
-        </li>
-        <li style="display:flex;gap:var(--space-3);">
-          <span style="color:var(--color-accent);">—</span>Launch new
-          sessions in any of your projects with one click
-        </li>
-      </ul>
-    </div>
-    <div
-      aria-hidden="true"
-      style="background:#F2F2F7;border:1px solid var(--color-divider);border-radius:14px;padding:22px 18px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;box-shadow:var(--shadow-md);"
-    >
-      <div style="display:flex;align-items:center;padding:0 8px 10px;">
-        <span style="font-size:18px;font-weight:600;color:#AEAEB2;">MacMini</span>
-        <span style="margin-left:auto;color:#c4622f;font-size:20px;line-height:1;">+</span>
-        <span
-          style="width:9px;height:9px;border-radius:50%;background:#34C759;margin-left:12px;"
-        ></span>
-      </div>
-      <div style="background:#fff;border-radius:18px;overflow:hidden;">
-        <div style="display:flex;align-items:center;gap:14px;padding:16px;">
-          <span style="font-size:22px;color:#8E8E93;line-height:1;">☾</span>
-          <div style="flex:1;">
-            <div style="font-size:16px;font-weight:700;color:#1c1c1e;">api-server</div>
-            <div style="font-size:14px;color:#8E8E93;">Idle</div>
+            <ul class="feature-list">
+              <li>
+                <h3 data-i18n-en="Annotate right on the running app" data-i18n-zh="在运行中的界面直接圈红标注">
+                  Annotate right on the running app
+                </h3>
+                <p
+                  data-i18n-en="Circle a layout glitch on a web page, simulator screen, or file preview and drop the annotated image straight into the original agent draft."
+                  data-i18n-zh="在网页、模拟器或文件预览上直接框选问题，一键把标注图发回原 Agent 对话，无需截图粘贴。"
+                >
+                  Circle a layout glitch on a web page, simulator screen, or file preview and drop the annotated image straight into the original agent draft.
+                </p>
+              </li>
+              <li>
+                <h3 data-i18n-en="Notifications only when judgment is needed" data-i18n-zh="只在需要你拍板时打扰">
+                  Notifications only when judgment is needed
+                </h3>
+                <p
+                  data-i18n-en="Lock your phone while your Mac keeps running. Push alerts arrive only when an agent needs permission, asks a question, or finishes a run."
+                  data-i18n-zh="锁屏离开也不中断 Mac 端执行。仅在 Agent 需要权限审批、发起提问或任务完成时推送，点开直达对应标签。"
+                >
+                  Lock your phone while your Mac keeps running. Push alerts arrive only when an agent needs permission, asks a question, or finishes a run.
+                </p>
+              </li>
+              <li>
+                <h3 data-i18n-en="Full PTY speed, optional structured Chat" data-i18n-zh="完整 PTY 终端，按需切换结构化对话">
+                  Full PTY speed, optional structured Chat
+                </h3>
+                <p
+                  data-i18n-en="Keep real scrollback, custom iOS keyboard bars, and multi-pane tmux layouts, or toggle opt-in Agent Chat on Codex, Claude Code, Traex, and Antigravity."
+                  data-i18n-zh="保留真实回滚、自定义 iOS 快捷键盘条与多窗格布局，也可按设备开启实验性 Agent Chat 视图。"
+                >
+                  Keep real scrollback, custom iOS keyboard bars, and multi-pane tmux layouts, or toggle opt-in Agent Chat on Codex, Claude Code, Traex, and Antigravity.
+                </p>
+              </li>
+            </ul>
           </div>
-          <span style="color:#C7C7CC;font-size:18px;font-weight:600;">›</span>
-        </div>
-        <div style="height:1px;background:#E5E5EA;margin-left:52px;"></div>
-        <div style="display:flex;align-items:center;gap:14px;padding:16px;flex-wrap:wrap;">
-          <span style="font-size:22px;color:#8E8E93;line-height:1;">☾</span>
-          <div style="flex:1;min-width:150px;">
-            <div style="font-size:16px;font-weight:700;color:#1c1c1e;">ios-app</div>
-            <div style="font-size:14px;color:#c4622f;">Needs permission — run tests?</div>
-          </div>
-          <span style="display:flex;gap:8px;">
-            <span
-              style="background:#E5E5EA;color:#1c1c1e;font-size:13px;font-weight:600;padding:6px 14px;border-radius:999px;"
-              >Deny</span
-            >
-            <span
-              style="background:#c4622f;color:#fff;font-size:13px;font-weight:600;padding:6px 14px;border-radius:999px;"
-              >Allow</span
-            >
-          </span>
-        </div>
-        <div style="height:1px;background:#E5E5EA;margin-left:52px;"></div>
-        <div style="display:flex;align-items:center;gap:14px;padding:16px;">
-          <span
-            class="mono"
-            style="width:26px;height:20px;border:1.5px solid #6b6b70;border-radius:5px;display:grid;place-items:center;font-size:10px;color:#6b6b70;"
-            >›_</span
-          >
-          <div style="flex:1;">
-            <div style="font-size:16px;font-weight:700;color:#1c1c1e;">ci</div>
-            <div style="font-size:14px;color:#8E8E93;">zsh · 80×24</div>
-          </div>
-          <span class="mono" style="font-size:13px;color:#C7C7CC;"
-            >session-2:0.0</span
-          >
-          <span style="color:#C7C7CC;font-size:18px;font-weight:600;">›</span>
-        </div>
-      </div>
-    </div>
-  </section>
 
-  <div class="container section-rule"><hr class="hr" /></div>
-
-  <section
-    class="container section"
-    style="display:grid;grid-template-columns:0.9fr 1.1fr;gap:var(--space-8);align-items:center;"
-  >
-    <div style="display:flex;justify-content:flex-start;">
-      <div
-        aria-hidden="true"
-        style="width:300px;background:#F2F2F7;border-radius:44px;border:1px solid var(--color-divider);box-shadow:var(--shadow-lg);overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
-      >
-        <div style="display:flex;align-items:center;padding:14px 24px 4px;">
-          <span style="font-size:15px;font-weight:600;color:#1c1c1e;width:52px;">9:41</span>
-          <span style="flex:1;display:flex;justify-content:center;"
-            ><span
-              style="width:84px;height:24px;background:#000;border-radius:999px;"
-            ></span></span
-          >
-          <span
-            style="width:52px;display:flex;justify-content:flex-end;align-items:center;gap:5px;"
-          >
-            <span style="display:flex;gap:2px;align-items:flex-end;"
-              ><span
-                style="width:3px;height:4px;background:#C7C7CC;"
-              ></span><span
-                style="width:3px;height:6px;background:#C7C7CC;"
-              ></span><span
-                style="width:3px;height:8px;background:#1c1c1e;"
-              ></span><span
-                style="width:3px;height:10px;background:#1c1c1e;"
-              ></span></span
-            >
-            <span
-              style="width:22px;height:11px;border:1px solid #8E8E93;border-radius:3px;padding:1px;"
-              ><span
-                style="display:block;width:80%;height:100%;background:#1c1c1e;border-radius:1.5px;"
-              ></span></span
-            >
-          </span>
-        </div>
-        <div
-          style="margin:10px 12px 4px;background:#fff;border-radius:18px;box-shadow:var(--shadow-md);padding:12px 14px;display:flex;gap:10px;align-items:center;"
-        >
-          <img
-            src="/logo.png"
-            alt=""
-            style="width:34px;height:34px;border-radius:8px;"
-          />
-          <div style="flex:1;">
-            <div
-              style="display:flex;justify-content:space-between;font-size:12px;color:#8E8E93;"
-            >
-              <span style="font-weight:600;color:#1c1c1e;">CtrlX</span
-              ><span>now</span>
+          <div class="phone-showcase">
+            <div class="seg-control phone-tabs" role="tablist" aria-label="iOS Viewer preview">
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn is-active"
+                aria-selected="true"
+                data-phone-view="remote"
+                data-i18n-en="Simulator"
+                data-i18n-zh="远程模拟器"
+              >Simulator</button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                aria-selected="false"
+                data-phone-view="terminal"
+                data-i18n-en="Terminal"
+                data-i18n-zh="真实终端"
+              >Terminal</button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                aria-selected="false"
+                data-phone-view="workflow"
+                data-i18n-en="Workflow"
+                data-i18n-zh="多 Agent 流"
+              >Workflow</button>
             </div>
-            <div style="font-size:13px;color:#3c3c43;line-height:1.35;">
-              Codex needs permission — ios-app: run tests?
-            </div>
-          </div>
-        </div>
-        <div
-          style="display:grid;grid-template-columns:44px 1fr auto;align-items:center;padding:12px 16px 4px;gap:8px;"
-        >
-          <span
-            style="width:44px;height:44px;border-radius:50%;background:#fff;box-shadow:var(--shadow-sm);display:grid;place-items:center;font-size:20px;color:#1c1c1e;"
-            >⚙</span
-          >
-          <span style="text-align:center;font-size:19px;font-weight:700;color:#1c1c1e;"
-            >Sessions</span
-          >
-          <span
-            style="background:#fff;box-shadow:var(--shadow-sm);border-radius:999px;padding:8px 14px;display:flex;align-items:center;gap:7px;font-size:14px;color:#3c3c43;"
-            ><span
-              style="width:9px;height:9px;border-radius:50%;background:#34C759;"
-            ></span>Connected</span
-          >
-        </div>
-        <div style="display:flex;align-items:center;padding:18px 24px 8px;">
-          <span style="font-size:18px;font-weight:600;color:#AEAEB2;">MacMini</span>
-          <span style="margin-left:auto;color:#c4622f;font-size:20px;line-height:1;">+</span>
-          <span
-            style="width:9px;height:9px;border-radius:50%;background:#34C759;margin-left:12px;"
-          ></span>
-        </div>
-        <div style="margin:0 14px 26px;background:#fff;border-radius:20px;overflow:hidden;">
-          <div style="display:flex;align-items:center;gap:12px;padding:16px 14px;">
-            <span style="font-size:20px;color:#8E8E93;line-height:1;">☾</span>
-            <div style="flex:1;">
-              <div style="font-size:16px;font-weight:700;color:#1c1c1e;">api-server</div>
-              <div style="font-size:13.5px;color:#8E8E93;">Idle</div>
-            </div>
-            <span style="color:#C7C7CC;font-size:17px;font-weight:600;">›</span>
-          </div>
-          <div style="height:1px;background:#E5E5EA;margin-left:48px;"></div>
-          <div style="display:flex;align-items:center;gap:12px;padding:16px 14px;">
-            <span style="font-size:20px;color:#8E8E93;line-height:1;">☾</span>
-            <div style="flex:1;">
-              <div style="font-size:16px;font-weight:700;color:#1c1c1e;">ios-app</div>
-              <div style="font-size:13.5px;color:#c4622f;">Needs you</div>
-            </div>
-            <span
-              style="background:#c4622f;color:#fff;font-size:12px;font-weight:700;border-radius:999px;padding:2px 8px;"
-              >1</span
-            >
-            <span style="color:#C7C7CC;font-size:17px;font-weight:600;">›</span>
-          </div>
-          <div style="height:1px;background:#E5E5EA;margin-left:48px;"></div>
-          <div style="display:flex;align-items:center;gap:12px;padding:16px 14px;">
-            <span
-              class="mono"
-              style="width:24px;height:19px;border:1.5px solid #6b6b70;border-radius:5px;display:grid;place-items:center;font-size:9px;color:#6b6b70;"
-              >›_</span
-            >
-            <div style="flex:1;">
-              <div style="font-size:16px;font-weight:700;color:#1c1c1e;">ci</div>
-              <div style="font-size:13.5px;color:#8E8E93;">zsh · 80×24</div>
-            </div>
-            <span class="mono" style="font-size:12px;color:#C7C7CC;"
-              >session-2:0.0</span
-            >
-            <span style="color:#C7C7CC;font-size:17px;font-weight:600;">›</span>
-          </div>
-        </div>
-      </div>
-    </div>
-    <div>
-      <p class="eyebrow" style="color:var(--color-accent);margin-bottom:var(--space-3);">
-        02 · In your pocket
-      </p>
-      <h2 style="margin-bottom:var(--space-3);">
-        Your agents keep working. You keep living.
-      </h2>
-      <p
-        class="text-muted"
-        style="font-size:15px;line-height:1.7;margin-bottom:var(--space-4);text-wrap:pretty;"
-      >
-        Step away from your desk without abandoning your sessions. The iOS
-        app streams full interactive terminals from your Mac — scroll back,
-        type, approve permissions, and kick off new sessions from anywhere.
-      </p>
-      <ul style="list-style:none;margin:0;padding:0;display:grid;gap:var(--space-3);font-size:15px;">
-        <li style="display:flex;gap:var(--space-3);">
-          <span style="color:var(--color-accent);">—</span>Pair once with a
-          short code — no accounts, no VPN, no port forwarding
-        </li>
-        <li style="display:flex;gap:var(--space-3);">
-          <span style="color:var(--color-accent);">—</span>End-to-end
-          encrypted: the relay only ever sees ciphertext
-        </li>
-        <li style="display:flex;gap:var(--space-3);">
-          <span style="color:var(--color-accent);">—</span>Push notification
-          the moment an agent needs your input
-        </li>
-        <li style="display:flex;gap:var(--space-3);">
-          <span style="color:var(--color-accent);">—</span>Full terminal,
-          not a chat wrapper — mouse, scrollback, multi-pane
-        </li>
-      </ul>
-    </div>
-  </section>
 
-  <div class="container section-rule"><hr class="hr" /></div>
-
-  <section class="container section">
-    <p class="eyebrow" style="color:var(--color-accent);margin-bottom:var(--space-3);">
-      03 · Everything else
-    </p>
-    <h2 style="margin-bottom:var(--space-6);max-width:560px;">
-      Built by people who actually run agents all day
-    </h2>
-    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-3);">
-      {
-        features.map((f) => (
-          <div class="card" style="padding:var(--space-4);">
-            <div class="card-kicker">{f.kicker}</div>
-            <div class="card-title">{f.title}</div>
-            <p class="card-body" style="font-size:13.5px;line-height:1.65;">
-              {f.body}
+            <div class="phone-device">
+              <div class="phone-screen">
+                <img
+                  id="phone-img"
+                  src="/media/iphone-remote.webp"
+                  alt="CtrlX iOS app remotely displaying and annotating the Orbit Notes app running inside the Mac iOS Simulator."
+                  width="388"
+                  height="840"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </div>
+            </div>
+            <p class="phone-note" id="phone-note">
+              iPhone Viewer controlling the Host Mac simulator with one-tap Annotate. Captured in an isolated simulator.
             </p>
           </div>
-        ))
-      }
-    </div>
-  </section>
+        </div>
+      </section>
 
-  <div class="container section-rule"><hr class="hr" /></div>
+      <section class="band band--rule" id="handoff">
+        <div class="shell">
+          <div class="section-head">
+            <h2
+              data-i18n-en="Switch models mid-task. Orchestrate every step."
+              data-i18n-zh="中途换模型，按约定编排协作。"
+            >
+              Switch models mid-task. Orchestrate every step.
+            </h2>
+            <p
+              class="body-copy"
+              data-i18n-en="Hand off verified native history across Codex, Claude Code, and Antigravity without manual copy-paste, chain roles in visual Workflows, or script everything from the shell."
+              data-i18n-zh="在 Codex、Claude Code 与 Antigravity 之间基于原生日志无缝交接，通过可视化 Workflow 分工开发与评审，或用开放 CLI 编排一切。"
+            >
+              Hand off verified native history across Codex, Claude Code, and Antigravity without manual copy-paste, chain roles in visual Workflows, or script everything from the shell.
+            </p>
+          </div>
 
-  <section
-    class="container section"
-    style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-8);align-items:center;"
-  >
-    <div>
-      <p class="eyebrow" style="color:var(--color-accent);margin-bottom:var(--space-3);">Security</p>
-      <h2 style="margin-bottom:var(--space-3);">
-        The relay can't read your code. By design.
-      </h2>
-      <p
-        class="text-muted"
-        style="font-size:15px;line-height:1.7;margin-bottom:var(--space-4);text-wrap:pretty;"
-      >
-        Devices exchange X25519 keys at pairing and derive session keys with
-        HKDF. Terminal streams, keystrokes and hook events are sealed with
-        ChaCha20-Poly1305 before they leave your device. Run your own relay
-        with the included zero-parameter scripts.
-      </p>
-      <a href="/security/" class="btn btn-ghost" style="font-size:15px;"
-        >Read the security model →</a
-      >
-    </div>
-    <div
-      class="mono"
-      style="font-size:13px;line-height:1.9;background:var(--color-surface);border:2px solid var(--color-divider);padding:var(--space-6);"
-    >
-      <div><span class="text-muted">$</span> git clone https://github.com/jicezeng/CtrlX</div>
-      <div><span class="text-muted">$</span> cd CtrlX</div>
-      <div><span class="text-muted">$</span> ./sbin/auto-env.sh &amp;&amp; ./sbin/start_server.sh</div>
-      <div style="color:var(--color-accent-700);">✓ relay running on your own domain</div>
-      <div class="text-muted">{`{"status":"ok"} — your code is ciphertext to it`}</div>
-    </div>
-  </section>
+          <div class="seg-control arch-tabs" role="tablist" aria-label="Orchestration capabilities">
+            <button
+              type="button"
+              role="tab"
+              class="seg-btn is-active"
+              aria-selected="true"
+              data-arch-tab="handoff"
+              data-i18n-en="Cross-Agent Handoff"
+              data-i18n-zh="跨 Agent 交接"
+            >Cross-Agent Handoff</button>
+            <button
+              type="button"
+              role="tab"
+              class="seg-btn"
+              aria-selected="false"
+              data-arch-tab="workflows"
+              data-i18n-en="Visual Workflows"
+              data-i18n-zh="可视化 Workflow"
+            >Visual Workflows</button>
+            <button
+              type="button"
+              role="tab"
+              class="seg-btn"
+              aria-selected="false"
+              data-arch-tab="cli"
+              data-i18n-en="Open ctrlx CLI"
+              data-i18n-zh="开放 ctrlx CLI"
+            >Open ctrlx CLI</button>
+          </div>
 
-  <div class="container section-rule"><hr class="hr" /></div>
+          <div class="arch-panel is-active" data-arch-panel="handoff">
+            <div class="diagram-surface">
+              <svg
+                class="handoff-svg"
+                viewBox="0 0 1040 310"
+                fill="none"
+                xmlns="http://www.w3.org/2000/svg"
+                role="img"
+                aria-label="Cross-Agent Handoff flow from Source Agent through CtrlX Fork Engine with budget and worktree options to Target Agent, returning with delta-only updates."
+              >
+                <defs>
+                  <linearGradient id="beam" x1="0" y1="0" x2="1" y2="0">
+                    <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.2" />
+                    <stop offset="50%" stop-color="#6EE2B4" stop-opacity="0.95" />
+                    <stop offset="100%" stop-color="#9CC4FF" stop-opacity="0.3" />
+                  </linearGradient>
+                  <linearGradient id="cardStroke" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.55" />
+                    <stop offset="55%" stop-color="#9CC4FF" stop-opacity="0.35" />
+                    <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08" />
+                  </linearGradient>
+                </defs>
 
-  <section class="container section">
-    <h2 style="margin-bottom:var(--space-6);">FAQ</h2>
-    <div style="max-width:800px;">
-      {
-        faqs.map((f, i) => (
-          <div class={i === 0 ? "faq-item open" : "faq-item"}>
-            <div class="faq-q">
-              {f.q}
-              <span class="faq-arrow">+</span>
+                <!-- Connectors -->
+                <path d="M 300 104 L 368 104" stroke="url(#beam)" stroke-width="2" />
+                <path d="M 672 104 L 740 104" stroke="url(#beam)" stroke-width="2" />
+                <circle cx="334" cy="104" r="3.5" fill="#6EE2B4" />
+                <circle cx="706" cy="104" r="3.5" fill="#9CC4FF" />
+
+                <!-- Return delta arc -->
+                <path
+                  d="M 885 186 L 885 246 Q 885 262 869 262 L 171 262 Q 155 262 155 246 L 155 194"
+                  stroke="rgba(156, 196, 255, 0.45)"
+                  stroke-width="1.5"
+                  stroke-dasharray="5 5"
+                />
+                <path d="M 149 201 L 155 190 L 161 201" stroke="#9CC4FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+
+                <!-- Card 1: Source -->
+                <rect x="20" y="24" width="280" height="162" rx="14" fill="#10131B" stroke="rgba(255,255,255,0.10)" />
+                <text x="44" y="58" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="18" font-weight="700" data-i18n-en="Source Agent" data-i18n-zh="源 Agent">Source Agent</text>
+                <text x="44" y="84" fill="#98A3B5" font-family="SF Mono, ui-monospace, monospace" font-size="13">Claude Code / Codex / agy</text>
+                <line x1="44" y1="104" x2="276" y2="104" stroke="rgba(255,255,255,0.07)" />
+                <text x="44" y="130" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="14" data-i18n-en="Stays alive in its original tab" data-i18n-zh="原标签保持活体运行">Stays alive in its original tab</text>
+                <text x="44" y="156" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="14" data-i18n-en="Streams verified native logs" data-i18n-zh="读取已验证的原生日志">Streams verified native logs</text>
+
+                <!-- Card 2: CtrlX Fork Engine -->
+                <rect x="368" y="24" width="304" height="162" rx="14" fill="#131822" stroke="url(#cardStroke)" stroke-width="1.5" />
+                <text x="392" y="58" fill="#6EE2B4" font-family="Archivo, sans-serif" font-size="18" font-weight="700" data-i18n-en="CtrlX Fork Engine" data-i18n-zh="CtrlX 统一 Fork 引擎">CtrlX Fork Engine</text>
+                <text x="392" y="84" fill="#98A3B5" font-family="SF Mono, ui-monospace, monospace" font-size="13">⌘F  or  ctrlx agent fork</text>
+                <line x1="392" y1="104" x2="648" y2="104" stroke="rgba(255,255,255,0.08)" />
+                <text x="392" y="130" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="14" data-i18n-en="Conservative target-model budget" data-i18n-zh="按目标模型容量保守预算">Conservative target-model budget</text>
+                <text x="392" y="156" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="14" data-i18n-en="Pin key turns, open Git worktree" data-i18n-zh="置顶关键轮次，可选 Git Worktree">Pin key turns, open Git worktree</text>
+
+                <!-- Card 3: Target -->
+                <rect x="740" y="24" width="280" height="162" rx="14" fill="#10131B" stroke="rgba(255,255,255,0.10)" />
+                <text x="764" y="58" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="18" font-weight="700" data-i18n-en="Target Agent" data-i18n-zh="目标 Agent">Target Agent</text>
+                <text x="764" y="84" fill="#98A3B5" font-family="SF Mono, ui-monospace, monospace" font-size="13">Codex / Claude Code / agy</text>
+                <line x1="764" y1="104" x2="996" y2="104" stroke="rgba(255,255,255,0.07)" />
+                <text x="764" y="130" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="14" data-i18n-en="3x3 any direction or Context Fork" data-i18n-zh="3x3 任意方向互通或 Context Fork">3x3 any direction or Context Fork</text>
+                <text x="764" y="156" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="14" data-i18n-en="Independent Keychain provider" data-i18n-zh="独立 Keychain Provider 零越权">Independent Keychain provider</text>
+
+                <!-- Bottom Delta Return Bar -->
+                <rect x="275" y="236" width="490" height="48" rx="10" fill="#0E141D" stroke="rgba(156, 196, 255, 0.3)" />
+                <text x="520" y="265" text-anchor="middle" fill="#D8E5F8" font-family="SF Mono, ui-monospace, monospace" font-size="13.5" data-i18n-en="Return to prior agent: delta-only  |  ctrlx context read" data-i18n-zh="切回旧会话仅补发增量 Delta  |  ctrlx context read">
+                  Return to prior agent: delta-only  |  ctrlx context read
+                </text>
+              </svg>
             </div>
-            <div class="faq-a">
+
+            <div class="three-col-notes">
               <div>
-                <p class="text-muted">{f.a}</p>
+                <h3 data-i18n-en="No black-box summaries" data-i18n-zh="不靠黑盒压缩总结">No black-box summaries</h3>
+                <p
+                  data-i18n-en="CtrlX reads verified native transcripts directly and fits them cleanly inside a conservative budget sized to your target model."
+                  data-i18n-zh="直接读取已验证的原生会话日志，按目标模型容量保守预算，并支持提交前预览与置顶关键轮次。"
+                >
+                  CtrlX reads verified native transcripts directly and fits them cleanly inside a conservative budget sized to your target model.
+                </p>
+              </div>
+              <div>
+                <h3 data-i18n-en="Multi-hop deduplication" data-i18n-zh="多跳自动去重与增量回流">Multi-hop deduplication</h3>
+                <p
+                  data-i18n-en="Bounce across Codex, Claude Code, and Antigravity without nested prompt bloat. Returning to an earlier tab sends only the new delta."
+                  data-i18n-zh="支持多跳连续交接且不产生嵌套膨胀；切回链路上更早的会话时保留原上下文，仅补发新增增量。"
+                >
+                  Bounce across Codex, Claude Code, and Antigravity without nested prompt bloat. Returning to an earlier tab sends only the new delta.
+                </p>
+              </div>
+              <div>
+                <h3 data-i18n-en="On-demand cold history" data-i18n-zh="省略历史随时按需冷回查">On-demand cold history</h3>
+                <p
+                  data-i18n-en="Omitted turns remain in a private Host snapshot that the target agent can inspect anytime through authenticated ctrlx context read."
+                  data-i18n-zh="未塞入预算的历史轮次保存在本机私有快照中，目标 Agent 可随时通过鉴权命令 ctrlx context read 按需查阅。"
+                >
+                  Omitted turns remain in a private Host snapshot that the target agent can inspect anytime through authenticated ctrlx context read.
+                </p>
               </div>
             </div>
           </div>
-        ))
-      }
-      <div style="border-top:1px solid var(--color-divider);"></div>
-    </div>
-  </section>
 
-  <script>
-    const items = document.querySelectorAll(".faq-item");
-    items.forEach((item) => {
-      item.querySelector(".faq-q")?.addEventListener("click", () => {
-        const wasOpen = item.classList.contains("open");
-        items.forEach((other) => other.classList.remove("open"));
-        if (!wasOpen) item.classList.add("open");
-      });
-    });
-  </script>
+          <div class="arch-panel" data-arch-panel="workflows" hidden>
+            <div class="workflow-split">
+              <div class="workflow-copy">
+                <h3 data-i18n-en="Separate roles, models, and review gates" data-i18n-zh="把开发、评审与验收门禁做成可复用流程">
+                  Separate roles, models, and review gates
+                </h3>
+                <p
+                  class="body-copy"
+                  data-i18n-en="Pair each model's strengths instead of asking one agent to write and grade its own code. Bind each role to its own subscription or API provider, set model and reasoning effort per step, and pause at human acceptance gates."
+                  data-i18n-zh="不必让同一个 Agent 既写代码又自审。你可以为不同角色绑定各自订阅或高性价比 API Provider、按步骤设置模型与推理深度，并在关键节点设置人工验收门禁。"
+                >
+                  Pair each model's strengths instead of asking one agent to write and grade its own code. Bind each role to its own subscription or API provider, set model and reasoning effort per step, and pause at human acceptance gates.
+                </p>
+                <ul class="feature-list">
+                  <li>
+                    <h3 data-i18n-en="Unified visual map" data-i18n-zh="编辑、运行与历史同一张图">Unified visual map</h3>
+                    <p
+                      data-i18n-en="Inspect branches, fan-out reviews, loops, and step transcripts on the same map across Mac, iPhone, and iPad."
+                      data-i18n-zh="同一张可视化拓扑图串联编辑、实时运行状态与历史回放，Mac 与移动端完全同步。"
+                    >
+                      Inspect branches, fan-out reviews, loops, and step transcripts on the same map across Mac, iPhone, and iPad.
+                    </p>
+                  </li>
+                  <li>
+                    <h3 data-i18n-en="Built-in resilience" data-i18n-zh="自动重试与重启恢复">Built-in resilience</h3>
+                    <p
+                      data-i18n-en="Configure per-agent auto-retry on rate limits or timeouts, resume after login expiry, and recover runs cleanly across Host restarts."
+                      data-i18n-zh="支持按 Agent 配置限流或超时自动重试、登录过期自动重连恢复，以及 Host 重启后无缝续跑。"
+                    >
+                      Configure per-agent auto-retry on rate limits or timeouts, resume after login expiry, and recover runs cleanly across Host restarts.
+                    </p>
+                  </li>
+                </ul>
+              </div>
+              <div class="workflow-media">
+                <div class="phone-device phone-device--compact">
+                  <div class="phone-screen">
+                    <img
+                      src="/media/iphone-workflow.webp"
+                      alt="CtrlX dark-mode visual Workflow editor on iOS showing Initial development, Review, and Judge findings steps."
+                      width="360"
+                      height="780"
+                      loading="lazy"
+                      decoding="async"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
 
-  <section style="background:var(--color-accent);color:var(--color-bg);">
-    <div class="container section">
-      <h2 style="font-size:56px;line-height:1.05;margin-bottom:var(--space-4);max-width:820px;">
-        Stop babysitting terminals.
-      </h2>
-      <p style="font-size:17px;margin-bottom:var(--space-6);opacity:0.9;">
-        Free software. Your devices, your relay, your keys.
-      </p>
-      <div style="display:flex;gap:var(--space-3);flex-wrap:wrap;">
-        <a
-          href="#download"
-          class="btn"
-          style="background:var(--color-bg);color:var(--color-accent-700);padding:var(--space-3) var(--space-6);font-size:15px;"
-          >Download for Mac</a
-        >
-        <a
-          href="/pricing/"
-          class="btn"
-          style="border:1px solid var(--color-bg);color:var(--color-bg);padding:var(--space-3) var(--space-6);font-size:15px;"
-          >See pricing</a
-        >
+          <div class="arch-panel" data-arch-panel="cli" hidden>
+            <div class="cli-split">
+              <div class="cli-copy">
+                <h3 data-i18n-en="Everything the UI does, exposed over Unix-socket JSON-RPC" data-i18n-zh="界面能做的每一件事，都对本机 CLI 开放">
+                  Everything the UI does, exposed over Unix-socket JSON-RPC
+                </h3>
+                <p
+                  class="body-copy"
+                  data-i18n-en="CtrlX installs ~/.local/bin/ctrlx automatically with kernel process-tree verification. Script Rooms, pane captures, browser actions, simulator runs, Room Notes, Workflows, and programmatic handoffs from any agent or shell."
+                  data-i18n-zh="CtrlX 自动安装 ~/.local/bin/ctrlx，基于本机 Unix Socket JSON-RPC 与内核进程树鉴权，让任意脚本或 Agent 都能直接驱动 Room、浏览器、模拟器、便签、Workflow 与跨端交接。"
+                >
+                  CtrlX installs ~/.local/bin/ctrlx automatically with kernel process-tree verification. Script Rooms, pane captures, browser actions, simulator runs, Room Notes, Workflows, and programmatic handoffs from any agent or shell.
+                </p>
+                <a
+                  href="/docs/cli/"
+                  class="inline-link"
+                  data-i18n-en="Read the CLI reference"
+                  data-i18n-zh="查看 CLI 文档"
+                >Read the CLI reference</a>
+              </div>
+
+              <div class="code-shell">
+                <div class="code-head">
+                  <span class="mono">~/.local/bin/ctrlx</span>
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    data-copy="ctrlx doctor --json
+ctrlx new-room --name api --dir ~/projects/api
+ctrlx browser action open http://127.0.0.1:3000
+ctrlx agent fork start --to claude-code --worktree
+ctrlx notify --push &quot;Build passed on main&quot;"
+                    data-i18n-en="Copy"
+                    data-i18n-zh="复制"
+                  >Copy</button>
+                </div>
+                <pre class="code-body"><code><span class="tok-dim">$</span> ctrlx doctor --json
+<span class="tok-dim">$</span> ctrlx new-room --name api --dir ~/projects/api
+<span class="tok-dim">$</span> ctrlx browser action open http://127.0.0.1:3000
+<span class="tok-dim">$</span> ctrlx agent fork start --to claude-code --worktree
+<span class="tok-dim">$</span> ctrlx notify --push "Build passed on main"</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band band--rule" id="agents">
+        <div class="shell">
+          <div class="section-head">
+            <h2
+              data-i18n-en="Real tmux underneath. Seven native CLIs on top."
+              data-i18n-zh="底层真 tmux，原生整合七款 CLI Agent。"
+            >
+              Real tmux underneath. Seven native CLIs on top.
+            </h2>
+            <p
+              class="body-copy"
+              data-i18n-en="No closed chat wrapper. Keep your existing CLI logins, Mac Keychain providers, and full terminal power, or connect any custom agent through the open sidecar contract."
+              data-i18n-zh="不做封闭聊天套壳。继续使用你现有的 CLI 登录态与 Mac Keychain Provider，也支持通过开放 Sidecar 协议接入自定义 Agent。"
+            >
+              No closed chat wrapper. Keep your existing CLI logins, Mac Keychain providers, and full terminal power, or connect any custom agent through the open sidecar contract.
+            </p>
+          </div>
+
+          <div class="matrix-wrap">
+            <table class="agent-matrix">
+              <thead>
+                <tr>
+                  <th scope="col" data-i18n-en="Agent" data-i18n-zh="Agent">Agent</th>
+                  <th scope="col" data-i18n-en="Integration" data-i18n-zh="架构">Integration</th>
+                  <th scope="col" data-i18n-en="Status and telemetry" data-i18n-zh="状态与遥测">Status and telemetry</th>
+                  <th scope="col" data-i18n-en="Handoff and workspace" data-i18n-zh="交接与工作区">Handoff and workspace</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  agents.map((agent) => (
+                    <tr>
+                      <td class="cell-name">{agent.name}</td>
+                      <td class="cell-mono" data-i18n-en={agent.archEn} data-i18n-zh={agent.archZh}>
+                        {agent.archEn}
+                      </td>
+                      <td data-i18n-en={agent.hooksEn} data-i18n-zh={agent.hooksZh}>
+                        {agent.hooksEn}
+                      </td>
+                      <td data-i18n-en={agent.handoffEn} data-i18n-zh={agent.handoffZh}>
+                        {agent.handoffEn}
+                      </td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="band band--rule" id="install">
+        <div class="shell install-split">
+          <div class="security-copy">
+            <h2
+              data-i18n-en="Your keys. Your Mac. Your relay."
+              data-i18n-zh="你的密钥，你的 Mac，你的中继。"
+            >
+              Your keys. Your Mac. Your relay.
+            </h2>
+            <p
+              class="body-copy"
+              data-i18n-en="Paired devices exchange X25519 keys on first pairing and derive session keys with HKDF. Every terminal byte, keystroke, file, and event is sealed with ChaCha20-Poly1305 on-device. Both sides connect outbound with zero open inbound ports."
+              data-i18n-zh="配对时两端直接交换 X25519 公钥并经 HKDF 派生会话密钥，所有终端字节、按键、文件与事件均在设备端以 ChaCha20-Poly1305 加密。两端均为出站连接，Host 无需开放任何入站端口。"
+            >
+              Paired devices exchange X25519 keys on first pairing and derive session keys with HKDF. Every terminal byte, keystroke, file, and event is sealed with ChaCha20-Poly1305 on-device. Both sides connect outbound with zero open inbound ports.
+            </p>
+            <div class="crypto-spec mono">
+              <span>X25519 + HKDF-SHA256</span>
+              <span>ChaCha20-Poly1305</span>
+              <span>GNU AGPL-3.0</span>
+            </div>
+            <a
+              href="/security/"
+              class="inline-link"
+              data-i18n-en="Read the security architecture"
+              data-i18n-zh="阅读完整安全架构"
+            >Read the security architecture</a>
+          </div>
+
+          <div class="install-box">
+            <div class="seg-control install-tabs" role="tablist" aria-label="Install target">
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn is-active"
+                aria-selected="true"
+                data-install-tab="mac"
+                data-i18n-en="Mac Host"
+                data-i18n-zh="Mac 端"
+              >Mac Host</button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                aria-selected="false"
+                data-install-tab="ios"
+                data-i18n-en="iPhone and iPad"
+                data-i18n-zh="iPhone / iPad"
+              >iPhone and iPad</button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                aria-selected="false"
+                data-install-tab="relay"
+                data-i18n-en="Self-Host Relay"
+                data-i18n-zh="自建 Relay"
+              >Self-Host Relay</button>
+            </div>
+
+            <div class="install-panel is-active" data-install-panel="mac">
+              <div class="code-shell">
+                <div class="code-head">
+                  <span class="mono" data-i18n-en="Apple Silicon · macOS 26+ · tmux" data-i18n-zh="Apple Silicon · macOS 26+ · tmux">
+                    Apple Silicon · macOS 26+ · tmux
+                  </span>
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    data-copy="brew install tmux && curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh | bash"
+                    data-i18n-en="Copy"
+                    data-i18n-zh="复制"
+                  >Copy</button>
+                </div>
+                <pre class="code-body"><code><span class="tok-dim">$</span> brew install tmux
+<span class="tok-dim">$</span> curl -fsSL \
+  https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh \
+  | bash</code></pre>
+              </div>
+              <p
+                class="install-note"
+                data-i18n-en="Published Mac builds are Developer ID signed and notarized by Apple. Works completely standalone on one Mac."
+                data-i18n-zh="已发布的 Mac 安装包均通过 Apple Developer ID 签名与公证，单台 Mac 即可完整独立使用。"
+              >
+                Published Mac builds are Developer ID signed and notarized by Apple. Works completely standalone on one Mac.
+              </p>
+            </div>
+
+            <div class="install-panel" data-install-panel="ios" hidden>
+              <div class="ios-install-card">
+                <h3 data-i18n-en="CtrlX for iPhone and iPad" data-i18n-zh="CtrlX iPhone / iPad 客户端">
+                  CtrlX for iPhone and iPad
+                </h3>
+                <p
+                  data-i18n-en="Requires iOS or iPadOS 18+. Pair in seconds with a one-time code from your Host Mac, with zero accounts required."
+                  data-i18n-zh="需 iOS / iPadOS 18+。通过 Mac Host 生成的一次性配对码几秒完成端到端加密配对，无需注册账号。"
+                >
+                  Requires iOS or iPadOS 18+. Pair in seconds with a one-time code from your Host Mac, with zero accounts required.
+                </p>
+                <a
+                  href="https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn-primary"
+                  data-i18n-en="Download on US App Store"
+                  data-i18n-zh="前往美区 App Store 下载"
+                >Download on US App Store</a>
+              </div>
+              <p
+                class="install-note"
+                data-i18n-en="Outside the US App Store, build from the open-source repository with Xcode or install a signed IPA from Mac."
+                data-i18n-zh="其他地区可从开源仓库使用 Xcode 本地签名构建，或从 Mac 端直接安装已签名 IPA。"
+              >
+                Outside the US App Store, build from the open-source repository with Xcode or install a signed IPA from Mac.
+              </p>
+            </div>
+
+            <div class="install-panel" data-install-panel="relay" hidden>
+              <div class="code-shell">
+                <div class="code-head">
+                  <span class="mono">Vapor · Docker Compose</span>
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    data-copy="git clone https://github.com/zengjice/ctrlx
+cd ctrlx
+./sbin/auto-env.sh && ./sbin/start_server.sh"
+                    data-i18n-en="Copy"
+                    data-i18n-zh="复制"
+                  >Copy</button>
+                </div>
+                <pre class="code-body"><code><span class="tok-dim">$</span> git clone https://github.com/zengjice/ctrlx
+<span class="tok-dim">$</span> cd ctrlx
+<span class="tok-dim">$</span> ./sbin/auto-env.sh &amp;&amp; ./sbin/start_server.sh</code></pre>
+              </div>
+              <p
+                class="install-note"
+                data-i18n-en="One lightweight Swift Vapor server handles pairing, presence, and ciphertext routing on your own domain."
+                data-i18n-zh="单个轻量 Swift Vapor 服务即可在自有域名上完成配对、在线状态与密文路由。"
+              >
+                One lightweight Swift Vapor server handles pairing, presence, and ciphertext routing on your own domain.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band band--rule" id="faq">
+        <div class="shell faq-shell">
+          <h2 data-i18n-en="Questions" data-i18n-zh="常见问题">Questions</h2>
+          <div class="faq-list">
+            {
+              faqs.map((item, idx) => (
+                <details class="faq-item" open={idx === 0}>
+                  <summary class="faq-summary">
+                    <span data-i18n-en={item.qEn} data-i18n-zh={item.qZh}>{item.qEn}</span>
+                    <span class="faq-plus" aria-hidden="true">+</span>
+                  </summary>
+                  <p class="faq-answer" data-i18n-en={item.aEn} data-i18n-zh={item.aZh}>
+                    {item.aEn}
+                  </p>
+                </details>
+              ))
+            }
+          </div>
+        </div>
+      </section>
+
+      <section class="band band--rule closing">
+        <div class="shell closing-inner">
+          <h2
+            class="closing-title"
+            data-i18n-en="Keep the terminal. See the work."
+            data-i18n-zh="保留真实终端，看见真实结果。"
+          >
+            Keep the terminal. See the work.
+          </h2>
+          <p
+            class="closing-sub"
+            data-i18n-en="Native Swift for Apple Silicon and iOS. Fully open source under GNU AGPL-3.0."
+            data-i18n-zh="原生 Swift 打造，支持 Apple Silicon 与 iOS，基于 GNU AGPL-3.0 全栈开源。"
+          >
+            Native Swift for Apple Silicon and iOS. Fully open source under GNU AGPL-3.0.
+          </p>
+          <a
+            href="https://github.com/zengjice/ctrlx"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn-primary"
+            data-i18n-en="Explore on GitHub"
+            data-i18n-zh="前往 GitHub 仓库"
+          >Explore on GitHub</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="shell footer-inner">
+        <div class="footer-brand">
+          <span class="footer-name">CtrlX</span>
+          <span class="footer-origin">GNU AGPL-3.0</span>
+        </div>
+
+        <nav class="footer-links" aria-label="Footer navigation">
+          <a href="/docs/" data-i18n-en="Docs" data-i18n-zh="文档">Docs</a>
+          <a href="/security/" data-i18n-en="Security" data-i18n-zh="安全">Security</a>
+          <a href="/pricing/" data-i18n-en="Pricing" data-i18n-zh="价格">Pricing</a>
+          <a href="/docs/privacy" data-i18n-en="Privacy" data-i18n-zh="隐私政策">Privacy</a>
+          <a
+            href="https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552"
+            target="_blank"
+            rel="noopener noreferrer"
+          >App Store</a>
+          <a
+            href="https://github.com/zengjice/ctrlx"
+            target="_blank"
+            rel="noopener noreferrer"
+          >GitHub</a>
+        </nav>
       </div>
-    </div>
-  </section>
-</Base>
+    </footer>
 
-<style>
-  .mac-showcase {
-    padding: 0 var(--space-4) var(--space-8);
-  }
+    <script>
+      const stageMeta = {
+        browser: {
+          dark: "/media/mac-browser-dark.webp",
+          light: "/media/mac-browser-light.webp",
+          alt: "CtrlX Mac workbench showing Codex in a split terminal beside the built-in Chromium browser previewing Orbit Notes.",
+          en: "Split real tmux output beside the Host Chromium browser. Agents open localhost, click flows, and hand control to you anytime.",
+          zh: "左侧保留真实 tmux 终端，右侧内置 Host Chromium 浏览器，Agent 亲自操作 localhost 并支持随时人工接管。",
+        },
+        simulator: {
+          dark: "/media/mac-simulator-dark.webp",
+          light: "/media/mac-simulator-light.webp",
+          alt: "CtrlX Mac workbench showing Codex beside a private iOS Simulator running the native Orbit Notes app.",
+          en: "Build, launch, tap, and record native iOS apps inside a private Simulator right next to your agent terminal.",
+          zh: "在终端旁的私有 iOS 模拟器里直接构建、点击与录制原生 App，无需频繁切回 Xcode。",
+        },
+        orbie: {
+          dark: "/media/mac-orbie-dark.webp",
+          light: "/media/mac-orbie-light.webp",
+          alt: "Orbie global assistant window displaying a rich interactive HTML report with Design, Build, and Ship cards.",
+          en: "Summon Orbie globally from any Mac app to delegate tasks across Rooms and inspect rich HTML, SVG, or Mermaid reports.",
+          zh: "任意界面快捷键唤起全局助理 Orbie，跨项目委派任务并直接查看彩色交互式 HTML、SVG 与 Mermaid 报告。",
+        },
+      };
 
-  .mac-showcase-heading {
-    max-width: 720px;
-    margin-bottom: var(--space-8);
-  }
+      const phoneMeta = {
+        remote: {
+          src: "/media/iphone-remote.webp",
+          alt: "CtrlX iOS app remotely displaying the Orbit Notes app running inside the Mac iOS Simulator with an Annotate button.",
+          en: "iPhone Viewer controlling the Host Mac simulator with one-tap Annotate. Captured in an isolated simulator.",
+          zh: "iPhone 端直接接管 Mac 上的模拟器，支持一键圈红标注并回传原对话（隔离模拟器实录）。",
+        },
+        terminal: {
+          src: "/media/iphone-terminal.webp",
+          alt: "CtrlX iOS app displaying a live tmux terminal with Codex output and custom touch keyboard bar.",
+          en: "Full PTY terminal streaming over tmux with custom quick-action keys and instant scrollback.",
+          zh: "基于真实 tmux 的完整 PTY 终端流，配自定义触控快捷键盘条与流畅历史回滚。",
+        },
+        workflow: {
+          src: "/media/iphone-workflow.webp",
+          alt: "CtrlX iOS visual Workflow map showing Initial development, Review, and Judge findings steps.",
+          en: "Monitor and edit multi-agent Workflows from your phone, including human acceptance gates and retries.",
+          zh: "在手机端查看并编辑多 Agent Workflow 拓扑，随时处理人工验收门禁与节点恢复。",
+        },
+      };
 
-  .mac-showcase-heading .eyebrow {
-    color: var(--color-accent);
-  }
+      let currentLang = "en";
+      let currentStageView = "browser";
+      let currentStageTheme = "dark";
+      let currentPhoneView = "remote";
+      let stageReqId = 0;
+      let phoneReqId = 0;
 
-  .mac-showcase-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-8);
-  }
+      const stageImg = document.getElementById("stage-img");
+      const stageCaption = document.getElementById("stage-caption");
+      const phoneImg = document.getElementById("phone-img");
+      const phoneNote = document.getElementById("phone-note");
 
-  .mac-shot-wide {
-    grid-column: 1 / -1;
-  }
+      function updateStage() {
+        const meta = stageMeta[currentStageView];
+        const nextSrc = meta[currentStageTheme];
+        if (stageImg) {
+          const reqId = ++stageReqId;
+          if (stageImg.getAttribute("src") === nextSrc) {
+            stageImg.alt = meta.alt;
+            stageImg.classList.remove("is-swapping");
+          } else {
+            stageImg.classList.add("is-swapping");
+            const pre = new Image();
+            pre.onload = () => {
+              if (reqId !== stageReqId) return;
+              stageImg.src = nextSrc;
+              stageImg.alt = meta.alt;
+              requestAnimationFrame(() => {
+                if (reqId !== stageReqId) return;
+                stageImg.classList.remove("is-swapping");
+              });
+            };
+            pre.onerror = () => {
+              if (reqId !== stageReqId) return;
+              stageImg.classList.remove("is-swapping");
+            };
+            pre.src = nextSrc;
+          }
+        }
+        if (stageCaption) stageCaption.textContent = meta[currentLang];
+      }
 
-  .mac-shot-image {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    aspect-ratio: 6 / 5;
-    padding: var(--space-4);
-    border: 1px solid var(--color-divider);
-    border-radius: var(--radius-lg);
-    background: var(--color-surface);
-    cursor: zoom-in;
-  }
+      function updatePhone() {
+        const meta = phoneMeta[currentPhoneView];
+        if (phoneImg) {
+          const reqId = ++phoneReqId;
+          if (phoneImg.getAttribute("src") === meta.src) {
+            phoneImg.alt = meta.alt;
+            phoneImg.classList.remove("is-swapping");
+          } else {
+            phoneImg.classList.add("is-swapping");
+            const pre = new Image();
+            pre.onload = () => {
+              if (reqId !== phoneReqId) return;
+              phoneImg.src = meta.src;
+              phoneImg.alt = meta.alt;
+              requestAnimationFrame(() => {
+                if (reqId !== phoneReqId) return;
+                phoneImg.classList.remove("is-swapping");
+              });
+            };
+            pre.onerror = () => {
+              if (reqId !== phoneReqId) return;
+              phoneImg.classList.remove("is-swapping");
+            };
+            pre.src = meta.src;
+          }
+        }
+        if (phoneNote) phoneNote.textContent = meta[currentLang];
+      }
 
-  .mac-shot-wide .mac-shot-image {
-    aspect-ratio: auto;
-  }
+      function applyLanguage(lang) {
+        currentLang = lang;
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        document.documentElement.dataset.lang = lang;
 
-  .mac-shot-image img {
-    width: 100%;
-    height: auto;
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow-md);
-  }
+        document.querySelectorAll("[data-i18n-en]").forEach((el) => {
+          const val = lang === "zh" ? el.getAttribute("data-i18n-zh") : el.getAttribute("data-i18n-en");
+          if (val !== null) el.textContent = val;
+        });
 
-  .mac-shot figcaption {
-    display: flex;
-    gap: var(--space-3);
-    margin-top: var(--space-4);
-    font-size: 14px;
-    color: var(--color-text);
-  }
+        document.querySelectorAll("[data-lang-btn]").forEach((btn) => {
+          const active = btn.getAttribute("data-lang-btn") === lang;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-pressed", String(active));
+        });
 
-  .mac-shot-number {
-    color: var(--color-accent);
-  }
+        updateStage();
+        updatePhone();
+      }
 
-  .mac-shot h3 {
-    font-size: 20px;
-  }
+      document.querySelectorAll("[data-lang-btn]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          applyLanguage(btn.getAttribute("data-lang-btn") || "en");
+        });
+      });
 
-  .mac-shot p {
-    margin-bottom: 0;
-  }
+      document.querySelectorAll("[data-stage-view]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          currentStageView = btn.getAttribute("data-stage-view") || "browser";
+          document.querySelectorAll("[data-stage-view]").forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle("is-active", active);
+            b.setAttribute("aria-selected", String(active));
+          });
+          updateStage();
+        });
+      });
 
-  .mac-showcase-note {
-    margin-top: var(--space-6);
-    font-size: 13px;
-  }
+      document.querySelectorAll("[data-stage-theme]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          currentStageTheme = btn.getAttribute("data-stage-theme") || "dark";
+          document.querySelectorAll("[data-stage-theme]").forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle("is-active", active);
+            b.setAttribute("aria-pressed", String(active));
+          });
+          updateStage();
+        });
+      });
 
-  @media (max-width: 640px) {
-    .mac-showcase-grid {
-      grid-template-columns: 1fr;
-    }
+      document.querySelectorAll("[data-phone-view]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          currentPhoneView = btn.getAttribute("data-phone-view") || "remote";
+          document.querySelectorAll("[data-phone-view]").forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle("is-active", active);
+            b.setAttribute("aria-selected", String(active));
+          });
+          updatePhone();
+        });
+      });
 
-    .mac-shot-image {
-      aspect-ratio: auto;
-      padding: var(--space-2);
-    }
-  }
-</style>
+      function wireTabs(tabAttr, panelAttr) {
+        const tabs = document.querySelectorAll(`[${tabAttr}]`);
+        const panels = document.querySelectorAll(`[${panelAttr}]`);
+        tabs.forEach((tab) => {
+          tab.addEventListener("click", () => {
+            const key = tab.getAttribute(tabAttr);
+            tabs.forEach((t) => {
+              const active = t === tab;
+              t.classList.toggle("is-active", active);
+              t.setAttribute("aria-selected", String(active));
+            });
+            panels.forEach((p) => {
+              const match = p.getAttribute(panelAttr) === key;
+              p.classList.toggle("is-active", match);
+              p.hidden = !match;
+            });
+          });
+        });
+      }
+
+      wireTabs("data-arch-tab", "data-arch-panel");
+      wireTabs("data-install-tab", "data-install-panel");
+
+      document.querySelectorAll("[data-copy]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const text = btn.getAttribute("data-copy") || "";
+          try {
+            await navigator.clipboard.writeText(text);
+            const doneLabel = currentLang === "zh" ? "已复制" : "Copied";
+            const origLabel = currentLang === "zh" ? btn.getAttribute("data-i18n-zh") : btn.getAttribute("data-i18n-en");
+            btn.textContent = doneLabel;
+            btn.classList.add("is-copied");
+            setTimeout(() => {
+              btn.textContent = origLabel || "Copy";
+              btn.classList.remove("is-copied");
+            }, 1500);
+          } catch {}
+        });
+      });
+
+      // Translucent scrolled header separation via IntersectionObserver
+      const header = document.getElementById("site-header");
+      const sentinel = document.getElementById("nav-sentinel");
+      if (header && sentinel && "IntersectionObserver" in window) {
+        const obs = new IntersectionObserver(
+          (entries) => {
+            header.classList.toggle("is-scrolled", !entries[0].isIntersecting);
+          },
+          { threshold: 0 }
+        );
+        obs.observe(sentinel);
+      }
+
+      // Subtle interactive specular rim on hero workbench stage
+      const stage = document.getElementById("workbench-stage");
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (stage && !reducedMotion) {
+        stage.addEventListener("pointermove", (e) => {
+          const r = stage.getBoundingClientRect();
+          const x = ((e.clientX - r.left) / r.width) * 100;
+          const y = ((e.clientY - r.top) / r.height) * 100;
+          stage.style.setProperty("--mx", `${x.toFixed(1)}%`);
+          stage.style.setProperty("--my", `${y.toFixed(1)}%`);
+        });
+      }
+    </script>
+
+    <style is:global>
+      @font-face {
+        font-family: "Archivo";
+        font-style: normal;
+        font-weight: 400;
+        font-display: swap;
+        src: url("/fonts/archivo-latin.woff2") format("woff2");
+        unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+      }
+      @font-face {
+        font-family: "Archivo";
+        font-style: normal;
+        font-weight: 600;
+        font-display: swap;
+        src: url("/fonts/archivo-latin.woff2") format("woff2");
+        unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+      }
+      @font-face {
+        font-family: "Archivo";
+        font-style: normal;
+        font-weight: 800;
+        font-display: swap;
+        src: url("/fonts/archivo-latin.woff2") format("woff2");
+        unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+      }
+
+      :root {
+        --bg: #06070a;
+        --surface: #0d1016;
+        --surface-2: #151923;
+        --line: rgba(255, 255, 255, 0.085);
+        --line-strong: rgba(255, 255, 255, 0.16);
+        --ink: #f4f7fb;
+        --ink-muted: #98a3b5;
+        --accent: #6ee2b4;
+        --font-sans: "Archivo", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+        --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+
+        /* Strict 3-size body scale below hero */
+        --text-h: clamp(1.75rem, 3vw, 2.5rem);
+        --text-b: 1rem;
+        --text-s: 0.875rem;
+
+        --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: var(--font-sans);
+        -webkit-font-smoothing: antialiased;
+        text-rendering: geometricPrecision;
+      }
+
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-size: var(--text-b);
+        line-height: 1.62;
+        overflow-x: clip;
+      }
+
+      img {
+        display: block;
+        max-width: 100%;
+        height: auto;
+      }
+
+      a {
+        color: inherit;
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+      }
+
+      ::selection {
+        background: rgba(110, 226, 180, 0.24);
+        color: var(--ink);
+      }
+
+      .mono {
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .shell {
+        width: min(1160px, 100% - 48px);
+        margin-inline: auto;
+      }
+
+      #nav-sentinel {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 1px;
+        height: 24px;
+        pointer-events: none;
+      }
+
+      /* Header */
+      .site-header {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        z-index: 60;
+        border-bottom: 1px solid transparent;
+        background: transparent;
+        transition: background-color 200ms var(--ease-out), border-color 200ms var(--ease-out), backdrop-filter 200ms var(--ease-out);
+      }
+
+      .site-header.is-scrolled {
+        background: rgba(6, 7, 10, 0.88);
+        border-bottom-color: var(--line);
+        backdrop-filter: blur(22px) saturate(160%);
+        -webkit-backdrop-filter: blur(22px) saturate(160%);
+      }
+
+      .header-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        height: 68px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        text-decoration: none;
+        font-size: 1.1875rem;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        flex-shrink: 0;
+      }
+
+      .brand img {
+        width: 28px;
+        height: 28px;
+        border-radius: 7px;
+      }
+
+      .nav-links {
+        display: flex;
+        align-items: center;
+        gap: 26px;
+        font-size: var(--text-s);
+        font-weight: 400;
+        color: var(--ink-muted);
+      }
+
+      .nav-links a {
+        text-decoration: none;
+        transition: color 160ms var(--ease-out);
+        white-space: nowrap;
+      }
+
+      .nav-links a:hover {
+        color: var(--ink);
+      }
+
+      .header-actions {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-shrink: 0;
+      }
+
+      /* Primary button */
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 13px 26px;
+        border-radius: 10px;
+        background: var(--ink);
+        color: #06070a;
+        font-family: var(--font-sans);
+        font-size: var(--text-b);
+        font-weight: 600;
+        text-decoration: none;
+        border: 1px solid transparent;
+        cursor: pointer;
+        transition: transform 140ms var(--ease-out), background-color 160ms var(--ease-out), box-shadow 180ms var(--ease-out);
+      }
+
+      .btn-primary:hover {
+        background: #ffffff;
+        box-shadow: 0 10px 30px rgba(255, 255, 255, 0.12);
+      }
+
+      .btn-primary:active {
+        transform: scale(0.97);
+      }
+
+      .btn-primary--nav {
+        padding: 8px 16px;
+        font-size: var(--text-s);
+        border-radius: 8px;
+      }
+
+      /* Connected segmented control */
+      .seg-control {
+        display: inline-flex;
+        align-items: center;
+        padding: 3px;
+        border-radius: 10px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        gap: 2px;
+      }
+
+      .seg-control--compact {
+        padding: 2px;
+        border-radius: 8px;
+      }
+
+      .seg-btn {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: var(--ink-muted);
+        font-family: var(--font-sans);
+        font-size: var(--text-s);
+        font-weight: 600;
+        padding: 7px 14px;
+        border-radius: 7px;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: color 160ms var(--ease-out), background-color 160ms var(--ease-out), transform 120ms var(--ease-out);
+      }
+
+      .seg-control--compact .seg-btn {
+        padding: 5px 10px;
+      }
+
+      .seg-btn:hover {
+        color: var(--ink);
+      }
+
+      .seg-btn:active {
+        transform: scale(0.97);
+      }
+
+      .seg-btn.is-active {
+        background: var(--surface-2);
+        color: var(--ink);
+        box-shadow: inset 0 1px 0 var(--line-strong);
+      }
+
+      /* Hero */
+      .hero {
+        position: relative;
+        padding: 136px 0 96px;
+        overflow: hidden;
+      }
+
+      .hero-ambient {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        background:
+          radial-gradient(62% 46% at 50% -6%, rgba(164, 198, 238, 0.13) 0%, rgba(110, 226, 180, 0.04) 42%, transparent 74%),
+          linear-gradient(180deg, rgba(255, 255, 255, 0.025) 0%, transparent 180px);
+      }
+
+      .hero-inner {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+      }
+
+      .hero-title {
+        margin: 0;
+        max-width: 15ch;
+        font-size: clamp(2.75rem, 6.4vw, 5.25rem);
+        font-weight: 800;
+        line-height: 0.98;
+        letter-spacing: -0.04em;
+        background: linear-gradient(180deg, #ffffff 30%, #b8c2d1 100%);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+        text-wrap: balance;
+      }
+
+      html[data-lang="zh"] .hero-title {
+        max-width: 16ch;
+        line-height: 1.14;
+        letter-spacing: -0.02em;
+      }
+
+      html[data-lang="zh"] h2 {
+        line-height: 1.2;
+      }
+
+      .hero-lede {
+        margin: 24px 0 0;
+        max-width: 52ch;
+        font-size: var(--text-b);
+        color: var(--ink-muted);
+        text-wrap: pretty;
+      }
+
+      .hero-cta {
+        margin-top: 32px;
+      }
+
+      .stage-controls {
+        margin-top: 48px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .workbench-stage {
+        --mx: 50%;
+        --my: 0%;
+        width: 100%;
+        margin: 20px 0 0;
+      }
+
+      .stage-frame {
+        position: relative;
+        padding: 1px;
+        border-radius: 18px;
+        background:
+          radial-gradient(480px circle at var(--mx) var(--my), rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.06) 55%, rgba(255, 255, 255, 0.04) 100%);
+        box-shadow:
+          0 40px 100px rgba(0, 0, 0, 0.72),
+          0 0 0 1px rgba(255, 255, 255, 0.04);
+        overflow: hidden;
+      }
+
+      .stage-frame img {
+        width: 100%;
+        border-radius: 17px;
+        background: var(--surface);
+        transition: opacity 200ms var(--ease-out), transform 220ms var(--ease-out);
+      }
+
+      .stage-frame img.is-swapping {
+        opacity: 0.35;
+        transform: scale(0.992);
+      }
+
+      .stage-caption {
+        margin: 18px auto 0;
+        max-width: 64ch;
+        font-size: var(--text-s);
+        color: var(--ink-muted);
+      }
+
+      /* Section rhythm */
+      .band {
+        padding: 108px 0;
+        scroll-margin-top: 72px;
+      }
+
+      .split-editorial > *,
+      .workflow-split > *,
+      .cli-split > *,
+      .install-split > *,
+      .arch-panel,
+      .install-panel,
+      .code-shell,
+      .diagram-surface,
+      .matrix-wrap {
+        min-width: 0;
+        max-width: 100%;
+      }
+
+      .band--rule {
+        border-top: 1px solid var(--line);
+      }
+
+      h2 {
+        margin: 0;
+        font-size: var(--text-h);
+        font-weight: 800;
+        line-height: 1.08;
+        letter-spacing: -0.03em;
+        color: var(--ink);
+        text-wrap: balance;
+      }
+
+      h3 {
+        margin: 0 0 6px;
+        font-size: var(--text-b);
+        font-weight: 600;
+        line-height: 1.35;
+        color: var(--ink);
+      }
+
+      .body-copy {
+        margin: 18px 0 0;
+        max-width: 58ch;
+        font-size: var(--text-b);
+        color: var(--ink-muted);
+        text-wrap: pretty;
+      }
+
+      .section-head {
+        max-width: 680px;
+      }
+
+      .inline-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 22px;
+        font-size: var(--text-s);
+        font-weight: 600;
+        color: var(--ink);
+        text-decoration: none;
+        border-bottom: 1px solid var(--line-strong);
+        padding-bottom: 2px;
+        transition: border-color 160ms var(--ease-out), color 160ms var(--ease-out);
+      }
+
+      .inline-link:hover {
+        color: var(--accent);
+        border-bottom-color: var(--accent);
+      }
+
+      /* Section 2: Remote & Annotation Editorial Split */
+      .split-editorial {
+        display: grid;
+        grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+        gap: 72px;
+        align-items: center;
+      }
+
+      .feature-list {
+        list-style: none;
+        margin: 36px 0 0;
+        padding: 0;
+        display: grid;
+        gap: 24px;
+      }
+
+      .feature-list li {
+        padding-top: 24px;
+        border-top: 1px solid var(--line);
+      }
+
+      .feature-list p {
+        margin: 0;
+        font-size: var(--text-b);
+        color: var(--ink-muted);
+        max-width: 54ch;
+      }
+
+      .phone-showcase {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+
+      .phone-tabs {
+        margin-bottom: 24px;
+      }
+
+      .phone-device {
+        width: min(320px, 100%);
+        padding: 10px;
+        border-radius: 44px;
+        background: linear-gradient(155deg, #272c38 0%, #0f1219 48%, #1e232e 100%);
+        border: 1px solid var(--line-strong);
+        box-shadow:
+          0 36px 80px rgba(0, 0, 0, 0.72),
+          inset 0 1px 0 rgba(255, 255, 255, 0.12);
+      }
+
+      .phone-device--compact {
+        width: min(296px, 100%);
+      }
+
+      .phone-screen {
+        border-radius: 34px;
+        overflow: hidden;
+        background: #000000;
+      }
+
+      .phone-screen img {
+        width: 100%;
+        transition: opacity 180ms var(--ease-out), transform 200ms var(--ease-out);
+      }
+
+      .phone-screen img.is-swapping {
+        opacity: 0.35;
+        transform: scale(0.985);
+      }
+
+      .phone-note {
+        margin: 18px 0 0;
+        max-width: 36ch;
+        text-align: center;
+        font-size: var(--text-s);
+        color: var(--ink-muted);
+      }
+
+      /* Section 3: Orchestration Theater */
+      .arch-tabs {
+        margin-top: 36px;
+      }
+
+      .arch-panel {
+        margin-top: 28px;
+      }
+
+      .diagram-surface {
+        padding: 28px 24px;
+        border-radius: 16px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        overflow-x: auto;
+      }
+
+      .handoff-svg {
+        width: 100%;
+        min-width: 720px;
+        height: auto;
+        display: block;
+      }
+
+      .three-col-notes {
+        margin-top: 32px;
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 32px;
+      }
+
+      .three-col-notes > div {
+        padding-top: 20px;
+        border-top: 1px solid var(--line);
+      }
+
+      .three-col-notes p {
+        margin: 0;
+        font-size: var(--text-b);
+        color: var(--ink-muted);
+      }
+
+      .workflow-split,
+      .cli-split {
+        display: grid;
+        grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+        gap: 56px;
+        align-items: center;
+        padding-top: 12px;
+      }
+
+      .workflow-media {
+        display: flex;
+        justify-content: center;
+      }
+
+      /* Code shell */
+      .code-shell {
+        border-radius: 14px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        overflow: hidden;
+      }
+
+      .code-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--line);
+        font-size: var(--text-s);
+        color: var(--ink-muted);
+      }
+
+      .copy-btn {
+        appearance: none;
+        border: 1px solid var(--line-strong);
+        background: var(--surface-2);
+        color: var(--ink);
+        font-family: var(--font-sans);
+        font-size: var(--text-s);
+        font-weight: 600;
+        padding: 5px 12px;
+        border-radius: 7px;
+        cursor: pointer;
+        transition: border-color 160ms var(--ease-out), color 160ms var(--ease-out), transform 120ms var(--ease-out);
+      }
+
+      .copy-btn:hover {
+        border-color: rgba(255, 255, 255, 0.34);
+      }
+
+      .copy-btn:active {
+        transform: scale(0.96);
+      }
+
+      .copy-btn.is-copied {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+
+      .code-body {
+        margin: 0;
+        padding: 20px;
+        font-family: var(--font-mono);
+        font-size: var(--text-s);
+        line-height: 1.85;
+        color: var(--ink);
+        overflow-x: auto;
+      }
+
+      .tok-dim {
+        color: var(--accent);
+        margin-right: 4px;
+      }
+
+      /* Section 4: Agent Matrix */
+      .matrix-wrap {
+        margin-top: 40px;
+        overflow-x: auto;
+      }
+
+      .agent-matrix {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+        font-size: var(--text-s);
+      }
+
+      .agent-matrix th {
+        padding: 0 16px 14px 0;
+        font-weight: 600;
+        color: var(--ink-muted);
+        border-bottom: 1px solid var(--line-strong);
+        white-space: nowrap;
+      }
+
+      .agent-matrix td {
+        padding: 18px 16px 18px 0;
+        border-bottom: 1px solid var(--line);
+        color: var(--ink-muted);
+        vertical-align: top;
+      }
+
+      .agent-matrix tr:last-child td {
+        border-bottom-color: var(--line-strong);
+      }
+
+      .cell-name {
+        font-weight: 600;
+        color: var(--ink) !important;
+        white-space: nowrap;
+      }
+
+      .cell-mono {
+        font-family: var(--font-mono);
+        white-space: nowrap;
+      }
+
+      /* Section 5: Security & Install */
+      .install-split {
+        display: grid;
+        grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+        gap: 64px;
+        align-items: start;
+      }
+
+      .crypto-spec {
+        margin-top: 28px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px 24px;
+        padding-top: 20px;
+        border-top: 1px solid var(--line);
+        font-size: var(--text-s);
+        color: var(--ink);
+      }
+
+      .install-tabs {
+        margin-bottom: 20px;
+      }
+
+      .install-note {
+        margin: 14px 0 0;
+        font-size: var(--text-s);
+        color: var(--ink-muted);
+      }
+
+      .ios-install-card {
+        padding: 28px;
+        border-radius: 14px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+      }
+
+      .ios-install-card p {
+        margin: 8px 0 22px;
+        font-size: var(--text-b);
+        color: var(--ink-muted);
+      }
+
+      /* Section 6: FAQ */
+      .faq-shell {
+        max-width: 820px;
+      }
+
+      .faq-list {
+        margin-top: 32px;
+        border-top: 1px solid var(--line-strong);
+      }
+
+      .faq-item {
+        border-bottom: 1px solid var(--line);
+      }
+
+      .faq-summary {
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 20px;
+        padding: 22px 0;
+        font-size: var(--text-b);
+        font-weight: 600;
+        color: var(--ink);
+        cursor: pointer;
+      }
+
+      .faq-summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .faq-plus {
+        font-family: var(--font-mono);
+        color: var(--ink-muted);
+        flex-shrink: 0;
+        transition: transform 180ms var(--ease-out), color 180ms var(--ease-out);
+      }
+
+      .faq-item[open] .faq-plus {
+        transform: rotate(45deg);
+        color: var(--accent);
+      }
+
+      .faq-answer {
+        margin: 0 0 24px;
+        max-width: 64ch;
+        font-size: var(--text-b);
+        color: var(--ink-muted);
+      }
+
+      /* Closing band */
+      .closing {
+        text-align: center;
+        background: radial-gradient(60% 80% at 50% 100%, rgba(110, 226, 180, 0.08), transparent 72%);
+      }
+
+      .closing-inner {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+      }
+
+      .closing-title {
+        max-width: 16ch;
+      }
+
+      .closing-sub {
+        margin: 18px 0 32px;
+        max-width: 48ch;
+        font-size: var(--text-b);
+        color: var(--ink-muted);
+      }
+
+      /* Footer */
+      .site-footer {
+        border-top: 1px solid var(--line);
+        padding: 36px 0 48px;
+        font-size: var(--text-s);
+        color: var(--ink-muted);
+      }
+
+      .footer-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 20px;
+      }
+
+      .footer-brand {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px 18px;
+      }
+
+      .footer-name {
+        font-weight: 800;
+        color: var(--ink);
+        letter-spacing: -0.02em;
+      }
+
+      .footer-links {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 22px;
+      }
+
+      .footer-links a {
+        text-decoration: none;
+        transition: color 160ms var(--ease-out);
+      }
+
+      .footer-links a:hover {
+        color: var(--ink);
+      }
+
+      /* Responsive */
+      @media (max-width: 960px) {
+        .nav-links {
+          display: none;
+        }
+
+        .split-editorial,
+        .workflow-split,
+        .cli-split,
+        .install-split {
+          grid-template-columns: 1fr;
+          gap: 48px;
+        }
+
+        .three-col-notes {
+          grid-template-columns: 1fr;
+          gap: 24px;
+        }
+      }
+
+      @media (max-width: 640px) {
+        .shell {
+          width: min(1160px, 100% - 32px);
+        }
+
+        .hero {
+          padding: 112px 0 72px;
+        }
+
+        .band {
+          padding: 76px 0;
+        }
+
+        .stage-frame {
+          border-radius: 12px;
+        }
+
+        .stage-frame img {
+          border-radius: 11px;
+        }
+
+        .diagram-surface {
+          padding: 18px 14px;
+        }
+
+        .seg-control {
+          max-width: 100%;
+          overflow-x: auto;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+
+        .btn-primary,
+        .seg-btn,
+        .copy-btn,
+        .stage-frame img,
+        .phone-screen img,
+        .faq-plus,
+        .site-header {
+          transition: opacity 150ms ease;
+        }
+
+        .btn-primary:active,
+        .seg-btn:active,
+        .copy-btn:active,
+        .stage-frame img.is-swapping,
+        .phone-screen img.is-swapping {
+          transform: none;
+        }
+      }
+
+      @media (prefers-reduced-transparency: reduce) {
+        .site-header.is-scrolled {
+          background: var(--bg);
+          backdrop-filter: none;
+          -webkit-backdrop-filter: none;
+        }
+      }
+    </style>
+  </body>
+</html>
