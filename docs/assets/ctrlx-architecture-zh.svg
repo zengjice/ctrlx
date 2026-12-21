@@ -72,8 +72,8 @@
         <circle cx="9" cy="-7" r="1.8"/>
       </g>
       <text x="84" y="174" font-size="15.5" font-weight="700">Orbie / Orbiter</text>
-      <text x="60" y="196" font-size="12" fill="#D5CBF2">全局快捷唤起 · 独立支线分身</text>
-      <text x="60" y="213" font-size="11.5" fill="#A59AC9">委派调度 · 交互式 HTML 报告</text>
+      <text x="60" y="196" font-size="12" fill="#D5CBF2">全局快捷 · 飞书私聊 · 定时分身</text>
+      <text x="60" y="213" font-size="11.5" fill="#A59AC9">项目委派 · 自动评审 · HTML 报告</text>
 
       <!-- Orbie -> Workflow arrow -->
       <text x="296" y="178" text-anchor="middle" font-size="11.5" fill="#C9BAFA">控制</text>

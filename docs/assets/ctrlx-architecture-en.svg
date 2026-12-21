@@ -72,8 +72,8 @@
         <circle cx="9" cy="-7" r="1.8"/>
       </g>
       <text x="84" y="174" font-size="15.5" font-weight="700">Orbie / Orbiter</text>
-      <text x="60" y="196" font-size="11.8" fill="#D5CBF2">Global hotkey · Side-task forks</text>
-      <text x="60" y="213" font-size="11.3" fill="#A59AC9">Delegation · Rich HTML reports</text>
+      <text x="60" y="196" font-size="11.8" fill="#D5CBF2">Hotkey · Feishu · Scheduled bots</text>
+      <text x="60" y="213" font-size="11.3" fill="#A59AC9">Delegation · Review · HTML reports</text>
 
       <!-- Orbie -> Workflow arrow -->
       <text x="296" y="178" text-anchor="middle" font-size="11" fill="#C9BAFA">controls</text>
