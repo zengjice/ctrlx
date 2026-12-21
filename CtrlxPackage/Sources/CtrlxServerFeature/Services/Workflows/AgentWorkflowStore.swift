@@ -206,6 +206,27 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     var earlyCompletions: [UUID: [AgentWorkflowContinuationCompletion]]?
     var notifications: [UUID: AgentWorkflowNotification]?
 
+    private static func sameStartSelection(
+        _ lhs: [UUID: AgentWorkflowInstance]?,
+        _ rhs: [UUID: AgentWorkflowInstance]?
+    ) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (left?, right?):
+            guard left.count == right.count else { return false }
+            return left.allSatisfy { role, expected in
+                guard let candidate = right[role] else { return false }
+                return expected.id == candidate.id
+                    && expected.agentID == candidate.agentID
+                    && expected.matchesBinding(candidate)
+                    && expected.workingDirectory == candidate.workingDirectory
+            }
+        default:
+            return false
+        }
+    }
+
     func existingStart(
         _ requestID: UUID, definitionID: UUID, revision: Int, initialInput: AgentWorkflowInput?,
         roleBindings: [UUID: AgentWorkflowTarget]?, expectedInstances: [UUID: AgentWorkflowInstance]?
@@ -214,8 +235,8 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         guard
             run.definition.id == definitionID, run.definition.revision == revision,
             initialInput == nil || initialInput == run.definition.initialInput,
-            startSelections?[requestID] == expectedInstances,
-            roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key] == $0.value }) ?? true else {
+            Self.sameStartSelection(startSelections?[requestID], expectedInstances),
+            roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key]?.agentID == $0.value.agentID }) ?? true else {
             throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
         }
         return run
@@ -1048,7 +1069,7 @@ actor AgentWorkflowStore {
                 Set(expectedInstances.keys) == instanceIDs,
                 expectedInstances.allSatisfy({ role, expected in
                     guard let live = definition.instance(for: role, in: instances) else { return false }
-                    return expected.target == live.target && expected.matchesBinding(live) && expected.workingDirectory == live.workingDirectory
+                    return expected.agentID == live.agentID && expected.matchesBinding(live) && expected.workingDirectory == live.workingDirectory
                 }) else {
                 throw AgentWorkflowStartRejection("The Agent process, conversation or project changed before submission. Nothing was sent.")
             }

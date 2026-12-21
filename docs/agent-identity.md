@@ -152,6 +152,46 @@ be retroactively repaired.
 Rollback requires preserving new records and restoring the corresponding schema
 backup; replacing the App alone does not promise backward readability.
 
+## Naming and dual-track conversation identity
+
+Reserve `agentID` / `AgentID` strictly for the durable `(hostID, paneID)` tab
+identity. Use `pluginID` for the coding-agent engine (`"codex"`, `"claude-code"`,
+…), `chatID` for Orbie/Orbiter panel conversation entries (`OrbiterRecord.id`),
+and `paneID` / `tmuxPane` for raw tmux pane keys (`"%5"`). Wire-frozen Codable
+keys (`PaneState.claudeSessionID`, `ResourceTabRequest.Operation` labels) keep
+their existing serialized names for cross-version compatibility.
+
+`PaneState` keeps two deliberately separate conversation fields:
+- `agentControlTarget?.conversationID` (`verifiedControlConversationID`): the
+  Host-verified live control-plane target used for rename and model/effort
+  switching (available before the first turn on native Codex threads; cleared
+  immediately on switch, unknown state, or exit).
+- `claudeSessionID`: the durable Hook / OTLP / Fork / Agent Chat conversation
+  key. Lookup via `MirrorWindowManager.paneId(forClaudeSessionID:)` uses strict
+  uniqueness (`resolvePaneId(forClaudeSessionID:)`) and refuses ambiguous
+  multi-pane matches rather than picking an arbitrary entry.
+
+Host and plugin caches keyed by raw `%pane` (`verifiedWriterSessionsByPane`,
+`openCodeControlRuntimeByPane`, `agentModelCatalogs`, `skippedCodexHookReviews`,
+`OpenCodePluginCore.rootSessions`, `AntigravityPluginCore.lsEndpointsByPane`)
+are pruned via explicit `ClosedPanePruneTarget` records (carrying prior
+process/server metadata and refresh start time) when `MirrorWindowManager`
+removes closed panes, re-checking live `paneStates` and kernel process liveness
+before eviction so concurrently starting, rebound, or tmux-restarted same-ID
+panes are never dropped.
+
+Workflow approvals, start-selection checks, Orbie discovery matches, and
+`AgentModelDisplayCache.Key` compare durable `agentID` / `(serverID, paneUUID)`
+so moving a running Agent tab across windows preserves identity without
+weakening process or conversation binding guards.
+
+Crashed hook-owned sessions without `SessionEnd` are retired only on positive
+proof of death: a previously single-process verified owner whose kernel
+`runtimeID` no longer matches, with no detected successor agent, and either
+`pane_dead == 1` or two independent snapshots at least 2 seconds apart showing
+a known interactive shell foreground without intervening hook events.
+
 Implementation and acceptance status live in
-[the staged plan](v3.1.0/agent-identity/IMPLEMENTATION_PLAN.md). Compilation,
+[the staged plan](v3.1.0/agent-identity/IMPLEMENTATION_PLAN.md) and
+[identity hardening design](agent-identity-hardening-design.md). Compilation,
 isolated fixtures and actual cross-device acceptance are recorded separately.

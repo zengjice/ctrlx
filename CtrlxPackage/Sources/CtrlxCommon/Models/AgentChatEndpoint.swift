@@ -113,6 +113,8 @@ public struct AgentChatEndpoint {
         return response
     }
 
+    /// Intentionally binds to the durable `claudeSessionID` (not `agentControlTarget`);
+    /// pre-first-turn Codex native threads are verified separately by `inspectChatInput`.
     public static func target(pane: PaneState) -> AgentChatTarget? {
         guard let identity = pane.workspaceIdentity, let pluginID = pane.agentSession?.pluginID, AgentChatWire.engineIDs.contains(pluginID) else { return nil }
         return .init(workspacePane: identity, pluginID: pluginID, conversationID: pane.claudeSessionID)

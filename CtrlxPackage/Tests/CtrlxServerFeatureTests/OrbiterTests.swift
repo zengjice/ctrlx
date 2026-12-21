@@ -98,7 +98,7 @@ struct OrbiterTests {
         service.draft.goal = "Selected material"
         service.draft.directory = f.root.path
         let id = try await service.create(pluginID: plugin, providerID: "custom")
-        service.historyAgentID = id
+        service.historyChatID = id
         #expect(f.writes.isEmpty)
         #expect(service.agents[0].creation?.providerID == "custom")
         for i in 0..<20 {
@@ -162,7 +162,7 @@ struct OrbiterTests {
             _ = try await service.create(pluginID: "codex", providerID: nil)
         }
         let id = try #require(service.agents.first?.id)
-        service.historyAgentID = id
+        service.historyChatID = id
         let store = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("workflow.json"), hostID: f.hostID)
         f.workflowStore = store
         let instances = try await store.reconcile(f.observations)

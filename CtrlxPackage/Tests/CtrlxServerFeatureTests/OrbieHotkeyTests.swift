@@ -17,7 +17,7 @@ struct OrbieHotkeyTests {
             var presented = 0
             controller.start { presented += 1 }
             controller.showConversation("orbiter")
-            #expect(controller.selectedAgentID == "orbiter")
+            #expect(controller.selectedChatID == "orbiter")
             let first = controller.navigationID
             #expect(controller.latestHistoryRequestID == first)
             controller.completeLatestHistoryRequest(UUID())
@@ -25,7 +25,7 @@ struct OrbieHotkeyTests {
             controller.completeLatestHistoryRequest(first)
             #expect(controller.latestHistoryRequestID == nil)
             controller.showConversation(nil)
-            #expect(controller.selectedAgentID == nil && controller.navigationID != first)
+            #expect(controller.selectedChatID == nil && controller.navigationID != first)
             let second = controller.navigationID
             controller.showConversation(nil)
             #expect(controller.navigationID != second && presented == 3)
@@ -46,10 +46,10 @@ struct OrbieHotkeyTests {
             let controller = OrbiePanelController(settings: AppSettings(), enabled: { true })
             controller.requestConversation("creation/expert")
             let request = controller.navigationID
-            controller.resolveSelectedAgentID("expert")
-            #expect(controller.selectedAgentID == "expert" && controller.latestHistoryRequestID == request)
-            controller.selectedAgentID = nil
-            controller.selectedAgentID = "expert"
+            controller.resolveSelectedChatID("expert")
+            #expect(controller.selectedChatID == "expert" && controller.latestHistoryRequestID == request)
+            controller.selectedChatID = nil
+            controller.selectedChatID = "expert"
             controller.completeLatestHistoryRequest(request)
             #expect(controller.latestHistoryRequestID == nil)
         }

@@ -90,7 +90,7 @@ struct OrbieChatHostTests {
         host.orbiePanel.start { }
         defer { host.orbiePanel.stop() }
         host.openAgentNotification(nil, pairID: nil, orbiter: .init(hostID: f.hostID, botID: bot.id))
-        #expect(host.orbiePanel.selectedAgentID == saved.id && f.launches.isEmpty)
+        #expect(host.orbiePanel.selectedChatID == saved.id && f.launches.isEmpty)
         try await f.cleanup()
     }
 
@@ -306,7 +306,7 @@ struct OrbieChatHostTests {
         let original = try #require(orbiters.currentInstance(oldRecord))
         try await recovery.capture(original.agentID, descriptor: .init(pluginID: "codex", sessionID: original.conversationID, projectPath: f.root.path, configurationRoot: f.root.path, usesDefaultConfiguration: true), invalidated: false)
         orbiters.drafts[oldID] = "Mac draft"
-        orbiters.historyAgentID = oldID
+        orbiters.historyChatID = oldID
         f.observations = []
         await orbiters.refresh()
         let host = coordinator(f, service: orbie)
@@ -320,7 +320,7 @@ struct OrbieChatHostTests {
         #expect(state.conversationID != oldID && state.redirectedFrom == oldID)
         #expect(state.previousConversationIDs?.contains(oldID) == true)
         #expect(state.instance?.conversationID == original.conversationID)
-        #expect(orbiters.historyAgentID == state.conversationID && orbiters.drafts[state.conversationID] == "Mac draft")
+        #expect(orbiters.historyChatID == state.conversationID && orbiters.drafts[state.conversationID] == "Mac draft")
         let reopened = await f.orbiters(recovery: recovery)
         #expect(reopened.record(forChatID: oldID)?.id == state.conversationID)
         await #expect(throws: AgentWorkflowError.self) {

@@ -310,7 +310,7 @@ struct OrbieDiscoveredAgent: Codable {
     let target: AgentWorkflowTarget
 
     func matches(_ instance: AgentWorkflowInstance) -> Bool {
-        target == instance.target && instanceID == instance.id && runtimeID == instance.processRuntimeID
+        target.agentID == instance.agentID && instanceID == instance.id && runtimeID == instance.processRuntimeID
             && pluginID == instance.pluginID && conversationID == instance.conversationID
             && project == instance.workingDirectory && id == "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
     }

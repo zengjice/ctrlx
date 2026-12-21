@@ -130,7 +130,7 @@ final class OrbiterService {
     }
 
     func history(_ record: OrbiterRecord) -> [AgentMessage] {
-        if historyAgentID == record.id {
+        if historyChatID == record.id {
             return historyPage.messages
         }
         return record.messageIDs.compactMap { id in messages.first { $0.id == id } }
@@ -143,13 +143,13 @@ final class OrbiterService {
     @discardableResult
     func loadHistory(endingAt id: UUID?, forAgentID expectedID: String? = nil) async -> Bool {
         guard
-            let selection = historyAgentID, expectedID == nil || expectedID == selection,
+            let selection = historyChatID, expectedID == nil || expectedID == selection,
             (try? await begin()) != nil else { return false }
         defer { finishOperation() }
-        guard historyAgentID == selection, let record = agents.first(where: { $0.id == selection }) else { return false }
+        guard historyChatID == selection, let record = agents.first(where: { $0.id == selection }) else { return false }
         historyEndID = id == record.messageIDs.last ? nil : id
         let loaded = await refreshContents(inspect: false)
-        return loaded && historyAgentID == selection && !Task.isCancelled
+        return loaded && historyChatID == selection && !Task.isCancelled
     }
 
     /// Role-level blocks independent of whether the terminal composer has a draft or is busy.
@@ -697,14 +697,14 @@ final class OrbiterService {
         guard record.bot == nil, record.id != oldKey else { return }
         drafts[record.id] = drafts.removeValue(forKey: oldKey) ?? record.draft
         localDraftAccess?.migrateKey(oldKey, record.id)
-        if historyAgentID == oldKey {
-            historyAgentID = record.id
+        if historyChatID == oldKey {
+            historyChatID = record.id
         }
     }
 
-    var historyAgentID: String? {
+    var historyChatID: String? {
         didSet {
-            if historyAgentID != oldValue {
+            if historyChatID != oldValue {
                 historyEndID = nil
                 historyPage = AgentMessagePage()
             }
@@ -779,9 +779,9 @@ final class OrbiterService {
                 }
             }
             refreshedMessages += recent
-            if historyAgentID == record.id {
+            if historyChatID == record.id {
                 let page = try await interaction.store.page(record.messageIDs, endingAt: historyEndID)
-                if historyAgentID == record.id {
+                if historyChatID == record.id {
                     historyPage = page
                 }
             }

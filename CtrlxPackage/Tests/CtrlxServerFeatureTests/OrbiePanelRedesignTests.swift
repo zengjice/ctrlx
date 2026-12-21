@@ -185,7 +185,7 @@ struct OrbiePanelRedesignTests {
             let web = try await waitForConversation("[...document.querySelectorAll('.actions button')].some(b=>b.textContent==='Suggested expert')", in: hosting)
             _ = try await web.evaluateJavaScript("[...document.querySelectorAll('.actions button')].find(b=>b.textContent==='Suggested expert').click()")
             _ = try await waitForConversation("document.body.textContent.includes('Expert conversation')", in: hosting)
-            #expect(coordinator.orbiePanel.selectedAgentID == id)
+            #expect(coordinator.orbiePanel.selectedChatID == id)
             #expect(coordinator.detachedWindows.sourcePaneRequest == nil)
             #expect(textView(in: hosting)?.string == "Expert draft")
             #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Orbie draft")

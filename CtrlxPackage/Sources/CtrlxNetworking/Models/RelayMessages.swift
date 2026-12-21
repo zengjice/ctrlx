@@ -608,6 +608,19 @@ public struct PaneState: Codable, Sendable, Identifiable {
     /// verified session identity; cleared immediately on switch/unverified/exit.
     /// Independent of `claudeSessionID` (Fork / Recovery / OTLP).
     public var agentControlTarget: AgentSessionControlTarget?
+
+    /// Verified live conversation ID published by the control plane, if any.
+    /// Independent of `claudeSessionID` (which backs Fork/Resume and OTLP joins).
+    public var verifiedControlConversationID: String? {
+        agentControlTarget?.conversationID
+    }
+
+    /// Best-effort conversation identifier for UI state keys and menu guards:
+    /// prefers the verified live control-plane conversation ID when present.
+    public var effectiveControlConversationID: String? {
+        agentControlTarget?.conversationID ?? claudeSessionID
+    }
+
     /// Latest run for this stable pane, supplied by the Host alongside Agent state.
     public var workflow: AgentWorkflowPaneStatus?
     /// Active cross-Agent handoff delivery status for this pane, if any.
@@ -654,10 +667,11 @@ public struct PaneState: Codable, Sendable, Identifiable {
 
     // MARK: - OTEL Telemetry (issue #597)
 
-    /// The Claude Code `session.id` (identical to the hook `session_id`) running
-    /// in this pane, used to join the OTEL telemetry channel to this pane. Set
-    /// from `applyState`; reset when a new session starts (e.g. `/clear`). This
-    /// is also the native conversation ID used for Mac local/Viewer Fork.
+    /// The durable/hook conversation session ID running in this pane (wire key
+    /// `claudeSessionID` frozen for cross-version compatibility across all plugins).
+    /// Used to join OTEL telemetry, Hook events, Fork/Resume, and Agent Chat.
+    /// Set from `applyState` / recovery; reset on new session or process exit.
+    /// Do not conflate with `agentControlTarget?.conversationID` (live control plane).
     public var claudeSessionID: String?
 
     /// The current permission mode reported by the OTEL

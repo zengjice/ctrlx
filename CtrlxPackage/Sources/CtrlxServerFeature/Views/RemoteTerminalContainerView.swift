@@ -16,7 +16,7 @@ struct RemoteTerminalContainerView: View {
     let hostName: String
     let connection: ViewerConnection
     let settings: AppSettings
-    var scrollingAgentID: String?
+    var scrollingPluginID: String?
     var codexQuestionID: String?
     /// The stable window key used by MirrorWindowManager to track this window
     var windowKey: String?
@@ -62,7 +62,7 @@ struct RemoteTerminalContainerView: View {
                 isHostConnected: connection.isHostConnected,
                 retryGeneration: streamRetryGeneration,
                 settings: settings,
-                scrollingAgentID: scrollingAgentID,
+                scrollingPluginID: scrollingPluginID,
                 codexQuestionID: codexQuestionID,
                 isEditorActive: isEditorActive,
                 autoFocus: autoFocus,
@@ -617,7 +617,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
     let isHostConnected: Bool
     let retryGeneration: Int
     let settings: AppSettings
-    let scrollingAgentID: String?
+    let scrollingPluginID: String?
     let codexQuestionID: String?
     let isEditorActive: Bool
     let autoFocus: Bool
@@ -654,7 +654,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
         coordinator.terminalView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
         coordinator.updateVisibility(isPresented: agentChatTerminalVisible)
         coordinator.terminalView.showsFocusIndicator = showsFocusIndicator
-        coordinator.terminalView.scrollingAgentID = scrollingAgentID
+        coordinator.terminalView.scrollingPluginID = scrollingPluginID
         coordinator.terminalView.codexQuestionID = codexQuestionID
 
         coordinator.start(
@@ -710,7 +710,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
         }
         let coordinator = context.coordinator
         nsView.showsFocusIndicator = showsFocusIndicator
-        nsView.scrollingAgentID = scrollingAgentID
+        nsView.scrollingPluginID = scrollingPluginID
         nsView.codexQuestionID = codexQuestionID
         context.coordinator.updateSettings(settings)
         context.coordinator.updateContainerSize(nsView.frame.size)

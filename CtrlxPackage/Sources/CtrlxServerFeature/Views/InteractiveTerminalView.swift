@@ -296,7 +296,7 @@
                 // Discrete mouse wheels still send one packet per notch.
                 let threshold = event.hasPreciseScrollingDeltas
                     ? max(Double(interactive.cellSize.height), 1) * TerminalMouseScroll.rowsPerEvent(
-                        agentID: interactive.scrollingAgentID,
+                        pluginID: interactive.scrollingPluginID,
                         alternateScreen: terminal.isCurrentBufferAlternate
                     )
                     : 1
@@ -401,7 +401,7 @@
             if
                 !linkOwnsMouseSequence,
                 let interactive = interactiveView,
-                interactive.scrollingAgentID == "antigravity",
+                interactive.scrollingPluginID == "antigravity",
                 interactive.shouldReportMouseEvent(event),
                 event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty {
                 applicationSelectionOrigin = event
@@ -431,7 +431,7 @@
         private func mirrorApplicationSelection(_ event: NSEvent) {
             guard
                 let origin = applicationSelectionOrigin,
-                let interactive = interactiveView, interactive.scrollingAgentID == "antigravity",
+                let interactive = interactiveView, interactive.scrollingPluginID == "antigravity",
                 interactive.shouldReportMouseEvent(event) else { return }
             if !mirrorsApplicationSelection {
                 guard
@@ -732,9 +732,9 @@
 
         /// Pane metadata, not text/title matching. Used for wheel sensitivity,
         /// Codex color adaptation and application-owned selection copying.
-        var scrollingAgentID: String? {
+        var scrollingPluginID: String? {
             didSet {
-                if oldValue != scrollingAgentID {
+                if oldValue != scrollingPluginID {
                     scrollOverlay?.resetScrollGesture()
                     updateExplicitColorTransform()
                 }
@@ -1681,7 +1681,7 @@
                     return true
                 }
                 if
-                    scrollingAgentID == "codex",
+                    scrollingPluginID == "codex",
                     let onRawInput {
                     // CSI-u preserves Command (Super); TmuxKey conversion would
                     // lose that modifier. Never substitute interrupting Ctrl+C.
@@ -1988,7 +1988,7 @@
         }
 
         fileprivate var isFullscreenCodex: Bool {
-            scrollingAgentID == "codex" && terminalView.getTerminal().isCurrentBufferAlternate
+            scrollingPluginID == "codex" && terminalView.getTerminal().isCurrentBufferAlternate
         }
 
         fileprivate func shouldReportScrollEvent(_ event: NSEvent) -> Bool {
@@ -2333,7 +2333,7 @@
         }
 
         private func updateExplicitColorTransform() {
-            guard let palette = appliedTheme?.palette, scrollingAgentID == "codex" else {
+            guard let palette = appliedTheme?.palette, scrollingPluginID == "codex" else {
                 terminalView.explicitColorTransform = nil
                 return
             }

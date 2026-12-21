@@ -1459,16 +1459,11 @@
 
         private func windowActionsMenu(_ window: TmuxWindow) -> some View {
             let sourcePane = window.panes.first(where: { $0.paneId == activePaneId }) ?? window.activePane
-            let sourceIdentity = sourcePane?.workspaceIdentity
-            let sourceRuntime = sourcePane?.agentSession?.processRuntimeID
-            let sourceConversation = sourcePane?.claudeSessionID
             let choose: @MainActor (@escaping @MainActor () -> Void) -> Void = { action in
                 guard
                     visibleTerminalWindow?.stableId == window.stableId,
                     let current = visibleTerminalWindow?.panes.first(where: { $0.paneId == activePaneId }) ?? visibleTerminalWindow?.activePane,
-                    current.paneId == sourcePane?.paneId, current.workspaceIdentity == sourceIdentity,
-                    current.agentSession?.processRuntimeID == sourceRuntime,
-                    current.claudeSessionID == sourceConversation else { return }
+                    WindowTabMenuState.matchesSelection(source: sourcePane, current: current) else { return }
                 action()
             }
             var actions = windowActions(window, includesWindowManagement: true, choose: { action in
@@ -2424,7 +2419,7 @@
                         paneId: pane.paneId,
                         hostId: hostId,
                         voiceInputPaneMetadata: VoiceInputPaneMetadata(pane: pane),
-                        scrollingAgentID: pane.agentSession?.pluginID,
+                        scrollingPluginID: pane.agentSession?.pluginID,
                         codexQuestionID: pane.codexQuestionID,
                         responseState: .constant(nil),
                         terminalTitle: Binding(

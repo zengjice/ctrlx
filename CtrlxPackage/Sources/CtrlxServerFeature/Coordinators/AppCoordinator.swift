@@ -3940,7 +3940,7 @@
                     self?.agentBrowser.updateBrowserRoutes(panes)
                     self?.hostFileTabs.updateRoutes(panes)
                     self?.agentSimulator.updateSimulatorRoutes(panes)
-                    winManager.updatePaneStates(from: panes)
+                    winManager.updatePaneStates(from: panes, observedAt: tmuxForCleanup.lastRefreshStartedAt)
                     await terminalStreaming.stopStreamsForClosedPanes(currentPanes: panes)
                     await paneStreaming.updateMonitoring(panes: panes)
                 }
@@ -3969,7 +3969,7 @@
                 guard !Task.isCancelled, let self else { return }
                 let panes = await self.tmuxService.refreshPanes()
                 guard !Task.isCancelled else { return }
-                self.windowManager.updatePaneStates(from: panes)
+                self.windowManager.updatePaneStates(from: panes, observedAt: self.tmuxService.lastRefreshStartedAt)
                 await self.paneStreamManager.updateMonitoring(panes: panes)
                 guard !Task.isCancelled else { return }
                 connectionManager?.enqueueSessionStateBroadcast()
@@ -4779,6 +4779,10 @@
                 await self?.broadcastBadgeDecreaseIfNeeded()
             }
 
+            windowManager.onClosedPanesPruned = { [weak self] closedPanes, prunedWindowIDs in
+                await self?.pruneClosedPaneCaches(closedPanes: closedPanes, prunedWindowIDs: prunedWindowIDs)
+            }
+
             // Process reconciliation is intentionally quiet when nothing
             // changed. A real classification change affects the full viewer
             // snapshot and potentially the iOS badge.
@@ -4806,7 +4810,7 @@
                     // periodic caller that may resume after the broadcast.
                     updateResources(tmuxService.panes)
                     editors?.reconcilePaneIdentities()
-                    windowManager?.updatePaneStates(from: tmuxService.panes)
+                    windowManager?.updatePaneStates(from: tmuxService.panes, observedAt: tmuxService.lastRefreshStartedAt)
                     agentSimulator?.updateSimulatorRoutes(tmuxService.panes)
                     files?.updateRoutes(tmuxService.panes)
                     browser?.updateBrowserRoutes(tmuxService.panes)

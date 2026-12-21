@@ -32,6 +32,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         let sequence: UInt64
         let order: UInt64
         let endpoint: AntigravityLSEndpoint?
+        let recordedAt: ContinuousClock.Instant
 
         func matches(processID: String, runtimeID: String) -> Bool {
             if let peer {
@@ -67,12 +68,14 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var command = "agy"
     var additionalConfigFolders: [String] = []
     var nativeAuthentication = ""
-    private struct PendingStop {
+    struct PendingStop {
         let sequence: UInt64
+        let peer: PluginIngressPeer?
+        let recordedAt: ContinuousClock.Instant
         let task: Task<Void, Never>
     }
 
-    private var pendingStops: [String: PendingStop] = [:]
+    var pendingStops: [String: PendingStop] = [:]
 
     /// Always strips loopback LS credentials before any frame reaches the sidecar.
     private func stripLSEndpointCredentials(from frame: IngressFrame) -> (stripped: IngressFrame, address: String?, csrf: String?) {
@@ -128,6 +131,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             nil
         }
         lsEndpointOrder &+= 1
+        let now = ContinuousClock.now
         let incoming = RegisteredLSEndpoint(
             peer: peer,
             processID: matchedOrigin?.processID,
@@ -136,7 +140,8 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             eventName: eventName,
             sequence: sequence,
             order: lsEndpointOrder,
-            endpoint: validConversation != nil ? candidateEndpoint : nil
+            endpoint: validConversation != nil ? candidateEndpoint : nil,
+            recordedAt: now
         )
 
         if let index = slots.firstIndex(where: { incoming.hasSameParentChain(as: $0) }) {
@@ -160,7 +165,8 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
                     eventName: eventName,
                     sequence: max(existing.sequence, sequence),
                     order: lsEndpointOrder,
-                    endpoint: nil
+                    endpoint: nil,
+                    recordedAt: now
                 )
             }
             lsEndpointsByPane[pane] = slots
@@ -250,7 +256,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             }
             await self?.expireStop(pane: pane, sequence: sequence)
         }
-        pendingStops[pane] = .init(sequence: sequence, task: task)
+        pendingStops[pane] = .init(sequence: sequence, peer: PluginIngressPeer.current, recordedAt: .now, task: task)
         return true
     }
 
@@ -353,6 +359,39 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             throw AgentPluginInstallError("Antigravity did not confirm CtrlX plugin version \(target). Retry installation in this configuration folder.")
         }
         return (after, true)
+    }
+
+    public func pruneClosedPanes(
+        _ targets: [ClosedPanePruneTarget],
+        isProcessAlive: @escaping @Sendable (_ processID: Int32, _ runtimeID: String) -> Bool
+    ) async {
+        guard !targets.isEmpty else { return }
+        for target in targets {
+            if let slots = lsEndpointsByPane[target.paneID] {
+                let remaining = slots.filter { slot in
+                    !target.shouldEvict(
+                        entryPluginID: Self.pluginID,
+                        peer: slot.peer,
+                        entryProcessID: slot.processID,
+                        entryRuntimeID: slot.runtimeID,
+                        recordedAt: slot.recordedAt,
+                        isProcessAlive: isProcessAlive
+                    )
+                }
+                lsEndpointsByPane[target.paneID] = remaining.isEmpty ? nil : remaining
+            }
+            if
+                let pending = pendingStops[target.paneID],
+                target.shouldEvict(
+                    entryPluginID: Self.pluginID,
+                    peer: pending.peer,
+                    recordedAt: pending.recordedAt,
+                    isProcessAlive: isProcessAlive
+                ) {
+                pending.task.cancel()
+                pendingStops.removeValue(forKey: target.paneID)
+            }
+        }
     }
 
     public func shutdown() async {

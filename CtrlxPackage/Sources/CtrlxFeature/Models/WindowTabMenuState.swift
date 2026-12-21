@@ -12,6 +12,7 @@ struct WindowTabMenuState: Equatable, Sendable {
         let pluginID: String?
         let agentName: String?
         let conversationID: String?
+        let controlTarget: AgentSessionControlTarget?
         let runtimeID: String?
         let source: AgentForkSource?
         let workspaceIdentity: WorkspacePaneIdentity?
@@ -23,10 +24,21 @@ struct WindowTabMenuState: Equatable, Sendable {
             self.pluginID = pane.agentSession?.pluginID
             self.agentName = pane.agentSession?.displayName
             self.conversationID = pane.claudeSessionID
+            self.controlTarget = pane.agentControlTarget
             self.runtimeID = pane.agentSession?.processRuntimeID
             self.source = AgentForkSource(pane: pane)
             self.workspaceIdentity = pane.workspaceIdentity
         }
+    }
+
+    static func matchesSelection(source: PaneState?, current: PaneState) -> Bool {
+        guard let source else { return false }
+        return current.paneId == source.paneId
+            && current.workspaceIdentity == source.workspaceIdentity
+            && current.agentSession?.pluginID == source.agentSession?.pluginID
+            && current.agentSession?.processRuntimeID == source.agentSession?.processRuntimeID
+            && current.claudeSessionID == source.claudeSessionID
+            && current.agentControlTarget == source.agentControlTarget
     }
 
     struct Resource: Equatable, Sendable {

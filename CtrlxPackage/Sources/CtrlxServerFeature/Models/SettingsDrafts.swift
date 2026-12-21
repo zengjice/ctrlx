@@ -4,7 +4,7 @@ import Observation
 @MainActor
 @Observable
 final class SettingsDrafts {
-    var selectedAgentID = ""
+    var selectedPluginID = ""
     var agentCommands: [String: String] = [:]
     var tmux: TmuxSettingsDraft?
 

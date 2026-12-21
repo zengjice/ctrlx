@@ -486,6 +486,8 @@ extension AppCoordinator {
         return live
     }
 
+    /// Intentionally validates against durable `claudeSessionID` (matching
+    /// `AgentWorkflowInstance.conversationID`, independent of `agentControlTarget`).
     private func validateChatTarget(_ target: AgentChatTarget, instance: AgentWorkflowInstance) throws {
         let pane = try AgentChatReadChecks.pane(for: target, hostID: instance.hostID, in: Array(windowManager.paneStates.values))
         guard

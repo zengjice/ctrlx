@@ -162,9 +162,9 @@ struct OrbiePanelTests {
             coordinator.agentRuntimeCatalog = .init(hostID: hostID) { _ in [] }
             var opened = 0
             coordinator.orbiePanel.start { opened += 1 }
-            coordinator.orbiePanel.selectedAgentID = "another conversation"
+            coordinator.orbiePanel.selectedChatID = "another conversation"
             coordinator.openAgentNotification(.init(hostID: hostID, paneID: paneID), pairID: nil)
-            #expect(opened == 1 && coordinator.orbiePanel.selectedAgentID == nil)
+            #expect(opened == 1 && coordinator.orbiePanel.selectedChatID == nil)
             #expect(coordinator.pendingMenuBarSelection == nil && coordinator.notificationNavigationIssue == nil)
             #expect(orbie.draft == "Keep local draft")
             #expect(try await workflows.snapshot().runs.isEmpty)
@@ -541,7 +541,7 @@ struct OrbiePanelTests {
                     }
                     try await Task.sleep(for: .milliseconds(10))
                 }
-                throw AgentWorkflowError("The selected reply did not render for \(coordinator.orbiePanel.selectedAgentID ?? "Orbie").")
+                throw AgentWorkflowError("The selected reply did not render for \(coordinator.orbiePanel.selectedChatID ?? "Orbie").")
             }
             _ = try await waitForReply("This is the selected Orbiter reply.")
             let main = try #require(find("orbie-sidebar-orbie", in: hosting))
@@ -564,11 +564,11 @@ struct OrbiePanelTests {
             try await Task.sleep(for: .milliseconds(80))
             #expect(find("orbie-sidebar-\(legacy)", in: hosting) == nil)
             let creation = try #require(orbiters.record(forChatID: legacy)?.creation)
-            coordinator.orbiePanel.selectedAgentID = "creation/\(creation.id.uuidString)"
+            coordinator.orbiePanel.selectedChatID = "creation/\(creation.id.uuidString)"
             _ = try await waitForReply("This is the earlier Agent reply.")
-            #expect(coordinator.orbiePanel.selectedAgentID == legacy)
+            #expect(coordinator.orbiePanel.selectedChatID == legacy)
             #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: id).text == "Orbiter private draft" && f.writes == writes)
-            coordinator.orbiePanel.selectedAgentID = nil
+            coordinator.orbiePanel.selectedChatID = nil
             let currentWeb = try await waitForReply("This is the original Orbie reply.")
             #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Orbie private draft")
             if let evidence = ProcessInfo.processInfo.environment["CTRLX_ORBIE_UI_EVIDENCE"] {

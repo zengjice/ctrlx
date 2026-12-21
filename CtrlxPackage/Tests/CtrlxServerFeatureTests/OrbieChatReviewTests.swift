@@ -313,7 +313,7 @@ struct OrbieChatReviewTests {
             coordinator.orbiters = service
             await coordinator.configureLocalOrbieDrafts()
             coordinator.localOrbieDrafts.setText("A private draft", host: "local", conversation: id)
-            coordinator.orbiePanel.selectedAgentID = id
+            coordinator.orbiePanel.selectedChatID = id
             let main = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
             let window = mount(main)
             defer { window.contentView = nil
@@ -333,7 +333,7 @@ struct OrbieChatReviewTests {
                 let sheet = try #require(window.sheets.first)
                 _ = try await control("Expert", in: sheet)
                 _ = try await control("Create Orbiter…", in: sheet)
-                #expect(service.contacts.isEmpty && coordinator.orbiePanel.selectedAgentID == id)
+                #expect(service.contacts.isEmpty && coordinator.orbiePanel.selectedChatID == id)
                 try press(await control("Close", in: sheet))
                 try await wait { window.sheets.isEmpty }
             } else if surface == "new-management" || surface == "alias-management" {
@@ -399,7 +399,7 @@ struct OrbieChatReviewTests {
             coordinator.orbie = orbie
             coordinator.orbiters = orbiters
             await coordinator.configureLocalOrbieDrafts()
-            coordinator.orbiePanel.selectedAgentID = selection
+            coordinator.orbiePanel.selectedChatID = selection
             let conversationKey = selection ?? OrbieChatWire.mainConversation
             coordinator.localOrbieDrafts.setText("Continue this conversation", host: "local", conversation: conversationKey)
             var hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
@@ -498,7 +498,7 @@ struct OrbieChatReviewTests {
             await coordinator.configureLocalOrbieDrafts()
             let selection: String? = orbiter ? id : nil
             let otherSelection: String? = mode == "same-service" ? otherID : orbiter ? nil : id
-            coordinator.orbiePanel.selectedAgentID = selection
+            coordinator.orbiePanel.selectedChatID = selection
             coordinator.localOrbieDrafts.setText("Main private draft", host: "local", conversation: "orbie")
             coordinator.localOrbieDrafts.setText("Expert private draft", host: "local", conversation: id)
             if let otherID {
@@ -536,7 +536,7 @@ struct OrbieChatReviewTests {
                 } else {
                     coordinator.orbiePanel.requestConversation(otherSelection)
                 }
-                try await wait { coordinator.orbiePanel.selectedAgentID == otherSelection && coordinator.orbiePanel.latestHistoryRequestID == nil }
+                try await wait { coordinator.orbiePanel.selectedChatID == otherSelection && coordinator.orbiePanel.latestHistoryRequestID == nil }
                 try await waitForReply("Verified reply 19", in: hosting)
                 let earlier = try await control("orbie-chat-earlier", in: hosting)
                 try await wait { self.enabled(earlier) && !busy(!orbiter) }
@@ -548,20 +548,20 @@ struct OrbieChatReviewTests {
             }
             try await wait { !busy(orbiter) && coordinator.orbiePanel.latestHistoryRequestID == nil }
             if mode == "same-service" {
-                try await wait { coordinator.orbiePanel.selectedAgentID == otherSelection }
+                try await wait { coordinator.orbiePanel.selectedChatID == otherSelection }
                 try await waitForReply("Other verified reply 19", in: hosting)
                 let earlier = try await control("orbie-chat-earlier", in: hosting)
                 try await wait { self.enabled(earlier) && !busy(true) }
                 try press(earlier)
                 try await waitForReply("Other verified reply 7", in: hosting)
-                #expect(coordinator.orbiePanel.selectedAgentID == otherSelection)
+                #expect(coordinator.orbiePanel.selectedChatID == otherSelection)
                 #expect(otherID.map { coordinator.localOrbieDrafts.draft(host: "local", conversation: $0).text } == "Other private draft")
             } else if mode == "switch" || mode == "newer" {
-                #expect(coordinator.orbiePanel.selectedAgentID == otherSelection)
+                #expect(coordinator.orbiePanel.selectedChatID == otherSelection)
                 try await waitForReply("Verified reply 7", in: hosting)
             } else {
                 try await waitForReply("Verified reply 19", in: hosting)
-                #expect(coordinator.orbiePanel.selectedAgentID == selection && coordinator.orbiePanel.pagination.cursor == nil)
+                #expect(coordinator.orbiePanel.selectedChatID == selection && coordinator.orbiePanel.pagination.cursor == nil)
             }
             #expect(f.writes.isEmpty && coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == "Main private draft" && coordinator.localOrbieDrafts.draft(host: "local", conversation: id).text == "Expert private draft")
             window.contentView = nil
@@ -577,7 +577,7 @@ struct OrbieChatReviewTests {
             #expect(!unavailable && cold.record == nil)
             let orbiters = await f.orbiters()
             orbiters.draft = .init(title: "Expert", goal: "Investigate", directory: f.root.path)
-            orbiters.historyAgentID = try await orbiters.create(pluginID: "codex", providerID: nil)
+            orbiters.historyChatID = try await orbiters.create(pluginID: "codex", providerID: nil)
             let invalid = UUID()
             if orbiter {
                 let wrongConversation = await orbiters.loadHistory(endingAt: nil, forAgentID: "another-conversation")
@@ -619,13 +619,13 @@ struct OrbieChatReviewTests {
             service.drafts[id] = "Continue investigating"
             try await service.send(id)
             coordinator.orbiters = service
-            service.historyAgentID = id
+            service.historyChatID = id
             await service.refresh(inspect: false)
             let before = String(repeating: "x", count: 32_000)
             coordinator.localOrbieDrafts.setText(before, host: "local", conversation: "orbie")
             let writes = f.writes
             let record = try #require(service.agents.first)
-            coordinator.orbiePanel.selectedAgentID = id
+            coordinator.orbiePanel.selectedChatID = id
             let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
             let window = mount(hosting)
             defer { window.contentView = nil
@@ -639,7 +639,7 @@ struct OrbieChatReviewTests {
             _ = try await web.evaluateJavaScript("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Give to Orbie')).click()")
             let error = "The Orbie draft is full. Send or shorten it before adding a reply."
             _ = try await control(error, in: hosting)
-            #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == before && f.writes == writes && coordinator.orbiePanel.selectedAgentID == id)
+            #expect(coordinator.localOrbieDrafts.draft(host: "local", conversation: "orbie").text == before && f.writes == writes && coordinator.orbiePanel.selectedChatID == id)
             #expect(service.history(record).contains { $0.isPending })
         }
     }
@@ -657,7 +657,7 @@ struct OrbieChatReviewTests {
                 id = try await f.startSavedBot(service, draft: "Investigate")
                 let record = try #require(service.agents.first)
                 instance = try #require(service.currentInstance(record))
-                service.historyAgentID = id
+                service.historyChatID = id
                 await service.refresh(inspect: false)
             }
             coordinator.orbiters = service
@@ -694,7 +694,7 @@ struct OrbieChatReviewTests {
                 }
                 hosting = NSHostingView(rootView: AnyView(RemoteOrbieConversation(host: host, target: .init(pairID: host.id), manager: manager, endpoint: endpoint).environment(coordinator).environment(\.scenePhase, .active)))
             } else {
-                coordinator.orbiePanel.selectedAgentID = isOrbiter ? id : nil
+                coordinator.orbiePanel.selectedChatID = isOrbiter ? id : nil
                 hosting = NSHostingView(rootView: AnyView(MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active)))
             }
             let window = mount(hosting)
@@ -1138,7 +1138,7 @@ struct OrbieChatReviewTests {
             #expect(f.launches.count == 1)
             coordinator.orbiters = service
             await coordinator.configureLocalOrbieDrafts()
-            coordinator.orbiePanel.selectedAgentID = record.id
+            coordinator.orbiePanel.selectedChatID = record.id
             let hosting = NSHostingView(rootView: MacOrbiePanelView().environment(coordinator).environment(\.scenePhase, .active))
             let window = mount(hosting)
             defer { window.contentView = nil

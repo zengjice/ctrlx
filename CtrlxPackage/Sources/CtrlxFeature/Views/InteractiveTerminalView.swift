@@ -138,7 +138,7 @@ enum TerminalCursorTapNavigation {
         }
 
         private func updateExplicitColorTransform() {
-            guard let palette = appliedTheme?.palette, scrollingAgentID == "codex" else {
+            guard let palette = appliedTheme?.palette, scrollingPluginID == "codex" else {
                 explicitColorTransform = nil
                 return
             }
@@ -220,9 +220,9 @@ enum TerminalCursorTapNavigation {
             enqueue: { [weak self] count, completion in self?.onExpandCodexQuestions?(count, completion) ?? false }
         )
 
-        var scrollingAgentID: String? {
+        var scrollingPluginID: String? {
             didSet {
-                if oldValue != scrollingAgentID {
+                if oldValue != scrollingPluginID {
                     cancelMouseScroll()
                     updateExplicitColorTransform()
                 }
@@ -352,7 +352,7 @@ enum TerminalCursorTapNavigation {
 
         private var isCodexFullscreenScroll: Bool {
             TerminalMouseScroll.rowsPerEvent(
-                agentID: scrollingAgentID, alternateScreen: getTerminal().isCurrentBufferAlternate
+                pluginID: scrollingPluginID, alternateScreen: getTerminal().isCurrentBufferAlternate
             ) == 3
         }
 
@@ -977,7 +977,7 @@ enum TerminalCursorTapNavigation {
             guard cellSize.width > 0, cellSize.height > 0, cols > 0, rows > 0 else { return }
 
             let threshold = Double(cellSize.height) * TerminalMouseScroll.rowsPerEvent(
-                agentID: scrollingAgentID, alternateScreen: terminal.isCurrentBufferAlternate
+                pluginID: scrollingPluginID, alternateScreen: terminal.isCurrentBufferAlternate
             )
             let lines = abs(mouseScrollAccumulator.consume(delta: deltaY, pointsPerEvent: threshold))
             guard lines > 0 else { return }
@@ -1043,7 +1043,7 @@ enum TerminalCursorTapNavigation {
                 lineText: closures.lineText, cellPayload: closures.cellPayload
             ).flatMap { URL(string: $0) }
             let liveRow = liveDisplayRow
-            let isQuestionInputArea = scrollingAgentID == "codex"
+            let isQuestionInputArea = scrollingPluginID == "codex"
                 && terminal.isCursorVisible && !terminal.synchronizedOutputActive
                 && point.x >= 0 && point.x < CGFloat(terminal.cols) * cellSize.width
                 && CodexQuestionInputArea.contains(
@@ -1067,7 +1067,7 @@ enum TerminalCursorTapNavigation {
                         tap: .init(column: pos.col, row: pos.row - terminal.buffer.yDisp),
                         mouseModeActive: isMouseModeActive
                     ),
-                isPlainTerminal: scrollingAgentID == nil && !terminal.isCurrentBufferAlternate
+                isPlainTerminal: scrollingPluginID == nil && !terminal.isCurrentBufferAlternate
                     && onKeyboardRequest != nil && !terminal.synchronizedOutputActive
                     && point.x >= 0 && point.x < CGFloat(terminal.cols) * cellSize.width
                     && pos.row >= liveRow && pos.row < liveRow + terminal.rows

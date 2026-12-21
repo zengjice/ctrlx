@@ -46,11 +46,11 @@ public struct NewAgentTabConfiguration: Identifiable {
         }
     }
 
-    func request(agentID: String, directory: String, providerID: String?) throws -> CreateTmuxWindow {
+    func request(pluginID: String, directory: String, providerID: String?) throws -> CreateTmuxWindow {
         if let unavailableReason {
             throw LaunchError(unavailableReason)
         }
-        guard let agent = agents.first(where: { $0.id == agentID }) else {
+        guard let agent = agents.first(where: { $0.id == pluginID }) else {
             throw LaunchError("This agent is no longer available on the selected Host.")
         }
         guard RoomDirectoryPath.isValid(directory) else {
@@ -59,7 +59,7 @@ public struct NewAgentTabConfiguration: Identifiable {
         return CreateTmuxWindow(
             sessionName: id.sessionName,
             workingDirectory: directory,
-            pluginID: agentID,
+            pluginID: pluginID,
             providerID: agent.providerID(for: providerID)
         )
     }
@@ -83,7 +83,7 @@ public struct NewAgentTabPanel: View {
     let showsHeader: Bool
     let title: LocalizedStringKey
     @Environment(\.dismiss) private var dismiss
-    @State private var launchingAgentID: String?
+    @State private var launchingPluginID: String?
     @State private var errorMessage: String?
 
     public init(configuration: NewAgentTabConfiguration, destinationDescription: String? = nil, showsHeader: Bool = true, title: LocalizedStringKey = "New Agent") {
@@ -100,7 +100,7 @@ public struct NewAgentTabPanel: View {
                     Text(title).font(.headline)
                     Spacer()
                     Button("Close") { dismiss() }
-                        .disabled(launchingAgentID != nil)
+                        .disabled(launchingPluginID != nil)
                 }
             }
             Text(destinationDescription ?? "New tab in \(configuration.id.sessionName)")
@@ -119,10 +119,10 @@ public struct NewAgentTabPanel: View {
                             initialDirectory: configuration.initialDirectory,
                             allowsDirectorySelection: configuration.allowsDirectorySelection,
                             directorySource: configuration.directorySource,
-                            isDisabled: launchingAgentID != nil || configuration.unavailableReason != nil,
-                            isLaunching: launchingAgentID == agent.id,
+                            isDisabled: launchingPluginID != nil || configuration.unavailableReason != nil,
+                            isLaunching: launchingPluginID == agent.id,
                             onStart: { directory, providerID in
-                                start(agentID: agent.id, directory: directory, providerID: providerID)
+                                start(pluginID: agent.id, directory: directory, providerID: providerID)
                             }
                         )
                     }
@@ -140,18 +140,18 @@ public struct NewAgentTabPanel: View {
         #if os(macOS)
             .frame(width: 480)
         #endif
-            .interactiveDismissDisabled(launchingAgentID != nil)
+            .interactiveDismissDisabled(launchingPluginID != nil)
             .accessibilityIdentifier("new-agent-tab-panel")
     }
 
-    private func start(agentID: String, directory: String, providerID: String?) {
-        guard launchingAgentID == nil else { return }
-        launchingAgentID = agentID
+    private func start(pluginID: String, directory: String, providerID: String?) {
+        guard launchingPluginID == nil else { return }
+        launchingPluginID = pluginID
         errorMessage = nil
         Task {
-            defer { launchingAgentID = nil }
+            defer { launchingPluginID = nil }
             do {
-                let request = try configuration.request(agentID: agentID, directory: directory, providerID: providerID)
+                let request = try configuration.request(pluginID: pluginID, directory: directory, providerID: providerID)
                 try await configuration.start(request)
                 dismiss()
             } catch {

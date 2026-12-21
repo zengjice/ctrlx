@@ -33,7 +33,7 @@ struct AgentMessageHistoryTests {
         try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(index)
         let main = await f.orbie()
         let orbiters = await f.orbiters()
-        orbiters.historyAgentID = agent.id
+        orbiters.historyChatID = agent.id
         await orbiters.refresh(inspect: false)
         #expect(main.historyPage.messages.map(\.id) == Array(ids.suffix(100)))
         #expect(orbiters.history(agent).map(\.id) == Array(ids.suffix(100)))
@@ -70,9 +70,9 @@ struct AgentMessageHistoryTests {
         #expect(orbiters.history(agent).map(\.id) == Array(ids.suffix(100)))
         #expect(main.historyPage.newerPageEndID == nil)
 
-        orbiters.historyAgentID = nil
+        orbiters.historyChatID = nil
         #expect(orbiters.historyPage.messages.isEmpty)
-        orbiters.historyAgentID = agent.id
+        orbiters.historyChatID = agent.id
         await orbiters.refresh(inspect: false)
         #expect(orbiters.history(agent).map(\.id) == Array(ids.suffix(100)))
         #expect(try await f.interaction.store.page([]).messages.isEmpty)

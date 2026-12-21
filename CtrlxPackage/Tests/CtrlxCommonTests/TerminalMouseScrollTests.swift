@@ -6,10 +6,10 @@ import Testing
 struct TerminalMouseScrollTests {
     @Test("Three-row compensation belongs only to fullscreen Codex")
     func profiles() {
-        #expect(TerminalMouseScroll.rowsPerEvent(agentID: "codex", alternateScreen: true) == 3)
-        #expect(TerminalMouseScroll.rowsPerEvent(agentID: "codex", alternateScreen: false) == 1)
+        #expect(TerminalMouseScroll.rowsPerEvent(pluginID: "codex", alternateScreen: true) == 3)
+        #expect(TerminalMouseScroll.rowsPerEvent(pluginID: "codex", alternateScreen: false) == 1)
         for agentID in [nil, "claude-code", "opencode", "vim"] {
-            #expect(TerminalMouseScroll.rowsPerEvent(agentID: agentID, alternateScreen: true) == 1)
+            #expect(TerminalMouseScroll.rowsPerEvent(pluginID: agentID, alternateScreen: true) == 1)
         }
     }
 

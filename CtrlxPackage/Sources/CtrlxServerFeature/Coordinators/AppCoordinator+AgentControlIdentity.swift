@@ -482,4 +482,34 @@ extension AppCoordinator {
         }
         return true
     }
+
+    func pruneClosedPaneCaches(closedPanes: [ClosedPanePruneTarget], prunedWindowIDs: Set<UUID>) async {
+        let activeClosedTargets = closedPanes.filter { windowManager.paneStates[$0.paneID] == nil }
+        let liveWindowIDs = Set(windowManager.paneStates.values.compactMap { $0.workspaceIdentity?.windowID })
+        let activePrunedWindowIDs = prunedWindowIDs.subtracting(liveWindowIDs)
+        for target in activeClosedTargets {
+            openCodeControlRuntimeByPane.removeValue(forKey: target.paneID)
+            agentModelCatalogs.removeValue(forKey: target.paneID)
+            skippedCodexHookReviews.removeValue(forKey: target.paneID)
+        }
+        for windowID in activePrunedWindowIDs {
+            windowRenameRevisions.removeValue(forKey: windowID)
+            windowRenameTitles.removeValue(forKey: windowID)
+        }
+        agentModelDisplayCache.prune(
+            hostID: "local",
+            identities: windowManager.paneStates.values.compactMap(\.workspaceIdentity)
+        )
+        if !activeClosedTargets.isEmpty {
+            @Dependency(AgentSessionIdentityClient.self) var identityClient
+            let isProcessAlive: @Sendable (Int32, String) -> Bool = { pid, runtimeID in
+                identityClient.runtimeID(String(pid)) == runtimeID
+            }
+            await pluginRegistry?.pruneClosedPanes(
+                activeClosedTargets,
+                livePaneIDs: { [weak windowManager] in windowManager.map { Set($0.paneStates.keys) } ?? [] },
+                isProcessAlive: isProcessAlive
+            )
+        }
+    }
 }

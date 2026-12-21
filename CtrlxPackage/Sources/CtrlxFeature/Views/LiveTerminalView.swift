@@ -16,7 +16,7 @@
         let paneId: String
         let hostId: String
         let voiceInputPaneMetadata: VoiceInputPaneMetadata
-        let scrollingAgentID: String?
+        let scrollingPluginID: String?
         let codexQuestionID: String?
 
         /// Binding to the response state for displaying response options above the terminal
@@ -168,7 +168,7 @@
             paneId: String,
             hostId: String,
             voiceInputPaneMetadata: VoiceInputPaneMetadata = .init(),
-            scrollingAgentID: String? = nil,
+            scrollingPluginID: String? = nil,
             codexQuestionID: String? = nil,
             responseState: Binding<ResponseState?>,
             terminalTitle: Binding<String?>,
@@ -210,7 +210,7 @@
             self.paneId = paneId
             self.hostId = hostId
             self.voiceInputPaneMetadata = voiceInputPaneMetadata
-            self.scrollingAgentID = scrollingAgentID
+            self.scrollingPluginID = scrollingPluginID
             self.codexQuestionID = codexQuestionID
             self._responseState = responseState
             self._terminalTitle = terminalTitle
@@ -638,7 +638,7 @@
                     TerminalStreamContainerView(
                         terminalState: state,
                         theme: settings.terminalTheme,
-                        scrollingAgentID: scrollingAgentID,
+                        scrollingPluginID: scrollingPluginID,
                         codexQuestionID: codexQuestionID,
                         inputEnabled: inputPresentation.inputEnabled,
                         mouseReportingEnabled: mouseReportingEnabled,
@@ -1612,7 +1612,7 @@
     struct TerminalStreamContainerView: UIViewRepresentable {
         let terminalState: TerminalState
         let theme: TerminalTheme
-        let scrollingAgentID: String?
+        let scrollingPluginID: String?
         let codexQuestionID: String?
 
         /// Whether this terminal owns the input accessory and accepts input.
@@ -1694,7 +1694,7 @@
             terminalView.onExpandCodexQuestions = onExpandCodexQuestions
             terminalView.codexQuestionID = codexQuestionID
             terminalView.questionExpansionEnabled = questionExpansionEnabled
-            terminalView.scrollingAgentID = scrollingAgentID
+            terminalView.scrollingPluginID = scrollingPluginID
 
             // Create an outer scroll view and a passive canvas. The canvas may
             // grow to fill the phone, but the SwiftTerm view itself must always
@@ -1898,7 +1898,7 @@
             terminalView.onExpandCodexQuestions = onExpandCodexQuestions
             terminalView.codexQuestionID = codexQuestionID
             terminalView.questionExpansionEnabled = questionExpansionEnabled
-            terminalView.scrollingAgentID = scrollingAgentID
+            terminalView.scrollingPluginID = scrollingPluginID
             context.coordinator.onViewportGridChange = onViewportGridChange
             context.coordinator.onKeyboardDismissed = onKeyboardDismissed
             context.coordinator.onInitialPresentation = onInitialPresentation

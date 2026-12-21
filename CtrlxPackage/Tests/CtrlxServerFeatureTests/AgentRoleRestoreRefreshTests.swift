@@ -150,7 +150,7 @@ struct AgentRoleRestoreRefreshTests {
         recovery = makeRecovery()
         orbie = await f.orbie(recovery: recovery)
         orbiters = await f.orbiters(recovery: recovery)
-        orbiters.historyAgentID = oldKey
+        orbiters.historyChatID = oldKey
         #expect(orbie.isRestoring && orbiters.restoringAgents.contains(original.agentID))
         ready.setValue(true)
         await orbie.refresh(inspect: false)
@@ -163,7 +163,7 @@ struct AgentRoleRestoreRefreshTests {
         #expect(restored.agentID != original.agentID && restored.conversationID == original.conversationID)
         #expect(!orbie.isRestoring && !orbie.tabClosed && !orbie.canRestore && orbie.issue == nil)
         #expect(orbiters.agents[0].agentID == restored.agentID && orbiters.restoringAgents.isEmpty)
-        #expect(orbiters.historyAgentID == orbiters.agents[0].id)
+        #expect(orbiters.historyChatID == orbiters.agents[0].id)
         #expect(orbiters.drafts[orbiters.agents[0].id] == "Orbiter draft" && orbiters.drafts[oldKey] == nil)
         #expect(orbiters.agents[0].materialsDirectories == [f.root.path])
         #expect(orbie.draft == "Retain my draft")

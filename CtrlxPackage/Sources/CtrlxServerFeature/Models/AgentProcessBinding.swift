@@ -12,6 +12,7 @@ struct AgentProcessBinding: Sendable {
 
     init?(paneID: String, workspacePane: WorkspacePaneIdentity, detected: TmuxService.DetectedAgentPane, runtimeID: (String) -> String?) {
         guard
+            detected.matchesWorkspaceServer(workspacePane),
             detected.processIDs.count == 1, let pid = detected.processIDs.first,
             let runtime = runtimeID(pid) else { return nil }
         self.paneID = paneID

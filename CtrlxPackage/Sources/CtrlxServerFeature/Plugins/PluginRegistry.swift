@@ -279,6 +279,23 @@
             active[id]
         }
 
+        /// Notifies all active plugin cores to drop stale per-pane state for panes
+        /// confirmed closed by the Host, re-checking `livePaneIDs` before each
+        /// core in case a pane ID was rebound while yielding.
+        public func pruneClosedPanes(
+            _ targets: [ClosedPanePruneTarget],
+            livePaneIDs: @MainActor () -> Set<String> = { [] },
+            isProcessAlive: @escaping @Sendable (_ processID: Int32, _ runtimeID: String) -> Bool
+        ) async {
+            let cores = Array(active.values)
+            for core in cores {
+                let live = livePaneIDs()
+                let remaining = targets.filter { !live.contains($0.paneID) }
+                guard !remaining.isEmpty else { return }
+                await core.pruneClosedPanes(remaining, isProcessAlive: isProcessAlive)
+            }
+        }
+
         func installCoreForTesting(_ id: String, core: any PluginCore) {
             active[id] = core
         }

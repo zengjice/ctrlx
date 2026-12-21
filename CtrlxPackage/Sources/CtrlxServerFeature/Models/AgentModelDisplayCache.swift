@@ -10,6 +10,29 @@ final class AgentModelDisplayCache {
         let pluginID: String
         var runtimeID: String? = nil
         var conversationID: String? = nil
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.hostID == rhs.hostID
+                && lhs.pane.serverID == rhs.pane.serverID
+                && lhs.pane.paneID == rhs.pane.paneID
+                && lhs.pluginID == rhs.pluginID
+                && lhs.runtimeID == rhs.runtimeID
+                && lhs.conversationID == rhs.conversationID
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(hostID)
+            hasher.combine(pane.serverID)
+            hasher.combine(pane.paneID)
+            hasher.combine(pluginID)
+            hasher.combine(runtimeID)
+            hasher.combine(conversationID)
+        }
+    }
+
+    private struct LivePaneKey: Hashable {
+        let serverID: String
+        let paneID: UUID
     }
 
     struct Entry {
@@ -35,7 +58,9 @@ final class AgentModelDisplayCache {
     }
 
     func prune(hostID: String, identities: [WorkspacePaneIdentity]) {
-        let live = Set(identities)
-        entries = entries.filter { $0.key.hostID != hostID || live.contains($0.key.pane) }
+        let live = Set(identities.map { LivePaneKey(serverID: $0.serverID, paneID: $0.paneID) })
+        entries = entries.filter {
+            $0.key.hostID != hostID || live.contains(LivePaneKey(serverID: $0.key.pane.serverID, paneID: $0.key.pane.paneID))
+        }
     }
 }

@@ -29,23 +29,40 @@ struct AgentModelStatusBar: View {
         displayKey.map { coordinator.agentModelSwitches.isSwitching($0) } ?? false
     }
 
+    static func matchesExpectedInstance(_ pane: PaneState, expected: AgentWorkflowInstance) -> Bool {
+        guard
+            let identity = pane.workspaceIdentity,
+            let pluginID = pane.agentSession?.pluginID,
+            identity.isSamePane(as: expected.workspacePane),
+            pluginID == expected.pluginID,
+            pane.agentSession?.processRuntimeID == expected.processRuntimeID else {
+            return false
+        }
+        let durable = pane.claudeSessionID ?? ""
+        let control = pane.verifiedControlConversationID
+        if expected.conversationID.isEmpty {
+            return durable.isEmpty
+        }
+        if let control, !durable.isEmpty, control != durable {
+            return false
+        }
+        return durable == expected.conversationID || control == expected.conversationID
+    }
+
     private var displayKey: AgentModelDisplayCache.Key? {
         if modelRequest != nil, let expectedInstance {
             return .init(hostID: hostID ?? "local", pane: expectedInstance.workspacePane, pluginID: expectedInstance.pluginID, runtimeID: expectedInstance.processRuntimeID, conversationID: expectedInstance.conversationID)
         }
-        guard let identity = pane?.workspaceIdentity, let pluginID = pane?.agentSession?.pluginID else { return nil }
-        if let expectedInstance {
-            guard
-                identity.isSamePane(as: expectedInstance.workspacePane),
-                pane?.agentSession?.processRuntimeID == expectedInstance.processRuntimeID,
-                (pane?.claudeSessionID ?? "") == expectedInstance.conversationID else { return nil }
+        guard let pane, let identity = pane.workspaceIdentity, let pluginID = pane.agentSession?.pluginID else { return nil }
+        if let expectedInstance, !Self.matchesExpectedInstance(pane, expected: expectedInstance) {
+            return nil
         }
         return .init(
             hostID: hostID ?? "local",
             pane: identity,
             pluginID: pluginID,
-            runtimeID: pane?.agentSession?.processRuntimeID,
-            conversationID: pane?.agentControlTarget?.conversationID ?? pane?.claudeSessionID
+            runtimeID: pane.agentSession?.processRuntimeID,
+            conversationID: pane.effectiveControlConversationID
         )
     }
 

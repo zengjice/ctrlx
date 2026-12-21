@@ -15,6 +15,7 @@ public actor OpenCodePluginCore: PluginCore, AgentWorkflowProviding, AgentSessio
         var childIDs: Set<String>
         var retiredIDs: Set<String>
         var hasExplicitSelection: Bool
+        var recordedAt: ContinuousClock.Instant = .now
 
         func startedStrictlyBefore(_ other: Self) -> Bool {
             guard let lhs = peer?.processes.first, let rhs = other.peer?.processes.first else {
@@ -260,6 +261,7 @@ public actor OpenCodePluginCore: PluginCore, AgentWorkflowProviding, AgentSessio
                 break
             }
 
+            current.recordedAt = .now
             table[pane] = current
         }
     }
@@ -288,7 +290,29 @@ public actor OpenCodePluginCore: PluginCore, AgentWorkflowProviding, AgentSessio
         await sidecar.installStatus(configRoot: configRoot)
     }
 
+    public func pruneClosedPanes(
+        _ targets: [ClosedPanePruneTarget],
+        isProcessAlive: @escaping @Sendable (_ processID: Int32, _ runtimeID: String) -> Bool
+    ) async {
+        guard !targets.isEmpty else { return }
+        rootSessions.withLock { table in
+            for target in targets {
+                guard let tracked = table[target.paneID] else { continue }
+                if
+                    target.shouldEvict(
+                        entryPluginID: Self.pluginID,
+                        peer: tracked.peer,
+                        recordedAt: tracked.recordedAt,
+                        isProcessAlive: isProcessAlive
+                    ) {
+                    table.removeValue(forKey: target.paneID)
+                }
+            }
+        }
+    }
+
     public func shutdown() async {
+        rootSessions.withLock { $0.removeAll() }
         await sidecar.shutdown()
     }
 
