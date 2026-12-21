@@ -1,6 +1,6 @@
 # Agent Session 控制面升级技术方案：Tab 会话重命名与 Model / Effort 切换
 
-- **状态**：设计草案（v1.5，已按五轮 Review 结论修订，可进入 Phase 0 实施）
+- **状态**：已实施（v1.5，Phase 0、Phase 1 与 Phase 2［OpenCode / Antigravity］已在 `control-plane` 分支落地并完成回归与真机 Codex 隔离验收）
 - **日期**：2026-12-21
 - **源码核对基线**：`84095227`
 - **适用范围**：CtrlX macOS Host（`CtrlxServerFeature`）、iOS / macOS Viewer（`CtrlxFeature` / `CtrlxCommon`）、跨端协议层（`CtrlxNetworking`）、插件协议层（`CtrlxPluginProtocol`）、各 Agent 插件核与 Sidecar 桥接（`CodexPluginCore`［含 `codex` / `traex`］、`ClaudeCodePluginCore`、`AntigravityPluginCore`、`OpenCodePluginCore`、`PiPluginCore`）
@@ -742,3 +742,20 @@ public struct SyncAgentSessionTitle: CommandSpec, Equatable {
 - 终端快照与原子提交守卫：`CtrlxPackage/Sources/CtrlxServerFeature/Services/AgentModelTmuxSubmission.swift`、`Services/Workflows/AgentWorkflowComposerInspection.swift`、`Services/WorkspaceRecovery/WorkspaceTerminalInputGuard.swift`
 - 进程绑定与会话身份：`CtrlxPackage/Sources/CtrlxServerFeature/Models/AgentProcessBinding.swift`、`Plugins/PluginResponseContext.swift`、`Services/AgentSessionIdentityClient.swift`、`Services/CodexProcessSessionReader.swift`、`Managers/MirrorWindowManager.swift`
 - 插件与原生通道：`CtrlxPackage/Sources/CodexPluginCore/Resources/native_chat.py`、`CodexNativeChatClient.swift`、`CodexPluginCore+Models.swift`、`CodexDistribution.swift`、`ClaudeCodePluginCore+Models.swift`、`plugins/opencode/opencode-bridge/ctrlx.js`、`plugins/pi/pi-bridge/ctrlx.ts`、`plugins/antigravity/scripts/hook.py`、`docs/plugins/traex.md`
+
+---
+
+## 9. 实施记录与验证证据
+
+- **Phase 0 / Phase 1 已落地**：
+  - 跨端协议（`CtrlxNetworking`）：`AgentControlWire.protocolVersion = 2`、`AgentControlTransport`、`AgentSessionControlTarget`、`AgentSessionRenameFeedback`（7 态）、`SyncAgentSessionTitle`、`SetWindowName.expectedAgentTarget`、`SessionStateMessage.agentControlProtocolVersion`、`PaneState.agentControlTarget`、`AgentModelSnapshot` 能力字段、`AgentModelControls.expectedConversationID`、`ManageAgentChat/ManageOrbieChat.expectedModelConversationID`、`AgentChatSnapshot/OrbieChatSnapshot.supportsWorkingModelSwitch`、超时对齐（20s / 25s）与旧 Host 门禁。
+  - 插件协议与 Codex 原生通道（`CtrlxPluginProtocol` / `CodexPluginCore`）：四态身份（`initialUnbound` / `switching` / `unknown` / `verified`）、`AgentSessionControlContext`、`AgentControlWriteOutcome`（7 态）、`native_chat.py` 单调状态发布 + 运行时 schema 探测 + `rename` / `models` / `set-model` 原生 RPC 与 post-send 只读回查；`distribution == .traex` 严格隔离。
+  - Host 控制面与锁序（`CtrlxServerFeature`）：`AgentPaneConfigWriteLock`、`AgentWorkflowInputGate` 单锁原子校验与 `performNativeControl`、二阶段解耦 Tab 改名 + 标题新鲜度守卫 + 有限首次启动等待（≤ 3s）+ 纯同步重试 `SyncAgentSessionTitle`、原生优先模型读写与 `.uncertain` 禁降级、Workflow `PreparedModelTarget` 保留与 TUI 自回退复用外层租约、TUI 首步最多 2 次零写入重试与 `#{pane_active}` 窗口活动守卫。
+  - Mac / iOS / Chat UI（`CtrlxCommon` / `CtrlxServerFeature` / `CtrlxFeature`）：共享非阻塞 `AgentSessionRenameBannerView`（仅 `canRetry && target != nil` 时展示重试）、`needsHumanResponse` 与 `allowsSwitchWhileWorking` 放行规则、旧 Host 门禁与空 `conversationID` 禁用。
+- **Phase 2 已落地与实测能力边界**：
+  - **OpenCode（实测 CLI `1.18.21`）**：在 `plugins/opencode/opencode-bridge/ctrlx.js`（同步至 `PluginBundles`）暴露按进程隔离的私密 Unix 控制 socket（`0700`/`0600` + `LOCAL_PEERPID` 鉴权），通过 `client.session.update` + `client.session.get` 实现原生改名并保留 TUI dialog 回退。
+  - **Antigravity（实测 CLI `1.6.1`）**：`plugins/antigravity/scripts/hook.py`（同步至 `PluginBundles`）仅向私密 ingress 传递 loopback LS 凭据，`AntigravityPluginCore` 在转发 sidecar 前剥离凭据并仅驻留内存，提供 `ConversationService/UpdateConversation` + `GetConversation` 原生改名并保留 `/rename` 回退。
+  - **Claude Code（实测 CLI `2.1.346`）**：维持 Session-only `'s'` 提交与二次打开 `/model` 权威回读。
+  - **Pi**：本机未安装 `pi` CLI，未宣称原生控制能力，保持既有 TUI 路径。
+- **隔离真机 `codex-cli 0.179.0` + `tmux 3.7b` 验收证据**：
+  - 使用独立 `HOME`/`CODEX_HOME`、独立 tmux socket 与本地 loopback 模拟 Provider 验证：首轮对话前已发布 `selectionState="verified"`、`hasHadConversation=true`、`selectionEpoch=1` 及 4 项原生控制能力；终端存在未发送草稿时 `rename` 返回 `applied`、`models` 返回 12 个模型且 `allowsSwitchWhileWorking=true`、陈旧 `expectedModel` 返回 `notSent(fallbackEligible: false)`、`set-model` 成功切换并经 `thread/read` 回读确认；全程终端草稿完好、`config.toml` 字节零变更、模拟 Provider 收到 0 次模型请求；`/new` 后 `selectionEpoch` 递增且针对旧 `conversationID` 的改名被 `notSent(fallbackEligible: false)` 拦截。

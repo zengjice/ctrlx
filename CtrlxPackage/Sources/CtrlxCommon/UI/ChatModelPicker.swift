@@ -30,6 +30,8 @@ public struct ChatModelPicker: View {
                 if let snapshot {
                     if let reason = snapshot.unavailableReason {
                         Text(reason).foregroundStyle(.secondary)
+                    } else if snapshot.conversationID == nil {
+                        Text("The active conversation could not be verified. Refresh before switching models.").foregroundStyle(.secondary)
                     }
                     if let warning = snapshot.catalogWarning {
                         Text(warning).foregroundStyle(.orange)
@@ -74,11 +76,21 @@ public struct ChatModelPicker: View {
 
     private func choice(_ selection: AgentModelSelection, title: String, snapshot: AgentModelSnapshot) -> some View {
         Button {
+            guard let expectedConversationID = snapshot.conversationID else {
+                issue = "The active conversation could not be verified. Refresh before switching models."
+                return
+            }
             changing = true
             Task { @MainActor in
                 defer { changing = false }
                 do {
-                    self.snapshot = try await request(.init(workspacePane: instance.workspacePane, runtimeID: snapshot.runtimeID, selection: selection, expectedSelection: snapshot.selection))
+                    self.snapshot = try await request(.init(
+                        workspacePane: instance.workspacePane,
+                        runtimeID: snapshot.runtimeID,
+                        selection: selection,
+                        expectedSelection: snapshot.selection,
+                        expectedConversationID: expectedConversationID
+                    ))
                     issue = nil
                     dismiss()
                 } catch { issue = error.localizedDescription }
@@ -91,6 +103,6 @@ public struct ChatModelPicker: View {
                     Symbols.checkmark.image
                 }
             }
-        }.disabled(isSwitching || snapshot.unavailableReason != nil)
+        }.disabled(isSwitching || snapshot.unavailableReason != nil || snapshot.conversationID == nil)
     }
 }

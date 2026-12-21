@@ -147,6 +147,77 @@ extension CodexPluginCore: AgentModelProviding {
         return expected
     }
 
+    public func readNativeModels(
+        _ context: AgentSessionControlContext,
+        forceRefresh _: Bool
+    ) async throws -> AgentNativeModelState? {
+        // Strictly gate native app-server control to Codex; Traex stays isolated.
+        guard distribution == .codex else { return nil }
+        guard
+            case let .verified(conversationID) = context.identityState,
+            let processID = Int32(context.processID) else {
+            return nil
+        }
+        @Dependency(CodexNativeChatClient.self) var nativeChat
+        guard let binding = await nativeChat.binding(processID, context.runtimeID) else {
+            return nil
+        }
+        guard binding.controlCapabilities?.supportsNativeModelRead == true else {
+            return nil
+        }
+        let timeout = Self.timeoutSeconds(context.timeout, defaultSeconds: 10)
+        return try await nativeChat.readModels(processID, context.runtimeID, conversationID, timeout)
+    }
+
+    public func selectModelNative(
+        _ selection: AgentModelSelection,
+        expectedSelection: AgentModelSelection?,
+        context: AgentSessionControlContext,
+        beforeWrite: @escaping AgentControlBeforeWrite
+    ) async -> AgentControlWriteOutcome<AgentModelSelection> {
+        guard distribution == .codex else {
+            return .unsupported(reason: "Traex uses an interactive /model picker; inline model commands are not supported. Choose the model and effort in its terminal.")
+        }
+        guard case let .verified(conversationID) = context.identityState else {
+            return .notSent(reason: "The active Codex conversation could not be verified.", fallbackEligible: false)
+        }
+        guard let processID = Int32(context.processID) else {
+            return .notSent(reason: "The Codex process identity could not be verified.", fallbackEligible: false)
+        }
+        guard AgentProviderModels.isValidID(selection.model), selection.effort.map(Self.safeModelArgument) ?? true else {
+            return .rejected(reason: "This model or effort is no longer available.")
+        }
+        @Dependency(CodexNativeChatClient.self) var nativeChat
+        guard let binding = await nativeChat.binding(processID, context.runtimeID) else {
+            return .notSent(reason: "Codex native control channel is unavailable.", fallbackEligible: true)
+        }
+        guard binding.controlCapabilities?.supportsWorkingModelSwitch == true else {
+            return .unsupported(reason: "This Codex CLI does not support native thread settings updates.")
+        }
+        struct Payload: Encodable {
+            let model: String
+            let effort: String?
+            let expectedModel: String?
+            let expectedEffort: String?
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-codex-model-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        do {
+            let data = try JSONEncoder().encode(Payload(
+                model: selection.model,
+                effort: selection.effort,
+                expectedModel: expectedSelection?.model,
+                expectedEffort: expectedSelection?.effort
+            ))
+            try data.write(to: file, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        } catch {
+            return .notSent(reason: "Could not prepare the model update payload.", fallbackEligible: false)
+        }
+        let timeout = Self.timeoutSeconds(context.timeout, defaultSeconds: 10)
+        return await nativeChat.setModel(processID, context.runtimeID, conversationID, file, timeout, beforeWrite)
+    }
+
     private func switchModel(_ expected: AgentModelSelection, command: String, models: [AgentModelOption], before: [String], terminal: AgentModelTerminal) async throws -> Bool {
         let previousErrors = CodexModelMenu.unavailableCount(modelID: expected.model, lines: before)
         try await terminal.submit(command)
@@ -164,6 +235,13 @@ extension CodexPluginCore: AgentModelProviding {
         AgentProviderModels.isValidID(value) && value.utf8.allSatisfy {
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 47, 58, 95].contains($0)
         }
+    }
+
+    nonisolated static func timeoutSeconds(_ duration: Duration?, defaultSeconds: TimeInterval) -> TimeInterval {
+        guard let duration else { return defaultSeconds }
+        let components = duration.components
+        let seconds = Double(components.seconds) + Double(components.attoseconds) / 1E18
+        return max(1.0, seconds)
     }
 }
 

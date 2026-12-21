@@ -404,6 +404,66 @@ struct ViewerRelayClientLivenessTests {
         }
     }
 
+    @Test("New Viewer blocks remote SetWindowName and SyncAgentSessionTitle against an old Host lacking agentControlProtocolVersion >= 2", arguments: [false, true])
+    func oldHostBlocksRemoteTabRenameAndSync(hasCapturedTarget: Bool) async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let client = ViewerRelayClient(pingIntervalSeconds: 60, pongTimeoutSeconds: 10)
+        let pairID = "old-host-rename-\(hasCapturedTarget)"
+        try await client.connect(
+            serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")),
+            pairId: pairID, deviceId: "viewer", deviceName: "Viewer",
+            publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId,
+            e2eeService: e2ee, partnerPublicKey: nil, partnerPublicKeyId: nil
+        )
+        defer { Task { await client.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let pane = PaneState(paneId: "%1", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", workspaceIdentity: workspace)
+        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: ""))
+        // Old Host omits `agentControlProtocolVersion`.
+        let oldHostState = WebSocketMessage.sessionState(.init(
+            pairId: pairID,
+            paneStates: [pane.paneId: pane],
+            workspaceIdentity: .init(hostID: UUID(), serverID: workspace.serverID),
+            supportsWorkspaceInputIdentity: true
+        ))
+        try await upgrades.send(hello)
+        try await upgrades.send(oldHostState)
+        try #require(await waitUntil { client.isHostConnected && client.hasReceivedSessionState })
+        #expect(!client.workspaceInputState.supportsGuardedAgentControl)
+
+        let target: AgentSessionControlTarget? = hasCapturedTarget
+            ? .init(workspacePane: workspace, pluginID: "codex", runtimeID: "r1", conversationID: "thr-A")
+            : nil
+        let renameResult = await client.sendCommand(
+            SetWindowName(windowId: "@1", name: "Tab", expectedAgentTarget: target),
+            paneId: ""
+        )
+        guard case let .failure(ViewerRelayClientError.commandFailed(renameMsg)) = renameResult else {
+            Issue.record("Expected old-host SetWindowName rejection, got \(renameResult)")
+            return
+        }
+        #expect(renameMsg.contains("Update the Host Mac"))
+
+        let syncResult = await client.sendCommand(
+            SyncAgentSessionTitle(
+                windowId: "@1",
+                expectedTitle: "Tab",
+                target: .init(workspacePane: workspace, pluginID: "codex", runtimeID: "r1", conversationID: "thr-A")
+            ),
+            paneId: ""
+        )
+        guard case let .failure(ViewerRelayClientError.commandFailed(syncMsg)) = syncResult else {
+            Issue.record("Expected old-host SyncAgentSessionTitle rejection, got \(syncResult)")
+            return
+        }
+        #expect(syncMsg.contains("Update the Host Mac"))
+    }
+
     // MARK: - Polling
 
     @Test("Quota recovery interrupts the old stream and restores Host presence on the same open client")

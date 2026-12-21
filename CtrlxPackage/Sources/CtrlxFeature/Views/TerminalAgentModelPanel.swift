@@ -33,6 +33,8 @@
         let currentContext: TerminalPhraseContext
         let hidden: AgentModelShortcuts
         let unavailableReason: String?
+        let needsHumanResponse: Bool
+        let isActiveWorking: Bool
         let request: @MainActor (AgentModelControls) async throws -> AgentModelSnapshot
         let close: () -> Void
 
@@ -50,12 +52,33 @@
         @State private var changing = false
 
         private var inputUnavailableReason: String? {
-            captured.context.hasSameInput(as: currentContext) && currentContext.canSend
-                ? nil : "The terminal is not ready for a model change."
+            guard captured.context.hasSameInput(as: currentContext) else {
+                return "The terminal is not ready for a model change."
+            }
+            if needsHumanResponse {
+                return "Answer the Agent's question or permission request first."
+            }
+            if isActiveWorking, snapshot?.allowsSwitchWhileWorking != true {
+                return "Wait for the Agent to finish before switching models."
+            }
+            if snapshot?.allowsSwitchWhileWorking != true, !currentContext.canSend {
+                return "The terminal is not ready for a model change."
+            }
+            return nil
+        }
+
+        private var effectiveUnavailableReason: String? {
+            if let reason = unavailableReason ?? inputUnavailableReason ?? readError ?? snapshot?.unavailableReason {
+                return reason
+            }
+            if snapshot != nil, snapshot?.conversationID == nil {
+                return "The active conversation could not be verified. Refresh before switching models."
+            }
+            return nil
         }
 
         private var changesDisabled: Bool {
-            refreshing || changing || unavailableReason != nil || inputUnavailableReason != nil
+            refreshing || changing || effectiveUnavailableReason != nil || snapshot?.conversationID == nil
         }
 
         var body: some View {
@@ -73,7 +96,7 @@
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        if let reason = unavailableReason ?? inputUnavailableReason ?? readError ?? snapshot?.unavailableReason {
+                        if let reason = effectiveUnavailableReason {
                             Text(reason).font(.footnote).foregroundStyle(.secondary)
                                 .accessibilityIdentifier("terminal-agent-model-unavailable")
                         }
@@ -194,14 +217,17 @@
         }
 
         private func change(_ selection: AgentModelSelection) {
-            guard !changesDisabled, let snapshot else { return }
+            guard !changesDisabled, let snapshot, let expectedConversationID = snapshot.conversationID else { return }
             changing = true
             Task {
                 defer { changing = false }
                 do {
                     let value = try await request(.init(
-                        workspacePane: captured.pane, runtimeID: snapshot.runtimeID,
-                        selection: selection, expectedSelection: snapshot.selection
+                        workspacePane: captured.pane,
+                        runtimeID: snapshot.runtimeID,
+                        selection: selection,
+                        expectedSelection: snapshot.selection,
+                        expectedConversationID: expectedConversationID
                     ))
                     try Task.checkCancellation()
                     self.snapshot = value

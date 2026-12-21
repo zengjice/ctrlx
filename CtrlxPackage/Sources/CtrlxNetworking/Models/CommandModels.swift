@@ -858,25 +858,76 @@ public struct SetSessionState: CommandSpec, Equatable {
     }
 }
 
+/// Structured feedback for the secondary Agent session title sync that runs
+/// after a tmux tab rename (or via explicit `SyncAgentSessionTitle` retry).
+public struct AgentSessionRenameFeedback: Codable, Equatable, Sendable {
+    public enum Outcome: String, Codable, Sendable, Equatable {
+        case applied
+        case sent
+        case unsupported
+        case notSent
+        case deferred
+        case rejected
+        case uncertain
+    }
+
+    public let outcome: Outcome
+    public let message: String?
+    public let canRetry: Bool
+
+    public init(outcome: Outcome, message: String? = nil, canRetry: Bool = false) {
+        self.outcome = outcome
+        self.message = message
+        self.canRetry = canRetry
+    }
+}
+
 /// Rename a tmux window. Returns success/failure.
 /// Applied on the host via `tmux rename-window`, which also implicitly disables
 /// tmux's automatic-rename so the tab stops tracking the running command.
 public struct SetWindowName: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
+    public static let commandTimeout: TimeInterval = 20
 
-    /// The window to rename, in `sessionName:windowIndex` form
+    /// The window to rename, in `sessionName:windowIndex` or `@window` form
     public let windowId: String
 
     /// The new window name. Empty strings are rejected by the host.
     public let name: String
 
-    public init(windowId: String, name: String) {
+    /// Original verified Agent control target captured when opening the rename
+    /// editor. When `nil`, the Host renames the tmux tab only (zero RPC/keys).
+    public let expectedAgentTarget: AgentSessionControlTarget?
+
+    public init(windowId: String, name: String, expectedAgentTarget: AgentSessionControlTarget? = nil) {
         self.windowId = windowId
         self.name = name
+        self.expectedAgentTarget = expectedAgentTarget
     }
 
     public var commandType: CommandType {
         .setWindowName(self)
+    }
+}
+
+/// Retry synchronizing the active Agent session title without renaming the tmux
+/// window again. The Host verifies both live window title freshness and target identity.
+public struct SyncAgentSessionTitle: CommandSpec, Equatable {
+    public typealias Response = CommandResponseMessage
+    public static let commandTimeout: TimeInterval = 20
+
+    public let windowId: String
+    public let expectedTitle: String
+    public let target: AgentSessionControlTarget
+
+    public init(windowId: String, expectedTitle: String, target: AgentSessionControlTarget) {
+        self.windowId = windowId
+        self.expectedTitle = expectedTitle
+        self.target = target
+    }
+
+    public var commandType: CommandType {
+        .syncAgentSessionTitle(self)
     }
 }
 
@@ -1317,6 +1368,8 @@ public enum CommandType: Codable, Sendable, Equatable {
     case setSessionState(SetSessionState)
     /// Rename a tmux window (shown in the tab)
     case setWindowName(SetWindowName)
+    /// Retry syncing the active Agent session title without renaming the tmux window
+    case syncAgentSessionTitle(SyncAgentSessionTitle)
     /// Reorder tmux windows inside a session
     case moveTmuxWindows(MoveTmuxWindows)
     /// Split a tmux pane
@@ -1449,8 +1502,21 @@ public enum CommandType: Codable, Sendable, Equatable {
     }
 
     /// Create a setWindowName command
-    public static func setWindowName(windowId: String, name: String) -> CommandType {
-        .setWindowName(SetWindowName(windowId: windowId, name: name))
+    public static func setWindowName(
+        windowId: String,
+        name: String,
+        expectedAgentTarget: AgentSessionControlTarget? = nil
+    ) -> CommandType {
+        .setWindowName(SetWindowName(windowId: windowId, name: name, expectedAgentTarget: expectedAgentTarget))
+    }
+
+    /// Create a syncAgentSessionTitle command
+    public static func syncAgentSessionTitle(
+        windowId: String,
+        expectedTitle: String,
+        target: AgentSessionControlTarget
+    ) -> CommandType {
+        .syncAgentSessionTitle(SyncAgentSessionTitle(windowId: windowId, expectedTitle: expectedTitle, target: target))
     }
 
     /// Create a moveTmuxWindows command
@@ -1527,6 +1593,8 @@ public extension CommandType {
              .restartAgentSession,
              .recoverWorkspacePane,
              .agentModelControls,
+             .setWindowName,
+             .syncAgentSessionTitle,
              .moveAgentTab,
              .editSessionTabLayout,
              .setAgentModelShortcuts,
@@ -1655,6 +1723,8 @@ public struct CommandResponseMessage: Codable, Sendable {
     public let codexQuestionsHandled: Bool?
     /// The tab rename succeeded, but the native Agent title could not be synchronized.
     public let agentSessionRenameWarning: String?
+    /// Structured feedback for secondary Agent session title synchronization.
+    public let agentSessionRenameFeedback: AgentSessionRenameFeedback?
 
     public init(
         commandId: UUID,
@@ -1687,6 +1757,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         agentHooksRefreshed: Bool? = nil,
         codexQuestionsHandled: Bool? = nil,
         agentSessionRenameWarning: String? = nil,
+        agentSessionRenameFeedback: AgentSessionRenameFeedback? = nil,
         unchangedResponseID: String? = nil,
         responseGeneratedAt: Date? = nil
     ) {
@@ -1722,6 +1793,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.agentHooksRefreshed = agentHooksRefreshed
         self.codexQuestionsHandled = codexQuestionsHandled
         self.agentSessionRenameWarning = agentSessionRenameWarning
+        self.agentSessionRenameFeedback = agentSessionRenameFeedback
     }
 
     public static func success(for commandId: UUID, paneId: String? = nil) -> CommandResponseMessage {

@@ -35,6 +35,27 @@ final class AgentWorkflowInputGate: Sendable {
         state.withLock { $0.workflowAgents = agents }
     }
 
+    func isWorkflowReserved(_ agentID: AgentID?) -> Bool {
+        guard let agentID else { return false }
+        return state.withLock { $0.workflowAgents.contains(agentID) }
+    }
+
+    /// Atomically verifies workflow reservation and restart posture before
+    /// launching an out-of-band native control write for an ordinary user action.
+    /// Does not increment the pane's terminal input generation.
+    func performNativeControl(agentID: AgentID?, paneID: String, write: () throws -> Void) throws {
+        try state.withLockUnchecked { state in
+            if let agentID, state.workflowAgents.contains(agentID) {
+                throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
+            }
+            guard state.restarts[paneID] == nil else { throw Self.rejectedInput }
+            if let receivedAt = Self.receivedAt, let lastExit = state.lastExit[paneID], receivedAt <= lastExit {
+                throw Self.rejectedInput
+            }
+            try write()
+        }
+    }
+
     func checkChatNavigation(_ instance: AgentWorkflowInstance) throws {
         try performChatNavigation(instance, write: { })
     }
@@ -128,12 +149,24 @@ final class AgentWorkflowInputGate: Sendable {
         }
     }
 
-    func perform(_ claim: Claim, beginsAgentExit: Bool = false, write: () throws -> Void) throws {
+    func perform(
+        _ claim: Claim,
+        beginsAgentExit: Bool = false,
+        checkingWorkflowAgent agentID: AgentID? = nil,
+        write: () throws -> Void
+    ) throws {
         // This nonescaping callback runs on its caller's executor while the
-        // lock keeps the generation check and actual write indivisible.
+        // lock keeps the generation check, workflow reservation check, and
+        // actual write indivisible inside a single unfair lock acquisition.
         try state.withLockUnchecked { state in
             guard state.generations[claim.paneID, default: 0] == claim.generation else {
                 throw AgentWorkflowError("Terminal input changed before submission. Nothing was submitted by the workflow.")
+            }
+            if let agentID, state.workflowAgents.contains(agentID) {
+                throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
+            }
+            if agentID != nil {
+                guard state.restarts[claim.paneID] == nil else { throw Self.rejectedInput }
             }
             try write()
             if beginsAgentExit {

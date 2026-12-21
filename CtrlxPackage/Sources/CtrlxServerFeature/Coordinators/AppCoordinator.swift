@@ -155,12 +155,26 @@
         ///
         /// `internal` (not `private`) so `@testable import` tests can inject a
         /// pre-configured `PluginRegistry` without calling `setupAllServices()`.
-        @ObservationIgnored var pluginRegistry: PluginRegistry?
+        @ObservationIgnored var pluginRegistry: PluginRegistry? {
+            didSet {
+                let registry = pluginRegistry
+                windowManager.nativeControlIdentityLookup = { [weak registry] pluginID, paneID, processID, runtimeID in
+                    guard let provider = registry?.core(pluginID) as? any AgentNativeControlIdentityProviding else {
+                        return nil
+                    }
+                    return provider.nativeControlIdentity(paneID: paneID, processID: processID, runtimeID: runtimeID)
+                }
+            }
+        }
+
         @ObservationIgnored private var pendingPluginSettings: [String: Data] = [:]
         @ObservationIgnored var agentModelCatalogs: [String: AgentModelRuntimeCache] = [:]
         @ObservationIgnored var agentHookTrustRequests: Set<String> = []
         @ObservationIgnored var skippedCodexHookReviews: [String: String] = [:]
         @ObservationIgnored var agentModelRequests: Set<String> = []
+        @ObservationIgnored let agentConfigWriteLock = AgentPaneConfigWriteLock()
+        @ObservationIgnored var windowRenameRevisions: [UUID: UInt64] = [:]
+        @ObservationIgnored var windowRenameTitles: [UUID: String] = [:]
         @ObservationIgnored var terminalInteractionProbeTasks: [TerminalInteractionProbeKey: Task<Void, Never>] = [:]
         @ObservationIgnored var pendingTerminalInteractionProbes: Set<TerminalInteractionProbeKey> = []
         @ObservationIgnored let agentModelReads = AgentModelReadRequests()
@@ -4009,7 +4023,11 @@
                 if case let .agentModelControls(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
-                        return try await CommandResponseMessage(commandId: command.id, success: true, agentModels: self.handleAgentModels(spec, paneID: command.paneId))
+                        return try await CommandResponseMessage(
+                            commandId: command.id,
+                            success: true,
+                            agentModels: self.handleAgentModels(spec, paneID: command.paneId, requireActivePane: true)
+                        )
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case .readDashboard = command.command {
@@ -4386,15 +4404,38 @@
                 }
 
                 // Handle window rename — pushes updated state so connected
-                // viewers see the new tab name.
+                // viewers see the new tab name. Secondary Agent session sync is
+                // decoupled and returned as structured non-blocking feedback.
                 if case let .setWindowName(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
                     do {
-                        let warning = try await renameTerminalWindow(spec.windowId, name: spec.name, expectedWorkspacePane: command.expectedWorkspacePane)
-                        return CommandResponseMessage(commandId: command.id, success: true, agentSessionRenameWarning: warning)
+                        let feedback = try await renameTerminalWindow(
+                            spec.windowId,
+                            name: spec.name,
+                            expectedWorkspacePane: command.expectedWorkspacePane,
+                            expectedAgentTarget: spec.expectedAgentTarget
+                        )
+                        return CommandResponseMessage(
+                            commandId: command.id,
+                            success: true,
+                            agentSessionRenameWarning: feedback?.legacyWarning,
+                            agentSessionRenameFeedback: feedback
+                        )
                     } catch {
                         return .failure(for: command.id, error: error.localizedDescription)
                     }
+                }
+
+                // Pure-sync manual retry: never renames the tmux window again.
+                if case let .syncAgentSessionTitle(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
+                    let feedback = await syncAgentSessionTitle(spec, expectedWorkspacePane: command.expectedWorkspacePane)
+                    return CommandResponseMessage(
+                        commandId: command.id,
+                        success: true,
+                        agentSessionRenameWarning: feedback.legacyWarning,
+                        agentSessionRenameFeedback: feedback
+                    )
                 }
 
                 // Handle split pane (needs state refresh after split)
@@ -4629,6 +4670,7 @@
                     supportsSimulatorClosing: await self?.agentSimulator.supportsSimulatorViewing,
                     supportsAgentHookTrust: true,
                     supportsAgentModelControls: true,
+                    agentControlProtocolVersion: AgentControlWire.protocolVersion,
                     agentModelShortcuts: workspaceIdentity == nil ? nil : await self?.agentModelPreferences.shared(identities: paneStates.values.compactMap(\.workspaceIdentity)),
                     supportsDashboard: true,
                     agentWorkflowVersion: AgentWorkflowWire.version,

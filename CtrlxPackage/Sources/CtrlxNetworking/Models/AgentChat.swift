@@ -101,6 +101,9 @@ public struct ManageAgentChat: CommandSpec, Equatable {
     public let target: AgentChatTarget
     public let expectedHostID: UUID?
     public let expectedInstance: AgentWorkflowInstance?
+    /// Verified native conversation ID captured from the model snapshot when
+    /// issuing `.models` writes; kept separate from `expectedInstance`.
+    public let expectedModelConversationID: String?
     public let operation: Operation
     /// Additive: old Hosts ignore this hint and return a normal snapshot.
     public let controlsOnly: Bool?
@@ -117,6 +120,7 @@ public struct ManageAgentChat: CommandSpec, Equatable {
         target: AgentChatTarget,
         expectedHostID: UUID? = nil,
         expectedInstance: AgentWorkflowInstance? = nil,
+        expectedModelConversationID: String? = nil,
         version: Int = AgentChatWire.version,
         controlsOnly: Bool? = nil,
         observesHistory: Bool? = nil,
@@ -130,6 +134,7 @@ public struct ManageAgentChat: CommandSpec, Equatable {
         self.target = target
         self.expectedHostID = expectedHostID
         self.expectedInstance = expectedInstance
+        self.expectedModelConversationID = expectedModelConversationID?.isEmpty == false ? expectedModelConversationID : nil
         self.operation = operation
         self.controlsOnly = controlsOnly
         self.observesHistory = observesHistory
@@ -170,6 +175,8 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var navigationSelection: AgentChatNavigationSelection?
     /// Only explicitly supported Hosts can accept native input during a running turn.
     public var canSendWhileBusy: Bool?
+    /// True when the active verified target supports native next-turn model switching while working.
+    public var supportsWorkingModelSwitch: Bool?
     /// Required parent message ID when following up on a running role turn.
     public var followUpParentID: UUID?
     public var inputIssue: String?

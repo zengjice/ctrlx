@@ -337,14 +337,26 @@ extension AppCoordinator {
                     if let block = roleBlockReason(conversationID: conversationID, orbiters: activeOrbiters) {
                         throw AgentWorkflowError(block)
                     }
-                    if let issue = try await messages.availability(live.agentID) {
+                    if supportsWorkingModelSwitch(forPane: live.paneID) {
+                        if let issue = try await messages.modelSwitchOccupancy(live.agentID) {
+                            throw AgentWorkflowError(issue)
+                        }
+                    } else if let issue = try await messages.availability(live.agentID) {
                         throw AgentWorkflowError(issue)
                     }
                 }
+                let clientConversationID = request.expectedModelConversationID
+                    ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
+                let targetConversationID: String? = if selection != nil {
+                    clientConversationID
+                } else {
+                    clientConversationID ?? (live.conversationID.isEmpty ? nil : live.conversationID)
+                }
                 response.models = try await handleAgentModels(.init(
                     workspacePane: live.workspacePane, runtimeID: runtimeID,
-                    selection: selection, expectedSelection: expectedSelection, refresh: refresh
-                ), paneID: live.paneID, expectedConversationID: live.conversationID)
+                    selection: selection, expectedSelection: expectedSelection, refresh: refresh,
+                    expectedConversationID: targetConversationID
+                ), paneID: live.paneID, expectedConversationID: targetConversationID)
                 return response
             case .insertCommand,
                  .navigate:
@@ -555,10 +567,30 @@ extension AppCoordinator {
                 current.matchesExpectedSendTarget(expected) else {
                 throw AgentWorkflowError("The Agent conversation changed. Refresh before choosing a model.")
             }
+            if selection != nil {
+                if let block = roleBlockReason(conversationID: conversationID, orbiters: activeOrbiters) {
+                    throw AgentWorkflowError(block)
+                }
+                if supportsWorkingModelSwitch(forPane: current.paneID) {
+                    if let issue = try await messages.modelSwitchOccupancy(current.agentID) {
+                        throw AgentWorkflowError(issue)
+                    }
+                } else if let issue = try await messages.availability(current.agentID) {
+                    throw AgentWorkflowError(issue)
+                }
+            }
+            let clientConversationID = request.expectedModelConversationID
+                ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
+            let targetConversationID: String? = if selection != nil {
+                clientConversationID
+            } else {
+                clientConversationID ?? (current.conversationID.isEmpty ? nil : current.conversationID)
+            }
             response.models = try await handleAgentModels(.init(
                 workspacePane: current.workspacePane, runtimeID: runtimeID,
-                selection: selection, expectedSelection: expectedSelection, refresh: refresh
-            ), paneID: current.paneID, expectedConversationID: current.conversationID)
+                selection: selection, expectedSelection: expectedSelection, refresh: refresh,
+                expectedConversationID: targetConversationID
+            ), paneID: current.paneID, expectedConversationID: targetConversationID)
         }
         let ids = try response.snapshot.map { try orbieChatMessageIDs($0.conversationID, orbiters: activeOrbiters) } ?? []
         let forward = if case .snapshotForward = request.operation {
@@ -786,6 +818,12 @@ extension AppCoordinator {
                 state.initialDraft = record.creation?.initialInput
                 state.fixedInitialMessageID = record.creation?.vocabularyTask?.messageID
             }
+        }
+        if
+            let instance = state.instance,
+            roleBlockReason(conversationID: state.conversationID, orbiters: activeOrbiters) == nil,
+            supportsWorkingModelSwitch(forPane: instance.paneID) {
+            state.supportsWorkingModelSwitch = true
         }
         return (state, !isMain)
     }
@@ -1349,6 +1387,12 @@ extension AppCoordinator {
             state.isBusy = service.isBusy
             state.canRestore = state.instance == nil && record.agentID != nil && record.agentID.map { !service.restoringAgents.contains($0) } == true
             state.tabClosed = record.agentID.map { service.closedAgents.contains($0) } == true
+        }
+        if
+            let instance = state.instance,
+            roleBlockReason(conversationID: state.conversationID, orbiters: activeOrbiters) == nil,
+            supportsWorkingModelSwitch(forPane: instance.paneID) {
+            state.supportsWorkingModelSwitch = true
         }
         let ids = try orbieChatMessageIDs(conversationID, orbiters: activeOrbiters)
         let page: AgentMessagePage

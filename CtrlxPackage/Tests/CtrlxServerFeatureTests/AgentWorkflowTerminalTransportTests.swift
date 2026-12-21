@@ -103,8 +103,15 @@ struct AgentWorkflowTerminalTransportTests {
         defer { try? FileManager.default.removeItem(at: f.root) }
         let gate = AgentWorkflowInputGate()
         let actions = LockIsolated<[String]>([])
-        let delivery = AgentWorkflowTerminalTransport(store: f.store, gate: gate, temporaryDirectory: f.root.appendingPathComponent("input"), inspect: { $0 }, loadModels: { _ in
+        let delivery = AgentWorkflowTerminalTransport(store: f.store, gate: gate, temporaryDirectory: f.root.appendingPathComponent("input"), inspect: { $0 }, loadModels: { instance in
             actions.withValue { $0.append("load") }
+            return AgentModelSnapshot(
+                runtimeID: instance.processRuntimeID,
+                models: [],
+                selection: nil,
+                unavailableReason: nil,
+                conversationID: instance.conversationID
+            )
         }, configureModel: { instance, value, input in
             #expect(value == selection)
             #expect(try await f.store.isStagingInput(for: instance))

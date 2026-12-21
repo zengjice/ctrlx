@@ -78,6 +78,18 @@ public protocol AgentModelProviding: PluginCore {
     nonisolated func modelSwitchIssue(lines: [String], models: [AgentModelOption]) -> String?
     nonisolated func isModelPicker(lines: [String], models: [AgentModelOption]) -> Bool
     func selectModel(_ selection: AgentModelSelection, models: [AgentModelOption], terminal: AgentModelTerminal) async throws -> AgentModelSelection
+
+    func readNativeModels(
+        _ context: AgentSessionControlContext,
+        forceRefresh: Bool
+    ) async throws -> AgentNativeModelState?
+
+    func selectModelNative(
+        _ selection: AgentModelSelection,
+        expectedSelection: AgentModelSelection?,
+        context: AgentSessionControlContext,
+        beforeWrite: @escaping AgentControlBeforeWrite
+    ) async -> AgentControlWriteOutcome<AgentModelSelection>
 }
 
 public extension AgentModelProviding {
@@ -91,6 +103,22 @@ public extension AgentModelProviding {
 
     nonisolated func isModelPicker(lines _: [String], models _: [AgentModelOption]) -> Bool {
         false
+    }
+
+    func readNativeModels(
+        _: AgentSessionControlContext,
+        forceRefresh _: Bool
+    ) async throws -> AgentNativeModelState? {
+        nil
+    }
+
+    func selectModelNative(
+        _: AgentModelSelection,
+        expectedSelection _: AgentModelSelection?,
+        context _: AgentSessionControlContext,
+        beforeWrite _: @escaping AgentControlBeforeWrite
+    ) async -> AgentControlWriteOutcome<AgentModelSelection> {
+        .unsupported(reason: "Native model switching is not supported by this Agent.")
     }
 }
 

@@ -1251,7 +1251,10 @@ struct AgentWorkflowNativeEventsTests {
             gate: .init(),
             temporaryDirectory: f.directory.appendingPathComponent("input"),
             inspect: { $0 },
-            loadModels: { _ in Issue.record("Continue must preserve the current model") },
+            loadModels: { instance in
+                Issue.record("Continue must preserve the current model")
+                return AgentModelSnapshot(runtimeID: instance.processRuntimeID, models: [], selection: nil, unavailableReason: nil, conversationID: instance.conversationID)
+            },
             configureModel: { _, _, _ in Issue.record("Continue must preserve the current model") },
             submit: { _, file, images, validate, _ in
                 #expect(images.isEmpty)

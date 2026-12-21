@@ -80,12 +80,26 @@ extension AppCoordinator {
                 loadModels: { [weak self] instance in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     _ = try await inspectWorkflowInstance(instance)
-                    _ = try await handleAgentModels(.init(workspacePane: instance.workspacePane), paneID: instance.paneID)
+                    return try await handleAgentModels(.init(workspacePane: instance.workspacePane), paneID: instance.paneID)
                 },
                 configureModel: { [weak self] instance, selection, input in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     _ = try await inspectWorkflowInstance(instance)
-                    _ = try await handleAgentModels(.init(workspacePane: instance.workspacePane, runtimeID: instance.processRuntimeID, selection: selection), paneID: instance.paneID, workflowInput: input)
+                    guard let target = input.target else {
+                        throw AgentWorkflowError("The prepared Agent conversation target is missing. Nothing was sent.")
+                    }
+                    _ = try await handleAgentModels(
+                        .init(
+                            workspacePane: instance.workspacePane,
+                            runtimeID: target.runtimeID,
+                            selection: selection,
+                            expectedSelection: target.expectedSelection,
+                            expectedConversationID: target.conversationID
+                        ),
+                        paneID: instance.paneID,
+                        workflowInput: input,
+                        expectedConversationID: target.conversationID
+                    )
                 },
                 submit: { [weak self] instance, file, images, beforeWrite, imagesReady in
                     guard

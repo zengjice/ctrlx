@@ -234,7 +234,13 @@ final public class MirrorWindowManager {
         if event.notification?.isQuestion == true {
             clearCLISessionState(forSessionOfPane: paneID)
         }
+        _ = refreshAgentControlTargets()
     }
+
+    /// Optional hook wired by AppCoordinator so `PaneState.agentControlTarget` can
+    /// publish verified out-of-band native identities (e.g. pre-turn-1 Codex threads)
+    /// without mutating `PaneState.claudeSessionID`.
+    var nativeControlIdentityLookup: (@MainActor @Sendable (_ pluginID: String, _ paneID: String, _ processID: Int32, _ runtimeID: String) -> AgentNativeControlIdentity?)?
 
     /// Updates the pane states dictionary from tmux pane metadata.
     /// Creates new entries for newly discovered panes, updates metadata for existing panes,
@@ -377,6 +383,9 @@ final public class MirrorWindowManager {
         }
         if changed {
             paneStates = updatedStates
+        }
+        if refreshAgentControlTargets() {
+            changed = true
         }
         let routes = panes == tmuxService.panes ? tmuxService.layoutPanes : panes
         let previousWindows = layoutWindowsBySession
@@ -961,10 +970,71 @@ final public class MirrorWindowManager {
             ), !Task.isCancelled else { return nil }
         let changed = reconcileDetectedAgentSessions(panes)
         let restored = await restoreNativeAgentIdentities(from: panes, processNamesByPlugin: processNamesByPlugin, verifyingConversationForProcessID: verifyingConversationForProcessID)
-        if changed || restored {
+        let targetsChanged = refreshAgentControlTargets()
+        if changed || restored || targetsChanged {
             await onAgentProcessReconciliationChanged?()
         }
         return Task.isCancelled ? nil : panes
+    }
+
+    /// Recomputes `PaneState.agentControlTarget` for every pane from live native
+    /// control bindings or verified session identity. Never touches `claudeSessionID`.
+    @discardableResult
+    func refreshAgentControlTargets() -> Bool {
+        var changed = false
+        for paneID in Array(paneStates.keys) {
+            let desired = computeAgentControlTarget(forPane: paneID)
+            if paneStates[paneID]?.agentControlTarget != desired {
+                paneStates[paneID]?.agentControlTarget = desired
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    func liveAgentControlTarget(forPane paneID: String) -> AgentSessionControlTarget? {
+        computeAgentControlTarget(forPane: paneID)
+    }
+
+    private func computeAgentControlTarget(forPane paneID: String) -> AgentSessionControlTarget? {
+        guard
+            let pane = paneStates[paneID],
+            let session = pane.agentSession,
+            let workspace = pane.workspaceIdentity,
+            let binding = currentAgentBinding(forPane: paneID),
+            binding.pluginID == session.pluginID,
+            binding.workspacePane.isSamePane(as: workspace),
+            !binding.runtimeID.isEmpty,
+            let pid = Int32(binding.processID) else {
+            return nil
+        }
+        if let native = nativeControlIdentityLookup?(session.pluginID, paneID, pid, binding.runtimeID) {
+            switch native.state {
+            case let .verified(conversationID):
+                if let claudeID = pane.claudeSessionID, !claudeID.isEmpty, claudeID != conversationID {
+                    return nil
+                }
+                return AgentSessionControlTarget(
+                    workspacePane: workspace,
+                    pluginID: session.pluginID,
+                    runtimeID: binding.runtimeID,
+                    conversationID: conversationID
+                )
+            case .initialUnbound,
+                 .switching,
+                 .unknown:
+                return nil
+            }
+        }
+        guard let conversationID = pane.claudeSessionID, !conversationID.isEmpty else {
+            return nil
+        }
+        return AgentSessionControlTarget(
+            workspacePane: workspace,
+            pluginID: session.pluginID,
+            runtimeID: binding.runtimeID,
+            conversationID: conversationID
+        )
     }
 
     @discardableResult
@@ -1318,6 +1388,7 @@ final public class MirrorWindowManager {
         identityWrites[paneId]?.task?.cancel()
         rememberedAgentIdentities.removeValue(forKey: paneId)
         paneStates[paneId]?.agentSession = nil
+        paneStates[paneId]?.agentControlTarget = nil
         paneStates[paneId]?.yoloMode = false
         // Drop the OTEL telemetry joined to this session (issue #597) so a fresh
         // session in the same pane doesn't inherit the prior meter / mode.
@@ -1485,6 +1556,7 @@ final public class MirrorWindowManager {
             paneStates[paneId]?.permissionMode = nil
             paneStates[paneId]?.permissionModeTrigger = nil
         }
+        _ = refreshAgentControlTargets()
 
         // Seed the current permission mode from the hook channel (issue #597).
         // Only the four tool/prompt/stop events carry it; others pass nil, which

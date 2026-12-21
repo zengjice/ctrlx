@@ -574,8 +574,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         #endif
     }
 
-    @ViewBuilder
-    private var formSection: some View {
+    @ViewBuilder private var formSection: some View {
         if let form = interaction?.form, case let .permission(request) = form.request, request.requiresNativeApproval == true {
             HStack {
                 Text(request.description).font(.caption).foregroundStyle(.secondary)
@@ -868,6 +867,11 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         }
     }
 
+    private var modelSwitchReadinessAllowed: Bool {
+        guard let readiness = snapshot?.instance?.readiness else { return false }
+        return readiness == .ready || (readiness == .busy && snapshot?.supportsWorkingModelSwitch == true)
+    }
+
     private var modelButton: some View {
         Button { showsModels = true } label: {
             HStack(spacing: 5) {
@@ -879,7 +883,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         .buttonStyle(.borderless)
         .accessibilityLabel("Model and reasoning: \(modelTitle)")
         .accessibilityIdentifier("agent-chat-model")
-        .disabled(!canOperate || isSwitchingModel || !adapter.supportsModels() || snapshot?.instance?.readiness != .ready || snapshot?.workflowID != nil)
+        .disabled(!canOperate || isSwitchingModel || !adapter.supportsModels() || !modelSwitchReadinessAllowed || snapshot?.workflowID != nil)
     }
 
     private var navigationSize: CGFloat {

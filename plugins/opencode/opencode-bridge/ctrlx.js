@@ -451,6 +451,121 @@ function workflowBridge(client, context) {
   }
 }
 
+function startControlServer(client, context) {
+  if (!context.TMUX_PANE || typeof process.getuid !== "function") return undefined
+  if (!client?.session || typeof client.session.get !== "function" || typeof client.session.update !== "function") {
+    return undefined
+  }
+  const uid = process.getuid()
+  const ctlDir = path.join("/tmp", `ctrlx-agent-ctl-${uid}`)
+  const sockPath = path.join(ctlDir, `opencode-${process.pid}.sock`)
+  try {
+    fs.mkdirSync(ctlDir, { recursive: true, mode: 0o700 })
+    const dirStat = fs.lstatSync(ctlDir)
+    if (dirStat.uid !== uid || (dirStat.mode & 0o077) !== 0 || !dirStat.isDirectory()) return undefined
+    try {
+      const existing = fs.lstatSync(sockPath)
+      if (existing.uid === uid && existing.isSocket()) fs.unlinkSync(sockPath)
+    } catch {}
+  } catch {
+    return undefined
+  }
+
+  const unwrap = (res) => (res && typeof res === "object" && "data" in res ? res.data : res)
+  const validTitle = (title) =>
+    typeof title === "string" &&
+    title.length > 0 &&
+    title.length <= 200 &&
+    Buffer.byteLength(title, "utf8") <= 1000 &&
+    !/[\x00-\x1f\x7f]/.test(title)
+
+  const handleRequest = async (req) => {
+    if (!req || typeof req !== "object") {
+      return { state: "rejected", issue: "Invalid control request." }
+    }
+    const sid = req.sessionID
+    if (typeof sid !== "string" || !/^ses_[A-Za-z0-9]+$/.test(sid)) {
+      return { state: "notSent", fallbackEligible: false, issue: "Invalid OpenCode session ID." }
+    }
+    if (req.action === "get") {
+      const info = unwrap(await client.session.get({ path: { id: sid } }))
+      if (!info || info.id !== sid || info.parentID) {
+        return { state: "notSent", fallbackEligible: false, issue: "OpenCode session not found." }
+      }
+      return { state: "ok", sessionID: info.id, title: info.title || "" }
+    }
+    if (req.action === "rename") {
+      if (!validTitle(req.title)) {
+        return { state: "rejected", issue: "Invalid conversation title." }
+      }
+      const before = unwrap(await client.session.get({ path: { id: sid } }))
+      if (!before || before.id !== sid || before.parentID) {
+        return { state: "notSent", fallbackEligible: false, issue: "The active OpenCode session could not be verified." }
+      }
+      await client.session.update({ path: { id: sid }, body: { title: req.title } })
+      const after = unwrap(await client.session.get({ path: { id: sid } }))
+      if (after && after.id === sid && after.title === req.title) {
+        return { state: "applied", title: req.title }
+      }
+      return { state: "uncertain", issue: "OpenCode did not confirm the updated session title." }
+    }
+    return { state: "unsupported", issue: "Unsupported OpenCode control action." }
+  }
+
+  const server = net.createServer((conn) => {
+    let buf = ""
+    let responded = false
+    const reply = (obj) => {
+      if (responded) return
+      responded = true
+      try {
+        conn.end(JSON.stringify(obj) + "\n")
+      } catch {}
+    }
+    conn.setTimeout(5000, () => {
+      reply({ state: "uncertain", issue: "OpenCode control request timed out." })
+      try { conn.destroy() } catch {}
+    })
+    conn.on("data", (chunk) => {
+      if (responded) return
+      buf += chunk.toString("utf8")
+      if (buf.length > 8192) {
+        reply({ state: "rejected", issue: "Control request too large." })
+        return
+      }
+      const nl = buf.indexOf("\n")
+      if (nl < 0) return
+      let req
+      try {
+        req = JSON.parse(buf.slice(0, nl))
+      } catch {
+        reply({ state: "rejected", issue: "Malformed control JSON." })
+        return
+      }
+      Promise.resolve(handleRequest(req))
+        .then(reply)
+        .catch((err) => reply({ state: "uncertain", issue: String(err?.message || err) }))
+    })
+    conn.on("error", () => { try { conn.destroy() } catch {} })
+  })
+
+  try {
+    server.listen(sockPath, () => {
+      try { fs.chmodSync(sockPath, 0o600) } catch {}
+    })
+    server.on("error", () => {})
+  } catch {
+    return undefined
+  }
+
+  return {
+    close: () => {
+      try { server.close() } catch {}
+      try { fs.unlinkSync(sockPath) } catch {}
+    },
+  }
+}
+
 export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, project }) => {
   // Captured once per opencode process. TMUX_PANE is how CtrlX routes the
   // event to the right pane; serverUrl lets the sidecar answer permission
@@ -467,6 +582,7 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
   if (serverURLString) context.OPENCODE_SERVER_URL = serverURLString
   if (projectDir) context.OPENCODE_PROJECT_DIR = projectDir
   const workflow = workflowBridge(client, context)
+  const controlServer = startControlServer(client, context)
 
   debug(`bridge loaded sock=${SOCKET_PATH} id=${PLUGIN_ID} pane=${tmuxPane} server=${serverURLString}`)
 
@@ -542,6 +658,7 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
     dispose: async () => {
       debug("dispose → lifecycle.stopped")
       try {
+        controlServer?.close()
         await workflow?.flush()
         await enqueue(LIFECYCLE_STOPPED, context)
       } catch {

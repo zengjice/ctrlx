@@ -48,6 +48,9 @@
                 state.workspaceRecovery = recovery?.recoveryState(for: state)
                 state.workflow = windowManager.workflowStatus(for: state)
                 state.handoff = windowManager.handoffStatus(for: state)
+                if windowManager.currentAgentBinding(forPane: paneId) != nil {
+                    state.agentControlTarget = windowManager.liveAgentControlTarget(forPane: paneId)
+                }
                 paneStates[paneId] = state
             }
             return paneStates

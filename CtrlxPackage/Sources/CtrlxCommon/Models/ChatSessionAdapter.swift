@@ -187,6 +187,7 @@ public struct ChatPageSnapshot: Sendable {
     public var historyInvalidated: Bool
     public var historyPageID: UUID?
     public let canSendWhileBusy: Bool
+    public let supportsWorkingModelSwitch: Bool
     public let followUpParentID: UUID?
     public let inputIssue: String?
     public let pendingMessage: AgentChatPendingMessage?
@@ -227,6 +228,7 @@ public struct ChatPageSnapshot: Sendable {
         historyInvalidated: Bool = false,
         historyPageID: UUID? = nil,
         canSendWhileBusy: Bool = false,
+        supportsWorkingModelSwitch: Bool = false,
         followUpParentID: UUID? = nil,
         inputIssue: String? = nil,
         pendingMessage: AgentChatPendingMessage? = nil,
@@ -266,6 +268,7 @@ public struct ChatPageSnapshot: Sendable {
         self.historyInvalidated = historyInvalidated
         self.historyPageID = historyPageID
         self.canSendWhileBusy = canSendWhileBusy
+        self.supportsWorkingModelSwitch = supportsWorkingModelSwitch
         self.followUpParentID = followUpParentID
         self.inputIssue = inputIssue
         self.pendingMessage = pendingMessage
@@ -324,6 +327,7 @@ public struct ChatPageSnapshot: Sendable {
             historyInvalidated: agent.historyInvalidated == true,
             historyPageID: agent.historyPageID,
             canSendWhileBusy: agent.canSendWhileBusy == true,
+            supportsWorkingModelSwitch: agent.supportsWorkingModelSwitch == true,
             followUpParentID: agent.followUpParentID,
             inputIssue: agent.inputIssue,
             pendingMessage: agent.pendingMessage,
@@ -367,6 +371,7 @@ public struct ChatPageSnapshot: Sendable {
                 historyInvalidated: chat.historyInvalidated == true,
                 historyPageID: chat.historyPageID,
                 canSendWhileBusy: chat.canSendWhileBusy == true,
+                supportsWorkingModelSwitch: chat.supportsWorkingModelSwitch == true,
                 followUpParentID: chat.followUpParentID,
                 inputIssue: chat.inputIssue,
                 pendingMessage: chat.pendingMessage,
@@ -418,6 +423,7 @@ public struct ChatPageSnapshot: Sendable {
             historyInvalidated: false,
             historyPageID: nil,
             canSendWhileBusy: inner?.canSendWhileBusy == true,
+            supportsWorkingModelSwitch: (inner?.supportsWorkingModelSwitch ?? orbie.supportsWorkingModelSwitch) == true,
             followUpParentID: inner?.followUpParentID,
             inputIssue: roleIssue,
             pendingMessage: inner?.pendingMessage ?? orbie.pendingMessage,
@@ -740,7 +746,8 @@ public struct ChatSessionAdapter {
         let models: @MainActor (AgentModelControls, AgentWorkflowInstance, UUID, UUID?) async throws -> AgentModelSnapshot = { request, instance, _, _ in
             let response = try await endpoint.request(
                 .models(refresh: request.refresh, selection: request.selection, expectedSelection: request.expectedSelection, runtimeID: request.runtimeID),
-                instance: instance
+                instance: instance,
+                expectedModelConversationID: request.expectedConversationID
             )
             guard let models = response.models else {
                 throw AgentWorkflowError("The Host returned no model controls.")
@@ -1219,14 +1226,16 @@ public struct ChatSessionAdapter {
                         hostID: hostID,
                         creationID: creationID,
                         instance: instance,
-                        chatProtocol: AgentChatWire.version
+                        chatProtocol: AgentChatWire.version,
+                        expectedModelConversationID: request.expectedConversationID
                     )
                 } else {
                     try await endpoint.request(
                         .models(conversationID: conversationID, refresh: request.refresh, selection: request.selection, expectedSelection: request.expectedSelection, runtimeID: request.runtimeID),
                         hostID: hostID,
                         creationID: creationID,
-                        instance: instance
+                        instance: instance,
+                        expectedModelConversationID: request.expectedConversationID
                     )
                 }
                 guard let models = response.models else {

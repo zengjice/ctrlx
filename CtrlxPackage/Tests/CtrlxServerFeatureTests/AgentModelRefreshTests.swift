@@ -119,7 +119,7 @@ struct AgentModelRefreshTests {
         .init(runtimeID: "fixture", models: [
             .init(id: "current", name: "Current Model", efforts: ["low", "high"], defaultEffort: "high"),
             .init(id: "second", name: "Second Model", efforts: ["low", "high"], defaultEffort: "high"),
-        ], selection: .init(model: "current", effort: "high"), unavailableReason: reason)
+        ], selection: .init(model: "current", effort: "high"), unavailableReason: reason, conversationID: "fixture-conv")
     }
 
     private func dismissFailure(in host: NSView) async throws {
@@ -175,7 +175,7 @@ struct AgentModelRefreshTests {
 
     private func cacheKey(_ coordinator: AppCoordinator, paneID: String) throws -> AgentModelDisplayCache.Key {
         let identity = try #require(coordinator.windowManager.paneStates[paneID]?.workspaceIdentity)
-        return .init(hostID: "local", pane: identity, pluginID: "codex")
+        return .init(hostID: "local", pane: identity, pluginID: "codex", conversationID: "fixture-conv")
     }
 
     private func waitForRead(_ reads: LockIsolated<Int>) async throws {
@@ -210,7 +210,7 @@ struct AgentModelRefreshTests {
             let coordinator = AppCoordinator()
             coordinator.pluginRegistry = PluginRegistry()
             coordinator.windowManager.setPaneStatesForPreview(["%1", "%2"].map { paneID in
-                PaneState(paneId: paneID, agentSession: .init(paneId: paneID, pluginID: "codex"), workspaceIdentity: .init(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID()))
+                PaneState(paneId: paneID, agentSession: .init(paneId: paneID, pluginID: "codex"), claudeSessionID: "fixture-conv", workspaceIdentity: .init(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID()))
             })
             let host = NSHostingView(rootView: AnyView(EmptyView()))
             let window = NSWindow(contentRect: CGRect(x: 100, y: 100, width: 800, height: 200), styleMask: [.titled], backing: .buffered, defer: false)

@@ -279,6 +279,10 @@
             active[id]
         }
 
+        func installCoreForTesting(_ id: String, core: any PluginCore) {
+            active[id] = core
+        }
+
         // MARK: - CLI accessors (spec §14)
 
         /// One row of `ctrlx plugin list`. `source` reflects the install channel:

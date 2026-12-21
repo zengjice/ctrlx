@@ -20,6 +20,9 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var nativeFormSequences: [String: UInt64] = [:]
     var nativeForms: [String: AntigravityNativeForm] = [:]
     var formTasks: [String: Task<Void, Never>] = [:]
+    /// Memory-only loopback ConversationService endpoints harvested from private
+    /// ingress hooks. Stripped before forwarding frames to the sidecar.
+    var lsEndpointsByPane: [String: (conversationID: String, endpoint: AntigravityLSEndpoint)] = [:]
     private let pluginVersion: String?
     var command = "agy"
     var additionalConfigFolders: [String] = []
@@ -31,11 +34,33 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
 
     private var pendingStops: [String: PendingStop] = [:]
 
+    private func captureAndStripLSEndpoint(from frame: IngressFrame, payload: [String: Any]? = nil) -> IngressFrame {
+        let addr = frame.context["CTRLX_AGY_LS_ADDRESS"]
+        let csrf = frame.context["CTRLX_AGY_CSRF_TOKEN"]
+        if let pane = frame.tmuxPane {
+            let parsedPayload = payload ?? (try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any])
+            let conversationID = parsedPayload?["conversationId"] as? String
+            if
+                let addr, let csrf, let conversationID, UUID(uuidString: conversationID) != nil,
+                let endpoint = AntigravityLSEndpoint(address: addr, csrfToken: csrf) {
+                lsEndpointsByPane[pane] = (conversationID: conversationID, endpoint: endpoint)
+            } else if let conversationID, lsEndpointsByPane[pane]?.conversationID != conversationID {
+                lsEndpointsByPane.removeValue(forKey: pane)
+            }
+        }
+        guard addr != nil || csrf != nil else { return frame }
+        var stripped = frame.context
+        stripped.removeValue(forKey: "CTRLX_AGY_LS_ADDRESS")
+        stripped.removeValue(forKey: "CTRLX_AGY_CSRF_TOKEN")
+        return IngressFrame(pluginID: frame.pluginID, context: stripped, payload: frame.payload)
+    }
+
     public func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) async -> Bool {
         guard
             let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
             let event = payload["hookEventName"] as? String,
             let pane = frame.tmuxPane, let sequence = payload["sourceSequence"] as? UInt64, sequence > 0 else { return false }
+        let frame = captureAndStripLSEndpoint(from: frame, payload: payload)
         if
             let id = payload["conversationId"] as? String, UUID(uuidString: id) != nil,
             let path = payload["artifactDirectoryPath"] as? String, path.hasPrefix("/") {
@@ -105,7 +130,8 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
-        await sidecar.handleIngress(frame)
+        let stripped = captureAndStripLSEndpoint(from: frame)
+        return await sidecar.handleIngress(stripped)
     }
 
     public func deliverResponse(sessionID: String, requestID: String, _ response: AgentResponse) async {
@@ -187,6 +213,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         nativeFormResponses.removeAll()
         nativeForms.removeAll()
         nativeFormSequences.removeAll()
+        lsEndpointsByPane.removeAll()
         for pending in pendingStops.values {
             pending.task.cancel()
         }

@@ -4,84 +4,422 @@ import Dependencies
 import Foundation
 
 extension AppCoordinator {
-    func renameTerminalWindow(_ windowID: String, name: String, expectedWorkspacePane: WorkspacePaneIdentity?) async throws -> String? {
+    /// Two-stage decoupled tab rename:
+    /// - Stage A: renames the tmux window (checked strictly by window identity)
+    ///   and increments `windowRenameRevisions[windowID]` synchronously.
+    /// - Stage B: when `expectedAgentTarget != nil`, synchronizes the original
+    ///   captured Agent conversation title via native control first (or bounded
+    ///   TUI fallback on `.unsupported` / `.notSent(fallbackEligible: true)`).
+    ///   When `expectedAgentTarget == nil`, Stage B performs zero RPC and zero keys.
+    func renameTerminalWindow(
+        _ windowID: String,
+        name: String,
+        expectedWorkspacePane: WorkspacePaneIdentity?,
+        expectedAgentTarget: AgentSessionControlTarget? = nil
+    ) async throws -> AgentSessionRenameFeedback? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw AgentWorkflowError("Tab name must not be empty.") }
 
         let active = try? await tmuxService.captureWorkspacePane(target: windowID, expectedServerID: expectedWorkspacePane?.serverID)
-        if let active, windowManager.paneStates[active.info.paneId].flatMap(AgentForkSource.init(pane:)) == nil {
-            windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
-            await refreshAgentCommandIdentity()
-        }
-        let pane = active.flatMap { active -> PaneState? in
-            guard
-                active.info.isActive, expectedWorkspacePane?.isSameWindow(as: active.identity) ?? true,
-                let pane = windowManager.paneStates[active.info.paneId], pane.workspaceIdentity == active.identity else { return nil }
-            return pane
-        }
-        let rename: @MainActor @Sendable () async throws -> Void = { [self] in
-            try await tmuxService.renameWindow(target: windowID, name: name, expectedWorkspacePane: expectedWorkspacePane ?? active?.identity)
-            windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
-            await connectedViewerManager?.pushSessionStateToAll()
-        }
-        guard let active, let pane, let agent = pane.agentSession else {
-            try await rename()
-            return nil
-        }
-        guard let renaming = pluginRegistry?.core(agent.pluginID) as? any AgentSessionRenaming else {
-            try await rename()
-            return "Tab renamed. This Agent does not support automatic conversation renaming."
-        }
-        guard let source = AgentForkSource(pane: pane), let gate = tmuxService.workflowInputGate else {
-            try await rename()
-            return "Tab renamed. The active Agent conversation could not be verified. Try saving the title again when the Agent is ready."
+        let windowIdentity = expectedWorkspacePane ?? active?.identity
+        let preRenameCachedTitle = active.flatMap { windowManager.paneStates[$0.info.paneId]?.windowName }
+
+        // Stage A: tmux tab rename — always succeeds independently of Agent sync.
+        try await tmuxService.renameWindow(target: windowID, name: name, expectedWorkspacePane: windowIdentity)
+        let committedRevision: (windowUUID: UUID, revision: UInt64)?
+        if let winUUID = windowIdentity?.windowID {
+            let next = (windowRenameRevisions[winUUID] ?? 0) &+ 1
+            windowRenameRevisions[winUUID] = next
+            windowRenameTitles[winUUID] = name
+            committedRevision = (winUUID, next)
+        } else {
+            committedRevision = nil
         }
 
-        return try await gate.human(paneID: source.paneID, editsInput: false) { @MainActor [self] in
-            try await rename()
-            do {
-                try await renameAgentConversation(name, source: source, runtimeID: agent.processRuntimeID, activeWindow: active.info.stableWindowId, renaming: renaming, gate: gate)
-                return nil
-            } catch {
-                return "Tab renamed. \(error.localizedDescription)"
+        let refreshedPanes = await tmuxService.refreshPanes()
+        if !refreshedPanes.isEmpty || tmuxService.hasAuthoritativePaneSnapshot {
+            windowManager.updatePaneStates(from: refreshedPanes)
+        }
+        if expectedAgentTarget != nil {
+            await refreshAgentCommandIdentity()
+        } else {
+            _ = windowManager.refreshAgentControlTargets()
+        }
+        await connectedViewerManager?.pushSessionStateToAll()
+
+        // Stage B: zero-write Tab-only finish when no original Agent target was captured.
+        guard let target = expectedAgentTarget else {
+            return nil
+        }
+        return await syncAgentSessionTitleInternal(
+            windowID: windowID,
+            expectedTitle: name,
+            target: target,
+            committedRevision: committedRevision,
+            preRenameCachedTitle: preRenameCachedTitle,
+            totalBudget: .seconds(8),
+            nativeHelperBudget: .seconds(7)
+        )
+    }
+
+    /// Pure-sync manual retry: NEVER calls `tmux rename-window`.
+    func syncAgentSessionTitle(
+        _ request: SyncAgentSessionTitle,
+        expectedWorkspacePane: WorkspacePaneIdentity?
+    ) async -> AgentSessionRenameFeedback {
+        let title = request.expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else {
+            return .init(outcome: .rejected, message: "Tab name must not be empty.", canRetry: false)
+        }
+        if let expectedWorkspacePane, !expectedWorkspacePane.isSameWindow(as: request.target.workspacePane) {
+            return .init(outcome: .notSent, message: "The tab changed. Rename it again if needed.", canRetry: false)
+        }
+        return await syncAgentSessionTitleInternal(
+            windowID: request.windowId,
+            expectedTitle: title,
+            target: request.target,
+            committedRevision: nil,
+            preRenameCachedTitle: nil,
+            totalBudget: .seconds(10),
+            nativeHelperBudget: .seconds(8)
+        )
+    }
+
+    private func syncAgentSessionTitleInternal(
+        windowID: String,
+        expectedTitle: String,
+        target: AgentSessionControlTarget,
+        committedRevision: (windowUUID: UUID, revision: UInt64)?,
+        preRenameCachedTitle: String?,
+        totalBudget: Duration,
+        nativeHelperBudget: Duration
+    ) async -> AgentSessionRenameFeedback {
+        guard AgentTabRenameInput.validTitle(expectedTitle) else {
+            return .init(outcome: .rejected, message: "Use a single-line conversation title of up to 200 characters.", canRetry: false)
+        }
+
+        let deadline = ContinuousClock.now + totalBudget
+        let active: (info: PaneInfo, identity: WorkspacePaneIdentity)?
+        do {
+            active = try await tmuxService.captureWorkspacePane(target: windowID, expectedServerID: target.workspacePane.serverID)
+        } catch {
+            return .init(outcome: .notSent, message: "The tab is no longer available.", canRetry: false)
+        }
+        guard
+            let active,
+            active.info.isActive,
+            active.identity.isSamePane(as: target.workspacePane) else {
+            return .init(outcome: .notSent, message: "The active tab or pane changed. Agent title was not updated.", canRetry: false)
+        }
+        let paneID = active.info.paneId
+        let windowUUID = target.workspacePane.windowID
+
+        let isTitleFresh: @MainActor @Sendable () -> Bool = { [self] in
+            if let committedRevision {
+                guard
+                    windowRenameRevisions[committedRevision.windowUUID] == committedRevision.revision,
+                    windowRenameTitles[committedRevision.windowUUID] == expectedTitle else {
+                    return false
+                }
+            } else if let latestTitle = windowRenameTitles[windowUUID], latestTitle != expectedTitle {
+                return false
             }
+            if
+                let liveTitle = windowManager.paneStates[paneID]?.windowName,
+                !liveTitle.isEmpty,
+                liveTitle != expectedTitle,
+                liveTitle != preRenameCachedTitle {
+                return false
+            }
+            return true
+        }
+
+        guard isTitleFresh(), active.info.windowName.isEmpty || active.info.windowName == expectedTitle else {
+            return .init(outcome: .notSent, message: "A newer tab rename superseded this sync.", canRetry: false)
+        }
+
+        guard
+            let registry = pluginRegistry,
+            let renaming = registry.core(target.pluginID) as? any AgentSessionRenaming else {
+            return .init(outcome: .unsupported, message: "This Agent does not support automatic conversation renaming.", canRetry: false)
+        }
+
+        guard
+            let detected = await tmuxService.detectAgentPanesIfAvailable(
+                processNamesByPlugin: registry.processNamesByPlugin,
+                refreshSnapshot: true,
+                onlyPaneID: paneID
+            ),
+            let candidate = detected[paneID],
+            candidate.pluginID == target.pluginID else {
+            return .init(outcome: .notSent, message: "The active Agent changed. Conversation title was not updated.", canRetry: false)
+        }
+
+        var resolved: ResolvedAgentControlIdentity
+        do {
+            resolved = try await resolveAgentControlIdentity(paneID: paneID, detected: candidate)
+        } catch {
+            return .init(outcome: .notSent, message: error.localizedDescription, canRetry: false)
+        }
+
+        guard
+            resolved.binding.workspacePane.isSamePane(as: target.workspacePane),
+            resolved.binding.pluginID == target.pluginID,
+            resolved.binding.runtimeID == target.runtimeID else {
+            return .init(outcome: .notSent, message: "The Agent process changed. Conversation title was not updated.", canRetry: false)
+        }
+
+        // Phase 1 bounded startup wait: strictly limited to monotonic `.initialUnbound`
+        // (never `.switching` or `.unknown`) and carved out of the same outer budget.
+        if resolved.identityState == .initialUnbound {
+            let waitUntil = min(deadline - .seconds(2), ContinuousClock.now + .seconds(3))
+            while ContinuousClock.now < waitUntil {
+                guard isTitleFresh() else {
+                    return .init(outcome: .notSent, message: "A newer tab rename superseded this sync.", canRetry: false)
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+                if let refreshed = try? await resolveAgentControlIdentity(paneID: paneID, detected: candidate) {
+                    resolved = refreshed
+                    if resolved.identityState != .initialUnbound {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+
+        guard
+            case let .verified(verifiedID) = resolved.identityState,
+            verifiedID == target.conversationID else {
+            return .init(outcome: .notSent, message: "The active Agent conversation changed or is unverified.", canRetry: false)
+        }
+
+        let responseContext: PluginResponseContext?
+        if resolved.isNativeBindingAuthoritative {
+            responseContext = nil
+        } else if let currentPane = windowManager.paneStates[paneID] {
+            responseContext = try? PluginResponseContext(
+                pluginID: target.pluginID,
+                pane: currentPane,
+                requestID: nil,
+                expectedWorkspacePane: target.workspacePane
+            )
+        } else {
+            return .init(outcome: .notSent, message: "The Agent terminal is unavailable.", canRetry: false)
+        }
+
+        // Channel A: Native out-of-band control under per-pane ConfigWriteLock.
+        let nativeOutcome: AgentControlWriteOutcome<String>
+        do {
+            nativeOutcome = try await agentConfigWriteLock.withLock(paneID: paneID) { @MainActor [self] in
+                guard isTitleFresh() else {
+                    return .notSent(reason: "A newer tab rename superseded this sync.", fallbackEligible: false)
+                }
+                do {
+                    try validateControlConversation(
+                        paneID: paneID,
+                        pluginID: target.pluginID,
+                        expectedWorkspacePane: target.workspacePane,
+                        processID: resolved.binding.processID,
+                        runtimeID: target.runtimeID,
+                        expectedConversationID: target.conversationID,
+                        responseContext: responseContext
+                    )
+                } catch {
+                    return .notSent(reason: error.localizedDescription, fallbackEligible: false)
+                }
+                if windowManager.paneStates[paneID]?.agentSession?.needsHumanResponse == true {
+                    return .deferred(reason: "Answer the Agent's question or permission request before syncing the title.", canRetry: true)
+                }
+                let remaining = max(.seconds(2), min(nativeHelperBudget, deadline - ContinuousClock.now))
+                let context = AgentSessionControlContext(
+                    paneID: paneID,
+                    workspacePane: target.workspacePane,
+                    pluginID: target.pluginID,
+                    processID: resolved.binding.processID,
+                    runtimeID: target.runtimeID,
+                    identityState: .verified(target.conversationID),
+                    workingDirectory: resolved.info.currentPath,
+                    timeout: remaining
+                )
+                let beforeWrite: AgentControlBeforeWrite = { [self] launch in
+                    guard isTitleFresh() else {
+                        throw AgentWorkflowError("A newer tab rename superseded this sync.")
+                    }
+                    try validateControlConversation(
+                        paneID: paneID,
+                        pluginID: target.pluginID,
+                        expectedWorkspacePane: target.workspacePane,
+                        processID: resolved.binding.processID,
+                        runtimeID: target.runtimeID,
+                        expectedConversationID: target.conversationID,
+                        responseContext: responseContext
+                    )
+                    guard windowManager.paneStates[paneID]?.agentSession?.needsHumanResponse != true else {
+                        throw AgentWorkflowError("Answer the Agent's question or permission request before syncing the title.")
+                    }
+                    if let gate = tmuxService.workflowInputGate {
+                        try gate.performNativeControl(agentID: agentID(forPane: paneID), paneID: paneID, write: launch)
+                    } else {
+                        try launch()
+                    }
+                }
+                return await renaming.renameSessionNative(expectedTitle, context: context, beforeWrite: beforeWrite)
+            }
+        } catch {
+            return .init(outcome: .notSent, message: error.localizedDescription, canRetry: false)
+        }
+
+        // `agentConfigWriteLock` is now released before any TUI fallback enters `gate.human`
+        // (enforces strict global lock order: AgentWorkflowInputGate -> ConfigWriteLock -> leaf lock).
+        switch nativeOutcome {
+        case .applied:
+            return .init(outcome: .applied, message: nil, canRetry: false)
+        case .sent:
+            return .init(outcome: .sent, message: nil, canRetry: false)
+        case let .rejected(reason):
+            return .init(outcome: .rejected, message: reason, canRetry: false)
+        case let .uncertain(reason):
+            // NEVER downgrade `.uncertain` to TUI replay.
+            return .init(outcome: .uncertain, message: reason, canRetry: false)
+        case let .deferred(reason, canRetry):
+            return .init(outcome: .deferred, message: reason, canRetry: canRetry)
+        case let .notSent(reason, fallbackEligible):
+            if !fallbackEligible {
+                return .init(outcome: .notSent, message: reason, canRetry: false)
+            }
+        case .unsupported:
+            break
+        }
+
+        // Channel B: TUI fallback.
+        // Outer `gate.human(editsInput: false)` preserves any prepared Workflow claim
+        // on zero-write skips; inner `agentConfigWriteLock` serializes with native writes.
+        guard let gate = tmuxService.workflowInputGate else {
+            return .init(outcome: .notSent, message: "The terminal input queue is not ready.", canRetry: true)
+        }
+        do {
+            return try await gate.human(paneID: paneID, editsInput: false) { @MainActor [self] in
+                try await agentConfigWriteLock.withLock(paneID: paneID) { @MainActor [self] in
+                    guard isTitleFresh() else {
+                        return AgentSessionRenameFeedback(outcome: .notSent, message: "A newer tab rename superseded this sync.", canRetry: false)
+                    }
+                    let outcome = await renameAgentConversationTUI(
+                        expectedTitle,
+                        paneID: paneID,
+                        target: target,
+                        processID: resolved.binding.processID,
+                        activeWindow: active.info.stableWindowId,
+                        renaming: renaming,
+                        gate: gate,
+                        responseContext: responseContext,
+                        isTitleFresh: isTitleFresh
+                    )
+                    return Self.renameFeedback(from: outcome)
+                }
+            }
+        } catch {
+            return .init(outcome: .notSent, message: error.localizedDescription, canRetry: false)
         }
     }
 
-    private func renameAgentConversation(
-        _ name: String, source: AgentForkSource, runtimeID: String?, activeWindow: String,
-        renaming: any AgentSessionRenaming, gate: AgentWorkflowInputGate
-    ) async throws {
-        @Dependency(AgentSessionIdentityClient.self) var identities
+    private static func renameFeedback(from outcome: AgentControlWriteOutcome<String>) -> AgentSessionRenameFeedback {
+        switch outcome {
+        case .applied:
+            .init(outcome: .applied, message: nil, canRetry: false)
+        case .sent:
+            .init(outcome: .sent, message: nil, canRetry: false)
+        case let .unsupported(reason):
+            .init(outcome: .unsupported, message: reason, canRetry: false)
+        case let .notSent(reason, _):
+            .init(outcome: .notSent, message: reason, canRetry: false)
+        case let .deferred(reason, canRetry):
+            .init(outcome: .deferred, message: reason, canRetry: canRetry)
+        case let .rejected(reason):
+            .init(outcome: .rejected, message: reason, canRetry: false)
+        case let .uncertain(reason):
+            .init(outcome: .uncertain, message: reason, canRetry: false)
+        }
+    }
+
+    private func renameAgentConversationTUI(
+        _ name: String,
+        paneID: String,
+        target: AgentSessionControlTarget,
+        processID: String,
+        activeWindow: String,
+        renaming: any AgentSessionRenaming,
+        gate: AgentWorkflowInputGate,
+        responseContext: PluginResponseContext?,
+        isTitleFresh: @escaping @MainActor @Sendable () -> Bool
+    ) async -> AgentControlWriteOutcome<String> {
         @Dependency(WorkspaceAgentProcessClient.self) var processes
-        guard AgentTabRenameInput.validTitle(name) else {
-            throw AgentWorkflowError("Use a single-line conversation title of up to 200 characters.")
-        }
-        let paneID = source.paneID
         let claim = gate.claim(paneID: paneID)
-        let proof = try await captureAgentForkIdentity(source, runtimeID: runtimeID)
-        guard let workspace = proof.source.workspaceIdentity else {
-            throw AgentWorkflowError("The Agent's terminal could not be verified.")
+        let workspace = target.workspacePane
+
+        guard isTitleFresh() else {
+            return .notSent(reason: "A newer tab rename superseded this sync.", fallbackEligible: false)
         }
-        let invocation = try await processes.invocation(proof.processID, proof.runtimeID)
-        guard
-            let version = invocation.version, renaming.supportsWorkflowCLI(version),
-            !invocation.arguments.contains("--disable-slash-commands") else {
-            throw AgentWorkflowError("Automatic conversation renaming is unavailable for this CLI configuration.")
+
+        // Verify workflow reservation before doing any TUI work.
+        if gate.isWorkflowReserved(agentID(forPane: paneID)) {
+            return .deferred(reason: "A Workflow is using this Agent. Retry syncing after it finishes.", canRetry: true)
         }
-        // The gate holds other terminal writes, and the launch check rejects
-        // a changed conversation, process or pane before any input is sent.
-        let validateDestination: @MainActor @Sendable () throws -> Void = { [self] in
+
+        // Verify process + conversation identity before invoking CLI inspection.
+        do {
+            try validateControlConversation(
+                paneID: paneID,
+                pluginID: target.pluginID,
+                expectedWorkspacePane: workspace,
+                processID: processID,
+                runtimeID: target.runtimeID,
+                expectedConversationID: target.conversationID,
+                responseContext: responseContext
+            )
+        } catch {
+            return .notSent(reason: error.localizedDescription, fallbackEligible: false)
+        }
+
+        // Verify CLI version and slash command availability.
+        do {
+            let invocation = try await processes.invocation(processID, target.runtimeID)
             guard
-                let current = windowManager.paneStates[paneID],
-                AgentForkSource(pane: current) == proof.source,
-                identities.runtimeID(proof.processID) == proof.runtimeID else {
-                throw AgentWorkflowError("The Agent conversation changed. Save the title again from its current tab.")
+                let version = invocation.version,
+                renaming.supportsWorkflowCLI(version),
+                !invocation.arguments.contains("--disable-slash-commands") else {
+                return .unsupported(reason: "Automatic conversation renaming is unavailable for this CLI configuration.")
+            }
+        } catch {
+            return .notSent(reason: error.localizedDescription, fallbackEligible: false)
+        }
+
+        let validateDestination: @MainActor @Sendable () throws -> Void = { [self] in
+            guard isTitleFresh() else {
+                throw AgentWorkflowError("A newer tab rename superseded this sync.")
+            }
+            try validateControlConversation(
+                paneID: paneID,
+                pluginID: target.pluginID,
+                expectedWorkspacePane: workspace,
+                processID: processID,
+                runtimeID: target.runtimeID,
+                expectedConversationID: target.conversationID,
+                responseContext: responseContext
+            )
+            if gate.isWorkflowReserved(agentID(forPane: paneID)) {
+                throw AgentWorkflowError("A Workflow is using this Agent. Retry syncing after it finishes.")
+            }
+            guard let current = windowManager.paneStates[paneID] else {
+                throw AgentWorkflowError("The Agent conversation changed.")
             }
             guard
-                current.agentSession?.state.isActiveWorking != true, current.agentSession?.state.openForm == nil,
-                current.editorSession == nil, recoveredWorkspaceDrafts.localDrafts(paneID: paneID).isEmpty else {
-                throw AgentWorkflowError("Save the title again when the Agent is idle and its input is empty.")
+                current.agentSession?.state.isActiveWorking != true,
+                current.agentSession?.needsHumanResponse != true,
+                current.editorSession == nil,
+                recoveredWorkspaceDrafts.localDrafts(paneID: paneID).isEmpty else {
+                throw AgentTabRenameDeferredError("Save or retry syncing when the Agent is idle and its input is empty.")
             }
         }
 
@@ -92,72 +430,123 @@ extension AppCoordinator {
             return capture
         }
 
-        func send(_ commands: [[String]], dismissingDialog: Bool = false) async throws {
+        func readSettled() async throws -> AgentWorkflowTerminalCapture {
+            try await AgentWorkflowComposerInspection.settledCapture(composer: renaming.workflowComposer) {
+                try await read()
+            }
+        }
+
+        func sendRaw(_ commands: [[String]], dismissingDialog: Bool = false) async throws -> Bool {
             let result = try await tmuxService.runWorkspaceCommand(commands, target: paneID, identity: workspace) { launch in
                 try validateDestination()
                 if dismissingDialog {
                     try launch()
                 } else {
-                    try gate.perform(claim, write: launch)
+                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID), write: launch)
                 }
             }
-            guard !result.stdoutString.contains(AgentModelTmuxSubmission.rejection) else {
-                throw AgentWorkflowError("The active Agent or terminal input changed. Save the title again when it is ready.")
+            return !result.stdoutString.contains(AgentModelTmuxSubmission.rejection)
+        }
+
+        func sendFirstStepWithRetry(
+            build: (AgentWorkflowTerminalCapture) throws -> [[String]]
+        ) async throws {
+            var attempt = 0
+            while true {
+                let capture = try await readSettled()
+                guard
+                    !AgentTabRenameInput.hasBusyFooter(capture),
+                    AgentWorkflowComposerInspection.readiness(capture, composer: renaming.workflowComposer) == .ready else {
+                    throw AgentTabRenameDeferredError("Retry syncing when the Agent is idle and its input is empty.")
+                }
+                let commands = try build(capture)
+                if try await sendRaw(commands) {
+                    return
+                }
+                attempt += 1
+                guard attempt <= 2 else {
+                    throw AgentTabRenameDeferredError("The active Agent or terminal input changed. Retry syncing when it is ready.")
+                }
+                try validateDestination()
+                try gate.validate(claim)
+                try await Task.sleep(for: .milliseconds(120))
             }
         }
 
         func submit(_ text: String, at capture: AgentWorkflowTerminalCapture) async throws {
             let bytes = Data("\u{1b}[200~\(text)\u{1b}[201~\r".utf8)
-            try await send(AgentModelTmuxSubmission.pasteCommands(text, bytes: bytes, paneID: paneID, capture: capture, activeWindow: activeWindow))
+            let commands = try AgentModelTmuxSubmission.pasteCommands(text, bytes: bytes, paneID: paneID, capture: capture, activeWindow: activeWindow)
+            guard try await sendRaw(commands) else {
+                throw AgentWorkflowError("The active Agent or terminal input changed. Check the terminal before retrying.")
+            }
         }
 
         func keys(_ keys: [String], at capture: AgentWorkflowTerminalCapture, cleanup: Bool = false) async throws {
             let input = [["send-keys", "-t", paneID] + keys]
             let commands = try AgentModelTmuxSubmission.guardedCommands(input, paneID: paneID, capture: capture, activeWindow: activeWindow, requireActivePane: !cleanup)
-            try await send(commands, dismissingDialog: cleanup)
-        }
-
-        let capture = try await read()
-        guard
-            !AgentTabRenameInput.hasBusyFooter(capture),
-            AgentWorkflowComposerInspection.readiness(capture, composer: renaming.workflowComposer) == .ready else {
-            throw AgentWorkflowError("Save the title again when the Agent is idle and its input is empty.")
-        }
-        switch renaming.sessionRenameCommand {
-        case let .inline(command):
-            try await submit("\(command) \(name)", at: capture)
-        case let .dialog(command, title):
-            try await keys(["-l", "--", command], at: capture)
-            do {
-                // OpenCode runs the selected slash-menu entry. A pasted or
-                // unrecognized command could otherwise become a model prompt.
-                let menu = try await AgentTabRenameInput.waitForScreen(read: read) {
-                    AgentTabRenameInput.isFirstSlashOption($0, command: command, title: title)
-                }
-                try await keys(["Enter"], at: menu)
-                let dialog = try await AgentTabRenameInput.waitForScreen(read: read) {
-                    AgentTabRenameInput.isDialog($0, title: title)
-                }
-                try await keys(["End", "S-Home", "BSpace"], at: dialog)
-                let empty = try await AgentTabRenameInput.waitForScreen(read: read) {
-                    AgentTabRenameInput.isDialog($0, title: title) && AgentTabRenameInput.cursorLine($0) == "Enter text"
-                }
-                try await submit(name, at: empty)
-                _ = try await AgentTabRenameInput.waitForScreen(read: read) {
-                    AgentWorkflowComposerInspection.readiness($0, composer: renaming.workflowComposer) == .ready
-                }
-            } catch {
-                if let current = try? await tmuxService.captureAgentTerminal(paneID: paneID, identity: workspace) {
-                    // Clear only the input we installed before allowing queued
-                    // human input to reach this pane.
-                    if AgentTabRenameInput.isDialog(current, title: title) {
-                        try? await keys(["Escape"], at: current, cleanup: true)
-                    } else if AgentTabRenameInput.isSlashDraft(current, command: command) {
-                        try? await keys(Array(repeating: "BSpace", count: command.count), at: current, cleanup: true)
-                    }
-                }
-                throw error
+            guard try await sendRaw(commands, dismissingDialog: cleanup) else {
+                throw AgentWorkflowError("The active Agent or terminal input changed. Check the terminal before retrying.")
             }
         }
+
+        do {
+            switch renaming.sessionRenameCommand {
+            case let .inline(command):
+                try await sendFirstStepWithRetry { capture in
+                    let text = "\(command) \(name)"
+                    let bytes = Data("\u{1b}[200~\(text)\u{1b}[201~\r".utf8)
+                    return try AgentModelTmuxSubmission.pasteCommands(text, bytes: bytes, paneID: paneID, capture: capture, activeWindow: activeWindow)
+                }
+                // TUI inline `/rename` confirms PTY delivery only, never authoritative title readback.
+                return .sent(name)
+
+            case let .dialog(command, title):
+                // Only step 1 (before any byte enters the PTY) may retry on zero-write rejection.
+                try await sendFirstStepWithRetry { capture in
+                    let input = [["send-keys", "-t", paneID, "-l", "--", command]]
+                    return try AgentModelTmuxSubmission.guardedCommands(input, paneID: paneID, capture: capture, activeWindow: activeWindow, requireActivePane: true)
+                }
+                do {
+                    // Multi-step dialog: step 1 has already written bytes to the PTY.
+                    // Any subsequent failure cleans up only and NEVER replays the sequence.
+                    let menu = try await AgentTabRenameInput.waitForScreen(read: read) {
+                        AgentTabRenameInput.isFirstSlashOption($0, command: command, title: title)
+                    }
+                    try await keys(["Enter"], at: menu)
+                    let dialog = try await AgentTabRenameInput.waitForScreen(read: read) {
+                        AgentTabRenameInput.isDialog($0, title: title)
+                    }
+                    try await keys(["End", "S-Home", "BSpace"], at: dialog)
+                    let empty = try await AgentTabRenameInput.waitForScreen(read: read) {
+                        AgentTabRenameInput.isDialog($0, title: title) && AgentTabRenameInput.cursorLine($0) == "Enter text"
+                    }
+                    try await submit(name, at: empty)
+                    _ = try await AgentTabRenameInput.waitForScreen(read: read) {
+                        AgentWorkflowComposerInspection.readiness($0, composer: renaming.workflowComposer) == .ready
+                    }
+                    return .sent(name)
+                } catch {
+                    if let current = try? await tmuxService.captureAgentTerminal(paneID: paneID, identity: workspace) {
+                        if AgentTabRenameInput.isDialog(current, title: title) {
+                            try? await keys(["Escape"], at: current, cleanup: true)
+                        } else if AgentTabRenameInput.isSlashDraft(current, command: command) {
+                            try? await keys(Array(repeating: "BSpace", count: command.count), at: current, cleanup: true)
+                        }
+                    }
+                    return .uncertain(reason: error.localizedDescription)
+                }
+            }
+        } catch let deferred as AgentTabRenameDeferredError {
+            return .deferred(reason: deferred.message, canRetry: true)
+        } catch {
+            return .notSent(reason: error.localizedDescription, fallbackEligible: false)
+        }
+    }
+}
+
+private struct AgentTabRenameDeferredError: Error {
+    let message: String
+    init(_ message: String) {
+        self.message = message
     }
 }

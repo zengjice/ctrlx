@@ -1,10 +1,35 @@
 import CtrlxNetworking
 import Foundation
 
+/// Snapshot identity captured during workflow `prepare` and revalidated during
+/// `write` so model configuration never adopts a conversation switched in between.
+struct PreparedModelTarget: Sendable, Equatable {
+    let runtimeID: String
+    let conversationID: String
+    let expectedSelection: AgentModelSelection?
+
+    init(runtimeID: String, conversationID: String, expectedSelection: AgentModelSelection? = nil) {
+        self.runtimeID = runtimeID
+        self.conversationID = conversationID
+        self.expectedSelection = expectedSelection
+    }
+}
+
 /// Used only while the workflow transport owns the pane's input queue.
 struct AgentWorkflowModelInput: Sendable {
     let claim: AgentWorkflowInputGate.Claim
     let authorization: AgentWorkflowWriteAuthorization
+    let target: PreparedModelTarget?
+
+    init(
+        claim: AgentWorkflowInputGate.Claim,
+        authorization: AgentWorkflowWriteAuthorization,
+        target: PreparedModelTarget? = nil
+    ) {
+        self.claim = claim
+        self.authorization = authorization
+        self.target = target
+    }
 }
 
 /// Keeps preparation outside the input queue. The final identity/readiness
@@ -16,6 +41,7 @@ final class AgentWorkflowTerminalTransport {
         let file: URL
         let images: [URL]
         let modelSelection: AgentModelSelection?
+        let modelTarget: PreparedModelTarget?
     }
 
     private let store: AgentWorkflowStore
@@ -28,7 +54,7 @@ final class AgentWorkflowTerminalTransport {
     private let submit: @MainActor @Sendable (AgentWorkflowInstance, URL, [URL], @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void, @escaping @MainActor @Sendable ([Int]) async throws -> Void) async throws -> Void
     private let onFailure: @Sendable (String) -> Void
     private let configureModel: @MainActor @Sendable (AgentWorkflowInstance, AgentModelSelection, AgentWorkflowModelInput) async throws -> Void
-    private let loadModels: @MainActor @Sendable (AgentWorkflowInstance) async throws -> Void
+    private let loadModels: @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentModelSnapshot
     private var prepared: [UUID: Prepared] = [:]
 
     init(
@@ -37,7 +63,15 @@ final class AgentWorkflowTerminalTransport {
         temporaryDirectory: URL,
         inspect: @escaping @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance,
         checkInputOwner: @escaping @Sendable (AgentID) async throws -> Void = { _ in },
-        loadModels: @escaping @MainActor @Sendable (AgentWorkflowInstance) async throws -> Void = { _ in },
+        loadModels: @escaping @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentModelSnapshot = { instance in
+            AgentModelSnapshot(
+                runtimeID: instance.processRuntimeID,
+                models: [],
+                selection: nil,
+                unavailableReason: nil,
+                conversationID: instance.conversationID.isEmpty ? nil : instance.conversationID
+            )
+        },
         configureModel: @escaping @MainActor @Sendable (AgentWorkflowInstance, AgentModelSelection, AgentWorkflowModelInput) async throws -> Void = { _, _, _ in throw AgentWorkflowError("This Agent does not support step model selection.") },
         submit: @escaping @MainActor @Sendable (AgentWorkflowInstance, URL, [URL], @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void, @escaping @MainActor @Sendable ([Int]) async throws -> Void) async throws -> Void,
         onFailure: @escaping @Sendable (String) -> Void
@@ -125,8 +159,20 @@ final class AgentWorkflowTerminalTransport {
         }
         try gate.validate(claim)
         let modelSelection = try await store.modelSelection(for: invocation)
+        var modelTarget: PreparedModelTarget?
         if modelSelection != nil {
-            try await loadModels(instance)
+            let snapshot = try await loadModels(instance)
+            guard snapshot.runtimeID == instance.processRuntimeID else {
+                throw AgentWorkflowError("The Agent restarted before configuring its model.")
+            }
+            guard let conversationID = snapshot.conversationID, !conversationID.isEmpty else {
+                throw AgentWorkflowError("The active Agent conversation could not be verified before configuring its model.")
+            }
+            modelTarget = PreparedModelTarget(
+                runtimeID: snapshot.runtimeID,
+                conversationID: conversationID,
+                expectedSelection: snapshot.selection
+            )
             try gate.validate(claim)
         }
         let text = invocation.delivery.input.text
@@ -159,7 +205,7 @@ final class AgentWorkflowTerminalTransport {
             }
             throw error
         }
-        prepared[invocation.id] = Prepared(claim: claim, file: file, images: imageFiles, modelSelection: modelSelection)
+        prepared[invocation.id] = Prepared(claim: claim, file: file, images: imageFiles, modelSelection: modelSelection, modelTarget: modelTarget)
         try Task.checkCancellation()
         try gate.validate(claim)
     }
@@ -169,7 +215,7 @@ final class AgentWorkflowTerminalTransport {
         let configure: (@MainActor @Sendable (AgentWorkflowInstance, AgentWorkflowWriteAuthorization) async throws -> Void)?
         if let selection = prepared.modelSelection {
             configure = { live, authorization in
-                try await self.configureModel(live, selection, .init(claim: prepared.claim, authorization: authorization))
+                try await self.configureModel(live, selection, .init(claim: prepared.claim, authorization: authorization, target: prepared.modelTarget))
             }
         } else {
             configure = nil
