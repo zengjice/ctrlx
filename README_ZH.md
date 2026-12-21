@@ -23,8 +23,8 @@
 | 开工方式 | 适合场景 | 怎么开始 |
 | --- | --- | --- |
 | **新建 Room / Agent 终端** | 日常编码、改仓库、需要多标签与工具分屏 | 打开项目目录建 **Room**（或接管已有 `tmux`），启动 Codex / Claude Code / Antigravity 等真实终端 Agent，中途可随时跨 Agent 交接上下文 |
-| **启动多 Agent Workflow** | 开发 + 评审 + 修复、需要明确分工与成本控制 | 选择模板或已保存的 **Workflow**，按角色混搭不同 Agent、API Provider 与模型档位一键启动协作流 |
-| **进阶：唤起全局助理 Orbie** | 跨项目派活、统一查进度、看交互式报告 | 在任意 Mac App 按快捷键（或在手机上）打开 **Orbie** 对话，调度本机 Agent 与 Workflow、查阅彩色 HTML 结果 |
+| **启动多 Agent Workflow** | 开发 + 评审 + 修复、需要明确分工与成本控制 | 从 **8 套内置工程场景模板**或自定义 **Workflow** 启动，按角色混搭不同 Agent、API Provider 与模型档位 |
+| **进阶：唤起全局助理 Orbie** | 跨项目派活、飞书私聊遥控、定时分身与报告 | 在任意 Mac App 按快捷键、iOS 或**飞书私聊**接入同一段 **Orbie** 对话，委派项目 Agent、调度 Workflow 或配置定时 Orbiter |
 
 下面这段 **66 秒演示**以 **Orbie 对话**开场，连贯展示 Agent 亲自操作内置浏览器与 iOS 模拟器，以及从手机接管验收并圈红标注回传的全过程：
 
@@ -120,11 +120,11 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 <tr>
 <td width="60%" valign="middle">
 <ul>
-<li><strong>发挥不同 Agent 的长处</strong>：将角色与执行步骤解耦，按环节组合不同 Agent——例如内置模板用 <strong>Codex</strong> 负责开发与修复、<strong>Claude Code</strong> 负责只读评审；同一角色还可复用原对话连续完成「判断评审意见 → 针对性修复」。</li>
+<li><strong>发挥不同 Agent 的长处 + 8 套内置场景模板</strong>：将角色与执行步骤解耦，按环节组合不同 Agent——内置 <strong>8 套可复用工程场景模板</strong>（如 <strong>Codex</strong> 开发/修复 + <strong>Claude Code</strong> 只读评审），同一角色还可复用原对话连续完成「判断评审意见 → 针对性修复」。</li>
 <li><strong>多 Provider 混搭 + 按步骤控模型，把成本降下来</strong>：不同角色可直接绑定或新建在<strong>官方订阅或高性价比第三方兼容 API Provider</strong>（凭据由本机 Keychain 进程级隔离注入）上的 Agent，且每个步骤独立配置 <code>Model / Effort</code>——关键架构、编码与评审用强模型高推理，常规检查、汇总或收尾切低成本 Provider 与轻量档位；多路汇合与模板转发还可交给零 Token 消耗的<strong>内容节点</strong>。</li>
-<li><strong>可靠的协作流转与自动恢复</strong>：Host 核验原生对话回执与最终回复后才触发下游，支持<strong>人工验收门禁</strong>、分发 / 汇合 / 有界循环（需显式退出命令），以及<strong>按 Agent 定制自动重试</strong>、<strong>登录过期自动恢复原对话并重试</strong>、中途插话与 <strong>Host 重启断点续跑</strong>。</li>
+<li><strong>可靠的协作流转与人工审批门禁</strong>：Host 核验原生回执与最终回复后再推进下游，支持受保护操作的<strong>人工审批/验收门禁</strong>、不确定后台步骤的<strong>已保存回复复核</strong>、分发/汇合/有界循环，以及<strong>按规则配置重试上限</strong>、<strong>登录过期自动恢复原对话并重试</strong>与 <strong>Host 重启断点续跑</strong>。</li>
 </ul>
-<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>查看「开发 → 评审 → 判断 → 修复」模板详解 →</strong></a></p>
+<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>查看「开发 → 评审 → 判断 → 修复」模板详解 →</strong></a> · <a href="docs/workflow-scenario-templates-design.md">8 套场景模板说明</a></p>
 </td>
 <td width="40%" align="center" valign="middle">
 <a href="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png" alt="Workflow 可视化流程图：展示开发、评审、判断修复以及循环与批准分支" width="260" /></a><br />
@@ -135,24 +135,24 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 ---
 
-### 5. 进阶编排：全局助理 Orbie 与任务分身 Orbiter
+### 5. 进阶编排：全局助理 Orbie、飞书通道与定时 Orbiter
 
 当你习惯了多 Room、多 Agent 与 Workflow 并行后，**Orbie** 作为进阶全局入口，把跨项目的派活、查进度、控 Workflow 和看报告收口到一段随时唤起的对话里：
 
-- **Orbie（随时唤起的全局入口）**：在 Mac 任意 App 里按快捷键唤起同一段对话（iOS 端同步可用），发现本机 Agent、委派任务、追踪进度或直接启停 Workflow；回复支持 Markdown、SVG、Mermaid，以及**沙盒隔离的可交互彩色 HTML 结果卡片/报告**。
-- **Orbiter（独立支线分身）**：临时要查个问题或做独立调研？新建一个 Orbiter，或从空闲且支持 Fork 的对话带上上下文分出 Orbiter，不污染主线；内置 **Vocabulary Orbiter** 专门帮你整理语音个人词库。
+- **Orbie（Mac / iOS / 飞书私聊三端互通）**：在 Mac 任意 App 按快捷键、iOS 端或**接入飞书私聊机器人**共用同一段对话（飞书卡片实时展示执行阶段、耗时与委派结果）；支持搜索过往工作、巡检 Agent 对话、就地委派给项目 Agent 并自动执行只读评审、按次为 Workflow 选配或 Fork Agent 并把经核验的结果回传原对话；内联预览工作区 Markdown / Mermaid 与**沙盒彩色 HTML 报告**。
+- **Orbiter（独立支线与用户确认的定时职责分身）**：除了临时开启独立对话或从空闲会话 Fork 支线外，还可将周期性职责经确认保存为轻量 **Orbiter**，支持**定时自动运行**并在 Mac / iOS 统一禁用、归档、恢复或删除（保留原终端与历史回执）；内置 **Vocabulary Orbiter** 专门整理语音个人词库。
 
 <table>
 <tr>
 <td width="50%">
 <strong>Orbie 对话与实时执行</strong><br />
-<sub>任意 Mac App 快捷键唤起，同一对话下达需求、跟踪状态并随时停止。</sub><br /><br />
+<sub>Mac 快捷键、iOS 与飞书私聊共用同一对话，下达需求、委派跟踪并随时停止。</sub><br /><br />
 <a href="docs/images/screenshot/themes-2026-12-04/macos/01-orbie-working-light.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/01-orbie-working-light.png" alt="浅色主题下的 Orbie 对话与 Working 执行状态" width="100%" /></a><br />
-<sub><a href="docs/assets/demo/01-orbie-zh.gif">查看 12 秒动图 GIF</a> · <a href="docs/assets/demo/01-orbie-zh.mp4">▶ 观看高清 MP4</a> · <a href="docs/services-reference.md#panel-queries-and-navigation">Orbie 管理说明</a></sub>
+<sub><a href="docs/assets/demo/01-orbie-zh.gif">查看 12 秒动图 GIF</a> · <a href="docs/assets/demo/01-orbie-zh.mp4">▶ 观看高清 MP4</a> · <a href="docs/orbie-feishu-channel-design.md">飞书通道接入说明</a> · <a href="docs/services-reference.md#panel-queries-and-navigation">Orbie 管理说明</a></sub>
 </td>
 <td width="50%">
 <strong>Orbie 彩色交互式 HTML 结果</strong><br />
-<sub>直接在对话中展开结构化 HTML 报告与产物，告别纯文本大段刷屏。</sub><br /><br />
+<sub>直接在对话中展开结构化 HTML 报告与工作区 Markdown / Mermaid 预览。</sub><br /><br />
 <a href="docs/images/screenshot/themes-2026-12-04/macos/02-orbie-result-dark.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/02-orbie-result-dark.png" alt="深色主题下的 Orbie 彩色 HTML 结果卡片" width="100%" /></a><br />
 <sub>支持从对话直接打开工作区 HTML 报告与产物</sub>
 </td>
@@ -198,11 +198,11 @@ ctrlx workflow status --invocation <UUID> --json           # 查询当前经核�
 
 除了核心闭环与开放控制面，CtrlX 把高频开发中真正省心的细节做成了开箱即用：
 
-- **可选「终端 / Agent Chat」双视图（实验性，默认关闭）**：在外观设置按设备开启后，Codex / Claude Code / Traex / Antigravity 标签可在真终端与结构化对话视图间随时切换（底层 `tmux` 保持挂载）；依托 Host 增量历史索引快开，支持 Codex 原生运行时发送与 Chat 内直接回答原生提问、独立回复气泡、图片粘贴、HTML 预览、Codex Skill 卡片、忙碌时追发消息与 iOS 底部防误触保护。
+- **统一对话视图 & 可选 Agent Chat 双视图（实验性，默认关闭）**：Orbie、Orbiter 与实验性 Agent Chat 共用同一套结构化对话引擎——在外观设置开启后，Codex / Claude Code / Traex / Antigravity 标签可在 Chat 与持续挂载的 `tmux` 真终端间无损切换，支持 Host 增量历史索引、重开自动记住阅读位置、对话内联预览工作区 Markdown / Mermaid / HTML 文件、Codex 原生运行时发送与直接回答原生提问、Codex Skill 卡片及 iOS 底部防误触保护。
 - **⌘F 原生快捷 Fork + Git Worktree + 多 Provider 隔离**：按 `⌘F` 极速原生 Fork（自动保留实时模型与推理强度），顺手新建独立 **Git Worktree** 隔离改动并切换兼容 API Provider（凭据仅存本机 Keychain，进程级隔离不落盘）。
-- **上下文感知语音输入 + 个人词库**：对着麦克风口述需求，纠错引擎会参考当前终端里的分支名、文件路径与你的**个人词库**，生成草稿核对后再发送。
-- **Room 图文便签与日期提醒**：按项目保存文字与内联图片（Mac 支持 `⌘N` 新建 / `⌘J` 开关），跨 Mac / iPhone / iPad 实时增量同步；支持三态进度与 **Remind on** 提醒日期（到期卡片高亮，无打扰通知），粘贴到终端或 Workflow 保留图片。
-- **统一 Dashboard 额度监控 & 稳健恢复**：一屏掌握 Host 资源、OTLP 遥测及多机去重的 Codex / Claude Code / Antigravity 额度；支持独立原生窗口、单设备独立重连、Relay 握手恢复与兼容 `tmux 3.8` 的重启/局部工作区恢复。
+- **上下文感知语音输入 + 个人词库**：对着麦克风口述需求（中英混说保留英文词项），纠错引擎会参考当前终端里的分支名、文件路径与你的**个人词库**，生成草稿核对后再发送。
+- **Room 图文便签与日期提醒**：按项目保存文字与内联图片（Mac 支持 `⌘N` 新建、`⌘J` 开关与顶部拖移便签栏），跨 Mac / iPhone / iPad 实时增量同步；支持三态进度与 **Remind on** 提醒日期（到期卡片高亮，无打扰通知），粘贴到终端或 Workflow 保留图片。
+- **多 Host 活跃度视图、跨设备置顶 & 稳健恢复**：支持按**活跃度优先**或**按 Host**组织多机 Room，Room 置顶跨设备同步、Recent 按真实用户交互排序不被后台刷屏打乱；Mac 支持直接把运行中的 Agent 标签拖进同 Host 另一个 Room（不断会话）与 `⌘⇧T` 快速开标签，配合统一额度 Dashboard、单设备独立重连与 `tmux 3.8` 重启/局部恢复。
 
 <table>
 <tr>
@@ -317,7 +317,7 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | **Host** | 运行 Agent、终端、文件、Browser 和 iOS 模拟器的主力 Mac。 |
 | **Viewer** | 远程接入 Host 的 iPhone、iPad 或另一台 Mac；一台 Viewer 可连多台 Host。 |
 | **Room** | 一个项目的工作台容器，收纳该项目的终端、Agent、工具标签与便签，底层无缝映射 `tmux`。 |
-| **Orbie / Orbiter** | **Orbie** 是跨应用全局助理；**Orbiter** 是随时分出去处理支线任务的独立对话分身。 |
+| **Orbie / Orbiter** | **Orbie** 是跨 Mac、iOS 与飞书私聊的全局助理；**Orbiter** 是独立支线对话或经确认保存的定时职责分身。 |
 | **Workflow** | 可复用的多 Agent 协作编排，约定角色分工、流转条件、循环与人工验收门禁。 |
 
 **当前已支持**：所有 Agent、Orbie、Workflow 和工作台工具运行在你的 **Host Mac** 上；配对的 iPhone、iPad 和另一台 Mac **Viewer** 通过端到端加密的 **Relay** 接入，Host 无需开放任何入站端口。
@@ -339,13 +339,13 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | --- | --- |
 | 项目终端与 tmux 接管 | 在项目目录新建终端，或直接接管 Mac 上已有的 `tmux` 会话。 |
 | 标签分组与分屏 | 将 Agent 与它打开的工具标签归成一组，分屏对照终端与运行结果；折叠标签组单击即回最近活跃标签。 |
-| 独立原生窗口 | 在 Mac 上将单个标签或整个 Room 拖出为独立窗口，关闭后状态无损归并，不中断 `tmux` 与 Agent。 |
+| 独立原生窗口与跨 Room 拖移 | 在 Mac 上将单个标签或整个 Room 拖出为独立窗口，关闭后状态无损归并；也可直接将运行中的 Agent 标签拖进同 Host 另一个 Room，保持原会话不断线。 |
 | 独立工具与临时授权 | 独立打开 Files、Browser 或 iOS 模拟器，再按需临时授权 Agent 操作。 |
-| 可选 Agent Chat 双视图（实验性） | 在外观设置按设备开启后（默认关闭），Codex / Claude Code / Traex / Antigravity 标签可在真终端与结构化对话视图间无损切换，底层 `tmux` 持续挂载；支持增量历史索引快开、Codex 原生运行时发送与 Chat 内直接回答原生提问、独立回复气泡、图片粘贴、大幅 HTML 预览、Codex Skill 卡片、忙碌时追发消息、结构化审批/提问表单、iOS 紧凑资源视图、底部防误触与左右滑动切标签。 |
-| 工作区恢复与连接稳定性 | 兼容 `tmux 3.8` 分屏与 Fit，Mac Viewer 复用近期远程终端并在尺寸未变时跳过冗余 Fit 刷新；Mac 重启后重建保存的标签、分屏、独立窗口与编辑器草稿，局部恢复时保留已有存活窗口并自动清理已修复错误；支持单设备独立重连、卡滞 Relay 握手自动恢复，以及 Codex / Claude Code 保留实时模型与推理强度的自动/手动 **Resume**（受管 Codex 续接自动跳过重复 Hook 复核菜单）。 |
-| 智能关注排序 | 侧边栏按“等待回复 → 运行中 → 空闲（最近活跃优先）→ 普通终端”自动排序，也支持拖拽自定义；全局关注按钮跨 Host 直达待处理标签。 |
+| 统一对话视图 & 可选 Agent Chat（实验性） | Orbie、Orbiter 与实验性 Agent Chat 共用统一对话视图（外观设置按设备开启后，支持的 Codex / Claude Code / Traex / Antigravity 标签默认以 Chat 展示并可随时切回持续挂载的 `tmux` 终端）；支持增量历史索引、重开记住阅读位置、内联预览工作区 Markdown / Mermaid / HTML 文件、完整已核验回复、Codex 原生运行时发送/导航与直接回答原生提问、Skill 卡片、忙碌追发消息与 iOS 防误触/滑动切标签。 |
+| 工作区恢复与连接稳定性 | 兼容 `tmux 3.8` 分屏、Fit 与停驻窗格重启恢复；Mac Viewer 复用近期远程终端并跳过无变化 Fit 刷新；重启后重建标签、分屏、独立窗口与草稿，局部恢复保留存活窗口；支持单设备独立重连、Relay 握手恢复，以及 Codex / Claude Code / Antigravity（含 CLI 1.6）保模 **Resume**。 |
+| 多 Host 活跃度优先视图与跨设备置顶 | 在 Mac 与 iOS 间自由切换「活跃度优先（Active / Recent / 折叠 Host）」或「按 Host」布局，Room 置顶跨设备持久化（支持 `ctrlx set-pinned`），Recent 按跨设备真实用户操作排序不被终端刷屏打乱；全局关注按钮跨 Host 直达待处理标签。 |
 | 保持 Mac 唤醒 | 阻止 Host 因空闲而睡眠，保障长程任务与远程连接不断线。 |
-| 统一明暗主题与自定义快捷键 | 为 Mac App 与终端选择统一的浅色/深色预设；支持 `⌘N` 新建便签、`⌘J` 开关便签栏、`⌘⇧N` 新建 Room，并可自由定制快捷键与检测冲突。 |
+| 统一明暗主题与自定义快捷键 | 为 Mac App 与终端选择统一的浅色/深色预设；支持 `⌘⇧T` 新建 Room 标签、`⌘N` 新建便签、`⌘J` 开关便签栏、`⌘⇧N` 新建 Room，并可自由定制快捷键与检测冲突。 |
 
 </details>
 
@@ -354,9 +354,9 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| 上下文语音输入 + 个人词库 | 口述需求时结合个人词库及当前终端里的分支名、路径做纠错（可选云端纠错需明确授权），核对草稿后再发；内置 Vocabulary Orbiter 管理词库。 |
+| 上下文语音输入 + 个人词库 | 口述需求时结合个人词库及当前终端里的分支名、路径做纠错，中英混说保留英文词项（可选云端纠错需明确授权），并在麦克风音频异常中断时提示恢复方式；内置 Vocabulary Orbiter 管理词库。 |
 | 截图标注回传 | 在文件预览（图片/PDF）、网页或模拟器上直接圈选画箭头，把标注图加入所选 Agent 的输入框。 |
-| Room 图文便签与日期提醒 | 在 Mac、iPhone、iPad 间实时增量同步项目要点、内联图片（支持直接选图）与待办，支持进行中 / 待验收 / 已完成三态管理与 **Remind on** 提醒日期（到期/逾期卡片高亮，不发通知）；粘贴到终端或 Workflow 保留图片，并支持 CLI 读写。 |
+| Room 图文便签与日期提醒 | 在 Mac、iPhone、iPad 间实时增量同步项目要点、内联图片（支持直接选图）与待办，采用统一编辑器且 Mac 便签栏支持拖移，支持进行中 / 待验收 / 已完成三态管理与 **Remind on** 提醒日期（到期/逾期卡片高亮，不发通知）；粘贴到终端或 Workflow 保留图片，并支持 CLI 读写。 |
 | 提示词编辑器（`Ctrl-G`） | 在 Codex 或 Claude Code 中按 `Ctrl-G` 打开配置好的编辑器，舒服地撰写多行长需求再送回终端。 |
 | 快捷指令与同步短语 | 从当前 Agent 菜单一键选取常用命令（如 `/diff`），或插入常用短语库（两端启用同步后自动共享）。 |
 | iPhone 自定义按键栏 | 在移动端终端键盘上方摆放常用文本、`Tab`、`Ctrl-C` 等高频键位。 |
@@ -384,10 +384,10 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| 全局助理 Orbie | Mac 全局快捷键任意界面唤起，iOS 原生对话同步；支持选用 Codex / Claude Code / Antigravity，发现本机 Agent、追踪委派、控 Workflow、渲染交互式 HTML 结果，并在登录/认证失败时展示恢复进度并自动续接原对话重试一次。 |
-| 任务分身 Orbiter | 为独立调查或支线任务新建对话，或从空闲对话 Fork 上下文创建 Orbiter。 |
-| Workflow 编排与可视化图 | 角色与步骤分离、同一 Agent 可复用多步；支持为不同角色绑定官方账号或高性价比兼容 API Provider，并按步骤独立配置 `Model / Effort` 与零模型消耗内容节点平衡效果与成本；支持分发、汇合与循环，配置、运行与历史共用统一流程图。 |
-| 人工验收、自动重试与断点续跑 | 关键步骤可设明确完成门禁等你验收后再交接；支持按 Agent 类型定制断连/超时/限流等自动重试规则、登录过期前核验原生错误并自动退出恢复原对话重试失败步骤、Stop Hook 丢失时找回已接受的 Workflow 结果、中断步骤终端横幅一键续跑、随时插话及 Host 重启断点续跑。 |
+| 全局助理 Orbie 与飞书通道 | Mac 全局快捷键任意界面唤起，与 iOS 原生对话及可选**飞书私聊通道**（实时进度/耗时卡片）共享同一段对话；支持选用 Codex / Claude Code / Antigravity，用角色文件定制指令，搜索过往工作、翻查 Agent 对话、委派给项目 Agent 并自动执行只读评审、按次为 Workflow 选配/Fork Agent 并自动接收经核验的结果回传，且在登录失败时自动续接重试一次。[飞书接入说明](docs/orbie-feishu-channel-design.md) |
+| 任务分身与定时 Orbiter | 既可为独立调研新建或从空闲会话 Fork 支线对话，也可经用户确认将周期性职责保存为轻量 **Orbiter** 并设置定时调度，在 Mac / iOS 统一禁用、归档、恢复或删除（保留原终端与历史回执）。 |
+| Workflow 编排与 8 套场景模板 | 内置 **8 套可复用工程场景模板**；角色与步骤分离、同一 Agent 可复用多步；支持为不同角色绑定官方账号或高性价比兼容 API Provider，并按步骤独立配置 `Model / Effort` 与零模型消耗内容节点平衡效果与成本；支持分发、汇合与循环，配置、运行与历史共用统一流程图。 |
+| 人工审批门禁、自动重试与断点续跑 | 关键步骤可设受保护操作的**人工审批/验收门禁**，不确定后台步骤可先复核已保存回复再决定继续；支持按 Agent 类型与单条规则配置重试上限、登录过期前核验原生错误并自动退出恢复原对话重试、Stop Hook 丢失时找回已接受结果、中断步骤横幅一键续跑、随时插话及 Host 重启断点续跑。 |
 | 提问、审批与完成通知 | 仅在需要你决策或任务结束时推通知，点开 iPhone 锁屏通知直达对应 Agent 标签。 |
 
 </details>
@@ -397,12 +397,12 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| Files 文件浏览器与富 Markdown 预览 | 跨端浏览、搜索、上传和下载 Host 文件；支持图片、PDF、视频与富 Markdown 预览（含静态 HTML 表格、折叠区块、Mermaid 图与断线重连自动恢复图片）；终端文件路径点击即预览。 |
+| Files 文件浏览器与富 Markdown 预览 | 跨端浏览、搜索、上传和下载 Host 文件；支持图片、PDF、快启可拖放的远程视频与富 Markdown 预览（含静态 HTML 表格、折叠区块、Mermaid 图与断线重连自动恢复图片）；终端（含 Antigravity）与聊天中的文件路径点击或内联即预览。 |
 | Git Diff 与 Worktree 进度 | 在 Mac 的 Git 标签直观审阅改动差异，在 Worktree 列表查看各分支尚未合入本地主分支的提交数。 |
 | Host Chromium 浏览器 | 跨端访问 Mac 上的 `localhost`、听网页音频、下载文件、管理书签与 DevTools；支持 Chrome Web Store / CRX / ZIP 扩展与原生 Chrome 窗口，自动处理离开页面确认框不阻塞 Agent。 |
 | iOS 模拟器 & 控制权交接 | 跨端查看并操作 Mac 端私有模拟器，或让 Agent 录下复现步骤；人与 Agent 随时无缝交接控制权。 |
 | Mac 一键真机安装 IPA | 在 Mac 上选择已为设备签名的本地 `.ipa`，直接安装到 USB 连接的 iPhone。 |
-| 完整 `ctrlx` CLI & 跨 Agent 控制协议 | 自动安装 `~/.local/bin/ctrlx`，通过本机 Unix Socket JSON-RPC 与内核进程树鉴权控制 Room、分屏、终端采集、进度条、通知（含 `--push`）、Browser、iOS 模拟器、Room Notes（含提醒日期）、Workflow（附件/状态/完成门禁）、Orbie、内置与 Sidecar 插件维护（`agent-plugin` / `plugin`）、CLI/App 自检（`version` / `doctor`）、多 Host 快照诊断（`hosts`）、自助 Fork/交接（`agent fork`）、消息回执（`agent receipt`）与跨 Agent 历史补读（`ctrlx context read`）。[CLI 完整参考](CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md) · [Sidecar 规范](docs/plugins/sidecar-authoring.md) |
+| 完整 `ctrlx` CLI & 跨 Agent 控制协议 | 自动安装 `~/.local/bin/ctrlx`，通过本机 Unix Socket JSON-RPC 与内核进程树鉴权控制 Room（含 `set-pinned` 跨端置顶）、分屏、终端采集、进度条、通知（含 `--push`）、Browser、iOS 模拟器、Room Notes（含提醒日期）、Workflow（场景模板/附件/状态/完成门禁）、Orbie、内置与 Sidecar 插件维护（`agent-plugin` / `plugin`）、CLI/App 自检（`version` / `doctor`）、多 Host 快照诊断（`hosts`）、自助 Fork/交接（`agent fork`）、消息回执（`agent receipt`）与跨 Agent 历史补读（`ctrlx context read`）。[CLI 完整参考](CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md) · [Sidecar 规范](docs/plugins/sidecar-authoring.md) |
 | Relay 连接测速与缓存管理 | 在设置中直接测试 Relay 的延迟、抖动与上下行带宽；查看并清理下载与网络缓存。 |
 
 </details>

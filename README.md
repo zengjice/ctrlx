@@ -23,8 +23,8 @@ Start however fits the task — directly from a project terminal, via the global
 | How to start | Best for | Entry point |
 | --- | --- | --- |
 | **New Room / Agent terminal** | Day-to-day coding, repo changes, multi-tab & split-tool work | Open a project directory as a **Room** (or pick up an existing `tmux` session) to launch Codex, Claude Code, or Antigravity — and hand off context across agents mid-task anytime |
-| **Start an Agent Workflow** | Dev + review + repair with clear roles and cost control | Launch a saved **Workflow** or built-in template mixing agents, API Providers, and per-step model tiers with verified handoffs |
-| **Advanced: Summon Orbie globally** | Cross-project delegation, live status checks, rich reports | Press your hotkey from any Mac app (or open on iOS) to chat with **Orbie**, orchestrate local agents & Workflows, and inspect interactive HTML results |
+| **Start an Agent Workflow** | Dev + review + repair with clear roles and cost control | Launch from **8 built-in engineering scenario templates** or saved **Workflows** mixing agents, API Providers, and per-step model tiers |
+| **Advanced: Summon Orbie globally** | Cross-project delegation, Feishu chat, scheduled bots & reports | Reach the same **Orbie** via Mac hotkey, iOS, or **Feishu direct chat** to delegate to project agents, run Workflows, or schedule Orbiters |
 
 This **66-second walkthrough** starts from an **Orbie** conversation and follows an agent testing a live web page and native iOS app, then hands off to iOS for takeover and annotated feedback:
 
@@ -120,11 +120,11 @@ Instead of relying on one agent to both write and judge its own code, save repea
 <tr>
 <td width="60%" valign="middle">
 <ul>
-<li><strong>Play to each agent’s strengths:</strong> Decouple roles from execution steps and combine agents by specialty — for example, the built-in template pairs <strong>Codex</strong> for development and fixes with <strong>Claude Code</strong> for read-only review, reusing the developer’s native conversation across triage and repair.</li>
+<li><strong>Play to each agent’s strengths + 8 built-in scenario templates:</strong> Decouple roles from steps and start fast from <strong>8 reusable engineering scenario templates</strong> — for example pairing <strong>Codex</strong> for development/fixes with <strong>Claude Code</strong> for read-only review, reusing the developer’s native conversation across triage and repair.</li>
 <li><strong>Mix API Providers &amp; per-step model tiers to cut costs:</strong> Bind roles to existing or newly launched agents across <strong>official subscriptions or cost-effective third-party compatible API Providers</strong> (with per-process Mac Keychain isolation), and configure <code>Model / Effort</code> independently on every step — heavy reasoning models for architecture, coding, and review, lower-cost Providers and lighter tiers for routine checks, summaries, or commits, plus zero-token <strong>content nodes</strong> for pure fan-in forwarding.</li>
-<li><strong>Reliable handoffs &amp; automatic recovery:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>human acceptance gates</strong>, fan-out / join / bounded loops (with explicit exit-loop commands), <strong>per-agent automatic retry rules</strong>, <strong>login-expiry auto-resume &amp; retry</strong>, mid-run input, and <strong>Host-restart recovery</strong>.</li>
+<li><strong>Reliable handoffs &amp; human approval gates:</strong> The Host verifies native submission receipts and final replies before advancing downstream — supporting <strong>human approval &amp; acceptance gates</strong> for protected actions, <strong>saved-reply review</strong> on uncertain background steps, fan-out/join/bounded loops, <strong>per-rule retry limits</strong>, <strong>login-expiry auto-resume &amp; retry</strong>, and <strong>Host-restart recovery</strong>.</li>
 </ul>
-<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a></p>
+<p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a> · <a href="docs/workflow-scenario-templates-design.md">8 scenario templates</a></p>
 </td>
 <td width="40%" align="center" valign="middle">
 <a href="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png"><img src="docs/images/screenshot/app-store-3.1.17/iphone/06-workflow.png" alt="Visual Workflow map showing development, review, triage, repeat loop, and approval paths" width="260" /></a><br />
@@ -135,24 +135,24 @@ Instead of relying on one agent to both write and judge its own code, save repea
 
 ---
 
-### 5. Go further: Global Assistant Orbie & Side-Task Orbiters
+### 5. Go further: Global Assistant Orbie, Feishu Channel & Scheduled Orbiters
 
 Once you’re running multiple Rooms, agents, and Workflows in parallel, **Orbie** acts as your advanced global command layer — pulling cross-project delegation, live progress tracking, Workflow control, and rich reports into one conversation you can summon from anywhere:
 
-- **Orbie (summon anywhere):** Bind a global Mac hotkey to open the same conversation from any app (and continue it on iOS). Discover local agents, delegate tracked work, start or inspect Workflows, and view replies with Markdown, SVG, Mermaid, and **sandboxed interactive HTML result cards**.
-- **Orbiters (focused side conversations):** Spin up an independent conversation for research or side tasks, or fork an idle, supported conversation into an Orbiter with its context intact. Includes a built-in **Vocabulary Orbiter** to curate your voice-input glossary.
+- **Orbie (Mac hotkey, iOS & optional Feishu direct chat):** Continue the same Orbie conversation from any Mac app, iOS, or an owner-bound **Feishu direct-chat bot** (with live stage, elapsed-time, and delegation cards). Search prior work, inspect agent conversations, delegate in place to project agents with automatic read-only review, select or fork agents per Workflow run with verified results returned straight back to Orbie, and preview workspace Markdown/Mermaid and **sandboxed interactive HTML reports**.
+- **Orbiters (focused side tasks & confirmed scheduled bots):** Spin up or fork an independent side conversation — or save recurring responsibilities as user-confirmed lightweight **Orbiters** with **scheduled runs** and shared Mac/iOS controls to disable, archive, restore, or delete (keeping original terminals and receipts intact). Includes a built-in **Vocabulary Orbiter** to curate your voice-input glossary.
 
 <table>
 <tr>
 <td width="50%">
 <strong>Orbie conversation &amp; live status</strong><br />
-<sub>Summon from any Mac app to delegate work, follow progress, or stop a run.</sub><br /><br />
+<sub>Share one conversation across Mac hotkey, iOS, and Feishu direct chat to delegate and track work.</sub><br /><br />
 <a href="docs/images/screenshot/themes-2026-12-04/macos/01-orbie-working-light.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/01-orbie-working-light.png" alt="Light appearance: Orbie displaying a request, Working status, and Stop button" width="100%" /></a><br />
-<sub><a href="docs/assets/demo/01-orbie-en.gif">View 12s GIF</a> · <a href="docs/assets/demo/01-orbie-en.mp4">▶ Watch HD MP4</a> · <a href="docs/services-reference.md#panel-queries-and-navigation">Orbie management docs</a></sub>
+<sub><a href="docs/assets/demo/01-orbie-en.gif">View 12s GIF</a> · <a href="docs/assets/demo/01-orbie-en.mp4">▶ Watch HD MP4</a> · <a href="docs/orbie-feishu-channel-design.md">Feishu channel setup</a> · <a href="docs/services-reference.md#panel-queries-and-navigation">Orbie management docs</a></sub>
 </td>
 <td width="50%">
 <strong>Interactive HTML results in Orbie</strong><br />
-<sub>Open rich, colorful HTML reports and workspace artifacts directly from chat.</sub><br /><br />
+<sub>Open rich HTML reports and inline workspace Markdown/Mermaid previews directly in chat.</sub><br /><br />
 <a href="docs/images/screenshot/themes-2026-12-04/macos/02-orbie-result-dark.png"><img src="docs/images/screenshot/themes-2026-12-04/macos/02-orbie-result-dark.png" alt="Dark appearance: Orbie showing rich colorful HTML Design, Build, and Ship result cards" width="100%" /></a><br />
 <sub>Open structured HTML reports and artifacts straight from the conversation</sub>
 </td>
@@ -198,11 +198,11 @@ ctrlx workflow status --invocation <UUID> --json           # Inspect verified Wo
 
 Beyond the core loop and open control plane, CtrlX removes the everyday friction of running coding agents all day:
 
-- **Opt-in Terminal / Agent Chat Dual View (Experimental, off by default):** Enable **Agent Chat** per device in Appearance settings to switch Codex, Claude Code, Traex, and Antigravity panes between real terminal and structured Chat (with `tmux` mounted underneath) — backed by an incremental Host history index, native Codex runtime sending & in-Chat native question answering, separate reply bubbles, pasted images, HTML previews, Codex skill cards, busy-agent follow-ups, and iOS bottom-gesture protection.
+- **Unified Conversation UI & Opt-in Agent Chat (Experimental, off by default):** Orbie, Orbiters, and experimental Agent Chat share one conversation engine — when opted in per device in Appearance settings, Codex, Claude Code, Traex, and Antigravity panes open in Chat while keeping `tmux` mounted underneath, with an incremental Host history index, preserved reading scroll positions, inline workspace Markdown/Mermaid/HTML previews, native Codex runtime sending & in-Chat questions, Codex skill cards, and iOS bottom-gesture protection.
 - **⌘F Native Quick Fork + Git Worktree + Isolated Providers:** Press `⌘F` for a fast native fork (preserving live model and effort), spin up an isolated **Git worktree** from the Fork menu, and switch compatible API Providers with per-process Mac Keychain isolation.
-- **Context-Aware Dictation + Personal Vocabulary:** Dictate requests by voice; correction references branch names and file paths from your current terminal alongside your **personal vocabulary**, letting you review the draft before sending.
-- **Shared Room Notes with Reminder Dates:** Save text and inline images per Room (`⌘N` new note / `⌘J` toggle panel on Mac), synced incrementally across Mac, iPhone, and iPad with status states and **Remind on** dates (card highlights when due, no push noise); pasting into terminals or Workflows preserves images.
-- **Unified Quota Dashboard & Resilient Recovery:** Track Host resources, OTLP telemetry, and deduplicated Codex / Claude Code / Antigravity quotas in one view; detach windows freely, reconnect individual paired devices or stalled Relay handshakes, and recover `tmux 3.8` splits, live partial windows, drafts, and verified sessions after a Mac reboot.
+- **Context-Aware Dictation + Personal Vocabulary:** Dictate requests by voice (preserving English terms in mixed Chinese/English dictation); correction references branch names and file paths from your current terminal alongside your **personal vocabulary**, letting you review the draft before sending.
+- **Shared Room Notes with Reminder Dates:** Save text and inline images per Room (unified editor with draggable Mac notes panel and `⌘N` / `⌘J` shortcuts), synced incrementally across Mac, iPhone, and iPad with status states and **Remind on** dates (card highlights when due, no push noise); pasting into terminals or Workflows preserves images.
+- **Activity-First Multi-Host Rooms, Cross-Device Pinning & Resilient Recovery:** Switch between **Activity-First** and **By Host** multi-Host Room layouts with cross-device Room pins and user-interaction-based Recent sorting (never scrambled by passive terminal output); drag running Agent tabs between Rooms on Mac without dropping sessions, open new tabs with `⌘⇧T`, and rely on the unified quota Dashboard, single-device reconnect, and `tmux 3.8` restart recovery.
 
 <table>
 <tr>
@@ -317,7 +317,7 @@ The Mac running your agents is the **Host**; any paired iPhone, iPad, or second 
 | **Host** | Your primary Mac running agents, terminals, files, Browser, and iOS Simulator. |
 | **Viewer** | A paired iPhone, iPad, or second Mac connecting remotely; one Viewer can connect to multiple Hosts. |
 | **Room** | A project workspace container grouping terminals, agents, tool tabs, and notes — backed by real `tmux`. |
-| **Orbie / Orbiter** | **Orbie** is your global cross-app assistant; an **Orbiter** is an independent conversation for side tasks. |
+| **Orbie / Orbiter** | **Orbie** is your global assistant across Mac, iOS, and Feishu direct chat; an **Orbiter** is a side conversation or confirmed scheduled bot. |
 | **Workflow** | A reusable multi-agent flow defining roles, per-step models, handoffs, loops, and human acceptance gates. |
 
 **Available today:** Agents, Orbie, Workflows, and workbench tools run on your **Host Mac**; paired iPhone, iPad, and Mac **Viewers** connect over an end-to-end encrypted **Relay** with zero inbound ports on the Host.
@@ -339,13 +339,13 @@ Expand any area below for the complete capability checklist:
 | --- | --- |
 | Project terminals &amp; tmux pickup | Launch terminals in a project directory or pick up existing `tmux` sessions on your Mac. |
 | Tab groups &amp; splits | Group an agent with its tool tabs and view terminal output beside live results; click a collapsed group to return to its most active tab. |
-| Detached native windows | Drag a tab or an entire Room out into its own Mac window; closing merges state back without stopping `tmux` or your agent. |
+| Detached native windows &amp; tab moves | Drag a tab or an entire Room out into its own Mac window (closing merges state back without stopping `tmux`), or drag a running Agent tab onto another Room on the same Host while keeping its live session. |
 | Standalone tool tabs &amp; grants | Open Files, Browser, or iOS Simulator independently and grant temporary agent access when needed. |
-| Opt-in Agent Chat view (Experimental) | Off by default per device in Appearance settings; lets Codex, Claude Code, Traex, and Antigravity panes toggle between real Terminal and structured Chat while keeping `tmux` mounted — with an incremental Host history index, native Codex runtime sending &amp; in-Chat native question answering, separate reply bubbles, image attachments, enlarged HTML previews, Codex skill cards, busy-agent follow-ups, approval/question forms, compact iOS resources, Home-swipe protection, and iOS tab swipes. |
-| Workspace &amp; connection recovery | Compatible with `tmux 3.8` splits and Fit, with recent remote terminal reuse on Mac Viewer and skipped Fit refreshes when dimensions stay unchanged; restores saved tabs, splits, detached windows, and editor drafts after a Mac restart while preserving live tmux windows during partial recovery and clearing resolved errors; supports reconnecting an individual paired device, stalled Relay handshake recovery, and Codex/Claude Code **Resume** preserving live model and effort (skipping duplicate hook-review prompts on managed Codex resume). |
-| Smart attention sorting | Auto-sort Rooms by Needs Attention → Working → Idle (most recent activity first) → Plain Terminal, or drag to reorder; jump across local and remote Hosts from the global Needs Attention button. |
+| Unified Chat UI &amp; opt-in Agent Chat (Experimental) | Orbie, Orbiters, and experimental Agent Chat share one conversation UI (off by default per device in Appearance settings; when enabled, Codex, Claude Code, Traex, and Antigravity panes default to Chat while keeping `tmux` mounted) — featuring an incremental Host history index, preserved reading scroll positions, inline workspace Markdown/Mermaid/HTML previews, verified full replies, native Codex runtime sending/navigation &amp; in-Chat questions, skill cards, busy follow-ups, and iOS Home-swipe protection &amp; tab swipes. |
+| Workspace &amp; connection recovery | Compatible with `tmux 3.8` splits, Fit, and stopped-pane restarts; reuses recent remote terminals on Mac Viewer and skips unchanged Fit refreshes; restores saved tabs, splits, detached windows, and drafts after a Mac restart while preserving live tmux windows during partial recovery; supports individual paired-device reconnect, stalled Relay recovery, and Codex/Claude Code/Antigravity (including CLI 1.6) **Resume** preserving live model and effort. |
+| Activity-first multi-Host Rooms &amp; pinning | Switch between Activity-First (Active / Recent / collapsible Hosts) and By-Host layouts on Mac and iOS; persist Room pins across devices (also via `ctrlx set-pinned`), sort Recent by recorded cross-device user interactions so passive terminal output never scrambles your list, and jump across Hosts from Needs Attention. |
 | Keep Mac awake | Prevent Host idle sleep during long runs and remote sessions. |
-| Matched themes &amp; custom shortcuts | Pick matching light/dark presets for Mac app and terminal; includes `⌘N` new note, `⌘J` toggle Room notes, and `⌘⇧N` New Room picker, with customizable shortcuts and conflict detection. |
+| Matched themes &amp; custom shortcuts | Pick matching light/dark presets for Mac app and terminal; includes `⌘⇧T` Room new-tab picker, `⌘N` new note, `⌘J` toggle Room notes, and `⌘⇧N` New Room picker, with customizable shortcuts and conflict detection. |
 
 </details>
 
@@ -354,9 +354,9 @@ Expand any area below for the complete capability checklist:
 
 | Feature | What you can do |
 | --- | --- |
-| Context-aware dictation + glossary | Correct voice input using your personal vocabulary plus branch names and paths from the current terminal (optional cloud correction requires explicit opt-in); manage terms with the built-in Vocabulary Orbiter. |
+| Context-aware dictation + glossary | Correct voice input using your personal vocabulary plus branch names and paths from the current terminal, preserving English words in mixed Chinese/English dictation (optional cloud correction requires explicit opt-in) and detecting unavailable microphone audio with recovery steps; manage terms with the built-in Vocabulary Orbiter. |
 | In-place screenshot annotations | Circle issues or draw arrows on file previews (images/PDFs), web pages, or simulators and attach the result directly to any chosen agent’s input draft. |
-| Shared Room Notes &amp; reminders | Sync project notes, inline images (with direct photo/file selection), and to-dos incrementally across Mac, iPhone, and iPad with Active / Pending Acceptance / Done states and **Remind on** dates (card highlights when due/overdue, no push noise); pasting into terminals or Workflows preserves images, with full CLI support. |
+| Shared Room Notes &amp; reminders | Sync project notes, inline images (with direct photo/file selection), and to-dos incrementally across Mac, iPhone, and iPad using a unified editor with a draggable Mac notes panel, Active / Pending Acceptance / Done states, and **Remind on** dates (card highlights when due/overdue, no push noise); pasting into terminals or Workflows preserves images, with full CLI support. |
 | Prompt editor (`Ctrl-G`) | Press `Ctrl-G` in Codex or Claude Code to write multiline prompts in your configured editor and return them to the terminal. |
 | Quick commands &amp; synced phrases | Run common agent commands (such as `/diff`) from the menu, or insert saved phrases synced across paired devices. |
 | Custom iPhone keyboard bar | Put frequent snippets and keys (`Tab`, `Ctrl-C`, arrows) right above the iOS terminal keyboard. |
@@ -384,10 +384,10 @@ Expand any area below for the complete capability checklist:
 
 | Feature | What you can do |
 | --- | --- |
-| Global assistant Orbie | Summon from any Mac app via hotkey or open on iOS; run on Codex, Claude Code, or Antigravity to discover local agents, delegate tracked work, control Workflows, render interactive HTML outputs, and show live recovery progress while auto-resuming and retrying once after recognized auth failures. |
-| Side-task Orbiters | Start an independent conversation or fork an idle conversation into an Orbiter with existing context. |
-| Visual Workflows | Separate roles from steps, reuse one agent across multiple steps, bind roles to official subscriptions or cost-effective compatible API Providers, set `Model / Effort` per step, fan out/join/loop, and use zero-token content nodes — with one unified visual map across editor, live runs, and history. |
-| Acceptance gates, auto-retry &amp; resume | Pause at explicit-completion steps for human verification, configure per-agent automatic retry rules (connection/timeout/rate-limit), reconcile native failures and automatically Exit &amp; Resume workflow agents once per round on login expiry, recover accepted Workflow results even when a Stop hook is missed, resume interrupted steps from the terminal banner, step in mid-run, and recover runs after a Host restart. |
+| Global assistant Orbie &amp; Feishu channel | Share one Orbie conversation across Mac global hotkey, iOS, and an optional owner-bound **Feishu direct-chat bot** (with live stage/elapsed-time cards); run on Codex, Claude Code, or Antigravity with role-file instructions to search prior work, inspect agent conversations, delegate in place to project agents with automatic read-only review, select/fork agents per Workflow run and receive verified Workflow results back in Orbie, and auto-resume once after auth failures. [Feishu setup](docs/orbie-feishu-channel-design.md) |
+| Side-task &amp; scheduled Orbiters | Start or fork an independent side conversation, or save recurring responsibilities as user-confirmed lightweight **Orbiters** with scheduled runs and shared Mac/iOS controls to disable, archive, restore, or delete while preserving original terminals and receipts. |
+| Visual Workflows &amp; 8 scenario templates | Start from **8 built-in engineering scenario templates** or custom flows; separate roles from steps, reuse one agent across multiple steps, bind roles to official subscriptions or cost-effective compatible API Providers, set `Model / Effort` per step, fan out/join/loop, and use zero-token content nodes — with one unified visual map across editor, live runs, and history. |
+| Approval gates, auto-retry &amp; resume | Pause before protected actions at **human approval &amp; acceptance gates**, review saved replies from uncertain background steps before continuing, configure per-agent retry rules with **per-rule retry limits**, reconcile native failures and auto-resume on login expiry, recover accepted Workflow results even when a Stop hook is missed, step in mid-run, and recover runs after a Host restart. |
 | Actionable notifications | Receive notifications only for approvals, questions, or completion; tap an iPhone lock-screen notification to land on the exact agent tab. |
 
 </details>
@@ -397,12 +397,12 @@ Expand any area below for the complete capability checklist:
 
 | Feature | What you can do |
 | --- | --- |
-| Files &amp; rich Markdown previews | Browse, search, upload, and download Host files; preview images, PDFs, videos, and rich Markdown (including static HTML tables, collapsible sections, Mermaid diagrams, and automatic image retry on reconnect); click file links directly in terminal output. |
+| Files &amp; rich Markdown previews | Browse, search, upload, and download Host files; preview images, PDFs, fast-seeking remote videos, and rich Markdown (including static HTML tables, collapsible sections, Mermaid diagrams, and automatic image retry on reconnect); open file links directly from terminal output (including Antigravity) or inline inside chat. |
 | Git diffs &amp; worktree counts | Review diffs in the Mac Git tab and see how many unmerged commits each worktree has relative to the local main branch. |
 | Host Chromium browser | Access Host `localhost` pages from any paired device with page audio, downloads, bookmarks, DevTools, Chrome Web Store / CRX / ZIP extensions, and non-blocking `beforeunload` dialog handling. |
 | iOS Simulator &amp; shared control | View and operate the Mac’s simulator remotely, have agents record bug repros, and hand control back and forth cleanly. |
 | Local IPA install to iPhone | Pick a device-signed local `.ipa` on Mac and install it onto a USB-connected iPhone. |
-| Open `ctrlx` CLI &amp; cross-agent control protocol | Auto-installed `~/.local/bin/ctrlx` over local Unix-socket JSON-RPC with kernel process-tree verification for Rooms, splits, pane capture, progress bars, notifications (including `--push`), Browser, Simulator, Room Notes (including reminder dates), Workflows (attachments/status/completion gates), Orbie, bundled &amp; Sidecar plugin maintenance (`agent-plugin` / `plugin`), CLI/App diagnostics (`version` / `doctor`), multi-Host workspace snapshots (`hosts`), programmatic Fork/handoff (`agent fork`), message receipts (`agent receipt`), and authorized handoff reads (`ctrlx context read`). [Full CLI reference](CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md) · [Sidecar guide](docs/plugins/sidecar-authoring.md) |
+| Open `ctrlx` CLI &amp; cross-agent control protocol | Auto-installed `~/.local/bin/ctrlx` over local Unix-socket JSON-RPC with kernel process-tree verification for Rooms (including cross-device `set-pinned`), splits, pane capture, progress bars, notifications (including `--push`), Browser, Simulator, Room Notes (including reminder dates), Workflows (scenario templates/attachments/status/completion gates), Orbie, bundled &amp; Sidecar plugin maintenance (`agent-plugin` / `plugin`), CLI/App diagnostics (`version` / `doctor`), multi-Host workspace snapshots (`hosts`), programmatic Fork/handoff (`agent fork`), message receipts (`agent receipt`), and authorized handoff reads (`ctrlx context read`). [Full CLI reference](CtrlxPackage/Sources/CtrlxServerFeature/Resources/ctrlx-cli-api.md) · [Sidecar guide](docs/plugins/sidecar-authoring.md) |
 | Relay speed test &amp; cache tools | Measure Relay latency, jitter, upload, and download in settings; inspect and clean download/network caches. |
 
 </details>
