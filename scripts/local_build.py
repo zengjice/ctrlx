@@ -35,14 +35,109 @@ def git_worktrees(root):
     return entries
 
 
-def validate_path(root, path):
+_STORAGE_POLICIES = {}
+
+
+def _storage_device(volume, identity):
+    if not volume.is_absolute() or volume.is_symlink() or not os.path.ismount(volume):
+        raise ValueError(f"Build storage volume is not mounted: {volume}")
+    info = plistlib.loads(subprocess.check_output(
+        ["/usr/sbin/diskutil", "info", "-plist", str(volume)], timeout=10,
+    ))
+    if info.get("VolumeUUID") != identity:
+        raise ValueError(f"Build storage volume identity changed: {volume}")
+    return volume.stat().st_dev
+
+
+def _storage_policy(root):
+    marker = root / ".build-local/storage-migration.json"
+    if not os.path.lexists(marker):
+        return None
+    if marker.is_symlink() or not marker.is_file() or (root / ".build-local").is_symlink():
+        raise ValueError("Build storage registration must be a local regular file")
+    with marker.open("rb") as stream:
+        status = os.fstat(stream.fileno())
+        if status.st_uid != os.getuid() or status.st_mode & 0o077:
+            raise ValueError("Build storage registration must be private and owned by the current user")
+        signature = (status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size)
+        cached = _STORAGE_POLICIES.get(root)
+        if cached and cached[0] == signature:
+            policy = cached[1]
+            volume = Path(policy["volume"])
+            if not os.path.ismount(volume) or volume.is_symlink():
+                raise ValueError(f"Build storage volume is not mounted: {volume}")
+            if volume.stat().st_dev == cached[2]:
+                return policy
+        policy = json.load(stream)
+    if (policy.get("schema") != 1 or policy.get("worktree") != str(root)
+            or not isinstance(policy.get("bridges"), list)):
+        raise ValueError("Build storage registration belongs to another worktree or schema")
+    volume = Path(policy["volume"])
+    storage = Path(policy["storageRoot"])
+    if (not storage.is_absolute() or ".." in storage.parts or volume not in storage.parents
+            or any(parent.is_symlink() for parent in (storage, *storage.parents))):
+        raise ValueError("Build storage root must be a real directory on the registered volume")
+    policy["bridges"] = frozenset(policy["bridges"])
+    device = _storage_device(volume, policy["volumeUUID"])
+    _STORAGE_POLICIES[root] = (signature, policy, device)
+    return policy
+
+
+def storage_path(root, path):
+    """Validate normal paths; resolve only explicitly registered migration bridges."""
     relative = path.relative_to(root)
     if not relative.parts or ".." in relative.parts:
         raise ValueError(f"Not a worktree-local target: {path}")
     for count in range(1, len(relative.parts) + 1):
         parent = root.joinpath(*relative.parts[:count])
-        if parent.is_symlink():
+        if not parent.is_symlink():
+            continue
+        policy = _storage_policy(root)
+        if policy is None or str(parent.relative_to(root)) not in policy["bridges"]:
             raise ValueError(f"Refusing a symlink target: {parent}")
+        target = Path(policy["storageRoot"]) / parent.relative_to("/")
+        if os.readlink(parent) != str(target):
+            raise ValueError(f"Build storage bridge changed: {parent}")
+        resolved = target.joinpath(*relative.parts[count:])
+        if any(item.is_symlink() for item in (resolved, *resolved.parents)):
+            raise ValueError(f"Refusing a symlink inside build storage: {resolved}")
+        return resolved
+    return path
+
+
+def validate_path(root, path):
+    storage_path(root, path)
+
+
+def is_storage_bridge(root, path):
+    if not path.is_symlink():
+        return False
+    policy = _storage_policy(root)
+    return (policy is not None and str(path.relative_to(root)) in policy["bridges"]
+            and storage_path(root, path) != path)
+
+
+def remove_build_path(root, path):
+    target = storage_path(root, path)
+    if target == path and path.is_dir():
+        policy = _storage_policy(root)
+        if policy:
+            prefix = str(path.relative_to(root)) + "/"
+            for relative in policy["bridges"]:
+                bridge = root / relative
+                if relative.startswith(prefix) and bridge.is_symlink():
+                    external = storage_path(root, bridge)
+                    if external.is_dir():
+                        shutil.rmtree(external)
+                    elif external.exists():
+                        external.unlink()
+    if target.is_dir():
+        mode = target.stat().st_mode & 0o777
+        shutil.rmtree(target)
+        if path.is_symlink():
+            target.mkdir(mode=mode)
+    elif target.exists():
+        target.unlink()
 
 
 def inherited_lock(root):
@@ -192,7 +287,10 @@ def publish_package(root, staged, artifact):
         with zipfile.ZipFile(staged) as archive:
             if archive.testzip() is not None:
                 raise ValueError("Staged IPA failed its CRC check.")
-    artifact.parent.mkdir(exist_ok=True)
+    storage_path(root, artifact.parent).mkdir(exist_ok=True)
+    if any(storage_path(root, target) != target or storage_path(root, source) != source
+           or source.stat().st_dev != target.parent.stat().st_dev for source, target in pairs):
+        return publish_storage_package(root, pairs)
     backup = Path(tempfile.mkdtemp(prefix=".package-replace.", dir=artifact.parent))
     replaced = []
     keep_backup = False
@@ -219,6 +317,55 @@ def publish_package(root, staged, artifact):
     finally:
         if not keep_backup:
             shutil.rmtree(backup)
+
+
+def publish_storage_package(root, pairs):
+    """Stage replacements beside their targets so publication also works across volumes."""
+    prepared = []
+    replaced = []
+    keep_backups = False
+    try:
+        # Each transaction directory shares its destination filesystem, including mixed migrations.
+        for source, target in pairs:
+            source = storage_path(root, source)
+            target = storage_path(root, target)
+            backup = Path(tempfile.mkdtemp(prefix=".package-replace.", dir=target.parent))
+            prepared.append((source, target, backup))
+            candidate = backup / "next"
+            shutil.copy2(source, candidate)
+            def checksum(path):
+                result = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        result.update(block)
+                return result.digest()
+            if checksum(source) != checksum(candidate):
+                raise ValueError("Staged package changed during cross-volume preparation")
+            if target.exists():
+                os.link(target, backup / "previous")
+        try:
+            for _, target, backup in prepared:
+                os.replace(backup / "next", target)
+                replaced.append((target, backup))
+        except BaseException:
+            try:
+                for target, backup in reversed(replaced):
+                    previous = backup / "previous"
+                    if previous.exists():
+                        os.replace(previous, target)
+                    else:
+                        target.unlink()
+            except OSError as error:
+                keep_backups = True
+                retained = [str(backup) for _, _, backup in prepared]
+                raise RuntimeError(f"Package rollback failed; old files retained at {retained}") from error
+            raise
+        for source, _, _ in prepared:
+            source.unlink()
+    finally:
+        if not keep_backups:
+            for _, _, backup in prepared:
+                shutil.rmtree(backup)
 
 
 def main():

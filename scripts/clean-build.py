@@ -14,7 +14,16 @@ import subprocess
 import sys
 import time
 from xml.parsers.expat import ExpatError
-from local_build import RELEASE_LOCK_REASON, git_worktrees, inherited_lock, run_child, validate_path, worktree_lock
+from local_build import (
+    RELEASE_LOCK_REASON,
+    git_worktrees,
+    inherited_lock,
+    is_storage_bridge,
+    remove_build_path,
+    run_child,
+    validate_path,
+    worktree_lock,
+)
 
 
 ARTIFACT_NAME = re.compile(r"CtrlX-[0-9]+\.[0-9]+\.[0-9]+(?P<configuration>-Debug)?(?P<signing>-AdHoc)?\.(?P<platform>ipa|dmg)")
@@ -376,7 +385,7 @@ def artifact_targets(root, current):
         path for path in dist.iterdir()
         if ARTIFACT_NAME.fullmatch(path.name)
         and ARTIFACT_NAME.fullmatch(path.name).groupdict() == match.groupdict()
-        and path.is_file() and not path.is_symlink() and path != current
+        and path.is_file() and (not path.is_symlink() or is_storage_bridge(root, path)) and path != current
     ]
     candidates.sort(key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
     targets = []
@@ -541,10 +550,8 @@ def clean(root, targets, apply, empty_directories=()):
                     path.rmdir()
                 except OSError as error:
                     print(f"Keeping updater temporary directory: {path}: {error}", file=sys.stderr)
-            elif path.is_dir():
-                shutil.rmtree(path)
             else:
-                path.unlink()
+                remove_build_path(root, path)
     if not targets:
         print("Nothing to clean.")
     elif not apply:

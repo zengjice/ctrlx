@@ -112,10 +112,18 @@ AB_SDK_FRAMEWORK_SHA="$(shasum -a 256 "$AB_SDK_FRAMEWORK" | awk '{print $1}')"
 AB_SDK_DIGEST="$(browser_digest sdk "$AB_SDK_FRAMEWORK" "$AB_SDK_FRAMEWORK_SHA")"
 AB_SDK_STAMP="$AB_BUILD/.cef-sdk-framework.sha256"
 if [[ -d "$AB_BUILD" ]]; then
-  [[ ! -L "$AB_BUILD" ]] || { echo "Refusing symlinked Agent Browser build directory: $AB_BUILD" >&2; exit 1; }
-  if [[ ! -f "$AB_SDK_STAMP" || "$(<"$AB_SDK_STAMP")" != "$AB_SDK_DIGEST" ]]; then
-    rm -rf -- "$AB_BUILD"
-  fi
+  python3 - "$AB_REPO" "$AB_BUILD" "$AB_SDK_DIGEST" <<'PY_STORAGE'
+from pathlib import Path
+import sys
+root, build = map(Path, sys.argv[1:3])
+sys.path.insert(0, str(root / "scripts"))
+from local_build import remove_build_path, validate_path, worktree_lock
+with worktree_lock(root):
+    validate_path(root, build)
+    stamp = build / ".cef-sdk-framework.sha256"
+    if not stamp.is_file() or stamp.read_text().strip() != sys.argv[3]:
+        remove_build_path(root, build)
+PY_STORAGE
 fi
 AB_IDENTITY="${CTRLX_AGENT_BROWSER_SIGN_IDENTITY:-${EXPANDED_CODE_SIGN_IDENTITY:-}}"
 if [[ -z "$AB_IDENTITY" ]]; then
