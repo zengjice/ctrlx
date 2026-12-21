@@ -38,12 +38,23 @@ public struct AgentModelTerminal: Sendable {
     public let read: @Sendable () async throws -> [String]
     public let submit: @Sendable (String) async throws -> Void
     public let send: @Sendable ([TmuxKey]) async throws -> Void
+    /// Expected selection known to the caller before opening a native picker menu.
+    /// Plugins whose header may be scrolled off-screen verify this against the
+    /// authoritative menu before sending any committing key.
+    public let expectedSelection: AgentModelSelection?
 
-    public init(read: @escaping @Sendable () async throws -> [String], submit: @escaping @Sendable (String) async throws -> Void, send: @escaping @Sendable ([TmuxKey]) async throws -> Void, readScreen: @escaping @Sendable () async throws -> Screen? = { nil }) {
+    public init(
+        read: @escaping @Sendable () async throws -> [String],
+        submit: @escaping @Sendable (String) async throws -> Void,
+        send: @escaping @Sendable ([TmuxKey]) async throws -> Void,
+        readScreen: @escaping @Sendable () async throws -> Screen? = { nil },
+        expectedSelection: AgentModelSelection? = nil
+    ) {
         self.read = read
         self.submit = submit
         self.send = send
         self.readScreen = readScreen
+        self.expectedSelection = expectedSelection
     }
 
     public static func commandBytes(_ command: String) throws -> Data {

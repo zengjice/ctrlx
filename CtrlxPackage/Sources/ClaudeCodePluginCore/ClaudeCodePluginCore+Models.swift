@@ -87,6 +87,20 @@ extension ClaudeCodePluginCore: AgentModelProviding {
         }
         try await terminal.submit("/model")
         let menu = try await terminal.wait { ClaudeModelMenu(lines: $0, models: models) }
+        if let expected = terminal.expectedSelection {
+            if let currentModel = menu.current, currentModel != expected.model {
+                try await terminal.send([.escape])
+                throw AgentModelError("The model selection changed. Refresh before switching again.")
+            }
+            if
+                let expectedEffort = expected.effort,
+                menu.focused == expected.model,
+                let liveEffort = menu.effort,
+                liveEffort != expectedEffort {
+                try await terminal.send([.escape])
+                throw AgentModelError("The model selection changed. Refresh before switching again.")
+            }
+        }
         guard let target = menu.positions[model.id] else {
             try await terminal.send([.escape])
             throw AgentModelError("The native model menu differs from the catalog. Refresh the model list.")
@@ -95,6 +109,15 @@ extension ClaudeCodePluginCore: AgentModelProviding {
         let focused = try await terminal.wait { lines -> ClaudeModelMenu? in
             guard let value = ClaudeModelMenu(lines: lines, models: models), value.focused == model.id else { return nil }
             return value
+        }
+        if
+            let expected = terminal.expectedSelection,
+            expected.model == model.id,
+            let expectedEffort = expected.effort,
+            let liveEffort = focused.effort,
+            liveEffort != expectedEffort {
+            try await terminal.send([.escape])
+            throw AgentModelError("The model selection changed. Refresh before switching again.")
         }
         if
             let effort = selection.effort, let current = focused.effort,

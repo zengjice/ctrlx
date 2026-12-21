@@ -2,6 +2,7 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+import os
 
 extension AppCoordinator {
     /// Two-stage decoupled tab rename:
@@ -108,11 +109,13 @@ extension AppCoordinator {
         guard
             let active,
             active.info.isActive,
+            active.identity.isSameWindow(as: target.workspacePane),
             active.identity.isSamePane(as: target.workspacePane) else {
             return .init(outcome: .notSent, message: "The active tab or pane changed. Agent title was not updated.", canRetry: false)
         }
         let paneID = active.info.paneId
         let windowUUID = target.workspacePane.windowID
+        let observedCommittedTitle = OSAllocatedUnfairLock(initialState: windowManager.paneStates[paneID]?.windowName == expectedTitle)
 
         let isTitleFresh: @MainActor @Sendable () -> Bool = { [self] in
             if let committedRevision {
@@ -124,17 +127,38 @@ extension AppCoordinator {
             } else if let latestTitle = windowRenameTitles[windowUUID], latestTitle != expectedTitle {
                 return false
             }
-            if
-                let liveTitle = windowManager.paneStates[paneID]?.windowName,
-                !liveTitle.isEmpty,
-                liveTitle != expectedTitle,
-                liveTitle != preRenameCachedTitle {
+            guard
+                let pane = windowManager.paneStates[paneID],
+                pane.isActive,
+                pane.workspaceIdentity?.isSameWindow(as: target.workspacePane) == true,
+                pane.workspaceIdentity?.isSamePane(as: target.workspacePane) == true else {
+                return false
+            }
+            let liveTitle = pane.windowName
+            if liveTitle == expectedTitle {
+                observedCommittedTitle.withLock { $0 = true }
+            } else if !liveTitle.isEmpty {
+                let alreadyObserved = observedCommittedTitle.withLock { $0 }
+                if alreadyObserved || committedRevision == nil || liveTitle != preRenameCachedTitle {
+                    return false
+                }
+            }
+            return true
+        }
+
+        let verifyLiveWindowAndActivePane: @MainActor @Sendable () async -> Bool = { [self] in
+            guard
+                let live = try? await tmuxService.captureWorkspacePane(target: windowID, expectedServerID: target.workspacePane.serverID),
+                live.info.isActive,
+                live.identity.isSameWindow(as: target.workspacePane),
+                live.identity.isSamePane(as: target.workspacePane),
+                live.info.windowName == expectedTitle else {
                 return false
             }
             return true
         }
 
-        guard isTitleFresh(), active.info.windowName.isEmpty || active.info.windowName == expectedTitle else {
+        guard isTitleFresh(), active.info.windowName == expectedTitle else {
             return .init(outcome: .notSent, message: "A newer tab rename superseded this sync.", canRetry: false)
         }
 
@@ -212,9 +236,13 @@ extension AppCoordinator {
         // Channel A: Native out-of-band control under per-pane ConfigWriteLock.
         let nativeOutcome: AgentControlWriteOutcome<String>
         do {
-            nativeOutcome = try await agentConfigWriteLock.withLock(paneID: paneID) { @MainActor [self] in
-                guard isTitleFresh() else {
-                    return .notSent(reason: "A newer tab rename superseded this sync.", fallbackEligible: false)
+            nativeOutcome = try await agentConfigWriteLock.withLock(paneID: paneID, deadline: deadline) { @MainActor [self] in
+                let remaining = deadline - ContinuousClock.now
+                guard remaining >= .milliseconds(500) else {
+                    return .deferred(reason: "Timed out before syncing the conversation title. Retry when ready.", canRetry: true)
+                }
+                guard isTitleFresh(), await verifyLiveWindowAndActivePane() else {
+                    return .notSent(reason: "The active tab, pane, or title changed. Agent title was not updated.", fallbackEligible: false)
                 }
                 do {
                     try validateControlConversation(
@@ -232,7 +260,10 @@ extension AppCoordinator {
                 if windowManager.paneStates[paneID]?.agentSession?.needsHumanResponse == true {
                     return .deferred(reason: "Answer the Agent's question or permission request before syncing the title.", canRetry: true)
                 }
-                let remaining = max(.seconds(2), min(nativeHelperBudget, deadline - ContinuousClock.now))
+                let postCheckRemaining = deadline - ContinuousClock.now
+                guard postCheckRemaining >= .milliseconds(500) else {
+                    return .deferred(reason: "Timed out before syncing the conversation title. Retry when ready.", canRetry: true)
+                }
                 let context = AgentSessionControlContext(
                     paneID: paneID,
                     workspacePane: target.workspacePane,
@@ -241,9 +272,12 @@ extension AppCoordinator {
                     runtimeID: target.runtimeID,
                     identityState: .verified(target.conversationID),
                     workingDirectory: resolved.info.currentPath,
-                    timeout: remaining
+                    timeout: min(nativeHelperBudget, postCheckRemaining)
                 )
                 let beforeWrite: AgentControlBeforeWrite = { [self] launch in
+                    guard ContinuousClock.now < deadline else {
+                        throw AgentControlDeferredError("Timed out before syncing the conversation title.")
+                    }
                     guard isTitleFresh() else {
                         throw AgentWorkflowError("A newer tab rename superseded this sync.")
                     }
@@ -265,8 +299,23 @@ extension AppCoordinator {
                         try launch()
                     }
                 }
-                return await renaming.renameSessionNative(expectedTitle, context: context, beforeWrite: beforeWrite)
+                return await AgentControlLiveCheck.$deadline.withValue(deadline) {
+                    await AgentControlLiveCheck.$verifyBeforeWrite.withValue({
+                        guard ContinuousClock.now < deadline else {
+                            throw AgentControlDeferredError("Timed out before syncing the conversation title.")
+                        }
+                        let fresh = await MainActor.run { isTitleFresh() }
+                        let liveActive = await verifyLiveWindowAndActivePane()
+                        guard fresh, liveActive else {
+                            throw AgentWorkflowError("The active tab, pane, or title changed. Agent title was not updated.")
+                        }
+                    }) {
+                        await renaming.renameSessionNative(expectedTitle, context: context, beforeWrite: beforeWrite)
+                    }
+                }
             }
+        } catch is AgentPaneConfigWriteLockTimeoutError {
+            return .init(outcome: .deferred, message: "Timed out waiting to sync the conversation title. Retry when ready.", canRetry: true)
         } catch {
             return .init(outcome: .notSent, message: error.localizedDescription, canRetry: false)
         }
@@ -296,29 +345,40 @@ extension AppCoordinator {
         // Channel B: TUI fallback.
         // Outer `gate.human(editsInput: false)` preserves any prepared Workflow claim
         // on zero-write skips; inner `agentConfigWriteLock` serializes with native writes.
+        guard ContinuousClock.now < deadline else {
+            return .init(outcome: .deferred, message: "Timed out before syncing the conversation title. Retry when ready.", canRetry: true)
+        }
         guard let gate = tmuxService.workflowInputGate else {
             return .init(outcome: .notSent, message: "The terminal input queue is not ready.", canRetry: true)
         }
         do {
-            return try await gate.human(paneID: paneID, editsInput: false) { @MainActor [self] in
-                try await agentConfigWriteLock.withLock(paneID: paneID) { @MainActor [self] in
-                    guard isTitleFresh() else {
-                        return AgentSessionRenameFeedback(outcome: .notSent, message: "A newer tab rename superseded this sync.", canRetry: false)
+            return try await gate.human(paneID: paneID, editsInput: false, deadline: deadline) { @MainActor [self] in
+                try await agentConfigWriteLock.withLock(paneID: paneID, deadline: deadline) { @MainActor [self] in
+                    guard ContinuousClock.now < deadline else {
+                        return AgentSessionRenameFeedback(outcome: .deferred, message: "Timed out before syncing the conversation title. Retry when ready.", canRetry: true)
+                    }
+                    guard isTitleFresh(), await verifyLiveWindowAndActivePane() else {
+                        return AgentSessionRenameFeedback(outcome: .notSent, message: "The active tab, pane, or title changed. Agent title was not updated.", canRetry: false)
                     }
                     let outcome = await renameAgentConversationTUI(
                         expectedTitle,
                         paneID: paneID,
                         target: target,
                         processID: resolved.binding.processID,
+                        isNativeAuthoritative: resolved.isNativeBindingAuthoritative,
                         activeWindow: active.info.stableWindowId,
                         renaming: renaming,
                         gate: gate,
                         responseContext: responseContext,
-                        isTitleFresh: isTitleFresh
+                        deadline: deadline,
+                        isTitleFresh: isTitleFresh,
+                        verifyLiveWindowAndActivePane: verifyLiveWindowAndActivePane
                     )
                     return Self.renameFeedback(from: outcome)
                 }
             }
+        } catch is AgentPaneConfigWriteLockTimeoutError {
+            return .init(outcome: .deferred, message: "Timed out waiting to sync the conversation title. Retry when ready.", canRetry: true)
         } catch {
             return .init(outcome: .notSent, message: error.localizedDescription, canRetry: false)
         }
@@ -348,16 +408,22 @@ extension AppCoordinator {
         paneID: String,
         target: AgentSessionControlTarget,
         processID: String,
+        isNativeAuthoritative: Bool,
         activeWindow: String,
         renaming: any AgentSessionRenaming,
         gate: AgentWorkflowInputGate,
         responseContext: PluginResponseContext?,
-        isTitleFresh: @escaping @MainActor @Sendable () -> Bool
+        deadline: ContinuousClock.Instant,
+        isTitleFresh: @escaping @MainActor @Sendable () -> Bool,
+        verifyLiveWindowAndActivePane: @escaping @MainActor @Sendable () async -> Bool
     ) async -> AgentControlWriteOutcome<String> {
         @Dependency(WorkspaceAgentProcessClient.self) var processes
         let claim = gate.claim(paneID: paneID)
         let workspace = target.workspacePane
 
+        guard ContinuousClock.now < deadline else {
+            return .deferred(reason: "Timed out before syncing the conversation title. Retry when ready.", canRetry: true)
+        }
         guard isTitleFresh() else {
             return .notSent(reason: "A newer tab rename superseded this sync.", fallbackEligible: false)
         }
@@ -369,6 +435,14 @@ extension AppCoordinator {
 
         // Verify process + conversation identity before invoking CLI inspection.
         do {
+            try await verifyNonNativeConversationWriter(
+                paneID: paneID,
+                pluginID: target.pluginID,
+                processID: processID,
+                runtimeID: target.runtimeID,
+                expectedConversationID: target.conversationID,
+                isNativeAuthoritative: isNativeAuthoritative
+            )
             try validateControlConversation(
                 paneID: paneID,
                 pluginID: target.pluginID,
@@ -395,9 +469,11 @@ extension AppCoordinator {
             return .notSent(reason: error.localizedDescription, fallbackEligible: false)
         }
 
-        let validateDestination: @MainActor @Sendable () throws -> Void = { [self] in
-            guard isTitleFresh() else {
-                throw AgentWorkflowError("A newer tab rename superseded this sync.")
+        let validateDestination: @MainActor @Sendable (Bool) throws -> Void = { [self] requireFreshTitle in
+            if requireFreshTitle {
+                guard isTitleFresh() else {
+                    throw AgentWorkflowError("A newer tab rename superseded this sync.")
+                }
             }
             try validateControlConversation(
                 paneID: paneID,
@@ -408,24 +484,36 @@ extension AppCoordinator {
                 expectedConversationID: target.conversationID,
                 responseContext: responseContext
             )
-            if gate.isWorkflowReserved(agentID(forPane: paneID)) {
+            if requireFreshTitle, gate.isWorkflowReserved(agentID(forPane: paneID)) {
                 throw AgentWorkflowError("A Workflow is using this Agent. Retry syncing after it finishes.")
             }
             guard let current = windowManager.paneStates[paneID] else {
                 throw AgentWorkflowError("The Agent conversation changed.")
             }
-            guard
-                current.agentSession?.state.isActiveWorking != true,
-                current.agentSession?.needsHumanResponse != true,
-                current.editorSession == nil,
-                recoveredWorkspaceDrafts.localDrafts(paneID: paneID).isEmpty else {
-                throw AgentTabRenameDeferredError("Save or retry syncing when the Agent is idle and its input is empty.")
+            if requireFreshTitle {
+                guard
+                    current.agentSession?.state.isActiveWorking != true,
+                    current.agentSession?.needsHumanResponse != true,
+                    current.editorSession == nil,
+                    recoveredWorkspaceDrafts.localDrafts(paneID: paneID).isEmpty else {
+                    throw AgentTabRenameDeferredError("Save or retry syncing when the Agent is idle and its input is empty.")
+                }
+            } else {
+                guard
+                    current.workspaceIdentity?.isSameWindow(as: workspace) == true,
+                    current.agentSession?.needsHumanResponse != true,
+                    current.editorSession == nil else {
+                    throw AgentWorkflowError("The terminal changed before cleanup.")
+                }
             }
         }
 
         func read() async throws -> AgentWorkflowTerminalCapture {
+            guard ContinuousClock.now < deadline else {
+                throw AgentTabRenameDeferredError("Timed out before syncing the conversation title. Retry when ready.")
+            }
             let capture = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: workspace)
-            try validateDestination()
+            try validateDestination(true)
             try gate.validate(claim)
             return capture
         }
@@ -437,12 +525,50 @@ extension AppCoordinator {
         }
 
         func sendRaw(_ commands: [[String]], dismissingDialog: Bool = false) async throws -> Bool {
+            if !dismissingDialog {
+                guard ContinuousClock.now < deadline else {
+                    throw AgentTabRenameDeferredError("Timed out before syncing the conversation title. Retry when ready.")
+                }
+                try await verifyNonNativeConversationWriter(
+                    paneID: paneID,
+                    pluginID: target.pluginID,
+                    processID: processID,
+                    runtimeID: target.runtimeID,
+                    expectedConversationID: target.conversationID,
+                    isNativeAuthoritative: isNativeAuthoritative
+                )
+                guard ContinuousClock.now < deadline else {
+                    throw AgentTabRenameDeferredError("Timed out before syncing the conversation title. Retry when ready.")
+                }
+                guard isTitleFresh(), await verifyLiveWindowAndActivePane() else {
+                    throw AgentWorkflowError("The active tab, pane, or title changed. Agent title was not updated.")
+                }
+                guard ContinuousClock.now < deadline else {
+                    throw AgentTabRenameDeferredError("Timed out before syncing the conversation title. Retry when ready.")
+                }
+            }
             let result = try await tmuxService.runWorkspaceCommand(commands, target: paneID, identity: workspace) { launch in
-                try validateDestination()
+                try validateDestination(!dismissingDialog)
                 if dismissingDialog {
+                    // Cleanup still verifies human input ownership (`gate.validate(claim)`)
+                    // without requiring the superseded title or deadline to remain current.
+                    try gate.validate(claim)
                     try launch()
                 } else {
-                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID), write: launch)
+                    guard ContinuousClock.now < deadline else {
+                        throw AgentTabRenameDeferredError("Timed out before syncing the conversation title. Retry when ready.")
+                    }
+                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID)) {
+                        try self.verifyNonNativeConversationWriterAtLaunch(
+                            paneID: paneID,
+                            pluginID: target.pluginID,
+                            processID: processID,
+                            runtimeID: target.runtimeID,
+                            expectedConversationID: target.conversationID,
+                            isNativeAuthoritative: isNativeAuthoritative
+                        )
+                        try launch()
+                    }
                 }
             }
             return !result.stdoutString.contains(AgentModelTmuxSubmission.rejection)
@@ -453,6 +579,9 @@ extension AppCoordinator {
         ) async throws {
             var attempt = 0
             while true {
+                guard ContinuousClock.now < deadline else {
+                    throw AgentTabRenameDeferredError("Timed out before syncing the conversation title. Retry when ready.")
+                }
                 let capture = try await readSettled()
                 guard
                     !AgentTabRenameInput.hasBusyFooter(capture),
@@ -460,6 +589,9 @@ extension AppCoordinator {
                     throw AgentTabRenameDeferredError("Retry syncing when the Agent is idle and its input is empty.")
                 }
                 let commands = try build(capture)
+                guard ContinuousClock.now < deadline else {
+                    throw AgentTabRenameDeferredError("Timed out before syncing the conversation title. Retry when ready.")
+                }
                 if try await sendRaw(commands) {
                     return
                 }
@@ -467,15 +599,25 @@ extension AppCoordinator {
                 guard attempt <= 2 else {
                     throw AgentTabRenameDeferredError("The active Agent or terminal input changed. Retry syncing when it is ready.")
                 }
-                try validateDestination()
+                try validateDestination(true)
                 try gate.validate(claim)
+                guard ContinuousClock.now < deadline else {
+                    throw AgentTabRenameDeferredError("Timed out before syncing the conversation title. Retry when ready.")
+                }
                 try await Task.sleep(for: .milliseconds(120))
             }
         }
 
         func submit(_ text: String, at capture: AgentWorkflowTerminalCapture) async throws {
             let bytes = Data("\u{1b}[200~\(text)\u{1b}[201~\r".utf8)
-            let commands = try AgentModelTmuxSubmission.pasteCommands(text, bytes: bytes, paneID: paneID, capture: capture, activeWindow: activeWindow)
+            let commands = try AgentModelTmuxSubmission.pasteCommands(
+                text,
+                bytes: bytes,
+                paneID: paneID,
+                capture: capture,
+                activeWindow: activeWindow,
+                expectedWindowName: name
+            )
             guard try await sendRaw(commands) else {
                 throw AgentWorkflowError("The active Agent or terminal input changed. Check the terminal before retrying.")
             }
@@ -483,7 +625,14 @@ extension AppCoordinator {
 
         func keys(_ keys: [String], at capture: AgentWorkflowTerminalCapture, cleanup: Bool = false) async throws {
             let input = [["send-keys", "-t", paneID] + keys]
-            let commands = try AgentModelTmuxSubmission.guardedCommands(input, paneID: paneID, capture: capture, activeWindow: activeWindow, requireActivePane: !cleanup)
+            let commands = try AgentModelTmuxSubmission.guardedCommands(
+                input,
+                paneID: paneID,
+                capture: capture,
+                activeWindow: activeWindow,
+                requireActivePane: !cleanup,
+                expectedWindowName: cleanup ? nil : name
+            )
             guard try await sendRaw(commands, dismissingDialog: cleanup) else {
                 throw AgentWorkflowError("The active Agent or terminal input changed. Check the terminal before retrying.")
             }
@@ -495,7 +644,14 @@ extension AppCoordinator {
                 try await sendFirstStepWithRetry { capture in
                     let text = "\(command) \(name)"
                     let bytes = Data("\u{1b}[200~\(text)\u{1b}[201~\r".utf8)
-                    return try AgentModelTmuxSubmission.pasteCommands(text, bytes: bytes, paneID: paneID, capture: capture, activeWindow: activeWindow)
+                    return try AgentModelTmuxSubmission.pasteCommands(
+                        text,
+                        bytes: bytes,
+                        paneID: paneID,
+                        capture: capture,
+                        activeWindow: activeWindow,
+                        expectedWindowName: name
+                    )
                 }
                 // TUI inline `/rename` confirms PTY delivery only, never authoritative title readback.
                 return .sent(name)
@@ -504,7 +660,14 @@ extension AppCoordinator {
                 // Only step 1 (before any byte enters the PTY) may retry on zero-write rejection.
                 try await sendFirstStepWithRetry { capture in
                     let input = [["send-keys", "-t", paneID, "-l", "--", command]]
-                    return try AgentModelTmuxSubmission.guardedCommands(input, paneID: paneID, capture: capture, activeWindow: activeWindow, requireActivePane: true)
+                    return try AgentModelTmuxSubmission.guardedCommands(
+                        input,
+                        paneID: paneID,
+                        capture: capture,
+                        activeWindow: activeWindow,
+                        requireActivePane: true,
+                        expectedWindowName: name
+                    )
                 }
                 do {
                     // Multi-step dialog: step 1 has already written bytes to the PTY.

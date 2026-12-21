@@ -345,12 +345,12 @@ extension AppCoordinator {
                         throw AgentWorkflowError(issue)
                     }
                 }
-                let clientConversationID = request.expectedModelConversationID
-                    ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
                 let targetConversationID: String? = if selection != nil {
-                    clientConversationID
+                    request.expectedModelConversationID
                 } else {
-                    clientConversationID ?? (live.conversationID.isEmpty ? nil : live.conversationID)
+                    request.expectedModelConversationID
+                        ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
+                        ?? (live.conversationID.isEmpty ? nil : live.conversationID)
                 }
                 response.models = try await handleAgentModels(.init(
                     workspacePane: live.workspacePane, runtimeID: runtimeID,
@@ -579,12 +579,12 @@ extension AppCoordinator {
                     throw AgentWorkflowError(issue)
                 }
             }
-            let clientConversationID = request.expectedModelConversationID
-                ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
             let targetConversationID: String? = if selection != nil {
-                clientConversationID
+                request.expectedModelConversationID
             } else {
-                clientConversationID ?? (current.conversationID.isEmpty ? nil : current.conversationID)
+                request.expectedModelConversationID
+                    ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
+                    ?? (current.conversationID.isEmpty ? nil : current.conversationID)
             }
             response.models = try await handleAgentModels(.init(
                 workspacePane: current.workspacePane, runtimeID: runtimeID,

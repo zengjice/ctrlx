@@ -407,6 +407,60 @@ class TranslateEventTests(unittest.TestCase):
         stopped = self.evt("ctrlx.lifecycle.stopped", {}, ctx)
         self.assertEqual(stopped["sessionID"], "ses_B")
 
+    def test_retired_root_busy_cannot_reclaim_session_until_explicit_selection(self):
+        for workflow in (False, True):
+            with self.subTest(workflow=workflow):
+                ctx = {**CTX, "OPENCODE_RUN_ID": f"run-r21-{workflow}"}
+                if workflow:
+                    ctx.update(CTRLX_WORKFLOW_VERSION="1", CTRLX_INGRESS_ACK="1")
+                self.evt("ctrlx.lifecycle.started", {}, ctx)
+                self.assertIsNone(self.evt("ctrlx.session.selected", {"sessionID": "ses_A"}, ctx))
+                if workflow:
+                    sub_a = self.evt("ctrlx.workflow.submitted", {
+                        "sessionID": "ses_A", "nativeTurnID": "msg_A",
+                        "transcriptPath": "/tmp/t.jsonl", "text": "a", "status": "succeeded",
+                    }, ctx)
+                    self.assertTrue(sub_a["conversationStarted"])
+                a_busy = self.evt("session.status", {"sessionID": "ses_A", "status": {"type": "busy"}}, ctx)
+                self.assertEqual(a_busy["conversationStarted"], not workflow)
+
+                # User creates B and submits to B -> A is retired.
+                self.assertIsNone(self.evt("session.created", {"info": {"id": "ses_B"}}, ctx))
+                self.assertIsNone(self.evt("ctrlx.session.selected", {"sessionID": "ses_B"}, ctx))
+                if workflow:
+                    sub_b = self.evt("ctrlx.workflow.submitted", {
+                        "sessionID": "ses_B", "nativeTurnID": "msg_B",
+                        "transcriptPath": "/tmp/t.jsonl", "text": "b", "status": "succeeded",
+                    }, ctx)
+                    self.assertTrue(sub_b["conversationStarted"])
+                b_busy = self.evt("session.status", {"sessionID": "ses_B", "status": {"type": "busy"}}, ctx)
+                self.assertEqual(b_busy["conversationStarted"], not workflow)
+
+                # Background retry & busy on retired root A must NOT reclaim RUN_SESSIONS or emit conversationStarted.
+                a_retry = self.evt("session.status", {"sessionID": "ses_A", "status": {"type": "retry", "attempt": 2}}, ctx)
+                self.assertFalse(a_retry["conversationStarted"])
+                a_stale_busy = self.evt("session.status", {"sessionID": "ses_A", "status": {"type": "busy"}}, ctx)
+                self.assertFalse(a_stale_busy["conversationStarted"])
+
+                # B completes normally without losing session identity.
+                if workflow:
+                    b_done = self.evt("ctrlx.workflow.completed", {
+                        "sessionID": "ses_B", "nativeTurnID": "msg_B",
+                        "transcriptPath": "/tmp/t.jsonl", "text": "done", "status": "succeeded",
+                    }, ctx)
+                    self.assertEqual(b_done["sessionID"], "ses_B")
+                else:
+                    b_done = self.evt("session.status", {"sessionID": "ses_B", "status": {"type": "idle"}}, ctx)
+                    self.assertEqual(b_done["sessionID"], "ses_B")
+                    self.assertIn("doneWorking", b_done["state"])
+
+                # Explicit return to A un-retires A and allows re-binding on A's next busy.
+                self.assertIsNone(self.evt("ctrlx.session.selected", {"sessionID": "ses_A"}, ctx))
+                a_return = self.evt("session.status", {"sessionID": "ses_A", "status": {"type": "busy"}}, ctx)
+                self.assertTrue(a_return["conversationStarted"])
+                stopped = self.evt("ctrlx.lifecycle.stopped", {}, ctx)
+                self.assertEqual(stopped["sessionID"], "ses_A")
+
     def test_lifecycle_started_is_idle(self):
         # The bridge's synthetic "opencode loaded me" frame (no sessionID) →
         # session appears idle immediately, keyed by the pane (mirrors Claude's
@@ -698,7 +752,7 @@ class InstallTests(unittest.TestCase):
                 dest = os.path.join(proj, ".opencode", "plugin", "ctrlx.js")
                 self.assertTrue(os.path.exists(dest))
                 self.assertEqual(sc.request("install_status", {"configRoot": proj}).get("result"),
-                                 {"installed": {"version": "0.3.0"}})
+                                 {"installed": {"version": "0.3.1"}})
             finally:
                 sc.close()
 
@@ -730,7 +784,7 @@ class InstallTests(unittest.TestCase):
                 self.assertIn("CtrlXMonitor", content)
 
                 self.assertEqual(sc.request("install_status").get("result"),
-                                 {"installed": {"version": "0.3.0"}})
+                                 {"installed": {"version": "0.3.1"}})
 
                 sc.request("uninstall")
                 self.assertFalse(os.path.exists(dest))

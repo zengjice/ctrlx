@@ -768,6 +768,8 @@ struct OrbieChatReviewTests {
         let separator = String(PaneInfo.fieldSeparator)
         try await withDependencies {
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in target.value?.processRuntimeID }
+            $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in replaced ? "replacement" : target.value?.conversationID }
+            $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in replaced ? "replacement" : target.value?.conversationID }
             $0[ProcessRunner.self].run = { executable, args, _, _ in
                 guard let instance = target.value else { throw AgentWorkflowError("Missing fixture identity") }
                 if kind == "read", executable == "/bin/ps" {
@@ -830,7 +832,12 @@ struct OrbieChatReviewTests {
                 var requested = false
                 let action = Task {
                     requested = true
-                    return try await coordinator.handleOrbieChat(.init(.models(conversationID: "orbie", refresh: false, selection: kind == "write" ? .init(model: "test-model", effort: "high") : nil, expectedSelection: snapshot.selection, runtimeID: instance.processRuntimeID), expectedHostID: instance.hostID, expectedInstance: instance))
+                    return try await coordinator.handleOrbieChat(.init(
+                        .models(conversationID: "orbie", refresh: false, selection: kind == "write" ? .init(model: "test-model", effort: "high") : nil, expectedSelection: snapshot.selection, runtimeID: instance.processRuntimeID),
+                        expectedHostID: instance.hostID,
+                        expectedInstance: instance,
+                        expectedModelConversationID: kind == "write" ? instance.conversationID : nil
+                    ))
                 }
                 try await wait { requested && (kind != "read" || reading.value) }
                 if replaced {
@@ -853,6 +860,108 @@ struct OrbieChatReviewTests {
                     #expect(response.models?.selection == .init(model: "test-model", effort: kind == "write" ? "high" : "low"))
                     #expect(writes.value == (kind == "write" ? 1 : 0))
                 }
+            }
+        }
+    }
+
+    @Test("R07: Negotiated and legacy Orbie model writes missing expectedModelConversationID fail with zero writes while reads remain allowed", arguments: [true, false])
+    func r07OrbieEndpointsRequireExplicitModelConversationIDOnWrites(negotiated: Bool) async throws {
+        let target = LockIsolated<AgentWorkflowInstance?>(nil)
+        let savedIdentity = LockIsolated<AgentSessionIdentity?>(nil)
+        let writes = LockIsolated(0)
+        let separator = String(PaneInfo.fieldSeparator)
+        try await withDependencies {
+            $0[AgentSessionIdentityClient.self].load = { _ in savedIdentity.value }
+            $0[AgentSessionIdentityClient.self].runtimeID = { _ in target.value?.processRuntimeID }
+            $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in target.value?.conversationID }
+            $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in target.value?.conversationID }
+            $0[AgentSessionIdentityClient.self].codexOwnsSession = { _, _, id in id == target.value?.conversationID }
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/codex", arguments: [], version: "codex-cli 0.179.0")
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                guard let instance = target.value else { throw AgentWorkflowError("Missing fixture identity") }
+                let output: String
+                if executable == "/bin/ps" {
+                    output = "99 1 zsh\n\(instance.processID) 99 codex\n"
+                } else if args.contains("list-panes") {
+                    output = "\(instance.paneID)\(separator)99\(separator)\(instance.workingDirectory)\n"
+                } else if args.first == "display-message" {
+                    let identity = instance.workspacePane
+                    output = [instance.paneID, "work", "0", "0", "codex", instance.workingDirectory, "80", "6", "1", "", "", "dev", "1", "", "", "", "@1", identity.serverID, identity.sessionID.uuidString, identity.windowID.uuidString, identity.paneID.uuidString, "$1", "0"].joined(separator: separator)
+                } else if args.first == "if-shell" {
+                    output = ["80", "6", "2", "1", "1", "1", "0", "codex"].joined(separator: separator) + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  Test Model low · /fixture\n\n\n"
+                } else {
+                    throw AgentWorkflowError("Unexpected model read")
+                }
+                return .init(exitCode: 0, stdout: Data(output.utf8), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, launch in
+                try await launch { writes.withValue { $0 += 1 } }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            try await withFixture { coordinator, f, orbie in
+                f.observations[0].workspacePane.serverID = "1:1"
+                await orbie.refresh()
+                let instance = try #require(orbie.instance)
+                target.setValue(instance)
+                coordinator.agentRuntimeCatalog = f.catalog
+                coordinator.agentMessages = f.interaction
+                coordinator.tmuxService.workflowInputGate = f.gate
+                let registry = PluginRegistry()
+                coordinator.pluginRegistry = registry
+                try await registry.enable("codex", host: MockPluginHost(), env: .init(pluginRoot: f.root, stateDir: f.root, appVersion: "test", settings: JSONEncoder().encode(CodexSettings(exportTelemetry: false)), marketplaceSource: f.root))
+                defer { Task { await registry.disable("codex") } }
+                let pane = PaneState(
+                    paneId: instance.paneID,
+                    sessionName: "work",
+                    tmuxWindowId: "@1",
+                    currentPath: instance.workingDirectory,
+                    agentSession: .init(paneId: instance.paneID, pluginID: instance.pluginID, processRuntimeID: instance.processRuntimeID),
+                    claudeSessionID: instance.conversationID,
+                    workspaceIdentity: instance.workspacePane
+                )
+                let forkSource = try #require(AgentForkSource(pane: pane))
+                savedIdentity.setValue(AgentSessionIdentity(
+                    source: forkSource,
+                    processID: String(instance.processID),
+                    runtimeID: instance.processRuntimeID
+                ))
+                coordinator.windowManager.setPaneStatesForPreview([pane])
+                let models = [AgentModelOption(id: "test-model", name: "Test Model", efforts: ["low", "high"], defaultEffort: "low", screenNames: ["Test Model"])]
+                coordinator.agentModelCatalogs[instance.paneID] = .init(runtimeID: instance.processRuntimeID, models: models, pluginID: "codex", conversationID: instance.conversationID)
+
+                let writeOp: ManageOrbieChat.Operation = negotiated
+                    ? .chat(conversationID: "orbie", .models(refresh: false, selection: .init(model: "test-model", effort: "high"), expectedSelection: .init(model: "test-model", effort: "low"), runtimeID: instance.processRuntimeID))
+                    : .models(conversationID: "orbie", refresh: false, selection: .init(model: "test-model", effort: "high"), expectedSelection: .init(model: "test-model", effort: "low"), runtimeID: instance.processRuntimeID)
+
+                await #expect(throws: AgentModelError.self) {
+                    try await coordinator.handleOrbieChat(.init(
+                        writeOp,
+                        expectedHostID: instance.hostID,
+                        expectedCreationID: orbie.record?.creation?.id,
+                        expectedInstance: instance,
+                        chatProtocol: negotiated ? AgentChatWire.version : nil,
+                        expectedModelConversationID: nil
+                    ))
+                }
+                #expect(writes.value == 0)
+
+                // Read-only request without expectedModelConversationID still succeeds.
+                let readOp: ManageOrbieChat.Operation = negotiated
+                    ? .chat(conversationID: "orbie", .models(refresh: false, selection: nil, expectedSelection: nil, runtimeID: instance.processRuntimeID))
+                    : .models(conversationID: "orbie", refresh: false, selection: nil, expectedSelection: nil, runtimeID: instance.processRuntimeID)
+                let readResponse = try await coordinator.handleOrbieChat(.init(
+                    readOp,
+                    expectedHostID: instance.hostID,
+                    expectedCreationID: orbie.record?.creation?.id,
+                    expectedInstance: instance,
+                    chatProtocol: negotiated ? AgentChatWire.version : nil,
+                    expectedModelConversationID: nil
+                ))
+                #expect(readResponse.models?.conversationID == instance.conversationID)
+                #expect(writes.value == 0)
             }
         }
     }

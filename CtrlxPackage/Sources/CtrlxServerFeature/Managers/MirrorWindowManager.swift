@@ -242,6 +242,26 @@ final public class MirrorWindowManager {
     /// without mutating `PaneState.claudeSessionID`.
     var nativeControlIdentityLookup: (@MainActor @Sendable (_ pluginID: String, _ paneID: String, _ processID: Int32, _ runtimeID: String) -> AgentNativeControlIdentity?)?
 
+    /// Last verified live rollout writer for non-native Codex/Traex panes.
+    /// Cleared on session exit, process replacement, or mismatch. Transient
+    /// missing writers are not pinned so later refreshes can recover once ready.
+    private var verifiedWriterSessionsByPane: [String: (runtimeID: String, sessionID: String)] = [:]
+
+    func recordVerifiedWriter(paneID: String, runtimeID: String, sessionID: String) {
+        verifiedWriterSessionsByPane[paneID] = (runtimeID: runtimeID, sessionID: sessionID)
+    }
+
+    func clearVerifiedWriter(forPane paneID: String) {
+        verifiedWriterSessionsByPane.removeValue(forKey: paneID)
+    }
+
+    func verifiedWriterSessionID(forPane paneID: String, runtimeID: String) -> String? {
+        guard let record = verifiedWriterSessionsByPane[paneID], record.runtimeID == runtimeID else {
+            return nil
+        }
+        return record.sessionID
+    }
+
     /// Updates the pane states dictionary from tmux pane metadata.
     /// Creates new entries for newly discovered panes, updates metadata for existing panes,
     /// and removes entries for panes that no longer exist (cleaning up associated state).
@@ -977,6 +997,56 @@ final public class MirrorWindowManager {
         return Task.isCancelled ? nil : panes
     }
 
+    /// Probes the live rollout writer once for a non-native Codex/Traex pane
+    /// whose current `(runtimeID, claudeSessionID)` does not yet have a matching
+    /// verified writer (or when an explicit verification was requested).
+    private func verifyNonNativeControlWriterIfNeeded(
+        paneID: String,
+        info: TmuxService.DetectedAgentPane,
+        verifyingConversationForProcessID: String?,
+        probedInThisRefresh: inout Set<String>
+    ) async {
+        guard !probedInThisRefresh.contains(paneID) else { return }
+        guard CodexProcessSessionReader.supports(pluginID: info.pluginID) else { return }
+        guard
+            info.processIDs.count == 1,
+            let pidString = info.processIDs.first,
+            let pid = Int32(pidString),
+            let runtime = agentIdentities.runtimeID(pidString) else {
+            clearVerifiedWriter(forPane: paneID)
+            return
+        }
+        if nativeControlIdentityLookup?(info.pluginID, paneID, pid, runtime) != nil {
+            return
+        }
+        guard
+            let cachedSessionID = paneStates[paneID]?.claudeSessionID,
+            AgentControlConversationValidation.isVerifiedConversationID(cachedSessionID, pluginID: info.pluginID, paneID: paneID) else {
+            return
+        }
+        let explicitlyRequested = verifyingConversationForProcessID == pidString
+        if !explicitlyRequested, verifiedWriterSessionID(forPane: paneID, runtimeID: runtime) == cachedSessionID {
+            return
+        }
+        probedInThisRefresh.insert(paneID)
+        let writerID = await agentIdentities.codexSessionID(pidString, runtime)
+        guard
+            !Task.isCancelled,
+            lastDetectedAgentProcesses[paneID]?.pluginID == info.pluginID,
+            lastDetectedAgentProcesses[paneID]?.processIDs == info.processIDs,
+            agentIdentities.runtimeID(pidString) == runtime else {
+            clearVerifiedWriter(forPane: paneID)
+            return
+        }
+        if
+            let writerID,
+            AgentControlConversationValidation.isVerifiedConversationID(writerID, pluginID: info.pluginID, paneID: paneID) {
+            recordVerifiedWriter(paneID: paneID, runtimeID: runtime, sessionID: writerID)
+        } else {
+            clearVerifiedWriter(forPane: paneID)
+        }
+    }
+
     /// Recomputes `PaneState.agentControlTarget` for every pane from live native
     /// control bindings or verified session identity. Never touches `claudeSessionID`.
     @discardableResult
@@ -1011,7 +1081,10 @@ final public class MirrorWindowManager {
         if let native = nativeControlIdentityLookup?(session.pluginID, paneID, pid, binding.runtimeID) {
             switch native.state {
             case let .verified(conversationID):
-                if let claudeID = pane.claudeSessionID, !claudeID.isEmpty, claudeID != conversationID {
+                if
+                    let claudeID = pane.claudeSessionID,
+                    AgentControlConversationValidation.isVerifiedConversationID(claudeID, pluginID: session.pluginID, paneID: paneID),
+                    claudeID != conversationID {
                     return nil
                 }
                 return AgentSessionControlTarget(
@@ -1026,8 +1099,15 @@ final public class MirrorWindowManager {
                 return nil
             }
         }
-        guard let conversationID = pane.claudeSessionID, !conversationID.isEmpty else {
+        guard
+            let conversationID = pane.claudeSessionID,
+            AgentControlConversationValidation.isVerifiedConversationID(conversationID, pluginID: session.pluginID, paneID: paneID) else {
             return nil
+        }
+        if CodexProcessSessionReader.supports(pluginID: session.pluginID) {
+            guard verifiedWriterSessionID(forPane: paneID, runtimeID: binding.runtimeID) == conversationID else {
+                return nil
+            }
         }
         return AgentSessionControlTarget(
             workspacePane: workspace,
@@ -1131,6 +1211,7 @@ final public class MirrorWindowManager {
         verifyingConversationForProcessID: String?
     ) async -> Bool {
         var changed = false
+        var probedInThisRefresh: Set<String> = []
         for (paneID, info) in detected {
             // Read after pending writes. Keep the last write ID even after it
             // finishes so an earlier read cannot restore an obsolete record.
@@ -1143,32 +1224,41 @@ final public class MirrorWindowManager {
             let identity = await agentIdentities.load(paneID)
             guard !Task.isCancelled, identityWrites[paneID]?.id == write?.id else { continue }
             if !processDetectedPaneIds.contains(paneID) {
-                guard
+                if
                     !Task.isCancelled, let pane = paneStates[paneID],
                     let source = AgentForkSource(pane: pane), source.pluginID == info.pluginID,
                     info.processIDs.count == 1, let pid = info.processIDs.first,
-                    let runtime = agentIdentities.runtimeID(pid), pane.agentSession?.processRuntimeID == runtime
-                else { continue }
-                let current = identity?.current(in: pane, detected: info, runtimeID: runtime)
-                if let current, current.source == identity?.source {
-                    continue
+                    let runtime = agentIdentities.runtimeID(pid), pane.agentSession?.processRuntimeID == runtime {
+                    let current = identity?.current(in: pane, detected: info, runtimeID: runtime)
+                    if let current, current.source == identity?.source {
+                        await verifyNonNativeControlWriterIfNeeded(paneID: paneID, info: info, verifyingConversationForProcessID: verifyingConversationForProcessID, probedInThisRefresh: &probedInThisRefresh)
+                        continue
+                    }
+                    // Retry missing writes from authenticated hook state. Codex also
+                    // proves that /new has not since changed its active writer.
+                    if current == nil, info.pluginID == "codex" {
+                        probedInThisRefresh.insert(paneID)
+                        let owns = await agentIdentities.codexOwnsSession(pid, runtime, source.sessionID)
+                        guard !Task.isCancelled else { continue }
+                        if !owns {
+                            clearVerifiedWriter(forPane: paneID)
+                            continue
+                        }
+                        recordVerifiedWriter(paneID: paneID, runtimeID: runtime, sessionID: source.sessionID)
+                    }
+                    guard
+                        !Task.isCancelled, !processDetectedPaneIds.contains(paneID),
+                        paneStates[paneID].flatMap(AgentForkSource.init(pane:)) == source,
+                        paneStates[paneID]?.agentSession?.processRuntimeID == runtime,
+                        agentIdentities.runtimeID(pid) == runtime
+                    else { continue }
+                    rememberedAgentIdentities.removeValue(forKey: paneID)
+                    await rememberAgentSessionIdentity(
+                        forPane: paneID, processNamesByPlugin: processNamesByPlugin,
+                        recoveredIdentity: .init(source: source, processID: pid, runtimeID: runtime)
+                    )
                 }
-                // Retry missing writes from authenticated hook state. Codex also
-                // proves that /new has not since changed its active writer.
-                if current == nil, info.pluginID == "codex", await !agentIdentities.codexOwnsSession(pid, runtime, source.sessionID) {
-                    continue
-                }
-                guard
-                    !Task.isCancelled, !processDetectedPaneIds.contains(paneID),
-                    paneStates[paneID].flatMap(AgentForkSource.init(pane:)) == source,
-                    paneStates[paneID]?.agentSession?.processRuntimeID == runtime,
-                    agentIdentities.runtimeID(pid) == runtime
-                else { continue }
-                rememberedAgentIdentities.removeValue(forKey: paneID)
-                await rememberAgentSessionIdentity(
-                    forPane: paneID, processNamesByPlugin: processNamesByPlugin,
-                    recoveredIdentity: .init(source: source, processID: pid, runtimeID: runtime)
-                )
+                await verifyNonNativeControlWriterIfNeeded(paneID: paneID, info: info, verifyingConversationForProcessID: verifyingConversationForProcessID, probedInThisRefresh: &probedInThisRefresh)
                 continue
             }
             guard
@@ -1181,6 +1271,7 @@ final public class MirrorWindowManager {
             let verifiesWriter = info.pluginID == "antigravity" || (CodexProcessSessionReader.supports(pluginID: info.pluginID) && verifyingConversationForProcessID.map { info.processIDs == [$0] } == true)
             var verifiedSessionID: String?
             if verifiesWriter, info.processIDs.count == 1, let pid = info.processIDs.first, let runtime = agentIdentities.runtimeID(pid) {
+                probedInThisRefresh.insert(paneID)
                 verifiedSessionID = await agentIdentities.nativeSessionID(pluginID: info.pluginID, processID: pid, runtimeID: runtime)
                 guard
                     !Task.isCancelled, processDetectedPaneIds.contains(paneID),
@@ -1188,6 +1279,15 @@ final public class MirrorWindowManager {
                     lastDetectedAgentProcesses[paneID]?.pluginID == info.pluginID,
                     lastDetectedAgentProcesses[paneID]?.processIDs == info.processIDs,
                     agentIdentities.runtimeID(pid) == runtime else { continue }
+                if CodexProcessSessionReader.supports(pluginID: info.pluginID) {
+                    if
+                        let verifiedSessionID,
+                        AgentControlConversationValidation.isVerifiedConversationID(verifiedSessionID, pluginID: info.pluginID, paneID: paneID) {
+                        recordVerifiedWriter(paneID: paneID, runtimeID: runtime, sessionID: verifiedSessionID)
+                    } else {
+                        clearVerifiedWriter(forPane: paneID)
+                    }
+                }
             }
             if
                 let identity, !verifiesWriter || verifiedSessionID == identity.source.sessionID,
@@ -1205,6 +1305,10 @@ final public class MirrorWindowManager {
                     current.source != identity.source {
                     await rememberAgentSessionIdentity(forPane: paneID, processNamesByPlugin: processNamesByPlugin, recoveredIdentity: current)
                 }
+                // Cold-start recovery from persisted disk identity has not yet verified
+                // the live rollout writer in this Host run. Probe once so matching
+                // sessions publish `agentControlTarget` while steady refreshes stay 0-probe.
+                await verifyNonNativeControlWriterIfNeeded(paneID: paneID, info: info, verifyingConversationForProcessID: verifyingConversationForProcessID, probedInThisRefresh: &probedInThisRefresh)
                 continue
             }
             if pane.claudeSessionID != nil {
@@ -1218,8 +1322,10 @@ final public class MirrorWindowManager {
             }
             guard
                 AgentSessionIdentityClient.supportsNativeDiscovery(pluginID: info.pluginID), info.processIDs.count == 1, let pid = info.processIDs.first,
-                let runtime = agentIdentities.runtimeID(pid),
-                let sessionID = verifiesWriter ? verifiedSessionID : await agentIdentities.nativeSessionID(pluginID: info.pluginID, processID: pid, runtimeID: runtime),
+                let runtime = agentIdentities.runtimeID(pid) else { continue }
+            probedInThisRefresh.insert(paneID)
+            let rawSessionID = verifiesWriter ? verifiedSessionID : await agentIdentities.nativeSessionID(pluginID: info.pluginID, processID: pid, runtimeID: runtime)
+            guard
                 !Task.isCancelled, processDetectedPaneIds.contains(paneID),
                 identityWrites[paneID]?.id == write?.id,
                 lastDetectedAgentProcesses[paneID]?.pluginID == info.pluginID,
@@ -1229,9 +1335,23 @@ final public class MirrorWindowManager {
                 current.sessionName == pane.sessionName, current.stableWindowId == pane.stableWindowId,
                 current.workspaceIdentity == pane.workspaceIdentity
             else { continue }
+            guard let sessionID = rawSessionID else {
+                if CodexProcessSessionReader.supports(pluginID: info.pluginID) {
+                    clearVerifiedWriter(forPane: paneID)
+                }
+                continue
+            }
             current.claudeSessionID = sessionID
-            guard let source = AgentForkSource(pane: current) else { continue }
+            guard let source = AgentForkSource(pane: current) else {
+                if CodexProcessSessionReader.supports(pluginID: info.pluginID) {
+                    clearVerifiedWriter(forPane: paneID)
+                }
+                continue
+            }
             paneStates[paneID]?.claudeSessionID = sessionID
+            if CodexProcessSessionReader.supports(pluginID: info.pluginID) {
+                recordVerifiedWriter(paneID: paneID, runtimeID: runtime, sessionID: sessionID)
+            }
             changed = true
             _ = reconcileRecoveredApproval(forPane: paneID)
             await rememberAgentSessionIdentity(
@@ -1387,6 +1507,7 @@ final public class MirrorWindowManager {
         questionSequences.removeValue(forKey: paneId)
         identityWrites[paneId]?.task?.cancel()
         rememberedAgentIdentities.removeValue(forKey: paneId)
+        verifiedWriterSessionsByPane.removeValue(forKey: paneId)
         paneStates[paneId]?.agentSession = nil
         paneStates[paneId]?.agentControlTarget = nil
         paneStates[paneId]?.yoloMode = false

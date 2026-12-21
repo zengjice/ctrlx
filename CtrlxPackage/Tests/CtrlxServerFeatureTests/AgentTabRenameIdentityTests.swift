@@ -56,6 +56,7 @@ struct AgentTabRenameIdentityTests {
             }
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in scenario == "replacement" ? "replacement" : "runtime" }
             $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in scenario == "replacement" ? nil : sessionID }
+            $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in scenario == "replacement" ? nil : sessionID }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in .init(executable: "/codex", arguments: [], version: "codex-cli 0.175.0") }
             $0[ProcessRunner.self].run = { executable, arguments, _, _ in try result(executable, arguments) }
             $0[ProcessRunner.self].runWithLaunch = { _, arguments, _, _, launch in

@@ -31,11 +31,14 @@ struct AgentWorkflowModelControlsTests {
         try authorization.beginConfiguration()
         defer { authorization.endConfiguration() }
         let human = LockIsolated<Task<Void, Error>?>(nil)
+        let conversationID = UUID().uuidString
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime" }
+            $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in conversationID }
+            $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in conversationID }
             $0[ProcessRunner.self].run = { executable, args, _, _ in
                 let output: String
                 if executable == "/bin/ps" {
@@ -98,7 +101,6 @@ struct AgentWorkflowModelControlsTests {
             await registry.enable(pluginID, host: MockPluginHost(), env: .init(pluginRoot: root, stateDir: root, appVersion: "test", settings: settings, marketplaceSource: root))
             coordinator.pluginRegistry = registry
             coordinator.tmuxService.workflowInputGate = gate
-            let conversationID = UUID().uuidString
             coordinator.windowManager.setPaneStatesForPreview([.init(paneId: "%1", agentSession: .init(paneId: "%1", pluginID: pluginID), claudeSessionID: conversationID, workspaceIdentity: identity)])
             coordinator.agentModelCatalogs["%1"] = .init(runtimeID: "runtime", models: [.init(id: "test-model", name: "Test Model", efforts: ["low", "high"], defaultEffort: "low", screenNames: ["Test Model"])], pluginID: pluginID, conversationID: conversationID)
             let request = AgentModelControls(workspacePane: identity, runtimeID: "runtime", selection: .init(model: "test-model", effort: "high"), expectedConversationID: conversationID)

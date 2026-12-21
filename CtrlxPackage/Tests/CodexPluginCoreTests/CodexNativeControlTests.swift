@@ -134,7 +134,8 @@ struct CodexNativeControlTests {
 
         // 1. beforeWrite throws before process launches -> .notSent(fallbackEligible: false)
         await withDependencies {
-            $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, beforeWrite in
+            $0[ProcessRunner.self].runWithPreparedLaunch = { _, _, _, _, prepare, beforeWrite in
+                _ = try await prepare()
                 try await beforeWrite {
                     Issue.record("Launch should not execute when beforeWrite rejects")
                 }
@@ -153,7 +154,8 @@ struct CodexNativeControlTests {
 
         // 2. Process launches, then times out / crashes -> .uncertain (NEVER .notSent)
         await withDependencies {
-            $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, beforeWrite in
+            $0[ProcessRunner.self].runWithPreparedLaunch = { _, _, _, _, prepare, beforeWrite in
+                _ = try await prepare()
                 try await beforeWrite { }
                 throw ProcessRunnerError.timeout
             }

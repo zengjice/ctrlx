@@ -53,9 +53,9 @@ a newer input arrives while verification is pending; synthetic compaction input
 remains in its original logical turn. Child sessions never become workflow roots.
 
 Re-run **Install** for OpenCode in Agents settings and restart its existing
-processes to load bridge **0.3.0**. Updating the Host alone cannot upgrade an
+processes to load bridge **0.3.1**. Updating the Host alone cannot upgrade an
 already loaded native plugin. Old bridges retain monitoring but do not advertise
-workflow evidence. Configuration locations (`OPENCODE_CONFIG`,
+workflow evidence or the private native session-rename control socket. Configuration locations (`OPENCODE_CONFIG`,
 `OPENCODE_CONFIG_DIR`, `OPENCODE_DB`, XDG config/data/state/cache roots) follow the
 source process for Fork and recovery. Unsupported startup options fail before
 Exit and Resume destroys the current process.

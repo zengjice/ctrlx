@@ -21,8 +21,48 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var nativeForms: [String: AntigravityNativeForm] = [:]
     var formTasks: [String: Task<Void, Never>] = [:]
     /// Memory-only loopback ConversationService endpoints harvested from private
-    /// ingress hooks. Stripped before forwarding frames to the sidecar.
-    var lsEndpointsByPane: [String: (conversationID: String, endpoint: AntigravityLSEndpoint)] = [:]
+    /// ingress hooks, bound to process instance + sequence. Stripped before
+    /// forwarding frames to the sidecar.
+    struct RegisteredLSEndpoint: Sendable {
+        let peer: PluginIngressPeer?
+        let processID: String?
+        let runtimeID: String?
+        let conversationID: String
+        let eventName: String?
+        let sequence: UInt64
+        let order: UInt64
+        let endpoint: AntigravityLSEndpoint?
+
+        func matches(processID: String, runtimeID: String) -> Bool {
+            if let peer {
+                guard let pid = Int32(processID) else { return false }
+                return peer.contains(processID: pid, runtimeID: runtimeID)
+            }
+            guard let storedPID = self.processID, let storedRuntime = self.runtimeID else {
+                return false
+            }
+            return storedPID == processID && storedRuntime == runtimeID
+        }
+
+        var parentChainKey: [String]? {
+            guard let peer else { return nil }
+            let parents = peer.processes.dropFirst().map(\.runtimeID)
+            return parents.isEmpty ? peer.processes.map(\.runtimeID) : parents
+        }
+
+        func hasSameParentChain(as other: Self) -> Bool {
+            if let lhs = parentChainKey, let rhs = other.parentChainKey {
+                return lhs == rhs
+            }
+            if let lhsRuntime = runtimeID, let rhsRuntime = other.runtimeID {
+                return lhsRuntime == rhsRuntime
+            }
+            return false
+        }
+    }
+
+    var lsEndpointsByPane: [String: [RegisteredLSEndpoint]] = [:]
+    private var lsEndpointOrder: UInt64 = 0
     private let pluginVersion: String?
     var command = "agy"
     var additionalConfigFolders: [String] = []
@@ -34,33 +74,142 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
 
     private var pendingStops: [String: PendingStop] = [:]
 
-    private func captureAndStripLSEndpoint(from frame: IngressFrame, payload: [String: Any]? = nil) -> IngressFrame {
+    /// Always strips loopback LS credentials before any frame reaches the sidecar.
+    private func stripLSEndpointCredentials(from frame: IngressFrame) -> (stripped: IngressFrame, address: String?, csrf: String?) {
         let addr = frame.context["CTRLX_AGY_LS_ADDRESS"]
         let csrf = frame.context["CTRLX_AGY_CSRF_TOKEN"]
-        if let pane = frame.tmuxPane {
-            let parsedPayload = payload ?? (try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any])
-            let conversationID = parsedPayload?["conversationId"] as? String
-            if
-                let addr, let csrf, let conversationID, UUID(uuidString: conversationID) != nil,
-                let endpoint = AntigravityLSEndpoint(address: addr, csrfToken: csrf) {
-                lsEndpointsByPane[pane] = (conversationID: conversationID, endpoint: endpoint)
-            } else if let conversationID, lsEndpointsByPane[pane]?.conversationID != conversationID {
-                lsEndpointsByPane.removeValue(forKey: pane)
-            }
-        }
-        guard addr != nil || csrf != nil else { return frame }
+        guard addr != nil || csrf != nil else { return (frame, nil, nil) }
         var stripped = frame.context
         stripped.removeValue(forKey: "CTRLX_AGY_LS_ADDRESS")
         stripped.removeValue(forKey: "CTRLX_AGY_CSRF_TOKEN")
-        return IngressFrame(pluginID: frame.pluginID, context: stripped, payload: frame.payload)
+        return (IngressFrame(pluginID: frame.pluginID, context: stripped, payload: frame.payload), addr, csrf)
+    }
+
+    /// Registers or clears the LS endpoint for the sending process instance ONLY
+    /// after verifying kernel peer ownership and per-instance sequence ordering.
+    /// Entries are isolated per process instance so a successor process whose
+    /// `SessionStart` arrives before Host refreshes `eventOrigin` still keeps its
+    /// own endpoint without ever borrowing a stale origin or allowing delayed
+    /// hooks from an older process to overwrite or hijack it.
+    private func updateLSEndpoint(
+        pane: String?,
+        address: String?,
+        csrf: String?,
+        payload: [String: Any]?
+    ) async {
+        guard let pane, !pane.isEmpty else { return }
+        let peer = PluginIngressPeer.current
+        let origin = await host?.eventOrigin(paneID: pane)
+        let matchedOrigin: PluginEventOrigin? = {
+            guard let origin else { return nil }
+            if let peer {
+                guard let pid = Int32(origin.processID), peer.contains(processID: pid, runtimeID: origin.runtimeID) else {
+                    return nil
+                }
+            }
+            return origin
+        }()
+        // Require either a kernel-verified ingress peer or (only when no peer-verified
+        // slots exist for this pane) a Host-verified origin.
+        var slots = lsEndpointsByPane[pane] ?? []
+        if peer == nil {
+            guard matchedOrigin != nil, !slots.contains(where: { $0.peer != nil }) else {
+                return
+            }
+        }
+
+        let conversationID = payload?["conversationId"] as? String
+        let eventName = payload?["hookEventName"] as? String
+        let sequence = payload?["sourceSequence"] as? UInt64 ?? 0
+        let validConversation = conversationID.flatMap { UUID(uuidString: $0) != nil ? $0 : nil }
+        let candidateEndpoint: AntigravityLSEndpoint? = if let address, let csrf {
+            AntigravityLSEndpoint(address: address, csrfToken: csrf)
+        } else {
+            nil
+        }
+        lsEndpointOrder &+= 1
+        let incoming = RegisteredLSEndpoint(
+            peer: peer,
+            processID: matchedOrigin?.processID,
+            runtimeID: matchedOrigin?.runtimeID,
+            conversationID: validConversation ?? "",
+            eventName: eventName,
+            sequence: sequence,
+            order: lsEndpointOrder,
+            endpoint: validConversation != nil ? candidateEndpoint : nil
+        )
+
+        if let index = slots.firstIndex(where: { incoming.hasSameParentChain(as: $0) }) {
+            let existing = slots[index]
+            if existing.peer != nil, peer == nil {
+                return
+            }
+            // Reject out-of-order delayed frames from the same process instance.
+            if existing.sequence > 0, sequence > 0, sequence < existing.sequence {
+                return
+            }
+            if validConversation != nil, candidateEndpoint != nil {
+                slots[index] = incoming
+            } else if eventName == "SessionStart" || (validConversation != nil && existing.conversationID != validConversation) {
+                // Explicit SessionStart without endpoint or conversation switch clears prior endpoint.
+                slots[index] = RegisteredLSEndpoint(
+                    peer: peer ?? existing.peer,
+                    processID: matchedOrigin?.processID ?? existing.processID,
+                    runtimeID: matchedOrigin?.runtimeID ?? existing.runtimeID,
+                    conversationID: validConversation ?? existing.conversationID,
+                    eventName: eventName,
+                    sequence: max(existing.sequence, sequence),
+                    order: lsEndpointOrder,
+                    endpoint: nil
+                )
+            }
+            lsEndpointsByPane[pane] = slots
+            return
+        }
+
+        guard incoming.endpoint != nil || eventName == "SessionStart" else { return }
+        slots.append(incoming)
+        if slots.count > 16 {
+            slots.removeFirst(slots.count - 16)
+        }
+        lsEndpointsByPane[pane] = slots
+    }
+
+    func resolvedLSEndpoint(paneID: String, processID: String, runtimeID: String, conversationID: String) -> AntigravityLSEndpoint? {
+        let matching = (lsEndpointsByPane[paneID] ?? [])
+            .filter { $0.matches(processID: processID, runtimeID: runtimeID) }
+            .sorted { lhs, rhs in
+                if lhs.sequence != rhs.sequence {
+                    return lhs.sequence < rhs.sequence
+                }
+                return lhs.order < rhs.order
+            }
+        var activeConversation: String?
+        var activeEndpoint: AntigravityLSEndpoint?
+        for entry in matching {
+            if let endpoint = entry.endpoint, !entry.conversationID.isEmpty {
+                activeConversation = entry.conversationID
+                activeEndpoint = endpoint
+            } else if entry.eventName == "SessionStart" || (!entry.conversationID.isEmpty && entry.conversationID != activeConversation) {
+                if !entry.conversationID.isEmpty {
+                    activeConversation = entry.conversationID
+                }
+                activeEndpoint = nil
+            }
+        }
+        guard activeConversation == conversationID else { return nil }
+        return activeEndpoint
     }
 
     public func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) async -> Bool {
+        let strippedResult = stripLSEndpointCredentials(from: frame)
+        let strippedFrame = strippedResult.stripped
         guard
-            let payload = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
+            let payload = try? JSONSerialization.jsonObject(with: strippedFrame.payload) as? [String: Any],
             let event = payload["hookEventName"] as? String,
-            let pane = frame.tmuxPane, let sequence = payload["sourceSequence"] as? UInt64, sequence > 0 else { return false }
-        let frame = captureAndStripLSEndpoint(from: frame, payload: payload)
+            let pane = strippedFrame.tmuxPane, let sequence = payload["sourceSequence"] as? UInt64, sequence > 0 else { return false }
+        await updateLSEndpoint(pane: pane, address: strippedResult.address, csrf: strippedResult.csrf, payload: payload)
+        let frame = strippedFrame
         if
             let id = payload["conversationId"] as? String, UUID(uuidString: id) != nil,
             let path = payload["artifactDirectoryPath"] as? String, path.hasPrefix("/") {
@@ -130,8 +279,12 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
-        let stripped = captureAndStripLSEndpoint(from: frame)
-        return await sidecar.handleIngress(stripped)
+        let strippedResult = stripLSEndpointCredentials(from: frame)
+        if !PluginIngressPeer.isReadOnlyPrecheck {
+            let payload = try? JSONSerialization.jsonObject(with: strippedResult.stripped.payload) as? [String: Any]
+            await updateLSEndpoint(pane: strippedResult.stripped.tmuxPane, address: strippedResult.address, csrf: strippedResult.csrf, payload: payload)
+        }
+        return await sidecar.handleIngress(strippedResult.stripped)
     }
 
     public func deliverResponse(sessionID: String, requestID: String, _ response: AgentResponse) async {

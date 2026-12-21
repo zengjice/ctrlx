@@ -96,9 +96,10 @@ final class AgentWorkflowInputGate: Sendable {
     func human<Value: Sendable>(
         paneID: String,
         editsInput: Bool = true,
+        deadline: ContinuousClock.Instant? = nil,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, receivedAt: Self.receivedAt) { _ in try await operation() }
+        try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, receivedAt: Self.receivedAt, deadline: deadline) { _ in try await operation() }
     }
 
     func chatNavigation<Value: Sendable>(
@@ -180,8 +181,12 @@ final class AgentWorkflowInputGate: Sendable {
         invalidatesGeneration: Bool = false,
         receivedAt: ContinuousClock.Instant? = nil,
         navigationAgent: AgentID? = nil,
+        deadline: ContinuousClock.Instant? = nil,
         operation: @escaping @Sendable (Claim) async throws -> Value
     ) async throws -> Value {
+        if let deadline, ContinuousClock.now >= deadline {
+            throw AgentPaneConfigWriteLockTimeoutError()
+        }
         let id = UUID()
         let work = try state.withLock { state in
             if let navigationAgent, state.workflowAgents.contains(navigationAgent) {
@@ -206,22 +211,37 @@ final class AgentWorkflowInputGate: Sendable {
             let queued = Claim(paneID: paneID, generation: state.generations[paneID, default: 0])
             let previous = state.tails[paneID]?.task
             let work = Task {
-                await previous?.value
+                if let previous {
+                    if let deadline {
+                        try await DeadlineWaiter.wait(previous, until: deadline) {
+                            AgentPaneConfigWriteLockTimeoutError()
+                        }
+                    } else {
+                        await previous.value
+                    }
+                }
                 try Task.checkCancellation()
+                if let deadline, ContinuousClock.now >= deadline {
+                    throw AgentPaneConfigWriteLockTimeoutError()
+                }
                 if let receivedAt, let lastExit = self.state.withLock({ $0.lastExit[paneID] }), receivedAt <= lastExit {
                     throw Self.rejectedInput
                 }
                 return try await operation(queued)
             }
-            state.tails[paneID] = Tail(id: id, task: Task { _ = await work.result })
-            return work
-        }
-        defer {
-            state.withLock { state in
-                if state.tails[paneID]?.id == id {
-                    state.tails.removeValue(forKey: paneID)
+            // Wait for both `previous` and `work` before clearing `state.tails[paneID]`
+            // so a timed-out waiter never lets subsequent queued work overlap `previous`.
+            let chainTail = Task<Void, Never> { [weak self] in
+                await previous?.value
+                _ = await work.result
+                self?.state.withLock { state in
+                    if state.tails[paneID]?.id == id {
+                        state.tails.removeValue(forKey: paneID)
+                    }
                 }
             }
+            state.tails[paneID] = Tail(id: id, task: chainTail)
+            return work
         }
         return try await withTaskCancellationHandler {
             try await work.value

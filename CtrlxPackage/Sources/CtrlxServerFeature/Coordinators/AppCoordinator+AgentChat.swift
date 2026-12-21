@@ -158,12 +158,12 @@ extension AppCoordinator {
                     throw AgentWorkflowError(issue)
                 }
             }
-            let clientConversationID = request.expectedModelConversationID
-                ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
             let targetConversationID: String? = if selection != nil {
-                clientConversationID
+                request.expectedModelConversationID
             } else {
-                clientConversationID ?? (current.conversationID.isEmpty ? nil : current.conversationID)
+                request.expectedModelConversationID
+                    ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
+                    ?? (current.conversationID.isEmpty ? nil : current.conversationID)
             }
             response.models = try await handleAgentModels(
                 .init(

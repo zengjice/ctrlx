@@ -11,13 +11,45 @@ import os
 
 private struct OpenCodeControlReply: Decodable {
     let state: String
+    let sessionID: String?
     let title: String?
     let fallbackEligible: Bool?
     let issue: String?
+    let stateFilePublished: Bool?
+}
+
+public enum OpenCodeActiveSessionState: Sendable, Equatable {
+    case verified(String)
+    case unknown
+    case unavailable
+}
+
+private struct OpenCodeControlStateFile: Decodable {
+    let pid: Int32
+    let state: String
+    let sessionID: String?
 }
 
 @DependencyClient
 public struct OpenCodeNativeControlClient: Sendable {
+    public var activeSession: @Sendable (
+        _ processID: Int32,
+        _ runtimeID: String,
+        _ timeout: TimeInterval
+    ) async -> OpenCodeActiveSessionState = { _, _, _ in
+        .unavailable
+    }
+
+    /// Synchronous launch-boundary reader for the bridge's atomic `0600` root-session
+    /// snapshot (`/tmp/ctrlx-agent-ctl-<uid>/opencode-<pid>.state.json`).
+    /// Safe to invoke inside `gate.perform` without blocking on IPC.
+    public var activeSessionAtLaunch: @Sendable (
+        _ processID: Int32,
+        _ runtimeID: String
+    ) -> OpenCodeActiveSessionState = { _, _ in
+        .unavailable
+    }
+
     public var rename: @Sendable (
         _ processID: Int32,
         _ runtimeID: String,
@@ -31,16 +63,60 @@ public struct OpenCodeNativeControlClient: Sendable {
 }
 
 extension OpenCodeNativeControlClient: DependencyKey {
-    public static let liveValue = Self(rename: { processID, _, sessionID, title, timeout, beforeWrite in
+    public static let liveValue = Self(activeSession: { processID, _, timeout in
+        #if os(macOS)
+            let dir = "/tmp/ctrlx-agent-ctl-\(getuid())"
+            let sockPath = "\(dir)/opencode-\(processID).sock"
+            guard verifyPrivateSocket(directory: dir, socketPath: sockPath) else {
+                return .unavailable
+            }
+            let effectiveTimeout = max(0.25, min(timeout, 2.0))
+            return await Task.detached(priority: .userInitiated) {
+                guard let fd = connectVerifiedSocket(path: sockPath, expectedPID: processID, timeout: effectiveTimeout) else {
+                    return .unavailable
+                }
+                defer { close(fd) }
+                guard var payload = try? JSONSerialization.data(withJSONObject: ["action": "active"]) else {
+                    return .unavailable
+                }
+                payload.append(0x0A)
+                guard
+                    (try? writeAll(fd: fd, data: payload)) != nil,
+                    let data = readLine(fd: fd, maxBytes: 4_096),
+                    let reply = try? JSONDecoder().decode(OpenCodeControlReply.self, from: data) else {
+                    return .unknown
+                }
+                if
+                    reply.state == "verified",
+                    reply.stateFilePublished != false,
+                    let sessionID = reply.sessionID,
+                    AgentForkSource.isValidSessionID(sessionID, pluginID: "opencode") {
+                    return .verified(sessionID)
+                }
+                return .unknown
+            }.value
+        #else
+            return .unavailable
+        #endif
+    }, activeSessionAtLaunch: { processID, runtimeID in
+        #if os(macOS)
+            return readStateFileAtLaunch(processID: processID, runtimeID: runtimeID)
+        #else
+            return .unavailable
+        #endif
+    }, rename: { processID, _, sessionID, title, timeout, beforeWrite in
         #if os(macOS)
             let dir = "/tmp/ctrlx-agent-ctl-\(getuid())"
             let sockPath = "\(dir)/opencode-\(processID).sock"
             guard verifyPrivateSocket(directory: dir, socketPath: sockPath) else {
                 return .notSent(reason: "OpenCode native control socket is unavailable.", fallbackEligible: true)
             }
-            let totalTimeout = max(2.0, timeout)
+            guard timeout >= 0.5 else {
+                return .notSent(reason: "The session rename timed out before sending.", fallbackEligible: false)
+            }
+            let totalTimeout = timeout
             let readbackTimeout = min(2.5, totalTimeout * 0.35)
-            let rpcTimeout = max(1.0, totalTimeout - readbackTimeout)
+            let rpcTimeout = max(0.5, totalTimeout - readbackTimeout)
 
             let payload: Data
             do {
@@ -62,15 +138,27 @@ extension OpenCodeNativeControlClient: DependencyKey {
             defer { close(fd) }
 
             do {
-                try await MainActor.run {
+                try await { @MainActor in
+                    try await AgentControlLiveCheck.verifyBeforeWrite?()
+                    let postVerifyRemaining = AgentControlLiveCheck.remainingSeconds(fallbackTimeout: totalTimeout)
+                    guard postVerifyRemaining >= 0.5 else {
+                        throw AgentControlDeferredError("The session rename timed out before sending.")
+                    }
+                    let effectiveRpcTimeout = max(0.25, postVerifyRemaining - min(2.0, postVerifyRemaining * 0.35))
+                    var tv = timeval(tv_sec: Int(effectiveRpcTimeout), tv_usec: Int32((effectiveRpcTimeout - floor(effectiveRpcTimeout)) * 1_000_000))
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                     try beforeWrite {
                         try writeAll(fd: fd, data: payload)
                         sent.withLock { $0 = true }
                     }
-                }
+                }()
+            } catch let deferred as AgentControlDeferredError where !sent.withLock({ $0 }) {
+                return .deferred(reason: deferred.message, canRetry: true)
             } catch {
                 if sent.withLock({ $0 }) {
-                    return verifyReadback(sockPath: sockPath, expectedPID: processID, sessionID: sessionID, expectedTitle: title, timeout: readbackTimeout, fallbackIssue: error.localizedDescription)
+                    let rbTimeout = max(0.25, AgentControlLiveCheck.remainingSeconds(fallbackTimeout: readbackTimeout))
+                    return verifyReadback(sockPath: sockPath, expectedPID: processID, sessionID: sessionID, expectedTitle: title, timeout: rbTimeout, fallbackIssue: error.localizedDescription)
                 }
                 return .notSent(reason: error.localizedDescription, fallbackEligible: false)
             }
@@ -103,11 +191,71 @@ extension OpenCodeNativeControlClient: DependencyKey {
         #endif
     })
 
-    public static let testValue = Self(rename: { _, _, _, _, _, _ in
+    public static let testValue = Self(activeSession: { _, _, _ in
+        .unavailable
+    }, activeSessionAtLaunch: { _, _ in
+        .unavailable
+    }, rename: { _, _, _, _, _, _ in
         .unsupported(reason: "OpenCode native control socket is not configured.")
     })
 
     #if os(macOS)
+        private static func processStartSeconds(from runtimeID: String) -> UInt64? {
+            let parts = runtimeID.split(separator: ":")
+            guard parts.count == 4, let startSec = UInt64(parts[2]), startSec > 0 else { return nil }
+            return startSec
+        }
+
+        private static func readStateFileAtLaunch(processID: Int32, runtimeID: String) -> OpenCodeActiveSessionState {
+            let dir = "/tmp/ctrlx-agent-ctl-\(getuid())"
+            var dirStat = stat()
+            guard
+                lstat(dir, &dirStat) == 0,
+                dirStat.st_mode & S_IFMT == S_IFDIR,
+                dirStat.st_uid == getuid(),
+                dirStat.st_mode & 0o077 == 0 else { return .unavailable }
+            let sockPath = "\(dir)/opencode-\(processID).sock"
+            let hasControlSocket = verifyPrivateSocket(directory: dir, socketPath: sockPath)
+            let statePath = "\(dir)/opencode-\(processID).state.json"
+            let fd = open(statePath, O_RDONLY | O_NOFOLLOW)
+            guard fd >= 0 else {
+                // If this process owns a live private control socket, a missing state
+                // snapshot means publication failed or was revoked — fail closed.
+                return hasControlSocket ? .unknown : .unavailable
+            }
+            defer { close(fd) }
+            var fileStat = stat()
+            guard
+                fstat(fd, &fileStat) == 0,
+                fileStat.st_mode & S_IFMT == S_IFREG,
+                fileStat.st_uid == getuid(),
+                fileStat.st_mode & 0o077 == 0,
+                fileStat.st_size > 0, fileStat.st_size <= 8_192 else { return .unknown }
+            if let startSec = processStartSeconds(from: runtimeID), UInt64(max(0, fileStat.st_mtimespec.tv_sec)) + 1 < startSec {
+                // Reject stale leftover file written before this process incarnation started.
+                return hasControlSocket ? .unknown : .unavailable
+            }
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 1_024)
+            while data.count < 8_192 {
+                let n = Darwin.read(fd, &buffer, min(buffer.count, 8_192 - data.count))
+                if n <= 0 {
+                    break
+                }
+                data.append(contentsOf: buffer[0..<n])
+            }
+            guard
+                let snapshot = try? JSONDecoder().decode(OpenCodeControlStateFile.self, from: data),
+                snapshot.pid == processID else { return .unknown }
+            if
+                snapshot.state == "verified",
+                let sessionID = snapshot.sessionID,
+                AgentForkSource.isValidSessionID(sessionID, pluginID: "opencode") {
+                return .verified(sessionID)
+            }
+            return .unknown
+        }
+
         private static func verifyPrivateSocket(directory: String, socketPath: String) -> Bool {
             var dirStat = stat()
             guard
@@ -232,8 +380,11 @@ public extension OpenCodePluginCore {
         let timeoutSeconds: TimeInterval = {
             guard let duration = context.timeout else { return 7.0 }
             let components = duration.components
-            return max(2.0, Double(components.seconds) + Double(components.attoseconds) / 1E18)
+            return max(0, Double(components.seconds) + Double(components.attoseconds) / 1E18)
         }()
+        guard timeoutSeconds >= 0.5 else {
+            return .notSent(reason: "The session rename timed out before sending.", fallbackEligible: false)
+        }
         @Dependency(OpenCodeNativeControlClient.self) var control
         return await control.rename(processID, context.runtimeID, sessionID, title, timeoutSeconds, beforeWrite)
     }

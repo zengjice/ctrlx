@@ -16,10 +16,24 @@ final class AgentModelReadRequests {
     private var pending: [String: Pending] = [:]
 
     /// A click can arrive during a silent poll. Finish that read before fresh write validation.
-    func waitForRead(paneID: String, identity: WorkspacePaneIdentity) async throws {
+    func waitForRead(
+        paneID: String,
+        identity: WorkspacePaneIdentity,
+        deadline: ContinuousClock.Instant? = nil
+    ) async throws {
         while let current = pending[paneID] {
             guard current.identity.isSamePane(as: identity) else { throw AgentModelError("The terminal changed. Reopen its model controls.") }
-            _ = await current.task.result
+            if let deadline {
+                let readTask = current.task
+                let completion = Task<Void, Never> {
+                    _ = await readTask.result
+                }
+                try await DeadlineWaiter.wait(completion, until: deadline) {
+                    AgentModelError("Model controls timed out waiting for a refresh to finish.")
+                }
+            } else {
+                _ = await current.task.result
+            }
             if pending[paneID]?.id == current.id {
                 pending[paneID] = nil
             }

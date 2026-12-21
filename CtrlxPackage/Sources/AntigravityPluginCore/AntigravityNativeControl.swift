@@ -71,14 +71,17 @@ public struct AntigravityConversationClient: Sendable {
 
 extension AntigravityConversationClient: DependencyKey {
     public static let liveValue = Self(rename: { endpoint, conversationID, title, timeout, beforeWrite in
+        guard timeout >= 0.5 else {
+            return .notSent(reason: "The session rename timed out before sending.", fallbackEligible: false)
+        }
         guard
             let updateURL = endpoint.url(method: "UpdateConversation"),
             let getURL = endpoint.url(method: "GetConversation") else {
             return .notSent(reason: "Invalid Antigravity loopback address.", fallbackEligible: true)
         }
-        let totalTimeout = max(2.0, timeout)
+        let totalTimeout = timeout
         let readbackTimeout = min(2.5, totalTimeout * 0.35)
-        let rpcTimeout = max(1.0, totalTimeout - readbackTimeout)
+        let rpcTimeout = max(0.5, totalTimeout - readbackTimeout)
 
         let body: Data
         do {
@@ -104,56 +107,142 @@ extension AntigravityConversationClient: DependencyKey {
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
-        let launched = OSAllocatedUnfairLock(initialState: false)
-        var task: URLSessionDataTask?
-        do {
-            try await MainActor.run {
-                try beforeWrite {
-                    launched.withLock { $0 = true }
-                }
-            }
-        } catch {
-            return .notSent(reason: error.localizedDescription, fallbackEligible: false)
-        }
+        return await executeRename(
+            request: request,
+            beforeWrite: beforeWrite,
+            makeTask: { request, completion in
+                let dataTask = session.dataTask(with: request, completionHandler: completion)
+                return PreparedHTTPWriteTask(
+                    resume: { dataTask.resume() },
+                    cancel: { dataTask.cancel() }
+                )
+            },
+            confirmReadback: {
+                await confirmTitle(
+                    session: session,
+                    getURL: getURL,
+                    endpoint: endpoint,
+                    conversationID: conversationID,
+                    expectedTitle: title,
+                    timeout: max(0.25, AgentControlLiveCheck.remainingSeconds(fallbackTimeout: readbackTimeout))
+                )
+            },
+            title: title
+        )
+    })
 
+    /// Prepared, suspended HTTP write handle whose `resume` is invoked
+    /// synchronously inside `beforeWrite` so authorization cannot be revoked
+    /// between passing the gate and starting network transmission.
+    public struct PreparedHTTPWriteTask: Sendable {
+        public let resume: @Sendable () -> Void
+        public let cancel: @Sendable () -> Void
+
+        public init(resume: @escaping @Sendable () -> Void, cancel: @escaping @Sendable () -> Void) {
+            self.resume = resume
+            self.cancel = cancel
+        }
+    }
+
+    public static func executeRename(
+        request: URLRequest,
+        beforeWrite: @escaping AgentControlBeforeWrite,
+        makeTask: @escaping @Sendable (URLRequest, @escaping @Sendable (Data?, URLResponse?, Error?) -> Void) -> PreparedHTTPWriteTask,
+        confirmReadback: @escaping @Sendable () async -> Bool,
+        title: String
+    ) async -> AgentControlWriteOutcome<String> {
+        let launched = OSAllocatedUnfairLock(initialState: false)
+        let deadlineTimer = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+        defer { deadlineTimer.withLock { $0?.cancel()
+            $0 = nil
+        } }
         do {
             let (_, response) = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
-                let dataTask = session.dataTask(with: request) { data, response, error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else if let data, let response {
-                        continuation.resume(returning: (data, response))
-                    } else {
-                        continuation.resume(throwing: URLError(.badServerResponse))
+                let gate = OSAllocatedUnfairLock<CheckedContinuation<(Data, URLResponse), Error>?>(initialState: continuation)
+                let resumeOnce: @Sendable (Result<(Data, URLResponse), Error>) -> Void = { result in
+                    deadlineTimer.withLock { $0?.cancel()
+                        $0 = nil
+                    }
+                    let pending = gate.withLock { current -> CheckedContinuation<(Data, URLResponse), Error>? in
+                        let taken = current
+                        current = nil
+                        return taken
+                    }
+                    guard let pending else { return }
+                    switch result {
+                    case let .success(value):
+                        pending.resume(returning: value)
+                    case let .failure(error):
+                        pending.resume(throwing: error)
                     }
                 }
-                task = dataTask
-                dataTask.resume()
+                let prepared = makeTask(request) { data, response, error in
+                    if let error {
+                        resumeOnce(.failure(error))
+                    } else if let data, let response {
+                        resumeOnce(.success((data, response)))
+                    } else {
+                        resumeOnce(.failure(URLError(.badServerResponse)))
+                    }
+                }
+                Task { @MainActor in
+                    do {
+                        try await AgentControlLiveCheck.verifyBeforeWrite?()
+                        let remaining = AgentControlLiveCheck.remainingSeconds(fallbackTimeout: request.timeoutInterval)
+                        if AgentControlLiveCheck.deadline != nil, remaining < 0.5 {
+                            throw AgentControlDeferredError("The session rename timed out before sending.")
+                        }
+                        try beforeWrite {
+                            prepared.resume()
+                            launched.withLock { $0 = true }
+                        }
+                        if AgentControlLiveCheck.deadline != nil {
+                            let rpcBudget = max(0.25, remaining - min(2.0, remaining * 0.35))
+                            let timer = Task {
+                                try? await Task.sleep(for: .seconds(rpcBudget))
+                                guard !Task.isCancelled else { return }
+                                prepared.cancel()
+                            }
+                            let shouldCancel = gate.withLock { $0 == nil }
+                            if shouldCancel {
+                                timer.cancel()
+                            } else {
+                                deadlineTimer.withLock { $0 = timer }
+                            }
+                        }
+                    } catch {
+                        if !launched.withLock({ $0 }) {
+                            prepared.cancel()
+                        }
+                        resumeOnce(.failure(error))
+                    }
+                }
             }
-            _ = task
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 if (400...499).contains(http.statusCode) {
                     return .rejected(reason: "Antigravity rejected the session rename (HTTP \(http.statusCode)).")
                 }
-                if await confirmTitle(session: session, getURL: getURL, endpoint: endpoint, conversationID: conversationID, expectedTitle: title, timeout: readbackTimeout) {
+                if await confirmReadback() {
                     return .applied(title)
                 }
                 return .uncertain(reason: "Antigravity returned HTTP \(http.statusCode) while renaming the session.")
             }
-            if await confirmTitle(session: session, getURL: getURL, endpoint: endpoint, conversationID: conversationID, expectedTitle: title, timeout: readbackTimeout) {
+            if await confirmReadback() {
                 return .applied(title)
             }
             return .uncertain(reason: "Antigravity did not confirm the updated conversation title.")
+        } catch let deferred as AgentControlDeferredError where !launched.withLock({ $0 }) {
+            return .deferred(reason: deferred.message, canRetry: true)
         } catch {
             if launched.withLock({ $0 }) {
-                if await confirmTitle(session: session, getURL: getURL, endpoint: endpoint, conversationID: conversationID, expectedTitle: title, timeout: readbackTimeout) {
+                if await confirmReadback() {
                     return .applied(title)
                 }
                 return .uncertain(reason: "Antigravity did not confirm the session rename before timing out.")
             }
             return .notSent(reason: error.localizedDescription, fallbackEligible: false)
         }
-    })
+    }
 
     public static let testValue = Self(rename: { _, _, _, _, _ in
         .unsupported(reason: "Antigravity ConversationService client is not configured.")
@@ -196,15 +285,24 @@ public extension AntigravityPluginCore {
         guard case let .verified(conversationID) = context.identityState, UUID(uuidString: conversationID) != nil else {
             return .notSent(reason: "The active Antigravity conversation could not be verified.", fallbackEligible: false)
         }
-        guard let registered = lsEndpointsByPane[context.paneID], registered.conversationID == conversationID else {
-            return .notSent(reason: "Antigravity ConversationService endpoint is unavailable for this pane.", fallbackEligible: true)
+        guard
+            let endpoint = resolvedLSEndpoint(
+                paneID: context.paneID,
+                processID: context.processID,
+                runtimeID: context.runtimeID,
+                conversationID: conversationID
+            ) else {
+            return .notSent(reason: "Antigravity ConversationService endpoint is unavailable for this process instance.", fallbackEligible: true)
         }
         let timeoutSeconds: TimeInterval = {
             guard let duration = context.timeout else { return 7.0 }
             let components = duration.components
-            return max(2.0, Double(components.seconds) + Double(components.attoseconds) / 1E18)
+            return max(0, Double(components.seconds) + Double(components.attoseconds) / 1E18)
         }()
+        guard timeoutSeconds >= 0.5 else {
+            return .notSent(reason: "The session rename timed out before sending.", fallbackEligible: false)
+        }
         @Dependency(AntigravityConversationClient.self) var client
-        return await client.rename(registered.endpoint, conversationID, title, timeoutSeconds, beforeWrite)
+        return await client.rename(endpoint, conversationID, title, timeoutSeconds, beforeWrite)
     }
 }

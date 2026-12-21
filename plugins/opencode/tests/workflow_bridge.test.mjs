@@ -152,4 +152,71 @@ test("synthetic compaction input stays in its original logical user turn", async
   await f.hooks.dispose()
   assert.equal(f.results()[0].payload.properties.nativeTurnID, "msg_one")
   assert.equal(f.results()[0].payload.properties.text, "Final after compaction")
+  assert.equal(f.frames[0].context.CTRLX_SESSION_SELECTION, "1")
+})
+
+test("state snapshot publication failure revokes stale root snapshot and recovers on next activity", async () => {
+  const rawSource = await fs.readFile(source, "utf8")
+  const bridge = rawSource
+    .slice(rawSource.indexOf("const RAW_SOCK"), rawSource.indexOf("export default CtrlXMonitor"))
+    .replace("export const CtrlXMonitor", "const CtrlXMonitor")
+  let serve
+  const mockNet = { createServer(cb) { serve = cb; return { listen() {}, on() {}, close() {} } } }
+  let failWrites = false
+  const files = new Map()
+  const mockFs = {
+    writeFileSync(p, val) {
+      if (failWrites) throw new Error("ENOSPC")
+      files.set(p, val)
+    },
+    chmodSync() {},
+    renameSync(a, b) { files.set(b, files.get(a)); files.delete(a) },
+    unlinkSync(p) { files.delete(p) },
+    mkdirSync() {},
+    lstatSync() { return { isDirectory: () => true, isFile: () => true, isSocket: () => false, uid: 1000, mode: 0o700 } },
+  }
+  const { randomUUID } = await import("node:crypto")
+  const os = await import("node:os")
+  const events = []
+  const monitor = Function(
+    "net", "fs", "os", "path", "randomUUID", "process", "events",
+    bridge + "\n enqueue = async event => { events.push(event) }; return CtrlXMonitor;"
+  )(mockNet, mockFs, os, path, randomUUID, { pid: 100, getuid: () => 1000, env: { TMUX_PANE: "%1" } }, events)
+  const hooks = await monitor({
+    client: { session: { get: async ({ path: { id } }) => ({ data: { id, title: "" } }), update: async () => ({}) } },
+    directory: "/example",
+  })
+  const queryActive = () => new Promise(resolve => {
+    serve({
+      on(ev, cb) { if (ev === "data") cb(Buffer.from(JSON.stringify({ action: "active" }) + "\n")) },
+      end(data) { resolve(JSON.parse(data)) },
+      setTimeout() {},
+    })
+  })
+
+  await hooks.event({ event: { type: "session.status", properties: { sessionID: "ses_A", status: { type: "busy" } } } })
+  const before = JSON.parse([...files.values()][0])
+  assert.equal(before.sessionID, "ses_A")
+  assert.equal((await queryActive()).stateFilePublished, true)
+
+  // Disk write fails while switching to B -> stale ses_A file MUST be revoked (never left on disk).
+  failWrites = true
+  await hooks.event({ event: { type: "session.created", properties: { info: { id: "ses_B" } } } })
+  assert.equal(files.size, 0)
+  const failedQuery = await queryActive()
+  assert.equal(failedQuery.sessionID, "ses_B")
+  assert.equal(failedQuery.stateFilePublished, false)
+  assert.equal(files.size, 0)
+
+  // Disk recovers -> subsequent busy on B republishes ses_B snapshot cleanly.
+  failWrites = false
+  await hooks.event({ event: { type: "session.status", properties: { sessionID: "ses_B", status: { type: "busy" } } } })
+  assert.equal(files.size, 1)
+  const recovered = JSON.parse([...files.values()][0])
+  assert.equal(recovered.sessionID, "ses_B")
+  assert.equal(recovered.epoch, failedQuery.epoch)
+  assert.equal((await queryActive()).stateFilePublished, true)
+
+  await hooks.dispose()
+  assert.equal(files.size, 0)
 })

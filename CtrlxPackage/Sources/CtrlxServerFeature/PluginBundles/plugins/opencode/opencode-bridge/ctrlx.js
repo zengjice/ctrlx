@@ -28,7 +28,7 @@ import { randomUUID } from "node:crypto"
 const RAW_SOCK = "__CTRLX_INGRESS_SOCK__"
 const RAW_ID = "__CTRLX_PLUGIN_ID__"
 const RAW_OTLP = "__CTRLX_OTLP_ENDPOINT__"
-const BRIDGE_VERSION = "0.3.0"
+const BRIDGE_VERSION = "0.3.1"
 const RAW_WORKFLOW_DIR = "__CTRLX_OPENCODE_WORKFLOW_DIR__"
 const RAW_SKILLS_DIR = "__CTRLX_OPENCODE_SKILLS_DIR__"
 const WORKFLOW_DIR = RAW_WORKFLOW_DIR.startsWith("__CTRLX")
@@ -69,6 +69,7 @@ const FORWARD = new Set([
   // busy/idle churn and only notify when the MAIN session finishes (issue #670).
   "session.created",
   "session.updated",
+  "session.deleted",
   "session.status",
   "session.idle",
   "session.error",
@@ -451,7 +452,78 @@ function workflowBridge(client, context) {
   }
 }
 
-function startControlServer(client, context) {
+function createRootSessionTracker() {
+  let activeID = null
+  let state = "unknown" // "unknown" | "switching" | "verified"
+  let epoch = 0
+  let onChange = null
+  const retired = new Set()
+  const isValidID = (id) => typeof id === "string" && /^ses_[A-Za-z0-9]+$/.test(id)
+  const notify = () => {
+    if (typeof onChange === "function") {
+      try { onChange({ activeID, state, epoch }) } catch {}
+    }
+  }
+  return {
+    setListener(fn) {
+      onChange = fn
+      notify()
+    },
+    noteChild(id) {
+      if (!id) return
+      CHILD_IDS.add(id)
+      if (activeID === id) {
+        activeID = null
+        state = "unknown"
+        epoch++
+        notify()
+      }
+    },
+    activate(id, options = {}) {
+      if (!isValidID(id) || CHILD_IDS.has(id)) return
+      const explicit = !!options.explicit
+      if (explicit) {
+        retired.delete(id)
+      } else if (retired.has(id)) {
+        // Background progress/retry from a previously retired root must NOT
+        // reclaim control after a newer root was created or explicitly selected.
+        return
+      }
+      if (activeID === id && state === "verified") {
+        // Still notify so a control server that failed a previous disk publish
+        // can retry writing the current snapshot once the filesystem recovers.
+        notify()
+        return
+      }
+      if (activeID && activeID !== id) retired.add(activeID)
+      activeID = id
+      state = "verified"
+      epoch++
+      notify()
+    },
+    clearIfCurrent(id) {
+      if (id && activeID === id) {
+        retired.add(id)
+        activeID = null
+        state = "switching"
+        epoch++
+        notify()
+      }
+    },
+    invalidate() {
+      if (activeID) retired.add(activeID)
+      activeID = null
+      state = "switching"
+      epoch++
+      notify()
+    },
+    snapshot() {
+      return { activeID, state, epoch }
+    },
+  }
+}
+
+function startControlServer(client, context, sessionTracker) {
   if (!context.TMUX_PANE || typeof process.getuid !== "function") return undefined
   if (!client?.session || typeof client.session.get !== "function" || typeof client.session.update !== "function") {
     return undefined
@@ -459,6 +531,44 @@ function startControlServer(client, context) {
   const uid = process.getuid()
   const ctlDir = path.join("/tmp", `ctrlx-agent-ctl-${uid}`)
   const sockPath = path.join(ctlDir, `opencode-${process.pid}.sock`)
+  const statePath = path.join(ctlDir, `opencode-${process.pid}.state.json`)
+  let publishedEpoch = -1
+  const unlinkStateFile = () => {
+    try {
+      const existingState = fs.lstatSync(statePath)
+      const isSafeFile =
+        typeof existingState.isFile === "function"
+          ? existingState.isFile()
+          : !existingState.isSocket?.()
+      if (existingState.uid === uid && isSafeFile) fs.unlinkSync(statePath)
+    } catch {}
+  }
+  const writeStateFile = (snap) => {
+    const targetEpoch = snap?.epoch ?? 0
+    if (publishedEpoch === targetEpoch) return true
+    const tmpPath = `${statePath}.tmp.${randomUUID()}`
+    try {
+      const payload = JSON.stringify({
+        pid: process.pid,
+        runID: context.OPENCODE_RUN_ID || "",
+        state: snap?.state || "unknown",
+        sessionID: snap?.activeID || null,
+        epoch: targetEpoch,
+      })
+      fs.writeFileSync(tmpPath, payload, { mode: 0o600 })
+      try { fs.chmodSync(tmpPath, 0o600) } catch {}
+      fs.renameSync(tmpPath, statePath)
+      publishedEpoch = targetEpoch
+      return true
+    } catch {
+      try { fs.unlinkSync(tmpPath) } catch {}
+      // Never leave an earlier verified session snapshot on disk after a failed
+      // transition: revoke the stale file so Host fails closed until republished.
+      unlinkStateFile()
+      publishedEpoch = -1
+      return false
+    }
+  }
   try {
     fs.mkdirSync(ctlDir, { recursive: true, mode: 0o700 })
     const dirStat = fs.lstatSync(ctlDir)
@@ -467,9 +577,11 @@ function startControlServer(client, context) {
       const existing = fs.lstatSync(sockPath)
       if (existing.uid === uid && existing.isSocket()) fs.unlinkSync(sockPath)
     } catch {}
+    unlinkStateFile()
   } catch {
     return undefined
   }
+  sessionTracker?.setListener(writeStateFile)
 
   const unwrap = (res) => (res && typeof res === "object" && "data" in res ? res.data : res)
   const validTitle = (title) =>
@@ -483,6 +595,16 @@ function startControlServer(client, context) {
     if (!req || typeof req !== "object") {
       return { state: "rejected", issue: "Invalid control request." }
     }
+    if (req.action === "active") {
+      const snap = sessionTracker ? sessionTracker.snapshot() : { activeID: null, state: "unknown", epoch: 0 }
+      const stateFilePublished = writeStateFile(snap)
+      return {
+        state: snap.state,
+        sessionID: snap.activeID || undefined,
+        epoch: snap.epoch,
+        stateFilePublished,
+      }
+    }
     const sid = req.sessionID
     if (typeof sid !== "string" || !/^ses_[A-Za-z0-9]+$/.test(sid)) {
       return { state: "notSent", fallbackEligible: false, issue: "Invalid OpenCode session ID." }
@@ -490,6 +612,7 @@ function startControlServer(client, context) {
     if (req.action === "get") {
       const info = unwrap(await client.session.get({ path: { id: sid } }))
       if (!info || info.id !== sid || info.parentID) {
+        if (info?.parentID) sessionTracker?.noteChild(sid)
         return { state: "notSent", fallbackEligible: false, issue: "OpenCode session not found." }
       }
       return { state: "ok", sessionID: info.id, title: info.title || "" }
@@ -498,9 +621,18 @@ function startControlServer(client, context) {
       if (!validTitle(req.title)) {
         return { state: "rejected", issue: "Invalid conversation title." }
       }
+      const snapBefore = sessionTracker ? sessionTracker.snapshot() : { activeID: null, state: "unknown", epoch: 0 }
+      if (snapBefore.state !== "verified" || snapBefore.activeID !== sid || CHILD_IDS.has(sid)) {
+        return { state: "notSent", fallbackEligible: false, issue: "The active OpenCode session changed or could not be verified." }
+      }
       const before = unwrap(await client.session.get({ path: { id: sid } }))
       if (!before || before.id !== sid || before.parentID) {
+        if (before?.parentID) sessionTracker?.noteChild(sid)
         return { state: "notSent", fallbackEligible: false, issue: "The active OpenCode session could not be verified." }
+      }
+      const snapAfter = sessionTracker ? sessionTracker.snapshot() : { activeID: null, state: "unknown", epoch: 0 }
+      if (snapAfter.state !== "verified" || snapAfter.activeID !== sid || snapAfter.epoch !== snapBefore.epoch || CHILD_IDS.has(sid)) {
+        return { state: "notSent", fallbackEligible: false, issue: "The active OpenCode session changed before renaming." }
       }
       await client.session.update({ path: { id: sid }, body: { title: req.title } })
       const after = unwrap(await client.session.get({ path: { id: sid } }))
@@ -562,6 +694,7 @@ function startControlServer(client, context) {
     close: () => {
       try { server.close() } catch {}
       try { fs.unlinkSync(sockPath) } catch {}
+      try { fs.unlinkSync(statePath) } catch {}
     },
   }
 }
@@ -574,7 +707,11 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
   const serverURLString = serverUrl ? String(serverUrl.origin || serverUrl) : ""
   const projectDir = directory || worktree || project?.worktree || ""
 
-  const context = { TMUX_PANE: tmuxPane, OPENCODE_RUN_ID: randomUUID() }
+  const context = {
+    TMUX_PANE: tmuxPane,
+    OPENCODE_RUN_ID: randomUUID(),
+    CTRLX_SESSION_SELECTION: "1",
+  }
   if (WORKFLOW_DIR && path.isAbsolute(WORKFLOW_DIR)) {
     context.CTRLX_INGRESS_ACK = "1"
     context.CTRLX_WORKFLOW_VERSION = "1"
@@ -582,7 +719,8 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
   if (serverURLString) context.OPENCODE_SERVER_URL = serverURLString
   if (projectDir) context.OPENCODE_PROJECT_DIR = projectDir
   const workflow = workflowBridge(client, context)
-  const controlServer = startControlServer(client, context)
+  const rootTracker = createRootSessionTracker()
+  const controlServer = startControlServer(client, context, rootTracker)
 
   debug(`bridge loaded sock=${SOCKET_PATH} id=${PLUGIN_ID} pane=${tmuxPane} server=${serverURLString}`)
 
@@ -607,7 +745,13 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
       config.skills.paths ??= []
       if (!config.skills.paths.includes(RAW_SKILLS_DIR)) config.skills.paths.push(RAW_SKILLS_DIR)
     },
-    "chat.message": async (input, output) => { await workflow?.message(input, output) },
+    "chat.message": async (input, output) => {
+      if (input?.sessionID && !CHILD_IDS.has(input.sessionID)) {
+        rootTracker.activate(input.sessionID, { explicit: true })
+        enqueue({ type: "ctrlx.session.selected", properties: { sessionID: input.sessionID } }, context)
+      }
+      await workflow?.message(input, output)
+    },
     "tool.execute.before": async input => { workflow?.activity(input, ASSISTANTS.get(input.sessionID)?.parentID) },
     event: async ({ event }) => {
       if (!event || typeof event.type !== "string") return
@@ -621,20 +765,51 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
         emitTelemetry((event.properties || {}).info, context)
         return
       }
+      const props = event.properties || {}
+      const sid = props.sessionID
+      if (event.type === "session.deleted") {
+        rootTracker.clearIfCurrent(props.info?.id || sid)
+      }
       if (!FORWARD.has(event.type)) return
 
       // Turn-summary bookkeeping (see fetchIdleSummary). The fetch is KICKED OFF
       // here — capturing the messages as they stand at idle time — but its result
       // is awaited inside the send chain so frame order is preserved.
-      const props = event.properties || {}
-      const sid = props.sessionID
       let summaryPromise
-      if (event.type === "session.created" || event.type === "session.updated") {
-        if (props.info && props.info.id && props.info.parentID) CHILD_IDS.add(props.info.id)
+      if (event.type === "session.created") {
+        if (props.info && props.info.id) {
+          if (props.info.parentID) rootTracker.noteChild(props.info.id)
+          else rootTracker.activate(props.info.id, { explicit: true })
+        }
+      } else if (event.type === "session.updated") {
+        if (props.info && props.info.id && props.info.parentID) rootTracker.noteChild(props.info.id)
+      } else if (event.type === "session.deleted") {
+        // Already invalidated `rootTracker` above before the `FORWARD` check;
+        // still forwarded so Host clears its active control target immediately.
       } else if (event.type === "session.status") {
         const status = (props.status || {}).type
-        if (sid && (status === "busy" || status === "retry")) BUSY_IDS.add(sid)
-        else if (status === "idle") summaryPromise = maybeFetchSummary(sid)
+        if (sid && status === "busy") {
+          BUSY_IDS.add(sid)
+          rootTracker.activate(sid, { explicit: false })
+        } else if (sid && status === "retry") {
+          BUSY_IDS.add(sid)
+          // Retry reports ongoing background turn progress; never let it
+          // switch away from another already-verified root or un-retire an old root.
+          if (rootTracker.snapshot().state !== "verified") {
+            rootTracker.activate(sid, { explicit: false })
+          }
+        } else if (status === "idle") {
+          summaryPromise = maybeFetchSummary(sid)
+        }
+      } else if (
+        event.type === "permission.asked" ||
+        event.type === "permission.updated" ||
+        event.type === "permission.v2.asked" ||
+        event.type === "question.asked" ||
+        event.type === "question.v2.asked"
+      ) {
+        const eventSid = sid || props.session_id || (props.permission || {}).sessionID
+        if (eventSid) rootTracker.activate(eventSid, { explicit: false })
       } else if (event.type === "session.idle") {
         summaryPromise = maybeFetchSummary(sid)
       } else if (event.type === "session.error" && sid) {
@@ -658,6 +833,7 @@ export const CtrlXMonitor = async ({ client, serverUrl, directory, worktree, pro
     dispose: async () => {
       debug("dispose → lifecycle.stopped")
       try {
+        rootTracker.invalidate()
         controlServer?.close()
         await workflow?.flush()
         await enqueue(LIFECYCLE_STOPPED, context)

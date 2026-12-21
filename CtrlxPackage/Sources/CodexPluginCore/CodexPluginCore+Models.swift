@@ -241,7 +241,7 @@ extension CodexPluginCore: AgentModelProviding {
         guard let duration else { return defaultSeconds }
         let components = duration.components
         let seconds = Double(components.seconds) + Double(components.attoseconds) / 1E18
-        return max(1.0, seconds)
+        return max(0, seconds)
     }
 }
 

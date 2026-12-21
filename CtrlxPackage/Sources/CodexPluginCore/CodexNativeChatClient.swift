@@ -231,6 +231,10 @@ extension CodexNativeChatClient: DependencyKey {
             return .notSent(reason: "The native Chat launcher is unavailable.", fallbackEligible: true)
         }
         @Dependency(ProcessRunner.self) var processes
+        let initialRemaining = AgentControlLiveCheck.remainingSeconds(fallbackTimeout: timeout)
+        guard initialRemaining >= 0.5 else {
+            return .deferred(reason: "The session rename timed out before sending.", canRetry: true)
+        }
         let launched = OSAllocatedUnfairLock(initialState: false)
         let wrappedBeforeWrite: AgentControlBeforeWrite = { launch in
             try beforeWrite {
@@ -238,16 +242,28 @@ extension CodexNativeChatClient: DependencyKey {
                 launched.withLock { $0 = true }
             }
         }
-        let processTimeout = max(2.0, timeout)
+        let baseArgs = ["-I", launcher, "rename", String(processID), runtimeID, conversationID, titleFile.path]
+        let initialHelperTimeout = max(0.25, initialRemaining - 0.25)
         let result: ProcessResult
         do {
-            result = try await processes.runWithLaunch(
+            result = try await processes.runWithPreparedLaunch(
                 "/usr/bin/python3",
-                ["-I", launcher, "rename", String(processID), runtimeID, conversationID, titleFile.path, String(format: "%.2f", processTimeout)],
+                baseArgs + [String(format: "%.2f", initialHelperTimeout)],
                 nil,
-                processTimeout + 1.0,
+                initialRemaining,
+                {
+                    try await AgentControlLiveCheck.verifyBeforeWrite?()
+                    let remaining = AgentControlLiveCheck.remainingSeconds(fallbackTimeout: timeout)
+                    guard remaining >= 0.5 else {
+                        throw AgentControlDeferredError("The session rename timed out before sending.")
+                    }
+                    let helperTimeout = max(0.25, remaining - 0.25)
+                    return (baseArgs + [String(format: "%.2f", helperTimeout)], remaining)
+                },
                 wrappedBeforeWrite
             )
+        } catch let deferred as AgentControlDeferredError where !launched.withLock({ $0 }) {
+            return .deferred(reason: deferred.message, canRetry: true)
         } catch {
             if launched.withLock({ $0 }) {
                 return .uncertain(reason: "Codex did not confirm the session rename before timing out. Check the session title before retrying.")
@@ -281,43 +297,62 @@ extension CodexNativeChatClient: DependencyKey {
         }
     }, readModels: { processID, runtimeID, conversationID, timeout in
         guard let launcher = CodexNativeChatLaunch.launcherPath else { return nil }
+        guard timeout >= 0.5 else {
+            throw AgentModelError("Model controls timed out before reading native state.")
+        }
         @Dependency(ProcessRunner.self) var processes
-        let processTimeout = max(2.0, timeout)
+        let processTimeout = timeout
         let result = try await processes.runBoundedCancellable(
             "/usr/bin/python3",
             ["-I", launcher, "models", String(processID), runtimeID, conversationID, String(format: "%.2f", processTimeout)],
             nil,
-            processTimeout + 1.0,
+            processTimeout + 0.5,
             2 * 1_024 * 1_024
         )
         guard
             result.isSuccess, !result.outputTruncated,
             let payload = try? JSONDecoder().decode(CodexNativeModelsPayload.self, from: result.stdout) else {
-            return nil
+            throw AgentModelError("Codex native model inspection failed. Refresh before trying again.")
         }
-        guard payload.state == "ok", let models = payload.models, !models.isEmpty, let verifiedID = payload.conversationID, verifiedID == conversationID else {
+        switch payload.state {
+        case "unsupported":
             return nil
-        }
-        let options = models.map {
-            AgentModelOption(
-                id: $0.id,
-                name: $0.name,
-                efforts: $0.efforts,
-                defaultEffort: $0.defaultEffort,
-                contextWindowTokens: $0.contextWindowTokens
+        case "ok":
+            guard let models = payload.models, !models.isEmpty else {
+                return nil
+            }
+            guard let verifiedID = payload.conversationID, verifiedID == conversationID else {
+                throw AgentModelError("The active conversation changed. Reopen its model controls.")
+            }
+            let options = models.map {
+                AgentModelOption(
+                    id: $0.id,
+                    name: $0.name,
+                    efforts: $0.efforts,
+                    defaultEffort: $0.defaultEffort,
+                    contextWindowTokens: $0.contextWindowTokens
+                )
+            }
+            return AgentNativeModelState(
+                models: options,
+                selection: payload.selection,
+                conversationID: verifiedID,
+                allowsSwitchWhileWorking: payload.allowsSwitchWhileWorking == true
             )
+        case "notSent":
+            throw AgentModelError(payload.issue ?? "The active Codex conversation is no longer loaded. Refresh model controls before trying again.")
+        default:
+            throw AgentModelError(payload.issue ?? "Codex native model inspection failed. Refresh before trying again.")
         }
-        return AgentNativeModelState(
-            models: options,
-            selection: payload.selection,
-            conversationID: verifiedID,
-            allowsSwitchWhileWorking: payload.allowsSwitchWhileWorking == true
-        )
     }, setModel: { processID, runtimeID, conversationID, payloadFile, timeout, beforeWrite in
         guard let launcher = CodexNativeChatLaunch.launcherPath else {
             return .notSent(reason: "The native Chat launcher is unavailable.", fallbackEligible: true)
         }
         @Dependency(ProcessRunner.self) var processes
+        let initialRemaining = AgentControlLiveCheck.remainingSeconds(fallbackTimeout: timeout)
+        guard initialRemaining >= 0.5 else {
+            return .deferred(reason: "Model switch timed out before sending.", canRetry: true)
+        }
         let launched = OSAllocatedUnfairLock(initialState: false)
         let wrappedBeforeWrite: AgentControlBeforeWrite = { launch in
             try beforeWrite {
@@ -325,16 +360,27 @@ extension CodexNativeChatClient: DependencyKey {
                 launched.withLock { $0 = true }
             }
         }
-        let processTimeout = max(2.0, timeout)
+        let baseArgs = ["-I", launcher, "set-model", String(processID), runtimeID, conversationID, payloadFile.path]
+        let initialHelperTimeout = max(0.25, initialRemaining - 0.25)
         let result: ProcessResult
         do {
-            result = try await processes.runWithLaunch(
+            result = try await processes.runWithPreparedLaunch(
                 "/usr/bin/python3",
-                ["-I", launcher, "set-model", String(processID), runtimeID, conversationID, payloadFile.path, String(format: "%.2f", processTimeout)],
+                baseArgs + [String(format: "%.2f", initialHelperTimeout)],
                 nil,
-                processTimeout + 1.0,
+                initialRemaining,
+                {
+                    let remaining = AgentControlLiveCheck.remainingSeconds(fallbackTimeout: timeout)
+                    guard remaining >= 0.5 else {
+                        throw AgentControlDeferredError("Model switch timed out before sending.")
+                    }
+                    let helperTimeout = max(0.25, remaining - 0.25)
+                    return (baseArgs + [String(format: "%.2f", helperTimeout)], remaining)
+                },
                 wrappedBeforeWrite
             )
+        } catch let deferred as AgentControlDeferredError where !launched.withLock({ $0 }) {
+            return .deferred(reason: deferred.message, canRetry: true)
         } catch {
             if launched.withLock({ $0 }) {
                 return .uncertain(reason: "Codex did not confirm the model change before timing out. Refresh model controls before retrying.")

@@ -212,6 +212,8 @@ struct AgentSessionControlPlaneTests {
             $0[SecretsService.self] = .inMemory()
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime" }
+            $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in "thr-B" }
+            $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in "thr-B" }
             $0[CodexNativeChatClient.self].binding = { _, _ in nativeAvailable ? binding : nil }
             $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeAvailable ? binding : nil }
             $0[CodexNativeChatClient.self].readModels = { _, _, convID, _ in
@@ -878,6 +880,8 @@ struct AgentSessionControlPlaneTests {
             $0[LoginItemService.self] = .previewValue
             $0[SimulatorSystemClient.self] = SimulatorSystemClient()
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime" }
+            $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in "thr-A" }
+            $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in "thr-A" }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in .init(executable: "/codex", arguments: [], version: "codex-cli 0.175.0") }
             $0[ProcessRunner.self].run = { executable, args, _, _ in
                 if executable == "/bin/ps" {
@@ -1012,14 +1016,25 @@ struct AgentSessionControlPlaneTests {
             ],
             payload: payload
         )
-        _ = await agyCore.handleIngress(frame)
+        let agyPeer = try #require(PluginIngressPeer.capture(peerPID: 124, userID: 501) { pid in
+            if pid == 124 {
+                return .init(processID: 124, parentProcessID: 123, userID: 501, startSeconds: 1_000, startMicroseconds: 2)
+            }
+            if pid == 123 {
+                return .init(processID: 123, parentProcessID: 1, userID: 501, startSeconds: 1_000, startMicroseconds: 1)
+            }
+            return nil
+        })
+        _ = await PluginIngressPeer.$current.withValue(agyPeer) {
+            await agyCore.handleIngress(frame)
+        }
         let forwarded = await sidecar.seenFrames.first
         #expect(forwarded?.context["CTRLX_AGY_LS_ADDRESS"] == nil)
         #expect(forwarded?.context["CTRLX_AGY_CSRF_TOKEN"] == nil)
 
         let agyContext = AgentSessionControlContext(
             paneID: "%1", workspacePane: workspace, pluginID: "antigravity",
-            processID: "123", runtimeID: "r1", identityState: .verified(convID), workingDirectory: "/repo"
+            processID: "123", runtimeID: "501:123:1000:1", identityState: .verified(convID), workingDirectory: "/repo"
         )
         await withDependencies {
             $0[AntigravityConversationClient.self].rename = { endpoint, id, title, _, beforeWrite in

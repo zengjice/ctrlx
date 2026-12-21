@@ -175,6 +175,7 @@
         @ObservationIgnored let agentConfigWriteLock = AgentPaneConfigWriteLock()
         @ObservationIgnored var windowRenameRevisions: [UUID: UInt64] = [:]
         @ObservationIgnored var windowRenameTitles: [UUID: String] = [:]
+        @ObservationIgnored var openCodeControlRuntimeByPane: [String: String] = [:]
         @ObservationIgnored var terminalInteractionProbeTasks: [TerminalInteractionProbeKey: Task<Void, Never>] = [:]
         @ObservationIgnored var pendingTerminalInteractionProbes: Set<TerminalInteractionProbeKey> = []
         @ObservationIgnored let agentModelReads = AgentModelReadRequests()
@@ -1214,6 +1215,14 @@
                     Task {
                         let sink = await self?.pluginLogSinks["antigravity"]
                         await sink?.append(line)
+                    }
+                },
+                onControlIdentityUpdated: { [weak self] in
+                    await MainActor.run {
+                        guard let self else { return }
+                        if self.windowManager.refreshAgentControlTargets() {
+                            Task { await self.connectedViewerManager?.pushSessionStateToAll() }
+                        }
                     }
                 }
             )

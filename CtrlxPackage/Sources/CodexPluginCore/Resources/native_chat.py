@@ -410,11 +410,12 @@ def _load_binding_for_control(pid, runtime):
 
 def rename_thread(request):
     attempted = False
+    mutated = False
     connection = None
     saved = None
-    total_timeout = max(2.0, float(request.get("timeout", 7.0)))
+    total_timeout = max(0.5, float(request.get("timeout", 7.0)))
     readback_timeout = min(2.5, total_timeout * 0.35)
-    rpc_timeout = max(1.0, total_timeout - readback_timeout)
+    rpc_timeout = max(0.5, total_timeout - readback_timeout)
     pid, runtime = request["processID"], request["runtimeID"]
     conversation_id = request["conversationID"]
     title = request["title"]
@@ -439,12 +440,21 @@ def rename_thread(request):
             return {"state": "notSent", "fallbackEligible": False, "issue": "The active Codex conversation changed before renaming."}
         attempted = True
         connection.request(3, "thread/name/set", {"threadId": conversation_id, "name": title}, timeout=rpc_timeout)
+        mutated = True
         thread = connection.request(4, "thread/read", {"threadId": conversation_id, "includeTurns": False}, timeout=readback_timeout).get("thread", {})
         if thread.get("id") == conversation_id and thread.get("name") == title:
             return {"state": "applied", "title": title}
         return {"state": "uncertain", "issue": "Codex did not confirm the updated conversation title."}
     except Rejected as error:
-        return {"state": "rejected", "issue": str(error)}
+        if not mutated:
+            return {"state": "rejected", "issue": str(error)}
+        # The mutating RPC already succeeded; a rejected readback must NEVER
+        # be misreported as a rejected write or downgraded/replayed.
+        if saved is not None:
+            thread = _read_thread_once(saved, conversation_id, timeout=readback_timeout)
+            if isinstance(thread, dict) and thread.get("id") == conversation_id and thread.get("name") == title:
+                return {"state": "applied", "title": title}
+        return {"state": "uncertain", "issue": str(error)}
     except Exception as error:
         if attempted and saved is not None:
             # Post-send timeout/disconnect: read-only verification only, never resend.
@@ -492,24 +502,26 @@ def _parse_native_models(items):
 
 def list_models(request):
     connection = None
-    total_timeout = max(2.0, float(request.get("timeout", 10.0)))
+    total_timeout = max(0.5, float(request.get("timeout", 10.0)))
     rpc_timeout = min(6.0, total_timeout * 0.65)
-    readback_timeout = max(1.0, total_timeout - rpc_timeout)
+    readback_timeout = max(0.5, total_timeout - rpc_timeout)
     pid, runtime = request["processID"], request["runtimeID"]
     conversation_id = request["conversationID"]
     try:
-        saved, issue, _ = _load_binding_for_control(pid, runtime)
+        saved, issue, fallback = _load_binding_for_control(pid, runtime)
         if saved is None:
-            return {"state": "unsupported", "issue": issue}
+            if fallback:
+                return {"state": "unsupported", "issue": issue}
+            return {"state": "notSent", "fallbackEligible": False, "issue": issue}
         caps = saved.get("controlCapabilities") or {}
         if not (caps.get("modelList") and caps.get("threadReadSettings")):
             return {"state": "unsupported", "issue": "This Codex CLI does not advertise native model inspection."}
         if not _binding_matches_conversation(saved, conversation_id):
-            return {"state": "notSent", "issue": "The active Codex conversation changed."}
+            return {"state": "notSent", "fallbackEligible": False, "issue": "The active Codex conversation changed."}
         connection = _open_control_connection(saved, timeout=rpc_timeout)
         loaded = connection.request(2, "thread/loaded/list", {}, timeout=rpc_timeout)
         if conversation_id not in loaded.get("data", []):
-            return {"state": "notSent", "issue": "The conversation is no longer loaded in this Codex instance."}
+            return {"state": "notSent", "fallbackEligible": False, "issue": "The conversation is no longer loaded in this Codex instance."}
         raw_models = []
         cursor = None
         request_id = 3
@@ -554,11 +566,12 @@ def list_models(request):
 
 def set_model(request):
     attempted = False
+    mutated = False
     connection = None
     saved = None
-    total_timeout = max(2.0, float(request.get("timeout", 10.0)))
+    total_timeout = max(0.5, float(request.get("timeout", 10.0)))
     readback_timeout = min(3.0, total_timeout * 0.35)
-    rpc_timeout = max(1.0, total_timeout - readback_timeout)
+    rpc_timeout = max(0.5, total_timeout - readback_timeout)
     pid, runtime = request["processID"], request["runtimeID"]
     conversation_id = request["conversationID"]
     target_model = request.get("model")
@@ -598,12 +611,21 @@ def set_model(request):
             params["effort"] = target_effort
         attempted = True
         connection.request(4, "thread/settings/update", params, timeout=rpc_timeout)
+        mutated = True
         after = connection.request(5, "thread/read", {"threadId": conversation_id, "includeTurns": False}, timeout=readback_timeout).get("thread", {})
         if after.get("id") == conversation_id and after.get("model") == target_model and (not target_effort or after.get("reasoningEffort") == target_effort):
             return {"state": "applied", "selection": {"model": after.get("model"), "effort": after.get("reasoningEffort")}}
         return {"state": "uncertain", "issue": "Codex did not confirm the updated model settings."}
     except Rejected as error:
-        return {"state": "rejected", "issue": str(error)}
+        if not mutated:
+            return {"state": "rejected", "issue": str(error)}
+        # The mutating RPC already succeeded; a rejected readback must NEVER
+        # be misreported as a rejected write or downgraded/replayed.
+        if saved is not None:
+            after = _read_thread_once(saved, conversation_id, timeout=readback_timeout)
+            if isinstance(after, dict) and after.get("id") == conversation_id and after.get("model") == target_model and (not target_effort or after.get("reasoningEffort") == target_effort):
+                return {"state": "applied", "selection": {"model": after.get("model"), "effort": after.get("reasoningEffort")}}
+        return {"state": "uncertain", "issue": str(error)}
     except Exception as error:
         if attempted and saved is not None:
             # Post-send timeout/disconnect: read-only verification only, never resend or downgrade.

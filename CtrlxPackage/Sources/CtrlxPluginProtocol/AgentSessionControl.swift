@@ -70,6 +70,39 @@ public enum AgentControlWriteOutcome<Value: Sendable & Equatable>: Sendable, Equ
 /// launching a native control write helper or emitting a mutating RPC.
 public typealias AgentControlBeforeWrite = @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void
 
+/// Thrown by a live pre-launch check or `AgentControlBeforeWrite` when the
+/// caller's deadline expires before any write is launched.
+public struct AgentControlDeferredError: Error, LocalizedError, Sendable {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public var errorDescription: String? {
+        message
+    }
+}
+
+/// Async live target verification (e.g., live tmux active pane and full window
+/// title) and monotonic outer deadline scoped to a native control write.
+/// Plugins invoke `verifyBeforeWrite` ONCE after async preparation finishes and
+/// immediately before recomputing remaining timeout and entering the synchronous
+/// atomic `AgentControlBeforeWrite` launch gate.
+public enum AgentControlLiveCheck {
+    @TaskLocal public static var verifyBeforeWrite: (@Sendable () async throws -> Void)?
+    @TaskLocal public static var deadline: ContinuousClock.Instant?
+
+    /// Recomputes remaining budget in seconds against the active monotonic
+    /// `deadline` (clamped by `fallbackTimeout`), returning `<= 0` when expired.
+    public static func remainingSeconds(fallbackTimeout: TimeInterval) -> TimeInterval {
+        guard let deadline else { return fallbackTimeout }
+        let delta = deadline - ContinuousClock.now
+        let seconds = Double(delta.components.seconds) + Double(delta.components.attoseconds) / 1E18
+        return min(fallbackTimeout, seconds)
+    }
+}
+
 public struct AgentNativeModelState: Sendable, Equatable {
     public let models: [AgentModelOption]
     public let selection: AgentModelSelection?

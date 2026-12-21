@@ -29,6 +29,7 @@ extension AppCoordinator {
         requireActivePane: Bool = false
     ) async throws -> AgentModelSnapshot {
         let start = ContinuousClock.now
+        let deadline = start + (request.selection != nil ? .seconds(12) : .seconds(10))
         let resolvedExpectedConversationID: String? = {
             if let expectedConversationID, !expectedConversationID.isEmpty {
                 return expectedConversationID
@@ -54,17 +55,22 @@ extension AppCoordinator {
                         paneID: paneID,
                         workflowInput: workflowInput,
                         expectedConversationID: resolvedExpectedConversationID,
-                        requireActivePane: requireActivePane
+                        requireActivePane: requireActivePane,
+                        deadline: deadline
                     )
                 }
             } else {
-                try await agentModelReads.waitForRead(paneID: paneID, identity: request.workspacePane)
+                try await agentModelReads.waitForRead(paneID: paneID, identity: request.workspacePane, deadline: deadline)
+                guard ContinuousClock.now < deadline else {
+                    throw AgentModelError("Model controls timed out waiting for a refresh to finish.")
+                }
                 value = try await performAgentModels(
                     request,
                     paneID: paneID,
                     workflowInput: workflowInput,
                     expectedConversationID: resolvedExpectedConversationID,
-                    requireActivePane: requireActivePane
+                    requireActivePane: requireActivePane,
+                    deadline: deadline
                 )
             }
             if let resolvedExpectedConversationID {
@@ -77,7 +83,11 @@ extension AppCoordinator {
                     guard snapshotConversationID == resolvedExpectedConversationID else {
                         throw AgentModelError("The active conversation changed. Reopen its model controls.")
                     }
-                    if let claudeID = pane.claudeSessionID, !claudeID.isEmpty, claudeID != resolvedExpectedConversationID {
+                    let panePluginID = pane.agentSession?.pluginID ?? ""
+                    if
+                        let claudeID = pane.claudeSessionID,
+                        AgentControlConversationValidation.isVerifiedConversationID(claudeID, pluginID: panePluginID, paneID: paneID),
+                        claudeID != resolvedExpectedConversationID {
                         throw AgentModelError("The active conversation changed. Reopen its model controls.")
                     }
                 } else {
@@ -107,7 +117,8 @@ extension AppCoordinator {
         paneID: String,
         workflowInput: AgentWorkflowModelInput?,
         expectedConversationID: String?,
-        requireActivePane: Bool
+        requireActivePane: Bool,
+        deadline: ContinuousClock.Instant
     ) async throws -> AgentModelSnapshot {
         @Dependency(AgentSessionIdentityClient.self) var identities
         let identityClient = identities
@@ -164,7 +175,12 @@ extension AppCoordinator {
 
         // Channel A: Native Out-of-Band Model Read / Switch.
         if case let .verified(conversationID) = resolved.identityState {
-            let controlContext = AgentSessionControlContext(
+            let preflightRemaining = deadline - ContinuousClock.now
+            guard preflightRemaining >= .milliseconds(500) else {
+                throw AgentModelError("Model controls timed out before reading native state.")
+            }
+            let preflightBudget = request.selection != nil ? min(.seconds(5), preflightRemaining) : preflightRemaining
+            let readContext = AgentSessionControlContext(
                 paneID: paneID,
                 workspacePane: resolved.binding.workspacePane,
                 pluginID: candidate.pluginID,
@@ -172,9 +188,12 @@ extension AppCoordinator {
                 runtimeID: runtime,
                 identityState: .verified(conversationID),
                 workingDirectory: resolved.info.currentPath,
-                timeout: .seconds(10)
+                timeout: preflightBudget
             )
-            if let nativeState = try? await provider.readNativeModels(controlContext, forceRefresh: request.refresh) {
+            // Do NOT swallow errors from `readNativeModels`: `nil` means capability absence
+            // (fallback allowed), whereas thrown errors indicate target invalidation (e.g.
+            // `thread/loaded/list` no longer contains target) and MUST abort with zero TUI keys.
+            if let nativeState = try await provider.readNativeModels(readContext, forceRefresh: request.refresh) {
                 try validateConversation()
                 let nativeUnavailableReason = nativeModelUnavailableReason(
                     paneID: paneID,
@@ -189,45 +208,69 @@ extension AppCoordinator {
                     guard nativeState.conversationID == expectedConversationID else {
                         throw AgentModelError("The active conversation changed. Reopen its model controls.")
                     }
-                    let outcome: AgentControlWriteOutcome<AgentModelSelection> = try await agentConfigWriteLock.withLock(paneID: paneID) { @MainActor [self] in
-                        try validateConversation()
-                        if
-                            let liveReason = nativeModelUnavailableReason(
-                                paneID: paneID,
-                                allowsSwitchWhileWorking: nativeState.allowsSwitchWhileWorking,
-                                workflowInput: workflowInput
-                            ) {
-                            return .notSent(reason: liveReason, fallbackEligible: false)
-                        }
-                        if
-                            let expected = request.expectedSelection,
-                            let live = nativeState.selection,
-                            live.model != expected.model || (live.effort != nil && expected.effort != nil && live.effort != expected.effort) {
-                            return .notSent(reason: "The model selection changed. Refresh before switching again.", fallbackEligible: false)
-                        }
-                        let beforeWrite: AgentControlBeforeWrite = { [self] launch in
+                    let outcome: AgentControlWriteOutcome<AgentModelSelection>
+                    do {
+                        outcome = try await agentConfigWriteLock.withLock(paneID: paneID, deadline: deadline) { @MainActor [self] in
+                            let writeRemaining = deadline - ContinuousClock.now
+                            guard writeRemaining >= .milliseconds(500) else {
+                                return .notSent(reason: "Model switch timed out before sending.", fallbackEligible: false)
+                            }
                             try validateConversation()
-                            guard windowManager.paneStates[paneID]?.agentSession?.needsHumanResponse != true else {
-                                throw AgentModelError("Answer the Agent's question or permission request first.")
+                            if
+                                let liveReason = nativeModelUnavailableReason(
+                                    paneID: paneID,
+                                    allowsSwitchWhileWorking: nativeState.allowsSwitchWhileWorking,
+                                    workflowInput: workflowInput
+                                ) {
+                                return .notSent(reason: liveReason, fallbackEligible: false)
                             }
-                            guard let gate = tmuxService.workflowInputGate else {
-                                try launch()
-                                return
+                            if
+                                let expected = request.expectedSelection,
+                                let live = nativeState.selection,
+                                live.model != expected.model || (live.effort != nil && expected.effort != nil && live.effort != expected.effort) {
+                                return .notSent(reason: "The model selection changed. Refresh before switching again.", fallbackEligible: false)
                             }
-                            if let workflowInput {
-                                try gate.perform(workflowInput.claim) {
-                                    try workflowInput.authorization.performConfiguration(launch)
+                            let writeContext = AgentSessionControlContext(
+                                paneID: paneID,
+                                workspacePane: resolved.binding.workspacePane,
+                                pluginID: candidate.pluginID,
+                                processID: pid,
+                                runtimeID: runtime,
+                                identityState: .verified(conversationID),
+                                workingDirectory: resolved.info.currentPath,
+                                timeout: writeRemaining
+                            )
+                            let beforeWrite: AgentControlBeforeWrite = { [self] launch in
+                                guard ContinuousClock.now < deadline else {
+                                    throw AgentModelError("Model switch timed out before sending.")
                                 }
-                            } else {
-                                try gate.performNativeControl(agentID: agentID(forPane: paneID), paneID: paneID, write: launch)
+                                try validateConversation()
+                                guard windowManager.paneStates[paneID]?.agentSession?.needsHumanResponse != true else {
+                                    throw AgentModelError("Answer the Agent's question or permission request first.")
+                                }
+                                guard let gate = tmuxService.workflowInputGate else {
+                                    try launch()
+                                    return
+                                }
+                                if let workflowInput {
+                                    try gate.perform(workflowInput.claim) {
+                                        try workflowInput.authorization.performConfiguration(launch)
+                                    }
+                                } else {
+                                    try gate.performNativeControl(agentID: agentID(forPane: paneID), paneID: paneID, write: launch)
+                                }
+                            }
+                            return await AgentControlLiveCheck.$deadline.withValue(deadline) {
+                                await provider.selectModelNative(
+                                    targetSelection,
+                                    expectedSelection: request.expectedSelection,
+                                    context: writeContext,
+                                    beforeWrite: beforeWrite
+                                )
                             }
                         }
-                        return await provider.selectModelNative(
-                            targetSelection,
-                            expectedSelection: request.expectedSelection,
-                            context: controlContext,
-                            beforeWrite: beforeWrite
-                        )
+                    } catch is AgentPaneConfigWriteLockTimeoutError {
+                        throw AgentModelError("Model switch timed out waiting for another configuration operation.")
                     }
                     // `agentConfigWriteLock` is now released before any TUI fallback.
                     switch outcome {
@@ -371,16 +414,30 @@ extension AppCoordinator {
         }
         let reason = agentModelInputIssue(paneID: paneID, screen: screen, provider: provider, models: models, workflowInput: workflowInput)
         if let selection = request.selection {
+            guard ContinuousClock.now < deadline else {
+                throw AgentModelError("Model switch timed out before terminal submission.")
+            }
             guard reason == nil else { throw AgentModelError(reason ?? "The terminal is not ready.") }
             guard let gate = tmuxService.workflowInputGate else { throw AgentModelError("The terminal input queue is not ready.") }
             let activeWindow: String? = (requireActivePane && workflowInput == nil && resolved.info.stableWindowId.hasPrefix("@"))
                 ? resolved.info.stableWindowId
                 : nil
             let change: @MainActor @Sendable (AgentWorkflowInputGate.Claim) async throws -> AgentModelSelection = { [self] claim in
+                guard ContinuousClock.now < deadline else {
+                    throw AgentModelError("Model switch timed out before terminal submission.")
+                }
                 let current = try await AgentWorkflowComposerInspection.settledCapture(composer: provider.modelComposer) {
                     try await tmuxService.captureAgentTerminal(paneID: paneID, identity: request.workspacePane)
                 }
                 try validateConversation()
+                try await verifyNonNativeConversationWriter(
+                    paneID: paneID,
+                    pluginID: candidate.pluginID,
+                    processID: pid,
+                    runtimeID: runtime,
+                    expectedConversationID: expectedConversationID ?? verifiedConversationID,
+                    isNativeAuthoritative: resolved.isNativeBindingAuthoritative
+                )
                 if let issue = agentModelInputIssue(paneID: paneID, screen: current, provider: provider, models: models, workflowInput: workflowInput) {
                     throw AgentModelError(issue)
                 }
@@ -397,6 +454,9 @@ extension AppCoordinator {
                 let terminal = AgentModelTerminal(
                     read: { [self] in
                         try await MainActor.run {
+                            guard ContinuousClock.now < deadline else {
+                                throw AgentModelError("Model switch timed out.")
+                            }
                             try gate.validate(claim)
                             try validateConversation()
                         }
@@ -406,9 +466,12 @@ extension AppCoordinator {
                         try await submitAgentModelCommand(
                             command,
                             paneID: paneID,
+                            pluginID: candidate.pluginID,
                             identity: request.workspacePane,
                             processID: pid,
                             runtimeID: runtime,
+                            expectedConversationID: expectedConversationID ?? verifiedConversationID,
+                            isNativeAuthoritative: resolved.isNativeBindingAuthoritative,
                             provider: provider,
                             models: models,
                             gate: gate,
@@ -416,6 +479,8 @@ extension AppCoordinator {
                             workflowInput: workflowInput,
                             activeWindow: activeWindow,
                             allowZeroWriteRetry: !tracker.sentAnyByte,
+                            expectedSelection: tracker.sentAnyByte ? nil : request.expectedSelection,
+                            deadline: deadline,
                             validateConversation: validateConversation
                         )
                         tracker.sentAnyByte = true
@@ -424,25 +489,35 @@ extension AppCoordinator {
                         try await sendAgentModelKeys(
                             keys,
                             paneID: paneID,
+                            pluginID: candidate.pluginID,
                             identity: request.workspacePane,
                             processID: pid,
                             runtimeID: runtime,
+                            expectedConversationID: expectedConversationID ?? verifiedConversationID,
+                            isNativeAuthoritative: resolved.isNativeBindingAuthoritative,
+                            provider: provider,
+                            models: models,
                             gate: gate,
                             claim: claim,
                             workflowInput: workflowInput,
                             activeWindow: activeWindow,
+                            deadline: deadline,
                             validateConversation: validateConversation
                         )
                         tracker.sentAnyByte = true
                     },
                     readScreen: { [self] in
                         try await MainActor.run {
+                            guard ContinuousClock.now < deadline else {
+                                throw AgentModelError("Model switch timed out.")
+                            }
                             try gate.validate(claim)
                             try validateConversation()
                         }
                         let capture = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: request.workspacePane)
                         return .init(ansi: capture.ansi, width: capture.width, height: capture.height)
-                    }
+                    },
+                    expectedSelection: request.expectedSelection
                 )
                 // Recheck the composer immediately before entering the sequence.
                 try gate.validate(claim)
@@ -470,20 +545,24 @@ extension AppCoordinator {
                     throw error
                 }
             }
-            if let workflowInput {
-                // Workflow caller already holds outer `gate.workflow(claim)`.
-                // NEVER re-enter `gate.workflow` or `gate.human` (avoids self-deadlock).
-                try gate.validate(workflowInput.claim)
-                cache.selection = try await agentConfigWriteLock.withLock(paneID: paneID) { @MainActor in
-                    try await change(workflowInput.claim)
-                }
-            } else {
-                // External caller: strict lock order `gate.human` (outer) -> `agentConfigWriteLock` (inner).
-                cache.selection = try await gate.human(paneID: paneID) { @MainActor [self] in
-                    try await agentConfigWriteLock.withLock(paneID: paneID) { @MainActor in
-                        try await change(gate.claim(paneID: paneID))
+            do {
+                if let workflowInput {
+                    // Workflow caller already holds outer `gate.workflow(claim)`.
+                    // NEVER re-enter `gate.workflow` or `gate.human` (avoids self-deadlock).
+                    try gate.validate(workflowInput.claim)
+                    cache.selection = try await agentConfigWriteLock.withLock(paneID: paneID, deadline: deadline) { @MainActor in
+                        try await change(workflowInput.claim)
+                    }
+                } else {
+                    // External caller: strict lock order `gate.human` (outer) -> `agentConfigWriteLock` (inner).
+                    cache.selection = try await gate.human(paneID: paneID, deadline: deadline) { @MainActor [self] in
+                        try await agentConfigWriteLock.withLock(paneID: paneID, deadline: deadline) { @MainActor in
+                            try await change(gate.claim(paneID: paneID))
+                        }
                     }
                 }
+            } catch is AgentPaneConfigWriteLockTimeoutError {
+                throw AgentModelError("Model switch timed out waiting for another configuration operation.")
             }
         }
         try validateConversation()
@@ -528,9 +607,12 @@ extension AppCoordinator {
     private func submitAgentModelCommand(
         _ command: String,
         paneID: String,
+        pluginID: String,
         identity: WorkspacePaneIdentity,
         processID: String,
         runtimeID: String,
+        expectedConversationID: String?,
+        isNativeAuthoritative: Bool,
         provider: any AgentModelProviding,
         models: [AgentModelOption],
         gate: AgentWorkflowInputGate,
@@ -538,29 +620,83 @@ extension AppCoordinator {
         workflowInput: AgentWorkflowModelInput?,
         activeWindow: String?,
         allowZeroWriteRetry: Bool,
+        expectedSelection: AgentModelSelection?,
+        deadline: ContinuousClock.Instant?,
         validateConversation: @escaping @MainActor @Sendable () throws -> Void
     ) async throws {
         @Dependency(AgentSessionIdentityClient.self) var identities
         let identityClient = identities
         var attempt = 0
         while true {
+            if let deadline, ContinuousClock.now >= deadline {
+                throw AgentModelError("Model switch timed out before terminal submission.")
+            }
             let screen = try await AgentWorkflowComposerInspection.settledCapture(composer: provider.modelComposer) {
                 try await tmuxService.captureAgentTerminal(paneID: paneID, identity: identity)
             }
+            try await verifyNonNativeConversationWriter(
+                paneID: paneID,
+                pluginID: pluginID,
+                processID: processID,
+                runtimeID: runtimeID,
+                expectedConversationID: expectedConversationID,
+                isNativeAuthoritative: isNativeAuthoritative
+            )
             if let issue = agentModelInputIssue(paneID: paneID, screen: screen, provider: provider, models: models, workflowInput: workflowInput) {
                 throw AgentModelError(issue)
             }
+            if
+                let expectedSelection,
+                let live = provider.modelSelection(lines: screen.plainLines, models: models),
+                live.model != expectedSelection.model || (live.effort != nil && expectedSelection.effort != nil && live.effort != expectedSelection.effort) {
+                throw AgentModelError("The model selection changed. Refresh before switching again.")
+            }
             let commands = try AgentModelTmuxSubmission.commands(command, paneID: paneID, capture: screen, activeWindow: activeWindow)
             let result = try await tmuxService.runWorkspaceCommand(commands, target: paneID, identity: identity) { launch in
+                if let deadline, ContinuousClock.now >= deadline {
+                    throw AgentModelError("Model switch timed out before terminal submission.")
+                }
                 try gate.validate(claim)
                 try validateConversation()
+                guard let livePane = self.windowManager.paneStates[paneID], let liveSession = livePane.agentSession else {
+                    throw AgentModelError("The Agent is not ready.")
+                }
+                guard !liveSession.needsHumanResponse else {
+                    throw AgentModelError("Answer the Agent's question or permission request first.")
+                }
+                guard !liveSession.state.isActiveWorking else {
+                    throw AgentModelError("Wait for the Agent to finish before switching models.")
+                }
+                guard livePane.editorSession == nil, self.recoveredWorkspaceDrafts.localDrafts(paneID: paneID).isEmpty else {
+                    throw AgentModelError("Finish or clear the input draft before switching models.")
+                }
                 guard identityClient.runtimeID(processID) == runtimeID else { throw AgentModelError("The Agent process changed before input was sent.") }
                 if let workflowInput {
                     try gate.perform(claim) {
-                        try workflowInput.authorization.performConfiguration(launch)
+                        try workflowInput.authorization.performConfiguration {
+                            try self.verifyNonNativeConversationWriterAtLaunch(
+                                paneID: paneID,
+                                pluginID: pluginID,
+                                processID: processID,
+                                runtimeID: runtimeID,
+                                expectedConversationID: expectedConversationID,
+                                isNativeAuthoritative: isNativeAuthoritative
+                            )
+                            try launch()
+                        }
                     }
                 } else {
-                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID), write: launch)
+                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID)) {
+                        try self.verifyNonNativeConversationWriterAtLaunch(
+                            paneID: paneID,
+                            pluginID: pluginID,
+                            processID: processID,
+                            runtimeID: runtimeID,
+                            expectedConversationID: expectedConversationID,
+                            isNativeAuthoritative: isNativeAuthoritative
+                        )
+                        try launch()
+                    }
                 }
             }
             if !result.stdoutString.contains(AgentModelTmuxSubmission.rejection) {
@@ -572,6 +708,9 @@ extension AppCoordinator {
             }
             try gate.validate(claim)
             try validateConversation()
+            if let deadline, ContinuousClock.now >= deadline {
+                throw AgentModelError("Model switch timed out before terminal submission.")
+            }
             try await Task.sleep(for: .milliseconds(120))
         }
     }
@@ -613,13 +752,19 @@ extension AppCoordinator {
     private func sendAgentModelKeys(
         _ keys: [TmuxKey],
         paneID: String,
+        pluginID: String,
         identity: WorkspacePaneIdentity,
         processID: String,
         runtimeID: String,
+        expectedConversationID: String?,
+        isNativeAuthoritative: Bool,
+        provider: any AgentModelProviding,
+        models: [AgentModelOption],
         gate: AgentWorkflowInputGate,
         claim: AgentWorkflowInputGate.Claim,
         workflowInput: AgentWorkflowModelInput?,
         activeWindow: String?,
+        deadline: ContinuousClock.Instant?,
         validateConversation: @escaping @MainActor @Sendable () throws -> Void
     ) async throws {
         @Dependency(AgentSessionIdentityClient.self) var identities
@@ -630,8 +775,37 @@ extension AppCoordinator {
             try validateConversation()
             guard identityClient.runtimeID(processID) == runtimeID else { throw AgentModelError("The Agent process changed.") }
             if case let .delay(milliseconds) = key {
+                if let deadline, ContinuousClock.now >= deadline {
+                    throw AgentModelError("Model switch timed out before confirming.")
+                }
                 try await Task.sleep(for: .milliseconds(milliseconds))
                 continue
+            }
+            if key != .escape {
+                if let deadline, ContinuousClock.now >= deadline {
+                    throw AgentModelError("Model switch timed out before confirming.")
+                }
+                guard windowManager.paneStates[paneID]?.agentSession?.needsHumanResponse != true else {
+                    throw AgentModelError("Answer the Agent's question or permission request first.")
+                }
+                try await verifyNonNativeConversationWriter(
+                    paneID: paneID,
+                    pluginID: pluginID,
+                    processID: processID,
+                    runtimeID: runtimeID,
+                    expectedConversationID: expectedConversationID,
+                    isNativeAuthoritative: isNativeAuthoritative
+                )
+                if let deadline, ContinuousClock.now >= deadline {
+                    throw AgentModelError("Model switch timed out before confirming.")
+                }
+            } else if windowManager.paneStates[paneID]?.agentSession?.needsHumanResponse == true {
+                // Only send Escape while a question/permission is pending if the screen
+                // still confirms our own model picker menu is open.
+                let screen = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: identity)
+                guard provider.isModelPicker(lines: screen.plainLines, models: models) else {
+                    throw AgentModelError("Answer the Agent's question or permission request first.")
+                }
             }
             let arguments: [String]
             if case let .text(text) = key {
@@ -655,13 +829,45 @@ extension AppCoordinator {
             let result = try await tmuxService.runWorkspaceCommand(commands, target: paneID, identity: identity) { launch in
                 try gate.validate(claim)
                 try validateConversation()
+                if key != .escape {
+                    if let deadline, ContinuousClock.now >= deadline {
+                        throw AgentModelError("Model switch timed out before confirming.")
+                    }
+                    guard self.windowManager.paneStates[paneID]?.agentSession?.needsHumanResponse != true else {
+                        throw AgentModelError("Answer the Agent's question or permission request first.")
+                    }
+                }
                 guard identityClient.runtimeID(processID) == runtimeID else { throw AgentModelError("The Agent process changed before input was sent.") }
                 if let workflowInput {
                     try gate.perform(claim) {
-                        try workflowInput.authorization.performConfiguration(launch)
+                        try workflowInput.authorization.performConfiguration {
+                            if key != .escape {
+                                try self.verifyNonNativeConversationWriterAtLaunch(
+                                    paneID: paneID,
+                                    pluginID: pluginID,
+                                    processID: processID,
+                                    runtimeID: runtimeID,
+                                    expectedConversationID: expectedConversationID,
+                                    isNativeAuthoritative: isNativeAuthoritative
+                                )
+                            }
+                            try launch()
+                        }
                     }
                 } else {
-                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID), write: launch)
+                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID)) {
+                        if key != .escape {
+                            try self.verifyNonNativeConversationWriterAtLaunch(
+                                paneID: paneID,
+                                pluginID: pluginID,
+                                processID: processID,
+                                runtimeID: runtimeID,
+                                expectedConversationID: expectedConversationID,
+                                isNativeAuthoritative: isNativeAuthoritative
+                            )
+                        }
+                        try launch()
+                    }
                 }
             }
             if activeWindow != nil, key != .escape, result.stdoutString.contains(AgentModelTmuxSubmission.rejection) {
