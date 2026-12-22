@@ -1,6 +1,7 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
+import Logging
 
 /// Retains only native resume evidence for associated roles. Closing a tab never
 /// launches anything. Explicit Resume reuses a stopped terminal or creates a new pane.
@@ -13,11 +14,13 @@ actor AgentRoleRecovery {
         let agentID: AgentID
         var descriptor: AgentResumeDescriptor?
         var identity: AgentSessionIdentity?
+        var windowName: String?
         var issue: String?
         // Older releases erased both replacements and normal exits. Only new,
         // confirmed replacements prohibit rebuilding evidence from a saved role.
         var invalidated: Bool?
         var intent: Intent?
+        var pendingTitleSync: PendingTitleSync?
     }
 
     struct Intent: Codable, Equatable, Sendable {
@@ -25,16 +28,93 @@ actor AgentRoleRecovery {
         var attempted = false
         var pane: WorkspacePaneIdentity?
         var inPlace: Bool?
+        var title: String?
+        var titleSyncDone: Bool?
+        var previousWindowName: String?
+        var windowTitleApplied: Bool?
+    }
+
+    struct WindowBaseline: Equatable, Sendable {
+        let windowID: UUID
+        let windowName: String
+        let renameRevision: UInt64?
+    }
+
+    struct ResumedPane: Equatable, Sendable {
+        let pane: WorkspacePaneIdentity
+        let title: String?
+        var windowTitleApplied = true
+        var previousWindowName: String?
+        var windowBaseline: WindowBaseline?
+    }
+
+    struct PendingTitleSync: Codable, Equatable, Sendable {
+        let intentID: UUID
+        let pluginID: String
+        let conversationID: String
+        var title: String
+        var restoreWindowFrom: String?
+        var windowID: UUID?
+    }
+
+    struct ResumedTitleSync: Equatable, Sendable {
+        let intentID: UUID
+        let paneID: String
+        let workspacePane: WorkspacePaneIdentity
+        let pluginID: String
+        let runtimeID: String
+        let conversationID: String
+        let title: String
+        var restoreWindowFrom: String?
+        var restoreWindowBaseline: WindowBaseline?
     }
 
     private let file: URL
     private let paneExists: @Sendable (AgentID) async throws -> Bool
-    private let launch: @Sendable (UUID, AgentResumeDescriptor) async throws -> WorkspacePaneIdentity
+    private let launch: @Sendable (UUID, AgentID, AgentResumeDescriptor, String?) async throws -> WorkspacePaneIdentity
     private let locate: @Sendable (UUID) async throws -> WorkspacePaneIdentity?
     private let inspect: @Sendable (WorkspacePaneIdentity, AgentResumeDescriptor) async throws -> AgentWorkflowInstance?
     private let recoverDescriptor: @Sendable (AgentID, AgentSessionIdentity?) async throws -> AgentResumeDescriptor?
-    private let resumeExisting: @Sendable (UUID, AgentID, AgentResumeDescriptor) async throws -> WorkspacePaneIdentity
+    private let resumeExisting: @Sendable (UUID, AgentID, AgentResumeDescriptor, String?, WindowBaseline?) async throws -> ResumedPane
+    private let resolveTitle: @Sendable (AgentID, String?) async throws -> String?
+    private let currentWindowBaseline: @Sendable (AgentID) async -> WindowBaseline?
+    private let livePaneIdentity: (@Sendable (AgentID, String) async -> WorkspacePaneIdentity?)?
+    private let onResumedTitleSync: @Sendable (ResumedTitleSync) -> Void
     private var busy = Set<AgentID>()
+    private var launching = Set<AgentID>()
+    /// Process-local baselines keyed by intent ID; intentionally not persisted so
+    /// in-memory rename revisions are never compared across Host restarts.
+    private var inPlaceBaselines: [UUID: WindowBaseline] = [:]
+
+    init(
+        file: URL,
+        paneExists: @escaping @Sendable (AgentID) async throws -> Bool,
+        launch: @escaping @Sendable (UUID, AgentID, AgentResumeDescriptor, String?) async throws -> WorkspacePaneIdentity,
+        locate: @escaping @Sendable (UUID) async throws -> WorkspacePaneIdentity?,
+        inspect: @escaping @Sendable (WorkspacePaneIdentity, AgentResumeDescriptor) async throws -> AgentWorkflowInstance?,
+        recoverDescriptor: @escaping @Sendable (AgentID, AgentSessionIdentity?) async throws -> AgentResumeDescriptor? = { _, _ in nil },
+        resumeExisting: @escaping @Sendable (UUID, AgentID, AgentResumeDescriptor, String?, WindowBaseline?) async throws -> ResumedPane = { _, _, _, _, _ in
+            throw NotLaunched(reason: "The original terminal still exists. Open it and resume the saved conversation.")
+        },
+        resolveTitle: @escaping @Sendable (AgentID, String?) async throws -> String? = { _, retained in
+            AgentRoleRecovery.nonPlaceholderTitle(retained)
+        },
+        currentWindowBaseline: @escaping @Sendable (AgentID) async -> WindowBaseline? = { _ in nil },
+        livePaneIdentity: (@Sendable (AgentID, String) async -> WorkspacePaneIdentity?)? = nil,
+        onResumedTitleSync: @escaping @Sendable (ResumedTitleSync) -> Void = { _ in }
+    ) {
+        self.file = file
+        self.paneExists = paneExists
+        self.launch = launch
+        self.locate = locate
+        self.inspect = inspect
+        self.recoverDescriptor = recoverDescriptor
+        self.resumeExisting = resumeExisting
+        self.resolveTitle = resolveTitle
+        self.currentWindowBaseline = currentWindowBaseline
+        self.livePaneIdentity = livePaneIdentity
+        self.onResumedTitleSync = onResumedTitleSync
+    }
 
     init(
         file: URL,
@@ -47,13 +127,17 @@ actor AgentRoleRecovery {
             throw NotLaunched(reason: "The original terminal still exists. Open it and resume the saved conversation.")
         }
     ) {
-        self.file = file
-        self.paneExists = paneExists
-        self.launch = launch
-        self.locate = locate
-        self.inspect = inspect
-        self.recoverDescriptor = recoverDescriptor
-        self.resumeExisting = resumeExisting
+        self.init(
+            file: file,
+            paneExists: paneExists,
+            launch: { intentID, _, descriptor, _ in try await launch(intentID, descriptor) },
+            locate: locate,
+            inspect: inspect,
+            recoverDescriptor: recoverDescriptor,
+            resumeExisting: { intentID, id, descriptor, title, _ in
+                try ResumedPane(pane: await resumeExisting(intentID, id, descriptor), title: title)
+            }
+        )
     }
 
     func entry(_ id: AgentID) throws -> Entry? {
@@ -81,7 +165,15 @@ actor AgentRoleRecovery {
         return try await verifyRestore(id, intent: intent, descriptor: descriptor)
     }
 
-    func captureSnapshot(_ id: AgentID, pane: WorkspaceRecoveryPane, state: PaneState?, detected: TmuxService.DetectedAgentPane?, scanAvailable: Bool, runtimeID: @Sendable (String) -> String?) throws {
+    func captureSnapshot(
+        _ id: AgentID,
+        pane: WorkspaceRecoveryPane,
+        state: PaneState?,
+        detected: TmuxService.DetectedAgentPane?,
+        scanAvailable: Bool,
+        windowName: String? = nil,
+        runtimeID: @Sendable (String) -> String?
+    ) async throws {
         let retained = try entry(id)
         var prior = pane
         prior.agent = retained?.descriptor ?? pane.agent
@@ -93,47 +185,281 @@ actor AgentRoleRecovery {
         // The managed in-place launch is expected to change processes. Its
         // intent remains until the exact native conversation is verified.
         let resuming = retained?.intent?.inPlace == true && retained?.intent?.attempted == true
+        let capturedWindowName = Self.nonPlaceholderTitle(windowName) ?? Self.nonPlaceholderTitle(state?.windowName)
         try capture(
             id,
             descriptor: pane.agent,
             identity: pane.agentIdentity,
+            windowName: capturedWindowName,
             invalidated: ((replaced && !resuming) || retained?.invalidated == true) && !verified
         )
         if
             verified, let identity = pane.agentIdentity, let state, let detected,
-            state.workspaceIdentity?.paneID == id.paneID,
+            let workspacePane = state.workspaceIdentity, workspacePane.paneID == id.paneID,
             identity.current(in: state, detected: detected, runtimeID: runtimeID(identity.processID)) != nil {
-            try confirmInPlaceResume(id, pluginID: identity.source.pluginID, conversationID: identity.source.sessionID)
+            let current = try entry(id)
+            let hasPendingConfirmation = current?.invalidated != true && (
+                (current?.intent?.inPlace == true && current?.intent?.attempted == true)
+                    || current?.pendingTitleSync != nil
+            )
+            guard hasPendingConfirmation else { return }
+            let resolvedWorkspacePane: WorkspacePaneIdentity
+            if let livePaneIdentity {
+                guard
+                    let live = await livePaneIdentity(id, state.paneId),
+                    live.isSamePane(as: workspacePane),
+                    live.paneID == id.paneID else {
+                    // Live window membership could not be verified; retain pending
+                    // recovery state rather than consuming it with a stale cached window.
+                    return
+                }
+                resolvedWorkspacePane = live
+            } else {
+                resolvedWorkspacePane = workspacePane
+            }
+            guard identity.current(in: state, detected: detected, runtimeID: runtimeID(identity.processID)) != nil else {
+                return
+            }
+            if
+                let latest = try entry(id),
+                let intent = latest.intent, intent.inPlace == true, intent.attempted == true,
+                let knownWindowID = intent.pane?.windowID ?? inPlaceBaselines[intent.id]?.windowID,
+                resolvedWorkspacePane.windowID != knownWindowID {
+                return
+            }
+            if
+                let latest = try entry(id),
+                let pendingWindowID = latest.pendingTitleSync?.windowID,
+                resolvedWorkspacePane.windowID != pendingWindowID {
+                return
+            }
+            try confirmInPlaceResume(
+                id,
+                paneID: state.paneId,
+                workspacePane: resolvedWorkspacePane,
+                pluginID: identity.source.pluginID,
+                runtimeID: identity.runtimeID,
+                conversationID: identity.source.sessionID,
+                allowImmediateSync: !launching.contains(id)
+            )
         }
     }
 
     /// Called only with a freshly inspected runtime, never a cached role binding.
     func confirmResume(_ live: AgentWorkflowInstance) throws {
-        try confirmInPlaceResume(live.agentID, pluginID: live.pluginID, conversationID: live.conversationID)
+        try confirmInPlaceResume(
+            live.agentID,
+            paneID: live.paneID,
+            workspacePane: live.workspacePane,
+            pluginID: live.pluginID,
+            runtimeID: live.processRuntimeID,
+            conversationID: live.conversationID,
+            allowImmediateSync: !launching.contains(live.agentID)
+        )
     }
 
-    private func confirmInPlaceResume(_ id: AgentID, pluginID: String, conversationID: String) throws {
+    private func confirmInPlaceResume(
+        _ id: AgentID,
+        paneID: String?,
+        workspacePane: WorkspacePaneIdentity?,
+        pluginID: String,
+        runtimeID: String?,
+        conversationID: String,
+        allowImmediateSync: Bool
+    ) throws {
+        guard var record = try entry(id), record.invalidated != true else { return }
+        var syncToEmit: ResumedTitleSync?
+        var changed = false
+
+        if
+            let intent = record.intent, intent.inPlace == true, intent.attempted == true,
+            record.descriptor?.pluginID == pluginID, record.descriptor?.sessionID == conversationID {
+            record.intent = nil
+            changed = true
+            let restoreWindowFrom = intent.windowTitleApplied == true ? nil : intent.previousWindowName
+            if intent.titleSyncDone != true, let title = Self.normalizedRoleTitle(intent.title) {
+                if allowImmediateSync, let paneID, let workspacePane, let runtimeID, !runtimeID.isEmpty {
+                    record.pendingTitleSync = nil
+                    let baseline = inPlaceBaselines.removeValue(forKey: intent.id)
+                    syncToEmit = ResumedTitleSync(
+                        intentID: intent.id,
+                        paneID: paneID,
+                        workspacePane: workspacePane,
+                        pluginID: pluginID,
+                        runtimeID: runtimeID,
+                        conversationID: conversationID,
+                        title: title,
+                        restoreWindowFrom: restoreWindowFrom,
+                        restoreWindowBaseline: restoreWindowFrom == nil ? nil : baseline
+                    )
+                } else {
+                    if restoreWindowFrom == nil {
+                        inPlaceBaselines.removeValue(forKey: intent.id)
+                    }
+                    record.pendingTitleSync = PendingTitleSync(
+                        intentID: intent.id,
+                        pluginID: pluginID,
+                        conversationID: conversationID,
+                        title: title,
+                        restoreWindowFrom: restoreWindowFrom,
+                        windowID: workspacePane?.windowID
+                    )
+                }
+            } else {
+                inPlaceBaselines.removeValue(forKey: intent.id)
+            }
+        } else if
+            allowImmediateSync,
+            let pending = record.pendingTitleSync,
+            pending.pluginID == pluginID, pending.conversationID == conversationID,
+            let paneID, let workspacePane, let runtimeID, !runtimeID.isEmpty {
+            record.pendingTitleSync = nil
+            changed = true
+            let baseline = inPlaceBaselines.removeValue(forKey: pending.intentID)
+            if let title = Self.normalizedRoleTitle(pending.title) {
+                syncToEmit = ResumedTitleSync(
+                    intentID: pending.intentID,
+                    paneID: paneID,
+                    workspacePane: workspacePane,
+                    pluginID: pluginID,
+                    runtimeID: runtimeID,
+                    conversationID: conversationID,
+                    title: title,
+                    restoreWindowFrom: pending.restoreWindowFrom,
+                    restoreWindowBaseline: pending.restoreWindowFrom == nil ? nil : baseline
+                )
+            }
+        }
+
+        if changed {
+            try save(record)
+        }
+        if let syncToEmit {
+            onResumedTitleSync(syncToEmit)
+        }
+    }
+
+    /// Updates the process-local window baseline once an in-place move has
+    /// assigned a new window without recording launch evidence on disk.
+    func updateInPlaceBaseline(_ id: AgentID, intentID: UUID, baseline: WindowBaseline) {
         guard
-            var record = try entry(id), record.invalidated != true,
-            record.intent?.inPlace == true, record.intent?.attempted == true,
-            record.descriptor?.pluginID == pluginID, record.descriptor?.sessionID == conversationID else { return }
-        record.intent = nil
-        try save(record)
+            let record = try? entry(id),
+            record.invalidated != true,
+            record.intent?.id == intentID,
+            record.intent?.titleSyncDone != true else {
+            return
+        }
+        inPlaceBaselines[intentID] = baseline
     }
 
-    func capture(_ id: AgentID, descriptor: AgentResumeDescriptor?, identity: AgentSessionIdentity? = nil, invalidated: Bool) throws {
-        guard descriptor != nil || identity != nil || invalidated else { return }
+    /// Persists cancellation of any in-flight or deferred automatic role title
+    /// restoration for the manually renamed window so a later Host restart
+    /// cannot replay the superseded title while keeping recovery verification intact.
+    func cancelPendingTitleSyncForManualRename(paneIDs: Set<UUID>, windowID: UUID?) {
+        guard !paneIDs.isEmpty || windowID != nil else { return }
+        do {
+            var entries = try load()
+            var changed = false
+            for index in entries.indices {
+                var record = entries[index]
+                var recordChanged = false
+
+                if let pending = record.pendingTitleSync {
+                    let matchesPending: Bool = if let pendingWindowID = pending.windowID {
+                        windowID != nil && pendingWindowID == windowID
+                    } else {
+                        paneIDs.contains(record.agentID.paneID)
+                    }
+                    if matchesPending {
+                        inPlaceBaselines.removeValue(forKey: pending.intentID)
+                        record.pendingTitleSync = nil
+                        recordChanged = true
+                    }
+                }
+
+                if var intent = record.intent, intent.attempted {
+                    let matchesIntent: Bool = if let intentWindowID = intent.pane?.windowID {
+                        windowID != nil && intentWindowID == windowID
+                    } else {
+                        paneIDs.contains(record.agentID.paneID)
+                    }
+                    if matchesIntent {
+                        inPlaceBaselines.removeValue(forKey: intent.id)
+                        if intent.title != nil || intent.titleSyncDone != true || intent.windowTitleApplied != true {
+                            intent.title = nil
+                            intent.titleSyncDone = true
+                            intent.windowTitleApplied = true
+                            record.intent = intent
+                            recordChanged = true
+                        }
+                    }
+                }
+
+                if recordChanged {
+                    entries[index] = record
+                    changed = true
+                }
+            }
+            if changed {
+                try write(entries)
+            }
+        } catch {
+            Logger(label: "com.jicezeng.ctrlx.orbie").warning(
+                "Could not persist manual rename cancellation for role recovery: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    func capture(
+        _ id: AgentID,
+        descriptor: AgentResumeDescriptor?,
+        identity: AgentSessionIdentity? = nil,
+        windowName: String? = nil,
+        invalidated: Bool
+    ) throws {
+        let cleanWindowName = Self.nonPlaceholderTitle(windowName)
+        if descriptor == nil, identity == nil, !invalidated {
+            guard let cleanWindowName else { return }
+            var record = try entry(id) ?? Entry(agentID: id)
+            guard record.invalidated != true else { return }
+            if record.windowName != cleanWindowName {
+                record.windowName = cleanWindowName
+                try save(record)
+            }
+            return
+        }
         var record = try entry(id) ?? Entry(agentID: id)
         if invalidated {
+            if let oldIntentID = record.intent?.id {
+                inPlaceBaselines.removeValue(forKey: oldIntentID)
+            }
+            if let oldPendingID = record.pendingTitleSync?.intentID {
+                inPlaceBaselines.removeValue(forKey: oldPendingID)
+            }
             record.descriptor = nil
             record.identity = nil
+            record.windowName = nil
+            record.pendingTitleSync = nil
             record.issue = "This tab no longer has the saved conversation. Set up a new conversation to continue."
             record.invalidated = true
         } else {
+            let hadPriorConversation = record.descriptor != nil || record.identity != nil
             let sameConversation = record.descriptor?.sessionID == (descriptor?.sessionID ?? identity?.source.sessionID)
                 && record.descriptor?.pluginID == (descriptor?.pluginID ?? identity?.source.pluginID)
             if !sameConversation {
+                if let oldIntentID = record.intent?.id {
+                    inPlaceBaselines.removeValue(forKey: oldIntentID)
+                }
+                if let oldPendingID = record.pendingTitleSync?.intentID {
+                    inPlaceBaselines.removeValue(forKey: oldPendingID)
+                }
                 record.intent = nil
+                record.pendingTitleSync = nil
+                if hadPriorConversation || cleanWindowName != nil {
+                    record.windowName = cleanWindowName
+                }
+            } else if let cleanWindowName {
+                record.windowName = cleanWindowName
             }
             record.descriptor = descriptor ?? (sameConversation ? record.descriptor : nil)
             record.identity = identity
@@ -147,6 +473,10 @@ actor AgentRoleRecovery {
         guard busy.insert(id).inserted else { throw AgentWorkflowError("Recovery is already being checked.") }
         defer { busy.remove(id) }
         let exists = try await paneExists(id)
+        // Capture window identity, title and rename revision before awaiting
+        // native history recovery so manual renames saved during descriptor
+        // reconstruction are never mistaken for the pre-restore baseline.
+        let initialBaseline = exists ? await currentWindowBaseline(id) : nil
         let original = try entry(id)
         var record = original ?? Entry(agentID: id)
         guard record.invalidated != true else {
@@ -174,19 +504,52 @@ actor AgentRoleRecovery {
             intent.pane = try await locate(intent.id)
         }
         if intent.pane == nil, !intent.attempted {
+            let baseline = initialBaseline
+            let previousWindowName = baseline?.windowName
+            let retainedForResolution = Self.nonPlaceholderTitle(previousWindowName) ?? record.windowName
+            let resolvedTitle = (try? await resolveTitle(id, retainedForResolution)).flatMap(Self.normalizedRoleTitle)
+                ?? Self.normalizedRoleTitle(intent.title)
             guard try entry(id) == record else { throw AgentWorkflowError("The saved conversation changed. Refresh before resuming.") }
+            if let oldPendingID = record.pendingTitleSync?.intentID {
+                inPlaceBaselines.removeValue(forKey: oldPendingID)
+            }
             intent.inPlace = exists
             intent.attempted = true
+            intent.title = resolvedTitle
+            intent.titleSyncDone = nil
+            intent.previousWindowName = previousWindowName
+            intent.windowTitleApplied = exists ? false : true
             record.intent = intent
+            record.pendingTitleSync = nil
+            if let baseline {
+                inPlaceBaselines[intent.id] = baseline
+            } else {
+                inPlaceBaselines.removeValue(forKey: intent.id)
+            }
             try save(record)
             // Persist uncertainty before entering a launch which may lose its reply.
+            launching.insert(id)
+            defer { launching.remove(id) }
             do {
-                intent.pane = try await intent.inPlace == true
-                    ? resumeExisting(intent.id, id, descriptor)
-                    : launch(intent.id, descriptor)
+                if intent.inPlace == true {
+                    let resumed = try await resumeExisting(intent.id, id, descriptor, resolvedTitle, baseline)
+                    intent.pane = resumed.pane
+                    intent.title = Self.normalizedRoleTitle(resumed.title)
+                    intent.windowTitleApplied = resumed.windowTitleApplied
+                    if intent.previousWindowName == nil {
+                        intent.previousWindowName = resumed.previousWindowName
+                    }
+                    if let resumedBaseline = resumed.windowBaseline {
+                        inPlaceBaselines[intent.id] = resumedBaseline
+                    }
+                } else {
+                    intent.pane = try await launch(intent.id, id, descriptor, resolvedTitle)
+                }
             } catch let error as NotLaunched {
+                inPlaceBaselines.removeValue(forKey: intent.id)
                 if var latest = try entry(id), latest.intent?.id == intent.id {
                     latest.intent?.attempted = false
+                    latest.intent?.titleSyncDone = nil
                     try save(latest)
                 }
                 throw AgentWorkflowError(error.reason)
@@ -199,9 +562,35 @@ actor AgentRoleRecovery {
         }
         record = current
         if record.intent?.id == intent.id {
+            if record.intent?.titleSyncDone == true {
+                intent.title = nil
+                intent.titleSyncDone = true
+                intent.windowTitleApplied = true
+            }
             record.intent = intent
+            if intent.windowTitleApplied == true || Self.normalizedRoleTitle(intent.title) == nil {
+                inPlaceBaselines.removeValue(forKey: intent.id)
+            }
             try save(record)
-        } else if intent.inPlace != true || record.intent != nil {
+        } else if intent.inPlace == true, record.intent == nil {
+            // A concurrent live capture already settled this intent.
+            // Keep it cleared and carry the final effective title into pendingTitleSync.
+            if record.pendingTitleSync?.intentID == intent.id {
+                if let effectiveTitle = Self.normalizedRoleTitle(intent.title) {
+                    record.pendingTitleSync?.title = effectiveTitle
+                    record.pendingTitleSync?.restoreWindowFrom = intent.windowTitleApplied == true ? nil : intent.previousWindowName
+                    if intent.windowTitleApplied == true {
+                        inPlaceBaselines.removeValue(forKey: intent.id)
+                    }
+                } else {
+                    record.pendingTitleSync = nil
+                    inPlaceBaselines.removeValue(forKey: intent.id)
+                }
+                try save(record)
+            } else {
+                inPlaceBaselines.removeValue(forKey: intent.id)
+            }
+        } else {
             throw AgentWorkflowError("The recovery request changed. Check its terminal.")
         }
         // A concurrent live capture may already have settled this intent.
@@ -222,7 +611,7 @@ actor AgentRoleRecovery {
             throw AgentWorkflowError("The recovery terminal is running a different conversation. Check the terminal tab.")
         }
         guard
-            let latest = try entry(id), latest.invalidated != true,
+            var latest = try entry(id), latest.invalidated != true,
             latest.descriptor?.sessionID == live.conversationID, latest.descriptor?.pluginID == live.pluginID,
             latest.intent?.id == intent.id || (intent.inPlace == true && latest.intent == nil) else {
             throw AgentWorkflowError("The saved conversation changed during recovery. Check its terminal.")
@@ -230,8 +619,86 @@ actor AgentRoleRecovery {
         if intent.inPlace == true {
             // A later normal exit may be explicitly resumed again in this pane.
             try confirmResume(live)
+        } else if latest.intent?.titleSyncDone != true, let title = Self.normalizedRoleTitle(latest.intent?.title ?? intent.title) {
+            latest.intent?.titleSyncDone = true
+            try save(latest)
+            onResumedTitleSync(ResumedTitleSync(
+                intentID: intent.id,
+                paneID: live.paneID,
+                workspacePane: live.workspacePane,
+                pluginID: live.pluginID,
+                runtimeID: live.processRuntimeID,
+                conversationID: live.conversationID,
+                title: title
+            ))
         }
         return live
+    }
+
+    nonisolated static func normalizedRoleTitle(_ raw: String?) -> String? {
+        guard
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+            AgentTabRenameInput.validTitle(trimmed) else { return nil }
+        return trimmed
+    }
+
+    nonisolated static func nonPlaceholderTitle(_ raw: String?) -> String? {
+        guard let title = normalizedRoleTitle(raw) else { return nil }
+        if title == "Resume" || TmuxService.knownShells.contains(title) {
+            return nil
+        }
+        return title
+    }
+
+    nonisolated static func bindingWindowName(_ displayName: String?) -> String? {
+        guard let displayName else { return nil }
+        let raw: String
+        if let range = displayName.range(of: " · ") {
+            raw = String(displayName[range.upperBound...])
+        } else {
+            raw = displayName
+        }
+        return normalizedRoleTitle(raw)
+    }
+
+    nonisolated static func titleForSavedRole(
+        _ id: AgentID,
+        retainedWindowName: String? = nil,
+        main: OrbieRecord,
+        orbiters: OrbiterIndex
+    ) -> String? {
+        guard main.hostID == id.hostID, orbiters.hostID == id.hostID else { return nil }
+        if let orbiter = orbiters.agents.first(where: { $0.agentID == id }) {
+            if
+                let bot = orbiter.bot,
+                !bot.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                let botTitle = normalizedRoleTitle(bot.displayName) {
+                return botTitle
+            }
+            if let retained = nonPlaceholderTitle(retainedWindowName) {
+                return retained
+            }
+            if let fromBinding = nonPlaceholderTitle(bindingWindowName(orbiter.binding?.displayName)) {
+                return fromBinding
+            }
+            if let fromCreation = normalizedRoleTitle(orbiter.creation?.title) {
+                return fromCreation
+            }
+            if main.target?.agentID == id {
+                return nonPlaceholderTitle(bindingWindowName(main.binding?.displayName)) ?? "Orbie"
+            }
+            return nil
+        }
+        if main.target?.agentID == id {
+            if let retained = nonPlaceholderTitle(retainedWindowName) {
+                return retained
+            }
+            if let fromBinding = nonPlaceholderTitle(bindingWindowName(main.binding?.displayName)) {
+                return fromBinding
+            }
+            return "Orbie"
+        }
+        return nil
     }
 
     static func descriptorForSavedRole(
@@ -283,6 +750,10 @@ actor AgentRoleRecovery {
         } else {
             entries.append(entry)
         }
+        try write(entries)
+    }
+
+    private func write(_ entries: [Entry]) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try JSONEncoder().encode(entries).write(to: file, options: .atomic)
     }

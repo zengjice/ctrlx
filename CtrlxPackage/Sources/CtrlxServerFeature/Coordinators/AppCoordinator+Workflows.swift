@@ -245,6 +245,7 @@ extension AppCoordinator {
         await agentMessages?.shutdown()
         agentMessages = nil
         agentRuntimeCatalog = nil
+        cancelRoleResumeTitleSyncTasks()
         agentRoleRecovery = nil
         await orbiters?.shutdown()
         orbiters = nil

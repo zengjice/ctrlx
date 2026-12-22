@@ -218,6 +218,8 @@
 
         @ObservationIgnored var agentRuntimeCatalog: AgentRuntimeCatalog?
         @ObservationIgnored var agentRoleRecovery: AgentRoleRecovery?
+        @ObservationIgnored var roleResumeTitleSyncTasks: [UUID: Task<Void, Never>] = [:]
+        @ObservationIgnored var roleResumeTitleSyncRetryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(3)]
         @ObservationIgnored var orbieSessionPlacement: OrbieSessionPlacement?
         @ObservationIgnored var agentMessages: AgentMessageService?
         @ObservationIgnored var agentMessageAutoResume: AgentMessageAutoResume?
@@ -3160,13 +3162,9 @@
                 onWindowClose: { [tmux] windowId in
                     try await tmux.killWindow(windowId)
                 },
-                onWindowSetName: { [tmux] windowId, name in
-                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else {
-                        throw APIError.invalidParams("name cannot be empty")
-                    }
-                    let target = try await tmux.captureWorkspacePane(target: windowId)
-                    try await tmux.renameWindow(target: windowId, name: trimmed, expectedWorkspacePane: target.identity)
+                onWindowSetName: { [weak self] windowId, name in
+                    guard let self else { throw AgentWorkflowError("Host unavailable.") }
+                    try await self.renameCLIWindow(windowId, name: name)
                 },
                 onPaneList: { [tmux, winManager] windowId, paneId in
                     let panes = await tmux.refreshPanes()
