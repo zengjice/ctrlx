@@ -9,8 +9,8 @@ public struct MacOrbiePanelView: View {
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
     private var selectedID: String? {
-        get { coordinator.orbiePanel.selectedAgentID }
-        nonmutating set { coordinator.orbiePanel.selectedAgentID = newValue }
+        get { coordinator.orbiePanel.selectedChatID }
+        nonmutating set { coordinator.orbiePanel.selectedChatID = newValue }
     }
 
     @State private var query = ""
@@ -227,7 +227,7 @@ public struct MacOrbiePanelView: View {
                             },
                             onConversationRedirect: { canonical in
                                 if selectedID != nil, selectedID != canonical {
-                                    coordinator.orbiePanel.resolveSelectedAgentID(canonical)
+                                    coordinator.orbiePanel.resolveSelectedChatID(canonical)
                                 }
                             },
                             onLatestPageLoaded: { requestID in
@@ -285,7 +285,7 @@ public struct MacOrbiePanelView: View {
         }
         .onChange(of: [selectedID, record?.id], initial: true) {
             if let id = record?.id, id != selectedID {
-                coordinator.orbiePanel.resolveSelectedAgentID(id)
+                coordinator.orbiePanel.resolveSelectedChatID(id)
             }
             latestSnapshot = nil
         }

@@ -114,7 +114,22 @@ final public class MirrorWindowManager {
     @ObservationIgnored private let roomInteractions = RoomInteractionStore()
     @ObservationIgnored private var fallbackInteractionsBySessionName: [String: Date] = [:]
     @ObservationIgnored private var lastRecordedInteraction: (roomKey: String, date: Date)?
+    private struct VerifiedHookOwner {
+        let pluginID: String
+        let processID: String
+        let runtimeID: String
+        var firstDeadObservedAt: ContinuousClock.Instant?
+        var lastDeadObservedAt: ContinuousClock.Instant?
+        var consecutiveDeadScans = 0
+    }
+
     @ObservationIgnored private var localRoundTimer = AgentLocalRoundTimer()
+    @ObservationIgnored private var ambiguousClaudeSessionIDs: Set<String> = []
+    @ObservationIgnored private var verifiedHookOwners: [String: VerifiedHookOwner] = [:]
+
+    /// Minimum elapsed time between two distinct dead-process scans before
+    /// retiring a crashed hook-owned session back to a plain shell.
+    static let hookDeadGracePeriod: Duration = .seconds(2)
 
     /// Called when session metadata (description, color, emoji, or pinned) changes,
     /// to push updated state to viewers.
@@ -149,6 +164,12 @@ final public class MirrorWindowManager {
     /// Called after a tmux refresh prunes stale pane entries or shared layout
     /// window IDs. The coordinator broadcasts the resulting snapshot.
     public var onPaneStatesPruned: (@MainActor @Sendable () async -> Void)?
+
+    /// Called when stale panes are removed from `paneStates`. `closedPanes`
+    /// carries each explicitly closed pane's prior instance/server metadata, and
+    /// `prunedWindowIDs` contains window UUIDs that belonged to those closed
+    /// panes and no longer have any surviving pane.
+    public var onClosedPanesPruned: (@MainActor @Sendable (_ closedPanes: [ClosedPanePruneTarget], _ prunedWindowIDs: Set<UUID>) async -> Void)?
 
     /// Called when reconciliation changes a pane's Agent state or classification.
     /// The coordinator updates connected Viewers.
@@ -234,6 +255,32 @@ final public class MirrorWindowManager {
         if event.notification?.isQuestion == true {
             clearCLISessionState(forSessionOfPane: paneID)
         }
+        _ = refreshAgentControlTargets()
+    }
+
+    /// Optional hook wired by AppCoordinator so `PaneState.agentControlTarget` can
+    /// publish verified out-of-band native identities (e.g. pre-turn-1 Codex threads)
+    /// without mutating `PaneState.claudeSessionID`.
+    var nativeControlIdentityLookup: (@MainActor @Sendable (_ pluginID: String, _ paneID: String, _ processID: Int32, _ runtimeID: String) -> AgentNativeControlIdentity?)?
+
+    /// Last verified live rollout writer for non-native Codex/Traex panes.
+    /// Cleared on session exit, process replacement, or mismatch. Transient
+    /// missing writers are not pinned so later refreshes can recover once ready.
+    private var verifiedWriterSessionsByPane: [String: (runtimeID: String, sessionID: String)] = [:]
+
+    func recordVerifiedWriter(paneID: String, runtimeID: String, sessionID: String) {
+        verifiedWriterSessionsByPane[paneID] = (runtimeID: runtimeID, sessionID: sessionID)
+    }
+
+    func clearVerifiedWriter(forPane paneID: String) {
+        verifiedWriterSessionsByPane.removeValue(forKey: paneID)
+    }
+
+    func verifiedWriterSessionID(forPane paneID: String, runtimeID: String) -> String? {
+        guard let record = verifiedWriterSessionsByPane[paneID], record.runtimeID == runtimeID else {
+            return nil
+        }
+        return record.sessionID
     }
 
     /// Updates the pane states dictionary from tmux pane metadata.
@@ -249,7 +296,7 @@ final public class MirrorWindowManager {
     /// confident server-down paths, so we trust them here. Surprising wipes
     /// are still observable via the warnings below and the producer-side logs.
     @discardableResult
-    public func updatePaneStates(from panes: [PaneInfo]) -> Bool {
+    public func updatePaneStates(from panes: [PaneInfo], observedAt: ContinuousClock.Instant? = nil) -> Bool {
         settings.reconcileLocalRoomOrder(previousPaneStates: paneStates, panes: panes)
         if panes.isEmpty && !paneStates.isEmpty {
             logger.warning("updatePaneStates clearing non-empty state from empty panes", metadata: [
@@ -354,13 +401,47 @@ final public class MirrorWindowManager {
             guard !currentPaneIds.contains(paneId) else { return false }
             return updatedStates[paneId]?.sessionName.isEmpty == false
         }
+        let closedWindowIDs = Set(stalePaneIds.compactMap { updatedStates[$0]?.workspaceIdentity?.windowID })
+        var closedTargets: [ClosedPanePruneTarget] = []
+        closedTargets.reserveCapacity(stalePaneIds.count)
         for paneId in stalePaneIds {
+            let state = updatedStates[paneId]
+            let serverProcessID = ClosedPanePruneTarget.parseServerProcessID(state?.workspaceIdentity?.serverID)
+            let ownerPluginID: String?
+            let ownerProcessID: String?
+            let ownerRuntimeID: String?
             if let binding = recordedAgentBinding(forPane: paneId) {
-                approvalRecovery.remove(binding)
+                ownerPluginID = binding.pluginID
+                ownerProcessID = binding.processID
+                ownerRuntimeID = binding.runtimeID
+            } else if let hookOwner = verifiedHookOwners[paneId] {
+                ownerPluginID = hookOwner.pluginID
+                ownerProcessID = hookOwner.processID
+                ownerRuntimeID = hookOwner.runtimeID
+            } else if let owner = recoveredApprovalOwners[paneId] {
+                ownerPluginID = owner.pluginID
+                ownerProcessID = owner.processID
+                ownerRuntimeID = owner.runtimeID
+            } else {
+                ownerPluginID = state?.agentSession?.pluginID
+                ownerProcessID = nil
+                ownerRuntimeID = state?.agentSession?.processRuntimeID
             }
+            closedTargets.append(ClosedPanePruneTarget(
+                paneID: paneId,
+                pluginID: ownerPluginID,
+                processID: ownerProcessID,
+                runtimeID: ownerRuntimeID,
+                serverProcessID: serverProcessID,
+                observedAt: observedAt
+            ))
+
+            removeApprovalRecovery(forPane: paneId, workspace: state?.workspaceIdentity)
             recoveredApprovalOwners.removeValue(forKey: paneId)
             identityWrites.removeValue(forKey: paneId)?.task?.cancel()
             rememberedAgentIdentities.removeValue(forKey: paneId)
+            verifiedWriterSessionsByPane.removeValue(forKey: paneId)
+            verifiedHookOwners.removeValue(forKey: paneId)
             processDetectedPaneIds.remove(paneId)
             suppressedAgentProcessIDs.removeValue(forKey: paneId)
             lastDetectedAgentProcesses.removeValue(forKey: paneId)
@@ -368,6 +449,16 @@ final public class MirrorWindowManager {
             questionSequences.removeValue(forKey: paneId)
             updatedStates.removeValue(forKey: paneId)
             changed = true
+        }
+        let livePaneIDsAfterPrune = Set(updatedStates.keys)
+        let prunedWindowIDs: Set<UUID>
+        if !closedTargets.isEmpty {
+            localRoundTimer.retain(panes: livePaneIDsAfterPrune)
+            ambiguousClaudeSessionIDs.removeAll(keepingCapacity: true)
+            let survivingWindowIDs = Set(updatedStates.values.compactMap { $0.workspaceIdentity?.windowID })
+            prunedWindowIDs = closedWindowIDs.subtracting(survivingWindowIDs)
+        } else {
+            prunedWindowIDs = []
         }
         if !fallbackInteractionsBySessionName.isEmpty {
             let survivingSessions = Set(updatedStates.values.map(\.sessionName))
@@ -377,6 +468,9 @@ final public class MirrorWindowManager {
         }
         if changed {
             paneStates = updatedStates
+        }
+        if refreshAgentControlTargets() {
+            changed = true
         }
         let routes = panes == tmuxService.panes ? tmuxService.layoutPanes : panes
         let previousWindows = layoutWindowsBySession
@@ -464,6 +558,9 @@ final public class MirrorWindowManager {
         // its own — and the iOS badge is push-driven, so the host must emit the
         // decrease explicitly (issue #702; agent sessions get the same
         // treatment via `sessionEnded`).
+        if !closedTargets.isEmpty {
+            Task { await onClosedPanesPruned?(closedTargets, prunedWindowIDs) }
+        }
         if !stalePaneIds.isEmpty || layoutChanged {
             Task { await onPaneStatesPruned?() }
         }
@@ -735,7 +832,7 @@ final public class MirrorWindowManager {
                 // reconciliation from this refresh no longer dismisses an
                 // open popup mid-hover.
                 let panes = await self.tmuxService.refreshPanes()
-                self.updatePaneStates(from: panes)
+                self.updatePaneStates(from: panes, observedAt: self.tmuxService.lastRefreshStartedAt)
                 await self.refreshGitBranches()
             }
         }
@@ -967,15 +1064,144 @@ final public class MirrorWindowManager {
         verifyingConversationForProcessID: String? = nil
     ) async -> [String: TmuxService.DetectedAgentPane]? {
         guard
-            let panes = await tmuxService.detectAgentPanesIfAvailable(
+            let scan = await tmuxService.detectAgentProcessScanIfAvailable(
                 processNamesByPlugin: processNamesByPlugin, refreshSnapshot: refreshSnapshot
             ), !Task.isCancelled else { return nil }
-        let changed = reconcileDetectedAgentSessions(panes)
-        let restored = await restoreNativeAgentIdentities(from: panes, processNamesByPlugin: processNamesByPlugin, verifyingConversationForProcessID: verifyingConversationForProcessID)
-        if changed || restored {
+        let panes = scan.detected
+        let matchedPanes = panes.filter { paneId, info in
+            info.matchesWorkspaceServer(paneStates[paneId]?.workspaceIdentity)
+        }
+        let changed = reconcileDetectedAgentSessions(
+            panes,
+            paneLiveness: scan.paneLiveness,
+            capturedAt: scan.capturedAt
+        )
+        let restored = await restoreNativeAgentIdentities(from: matchedPanes, processNamesByPlugin: processNamesByPlugin, verifyingConversationForProcessID: verifyingConversationForProcessID)
+        let targetsChanged = refreshAgentControlTargets()
+        if changed || restored || targetsChanged {
             await onAgentProcessReconciliationChanged?()
         }
-        return Task.isCancelled ? nil : panes
+        return Task.isCancelled ? nil : matchedPanes
+    }
+
+    /// Probes the live rollout writer once for a non-native Codex/Traex pane
+    /// whose current `(runtimeID, claudeSessionID)` does not yet have a matching
+    /// verified writer (or when an explicit verification was requested).
+    private func verifyNonNativeControlWriterIfNeeded(
+        paneID: String,
+        info: TmuxService.DetectedAgentPane,
+        verifyingConversationForProcessID: String?,
+        probedInThisRefresh: inout Set<String>
+    ) async {
+        guard !probedInThisRefresh.contains(paneID) else { return }
+        guard CodexProcessSessionReader.supports(pluginID: info.pluginID) else { return }
+        guard
+            info.processIDs.count == 1,
+            let pidString = info.processIDs.first,
+            let pid = Int32(pidString),
+            let runtime = agentIdentities.runtimeID(pidString) else {
+            clearVerifiedWriter(forPane: paneID)
+            return
+        }
+        if nativeControlIdentityLookup?(info.pluginID, paneID, pid, runtime) != nil {
+            return
+        }
+        guard
+            let cachedSessionID = paneStates[paneID]?.claudeSessionID,
+            AgentControlConversationValidation.isVerifiedConversationID(cachedSessionID, pluginID: info.pluginID, paneID: paneID) else {
+            return
+        }
+        let explicitlyRequested = verifyingConversationForProcessID == pidString
+        if !explicitlyRequested, verifiedWriterSessionID(forPane: paneID, runtimeID: runtime) == cachedSessionID {
+            return
+        }
+        probedInThisRefresh.insert(paneID)
+        let writerID = await agentIdentities.codexSessionID(pidString, runtime)
+        guard
+            !Task.isCancelled,
+            lastDetectedAgentProcesses[paneID]?.pluginID == info.pluginID,
+            lastDetectedAgentProcesses[paneID]?.processIDs == info.processIDs,
+            agentIdentities.runtimeID(pidString) == runtime else {
+            clearVerifiedWriter(forPane: paneID)
+            return
+        }
+        if
+            let writerID,
+            AgentControlConversationValidation.isVerifiedConversationID(writerID, pluginID: info.pluginID, paneID: paneID) {
+            recordVerifiedWriter(paneID: paneID, runtimeID: runtime, sessionID: writerID)
+        } else {
+            clearVerifiedWriter(forPane: paneID)
+        }
+    }
+
+    /// Recomputes `PaneState.agentControlTarget` for every pane from live native
+    /// control bindings or verified session identity. Never touches `claudeSessionID`.
+    @discardableResult
+    func refreshAgentControlTargets() -> Bool {
+        var changed = false
+        for paneID in Array(paneStates.keys) {
+            let desired = computeAgentControlTarget(forPane: paneID)
+            if paneStates[paneID]?.agentControlTarget != desired {
+                paneStates[paneID]?.agentControlTarget = desired
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    func liveAgentControlTarget(forPane paneID: String) -> AgentSessionControlTarget? {
+        computeAgentControlTarget(forPane: paneID)
+    }
+
+    private func computeAgentControlTarget(forPane paneID: String) -> AgentSessionControlTarget? {
+        guard
+            let pane = paneStates[paneID],
+            let session = pane.agentSession,
+            let workspace = pane.workspaceIdentity,
+            let binding = currentAgentBinding(forPane: paneID),
+            binding.pluginID == session.pluginID,
+            binding.workspacePane.isSamePane(as: workspace),
+            !binding.runtimeID.isEmpty,
+            let pid = Int32(binding.processID) else {
+            return nil
+        }
+        if let native = nativeControlIdentityLookup?(session.pluginID, paneID, pid, binding.runtimeID) {
+            switch native.state {
+            case let .verified(conversationID):
+                if
+                    let claudeID = pane.claudeSessionID,
+                    AgentControlConversationValidation.isVerifiedConversationID(claudeID, pluginID: session.pluginID, paneID: paneID),
+                    claudeID != conversationID {
+                    return nil
+                }
+                return AgentSessionControlTarget(
+                    workspacePane: workspace,
+                    pluginID: session.pluginID,
+                    runtimeID: binding.runtimeID,
+                    conversationID: conversationID
+                )
+            case .initialUnbound,
+                 .switching,
+                 .unknown:
+                return nil
+            }
+        }
+        guard
+            let conversationID = pane.claudeSessionID,
+            AgentControlConversationValidation.isVerifiedConversationID(conversationID, pluginID: session.pluginID, paneID: paneID) else {
+            return nil
+        }
+        if CodexProcessSessionReader.supports(pluginID: session.pluginID) {
+            guard verifiedWriterSessionID(forPane: paneID, runtimeID: binding.runtimeID) == conversationID else {
+                return nil
+            }
+        }
+        return AgentSessionControlTarget(
+            workspacePane: workspace,
+            pluginID: session.pluginID,
+            runtimeID: binding.runtimeID,
+            conversationID: conversationID
+        )
     }
 
     @discardableResult
@@ -1072,6 +1298,7 @@ final public class MirrorWindowManager {
         verifyingConversationForProcessID: String?
     ) async -> Bool {
         var changed = false
+        var probedInThisRefresh: Set<String> = []
         for (paneID, info) in detected {
             // Read after pending writes. Keep the last write ID even after it
             // finishes so an earlier read cannot restore an obsolete record.
@@ -1084,32 +1311,41 @@ final public class MirrorWindowManager {
             let identity = await agentIdentities.load(paneID)
             guard !Task.isCancelled, identityWrites[paneID]?.id == write?.id else { continue }
             if !processDetectedPaneIds.contains(paneID) {
-                guard
+                if
                     !Task.isCancelled, let pane = paneStates[paneID],
                     let source = AgentForkSource(pane: pane), source.pluginID == info.pluginID,
                     info.processIDs.count == 1, let pid = info.processIDs.first,
-                    let runtime = agentIdentities.runtimeID(pid), pane.agentSession?.processRuntimeID == runtime
-                else { continue }
-                let current = identity?.current(in: pane, detected: info, runtimeID: runtime)
-                if let current, current.source == identity?.source {
-                    continue
+                    let runtime = agentIdentities.runtimeID(pid), pane.agentSession?.processRuntimeID == runtime {
+                    let current = identity?.current(in: pane, detected: info, runtimeID: runtime)
+                    if let current, current.source == identity?.source {
+                        await verifyNonNativeControlWriterIfNeeded(paneID: paneID, info: info, verifyingConversationForProcessID: verifyingConversationForProcessID, probedInThisRefresh: &probedInThisRefresh)
+                        continue
+                    }
+                    // Retry missing writes from authenticated hook state. Codex also
+                    // proves that /new has not since changed its active writer.
+                    if current == nil, info.pluginID == "codex" {
+                        probedInThisRefresh.insert(paneID)
+                        let owns = await agentIdentities.codexOwnsSession(pid, runtime, source.sessionID)
+                        guard !Task.isCancelled else { continue }
+                        if !owns {
+                            clearVerifiedWriter(forPane: paneID)
+                            continue
+                        }
+                        recordVerifiedWriter(paneID: paneID, runtimeID: runtime, sessionID: source.sessionID)
+                    }
+                    guard
+                        !Task.isCancelled, !processDetectedPaneIds.contains(paneID),
+                        paneStates[paneID].flatMap(AgentForkSource.init(pane:)) == source,
+                        paneStates[paneID]?.agentSession?.processRuntimeID == runtime,
+                        agentIdentities.runtimeID(pid) == runtime
+                    else { continue }
+                    rememberedAgentIdentities.removeValue(forKey: paneID)
+                    await rememberAgentSessionIdentity(
+                        forPane: paneID, processNamesByPlugin: processNamesByPlugin,
+                        recoveredIdentity: .init(source: source, processID: pid, runtimeID: runtime)
+                    )
                 }
-                // Retry missing writes from authenticated hook state. Codex also
-                // proves that /new has not since changed its active writer.
-                if current == nil, info.pluginID == "codex", await !agentIdentities.codexOwnsSession(pid, runtime, source.sessionID) {
-                    continue
-                }
-                guard
-                    !Task.isCancelled, !processDetectedPaneIds.contains(paneID),
-                    paneStates[paneID].flatMap(AgentForkSource.init(pane:)) == source,
-                    paneStates[paneID]?.agentSession?.processRuntimeID == runtime,
-                    agentIdentities.runtimeID(pid) == runtime
-                else { continue }
-                rememberedAgentIdentities.removeValue(forKey: paneID)
-                await rememberAgentSessionIdentity(
-                    forPane: paneID, processNamesByPlugin: processNamesByPlugin,
-                    recoveredIdentity: .init(source: source, processID: pid, runtimeID: runtime)
-                )
+                await verifyNonNativeControlWriterIfNeeded(paneID: paneID, info: info, verifyingConversationForProcessID: verifyingConversationForProcessID, probedInThisRefresh: &probedInThisRefresh)
                 continue
             }
             guard
@@ -1122,6 +1358,7 @@ final public class MirrorWindowManager {
             let verifiesWriter = info.pluginID == "antigravity" || (CodexProcessSessionReader.supports(pluginID: info.pluginID) && verifyingConversationForProcessID.map { info.processIDs == [$0] } == true)
             var verifiedSessionID: String?
             if verifiesWriter, info.processIDs.count == 1, let pid = info.processIDs.first, let runtime = agentIdentities.runtimeID(pid) {
+                probedInThisRefresh.insert(paneID)
                 verifiedSessionID = await agentIdentities.nativeSessionID(pluginID: info.pluginID, processID: pid, runtimeID: runtime)
                 guard
                     !Task.isCancelled, processDetectedPaneIds.contains(paneID),
@@ -1129,6 +1366,15 @@ final public class MirrorWindowManager {
                     lastDetectedAgentProcesses[paneID]?.pluginID == info.pluginID,
                     lastDetectedAgentProcesses[paneID]?.processIDs == info.processIDs,
                     agentIdentities.runtimeID(pid) == runtime else { continue }
+                if CodexProcessSessionReader.supports(pluginID: info.pluginID) {
+                    if
+                        let verifiedSessionID,
+                        AgentControlConversationValidation.isVerifiedConversationID(verifiedSessionID, pluginID: info.pluginID, paneID: paneID) {
+                        recordVerifiedWriter(paneID: paneID, runtimeID: runtime, sessionID: verifiedSessionID)
+                    } else {
+                        clearVerifiedWriter(forPane: paneID)
+                    }
+                }
             }
             if
                 let identity, !verifiesWriter || verifiedSessionID == identity.source.sessionID,
@@ -1146,6 +1392,10 @@ final public class MirrorWindowManager {
                     current.source != identity.source {
                     await rememberAgentSessionIdentity(forPane: paneID, processNamesByPlugin: processNamesByPlugin, recoveredIdentity: current)
                 }
+                // Cold-start recovery from persisted disk identity has not yet verified
+                // the live rollout writer in this Host run. Probe once so matching
+                // sessions publish `agentControlTarget` while steady refreshes stay 0-probe.
+                await verifyNonNativeControlWriterIfNeeded(paneID: paneID, info: info, verifyingConversationForProcessID: verifyingConversationForProcessID, probedInThisRefresh: &probedInThisRefresh)
                 continue
             }
             if pane.claudeSessionID != nil {
@@ -1159,8 +1409,10 @@ final public class MirrorWindowManager {
             }
             guard
                 AgentSessionIdentityClient.supportsNativeDiscovery(pluginID: info.pluginID), info.processIDs.count == 1, let pid = info.processIDs.first,
-                let runtime = agentIdentities.runtimeID(pid),
-                let sessionID = verifiesWriter ? verifiedSessionID : await agentIdentities.nativeSessionID(pluginID: info.pluginID, processID: pid, runtimeID: runtime),
+                let runtime = agentIdentities.runtimeID(pid) else { continue }
+            probedInThisRefresh.insert(paneID)
+            let rawSessionID = verifiesWriter ? verifiedSessionID : await agentIdentities.nativeSessionID(pluginID: info.pluginID, processID: pid, runtimeID: runtime)
+            guard
                 !Task.isCancelled, processDetectedPaneIds.contains(paneID),
                 identityWrites[paneID]?.id == write?.id,
                 lastDetectedAgentProcesses[paneID]?.pluginID == info.pluginID,
@@ -1170,9 +1422,23 @@ final public class MirrorWindowManager {
                 current.sessionName == pane.sessionName, current.stableWindowId == pane.stableWindowId,
                 current.workspaceIdentity == pane.workspaceIdentity
             else { continue }
+            guard let sessionID = rawSessionID else {
+                if CodexProcessSessionReader.supports(pluginID: info.pluginID) {
+                    clearVerifiedWriter(forPane: paneID)
+                }
+                continue
+            }
             current.claudeSessionID = sessionID
-            guard let source = AgentForkSource(pane: current) else { continue }
+            guard let source = AgentForkSource(pane: current) else {
+                if CodexProcessSessionReader.supports(pluginID: info.pluginID) {
+                    clearVerifiedWriter(forPane: paneID)
+                }
+                continue
+            }
             paneStates[paneID]?.claudeSessionID = sessionID
+            if CodexProcessSessionReader.supports(pluginID: info.pluginID) {
+                recordVerifiedWriter(paneID: paneID, runtimeID: runtime, sessionID: sessionID)
+            }
             changed = true
             _ = reconcileRecoveredApproval(forPane: paneID)
             await rememberAgentSessionIdentity(
@@ -1205,6 +1471,11 @@ final public class MirrorWindowManager {
         }
     }
 
+    private static func uniqueValue<T: Hashable>(_ values: [T]) -> T? {
+        let unique = Set(values)
+        return unique.count == 1 ? unique.first : nil
+    }
+
     /// Reconciles process-detected agent panes without overriding plugin-owned
     /// sessions. New detections fill hook gaps; vanished processes only clear
     /// sessions that a previous process scan created.
@@ -1213,26 +1484,52 @@ final public class MirrorWindowManager {
     ///   metadata changed.
     @discardableResult
     public func reconcileDetectedAgentSessions(
-        _ panes: [String: TmuxService.DetectedAgentPane]
+        _ panes: [String: TmuxService.DetectedAgentPane],
+        paneLiveness: [String: TmuxService.PaneProcessLiveness]? = nil,
+        capturedAt: ContinuousClock.Instant? = nil
     ) -> Bool {
-        let detectedPaneIds = Set(panes.keys)
+        let scanServerID = Self.uniqueValue(
+            (panes.values.compactMap(\.serverID) + (paneLiveness?.values.compactMap(\.serverID) ?? []))
+                .filter { !$0.isEmpty }
+        )
+        let scanServerProcessID = Self.uniqueValue(
+            panes.values.compactMap(\.serverProcessID) + (paneLiveness?.values.compactMap(\.serverProcessID) ?? [])
+        )
+
+        func serverMatches(paneId: String) -> Bool {
+            guard let workspace = paneStates[paneId]?.workspaceIdentity else { return true }
+            let detectedServerID = panes[paneId]?.serverID ?? paneLiveness?[paneId]?.serverID ?? scanServerID
+            let detectedServerProcessID = panes[paneId]?.serverProcessID ?? paneLiveness?[paneId]?.serverProcessID ?? scanServerProcessID
+            return TmuxService.matchesWorkspaceServer(
+                workspace,
+                serverID: detectedServerID,
+                serverProcessID: detectedServerProcessID
+            )
+        }
+
+        let matchedPanes = panes.filter { serverMatches(paneId: $0.key) }
+        let detectedPaneIds = Set(matchedPanes.keys)
         var changed = false
 
-        for (paneId, processIDs) in suppressedAgentProcessIDs {
-            let remaining = processIDs.intersection(panes[paneId]?.processIDs ?? [])
+        for (paneId, processIDs) in suppressedAgentProcessIDs where serverMatches(paneId: paneId) {
+            let remaining = processIDs.intersection(matchedPanes[paneId]?.processIDs ?? [])
             suppressedAgentProcessIDs[paneId] = remaining.isEmpty ? nil : remaining
         }
         let previousProcesses = lastDetectedAgentProcesses
-        lastDetectedAgentProcesses = panes
+        var updatedLastDetected = matchedPanes
+        for (paneId, previous) in previousProcesses where !serverMatches(paneId: paneId) {
+            updatedLastDetected[paneId] = previous
+        }
+        lastDetectedAgentProcesses = updatedLastDetected
 
         // Clear only sessions created by this fallback. A transient `ps` miss
         // must never erase a plugin-owned working/waiting state.
-        for paneId in processDetectedPaneIds.subtracting(detectedPaneIds) {
+        for paneId in processDetectedPaneIds.subtracting(detectedPaneIds) where serverMatches(paneId: paneId) {
             processDetectedPaneIds.remove(paneId)
             changed = clearAgentSessionState(forPane: paneId) || changed
         }
 
-        for (paneId, info) in panes {
+        for (paneId, info) in matchedPanes {
             guard
                 paneStates[paneId] != nil,
                 !info.processIDs.isSubset(of: suppressedAgentProcessIDs[paneId] ?? [])
@@ -1287,10 +1584,83 @@ final public class MirrorWindowManager {
                 }
                 processDetectedPaneIds.insert(paneId)
                 changed = true
+            } else if
+                let session = paneStates[paneId]?.agentSession,
+                session.pluginID == info.pluginID,
+                info.processIDs.count == 1,
+                let pid = info.processIDs.first,
+                let runtime {
+                verifiedHookOwners[paneId] = VerifiedHookOwner(
+                    pluginID: info.pluginID,
+                    processID: pid,
+                    runtimeID: runtime
+                )
+            } else if verifiedHookOwners[paneId] != nil {
+                // Any detected Agent process breaks consecutive dead-shell scans,
+                // even when multiple peers or a short-lived process prevent verifying
+                // a single runtime ID on this tick.
+                verifiedHookOwners[paneId]?.firstDeadObservedAt = nil
+                verifiedHookOwners[paneId]?.lastDeadObservedAt = nil
+                verifiedHookOwners[paneId]?.consecutiveDeadScans = 0
             }
         }
 
-        for paneID in panes.keys {
+        if let paneLiveness {
+            let scanTime = capturedAt ?? .now
+            for paneId in Array(verifiedHookOwners.keys) where matchedPanes[paneId] == nil {
+                guard serverMatches(paneId: paneId) else { continue }
+                guard
+                    !processDetectedPaneIds.contains(paneId),
+                    let session = paneStates[paneId]?.agentSession,
+                    var owner = verifiedHookOwners[paneId],
+                    owner.pluginID == session.pluginID else {
+                    verifiedHookOwners.removeValue(forKey: paneId)
+                    continue
+                }
+                guard let liveness = paneLiveness[paneId] else {
+                    continue
+                }
+                if agentIdentities.runtimeID(owner.processID) == owner.runtimeID {
+                    owner.firstDeadObservedAt = nil
+                    owner.lastDeadObservedAt = nil
+                    owner.consecutiveDeadScans = 0
+                    verifiedHookOwners[paneId] = owner
+                    continue
+                }
+                if liveness.isDead {
+                    changed = clearAgentSessionState(forPane: paneId) || changed
+                    invalidateSavedConversation(forPane: paneId)
+                    continue
+                }
+                guard EditorOverride.isKnownShell(liveness.foregroundCommand) else {
+                    owner.firstDeadObservedAt = nil
+                    owner.lastDeadObservedAt = nil
+                    owner.consecutiveDeadScans = 0
+                    verifiedHookOwners[paneId] = owner
+                    continue
+                }
+                if let firstDead = owner.firstDeadObservedAt {
+                    if let lastDead = owner.lastDeadObservedAt, scanTime <= lastDead {
+                        continue
+                    }
+                    owner.consecutiveDeadScans += 1
+                    owner.lastDeadObservedAt = scanTime
+                    if owner.consecutiveDeadScans >= 2, scanTime - firstDead >= Self.hookDeadGracePeriod {
+                        changed = clearAgentSessionState(forPane: paneId) || changed
+                        invalidateSavedConversation(forPane: paneId)
+                    } else {
+                        verifiedHookOwners[paneId] = owner
+                    }
+                } else {
+                    owner.firstDeadObservedAt = scanTime
+                    owner.lastDeadObservedAt = scanTime
+                    owner.consecutiveDeadScans = 1
+                    verifiedHookOwners[paneId] = owner
+                }
+            }
+        }
+
+        for paneID in matchedPanes.keys {
             restoreProcessApprovals(paneID: paneID)
         }
         return changed
@@ -1317,18 +1687,36 @@ final public class MirrorWindowManager {
         return clearAgentSessionState(forPane: paneId)
     }
 
+    private func removeApprovalRecovery(forPane paneId: String, workspace: WorkspacePaneIdentity?) {
+        if let binding = recordedAgentBinding(forPane: paneId) {
+            approvalRecovery.remove(binding)
+        }
+        if let owner = recoveredApprovalOwners[paneId] {
+            approvalRecovery.remove(owner: owner)
+        }
+        if let hookOwner = verifiedHookOwners[paneId], let workspace {
+            approvalRecovery.remove(owner: AgentApprovalRecovery.Owner(
+                workspace: workspace,
+                pluginID: hookOwner.pluginID,
+                processID: hookOwner.processID,
+                runtimeID: hookOwner.runtimeID
+            ))
+        }
+    }
+
     private func clearAgentSessionState(forPane paneId: String, retiringProcess: Bool = true) -> Bool {
         guard paneStates[paneId]?.agentSession != nil else { return false }
         if retiringProcess {
-            if let binding = recordedAgentBinding(forPane: paneId) {
-                approvalRecovery.remove(binding)
-            }
+            removeApprovalRecovery(forPane: paneId, workspace: paneStates[paneId]?.workspaceIdentity)
             recoveredApprovalOwners.removeValue(forKey: paneId)
         }
         questionSequences.removeValue(forKey: paneId)
         identityWrites[paneId]?.task?.cancel()
         rememberedAgentIdentities.removeValue(forKey: paneId)
+        verifiedWriterSessionsByPane.removeValue(forKey: paneId)
+        verifiedHookOwners.removeValue(forKey: paneId)
         paneStates[paneId]?.agentSession = nil
+        paneStates[paneId]?.agentControlTarget = nil
         paneStates[paneId]?.yoloMode = false
         // Drop the OTEL telemetry joined to this session (issue #597) so a fresh
         // session in the same pane doesn't inherit the prior meter / mode.
@@ -1348,10 +1736,40 @@ final public class MirrorWindowManager {
 
     // MARK: - OTEL Telemetry Join + Stamp (issue #597)
 
-    /// Returns the pane currently bound to `sessionID` (the Claude `session.id`),
-    /// or `nil` if no pane has registered that id yet.
+    /// Resolves the unique pane bound to `sessionID`. Returns `.ambiguous` when
+    /// multiple panes share the same `claudeSessionID` (e.g., duplicate resume),
+    /// matching `AgentID.resolve` semantics so callers never pick an arbitrary pane.
+    public func resolvePaneId(forClaudeSessionID sessionID: String) -> AgentResolution<String> {
+        guard !sessionID.isEmpty else { return .missing }
+        var matched: String?
+        for (paneId, state) in paneStates where state.claudeSessionID == sessionID {
+            if matched != nil {
+                return .ambiguous
+            }
+            matched = paneId
+        }
+        return matched.map(AgentResolution.found) ?? .missing
+    }
+
+    /// Returns the unique pane currently bound to `sessionID`, or `nil` when
+    /// missing or ambiguous across multiple panes.
     public func paneId(forClaudeSessionID sessionID: String) -> String? {
-        paneStates.first(where: { $0.value.claudeSessionID == sessionID })?.key
+        switch resolvePaneId(forClaudeSessionID: sessionID) {
+        case let .found(paneId):
+            ambiguousClaudeSessionIDs.remove(sessionID)
+            return paneId
+        case .missing:
+            ambiguousClaudeSessionIDs.remove(sessionID)
+            return nil
+        case .ambiguous:
+            if ambiguousClaudeSessionIDs.count >= 128 {
+                ambiguousClaudeSessionIDs.removeAll(keepingCapacity: true)
+            }
+            if ambiguousClaudeSessionIDs.insert(sessionID).inserted {
+                logger.warning("Multiple panes match claudeSessionID; refusing to stamp telemetry/mode")
+            }
+            return nil
+        }
     }
 
     /// Stamps accumulated OTEL telemetry onto the pane bound to `sessionID`.
@@ -1459,6 +1877,27 @@ final public class MirrorWindowManager {
         // session to plugin ownership and proves any prior end suppression stale.
         processDetectedPaneIds.remove(paneId)
         suppressedAgentProcessIDs.removeValue(forKey: paneId)
+        if let owner = verifiedHookOwners[paneId] {
+            if owner.pluginID != pluginID || agentIdentities.runtimeID(owner.processID) != owner.runtimeID {
+                verifiedHookOwners.removeValue(forKey: paneId)
+            } else {
+                verifiedHookOwners[paneId]?.firstDeadObservedAt = nil
+                verifiedHookOwners[paneId]?.lastDeadObservedAt = nil
+                verifiedHookOwners[paneId]?.consecutiveDeadScans = 0
+            }
+        } else if
+            let detected = lastDetectedAgentProcesses[paneId],
+            detected.pluginID == pluginID,
+            detected.processIDs.count == 1,
+            let pid = detected.processIDs.first,
+            let runtime = agentIdentities.runtimeID(pid),
+            paneStates[paneId]?.agentSession?.processRuntimeID.map({ $0 == runtime }) ?? true {
+            verifiedHookOwners[paneId] = VerifiedHookOwner(
+                pluginID: pluginID,
+                processID: pid,
+                runtimeID: runtime
+            )
+        }
 
         // Ensure a session exists for this pane and set the state directly. Record
         // the project path so the sidebar has a name before the next tmux refresh
@@ -1496,6 +1935,7 @@ final public class MirrorWindowManager {
             paneStates[paneId]?.permissionMode = nil
             paneStates[paneId]?.permissionModeTrigger = nil
         }
+        _ = refreshAgentControlTargets()
 
         // Seed the current permission mode from the hook channel (issue #597).
         // Only the four tool/prompt/stop events carry it; others pass nil, which

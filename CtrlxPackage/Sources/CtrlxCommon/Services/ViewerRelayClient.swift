@@ -802,6 +802,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to set terminal split proportions"))
         case .closeTerminalTab where !workspaceInputState.supportsGuardedTerminalTabClose:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to close terminal tabs from this device."))
+        case .syncAgentSessionTitle where !workspaceInputState.supportsGuardedAgentControl:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to sync Agent session titles from this device."))
         default:
             break
         }
@@ -828,6 +830,8 @@ final public class ViewerRelayClient {
         case let .killTmuxWindow(spec):
             targetBinding = workspaceInputState.windowBinding(target: spec.windowId)
         case let .setWindowName(spec):
+            targetBinding = workspaceInputState.windowBinding(target: spec.windowId)
+        case let .syncAgentSessionTitle(spec):
             targetBinding = workspaceInputState.windowBinding(target: spec.windowId)
         case let .killTmuxSession(spec):
             targetBinding = workspaceInputState.sessionBinding(name: spec.sessionName)
@@ -889,6 +893,9 @@ final public class ViewerRelayClient {
             } catch { return .failure(error) }
         } else {
             expectedWorkspacePane = nil
+        }
+        if case .setWindowName = command.commandType, !workspaceInputState.supportsGuardedAgentControl {
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to rename tabs from this device."))
         }
         let readKey = CommandMessage(paneId: paneId, command: command.commandType, expectedWorkspacePane: expectedWorkspacePane).conditionalReadKey
         if coalesce, peerConnection?.connectionID != nil, let readKey, C.Response.self == CommandResponseMessage.self {
@@ -1066,7 +1073,7 @@ final public class ViewerRelayClient {
         case let .setAgentModelShortcuts(spec):
             return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
         case let .agentModelControls(spec):
-            return (try? await sendCommand(spec, paneId: paneId).get())?.success == true
+            return (try? await sendCommand(spec, paneId: paneId, timeout: AgentModelControls.commandTimeout).get())?.success == true
         case let .readDashboard(spec):
             return (try? await sendCommand(spec, paneId: "").get()) != nil
         case let .checkCtrlXAppUpdate(spec):
@@ -1136,7 +1143,9 @@ final public class ViewerRelayClient {
         case let .setSessionState(spec):
             return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
         case let .setWindowName(spec):
-            return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
+            return (try? await sendCommand(spec, paneId: "", timeout: SetWindowName.commandTimeout, inputBinding: inputBinding).get()) != nil
+        case let .syncAgentSessionTitle(spec):
+            return (try? await sendCommand(spec, paneId: "", timeout: SyncAgentSessionTitle.commandTimeout, inputBinding: inputBinding).get()) != nil
         case let .moveTmuxWindows(spec):
             return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
         case let .splitTmuxPane(spec):
@@ -2067,6 +2076,18 @@ final public class ViewerRelayClient {
                     spec.isConditional, !self.workspaceInputState.supportsConditionalMarkHandled {
                     return false
                 }
+                if
+                    case let .command(command) = message,
+                    case .setWindowName = command.command,
+                    !self.workspaceInputState.supportsGuardedAgentControl {
+                    return false
+                }
+                if
+                    case let .command(command) = message,
+                    case .syncAgentSessionTitle = command.command,
+                    !self.workspaceInputState.supportsGuardedAgentControl {
+                    return false
+                }
                 return true
             }, waitForForwarding: waitForForwarding, encode: { data in
                 try await e2eeService.encrypt(data)
@@ -2082,6 +2103,18 @@ final public class ViewerRelayClient {
                 if
                     case let .command(command) = message, case let .markHandled(spec) = command.command,
                     spec.isConditional, !self.workspaceInputState.supportsConditionalMarkHandled {
+                    return false
+                }
+                if
+                    case let .command(command) = message,
+                    case .setWindowName = command.command,
+                    !self.workspaceInputState.supportsGuardedAgentControl {
+                    return false
+                }
+                if
+                    case let .command(command) = message,
+                    case .syncAgentSessionTitle = command.command,
+                    !self.workspaceInputState.supportsGuardedAgentControl {
                     return false
                 }
                 do { try await task.send(.data(data))
@@ -2101,6 +2134,18 @@ final public class ViewerRelayClient {
             if
                 case let .command(command) = message, case let .markHandled(spec) = command.command,
                 spec.isConditional, !workspaceInputState.supportsConditionalMarkHandled {
+                return false
+            }
+            if
+                case let .command(command) = message,
+                case .setWindowName = command.command,
+                !workspaceInputState.supportsGuardedAgentControl {
+                return false
+            }
+            if
+                case let .command(command) = message,
+                case .syncAgentSessionTitle = command.command,
+                !workspaceInputState.supportsGuardedAgentControl {
                 return false
             }
             if

@@ -131,8 +131,8 @@ public struct AgentWorkflowApproval: Codable, Sendable, Equatable {
     }
 
     public func matches(_ instance: AgentWorkflowInstance) -> Bool {
-        target.matchesBinding(instance) && target.paneID == instance.paneID &&
-            target.workingDirectory == instance.workingDirectory && target.target == instance.target
+        target.matchesBinding(instance) && target.agentID == instance.agentID &&
+            target.paneID == instance.paneID && target.workingDirectory == instance.workingDirectory
     }
 }
 

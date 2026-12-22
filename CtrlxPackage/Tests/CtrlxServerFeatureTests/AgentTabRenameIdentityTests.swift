@@ -19,8 +19,11 @@ struct AgentTabRenameIdentityTests {
         let proof = try AgentSessionIdentity(source: #require(AgentForkSource(pane: live)), processID: "123", runtimeID: "runtime")
         let stored = LockIsolated<AgentSessionIdentity?>(proof)
         let writes = LockIsolated(0)
+        let windowTitle = LockIsolated("")
         let separator = String(PaneInfo.fieldSeparator)
-        let row = ["%1", "work", "0", "0", "codex", "/repo", "80", "5", "1", "", "", "", "1", "", "", "", "@1", workspace.serverID, workspace.sessionID.uuidString, workspace.windowID.uuidString, workspace.paneID.uuidString, "$1"].joined(separator: separator)
+        let makeRow: @Sendable () -> String = {
+            ["%1", "work", "0", "0", "codex", "/repo", "80", "5", "1", "", "", windowTitle.value, "1", "", "", "", "@1", workspace.serverID, workspace.sessionID.uuidString, workspace.windowID.uuidString, workspace.paneID.uuidString, "$1"].joined(separator: separator)
+        }
         let result: @Sendable (String, [String]) throws -> ProcessResult = { executable, arguments in
             let output: String
             if executable == "/bin/ps" {
@@ -31,9 +34,10 @@ struct AgentTabRenameIdentityTests {
             } else if arguments.last?.contains("#{pane_pid}") == true {
                 output = ["%1", "100", "/repo"].joined(separator: separator)
             } else if arguments.joined(separator: " ").contains("rename-window") {
+                windowTitle.setValue("renamed")
                 output = ""
             } else if arguments.contains("list-panes") || arguments.contains("display-message") {
-                output = row
+                output = makeRow()
             } else if arguments.contains("list-clients") {
                 output = ""
             } else {
@@ -52,6 +56,7 @@ struct AgentTabRenameIdentityTests {
             }
             $0[AgentSessionIdentityClient.self].runtimeID = { _ in scenario == "replacement" ? "replacement" : "runtime" }
             $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in scenario == "replacement" ? nil : sessionID }
+            $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in scenario == "replacement" ? nil : sessionID }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in .init(executable: "/codex", arguments: [], version: "codex-cli 0.175.0") }
             $0[ProcessRunner.self].run = { executable, arguments, _, _ in try result(executable, arguments) }
             $0[ProcessRunner.self].runWithLaunch = { _, arguments, _, _, launch in
@@ -79,12 +84,18 @@ struct AgentTabRenameIdentityTests {
                 cached.claudeSessionID = nil
             }
             coordinator.windowManager.setPaneStatesForPreview([cached])
-            let warning = try await coordinator.renameTerminalWindow("@1", name: "renamed", expectedWorkspacePane: workspace)
+            let target = AgentSessionControlTarget(
+                workspacePane: workspace,
+                pluginID: "codex",
+                runtimeID: "runtime",
+                conversationID: sessionID
+            )
+            let feedback = try await coordinator.renameTerminalWindow("@1", name: "renamed", expectedWorkspacePane: workspace, expectedAgentTarget: target)
             if scenario == "replacement" || scenario == "draft" {
-                #expect(warning != nil)
+                #expect(feedback?.outcome != .applied && feedback?.outcome != .sent)
                 #expect(writes.value == 0)
             } else {
-                #expect(warning == nil)
+                #expect(feedback?.outcome == .sent)
                 #expect(writes.value == 1)
                 #expect(coordinator.windowManager.paneStates["%1"]?.claudeSessionID == sessionID)
             }

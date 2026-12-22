@@ -308,7 +308,7 @@ struct TerminalContainerView: NSViewRepresentable {
             onUserInteraction: (@MainActor (String, WorkspacePaneIdentity?) -> Void)? = nil
         ) {
             self.paneState = paneState
-            terminalView.scrollingAgentID = paneState.agentSession?.pluginID
+            terminalView.scrollingPluginID = paneState.agentSession?.pluginID
             terminalView.codexQuestionID = paneState.codexQuestionID
             self.paneStreamManager = paneStreamManager
             self.tmuxService = tmuxService
@@ -614,7 +614,7 @@ struct TerminalContainerView: NSViewRepresentable {
         /// so updating the stored state is sufficient — no closure re-wiring needed.
         func updatePaneState(_ newState: PaneState) {
             paneState = newState
-            terminalView.scrollingAgentID = newState.agentSession?.pluginID
+            terminalView.scrollingPluginID = newState.agentSession?.pluginID
             terminalView.codexQuestionID = newState.codexQuestionID
         }
 

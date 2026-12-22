@@ -795,6 +795,8 @@ final public class TmuxService {
     /// not for the permanent discovery poll (including a legitimately empty tmux).
     @ObservationIgnored private var hasCompletedInitialRefresh = false
     public private(set) var hasAuthoritativePaneSnapshot = false
+    /// Monotonic timestamp captured right before querying tmux in `refreshPanes()`.
+    @ObservationIgnored public private(set) var lastRefreshStartedAt: ContinuousClock.Instant?
 
     /// Both the app-wide reconciler and agent plugins inspect the same process
     /// tree. Share one short-lived snapshot so coincident 5s/10s polls do not
@@ -830,6 +832,7 @@ final public class TmuxService {
         commandConfiguration.withLock { $0 = (tmuxPath, socketPath?.isEmpty == true ? nil : socketPath) }
         hasCompletedInitialRefresh = false
         hasAuthoritativePaneSnapshot = false
+        lastRefreshStartedAt = nil
         cachedAgentProcessSnapshot = nil
         agentProcessSnapshotTask?.cancel()
         agentProcessSnapshotTask = nil
@@ -887,6 +890,7 @@ final public class TmuxService {
         let oldLayoutPanes = layoutPanes
         let hadAuthoritativeSnapshot = hasAuthoritativePaneSnapshot
         let questionIDsAtRefreshStart = codexQuestionIDs
+        let refreshStartedAt = ContinuousClock.now
 
         defer {
             refreshInFlight = false
@@ -921,6 +925,7 @@ final public class TmuxService {
                 ])
             }
             layoutPanes = []
+            lastRefreshStartedAt = refreshStartedAt
             publishPanesIfChanged([], questionIDsAtRefreshStart: questionIDsAtRefreshStart)
             return panes
         }
@@ -934,6 +939,7 @@ final public class TmuxService {
         switch await queryRefreshOutcome(attachedSessions: attachedSessions) {
         case let .assign(newPanes, routes):
             hasAuthoritativePaneSnapshot = true
+            lastRefreshStartedAt = refreshStartedAt
             if lastError != nil {
                 lastError = nil
             }
@@ -949,6 +955,7 @@ final public class TmuxService {
             }
         case let .empty(reason):
             hasAuthoritativePaneSnapshot = true
+            lastRefreshStartedAt = refreshStartedAt
             if lastError != nil {
                 lastError = nil
             }
@@ -1201,11 +1208,88 @@ final public class TmuxService {
         public let pluginID: String
         /// Outermost matching processes; nested Agent helpers are not new sessions.
         public let processIDs: Set<String>
+        /// Tmux server identity (`#{pid}:#{start_time}`) from the same snapshot, when available.
+        public let serverID: String?
+        /// Leading tmux server PID derived from `serverID` or `ps` ancestry, when available.
+        public let serverProcessID: Int32?
+
+        public init(
+            path: String,
+            pluginID: String,
+            processIDs: Set<String>,
+            serverID: String? = nil,
+            serverProcessID: Int32? = nil
+        ) {
+            self.path = path
+            self.pluginID = pluginID
+            self.processIDs = processIDs
+            self.serverID = serverID
+            self.serverProcessID = serverProcessID ?? ClosedPanePruneTarget.parseServerProcessID(serverID)
+        }
+
+        public func matchesWorkspaceServer(_ workspace: WorkspacePaneIdentity?) -> Bool {
+            TmuxService.matchesWorkspaceServer(workspace, serverID: serverID, serverProcessID: serverProcessID)
+        }
+    }
+
+    /// Per-pane foreground liveness captured in the same tmux snapshot as
+    /// process detection, used as positive evidence when retiring crashed
+    /// hook-owned Agent sessions.
+    public struct PaneProcessLiveness: Sendable, Equatable {
+        public let shellPID: String
+        public let foregroundCommand: String
+        public let isDead: Bool
+        public let serverID: String?
+        public let serverProcessID: Int32?
+
+        public init(
+            shellPID: String,
+            foregroundCommand: String,
+            isDead: Bool,
+            serverID: String? = nil,
+            serverProcessID: Int32? = nil
+        ) {
+            self.shellPID = shellPID
+            self.foregroundCommand = foregroundCommand
+            self.isDead = isDead
+            self.serverID = serverID
+            self.serverProcessID = serverProcessID ?? ClosedPanePruneTarget.parseServerProcessID(serverID)
+        }
+
+        public func matchesWorkspaceServer(_ workspace: WorkspacePaneIdentity?) -> Bool {
+            TmuxService.matchesWorkspaceServer(workspace, serverID: serverID, serverProcessID: serverProcessID)
+        }
+    }
+
+    /// Verifies that a process-scan observation belongs to the same tmux server
+    /// generation as `workspace`. Absent server identity preserves compatibility
+    /// with tests or minimal fixtures that omit tmux server fields.
+    nonisolated static func matchesWorkspaceServer(
+        _ workspace: WorkspacePaneIdentity?,
+        serverID: String?,
+        serverProcessID: Int32?
+    ) -> Bool {
+        guard let workspace else { return true }
+        if let serverID, !serverID.isEmpty {
+            return serverID == workspace.serverID
+        }
+        if
+            let serverProcessID,
+            let workspaceServerPID = ClosedPanePruneTarget.parseServerProcessID(workspace.serverID) {
+            return serverProcessID == workspaceServerPID
+        }
+        return true
+    }
+
+    public struct AgentProcessScanResult: Sendable {
+        public let detected: [String: DetectedAgentPane]
+        public let paneLiveness: [String: PaneProcessLiveness]
+        public let capturedAt: ContinuousClock.Instant
     }
 
     private struct AgentProcessSnapshot: Sendable {
         let capturedAt: ContinuousClock.Instant
-        let paneInfo: [String: (pid: String, path: String)]
+        let paneInfo: [String: (pid: String, command: String?, isDead: Bool, serverID: String?, path: String)]
         let processTree: ProcessTree?
     }
 
@@ -1235,7 +1319,21 @@ final public class TmuxService {
         refreshSnapshot: Bool = false,
         onlyPaneID: String? = nil
     ) async -> [String: DetectedAgentPane]? {
-        guard !processNamesByPlugin.isEmpty else { return [:] }
+        await detectAgentProcessScanIfAvailable(
+            processNamesByPlugin: processNamesByPlugin,
+            refreshSnapshot: refreshSnapshot,
+            onlyPaneID: onlyPaneID
+        )?.detected
+    }
+
+    func detectAgentProcessScanIfAvailable(
+        processNamesByPlugin: [String: [String]],
+        refreshSnapshot: Bool = false,
+        onlyPaneID: String? = nil
+    ) async -> AgentProcessScanResult? {
+        guard !processNamesByPlugin.isEmpty else {
+            return AgentProcessScanResult(detected: [:], paneLiveness: [:], capturedAt: .now)
+        }
 
         // Invert to processName → pluginID for O(1) lookup while walking the tree.
         // When two plugins claim the same process name, the lexicographically
@@ -1246,7 +1344,9 @@ final public class TmuxService {
                 pluginByProcessName[name] = pluginID
             }
         }
-        guard !pluginByProcessName.isEmpty else { return [:] }
+        guard !pluginByProcessName.isEmpty else {
+            return AgentProcessScanResult(detected: [:], paneLiveness: [:], capturedAt: .now)
+        }
 
         do {
             let generation = agentProcessSnapshotGeneration
@@ -1256,15 +1356,29 @@ final public class TmuxService {
                 let snapshot = cacheLatestAgentProcessSnapshot(captured)
             else { return nil }
             let paneInfo = snapshot.paneInfo
-            guard !paneInfo.isEmpty else { return [:] }
+            guard !paneInfo.isEmpty else {
+                return AgentProcessScanResult(detected: [:], paneLiveness: [:], capturedAt: snapshot.capturedAt)
+            }
             guard let tree = snapshot.processTree else { return nil }
 
             // Find outermost Agents across all plugins before choosing a plugin.
             // A tool's CLI probe must not replace the Agent which launched it.
             // Independent peers retain deterministic plugin attribution.
             var detected: [String: DetectedAgentPane] = [:]
+            var paneLiveness: [String: PaneProcessLiveness] = [:]
             // Scope the tree walk, never the shared snapshot used by reconciliation.
             for (paneId, info) in paneInfo where onlyPaneID == nil || onlyPaneID == paneId {
+                let serverProcessID = ClosedPanePruneTarget.parseServerProcessID(info.serverID)
+                    ?? tree.tmuxServerProcessID(for: info.pid)
+                if let command = info.command {
+                    paneLiveness[paneId] = PaneProcessLiveness(
+                        shellPID: info.pid,
+                        foregroundCommand: command,
+                        isDead: info.isDead,
+                        serverID: info.serverID,
+                        serverProcessID: serverProcessID
+                    )
+                }
                 // An `exec codex resume` can replace the pane shell itself.
                 let processIDs = [info.pid] + tree.descendants(of: info.pid)
                 var matches: [String: String] = [:]
@@ -1277,13 +1391,20 @@ final public class TmuxService {
                 let roots = tree.outermostProcesses(in: Set(matches.keys), from: info.pid)
                 if let winner = roots.compactMap({ matches[$0] }).min() {
                     detected[paneId] = DetectedAgentPane(
-                        path: info.path, pluginID: winner,
-                        processIDs: Set(roots.filter { matches[$0] == winner })
+                        path: info.path,
+                        pluginID: winner,
+                        processIDs: Set(roots.filter { matches[$0] == winner }),
+                        serverID: info.serverID,
+                        serverProcessID: serverProcessID
                     )
                 }
             }
 
-            return detected
+            return AgentProcessScanResult(
+                detected: detected,
+                paneLiveness: paneLiveness,
+                capturedAt: snapshot.capturedAt
+            )
         } catch is CancellationError {
             return nil
         } catch {
@@ -1337,19 +1458,51 @@ final public class TmuxService {
 
     private func captureAgentProcessSnapshot() async throws -> AgentProcessSnapshot? {
         let capturedAt = ContinuousClock.now
-        // Get pane IDs, shell PIDs, and current paths in one tmux call. Joined
-        // with U+001F so a `|` in a path cannot shift fields.
+        // Get pane IDs, shell PIDs, tmux server identity, and current paths in
+        // one tmux call. Joined with U+001F so a `|` in a path cannot shift fields.
         let sep = String(PaneInfo.fieldSeparator)
+        let format = [
+            "#{pane_id}",
+            "#{pane_pid}",
+            "#{pane_current_command}",
+            "#{pane_dead}",
+            "#{pid}:#{start_time}",
+            "#{pane_current_path}",
+        ].joined(separator: sep)
         let result = try await runTmuxCommand([
-            "list-panes", "-a", "-F", "#{pane_id}\(sep)#{pane_pid}\(sep)#{pane_current_path}",
+            "list-panes", "-a", "-F", format,
         ])
         guard result.isSuccess else { return nil }
 
-        var paneInfo: [String: (pid: String, path: String)] = [:]
+        var paneInfo: [String: (pid: String, command: String?, isDead: Bool, serverID: String?, path: String)] = [:]
         for line in result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n") {
-            let parts = line.split(separator: PaneInfo.fieldSeparator, maxSplits: 2)
-            guard parts.count == 3 else { continue }
-            paneInfo[String(parts[0])] = (pid: String(parts[1]), path: String(parts[2]))
+            let parts = line.split(separator: PaneInfo.fieldSeparator, maxSplits: 5, omittingEmptySubsequences: false)
+            if parts.count == 6 {
+                let serverID = String(parts[4])
+                paneInfo[String(parts[0])] = (
+                    pid: String(parts[1]),
+                    command: String(parts[2]),
+                    isDead: parts[3] == "1",
+                    serverID: serverID.isEmpty ? nil : serverID,
+                    path: String(parts[5])
+                )
+            } else if parts.count == 5 {
+                paneInfo[String(parts[0])] = (
+                    pid: String(parts[1]),
+                    command: String(parts[2]),
+                    isDead: parts[3] == "1",
+                    serverID: nil,
+                    path: String(parts[4])
+                )
+            } else if parts.count == 3 {
+                paneInfo[String(parts[0])] = (
+                    pid: String(parts[1]),
+                    command: nil,
+                    isDead: false,
+                    serverID: nil,
+                    path: String(parts[2])
+                )
+            }
         }
 
         let tree = paneInfo.isEmpty ? nil : try await processTree()
@@ -3707,6 +3860,7 @@ final public class TmuxService {
     /// Shared by `detectClaudePanes` and `runningProcesses`.
     private struct ProcessTree: Sendable {
         private let childrenOf: [String: [String]]
+        private let parentOf: [String: String]
         private let names: [String: String]
 
         @concurrent
@@ -3717,6 +3871,7 @@ final public class TmuxService {
 
         init(psOutput: String) {
             var children: [String: [String]] = [:]
+            var parents: [String: String] = [:]
             var processNames: [String: String] = [:]
 
             for line in psOutput.split(separator: "\n") {
@@ -3728,15 +3883,28 @@ final public class TmuxService {
                 let comm = String(cols[cols.count - 1])
                 let basename = comm.split(separator: "/").last.map(String.init) ?? comm
                 children[ppid, default: []].append(pid)
+                parents[pid] = ppid
                 processNames[pid] = basename
             }
 
             self.childrenOf = children
+            self.parentOf = parents
             self.names = processNames
         }
 
         func processName(for pid: String) -> String? {
             names[pid]
+        }
+
+        func tmuxServerProcessID(for pid: String) -> Int32? {
+            guard
+                let ppid = parentOf[pid],
+                let numeric = Int32(ppid),
+                numeric > 1,
+                let name = names[ppid],
+                name == "tmux" || name.hasPrefix("tmux:")
+            else { return nil }
+            return numeric
         }
 
         /// Tools can spawn helpers or other Agent CLIs. Only independent roots

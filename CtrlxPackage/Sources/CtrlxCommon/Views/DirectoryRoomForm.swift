@@ -11,7 +11,7 @@ public struct DirectoryRoomForm: View {
     public let onCancel: () -> Void
 
     @State private var path = "~/"
-    @State private var selectedAgentID: String?
+    @State private var selectedPluginID: String?
     @State private var selectedProviderID: String?
     @State private var isCreatingDirectory = false
     @State private var usingWorktree = false
@@ -32,21 +32,21 @@ public struct DirectoryRoomForm: View {
         self.isCreating = isCreating
         self.onStart = onStart
         self.onCancel = onCancel
-        let agentID = AgentLaunchDefaults.selectedID(availableIDs: agents.map(\.id))
-        self._selectedProviderID = State(initialValue: agents.first { $0.id == agentID }?.initialProviderID)
+        let pluginID = AgentLaunchDefaults.selectedID(availableIDs: agents.map(\.id))
+        self._selectedProviderID = State(initialValue: agents.first { $0.id == pluginID }?.initialProviderID)
     }
 
-    private var agentID: String? {
-        AgentLaunchDefaults.selectedID(availableIDs: agents.map(\.id), selection: selectedAgentID)
+    private var pluginID: String? {
+        AgentLaunchDefaults.selectedID(availableIDs: agents.map(\.id), selection: selectedPluginID)
     }
 
     private var selectedAgent: RoomLaunchAgent? {
-        agents.first { $0.id == agentID }
+        agents.first { $0.id == pluginID }
     }
 
     private var canStart: Bool {
         !isCreating && !isCreatingDirectory && RoomDirectoryPath.isValid(path)
-            && agents.contains(where: { $0.id == agentID })
+            && agents.contains(where: { $0.id == pluginID })
             && (!usingWorktree || (try? worktreeState.request(for: worktreeQuery, name: worktreeName)) != nil)
     }
 
@@ -89,8 +89,8 @@ public struct DirectoryRoomForm: View {
                     .foregroundStyle(.secondary)
             } else {
                 Picker("Agent", selection: Binding(
-                    get: { agentID ?? "" },
-                    set: { selectedAgentID = $0 }
+                    get: { pluginID ?? "" },
+                    set: { selectedPluginID = $0 }
                 )) {
                     ForEach(agents) { agent in
                         Text(agent.name).tag(agent.id)
@@ -134,7 +134,7 @@ public struct DirectoryRoomForm: View {
             }
         }
         .disabled(isCreating || isCreatingDirectory)
-        .onChange(of: agentID) { selectedProviderID = selectedAgent?.initialProviderID }
+        .onChange(of: pluginID) { selectedProviderID = selectedAgent?.initialProviderID }
         .task(id: worktreeQuery) { await prepareWorktree() }
     }
 

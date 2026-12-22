@@ -29,18 +29,41 @@ struct AgentModelStatusBar: View {
         displayKey.map { coordinator.agentModelSwitches.isSwitching($0) } ?? false
     }
 
+    static func matchesExpectedInstance(_ pane: PaneState, expected: AgentWorkflowInstance) -> Bool {
+        guard
+            let identity = pane.workspaceIdentity,
+            let pluginID = pane.agentSession?.pluginID,
+            identity.isSamePane(as: expected.workspacePane),
+            pluginID == expected.pluginID,
+            pane.agentSession?.processRuntimeID == expected.processRuntimeID else {
+            return false
+        }
+        let durable = pane.claudeSessionID ?? ""
+        let control = pane.verifiedControlConversationID
+        if expected.conversationID.isEmpty {
+            return durable.isEmpty
+        }
+        if let control, !durable.isEmpty, control != durable {
+            return false
+        }
+        return durable == expected.conversationID || control == expected.conversationID
+    }
+
     private var displayKey: AgentModelDisplayCache.Key? {
         if modelRequest != nil, let expectedInstance {
             return .init(hostID: hostID ?? "local", pane: expectedInstance.workspacePane, pluginID: expectedInstance.pluginID, runtimeID: expectedInstance.processRuntimeID, conversationID: expectedInstance.conversationID)
         }
-        guard let identity = pane?.workspaceIdentity, let pluginID = pane?.agentSession?.pluginID else { return nil }
-        if let expectedInstance {
-            guard
-                identity.isSamePane(as: expectedInstance.workspacePane),
-                pane?.agentSession?.processRuntimeID == expectedInstance.processRuntimeID,
-                (pane?.claudeSessionID ?? "") == expectedInstance.conversationID else { return nil }
+        guard let pane, let identity = pane.workspaceIdentity, let pluginID = pane.agentSession?.pluginID else { return nil }
+        if let expectedInstance, !Self.matchesExpectedInstance(pane, expected: expectedInstance) {
+            return nil
         }
-        return .init(hostID: hostID ?? "local", pane: identity, pluginID: pluginID, runtimeID: pane?.agentSession?.processRuntimeID, conversationID: pane?.claudeSessionID)
+        return .init(
+            hostID: hostID ?? "local",
+            pane: identity,
+            pluginID: pluginID,
+            runtimeID: pane.agentSession?.processRuntimeID,
+            conversationID: pane.effectiveControlConversationID
+        )
     }
 
     private var pane: PaneState? {
@@ -80,13 +103,19 @@ struct AgentModelStatusBar: View {
         if !confirmed {
             return "Refreshing the current model selection…"
         }
-        if pane?.agentSession?.state.isActiveWorking == true {
+        if pane?.agentSession?.needsHumanResponse == true {
+            return "Answer the Agent's question or permission request first."
+        }
+        if pane?.agentSession?.state.isActiveWorking == true, snapshot?.allowsSwitchWhileWorking != true {
             return "Wait for the Agent to finish before switching models."
         }
-        if pane?.agentSession?.state.openForm != nil {
-            return "Answer the Agent's request first."
+        if let reason = snapshot?.unavailableReason {
+            return reason
         }
-        return snapshot?.unavailableReason
+        if snapshot != nil, snapshot?.conversationID == nil {
+            return "The active conversation could not be verified. Refresh before switching models."
+        }
+        return nil
     }
 
     var body: some View {
@@ -382,6 +411,10 @@ struct AgentModelStatusBar: View {
             changeError = "The terminal changed. Reopen this tab's model controls."
             return
         }
+        guard let expectedConversationID = snapshot.conversationID else {
+            changeError = "The active conversation could not be verified. Refresh model controls before trying again."
+            return
+        }
         let identity = key.pane
         let switches = coordinator.agentModelSwitches
         guard switches.begin(key) else { return }
@@ -396,7 +429,13 @@ struct AgentModelStatusBar: View {
                 // Also wait for this client's response when connected to an older Host.
                 try await reads.waitForRead(paneID: paneID, identity: identity)
                 guard key == displayKey else { throw ModelControlError("The active conversation changed.") }
-                let value = try await request(.init(workspacePane: identity, runtimeID: snapshot.runtimeID, selection: selection, expectedSelection: snapshot.selection))
+                let value = try await request(.init(
+                    workspacePane: identity,
+                    runtimeID: snapshot.runtimeID,
+                    selection: selection,
+                    expectedSelection: snapshot.selection,
+                    expectedConversationID: expectedConversationID
+                ))
                 guard key == displayKey else { return }
                 self.snapshot = value
                 confirmed = true
@@ -419,12 +458,17 @@ struct AgentModelStatusBar: View {
             guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID) else {
                 throw ModelControlError("The Host is disconnected.")
             }
-            let response = try await connection.sendCommand(spec, paneId: paneID, timeout: 25).get()
+            let response = try await connection.sendCommand(spec, paneId: paneID, timeout: AgentModelControls.commandTimeout).get()
             coordinator.recordAgentModelDiagnostic(paneID: paneID, phase: "viewer-response", since: start, failure: response.error)
             guard response.success, let value = response.agentModels else { throw ModelControlError(response.error ?? "Model controls are unavailable on this Host.") }
             return value
         }
-        return try await coordinator.handleAgentModels(spec, paneID: paneID, expectedConversationID: expectedInstance?.conversationID)
+        return try await coordinator.handleAgentModels(
+            spec,
+            paneID: paneID,
+            expectedConversationID: spec.expectedConversationID ?? expectedInstance?.conversationID,
+            requireActivePane: expectedInstance == nil
+        )
     }
 
     private struct ModelControlError: LocalizedError {

@@ -57,7 +57,7 @@
 
         private static func container(state: TerminalState, mouseReporting: Bool) -> TerminalStreamContainerView {
             TerminalStreamContainerView(
-                terminalState: state, theme: .defaultDark, scrollingAgentID: nil, codexQuestionID: nil,
+                terminalState: state, theme: .defaultDark, scrollingPluginID: nil, codexQuestionID: nil,
                 inputEnabled: false, mouseReportingEnabled: mouseReporting,
                 keyboardRequested: false, onKeyboardRequest: nil, keyboardIsTransitioning: false,
                 questionExpansionEnabled: false, onExpandCodexQuestions: { _, _ in false },

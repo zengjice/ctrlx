@@ -9,6 +9,7 @@ struct TerminalContentMenuTarget: Equatable, Sendable {
     let windowID: String
     let directory: String?
     let workspacePane: WorkspacePaneIdentity?
+    let agentControlTarget: AgentSessionControlTarget?
 
     init?(hostID: String?, pane: PaneState) {
         guard !pane.sessionName.isEmpty else { return nil }
@@ -18,6 +19,7 @@ struct TerminalContentMenuTarget: Equatable, Sendable {
         self.windowID = pane.stableWindowId
         self.directory = pane.currentPath
         self.workspacePane = pane.workspaceIdentity
+        self.agentControlTarget = pane.agentControlTarget
     }
 
     @MainActor

@@ -3,6 +3,15 @@ import Foundation
 /// Captured by the Host from the socket and kernel process table. This type is
 /// intentionally not Codable: hook JSON and sidecar output cannot supply it.
 public struct PluginIngressPeer: Equatable, Sendable {
+    /// Kernel-verified peer chain scoped to the current ingress frame dispatch.
+    /// Set exclusively by the Host's `IngressSocketServer` (never decoded from JSON).
+    @TaskLocal public static var current: Self?
+
+    /// `true` during read-only permission prechecks (`nativeToolAutoApproval`) ahead
+    /// of the ordered ingress stream; plugins must not mutate cached endpoints or
+    /// root-session state until the frame runs on the ordered stream.
+    @TaskLocal public static var isReadOnlyPrecheck = false
+
     public struct Process: Equatable, Sendable {
         public let processID: Int32
         public let parentProcessID: Int32

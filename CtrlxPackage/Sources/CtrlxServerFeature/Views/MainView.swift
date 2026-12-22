@@ -423,6 +423,8 @@ public struct MainView: View {
     @State private var isQuickForkPending = false
     @State private var pendingTerminalRename: (@MainActor (String) -> Void)?
     @State private var terminalRenameName = ""
+    @State private var renameSyncNotice: AgentSessionRenameNotice?
+    @State private var retryingRenameSync = false
     @State private var restartingAgents: Set<PaneKey> = []
     @State private var pendingTerminalAgent: NewAgentTabConfiguration?
     @State private var pendingTerminalPhotos: TerminalPhotoDestination?
@@ -882,6 +884,19 @@ public struct MainView: View {
             logoutConfirmation: $logoutConfirmation,
             onPerformClose: { performClose($0) }
         ))
+        .overlay(alignment: .bottomTrailing) {
+            if let notice = renameSyncNotice {
+                AgentSessionRenameBannerView(
+                    notice: notice,
+                    retrying: retryingRenameSync,
+                    onRetry: notice.retryRequest == nil ? nil : { retryRenameSync(notice) },
+                    onDismiss: { renameSyncNotice = nil }
+                )
+                .frame(maxWidth: 420)
+                .padding(16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
         .sheet(item: $pendingBrowserURLPrompt) { prompt in
             BrowserURLConfirmationView(
                 url: prompt.url,
@@ -4669,40 +4684,131 @@ public struct MainView: View {
 
         return {
             guard validateTerminalMenuWindow(target, binding: binding) else { return }
+            if let hostID = target.hostID {
+                guard let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient else { return }
+                guard client.workspaceInputState.supportsGuardedAgentControl else {
+                    attachError = "Update the Host Mac to rename tabs from this device."
+                    return
+                }
+            }
+            let capturedAgentTarget: AgentSessionControlTarget? = if target.hostID == nil {
+                coordinator.windowManager.liveAgentControlTarget(forPane: target.paneID) ?? target.agentControlTarget
+            } else {
+                target.agentControlTarget
+            }
             terminalRenameName = currentName
             pendingTerminalRename = { name in
                 guard validateTerminalMenuWindow(target, binding: binding) else { return }
-                renameTerminalTab(target, binding: binding, legacyEpoch: legacyEpoch, name: name)
+                renameTerminalTab(
+                    target,
+                    binding: binding,
+                    legacyEpoch: legacyEpoch,
+                    expectedAgentTarget: capturedAgentTarget,
+                    name: name
+                )
             }
         }
     }
 
     private func renameTerminalTab(
         _ target: TerminalContentMenuTarget, binding: ViewerWorkspaceInputBinding,
-        legacyEpoch: UUID?, name: String
+        legacyEpoch: UUID?, expectedAgentTarget: AgentSessionControlTarget?, name: String
     ) {
         if let hostID = target.hostID {
             guard let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient else { return }
+            guard client.workspaceInputState.supportsGuardedAgentControl else {
+                attachError = "Update the Host Mac to rename tabs from this device."
+                return
+            }
             Task {
                 do {
                     let response = try await client.sendCommand(
-                        SetWindowName(windowId: target.windowID, name: name), paneId: "", inputBinding: binding,
+                        SetWindowName(windowId: target.windowID, name: name, expectedAgentTarget: expectedAgentTarget),
+                        paneId: "",
+                        timeout: SetWindowName.commandTimeout,
+                        inputBinding: binding,
                         expectedHostConnectionEpoch: legacyEpoch
                     ).get()
                     if !response.success {
                         attachError = response.error
-                    } else if let warning = response.agentSessionRenameWarning {
-                        attachError = warning
+                    } else {
+                        renameSyncNotice = AgentSessionRenameNotice.make(
+                            feedback: response.agentSessionRenameFeedback,
+                            legacyWarning: response.agentSessionRenameWarning,
+                            windowID: target.windowID,
+                            expectedTitle: name,
+                            target: expectedAgentTarget,
+                            hostID: hostID,
+                            windowBinding: binding
+                        )
                     }
                 } catch { attachError = error.localizedDescription }
             }
         } else if let identity = target.workspacePane {
             Task {
                 do {
-                    if let warning = try await coordinator.renameTerminalWindow(target.windowID, name: name, expectedWorkspacePane: identity) {
-                        attachError = warning
-                    }
+                    let feedback = try await coordinator.renameTerminalWindow(
+                        target.windowID,
+                        name: name,
+                        expectedWorkspacePane: identity,
+                        expectedAgentTarget: expectedAgentTarget
+                    )
+                    renameSyncNotice = AgentSessionRenameNotice.make(
+                        feedback: feedback,
+                        windowID: target.windowID,
+                        expectedTitle: name,
+                        target: expectedAgentTarget,
+                        hostID: nil,
+                        windowBinding: nil
+                    )
                 } catch { attachError = error.localizedDescription }
+            }
+        }
+    }
+
+    private func retryRenameSync(_ notice: AgentSessionRenameNotice) {
+        guard !retryingRenameSync, let request = notice.retryRequest else { return }
+        retryingRenameSync = true
+        Task {
+            defer { retryingRenameSync = false }
+            if let hostID = notice.hostID {
+                guard let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient else {
+                    renameSyncNotice = AgentSessionRenameNotice(message: "The Host is disconnected.", outcome: .notSent)
+                    return
+                }
+                do {
+                    let response = try await client.sendCommand(
+                        request,
+                        paneId: "",
+                        timeout: SyncAgentSessionTitle.commandTimeout,
+                        inputBinding: notice.windowBinding
+                    ).get()
+                    if !response.success {
+                        renameSyncNotice = AgentSessionRenameNotice(message: response.error ?? "Could not sync Agent session title.", outcome: .notSent)
+                    } else {
+                        renameSyncNotice = AgentSessionRenameNotice.make(
+                            feedback: response.agentSessionRenameFeedback,
+                            legacyWarning: response.agentSessionRenameWarning,
+                            windowID: request.windowId,
+                            expectedTitle: request.expectedTitle,
+                            target: request.target,
+                            hostID: hostID,
+                            windowBinding: notice.windowBinding
+                        )
+                    }
+                } catch {
+                    renameSyncNotice = AgentSessionRenameNotice(message: error.localizedDescription, outcome: .notSent)
+                }
+            } else {
+                let feedback = await coordinator.syncAgentSessionTitle(request, expectedWorkspacePane: request.target.workspacePane)
+                renameSyncNotice = AgentSessionRenameNotice.make(
+                    feedback: feedback,
+                    windowID: request.windowId,
+                    expectedTitle: request.expectedTitle,
+                    target: request.target,
+                    hostID: nil,
+                    windowBinding: nil
+                )
             }
         }
     }

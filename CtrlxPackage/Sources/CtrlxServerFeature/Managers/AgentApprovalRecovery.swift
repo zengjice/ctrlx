@@ -19,11 +19,20 @@ final class AgentApprovalRecovery {
                 && lhs.processID == rhs.processID && lhs.runtimeID == rhs.runtimeID
         }
 
+        init(workspace: WorkspacePaneIdentity, pluginID: String, processID: String, runtimeID: String) {
+            self.workspace = workspace
+            self.pluginID = pluginID
+            self.processID = processID
+            self.runtimeID = runtimeID
+        }
+
         init(_ binding: AgentProcessBinding) {
-            self.workspace = binding.workspacePane
-            self.pluginID = binding.pluginID
-            self.processID = binding.processID
-            self.runtimeID = binding.runtimeID
+            self.init(
+                workspace: binding.workspacePane,
+                pluginID: binding.pluginID,
+                processID: binding.processID,
+                runtimeID: binding.runtimeID
+            )
         }
     }
 
@@ -127,9 +136,16 @@ final class AgentApprovalRecovery {
         }
     }
 
+    func remove(owner: Owner) {
+        let before = entries.count
+        entries.removeAll { $0.owner == owner }
+        if entries.count != before {
+            persist()
+        }
+    }
+
     func remove(_ binding: AgentProcessBinding) {
-        entries.removeAll { $0.owner == Owner(binding) }
-        persist()
+        remove(owner: Owner(binding))
     }
 
     private func persist() {

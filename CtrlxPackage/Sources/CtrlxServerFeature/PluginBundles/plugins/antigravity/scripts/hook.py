@@ -200,6 +200,13 @@ def forward(pane, sequence, timing):
     payload.update(sourceSequence=sequence,
                    hookStartedAtUnixMs=timing.started, hookSentAtUnixMs=sent)
     context = {'TMUX_PANE':pane, 'CTRLX_INGRESS_ACK':'1', 'CTRLX_WORKFLOW_VERSION':'1'}
+    # Forward loopback ConversationService credentials over the private ingress
+    # socket only (memory-only in Host; never logged or written to disk).
+    ls_addr = (os.environ.get('ANTIGRAVITY_LS_ADDRESS') or '').strip()
+    ls_csrf = (os.environ.get('ANTIGRAVITY_CSRF_TOKEN') or '').strip()
+    if ls_addr and ls_csrf and (ls_addr.startswith('127.0.0.1:') or ls_addr.startswith('localhost:') or ls_addr.startswith('[::1]:')):
+        context['CTRLX_AGY_LS_ADDRESS'] = ls_addr
+        context['CTRLX_AGY_CSRF_TOKEN'] = ls_csrf
     call = payload.get('toolCall')
     native_permission = (event == 'PreToolUse' and isinstance(call, dict)
                          and isinstance(call.get('id'), str) and bool(call['id'])

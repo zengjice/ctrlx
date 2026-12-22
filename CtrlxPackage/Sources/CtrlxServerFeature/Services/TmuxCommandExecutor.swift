@@ -289,6 +289,7 @@ public actor TmuxCommandExecutor {
                  .setSessionPinned,
                  .setSessionState,
                  .setWindowName,
+                 .syncAgentSessionTitle,
                  .moveTmuxWindows,
                  .submitEditorContent,
                  .cancelEditorSession,

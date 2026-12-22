@@ -100,4 +100,33 @@ struct WindowTabMenuStateTests {
         file.updateHostTab(.init(id: id, sessionName: "work", sourcePaneID: "%9", initialDirectory: "/repo"))
         #expect(state(pane, files: [file]) != before)
     }
+
+    @Test("Pre-first-turn control target or plugin change invalidates menu selection")
+    func controlTargetAndPluginSelectionGuard() {
+        let workspace = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        var source = PaneState(
+            paneId: "%1",
+            sessionName: "work",
+            tmuxWindowId: "@1",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%1", pluginID: "codex", processRuntimeID: "101:1"),
+            agentControlTarget: .init(workspacePane: workspace, pluginID: "codex", runtimeID: "101:1", conversationID: "thread-A"),
+            claudeSessionID: nil,
+            workspaceIdentity: workspace
+        )
+        let before = state(source)
+        #expect(WindowTabMenuState.matchesSelection(source: source, current: source))
+
+        var switchedThread = source
+        switchedThread.agentControlTarget = .init(workspacePane: workspace, pluginID: "codex", runtimeID: "101:1", conversationID: "thread-B")
+        #expect(state(switchedThread) != before)
+        #expect(!WindowTabMenuState.matchesSelection(source: source, current: switchedThread))
+
+        var switchedPlugin = source
+        switchedPlugin.agentSession?.pluginID = "claude-code"
+        #expect(!WindowTabMenuState.matchesSelection(source: source, current: switchedPlugin))
+
+        source.agentControlTarget = nil
+        #expect(!WindowTabMenuState.matchesSelection(source: source, current: switchedThread))
+    }
 }

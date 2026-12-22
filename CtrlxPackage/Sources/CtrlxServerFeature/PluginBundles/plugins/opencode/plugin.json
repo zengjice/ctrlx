@@ -3,7 +3,7 @@
   "id": "opencode",
   "display_name": "OpenCode",
   "short_name": "opencode",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "process_names": ["opencode"],
   "runtime": "sidecar",
   "sidecar": {

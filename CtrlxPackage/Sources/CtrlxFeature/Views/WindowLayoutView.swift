@@ -182,9 +182,13 @@
         /// Rename-window alert state: the window being renamed (if any).
         @State private var renamingWindow: TmuxWindow?
         @State private var renamingWindowBinding = ViewerWorkspaceInputBinding.unavailable
+        @State private var renamingAgentTarget: AgentSessionControlTarget?
 
         /// Text bound to the rename-window alert field.
         @State private var renameWindowText = ""
+        /// Non-blocking banner for secondary Agent session title sync feedback.
+        @State private var renameSyncNotice: AgentSessionRenameNotice?
+        @State private var retryingRenameSync = false
 
         init(
             sessionName: String,
@@ -565,8 +569,23 @@
                 modelPluginID: activeAgentPluginID,
                 modelShortcuts: activeModelPane.flatMap { roomStore.agentModelShortcutsByHost[hostId]?[$0.windowID]?.hidden } ?? .init(),
                 modelUnavailableReason: modelUnavailableReason,
+                modelNeedsHumanResponse: activePane?.agentSession?.needsHumanResponse == true,
+                modelIsActiveWorking: activePane?.agentSession?.state.isActiveWorking == true,
                 requestModels: requestAgentModels
             ))
+            .overlay(alignment: .top) {
+                if let notice = renameSyncNotice {
+                    AgentSessionRenameBannerView(
+                        notice: notice,
+                        retrying: retryingRenameSync,
+                        onRetry: notice.retryRequest == nil ? nil : { retryRenameSync(notice) },
+                        onDismiss: { renameSyncNotice = nil }
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
             .modifier(TerminalVoiceInputOverlay(
                 session: voiceSession, context: activePhraseContext,
                 isSuspended: !terminalIsVisible || chatPaneIDs.contains(activePaneId ?? "") || artifactPreview != nil || notesPresentation != nil || quickActionPresentation.isPresented,
@@ -989,10 +1008,13 @@
                         let trimmed = renameWindowText.trimmingCharacters(in: .whitespacesAndNewlines)
                         if let target = renamingWindow, !trimmed.isEmpty {
                             let binding = renamingWindowBinding
+                            let capturedTarget = renamingAgentTarget
                             Task {
                                 let result = await relayClient.sendCommand(
-                                    SetWindowName(windowId: target.stableId, name: trimmed),
-                                    paneId: "", inputBinding: binding
+                                    SetWindowName(windowId: target.stableId, name: trimmed, expectedAgentTarget: capturedTarget),
+                                    paneId: "",
+                                    timeout: SetWindowName.commandTimeout,
+                                    inputBinding: binding
                                 )
                                 if case let .failure(error) = result {
                                     commandError = error.localizedDescription
@@ -1000,15 +1022,27 @@
                                 if case let .success(response) = result {
                                     if !response.success {
                                         commandError = response.error
-                                    } else if let warning = response.agentSessionRenameWarning {
-                                        commandError = warning
+                                    } else {
+                                        renameSyncNotice = AgentSessionRenameNotice.make(
+                                            feedback: response.agentSessionRenameFeedback,
+                                            legacyWarning: response.agentSessionRenameWarning,
+                                            windowID: target.stableId,
+                                            expectedTitle: trimmed,
+                                            target: capturedTarget,
+                                            hostID: hostId,
+                                            windowBinding: binding
+                                        )
                                     }
                                 }
                             }
                         }
                         renamingWindow = nil
+                        renamingAgentTarget = nil
                     }
-                    Button("Cancel", role: .cancel) { renamingWindow = nil }
+                    Button("Cancel", role: .cancel) {
+                        renamingWindow = nil
+                        renamingAgentTarget = nil
+                    }
                 } message: {
                     Text("Enter a new name for this tab")
                 }
@@ -1425,16 +1459,11 @@
 
         private func windowActionsMenu(_ window: TmuxWindow) -> some View {
             let sourcePane = window.panes.first(where: { $0.paneId == activePaneId }) ?? window.activePane
-            let sourceIdentity = sourcePane?.workspaceIdentity
-            let sourceRuntime = sourcePane?.agentSession?.processRuntimeID
-            let sourceConversation = sourcePane?.claudeSessionID
             let choose: @MainActor (@escaping @MainActor () -> Void) -> Void = { action in
                 guard
                     visibleTerminalWindow?.stableId == window.stableId,
                     let current = visibleTerminalWindow?.panes.first(where: { $0.paneId == activePaneId }) ?? visibleTerminalWindow?.activePane,
-                    current.paneId == sourcePane?.paneId, current.workspaceIdentity == sourceIdentity,
-                    current.agentSession?.processRuntimeID == sourceRuntime,
-                    current.claudeSessionID == sourceConversation else { return }
+                    WindowTabMenuState.matchesSelection(source: sourcePane, current: current) else { return }
                 action()
             }
             var actions = windowActions(window, includesWindowManagement: true, choose: { action in
@@ -1802,8 +1831,14 @@
                     creationSheetIsPresented = true
                     agentForkConfiguration = forkConfiguration(window: target)
                 case .rename:
+                    guard relayClient.workspaceInputState.supportsGuardedAgentControl else {
+                        commandError = "Update the Host Mac to rename tabs from this device."
+                        return
+                    }
                     renameWindowText = target.windowName
                     renamingWindowBinding = relayClient.workspaceInputState.windowBinding(target: target.stableId)
+                    let activeTargetPane = target.panes.first(where: \.isActive) ?? target.panes.first
+                    renamingAgentTarget = activeTargetPane?.agentControlTarget
                     renamingWindow = target
                 case .close:
                     requestCloseWindow(closeSource ?? target)
@@ -2384,7 +2419,7 @@
                         paneId: pane.paneId,
                         hostId: hostId,
                         voiceInputPaneMetadata: VoiceInputPaneMetadata(pane: pane),
-                        scrollingAgentID: pane.agentSession?.pluginID,
+                        scrollingPluginID: pane.agentSession?.pluginID,
                         codexQuestionID: pane.codexQuestionID,
                         responseState: .constant(nil),
                         terminalTitle: Binding(
@@ -2738,8 +2773,12 @@
             )
         }
 
+        private var activePane: PaneState? {
+            window?.panes.first { $0.paneId == activePaneId }
+        }
+
         private var activeModelPane: WorkspacePaneIdentity? {
-            window?.panes.first { $0.paneId == activePaneId }?.workspaceIdentity
+            activePane?.workspaceIdentity
         }
 
         private var activeAgentPluginID: String? {
@@ -2756,6 +2795,38 @@
             return nil
         }
 
+        private func retryRenameSync(_ notice: AgentSessionRenameNotice) {
+            guard !retryingRenameSync, let request = notice.retryRequest else { return }
+            retryingRenameSync = true
+            Task {
+                defer { retryingRenameSync = false }
+                let result = await relayClient.sendCommand(
+                    request,
+                    paneId: "",
+                    timeout: SyncAgentSessionTitle.commandTimeout,
+                    inputBinding: notice.windowBinding
+                )
+                switch result {
+                case let .failure(error):
+                    renameSyncNotice = AgentSessionRenameNotice(message: error.localizedDescription, outcome: .notSent)
+                case let .success(response):
+                    if !response.success {
+                        renameSyncNotice = AgentSessionRenameNotice(message: response.error ?? "Could not sync Agent session title.", outcome: .notSent)
+                    } else {
+                        renameSyncNotice = AgentSessionRenameNotice.make(
+                            feedback: response.agentSessionRenameFeedback,
+                            legacyWarning: response.agentSessionRenameWarning,
+                            windowID: request.windowId,
+                            expectedTitle: request.expectedTitle,
+                            target: request.target,
+                            hostID: hostId,
+                            windowBinding: notice.windowBinding
+                        )
+                    }
+                }
+            }
+        }
+
         private func requestAgentModels(_ captured: TerminalAgentModelPresentation, _ spec: AgentModelControls) async throws -> AgentModelSnapshot {
             guard
                 terminalIsVisible, quickActionPresentation.panel == .models(captured),
@@ -2765,10 +2836,7 @@
             if let modelUnavailableReason {
                 throw ViewerRelayClientError.commandFailed(modelUnavailableReason)
             }
-            if spec.selection != nil, !activePhraseContext.canSend {
-                throw ViewerRelayClientError.commandFailed("The terminal is not ready for a model change.")
-            }
-            let result = await relayClient.sendCommand(spec, paneId: paneID, timeout: 25)
+            let result = await relayClient.sendCommand(spec, paneId: paneID, timeout: AgentModelControls.commandTimeout)
             try Task.checkCancellation()
             guard
                 terminalIsVisible, quickActionPresentation.panel == .models(captured),

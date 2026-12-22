@@ -79,6 +79,21 @@ public struct ProcessRunner: Sendable {
         throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Guarded process launch is not configured")
     }
 
+    /// Prepares the subprocess (executable check, environment, pipes) before
+    /// running `prepare` on `@MainActor`, which can perform a final live check
+    /// and update `(arguments, timeout)` immediately before entering the
+    /// synchronous `launch` closure with zero executor hops between them.
+    public var runWithPreparedLaunch: @Sendable (
+        _ executable: String,
+        _ arguments: [String],
+        _ environment: [String: String]?,
+        _ timeout: TimeInterval?,
+        _ prepare: @escaping @MainActor @Sendable () async throws -> (arguments: [String], timeout: TimeInterval?)?,
+        _ launch: @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void
+    ) async throws -> ProcessResult = { _, _, _, _, _, _ in
+        throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Prepared guarded process launch is not configured")
+    }
+
     /// Retains the most recent maximumBytes from each stream while draining the process.
     public var runBounded: @Sendable (
         _ executable: String,
@@ -148,6 +163,8 @@ public extension ProcessRunner {
     ) {
         self.init(run: run, runWithLaunch: { _, _, _, _, _ in
             throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Guarded process launch is not configured")
+        }, runWithPreparedLaunch: { _, _, _, _, _, _ in
+            throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Prepared guarded process launch is not configured")
         }, runBounded: runBounded, runBoundedCancellable: runBoundedCancellable, runCancellable: run, runWithInput: runWithInput, runWithExactEnvironment: { _, _, _, _, _, _ in
             throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Exact-environment process execution is not configured")
         })
@@ -218,6 +235,9 @@ extension ProcessRunner: DependencyKey {
                 runWithLaunch: { executable, arguments, environment, timeout, launch in
                     try await execute(executable, arguments, environment, timeout, maximumBytes: nil, launch: launch)
                 },
+                runWithPreparedLaunch: { executable, arguments, environment, timeout, prepare, launch in
+                    try await execute(executable, arguments, environment, timeout, maximumBytes: nil, prepare: prepare, launch: launch)
+                },
                 runBounded: { executable, arguments, environment, timeout, maximumBytes in
                     guard maximumBytes > 0 else { throw ProcessRunnerError.invalidOutputLimit }
                     return try await execute(executable, arguments, environment, timeout, maximumBytes: maximumBytes)
@@ -253,10 +273,31 @@ extension ProcessRunner: DependencyKey {
     }
 
     #if os(macOS)
+        @MainActor
+        private static func runPreparedLaunch(
+            process: Process,
+            currentTimeout: TimeInterval?,
+            prepare: (@MainActor @Sendable () async throws -> (arguments: [String], timeout: TimeInterval?)?)?,
+            launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)?
+        ) async throws -> TimeInterval? {
+            var effectiveTimeout = currentTimeout
+            if let prepare, let updated = try await prepare() {
+                process.arguments = updated.arguments
+                effectiveTimeout = updated.timeout
+            }
+            if let launch {
+                try launch { try process.run() }
+            } else {
+                try process.run()
+            }
+            return effectiveTimeout
+        }
+
         private static func execute(
             _ executable: String, _ arguments: [String], _ environment: [String: String]?,
             _ timeout: TimeInterval?, maximumBytes: Int?, cancelOnTaskCancellation: Bool = false,
             input: Data? = nil,
+            prepare: (@MainActor @Sendable () async throws -> (arguments: [String], timeout: TimeInterval?)?)? = nil,
             launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil,
             inheritEnvironment: Bool = true
         ) async throws -> ProcessResult {
@@ -311,11 +352,18 @@ extension ProcessRunner: DependencyKey {
                 outputCollector.collectStderr(from: handle)
             }
 
+            let effectiveTimeout: TimeInterval?
             do {
-                if let launch {
-                    try await launch { try process.run() }
+                if prepare != nil || launch != nil {
+                    effectiveTimeout = try await runPreparedLaunch(
+                        process: process,
+                        currentTimeout: timeout,
+                        prepare: prepare,
+                        launch: launch
+                    )
                 } else {
                     try process.run()
+                    effectiveTimeout = timeout
                 }
             } catch {
                 stdoutPipe.fileHandleForReading.readabilityHandler = nil
@@ -343,10 +391,10 @@ extension ProcessRunner: DependencyKey {
             // the live clock. Any future dependency this closure needs must be
             // captured the same way (or routed through `withEscapedDependencies`).
             let timeoutTask: Task<Void, Never>?
-            if let timeout {
+            if let effectiveTimeout {
                 @Dependency(\.continuousClock) var clock
                 timeoutTask = Task { [clock, outputCollector] in
-                    try? await clock.sleep(for: .seconds(timeout))
+                    try? await clock.sleep(for: .seconds(effectiveTimeout))
                     if process.isRunning {
                         // Record that the kill was a timeout so the caller
                         // gets `.timeout`, not a generic non-zero failure.

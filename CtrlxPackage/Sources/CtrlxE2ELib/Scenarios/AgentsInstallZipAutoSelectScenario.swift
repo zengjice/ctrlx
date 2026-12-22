@@ -8,7 +8,7 @@ import Foundation
 ///   1. The new `ctrlx plugin install --zip <path>` CLI verb → router `path`
 ///      branch → `AppCoordinator.installPluginFromZip`.
 ///   2. The picker refresh (`pluginCatalogRevision`) + auto-select
-///      (`lastInstalledPluginID` → `onChange` → `selectedAgentID`) that fire on a
+///      (`lastInstalledPluginID` → `onChange` → `selectedPluginID`) that fire on a
 ///      successful install while the Agents tab is open.
 ///
 /// The install is driven through the CLI (over the app's Unix socket) rather than

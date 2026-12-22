@@ -149,10 +149,34 @@ extension AppCoordinator {
             guard let expected = request.expectedInstance, expected.matchesBinding(current) else {
                 throw AgentWorkflowError("Refresh the Agent before choosing a model.")
             }
-            if selection != nil, let issue = try await messages.availability(current.agentID) {
-                throw AgentWorkflowError(issue)
+            if selection != nil {
+                if supportsWorkingModelSwitch(forPane: current.paneID) {
+                    if let issue = try await messages.modelSwitchOccupancy(current.agentID) {
+                        throw AgentWorkflowError(issue)
+                    }
+                } else if let issue = try await messages.availability(current.agentID) {
+                    throw AgentWorkflowError(issue)
+                }
             }
-            response.models = try await handleAgentModels(.init(workspacePane: current.workspacePane, runtimeID: runtimeID, selection: selection, expectedSelection: expectedSelection, refresh: refresh), paneID: current.paneID, expectedConversationID: current.conversationID)
+            let targetConversationID: String? = if selection != nil {
+                request.expectedModelConversationID
+            } else {
+                request.expectedModelConversationID
+                    ?? (request.expectedInstance?.conversationID.isEmpty == false ? request.expectedInstance?.conversationID : nil)
+                    ?? (current.conversationID.isEmpty ? nil : current.conversationID)
+            }
+            response.models = try await handleAgentModels(
+                .init(
+                    workspacePane: current.workspacePane,
+                    runtimeID: runtimeID,
+                    selection: selection,
+                    expectedSelection: expectedSelection,
+                    refresh: refresh,
+                    expectedConversationID: targetConversationID
+                ),
+                paneID: current.paneID,
+                expectedConversationID: targetConversationID
+            )
         case .snapshot,
              .text: break
         }
@@ -321,6 +345,9 @@ extension AppCoordinator {
         if let store = agentWorkflowStore {
             snapshot.workflowID = try await store.snapshot().runs.first { !$0.status.isTerminal && $0.instances.contains { $0.agentID == latest.agentID } }?.id
         }
+        if snapshot.workflowID == nil, roleBlock == nil, supportsWorkingModelSwitch(forPane: latest.paneID) {
+            snapshot.supportsWorkingModelSwitch = true
+        }
         if includeNavigation, snapshot.workflowID == nil, agentWorkflowStore != nil, tmuxService.workflowInputGate != nil {
             if let navigation = try? await navigationCapture(latest) {
                 snapshot.canNavigate = true
@@ -459,6 +486,8 @@ extension AppCoordinator {
         return live
     }
 
+    /// Intentionally validates against durable `claudeSessionID` (matching
+    /// `AgentWorkflowInstance.conversationID`, independent of `agentControlTarget`).
     private func validateChatTarget(_ target: AgentChatTarget, instance: AgentWorkflowInstance) throws {
         let pane = try AgentChatReadChecks.pane(for: target, hostID: instance.hostID, in: Array(windowManager.paneStates.values))
         guard

@@ -114,7 +114,7 @@
         func selectionHoldsStreamingRedraw(agent: String, alternate: Bool) async throws {
             let (window, view) = await makeView()
             defer { close(window, view) }
-            view.scrollingAgentID = agent
+            view.scrollingPluginID = agent
             if alternate {
                 feed(view, "\u{1b}[?1049h")
             }
@@ -412,7 +412,7 @@
         func plainTerminalKeyboard() async throws {
             let (window, view) = await makeView()
             defer { close(window, view) }
-            view.scrollingAgentID = nil
+            view.scrollingPluginID = nil
             feed(view, "output\r\n(base) Office ➜  project echo draft")
             var requests: [Bool] = []
             var keys: [TmuxKey] = []
@@ -668,9 +668,9 @@
             view.handleContentTap(at: point)
             view.updateInput(isEnabled: true, keyboardRequested: false)
             await view.inputFocusUpdates.pendingTask?.value
-            view.scrollingAgentID = "claude-code"
+            view.scrollingPluginID = "claude-code"
             view.handleContentTap(at: point)
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             // Header, question and footer remain outside the answer.
             for row in asyncLayout ? [2, 7, 8, 9] : [2, 3, 8, 9] {
                 view.handleContentTap(at: CGPoint(x: point.x, y: (CGFloat(row) + 0.5) * view.cellDimension.height))
@@ -1448,7 +1448,7 @@
             let viewport = UIScrollView(frame: window.bounds)
             controller.view.addSubview(viewport)
             let terminal = InteractiveTerminalView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), font: nil)
-            terminal.scrollingAgentID = "codex"
+            terminal.scrollingPluginID = "codex"
             viewport.addSubview(terminal)
             terminal.attachInputProxy(to: viewport)
             window.makeKeyAndVisible()

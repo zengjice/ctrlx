@@ -35,6 +35,27 @@ final class AgentWorkflowInputGate: Sendable {
         state.withLock { $0.workflowAgents = agents }
     }
 
+    func isWorkflowReserved(_ agentID: AgentID?) -> Bool {
+        guard let agentID else { return false }
+        return state.withLock { $0.workflowAgents.contains(agentID) }
+    }
+
+    /// Atomically verifies workflow reservation and restart posture before
+    /// launching an out-of-band native control write for an ordinary user action.
+    /// Does not increment the pane's terminal input generation.
+    func performNativeControl(agentID: AgentID?, paneID: String, write: () throws -> Void) throws {
+        try state.withLockUnchecked { state in
+            if let agentID, state.workflowAgents.contains(agentID) {
+                throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
+            }
+            guard state.restarts[paneID] == nil else { throw Self.rejectedInput }
+            if let receivedAt = Self.receivedAt, let lastExit = state.lastExit[paneID], receivedAt <= lastExit {
+                throw Self.rejectedInput
+            }
+            try write()
+        }
+    }
+
     func checkChatNavigation(_ instance: AgentWorkflowInstance) throws {
         try performChatNavigation(instance, write: { })
     }
@@ -75,9 +96,10 @@ final class AgentWorkflowInputGate: Sendable {
     func human<Value: Sendable>(
         paneID: String,
         editsInput: Bool = true,
+        deadline: ContinuousClock.Instant? = nil,
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
-        try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, receivedAt: Self.receivedAt) { _ in try await operation() }
+        try await enqueue(paneID: paneID, invalidatesGeneration: editsInput, receivedAt: Self.receivedAt, deadline: deadline) { _ in try await operation() }
     }
 
     func chatNavigation<Value: Sendable>(
@@ -128,12 +150,24 @@ final class AgentWorkflowInputGate: Sendable {
         }
     }
 
-    func perform(_ claim: Claim, beginsAgentExit: Bool = false, write: () throws -> Void) throws {
+    func perform(
+        _ claim: Claim,
+        beginsAgentExit: Bool = false,
+        checkingWorkflowAgent agentID: AgentID? = nil,
+        write: () throws -> Void
+    ) throws {
         // This nonescaping callback runs on its caller's executor while the
-        // lock keeps the generation check and actual write indivisible.
+        // lock keeps the generation check, workflow reservation check, and
+        // actual write indivisible inside a single unfair lock acquisition.
         try state.withLockUnchecked { state in
             guard state.generations[claim.paneID, default: 0] == claim.generation else {
                 throw AgentWorkflowError("Terminal input changed before submission. Nothing was submitted by the workflow.")
+            }
+            if let agentID, state.workflowAgents.contains(agentID) {
+                throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
+            }
+            if agentID != nil {
+                guard state.restarts[claim.paneID] == nil else { throw Self.rejectedInput }
             }
             try write()
             if beginsAgentExit {
@@ -147,8 +181,12 @@ final class AgentWorkflowInputGate: Sendable {
         invalidatesGeneration: Bool = false,
         receivedAt: ContinuousClock.Instant? = nil,
         navigationAgent: AgentID? = nil,
+        deadline: ContinuousClock.Instant? = nil,
         operation: @escaping @Sendable (Claim) async throws -> Value
     ) async throws -> Value {
+        if let deadline, ContinuousClock.now >= deadline {
+            throw AgentPaneConfigWriteLockTimeoutError()
+        }
         let id = UUID()
         let work = try state.withLock { state in
             if let navigationAgent, state.workflowAgents.contains(navigationAgent) {
@@ -173,22 +211,37 @@ final class AgentWorkflowInputGate: Sendable {
             let queued = Claim(paneID: paneID, generation: state.generations[paneID, default: 0])
             let previous = state.tails[paneID]?.task
             let work = Task {
-                await previous?.value
+                if let previous {
+                    if let deadline {
+                        try await DeadlineWaiter.wait(previous, until: deadline) {
+                            AgentPaneConfigWriteLockTimeoutError()
+                        }
+                    } else {
+                        await previous.value
+                    }
+                }
                 try Task.checkCancellation()
+                if let deadline, ContinuousClock.now >= deadline {
+                    throw AgentPaneConfigWriteLockTimeoutError()
+                }
                 if let receivedAt, let lastExit = self.state.withLock({ $0.lastExit[paneID] }), receivedAt <= lastExit {
                     throw Self.rejectedInput
                 }
                 return try await operation(queued)
             }
-            state.tails[paneID] = Tail(id: id, task: Task { _ = await work.result })
-            return work
-        }
-        defer {
-            state.withLock { state in
-                if state.tails[paneID]?.id == id {
-                    state.tails.removeValue(forKey: paneID)
+            // Wait for both `previous` and `work` before clearing `state.tails[paneID]`
+            // so a timed-out waiter never lets subsequent queued work overlap `previous`.
+            let chainTail = Task<Void, Never> { [weak self] in
+                await previous?.value
+                _ = await work.result
+                self?.state.withLock { state in
+                    if state.tails[paneID]?.id == id {
+                        state.tails.removeValue(forKey: paneID)
+                    }
                 }
             }
+            state.tails[paneID] = Tail(id: id, task: chainTail)
+            return work
         }
         return try await withTaskCancellationHandler {
             try await work.value

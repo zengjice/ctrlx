@@ -5,8 +5,8 @@ import Foundation
 /// precise gestures in that mode; discrete mouse-wheel notches retain their
 /// normal meaning, and other TUIs retain the existing sensitivity.
 public enum TerminalMouseScroll {
-    public static func rowsPerEvent(agentID: String?, alternateScreen: Bool) -> Double {
-        agentID == "codex" && alternateScreen ? 3 : 1
+    public static func rowsPerEvent(pluginID: String?, alternateScreen: Bool) -> Double {
+        pluginID == "codex" && alternateScreen ? 3 : 1
     }
 }
 

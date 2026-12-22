@@ -660,7 +660,7 @@
                     let view = panes[1]
                     try drag(in: view)
                     view.focusTerminal()
-                    view.scrollingAgentID = "codex"
+                    view.scrollingPluginID = "codex"
                     clipboard.setString("clipboard marker")
                     var input: [TmuxKey] = []
                     var raw: [Data] = []
@@ -752,7 +752,7 @@
                 let (window, panes) = makeTerminalWindow(key: true)
                 defer { withExtendedLifetime(window) { } }
                 let view = panes[paneIndex]
-                view.scrollingAgentID = "antigravity"
+                view.scrollingPluginID = "antigravity"
                 view.autoCopyOnSelect = automatic
                 enableMouseMode(1_003, in: view)
                 var raw: [Data] = []
@@ -789,7 +789,7 @@
                 let (window, panes) = makeTerminalWindow()
                 defer { withExtendedLifetime(window) { } }
                 let view = panes[0]
-                view.scrollingAgentID = "antigravity"
+                view.scrollingPluginID = "antigravity"
                 view.autoCopyOnSelect = true
                 enableMouseMode(1_003, in: view)
                 var raw: [Data] = []
@@ -811,7 +811,7 @@
                 let (window, panes) = makeTerminalWindow()
                 defer { withExtendedLifetime(window) { } }
                 let view = panes[0]
-                view.scrollingAgentID = "antigravity"
+                view.scrollingPluginID = "antigravity"
                 view.autoCopyOnSelect = true
                 enableMouseMode(1_003, in: view)
                 view.feed(byteArray: Array("\u{1b}[1;1H\u{1b}[2K甲乙丙 abc".utf8)[...])
@@ -832,7 +832,7 @@
                 let (window, panes) = makeTerminalWindow()
                 defer { withExtendedLifetime(window) { } }
                 let view = panes[0]
-                view.scrollingAgentID = "antigravity"
+                view.scrollingPluginID = "antigravity"
                 view.autoCopyOnSelect = true
                 enableMouseMode(1_003, in: view)
                 var raw: [Data] = []
@@ -858,7 +858,7 @@
                 var rawInput = [[Data](), [Data]()]
                 var keys: [TmuxKey] = []
                 for (index, pane) in panes.enumerated() {
-                    pane.scrollingAgentID = "codex"
+                    pane.scrollingPluginID = "codex"
                     pane.onRawInput = { rawInput[index].append($0) }
                     pane.onInput = { keys.append(contentsOf: $0) }
                 }
@@ -893,7 +893,7 @@
             let (window, panes) = makeTerminalWindow(key: true)
             defer { withExtendedLifetime(window) { } }
             let view = panes[1]
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.focusTerminal()
             var rawInput: [Data] = []
             var keys: [TmuxKey] = []
@@ -901,8 +901,8 @@
             view.onRawInput = { rawInput.append($0) }
             view.onInput = { keys.append(contentsOf: $0) }
             switch action {
-            case "shell": view.scrollingAgentID = nil
-            case "otherAgent": view.scrollingAgentID = "claude-code"
+            case "shell": view.scrollingPluginID = nil
+            case "otherAgent": view.scrollingPluginID = "claude-code"
             case "editor": view.isEditorActive = true
             case "textField":
                 let editor = NSTextView(frame: .zero)
@@ -1273,7 +1273,7 @@
             let (window, panes) = makeTerminalWindow()
             defer { withExtendedLifetime(window) { } }
             let view = panes[1]
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
             enableMouseMode(1_002, in: view)
             var raw = Data()
@@ -1295,7 +1295,7 @@
             let (window, panes) = makeTerminalWindow()
             defer { withExtendedLifetime(window) { } }
             let view = panes[1]
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
             var raw = Data(), keys: [TmuxKey] = []
             view.onRawInput = { raw.append($0) }
@@ -1314,7 +1314,7 @@
             let (window, panes) = makeTerminalWindow()
             defer { withExtendedLifetime(window) { } }
             let view = panes[1]
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
             view.setTerminalSize(NSSize(width: view.bounds.width + 400, height: view.bounds.height))
             #expect(!view.isMouseModeActive)
@@ -1338,7 +1338,7 @@
             let (window, panes) = makeTerminalWindow()
             defer { withExtendedLifetime(window) { } }
             let view = panes[1]
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
             enableMouseMode(1_003, in: view)
             view.terminalView.allowMouseReporting = mode != "disabled"
@@ -1356,7 +1356,7 @@
             let (window, panes) = makeTerminalWindow()
             defer { withExtendedLifetime(window) { } }
             let view = panes[1]
-            view.scrollingAgentID = codex ? "codex" : nil
+            view.scrollingPluginID = codex ? "codex" : nil
             view.feed(byteArray: Array(String(repeating: "scrollback line\r\n", count: 100).utf8)[...])
             view.terminalView.scroll(toPosition: 1)
             let terminal = view.getTerminal()
@@ -1377,7 +1377,7 @@
             let (window, panes) = makeTerminalWindow()
             defer { withExtendedLifetime(window) { } }
             let view = panes[1]
-            view.scrollingAgentID = agent
+            view.scrollingPluginID = agent
             if agent != "codex" {
                 view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
             }
@@ -1395,7 +1395,7 @@
             let (window, panes) = makeTerminalWindow()
             defer { withExtendedLifetime(window) { } }
             let view = panes[1]
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.feed(byteArray: Array("\u{1b}[?1049h".utf8)[...])
             enableMouseMode(1_002, in: view)
             var raw: [Data] = []

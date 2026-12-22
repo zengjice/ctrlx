@@ -57,6 +57,104 @@ public protocol PluginCore: Actor {
 
     /// Graceful teardown (stop FSEvents watchers, flush). Called on disable/quit.
     func shutdown() async
+
+    /// Prunes per-pane runtime state for tmux panes confirmed closed by the Host.
+    func pruneClosedPanes(
+        _ targets: [ClosedPanePruneTarget],
+        isProcessAlive: @escaping @Sendable (_ processID: Int32, _ runtimeID: String) -> Bool
+    ) async
+}
+
+/// Identifies a tmux pane confirmed closed by the Host so plugins can evict
+/// stale state belonging to that closed instance while preserving concurrently
+/// starting or same-ID recycled panes (e.g., after a tmux server restart).
+public struct ClosedPanePruneTarget: Equatable, Sendable {
+    public let paneID: String
+    public let pluginID: String?
+    public let processID: String?
+    public let runtimeID: String?
+    public let serverProcessID: Int32?
+    public let observedAt: ContinuousClock.Instant?
+
+    public init(
+        paneID: String,
+        pluginID: String? = nil,
+        processID: String? = nil,
+        runtimeID: String? = nil,
+        serverProcessID: Int32? = nil,
+        observedAt: ContinuousClock.Instant? = nil
+    ) {
+        self.paneID = paneID
+        self.pluginID = pluginID
+        self.processID = processID
+        self.runtimeID = runtimeID
+        self.serverProcessID = serverProcessID
+        self.observedAt = observedAt
+    }
+
+    /// Parses the leading PID from tmux's `#{pid}:#{start_time}` server ID.
+    public static func parseServerProcessID(_ serverID: String?) -> Int32? {
+        guard let serverID, let first = serverID.split(separator: ":").first else { return nil }
+        return Int32(first)
+    }
+
+    /// Determines whether a plugin-cached entry for `paneID` should be evicted.
+    public func shouldEvict(
+        entryPluginID: String,
+        peer: PluginIngressPeer?,
+        entryProcessID: String? = nil,
+        entryRuntimeID: String? = nil,
+        recordedAt: ContinuousClock.Instant?,
+        isProcessAlive: (_ processID: Int32, _ runtimeID: String) -> Bool
+    ) -> Bool {
+        if
+            pluginID == entryPluginID,
+            let closedPIDString = processID,
+            let closedPID = Int32(closedPIDString),
+            let closedRuntimeID = runtimeID,
+            !closedRuntimeID.isEmpty {
+            if let peer, peer.contains(processID: closedPID, runtimeID: closedRuntimeID) {
+                return true
+            }
+            if
+                peer == nil,
+                let entryProcessID,
+                let entryRuntimeID,
+                entryProcessID == closedPIDString,
+                entryRuntimeID == closedRuntimeID {
+                return true
+            }
+        }
+
+        if let observedAt, let recordedAt, recordedAt > observedAt {
+            return false
+        }
+
+        if let peer {
+            let paneProcesses = peer.processes.prefix { $0.processID != serverProcessID }
+            if paneProcesses.contains(where: { isProcessAlive($0.processID, $0.runtimeID) }) {
+                return false
+            }
+            return true
+        }
+
+        if
+            let entryProcessID,
+            let pid = Int32(entryProcessID),
+            let entryRuntimeID,
+            !entryRuntimeID.isEmpty {
+            return !isProcessAlive(pid, entryRuntimeID)
+        }
+
+        return true
+    }
+}
+
+public extension PluginCore {
+    func pruneClosedPanes(
+        _: [ClosedPanePruneTarget],
+        isProcessAlive _: @escaping @Sendable (_ processID: Int32, _ runtimeID: String) -> Bool
+    ) async { }
 }
 
 /// Some native hooks run before the Agent decides whether to continue. A core

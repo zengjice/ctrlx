@@ -133,7 +133,8 @@ public struct OrbieChatEndpoint {
         knownHistoryPage: UUID? = nil,
         historySource: OrbieChatHistorySource? = nil,
         supportsFollowUpParent: Bool? = nil,
-        expectedParentMessageID: UUID? = nil
+        expectedParentMessageID: UUID? = nil,
+        expectedModelConversationID: String? = nil
     ) async throws -> OrbieChatResponse {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Your draft is kept on this device.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host’s session state.") }
@@ -150,7 +151,8 @@ public struct OrbieChatEndpoint {
             knownHistoryPage: knownHistoryPage,
             historySource: historySource,
             supportsFollowUpParent: supportsFollowUpParent,
-            expectedParentMessageID: expectedParentMessageID
+            expectedParentMessageID: expectedParentMessageID,
+            expectedModelConversationID: expectedModelConversationID
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
@@ -232,7 +234,13 @@ public struct OrbieChatEndpoint {
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }
             let epoch = connection.relayClient.fileTransferEpoch
-            let response = try await connection.relayClient.sendCommand(command, paneId: "", timeout: 60).get()
+            let isModelOp = switch command.operation {
+            case .models,
+                 .chat(_, .models): true
+            default: false
+            }
+            let timeout: TimeInterval = isModelOp ? AgentModelControls.commandTimeout : 60
+            let response = try await connection.relayClient.sendCommand(command, paneId: "", timeout: timeout).get()
             guard epoch == connection.relayClient.fileTransferEpoch, connection.isHostConnected else {
                 throw AgentWorkflowError("The Host connection changed. Refresh to check the result before retrying.")
             }

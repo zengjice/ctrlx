@@ -20,6 +20,8 @@
         var modelPluginID: String? = nil
         var modelShortcuts = AgentModelShortcuts()
         var modelUnavailableReason: String? = nil
+        var modelNeedsHumanResponse = false
+        var modelIsActiveWorking = false
         var requestModels: @MainActor (TerminalAgentModelPresentation, AgentModelControls) async throws -> AgentModelSnapshot = { _, _ in
             throw CancellationError()
         }
@@ -84,6 +86,8 @@
                     currentContext: phraseContext,
                     hidden: modelShortcuts,
                     unavailableReason: modelUnavailableReason,
+                    needsHumanResponse: modelNeedsHumanResponse,
+                    isActiveWorking: modelIsActiveWorking,
                     request: { spec in try await requestModels(captured, spec) },
                     close: {
                         if presentation.panel == .models(captured) {

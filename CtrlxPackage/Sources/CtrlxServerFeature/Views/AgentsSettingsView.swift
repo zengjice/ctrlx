@@ -20,9 +20,9 @@
         @Environment(AppCoordinator.self) private var coordinator
         @Bindable private var drafts: SettingsDrafts
 
-        private var selectedAgentID: String {
-            get { drafts.selectedAgentID }
-            nonmutating set { drafts.selectedAgentID = newValue }
+        private var selectedPluginID: String {
+            get { drafts.selectedPluginID }
+            nonmutating set { drafts.selectedPluginID = newValue }
         }
 
         /// Single source-of-truth driving the Add-Plugin sheet (URL or zip). Two
@@ -63,7 +63,7 @@
 
                 // A menu keeps additional Agent names from widening the window.
                 if agents.count > 1 {
-                    Picker("Agent", selection: $drafts.selectedAgentID) {
+                    Picker("Agent", selection: $drafts.selectedPluginID) {
                         ForEach(agents) { agent in
                             Text(agent.name).tag(agent.id)
                         }
@@ -74,7 +74,7 @@
                     .padding()
                 }
 
-                if selectedAgentID.isEmpty {
+                if selectedPluginID.isEmpty {
                     ContentUnavailableView {
                         Label("No Agents Available", symbol: .puzzlepiece)
                     } description: {
@@ -82,17 +82,17 @@
                     }
                 } else {
                     PluginAgentForm(
-                        pluginID: selectedAgentID,
-                        commandDraft: commandDraftBinding(for: selectedAgentID),
+                        pluginID: selectedPluginID,
+                        commandDraft: commandDraftBinding(for: selectedPluginID),
                         onRemove: {
-                            pluginToRemove = selectedAgentID
+                            pluginToRemove = selectedPluginID
                             showRemoveConfirmation = true
                         },
                         onReviewUpdate: { url in
                             addPlugin = .urlPrefilled(url.absoluteString)
                         }
                     )
-                    .id(selectedAgentID)
+                    .id(selectedPluginID)
                 }
 
                 Divider()
@@ -149,26 +149,26 @@
             }
             .task(id: coordinator.pluginCatalogRevision) {
                 if let requested = coordinator.agentSettingsSelection {
-                    selectedAgentID = requested
+                    selectedPluginID = requested
                     coordinator.agentSettingsSelection = nil
                 }
                 // Set initial selection once (only when empty to avoid overwriting
                 // a user change that races with the first render).
                 if
-                    selectedAgentID.isEmpty,
+                    selectedPluginID.isEmpty,
                     let defaultID = AgentLaunchDefaults.selectedID(availableIDs: coordinator.agentPluginList().map(\.id)) {
-                    selectedAgentID = defaultID
+                    selectedPluginID = defaultID
                 }
             }
             // Auto-select a freshly installed plugin in the picker.
             .onChange(of: coordinator.lastInstalledPluginID) { _, newID in
                 if let newID {
-                    selectedAgentID = newID
+                    selectedPluginID = newID
                 }
             }
             .onChange(of: coordinator.agentSettingsSelection) { _, newID in
                 if let newID {
-                    selectedAgentID = newID
+                    selectedPluginID = newID
                     coordinator.agentSettingsSelection = nil
                 }
             }
@@ -214,8 +214,8 @@
         private func performRemove(id: String) async {
             _ = await coordinator.removePlugin(id: id, deleteState: true)
             // If the removed plugin was selected, prefer Codex among the remaining agents.
-            if selectedAgentID == id {
-                selectedAgentID = AgentLaunchDefaults.selectedID(
+            if selectedPluginID == id {
+                selectedPluginID = AgentLaunchDefaults.selectedID(
                     availableIDs: coordinator.agentPluginList().map(\.id).filter { $0 != id }
                 ) ?? ""
             }
@@ -251,7 +251,7 @@
         @Binding var commandDraft: String?
         /// Invoked when the user taps "Remove Plugin…". The parent owns the
         /// confirmation dialog and selection reset, since removal mutates the
-        /// outer `selectedAgentID`.
+        /// outer `selectedPluginID`.
         let onRemove: () -> Void
         /// Invoked from the source-changed "Review…" button with the plugin's
         /// manifest URL; the parent presents the trust sheet prefilled.

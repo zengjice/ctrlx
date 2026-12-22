@@ -9,9 +9,9 @@ import Observation
 final class OrbiePanelController {
     private(set) var isVisible = false
     private(set) var shortcutIssue: String?
-    var selectedAgentID: String? {
+    var selectedChatID: String? {
         didSet {
-            if selectedAgentID != oldValue {
+            if selectedChatID != oldValue {
                 latestHistoryRequestID = nil
                 pagination = ChatPaginationState()
             }
@@ -88,16 +88,16 @@ final class OrbiePanelController {
     }
 
     func requestConversation(_ id: String?) {
-        selectedAgentID = id
+        selectedChatID = id
         pagination.returnToLatest()
         navigationID = UUID()
         latestHistoryRequestID = navigationID
     }
 
-    func resolveSelectedAgentID(_ id: String) {
+    func resolveSelectedChatID(_ id: String) {
         let request = latestHistoryRequestID
         let savedPagination = pagination
-        selectedAgentID = id
+        selectedChatID = id
         latestHistoryRequestID = request
         pagination = savedPagination
     }

@@ -178,6 +178,11 @@ SESSION_PENDING = {}  # session_id → set(request_id)
 # Last session actually published for a bridge run, after child-session filtering.
 # A late exit from an older run must never borrow a successor's pane binding.
 RUN_SESSIONS = {}  # (pane_id, bridge_run_id) → session_id
+# Root sessions retired within a bridge run after a newer root was created,
+# explicitly selected, or activated. Background progress/busy from a retired
+# root must not reclaim RUN_SESSIONS or emit conversationStarted until an
+# explicit session.created / ctrlx.session.selected returns to it.
+RUN_RETIRED = {}  # (pane_id, bridge_run_id) → set(session_id)
 
 # Current plugin settings (snake_case, as delivered by initialize + apply_settings):
 # command_path, auto_run, log_level, additional_config_folders, close_pane_on_session_end.
@@ -225,6 +230,17 @@ def _root_session(session_id):
         session_id = CHILD[session_id]
         hops += 1
     return session_id
+
+
+def _retire_other_root(run_key, tmux_pane, next_session_id, *, explicit=False):
+    if run_key is None or not next_session_id:
+        return
+    retired = RUN_RETIRED.setdefault(run_key, set())
+    if explicit:
+        retired.discard(next_session_id)
+    previous = RUN_SESSIONS.get(run_key)
+    if previous not in (None, tmux_pane, next_session_id):
+        retired.add(previous)
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +409,7 @@ def handle_translate_event(req_id, params):
                       sourceSequence=sequence,workflowBridgeVersion=1,appActions=[],
                       state=state_working() if submitted else state_done(text or None))
         if submitted and run_key is not None:
+            _retire_other_root(run_key, tmux_pane, session_id, explicit=True)
             result['conversationStarted'] = RUN_SESSIONS.get(run_key) != session_id
             RUN_SESSIONS[run_key] = session_id
         result['workflow'] = dict(kind='submitted' if submitted else 'failed' if failed else 'stopCandidate',
@@ -423,7 +440,19 @@ def handle_translate_event(req_id, params):
     if etype in ("session.created", "session.updated"):
         if info.get("parentID"):
             CHILD[session_id] = info["parentID"]
+        elif etype == "session.created" and run_key is not None and re.fullmatch(r"ses_[A-Za-z0-9]+", session_id):
+            _retire_other_root(run_key, tmux_pane, session_id, explicit=True)
         respond(req_id, None)  # tracking-only — never a state/notification itself
+        return
+    if etype == "ctrlx.session.selected":
+        if run_key is not None and re.fullmatch(r"ses_[A-Za-z0-9]+", session_id) and session_id not in CHILD:
+            _retire_other_root(run_key, tmux_pane, session_id, explicit=True)
+        respond(req_id, None)
+        return
+    if etype == "session.deleted":
+        if run_key is not None and re.fullmatch(r"ses_[A-Za-z0-9]+", session_id):
+            RUN_RETIRED.setdefault(run_key, set()).add(session_id)
+        respond(req_id, None)
         return
     if session_id in CHILD and etype in ("session.status", "session.idle", "session.error"):
         respond(req_id, None)  # subagent churn — the main session drives the pane
@@ -507,6 +536,8 @@ def handle_translate_event(req_id, params):
         # inside a live pane — so without this the session never appears until the
         # first turn. Surface it as idle immediately (mirrors Claude Code's
         # SessionStart → .idle, no notification).
+        if run_key is not None:
+            RUN_RETIRED.pop(run_key, None)
         SEEN.add(session_id)
         state = state_idle()
 
@@ -520,6 +551,7 @@ def handle_translate_event(req_id, params):
         # PANE id — the host keys endAgentSession by pane — and closePaneEligible
         # honors the `close_pane_on_session_end` setting (default off → leave the
         # user's terminal open).
+        RUN_RETIRED.pop(run_key, None)
         session_id = RUN_SESSIONS.pop(run_key, session_id)
         if session_id not in RUN_SESSIONS.values():
             WORKING.discard(session_id)
@@ -538,14 +570,20 @@ def handle_translate_event(req_id, params):
     conversation_started = etype == "ctrlx.lifecycle.started"
     if state is not None and run_key is not None:
         previous = RUN_SESSIONS.get(run_key)
+        retired = RUN_RETIRED.get(run_key, ())
         # The synthetic launch only identifies the pane. The first real root
-        # event binds its native conversation; a later busy/approval is native
-        # activity, but a delayed completion must not select another session.
-        activates = (
-            etype == "session.status" and (props.get("status") or {}).get("type") in ("busy", "retry")
-        ) or etype in ("permission.asked", "permission.updated", "permission.v2.asked",
-                      "question.asked", "question.v2.asked")
+        # event binds its native conversation; a later busy/approval on a
+        # non-retired root is native activity, while a delayed completion,
+        # background retry, or background progress from a retired root must not
+        # reclaim the pane until an explicit session.created / ctrlx.session.selected.
+        activates = session_id not in retired and (
+            (etype == "session.status" and (props.get("status") or {}).get("type") == "busy")
+            or etype in ("permission.asked", "permission.updated", "permission.v2.asked",
+                         "question.asked", "question.v2.asked")
+        )
         if previous in (None, tmux_pane, session_id) or activates:
+            if previous not in (None, tmux_pane, session_id):
+                RUN_RETIRED.setdefault(run_key, set()).add(previous)
             conversation_started = conversation_started or previous != session_id
             RUN_SESSIONS[run_key] = session_id
 
@@ -892,7 +930,7 @@ def handle_refresh_projects(req_id, params):
 # ---------------------------------------------------------------------------
 # Remaining RPC handlers.
 # ---------------------------------------------------------------------------
-PLUGIN_VERSION = "0.3.0"
+PLUGIN_VERSION = "0.3.1"
 ENV = {}
 
 

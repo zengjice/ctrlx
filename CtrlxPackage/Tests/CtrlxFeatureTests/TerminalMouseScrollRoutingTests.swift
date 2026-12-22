@@ -13,7 +13,7 @@
             let fixture = TerminalSelectionRoutingTests()
             let (window, view) = await fixture.makeView()
             defer { fixture.close(window, view) }
-            view.scrollingAgentID = agent
+            view.scrollingPluginID = agent
             view.frame.size.height = view.getOptimalFrameSize().height
             for line in 0..<80 {
                 view.feed(text: "line \(line)\r\n")
@@ -196,7 +196,7 @@
             let fixture = TerminalSelectionRoutingTests()
             let (window, view) = await fixture.makeView()
             defer { fixture.close(window, view) }
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.feedTerminalData(Array("\u{1b}[?1049h\u{1b}[?1000h\u{1b}[?1006h".utf8)[...])
             var raw = Data()
             view.onRawInput = { raw.append($0) }
@@ -217,7 +217,7 @@
             let fixture = TerminalSelectionRoutingTests()
             let (window, view) = await fixture.makeView()
             defer { fixture.close(window, view) }
-            view.scrollingAgentID = agent
+            view.scrollingPluginID = agent
             view.feedTerminalData(Array("\u{1b}[?1049h\u{1b}[?1000h".utf8)[...])
             var raw = Data()
             view.onRawInput = { raw.append($0) }
@@ -239,7 +239,7 @@
             let fixture = TerminalSelectionRoutingTests()
             let (window, view) = await fixture.makeView()
             defer { fixture.close(window, view) }
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.feedTerminalData(Array("\u{1b}[?1049h\u{1b}[?1000h".utf8)[...])
             let pan = TestTerminalPan()
             pan.state = .began
@@ -257,7 +257,7 @@
             case "invalidate": view.invalidateInput()
             case "selection": _ = view.shouldBeginSelection(at: .init(col: 1, row: 1))
             case "mode": view.feedTerminalData(Array("\u{1b}[?1000l".utf8)[...])
-            case "agent": view.scrollingAgentID = nil
+            case "agent": view.scrollingPluginID = nil
             case "detach": view.removeFromSuperview()
             default: view.handleContentTap(at: .zero)
             }

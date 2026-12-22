@@ -233,6 +233,7 @@ struct TerminalPasteTransportTests {
                     let newState = SessionStateMessage(
                         pairId: "", paneStates: ["%7": .init(paneId: "%7", sessionName: "input", tmuxWindowId: "@1", workspaceIdentity: restored)],
                         supportsTerminalPaste: true, supportsCodexQuestionAcknowledgement: true, supportsTerminalFit: true,
+                        agentControlProtocolVersion: AgentControlWire.protocolVersion,
                         workspaceIdentity: .init(hostID: hostID, serverID: restored.serverID), supportsWorkspaceInputIdentity: true
                     )
                     host.onSessionStateRequest = { newState }

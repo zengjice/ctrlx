@@ -16,10 +16,10 @@ struct NewAgentTabTests {
         let config = configuration(agents: [agent])
         #expect(agent.initialProviderID == "custom")
         #expect(agent.orderedProviders.map(\.id) == ["custom", providerID])
-        #expect(try config.request(agentID: agent.id, directory: "/repo", providerID: agent.initialProviderID).providerID == "custom")
-        #expect(try config.request(agentID: agent.id, directory: "/repo", providerID: nil).providerID == "custom")
-        #expect(try config.request(agentID: agent.id, directory: "/repo", providerID: providerID).providerID == providerID)
-        #expect(try config.request(agentID: agent.id, directory: "/repo", providerID: "custom").providerID == "custom")
+        #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: agent.initialProviderID).providerID == "custom")
+        #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: nil).providerID == "custom")
+        #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: providerID).providerID == providerID)
+        #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: "custom").providerID == "custom")
     }
 
     @Test("The default appears once at the front and other Providers keep their order")
@@ -71,7 +71,7 @@ struct NewAgentTabTests {
         let office = configuration(host: "office", agents: [.init(id: "codex", name: "Codex")])
         let home = configuration(host: "home", agents: [.init(id: "claude", name: "Claude Code")])
         #expect(office.id != home.id)
-        let request = try office.request(agentID: "codex", directory: "~/Projects/one 'two'", providerID: "custom")
+        let request = try office.request(pluginID: "codex", directory: "~/Projects/one 'two'", providerID: "custom")
         #expect(request == CreateTmuxWindow(
             sessionName: "work",
             workingDirectory: "~/Projects/one 'two'",
@@ -79,7 +79,7 @@ struct NewAgentTabTests {
             providerID: "custom"
         ))
         #expect(throws: NewAgentTabConfiguration.LaunchError.self) {
-            try home.request(agentID: "codex", directory: "/repo", providerID: nil)
+            try home.request(pluginID: "codex", directory: "/repo", providerID: nil)
         }
     }
 
@@ -88,12 +88,12 @@ struct NewAgentTabTests {
         let agents = [RoomLaunchAgent(id: "codex", name: "Codex")]
         for reason in ["Host offline", "Update Host"] {
             #expect(throws: NewAgentTabConfiguration.LaunchError.self) {
-                try configuration(agents: agents, reason: reason).request(agentID: "codex", directory: "/repo", providerID: nil)
+                try configuration(agents: agents, reason: reason).request(pluginID: "codex", directory: "/repo", providerID: nil)
             }
         }
         for path in ["", "relative/path", "/repo\nother"] {
             #expect(throws: NewAgentTabConfiguration.LaunchError.self) {
-                try configuration(agents: agents).request(agentID: "codex", directory: path, providerID: nil)
+                try configuration(agents: agents).request(pluginID: "codex", directory: path, providerID: nil)
             }
         }
     }

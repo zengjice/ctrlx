@@ -102,6 +102,9 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
     public let historySource: OrbieChatHistorySource?
     public let supportsFollowUpParent: Bool?
     public let expectedParentMessageID: UUID?
+    /// Verified native conversation ID captured from the model snapshot when
+    /// issuing model writes (distinct from the Orbie role `conversationID`).
+    public let expectedModelConversationID: String?
 
     public init(
         _ operation: Operation,
@@ -116,7 +119,8 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
         knownHistoryPage: UUID? = nil,
         historySource: OrbieChatHistorySource? = nil,
         supportsFollowUpParent: Bool? = nil,
-        expectedParentMessageID: UUID? = nil
+        expectedParentMessageID: UUID? = nil,
+        expectedModelConversationID: String? = nil
     ) {
         self.operation = operation
         self.expectedHostID = expectedHostID
@@ -131,6 +135,7 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
         self.historySource = historySource
         self.supportsFollowUpParent = supportsFollowUpParent
         self.expectedParentMessageID = expectedParentMessageID
+        self.expectedModelConversationID = expectedModelConversationID?.isEmpty == false ? expectedModelConversationID : nil
     }
 
     public var commandType: CommandType {
@@ -197,6 +202,8 @@ public struct OrbieChatSnapshot: Codable, Equatable, Sendable {
     public var issue: String?
     public var status = "Loading…"
     public var isBusy = false
+    /// True when the active verified target supports native next-turn model switching while working.
+    public var supportsWorkingModelSwitch: Bool?
     public var canRestore = false
     public var tabClosed = false
     public var hasUnstartedRequest = false

@@ -28,6 +28,7 @@
         private let coreLookup: CoreLookup
         private let dispatcher: PluginEventDispatcher
         private let timingLog: @Sendable (LogLine) -> Void
+        private let onControlIdentityUpdated: @Sendable () async -> Void
         @Dependency(PluginIngressPeerClient.self) private var peerClient
 
         private typealias PermissionDecision = (reply: UInt8, event: PluginEvent?)
@@ -94,12 +95,14 @@
             socketPath: String,
             coreLookup: @escaping CoreLookup,
             dispatcher: PluginEventDispatcher,
-            timingLog: @escaping @Sendable (LogLine) -> Void = { _ in }
+            timingLog: @escaping @Sendable (LogLine) -> Void = { _ in },
+            onControlIdentityUpdated: @escaping @Sendable () async -> Void = { }
         ) {
             self.socketPath = socketPath
             self.coreLookup = coreLookup
             self.dispatcher = dispatcher
             self.timingLog = timingLog
+            self.onControlIdentityUpdated = onControlIdentityUpdated
         }
 
         /// The path this server binds to (as supplied at init). Exposed so callers
@@ -219,23 +222,33 @@
                 return
             }
             let dispatcher = dispatcher
-            if
-                let deferred = core as? any PluginDeferredIngress,
-                await deferred.deferIngress(frame, emit: { event in
-                    await AntigravityHookTiming.$current.withValue(timing) {
-                        timing?.record(.deferredReady)
-                        await dispatcher.dispatch(event, ingressPeer: peer)
-                        timing?.record(.dispatched)
-                    }
-                }) {
+            let handledDeferred = await PluginIngressPeer.$current.withValue(peer) {
+                if let deferred = core as? any PluginDeferredIngress {
+                    return await deferred.deferIngress(frame, emit: { event in
+                        await AntigravityHookTiming.$current.withValue(timing) {
+                            timing?.record(.deferredReady)
+                            await dispatcher.dispatch(event, ingressPeer: peer)
+                            timing?.record(.dispatched)
+                        }
+                    })
+                }
+                return false
+            }
+            if handledDeferred {
                 timing?.record(.deferred)
                 return
             }
-            if let event = await core.handleIngress(frame) {
+            if let event = await PluginIngressPeer.$current.withValue(peer, operation: { await core.handleIngress(frame) }) {
                 timing?.record(.translated)
                 await dispatcher.dispatch(event, ingressPeer: peer)
+                if core is any AgentNativeControlIdentityProviding {
+                    await onControlIdentityUpdated()
+                }
                 timing?.record(.dispatched)
             } else {
+                if core is any AgentNativeControlIdentityProviding {
+                    await onControlIdentityUpdated()
+                }
                 timing?.record(.ignored)
                 logger.debug("Core '\(frame.pluginID)' dropped ingress frame (returned nil)")
             }
@@ -279,7 +292,8 @@
                 nativePermissions[id] != nil,
                 let request = NativePermissionRequest(frame, peer: peer, receivedAt: receivedAt),
                 let core = await coreLookup(frame.pluginID),
-                let event = await core.handleIngress(frame), event.pluginID == frame.pluginID,
+                let event = await PluginIngressPeer.$current.withValue(peer, operation: { await core.handleIngress(frame) }),
+                event.pluginID == frame.pluginID,
                 event.tmuxPane == frame.tmuxPane, nativePermissions[id] != nil else { return (3, nil) }
             logger.info("Native permission received request=\(request.id) receivedAt=\(receivedAt.timeIntervalSince1970)")
             let allowed = await dispatcher.decideNativePermission(event, request: request, ingressPeer: peer)
@@ -303,7 +317,11 @@
             catch { return false }
             guard
                 let core = await coreLookup(frame.pluginID),
-                let event = await core.handleIngress(frame),
+                let event = await PluginIngressPeer.$current.withValue(peer, operation: {
+                    await PluginIngressPeer.$isReadOnlyPrecheck.withValue(true) {
+                        await core.handleIngress(frame)
+                    }
+                }),
                 event.pluginID == frame.pluginID, event.tmuxPane == frame.tmuxPane,
                 event.state == nil, event.notification == nil, event.workflow == nil, event.appActions.isEmpty else { return false }
             return await dispatcher.nativeToolAutoApproval(event, ingressPeer: peer)

@@ -26,10 +26,10 @@
                 let line = try #require(view.getTerminal().getLine(row: 0))
                 let attribute = line[0].attribute
                 for theme in TerminalTheme.allCases + [.codexLight] {
-                    view.scrollingAgentID = nil
+                    view.scrollingPluginID = nil
                     view.applyTheme(theme)
                     let baseline = try #require(view.getAttributes(attribute, withUrl: false))
-                    view.scrollingAgentID = "codex"
+                    view.scrollingPluginID = "codex"
                     let adapted = try #require(view.getAttributes(attribute, withUrl: false))
                     for key in [NSAttributedString.Key.foregroundColor, .backgroundColor, .underlineColor] {
                         #expect(adapted[key] as? UIColor == baseline[key] as? UIColor)
@@ -53,7 +53,7 @@
         @Test("Codex RGB adaptation changes rendering only and resets with theme or agent changes")
         func codexExplicitColors() throws {
             let view = InteractiveTerminalView(frame: CGRect(x: 0, y: 0, width: 300, height: 200), font: nil)
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.applyTheme(.defaultDark)
             view.feedTerminalData(Array("\u{1B}[48;2;57;57;57m\u{1B}[38;2;180;221;180mText\u{1B}[0m".utf8)[...])
             let line = try #require(view.getTerminal().getLine(row: 0))
@@ -69,9 +69,9 @@
             view.applyTheme(.defaultDark)
             #expect(view.getAttributes(attribute, withUrl: false)?[.backgroundColor] as? UIColor == dark[.backgroundColor] as? UIColor)
             view.applyTheme(.codexLight)
-            view.scrollingAgentID = nil
+            view.scrollingPluginID = nil
             #expect(view.getAttributes(attribute, withUrl: false)?[.backgroundColor] as? UIColor == dark[.backgroundColor] as? UIColor)
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             #expect(view.getAttributes(attribute, withUrl: false)?[.backgroundColor] as? UIColor == background)
         }
 
@@ -90,7 +90,7 @@
                 #expect(CodexTerminalColorAdaptation.luminance(originalBackground) > 0.65)
                 view.setSelectionRange(start: .init(col: 0, row: 0), end: .init(col: 9, row: 0))
 
-                view.scrollingAgentID = "codex"
+                view.scrollingPluginID = "codex"
                 for theme in [TerminalTheme.defaultDark, .codexLight, .solarizedDark, .anysphereDark, .defaultDark] {
                     view.applyTheme(theme)
                     let attributes = try #require(view.getAttributes(attribute, withUrl: false))
@@ -110,7 +110,7 @@
                     #expect(terminal.cols == columns && terminal.rows == rows)
                     #expect(view.getSelection() == "Ask Codex")
                 }
-                view.scrollingAgentID = "claude-code"
+                view.scrollingPluginID = "claude-code"
                 let restored = try #require(view.getAttributes(attribute, withUrl: false))
                 for key in [NSAttributedString.Key.foregroundColor, .backgroundColor] {
                     #expect(restored[key] as? UIColor == original[key] as? UIColor)
@@ -221,7 +221,7 @@
 
         static func container(state: TerminalState, theme: TerminalTheme) -> TerminalStreamContainerView {
             TerminalStreamContainerView(
-                terminalState: state, theme: theme, scrollingAgentID: nil, codexQuestionID: nil,
+                terminalState: state, theme: theme, scrollingPluginID: nil, codexQuestionID: nil,
                 inputEnabled: false, keyboardRequested: false, onKeyboardRequest: nil,
                 keyboardIsTransitioning: false, questionExpansionEnabled: false,
                 onExpandCodexQuestions: { _, _ in false }, onInput: { _ in }, onRawInput: { _ in },

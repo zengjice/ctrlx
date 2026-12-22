@@ -11,7 +11,7 @@
         @Test("RGB and indexed composer colors become readable without changing terminal data", arguments: ["48;2;57;57;57", "48;5;237"])
         func explicitColors(backgroundSGR: String) throws {
             let view = makeView()
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             view.applyTheme(.defaultDark)
             view.feed(byteArray: Array("\u{1B}[\(backgroundSGR);38;2;180;221;180mText\u{1B}[0m".utf8)[...])
             let terminal = view.getTerminal()
@@ -32,11 +32,11 @@
                 #expect(view.terminalView.getSelection() == "Text")
                 #expect(line[0].attribute == attribute)
 
-                view.scrollingAgentID = "claude-code"
+                view.scrollingPluginID = "claude-code"
                 let reference = makeView()
                 reference.applyTheme(theme)
                 #expect(try colors(view, attribute) == colors(reference, attribute))
-                view.scrollingAgentID = "codex"
+                view.scrollingPluginID = "codex"
                 #expect(try colors(view, attribute) == light)
                 view.applyTheme(.defaultDark)
                 #expect(try colors(view, attribute) == dark)
@@ -53,10 +53,10 @@
             let line = try #require(view.getTerminal().getLine(row: 0))
             let attribute = line[0].attribute
             for theme in TerminalTheme.allCases {
-                view.scrollingAgentID = nil
+                view.scrollingPluginID = nil
                 view.applyTheme(theme)
                 let baseline = try #require(view.terminalView.getAttributes(attribute, withUrl: false))
-                view.scrollingAgentID = "codex"
+                view.scrollingPluginID = "codex"
                 let adapted = try #require(view.terminalView.getAttributes(attribute, withUrl: false))
                 for key in [NSAttributedString.Key.foregroundColor, .backgroundColor, .underlineColor] {
                     #expect(adapted[key] as? NSColor == baseline[key] as? NSColor)
@@ -83,7 +83,7 @@
             let dark = try colors(view, attribute).background
             try await assertRenderedBackground(dark, in: view, name: "before")
 
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             let light = try colors(view, attribute).background
             #expect(CodexTerminalColorAdaptation.luminance(light) > 0.65)
             try await assertRenderedBackground(light, in: view, name: "codex-light")
@@ -109,7 +109,7 @@
             #expect(CodexTerminalColorAdaptation.luminance(original.background) > 0.65)
             try await assertRenderedBackground(original.background, in: view, name: "light-composer-before")
 
-            view.scrollingAgentID = "codex"
+            view.scrollingPluginID = "codex"
             for theme in [TerminalTheme.defaultDark, .codexLight, .solarizedDark, .anysphereDark, .defaultDark] {
                 view.applyTheme(theme)
                 let pair = try colors(view, attribute)
@@ -125,7 +125,7 @@
                 #expect(view.getTerminal() === terminal)
                 #expect(terminal.cols == columns && terminal.rows == rows)
             }
-            view.scrollingAgentID = "claude-code"
+            view.scrollingPluginID = "claude-code"
             #expect(try colors(view, attribute) == original)
             try await assertRenderedBackground(original.background, in: view, name: "light-composer-other-agent")
         }

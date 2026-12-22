@@ -81,7 +81,7 @@ public struct AgentChatEndpoint {
         try await navigate(key, instance, selection, receivedAt)
     }
 
-    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil, controlsOnly: Bool = false, previousPage: AgentChatSnapshot? = nil, measureOpen: Bool = false, supportsFollowUpParent: Bool? = nil, expectedParentMessageID: UUID? = nil) async throws -> AgentChatResponse {
+    public func request(_ operation: ManageAgentChat.Operation, hostID: UUID? = nil, instance: AgentWorkflowInstance? = nil, expectedModelConversationID: String? = nil, controlsOnly: Bool = false, previousPage: AgentChatSnapshot? = nil, measureOpen: Bool = false, supportsFollowUpParent: Bool? = nil, expectedParentMessageID: UUID? = nil) async throws -> AgentChatResponse {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Your chat draft is kept on this device.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host's Agent chat information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to use Agent chat.") }
@@ -93,6 +93,7 @@ public struct AgentChatEndpoint {
         }
         let request = ManageAgentChat(
             operation, target: target, expectedHostID: expectedHostID, expectedInstance: instance,
+            expectedModelConversationID: expectedModelConversationID,
             controlsOnly: controlsOnly ? true : nil, observesHistory: snapshot || controlsOnly ? true : nil,
             knownHistoryPage: snapshot && !controlsOnly ? previousPage?.historyPageID : nil,
             measureOpen: measureOpen && snapshot ? true : nil,
@@ -112,6 +113,8 @@ public struct AgentChatEndpoint {
         return response
     }
 
+    /// Intentionally binds to the durable `claudeSessionID` (not `agentControlTarget`);
+    /// pre-first-turn Codex native threads are verified separately by `inspectChatInput`.
     public static func target(pane: PaneState) -> AgentChatTarget? {
         guard let identity = pane.workspaceIdentity, let pluginID = pane.agentSession?.pluginID, AgentChatWire.engineIDs.contains(pluginID) else { return nil }
         return .init(workspacePane: identity, pluginID: pluginID, conversationID: pane.claudeSessionID)
@@ -178,7 +181,12 @@ public struct AgentChatEndpoint {
             }
         }) { request in
             let epoch = connection.relayClient.fileTransferEpoch
-            let response = try await connection.relayClient.sendCommand(request, paneId: pane.paneId, timeout: 60).get()
+            let timeout: TimeInterval = if case .models = request.operation {
+                AgentModelControls.commandTimeout
+            } else {
+                60
+            }
+            let response = try await connection.relayClient.sendCommand(request, paneId: pane.paneId, timeout: timeout).get()
             guard epoch == connection.relayClient.fileTransferEpoch, connection.isHostConnected else {
                 throw AgentWorkflowError("The Host connection changed. Check the saved message before retrying.")
             }

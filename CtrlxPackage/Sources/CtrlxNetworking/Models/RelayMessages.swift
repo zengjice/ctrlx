@@ -126,6 +126,8 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsSimulatorClosing: Bool?
     public let supportsAgentHookTrust: Bool?
     public let supportsAgentModelControls: Bool?
+    /// Control-plane protocol version (2+ enables target-bound rename/sync and strict conversation binding).
+    public let agentControlProtocolVersion: Int?
     /// Presence advertises shared shortcut editing. Keys are persistent window IDs in workspaceIdentity.
     public let agentModelShortcuts: [UUID: AgentModelShortcutPreferences]?
     public let supportsDashboard: Bool?
@@ -221,6 +223,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsSimulatorClosing
         case supportsAgentHookTrust
         case supportsAgentModelControls
+        case agentControlProtocolVersion
         case agentModelShortcuts
         case supportsDashboard
         case agentWorkflowVersion
@@ -279,6 +282,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsSimulatorClosing: Bool? = nil,
         supportsAgentHookTrust: Bool? = nil,
         supportsAgentModelControls: Bool? = nil,
+        agentControlProtocolVersion: Int? = nil,
         agentModelShortcuts: [UUID: AgentModelShortcutPreferences]? = nil,
         supportsDashboard: Bool? = nil,
         agentWorkflowVersion: Int? = nil,
@@ -372,6 +376,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsSimulatorClosing = supportsSimulatorClosing
         self.supportsAgentHookTrust = supportsAgentHookTrust
         self.supportsAgentModelControls = supportsAgentModelControls
+        self.agentControlProtocolVersion = agentControlProtocolVersion
         self.agentModelShortcuts = agentModelShortcuts
         self.supportsDashboard = supportsDashboard
         self.agentWorkflowVersion = agentWorkflowVersion
@@ -435,6 +440,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsSimulatorClosing: supportsSimulatorClosing,
             supportsAgentHookTrust: supportsAgentHookTrust,
             supportsAgentModelControls: supportsAgentModelControls,
+            agentControlProtocolVersion: agentControlProtocolVersion,
             agentModelShortcuts: agentModelShortcuts,
             supportsDashboard: supportsDashboard,
             agentWorkflowVersion: agentWorkflowVersion,
@@ -598,6 +604,23 @@ public struct PaneState: Codable, Sendable, Identifiable {
 
     /// The coding-agent session running in this pane, if any
     public var agentSession: AgentSession?
+    /// Verified live control target published by the Host from native bindings or
+    /// verified session identity; cleared immediately on switch/unverified/exit.
+    /// Independent of `claudeSessionID` (Fork / Recovery / OTLP).
+    public var agentControlTarget: AgentSessionControlTarget?
+
+    /// Verified live conversation ID published by the control plane, if any.
+    /// Independent of `claudeSessionID` (which backs Fork/Resume and OTLP joins).
+    public var verifiedControlConversationID: String? {
+        agentControlTarget?.conversationID
+    }
+
+    /// Best-effort conversation identifier for UI state keys and menu guards:
+    /// prefers the verified live control-plane conversation ID when present.
+    public var effectiveControlConversationID: String? {
+        agentControlTarget?.conversationID ?? claudeSessionID
+    }
+
     /// Latest run for this stable pane, supplied by the Host alongside Agent state.
     public var workflow: AgentWorkflowPaneStatus?
     /// Active cross-Agent handoff delivery status for this pane, if any.
@@ -644,10 +667,11 @@ public struct PaneState: Codable, Sendable, Identifiable {
 
     // MARK: - OTEL Telemetry (issue #597)
 
-    /// The Claude Code `session.id` (identical to the hook `session_id`) running
-    /// in this pane, used to join the OTEL telemetry channel to this pane. Set
-    /// from `applyState`; reset when a new session starts (e.g. `/clear`). This
-    /// is also the native conversation ID used for Mac local/Viewer Fork.
+    /// The durable/hook conversation session ID running in this pane (wire key
+    /// `claudeSessionID` frozen for cross-version compatibility across all plugins).
+    /// Used to join OTEL telemetry, Hook events, Fork/Resume, and Agent Chat.
+    /// Set from `applyState` / recovery; reset on new session or process exit.
+    /// Do not conflate with `agentControlTarget?.conversationID` (live control plane).
     public var claudeSessionID: String?
 
     /// The current permission mode reported by the OTEL
@@ -727,6 +751,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         gitBranch: String? = nil,
         gitWorktreePath: String? = nil,
         agentSession: AgentSession? = nil,
+        agentControlTarget: AgentSessionControlTarget? = nil,
         lastAgentActivityAt: Date? = nil,
         codexQuestionID: String? = nil,
         yoloMode: Bool = false,
@@ -770,6 +795,7 @@ public struct PaneState: Codable, Sendable, Identifiable {
         self.gitBranch = gitBranch
         self.gitWorktreePath = gitWorktreePath
         self.agentSession = agentSession
+        self.agentControlTarget = agentControlTarget
         self.lastAgentActivityAt = lastAgentActivityAt
         self.codexQuestionID = codexQuestionID
         self.yoloMode = yoloMode
