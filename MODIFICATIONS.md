@@ -7,6 +7,18 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.51 — Expanded CLI and Workflow controls
+
+- Use the CtrlX CLI for Agents, Workflows, Orbiters, files, and Room notes.
+  Supported commands can target a paired Host. Sensitive operations require
+  human confirmation according to the caller's permissions.
+- Open Workflows directly from the Workbench, create a Workflow in one sheet,
+  and inspect running steps and outputs from the redesigned Mac window.
+- Keep Workflows active while an Agent waits for approval. Verify receipts
+  and recover interrupted runs more reliably after a restart.
+- Open and edit Room notes with less delay. Restore Orbiter tab titles when
+  resuming a session and improve room notification sync after reconnecting.
+
 ## 3.1.50 — Agent session controls and Workflow verification
 
 - Rename Agent sessions and switch models through verified native controls
