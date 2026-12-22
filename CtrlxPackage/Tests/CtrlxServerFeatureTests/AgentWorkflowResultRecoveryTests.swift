@@ -2027,4 +2027,307 @@ struct AgentWorkflowResultRecoveryTests {
         await router.shutdown()
         await runner.shutdown()
     }
+
+    @Test(
+        arguments: [false, true],
+        ["same-restart", "empty-restart", "new-same-process", "new-restart", "wrong-conversation", "wrong-pane", "concurrent-new-restart"]
+    )
+    func timedOutAwaitingAcceptanceReceiptRecoversAcrossProcessRestartOnResume(explicit: Bool, scenario: String) async throws {
+        let oldConversation = UUID().uuidString
+        let receiptConversation = UUID().uuidString
+        let unrelatedConversation = UUID().uuidString
+        let initialConversation = switch scenario {
+        case "same-restart": receiptConversation
+        case "empty-restart": ""
+        default: oldConversation
+        }
+        let f = try await fixture(plugin: "codex", accepted: false, explicit: explicit, conversation: initialConversation, restart: false)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let invocation = try #require(f.run.invocations.first)
+        let timedOut = LockIsolated(false)
+        let writes = LockIsolated(0)
+        let runner = AgentWorkflowRunner(store: f.store, transport: .init(
+            inspect: { $0 }, prepare: { _, _ in }, write: { _, _ in
+                writes.withValue { $0 += 1 }
+                Issue.record("Recovered delivery must not be resent.")
+            }
+        ), onFailure: { Issue.record(Comment(rawValue: $0)) })
+        let router = AgentWorkflowEventRouter(
+            store: f.store,
+            runner: runner,
+            inspect: { instance in
+                guard instance.processID != 10 else { throw AgentWorkflowInspectionUnavailable() }
+                return instance
+            },
+            verificationTimeout: .milliseconds(50),
+            provider: { _ in CodexPluginCore() },
+            onFailure: { _ in timedOut.setValue(true) }
+        )
+        let peer = try f.peer()
+        let submitted = PluginEvent(pluginID: "codex", sessionID: receiptConversation, tmuxPane: f.instance.paneID, workflow: .init(
+            kind: .submitted, nativeTurnID: "turn", transcriptPath: f.transcript.path, text: invocation.delivery.input.text
+        ))
+        try await router.receiveUnconfirmedSubmission(submitted, peer: peer)
+        for _ in 0..<100 {
+            if timedOut.value, try await f.store.snapshot().runs.first?.status == .paused {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let paused = try #require(await f.store.snapshot().runs.first)
+        #expect(paused.status == .paused)
+        #expect(paused.issue?.contains("Submission receipt verification timed out") == true)
+        #expect(paused.invocations[0].status == .awaitingAcceptance)
+        #expect(paused.invocations[0].nativeTurnID == nil)
+
+        // Original turn completed in transcript under the receipt's conversation.
+        try records(plugin: "codex", input: f.input, conversation: receiptConversation).write(to: f.transcript)
+        var resumedObservation = AgentWorkflowObservation(f.instance)
+        let sameProcess = scenario == "new-same-process"
+        if !sameProcess {
+            resumedObservation.processID = 11
+            resumedObservation.processRuntimeID = "501:11:123:5"
+        }
+        resumedObservation.conversationID = scenario == "wrong-conversation" ? unrelatedConversation : receiptConversation
+        if scenario == "wrong-pane" {
+            resumedObservation.paneID = "%9"
+            resumedObservation.workspacePane.paneID = UUID()
+        }
+        let expectedPID: Int32 = sameProcess ? 10 : 11
+        let liveConversation = resumedObservation.conversationID
+        let observation = resumedObservation
+        let inspectLive: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance = { instance in
+            guard instance.processID == expectedPID else { throw AgentWorkflowInspectionUnavailable() }
+            var live = instance
+            live.conversationID = liveConversation
+            return live
+        }
+        let baseRecovery = AgentWorkflowResultRecovery(
+            store: f.store,
+            inspect: inspectLive,
+            provider: { _ in CodexPluginCore() }
+        )
+        let recovery = AgentWorkflowResultRecovery(
+            store: f.store,
+            inspect: inspectLive,
+            provider: { _ in CodexPluginCore() },
+            synchronizeIngress: {
+                if scenario == "concurrent-new-restart" {
+                    _ = try await baseRecovery.recover(paused)
+                }
+            }
+        )
+        let reminders = LockIsolated(0)
+        let service = AgentWorkflowService(
+            store: f.store,
+            scan: { [observation] _ in [observation] },
+            schedule: { _ in },
+            synchronizeEvents: { try await router.requireVerifiedSubmission($0, allowingStoppedReplay: true) },
+            resumeStep: { call, instance in
+                #expect(call.stepTurn?.id == "turn" && call.stepTurn?.stopped == true)
+                #expect(instance.processID == expectedPID)
+                #expect(instance.conversationID == receiptConversation)
+                reminders.withValue { $0 += 1 }
+            },
+            recoverResults: { original in
+                let recovered = try await recovery.recover(original)
+                await router.discardRecoveredSubmissions(in: recovered)
+                return recovered
+            }
+        )
+
+        if scenario == "wrong-conversation" || scenario == "wrong-pane" {
+            await #expect(throws: AgentWorkflowError.self) {
+                _ = try await service.resume(runID: paused.id, expectedRevision: paused.revision)
+            }
+            let unchanged = try #require(await f.store.snapshot().runs.first)
+            #expect(unchanged.status == .paused)
+            #expect(unchanged.invocations[0].status == .awaitingAcceptance)
+            #expect(unchanged.invocations[0].nativeTurnID == nil)
+            #expect(reminders.value == 0)
+            #expect(writes.value == 0)
+        } else {
+            let resumed = try await service.resume(runID: paused.id, expectedRevision: paused.revision)
+            #expect(resumed.status == .running)
+            #expect(resumed.invocations[0].nativeTurnID == "turn")
+            #expect(resumed.instance(for: resumed.invocations[0])?.processID == expectedPID)
+            #expect(resumed.instance(for: resumed.invocations[0])?.conversationID == receiptConversation)
+            #expect(writes.value == 0)
+            if explicit {
+                #expect(resumed.invocations[0].status == .running)
+                #expect(resumed.invocations[0].stepTurn?.stopped == true)
+                #expect(resumed.invocations[0].result == nil)
+                #expect(reminders.value == 1)
+            } else {
+                #expect(resumed.invocations[0].status == .succeeded)
+                #expect(resumed.invocations[0].result?.text == "Three findings")
+                #expect(reminders.value == 0)
+            }
+        }
+        await router.shutdown()
+        await runner.shutdown()
+    }
+
+    @Test(arguments: ["non-first-conversation-plugin", "missing-receipt"])
+    func crossProcessFirstConversationBindingRejectsIneligibleRecovery(scenario: String) async throws {
+        let oldConversation = UUID().uuidString
+        let newConversation = UUID().uuidString
+        let plugin = scenario == "non-first-conversation-plugin" ? "claude-code" : "codex"
+        let f = try await fixture(plugin: plugin, accepted: false, explicit: false, conversation: oldConversation, restart: false)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let invocation = try #require(f.run.invocations.first)
+        if scenario == "missing-receipt" {
+            _ = try await f.store.update(runID: f.run.id) {
+                try $0.writeUncertain(invocationID: invocation.id, reason: "Missing receipt")
+            }
+        } else {
+            _ = try await f.store.update(runID: f.run.id) {
+                $0.pause(reason: "Submission receipt verification timed out.", operatorInitiated: false)
+            }
+            var archive = try await f.store.snapshot()
+            archive.pendingReceipts = [invocation.id: .init(
+                conversationID: newConversation,
+                turn: .init(nativeTurnID: "turn", transcriptPath: f.transcript.path)
+            )]
+            try await f.store.commit(archive)
+        }
+        try records(plugin: plugin, input: f.input, conversation: newConversation).write(to: f.transcript)
+        var replacement = AgentWorkflowObservation(f.instance)
+        replacement.processID = 11
+        replacement.processRuntimeID = "501:11:123:5"
+        replacement.conversationID = newConversation
+        _ = try await f.store.reconcile([replacement])
+        let paused = try #require(await f.store.snapshot().runs.first)
+        let recovery = AgentWorkflowResultRecovery(
+            store: f.store,
+            inspect: { $0 },
+            provider: { id -> (any AgentWorkflowProviding)? in
+                if id == "codex" {
+                    return CodexPluginCore()
+                }
+                return ClaudeCodePluginCore()
+            },
+            transcriptPath: { _ in f.transcript.path }
+        )
+        await #expect(throws: AgentWorkflowError.self) {
+            _ = try await recovery.recover(paused)
+        }
+        let unchanged = try #require(await f.store.snapshot().runs.first)
+        #expect(unchanged.invocations[0].nativeTurnID == nil)
+        #expect(unchanged.invocations[0].result == nil)
+    }
+
+    @Test(arguments: ["receive", "unconfirmed"], ["empty", "stale", "same-process-rejected"])
+    func newCodexProcessInSameTabCanAcceptNextStepAfterPriorProcessCompleted(entry: String, initialState: String) async throws {
+        let sessionA = UUID().uuidString
+        let staleSession = UUID().uuidString
+        let sessionB = UUID().uuidString
+        let f = try await fixture(plugin: "codex", accepted: true, explicit: false, conversation: sessionA, restart: false)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let review = try #require(f.run.invocations.first)
+        try records(plugin: "codex", input: f.input, conversation: sessionA, turn: "turn").write(to: f.transcript)
+        _ = try await f.store.update(runID: f.run.id) {
+            _ = try $0.succeed(.init(invocationID: review.id, nativeTurnID: "turn", text: "Review done", completedAt: Date()), instance: f.instance, now: Date())
+        }
+
+        let target: AgentWorkflowInstance
+        let targetPeer: PluginIngressPeer
+        if initialState == "same-process-rejected" {
+            target = f.instance
+            targetPeer = try f.peer()
+        } else {
+            _ = try await f.store.reconcile([])
+            var freshProcess = AgentWorkflowObservation(f.instance)
+            freshProcess.processID = 11
+            freshProcess.processRuntimeID = "501:11:123:5"
+            freshProcess.conversationID = initialState == "empty" ? "" : staleSession
+            let liveInstances = try await f.store.reconcile([freshProcess])
+            target = try #require(liveInstances.first)
+            #expect(target.id != f.instance.id)
+            targetPeer = try #require(PluginIngressPeer.capture(peerPID: 11, userID: 501) { _ in
+                .init(processID: 11, parentProcessID: 1, userID: 501, startSeconds: 123, startMicroseconds: 5)
+            })
+        }
+
+        let delivered = try await f.store.update(runID: f.run.id) {
+            let call = try $0.prepareInvocation(nodeID: f.downstream, now: Date())
+            try $0.beginWriting(invocationID: call.id, instance: target, now: Date())
+            try $0.didWrite(invocationID: call.id)
+        }
+        let judge = try #require(delivered.invocations.first { $0.nodeID == f.downstream })
+        let judgeTranscript = f.root.appendingPathComponent("judge.jsonl")
+        try records(plugin: "codex", input: judge.submissionText(pluginID: "codex"), conversation: sessionB, turn: "turn-2").write(to: judgeTranscript)
+
+        let writes = LockIsolated(0)
+        let runner = AgentWorkflowRunner(store: f.store, transport: .init(
+            inspect: { $0 }, prepare: { _, _ in }, write: { _, _ in
+                writes.withValue { $0 += 1 }
+                Issue.record("Verified delivery must not be resent.")
+            }
+        ), onFailure: { Issue.record(Comment(rawValue: $0)) })
+        let router = AgentWorkflowEventRouter(
+            store: f.store,
+            runner: runner,
+            inspect: { instance in
+                var live = instance
+                live.conversationID = sessionB
+                return live
+            },
+            provider: { _ in CodexPluginCore() }
+        )
+        let submitted = PluginEvent(pluginID: "codex", sessionID: sessionB, tmuxPane: target.paneID, workflow: .init(
+            kind: .submitted, nativeTurnID: "turn-2", transcriptPath: judgeTranscript.path, text: judge.delivery.input.text
+        ))
+
+        if entry == "receive" {
+            let context = try await router.receive(submitted, peer: targetPeer)
+            if initialState == "same-process-rejected" {
+                #expect(context == nil)
+            } else {
+                #expect(context?.invocation.id == judge.id)
+                #expect(context?.instance.processID == 11)
+                #expect(context?.instance.conversationID == sessionB)
+            }
+        } else {
+            try await router.receiveUnconfirmedSubmission(submitted, peer: targetPeer)
+            let pendingReceipt = try await f.store.snapshot().pendingReceipts?[judge.id]
+            if initialState == "same-process-rejected" {
+                #expect(pendingReceipt == nil)
+            } else {
+                #expect(pendingReceipt?.conversationID == sessionB)
+                #expect(pendingReceipt?.turn.nativeTurnID == "turn-2")
+                try await router.requireVerifiedSubmission(judge.id)
+            }
+        }
+
+        let archive = try await f.store.snapshot()
+        let savedRun = try #require(archive.runs.first)
+        let savedReview = try #require(savedRun.invocations.first { $0.id == review.id })
+        let savedJudge = try #require(savedRun.invocations.first { $0.id == judge.id })
+        #expect(savedReview.status == .succeeded)
+        #expect(savedReview.result?.text == "Review done")
+        #expect(savedReview.nativeTurnID == "turn")
+        #expect(savedReview.instance?.processID == 10)
+        #expect(savedReview.instance?.conversationID == sessionA)
+        #expect(writes.value == 0)
+
+        if initialState == "same-process-rejected" {
+            #expect(savedJudge.status == .awaitingAcceptance)
+            #expect(savedJudge.nativeTurnID == nil)
+            #expect(savedJudge.instance?.conversationID == sessionA)
+            if entry == "receive" {
+                #expect(savedRun.status == .paused)
+            }
+        } else {
+            #expect(savedRun.status == .running)
+            #expect(savedJudge.status == .running)
+            #expect(savedJudge.nativeTurnID == "turn-2")
+            #expect(savedJudge.instance?.processID == 11)
+            #expect(savedJudge.instance?.conversationID == sessionB)
+            #expect(savedRun.instances.first?.conversationID == sessionB)
+        }
+
+        await router.shutdown()
+        await runner.shutdown()
+    }
 }

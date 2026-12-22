@@ -1,5 +1,6 @@
 import ClaudeCodePluginCore
 import CodexPluginCore
+import ConcurrencyExtras
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
@@ -550,6 +551,41 @@ struct AgentWorkflowSubmissionReadingTests {
             #expect(await order.submissionBytesRead == parsed)
         }
     }
+
+    @Test
+    func coldDeliveryConvergesWhenTranscriptAppendsAfterInitialMiss() async throws {
+        let f = try fixture(historyBytes: 4 * 1_024 * 1_024)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let prompt = "Task [CtrlX workflow invocation: cold-growing]"
+        let lateTurn = "late-\(UUID())"
+        let turn = PluginWorkflowTurn(nativeTurnID: lateTurn, transcriptPath: f.file.path)
+        let appendsRemaining = LockIsolated(2)
+        let reader = try AgentWorkflowTranscriptFile(path: f.file.path, parser: AppendingSubmissionParser(
+            parser: .init(conversationID: "session", nativeTurnID: lateTurn),
+            target: lateTurn,
+            repeatAppend: true,
+            append: {
+                let remaining = appendsRemaining.withValue { count -> Int in
+                    guard count > 0 else { return 0 }
+                    count -= 1
+                    return count + 1
+                }
+                if remaining > 0 {
+                    try f.append("{\"progress\":\(remaining)}\n")
+                }
+            }
+        ))
+        // First scan misses the not-yet-flushed turn and caches hashStart == 0.
+        #expect(try await reader.verifyDelivery(turn, input: prompt) == nil)
+        let expectedOffset = try UInt64(Data(contentsOf: f.file).count)
+        try f.append(start(lateTurn))
+        try f.append(input(prompt))
+        // Now verifyDelivery sees growth + concurrent appends while promoting anchor.
+        let proof = try #require(await reader.verifyDelivery(turn, input: prompt))
+        #expect(proof.nativeStart?.offset == expectedOffset)
+        #expect(proof.matchedInput == prompt)
+        #expect(appendsRemaining.value == 0)
+    }
 }
 
 private struct AppendingSubmissionParser: AgentWorkflowTranscriptParser {
@@ -557,6 +593,15 @@ private struct AppendingSubmissionParser: AgentWorkflowTranscriptParser {
     let target: String
     let append: @Sendable () throws -> Void
     var appended = false
+    let repeatAppend: Bool
+
+    init(parser: CodexWorkflowTranscript, target: String, repeatAppend: Bool = false, append: @escaping @Sendable () throws -> Void) {
+        self.parser = parser
+        self.target = target
+        self.repeatAppend = repeatAppend
+        self.append = append
+    }
+
     var startMarkers: [String] {
         parser.startMarkers
     }
@@ -579,7 +624,7 @@ private struct AppendingSubmissionParser: AgentWorkflowTranscriptParser {
 
     mutating func resumedTurnID(in line: Data) throws -> String? {
         let id = try parser.resumedTurnID(in: line)
-        if id == target, !appended {
+        if id == target, repeatAppend || !appended {
             appended = true
             try append()
         }

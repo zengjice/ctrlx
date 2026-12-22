@@ -6203,4 +6203,121 @@ struct AgentWorkflowNativeEventsTests {
         try writer.close()
         await #expect(throws: AgentWorkflowError.self) { try await reader.poll() }
     }
+
+    @Test
+    func requireVerifiedSubmissionWaitsForInFlightVerificationAndSeparatesOperatorError() async throws {
+        let f = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        try f.writeNativeTurns("turn")
+        let (enteredInspect, signalEntered) = AsyncStream<Void>.makeStream()
+        let (releaseInspect, signalRelease) = AsyncStream<Void>.makeStream()
+        defer { signalRelease.finish() }
+        let blockOnce = LockIsolated(true)
+        let unavailable = LockIsolated(false)
+        let router = AgentWorkflowEventRouter(
+            store: f.store,
+            runner: f.runner,
+            inspect: { instance in
+                if
+                    blockOnce.withValue({ let was = $0
+                        $0 = false
+                        return was }) {
+                    signalEntered.yield()
+                    for await _ in releaseInspect {
+                        break
+                    }
+                }
+                if unavailable.value {
+                    throw AgentWorkflowInspectionUnavailable()
+                }
+                return instance
+            },
+            provider: { _ in f.nativeProvider }
+        )
+
+        // Start verification that suspends inside `inspect` (`verifying == true`).
+        let receiveTask = Task {
+            defer { signalEntered.finish() }
+            return try await router.receive(f.event(.submitted, text: f.invocation.delivery.input.text), peer: f.peer)
+        }
+        var didEnterInspect = false
+        for await _ in enteredInspect {
+            didEnterInspect = true
+            break
+        }
+        if !didEnterInspect {
+            _ = try await receiveTask.value
+            try #require(didEnterInspect, "Expected verification to suspend inside inspect before testing concurrent waiters.")
+        }
+
+        // Calling requireVerifiedSubmission while verification is in flight must wait and succeed.
+        let requireTask = Task {
+            try await router.requireVerifiedSubmission(f.invocation.id, allowingStoppedReplay: true)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        signalRelease.finish()
+        _ = try await receiveTask.value
+        try await requireTask.value
+        #expect(try await f.store.snapshot().runs[0].invocations[0].nativeTurnID == "turn")
+
+        // When a continuation cannot be verified, operator resume gets an operator-facing message with detail,
+        // while CLI completion keeps the completion-command message.
+        unavailable.setValue(true)
+        try f.appendNativeTurn("B")
+        _ = try await router.receive(f.event(.submitted, text: "Follow-up", turn: "B"), peer: f.peer)
+
+        do {
+            try await router.requireVerifiedSubmission(f.invocation.id, allowingStoppedReplay: false)
+            Issue.record("Expected CLI verification error")
+        } catch let error as AgentWorkflowError {
+            #expect(error.localizedDescription.contains("Retry the completion command after verification"))
+        }
+
+        do {
+            try await router.requireVerifiedSubmission(f.invocation.id, allowingStoppedReplay: true)
+            Issue.record("Expected operator resume verification error")
+        } catch let error as AgentWorkflowError {
+            #expect(!error.localizedDescription.contains("completion command"))
+            #expect(error.localizedDescription.contains("Agent process or active session is currently unavailable"))
+        }
+
+        await router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test
+    func explicitStepContinuationConvergesWhenTranscriptAppendsDuringDeliveryCheck() async throws {
+        let f = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        try f.writeNativeTurns("turn")
+        let appendedOnce = LockIsolated(false)
+        let provider = AppendingCodexTestProvider(watchedTurn: "B") {
+            let shouldAppend = appendedOnce.withValue { already -> Bool in
+                guard !already else { return false }
+                already = true
+                return true
+            }
+            if shouldAppend {
+                let handle = try FileHandle(forWritingTo: f.transcript)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}\n".utf8))
+            }
+        }
+        let router = AgentWorkflowEventRouter(
+            store: f.store,
+            runner: f.runner,
+            inspect: { $0 },
+            provider: { _ in provider }
+        )
+        _ = try await router.receive(f.event(.submitted, text: f.invocation.delivery.input.text), peer: f.peer)
+        try f.appendNativeTurn("B")
+        _ = try await router.receive(f.event(.submitted, text: "Repair follow-up", turn: "B"), peer: f.peer)
+        try await router.requireVerifiedSubmission(f.invocation.id, allowingStoppedReplay: true)
+        let call = try await f.store.snapshot().runs[0].invocations[0]
+        #expect(call.stepTurn?.id == "B")
+        #expect(appendedOnce.value)
+        await router.shutdown()
+        await f.runner.shutdown()
+    }
 }

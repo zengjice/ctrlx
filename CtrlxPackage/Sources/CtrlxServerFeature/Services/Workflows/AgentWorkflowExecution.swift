@@ -423,24 +423,39 @@ struct AgentWorkflowExecution: Sendable {
 
     func canBindFirstConversation(_ instance: AgentWorkflowInstance, invocationID: UUID? = nil) -> Bool {
         guard
-            AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID), AgentForkSource.isValidSessionID(instance.conversationID, pluginID: instance.pluginID),
             let bound = run.instances.first(where: { $0.id == instance.id }),
             bound.matchesProcess(instance), !bound.matchesBinding(instance) else { return false }
-        let calls = run.invocations.filter { $0.delivery.toAgentID == instance.id }
+        return canBindFirstConversation(to: instance, replacing: bound, invocationID: invocationID)
+    }
+
+    private func canBindFirstConversation(
+        to instance: AgentWorkflowInstance, replacing bound: AgentWorkflowInstance, invocationID: UUID? = nil
+    ) -> Bool {
+        guard
+            AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID),
+            AgentForkSource.isValidSessionID(instance.conversationID, pluginID: instance.pluginID),
+            bound.agentID == instance.agentID, bound.pluginID == instance.pluginID,
+            bound.workspacePane.isSamePane(as: instance.workspacePane),
+            bound.conversationID != instance.conversationID else { return false }
+        let calls = run.invocations.filter { $0.delivery.toAgentID == bound.id }
         let written = calls.filter { [.writing, .awaitingAcceptance, .uncertain].contains($0.status) }
         return written.count == 1 && (invocationID == nil || written[0].id == invocationID)
             && calls.allSatisfy { $0.nativeTurnID == nil && $0.result == nil }
     }
 
     /// Used only after the original input was found in this target's verified native transcript.
-    mutating func recoverAcceptance(invocationID: UUID, instance: AgentWorkflowInstance, turn: PluginWorkflowTurn) throws {
+    mutating func recoverAcceptance(
+        invocationID: UUID, instance: AgentWorkflowInstance, turn: PluginWorkflowTurn,
+        allowFirstConversationBinding: Bool = false
+    ) throws {
         let index = try index(of: invocationID)
         let invocation = run.invocations[index]
         guard
-            invocation.status == .uncertain, invocation.nativeTurnID == nil,
+            [.awaitingAcceptance, .uncertain].contains(invocation.status), invocation.nativeTurnID == nil,
             let bound = run.instance(for: invocation), bound.agentID == instance.agentID, bound.pluginID == instance.pluginID,
             bound.workspacePane.isSamePane(as: instance.workspacePane), !instance.conversationID.isEmpty,
-            bound.conversationID.isEmpty || bound.conversationID == instance.conversationID,
+            bound.conversationID.isEmpty || bound.conversationID == instance.conversationID
+            || (allowFirstConversationBinding && canBindFirstConversation(to: instance, replacing: bound, invocationID: invocationID)),
             let participant = run.instances.firstIndex(where: { $0.agentID == instance.agentID }) else {
             throw AgentWorkflowError("Restore the original task's Agent tab and conversation before recovering it.")
         }

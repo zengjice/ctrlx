@@ -566,7 +566,7 @@
         private func resumeSubmissionScan(_ query: SubmissionQuery) async throws -> SubmissionScan? {
             defer { submissionHasher = nil }
             var useAnchor = true
-            for _ in 0..<3 {
+            for _ in 0..<5 {
                 try Task.checkCancellation()
                 let revision = try currentRevision()
                 guard revision.isCurrent(at: query.turn.transcriptPath) else { return nil }
@@ -593,7 +593,9 @@
                 if
                     let cached = cachedSubmissionScan, cached.query == query,
                     try validates(cached, at: query.turn.transcriptPath, revision: revision) {
-                    if cached.scan.revision == revision || (query.input != nil && cached.scan.nativeStart != nil) {
+                    if
+                        cached.scan.revision == revision
+                        || (query.input != nil && cached.scan.nativeStart != nil && revision.isCurrent(at: query.turn.transcriptPath)) {
                         readRevision = revision
                         pending = cached.pending
                         readingStart = cached.readingStart
@@ -858,7 +860,8 @@
                 return false
             }
             guard try fingerprint(from: cached.hashStart, through: cached.hashEnd) == Data(cached.hasher.finalize()) else { return false }
-            return revision.isCurrent(at: path)
+            let latest = try currentRevision()
+            return latest.identity == revision.identity && latest.size >= revision.size && stillAtPath(path)
         }
 
         private func fingerprint(from start: UInt64, through end: UInt64) throws -> Data {
