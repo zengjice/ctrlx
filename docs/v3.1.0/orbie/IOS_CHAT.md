@@ -66,6 +66,14 @@ Host 标题栏入口和通知共用根视图的聊天 sheet。设置、Dashboard
 
 Mac Debug（arm64）及 iOS Debug device SDK 编译通过，均为 `CODE_SIGNING_ALLOWED=NO`；日志为 `.build-local/orbie-notification-mac-build-final-activation.log` 和 `.build-local/orbie-notification-ios-build.log`。Swift 格式、品牌／技术边界和差异检查通过。未安装或提交；未运行真实系统通知点击、完整 Mac App E2E 或 iPhone 实机验收。
 
+## 下拉历史的模拟器验收（2026-11-29）
+
+基于 `309db294`，使用 CtrlX 管理的隔离 iPhone 18 Pro／iOS 27.0 模拟器。隔离副本仅为原 `IOSOrbieChatView` 增加内存 endpoint 注入，以原生 sheet 展示；共用渲染器、历史模型及 JavaScript 与该提交逐字节一致，不连接真实 Host。
+
+原生触摸验证通过：内容区连续下拉将历史范围从第 7–9 条推进到第 4–6 条、第 1–3 条；到达最早一页后继续下拉不关闭；`Latest` 返回最新页；不足一屏的短回复连续下拉三次仍保持打开。长、短两种聊天均可从现有顶部导航栏下拉退出，由 sheet 的 `onDismiss` 回调确认。
+
+证据：`.build-local/orbie-gesture-native-evidence.json`、`.build-local/orbie-gesture-simulator-build.log`，以及 [历史加载截图](design/ios-history-pull-verified.png) 和 [短回复截图](design/ios-history-short-pull-verified.png)。这是竖屏模拟器与内存分页验收，未覆盖真实配对 Relay 或 iPhone 实机；本轮没有新增业务代码修改。
+
 审查 #7 修复了 Mac 远端聊天把目录误送入文件预览的问题：现在先取得原回复的文件来源并交由 Host 解析，目录／工作区根目录直接打开 Files，普通文件进入 Files 并选中，支持的文档及图片继续使用原有预览。预览保留原来的 pane binding、连接 epoch 和来源校验。离屏 SwiftUI／WKWebView 回归实际点击了 Orbie、Orbiter 两类会话中的根目录、子目录、文本、Markdown 和图片链接，共 10 个案例；根目录／子目录在修复前失败，修复后通过。该测试仅注入聊天及文件 I/O，实际经过聊天链接回调、目标解析和 sheet 展示。
 
 修复后 110 项定向测试／14 个套件通过（`.build-local/orbie-notification-directory-regression.log`），包括已有通知路由、Host 目录边界及预览回归。三个 native helper 按顺序准备后，Mac Debug（arm64、`CODE_SIGNING_ALLOWED=NO`）编译通过（`.build-local/orbie-notification-directory-mac-build.log`）；格式、品牌／技术边界和差异检查通过。本轮未改 iOS 代码、未重跑 iOS 构建，未安装或运行真实配对通知／文件访问 E2E。
