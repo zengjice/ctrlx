@@ -85,6 +85,13 @@ public struct RoomNotesView: View {
         self.registerPresentation = registerPresentation
         self.close = close
         _editing = State(initialValue: newNote)
+        if let cached = access.cachedCatalog(), let currentRevision = access.revision(), cached.revision == currentRevision {
+            _notes = State(initialValue: cached.notes)
+            _snapshotRevision = State(initialValue: cached.revision)
+            _refreshBaseRevision = State(initialValue: cached.revision)
+            _didLoad = State(initialValue: true)
+            _loading = State(initialValue: false)
+        }
     }
 
     private var hasContent: Bool {
@@ -635,6 +642,15 @@ public struct RoomNotesView: View {
             !force, didLoad, snapshotRevision != nil, error == nil, loadError == nil,
             access.revision() == snapshotRevision || access.revision() == refreshBaseRevision {
             return
+        }
+        if force || error != nil || loadError != nil {
+            access.invalidateCatalog()
+            if force, !didLoad {
+                loading = true
+            }
+            if force {
+                loadError = nil
+            }
         }
         do {
             try await updateNotes(.list)

@@ -13,6 +13,34 @@ struct RoomNotesProtocolTests {
         #expect(throws: RoomNotesWire.Failure.self) { try RoomNoteContent(blocks: [.image(maximum), .image(maximum)]).validate() }
     }
 
+    @Test("Document size validation accounts for default JSON slash escaping in Base64 images")
+    func imageSlashEscapingRespectsDefaultJSONLimit() throws {
+        // Uniform pseudo-random bytes matching two ~6.23 MiB PNGs + newline: raw Base64
+        // fits under 16 MiB, while default JSONEncoder's "\/" escaping exceeds 16 MiB.
+        var state: UInt32 = 0x12345678
+        var bytes = Data(count: 6_228_827)
+        bytes.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for index in 0..<raw.count {
+                state = 1_664_525 &* state &+ 1_013_904_223
+                ptr[index] = UInt8(truncatingIfNeeded: state >> 24)
+            }
+        }
+        let randomImage = RoomNoteImage(data: bytes, format: .png)
+        let oversized = RoomNoteContent(blocks: [.image(randomImage), .text("\n"), .image(randomImage)])
+        #expect(try JSONEncoder().encode(oversized).count > 16 * 1_024 * 1_024)
+        #expect(throws: RoomNotesWire.Failure.self) { try oversized.validate() }
+
+        // Slightly smaller images still trip the conservative upper bound (> 16 MiB)
+        // and fall back to exact encoding, which succeeds when within 16 MiB.
+        let legalImage = RoomNoteImage(data: bytes.prefix(6_050_000), format: .png)
+        let legal = RoomNoteContent(blocks: [.image(legalImage), .text("\n"), .image(legalImage)])
+        let legalEncodedCount = try JSONEncoder().encode(legal).count
+        #expect(legalEncodedCount <= 16 * 1_024 * 1_024)
+        #expect(legalEncodedCount > 15 * 1_024 * 1_024)
+        try legal.validate()
+    }
+
     @Test("Room notes commands and snapshots round-trip over the existing wire")
     func roundTrip() throws {
         let room = UUID()
@@ -89,5 +117,60 @@ struct RoomNotesProtocolTests {
         let thumbnail = RoomNotesReply.thumbnail(imageID: "image-hash", image: .init(data: Data([1, 2, 3]), format: .jpeg))
         #expect(try JSONDecoder().decode(RoomNotesReply.self, from: JSONEncoder().encode(thumbnail)) == thumbnail)
         #expect(try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state)).supportsRoomNoteSync == true)
+    }
+
+    @Test("Room note reads use parallel disposable transport keys while thumbnails stay background")
+    func transportSchedulingAndWireCompatibility() throws {
+        let roomA = UUID(), roomB = UUID(), noteID = UUID()
+        let catalog = CommandMessage(paneId: "", command: ManageRoomNotes(roomID: roomA, operation: .catalog(offset: 0, revision: nil)).commandType)
+        let content = CommandMessage(paneId: "", command: ManageRoomNotes(roomID: roomA, operation: .content(id: noteID, contentID: "hash", offset: 0)).commandType)
+        let thumbnail = CommandMessage(paneId: "", command: ManageRoomNotes(roomID: roomA, operation: .thumbnail(id: noteID, imageID: "img")).commandType)
+        let statusA = CommandMessage(paneId: "", command: ManageRoomNotes(roomID: roomA, operation: .setStatus(id: noteID, status: .done), returnCatalog: true).commandType)
+        let statusB = CommandMessage(paneId: "", command: ManageRoomNotes(roomID: roomB, operation: .setStatus(id: noteID, status: .done), returnCatalog: true).commandType)
+
+        #expect(catalog.isDisposableRead)
+        #expect(content.isDisposableRead)
+        #expect(thumbnail.isDisposableRead)
+        #expect(!statusA.isDisposableRead)
+
+        #expect(WebSocketMessage.command(catalog).trafficClass == .interactive)
+        #expect(WebSocketMessage.command(content).trafficClass == .interactive)
+        #expect(WebSocketMessage.command(thumbnail).trafficClass == .background)
+        #expect(WebSocketMessage.command(statusA).trafficClass == .interactive)
+
+        let thumbReply = CommandResponseMessage(commandId: thumbnail.id, success: true, roomNotes: .thumbnail(imageID: "img", image: nil))
+        let chunkReply = CommandResponseMessage(commandId: catalog.id, success: true, roomNotes: .chunk(.init(revision: UUID(), offset: 0, total: 2, data: Data("[]".utf8))))
+        #expect(WebSocketMessage.commandResponse(thumbReply).trafficClass == .background)
+        #expect(WebSocketMessage.commandResponse(chunkReply).trafficClass == .interactive)
+
+        #expect(WebSocketMessage.command(catalog).transportOrderingKey == "read:\(catalog.id.uuidString)")
+        #expect(WebSocketMessage.command(content).transportOrderingKey == "read:\(content.id.uuidString)")
+        #expect(WebSocketMessage.command(thumbnail).transportOrderingKey == "read:\(thumbnail.id.uuidString)")
+        #expect(WebSocketMessage.command(statusA).transportOrderingKey == "notes:\(roomA.uuidString)")
+        #expect(WebSocketMessage.command(statusB).transportOrderingKey == "notes:\(roomB.uuidString)")
+        #expect(WebSocketMessage.command(statusA).transportOrderingKey != WebSocketMessage.command(statusB).transportOrderingKey)
+
+        // Omitting `returnCatalog` keeps legacy payloads untouched; explicit `true` round-trips.
+        let legacyEncoded = try JSONEncoder().encode(ManageRoomNotes(roomID: roomA, operation: .setStatus(id: noteID, status: .done)))
+        #expect(!String(decoding: legacyEncoded, as: UTF8.self).contains("returnCatalog"))
+        let inlineRequest = ManageRoomNotes(roomID: roomA, operation: .setStatus(id: noteID, status: .done), returnCatalog: true)
+        let decodedInline = try JSONDecoder().decode(ManageRoomNotes.self, from: JSONEncoder().encode(inlineRequest))
+        #expect(decodedInline == inlineRequest)
+
+        // Single-pass summaryIdentity matches separate contentID / first-image digest.
+        let img1 = RoomNoteImage(data: Data([1, 2, 3, 4]), format: .png)
+        let img2 = RoomNoteImage(data: Data([5, 6, 7, 8]), format: .jpeg)
+        let multi = RoomNoteContent(blocks: [.text("hello"), .image(img1), .image(img2)])
+        let identity = multi.summaryIdentity()
+        #expect(identity.contentID == multi.contentID)
+        #expect(identity.imageID == img1.contentID)
+        let textOnly = RoomNoteContent(text: "plain")
+        #expect(textOnly.summaryIdentity().imageID == nil)
+
+        // Fast-path validate allows normal chunks and still rejects oversized save commands.
+        try RoomNotesWire.validate(ManageRoomNotes(roomID: roomA, operation: .writeChunk(transferID: UUID(), offset: 0, total: RoomNotesWire.chunkBytes, data: Data(repeating: 0x41, count: RoomNotesWire.chunkBytes))))
+        #expect(throws: RoomNotesWire.Failure.self) {
+            try RoomNotesWire.validate(ManageRoomNotes(roomID: roomA, operation: .save(id: noteID, text: String(repeating: "a", count: RoomNotesWire.maximumMessageBytes), expectedText: nil)))
+        }
     }
 }

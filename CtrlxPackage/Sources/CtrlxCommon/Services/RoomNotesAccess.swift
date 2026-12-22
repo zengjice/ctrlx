@@ -13,15 +13,19 @@ public struct RoomNotesAccess {
     public let supportsDates: () -> Bool
     public typealias LoadedNotes = (notes: [RoomNote], revision: UUID?)
     public typealias LoadedCatalog = (notes: [RoomNoteSummary], revision: UUID?)
+    public let cachedCatalog: () -> LoadedCatalog?
+    public let invalidateCatalog: () -> Void
     public let load: (ManageRoomNotes.Operation) async throws -> LoadedCatalog
     public let content: (RoomNoteSummary) async throws -> RoomNote
     public let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
     public let perform: (ManageRoomNotes.Operation) async throws -> [RoomNote]
     public let update: (ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes
 
-    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, supportsDates: @escaping () -> Bool = { true }, update: ((ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes)? = nil, load: ((ManageRoomNotes.Operation) async throws -> LoadedCatalog)? = nil, content: ((RoomNoteSummary) async throws -> RoomNote)? = nil, thumbnail: ((RoomNoteSummary) async throws -> RoomNoteImage?)? = nil, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
+    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, supportsDates: @escaping () -> Bool = { true }, cachedCatalog: @escaping () -> LoadedCatalog? = { nil }, invalidateCatalog: @escaping () -> Void = { }, update: ((ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes)? = nil, load: ((ManageRoomNotes.Operation) async throws -> LoadedCatalog)? = nil, content: ((RoomNoteSummary) async throws -> RoomNote)? = nil, thumbnail: ((RoomNoteSummary) async throws -> RoomNoteImage?)? = nil, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
         self.isAvailable = isAvailable
         self.revision = revision
+        self.cachedCatalog = cachedCatalog
+        self.invalidateCatalog = invalidateCatalog
         self.perform = perform
         let update = update ?? { operation, _ in try (await perform(operation), nil) }
         self.update = update
@@ -70,15 +74,15 @@ public extension RoomNotesAccess {
     ) -> Self {
         let cache = cache ?? RoomNotesMemoryCache()
         @Dependency(RoomNoteThumbnailClient.self) var thumbnails
-        let send: @MainActor (ManageRoomNotes.Operation) async throws -> RoomNotesReply = { operation in
+        let send: @MainActor (ManageRoomNotes.Operation, Bool?) async throws -> RoomNotesReply = { operation, returnCatalog in
             try Task.checkCancellation()
-            let command = ManageRoomNotes(roomID: roomID, operation: operation)
+            let command = ManageRoomNotes(roomID: roomID, operation: operation, returnCatalog: returnCatalog)
             try RoomNotesWire.validate(command)
             return try await request(command)
         }
         let read: ([RoomNote]) async throws -> LoadedNotes = { known in
             let incremental = supportsSync()
-            var reply = try await send(incremental ? await RoomNotesCoding.synchronize(known) : .list)
+            var reply = try await send(incremental ? await RoomNotesCoding.synchronize(known) : .list, nil)
             var data = Data()
             var snapshotRevision: UUID?
             var total: Int?
@@ -101,18 +105,28 @@ public extension RoomNotesAccess {
                     return try (await RoomNotesCoding.decode(data, incremental: incremental, known: known), chunk.revision)
                 }
                 if incremental, let snapshotID {
-                    reply = try await send(.readChanges(offset: data.count, revision: chunk.revision, snapshotID: snapshotID))
+                    reply = try await send(.readChanges(offset: data.count, revision: chunk.revision, snapshotID: snapshotID), nil)
                 } else {
-                    reply = try await send(.read(offset: data.count, revision: chunk.revision))
+                    reply = try await send(.read(offset: data.count, revision: chunk.revision), nil)
                 }
             }
             throw RoomNotesWire.Failure("The Host did not return Room notes.")
         }
-        let write: (ManageRoomNotes.Operation) async throws -> Void = { operation in
+        let extractWriteReply: (RoomNotesReply, Bool, String) throws -> RoomNotesChunk? = { reply, allowCatalog, failure in
+            switch reply {
+            case .acknowledged:
+                return nil
+            case let .chunk(chunk) where allowCatalog:
+                return chunk
+            default:
+                throw RoomNotesWire.Failure(failure)
+            }
+        }
+        let write: (ManageRoomNotes.Operation, Bool) async throws -> RoomNotesChunk? = { operation, returnCatalog in
             let epoch = cache.epoch
-            let writeSend: (ManageRoomNotes.Operation) async throws -> RoomNotesReply = { operation in
+            let writeSend: (ManageRoomNotes.Operation, Bool?) async throws -> RoomNotesReply = { operation, includeCatalog in
                 try cache.check(epoch)
-                let reply = try await send(operation)
+                let reply = try await send(operation, includeCatalog)
                 try cache.check(epoch)
                 return reply
             }
@@ -126,7 +140,7 @@ public extension RoomNotesAccess {
                 throw RoomNotesWire.Failure("Update the Host Mac to complete Room notes.")
             }
             switch operation {
-            case .list: return
+            case .list: return nil
             case .saveContent:
                 guard supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
                 let incremental = supportsSync()
@@ -134,14 +148,19 @@ public extension RoomNotesAccess {
                 guard data.count <= RoomNotesWire.maximumContentWriteBytes else { throw RoomNotesWire.Failure("This note is too large to save. Its draft has been kept.") }
                 let transferID = UUID()
                 var offset = 0
+                var inlineCatalog: RoomNotesChunk?
                 while offset < data.count {
                     guard !incremental || supportsSync() else { throw RoomNotesWire.Failure("The Host changed. Reconnect and save the note again.") }
                     let end = min(data.count, offset + RoomNotesWire.chunkBytes)
-                    guard case .acknowledged = try await writeSend(.writeChunk(transferID: transferID, offset: offset, total: data.count, data: data.subdata(in: offset..<end))) else {
-                        throw RoomNotesWire.Failure("The Host did not confirm the note change.")
-                    }
+                    let isFinal = end == data.count
+                    let reply = try await writeSend(
+                        .writeChunk(transferID: transferID, offset: offset, total: data.count, data: data.subdata(in: offset..<end)),
+                        returnCatalog && isFinal ? true : nil
+                    )
+                    inlineCatalog = try extractWriteReply(reply, returnCatalog && isFinal, "The Host did not confirm the note change.")
                     offset = end
                 }
+                return inlineCatalog
             case let .importLegacy(notes):
                 guard supportsDates() || notes.allSatisfy({ $0.reminderDate == nil }) else {
                     throw RoomNotesWire.Failure("Update the Host Mac to import notes with reminder dates. Local notes have been kept.")
@@ -152,21 +171,25 @@ public extension RoomNotesAccess {
                 let data = try await RoomNotesCoding.encodeImport(notes)
                 let transferID = UUID()
                 var offset = 0
+                var inlineCatalog: RoomNotesChunk?
                 while offset < data.count {
                     let end = min(data.count, offset + RoomNotesWire.chunkBytes)
-                    guard case .acknowledged = try await writeSend(.importChunk(transferID: transferID, offset: offset, total: data.count, data: data.subdata(in: offset..<end))) else {
-                        throw RoomNotesWire.Failure("The Host did not confirm the notes transfer. Local notes have been kept.")
-                    }
+                    let isFinal = end == data.count
+                    let reply = try await writeSend(
+                        .importChunk(transferID: transferID, offset: offset, total: data.count, data: data.subdata(in: offset..<end)),
+                        returnCatalog && isFinal ? true : nil
+                    )
+                    inlineCatalog = try extractWriteReply(reply, returnCatalog && isFinal, "The Host did not confirm the notes transfer. Local notes have been kept.")
                     offset = end
                 }
+                return inlineCatalog
             case .save,
                  .setCompleted,
                  .setStatus,
                  .setReminderDate,
                  .delete:
-                guard case .acknowledged = try await writeSend(operation) else {
-                    throw RoomNotesWire.Failure("The Host did not confirm the note change.")
-                }
+                let reply = try await writeSend(operation, returnCatalog ? true : nil)
+                return try extractWriteReply(reply, returnCatalog, "The Host did not confirm the note change.")
             case .catalog,
                  .content,
                  .thumbnail,
@@ -180,20 +203,29 @@ public extension RoomNotesAccess {
             }
         }
         let process: (ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes = { operation, known in
-            try await write(operation)
+            _ = try await write(operation, false)
             return try await read(await RoomNotesCoding.candidates(after: operation, known: known))
         }
         let load: (ManageRoomNotes.Operation) async throws -> LoadedCatalog = { operation in
             let epoch = cache.epoch
+            if
+                case .list = operation, supportsCatalog(),
+                let currentRevision = revision(),
+                let cached = cache.catalog(roomID: roomID, revision: currentRevision) {
+                return (cached, currentRevision)
+            }
             let known = cache.known(roomID: roomID)
             let summaries: [RoomNoteSummary]
             let version: UUID?
             if supportsCatalog() {
-                try await write(operation)
+                let inlineFirst = try await write(operation, true)
                 try cache.check(epoch)
-                let pages = try await RoomNotesPages.read(checkRevision: true) { offset, revision in
+                if operation.isMutation {
+                    cache.invalidateCatalog(roomID: roomID)
+                }
+                let pages = try await RoomNotesPages.read(first: inlineFirst, checkRevision: true) { offset, revision in
                     try cache.check(epoch)
-                    return try await send(.catalog(offset: offset, revision: revision))
+                    return try await send(.catalog(offset: offset, revision: revision), nil)
                 }
                 summaries = try await RoomNotesCoding.catalog(pages.data)
                 version = pages.revision
@@ -208,7 +240,18 @@ public extension RoomNotesAccess {
             }
             try cache.check(epoch)
             cache.reconcile(summaries, roomID: roomID)
+            cache.rememberCatalog(summaries, roomID: roomID, revision: version)
             return (summaries, version)
+        }
+        let cachedCatalog: () -> LoadedCatalog? = {
+            guard
+                supportsCatalog(),
+                let currentRevision = revision(),
+                let summaries = cache.catalog(roomID: roomID, revision: currentRevision) else { return nil }
+            return (summaries, currentRevision)
+        }
+        let invalidateCatalog: () -> Void = {
+            cache.invalidateCatalog(roomID: roomID)
         }
         let content: (RoomNoteSummary) async throws -> RoomNote = { summary in
             let epoch = cache.epoch
@@ -219,7 +262,7 @@ public extension RoomNotesAccess {
             if supportsCatalog() {
                 let pages = try await RoomNotesPages.read(checkRevision: false) { offset, _ in
                     try cache.check(epoch)
-                    return try await send(.content(id: summary.id, contentID: summary.contentID, offset: offset))
+                    return try await send(.content(id: summary.id, contentID: summary.contentID, offset: offset), nil)
                 }
                 note = try await RoomNotesCoding.content(pages.data, summary: summary)
             } else {
@@ -241,26 +284,33 @@ public extension RoomNotesAccess {
             if preview.cached {
                 return preview.image
             }
-            let image: RoomNoteImage?
-            if supportsCatalog() {
-                guard
-                    case let .thumbnail(returnedID, returnedImage) = try await send(.thumbnail(id: summary.id, imageID: imageID)),
-                    returnedID == imageID, (returnedImage?.data.count ?? 0) <= 96 * 1_024 else {
-                    throw RoomNotesWire.Failure("The Host returned an invalid note preview.")
+            return try await cache.withThumbnailSlot {
+                try cache.check(epoch)
+                let latest = cache.preview(summary, roomID: roomID)
+                if latest.cached {
+                    return latest.image
                 }
-                image = returnedImage
-            } else {
-                if let original = try await content(summary).content.images.first {
-                    image = await thumbnails.preview(original)
+                let image: RoomNoteImage?
+                if supportsCatalog() {
+                    guard
+                        case let .thumbnail(returnedID, returnedImage) = try await send(.thumbnail(id: summary.id, imageID: imageID), nil),
+                        returnedID == imageID, (returnedImage?.data.count ?? 0) <= 96 * 1_024 else {
+                        throw RoomNotesWire.Failure("The Host returned an invalid note preview.")
+                    }
+                    image = returnedImage
                 } else {
-                    image = nil
+                    if let original = try await content(summary).content.images.first {
+                        image = await thumbnails.preview(original)
+                    } else {
+                        image = nil
+                    }
                 }
+                try cache.check(epoch)
+                cache.rememberPreview(image, summary: summary, roomID: roomID)
+                return image
             }
-            try cache.check(epoch)
-            cache.rememberPreview(image, summary: summary, roomID: roomID)
-            return image
         }
-        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion, supportsStatus: supportsStatus, supportsDates: supportsDates, update: process, load: load, content: content, thumbnail: thumbnail) { operation in
+        return .init(revision: revision, supportsImages: supportsImages, supportsCompletion: supportsCompletion, supportsStatus: supportsStatus, supportsDates: supportsDates, cachedCatalog: cachedCatalog, invalidateCatalog: invalidateCatalog, update: process, load: load, content: content, thumbnail: thumbnail) { operation in
             try await process(operation, []).notes
         }
     }
@@ -269,7 +319,12 @@ public extension RoomNotesAccess {
 public extension ViewerRelayClient {
     func roomNotesAccess(roomID: UUID) -> RoomNotesAccess {
         .remote(roomID: roomID, revision: { self.roomNotesRevision }, supportsImages: { self.hostSupportsRoomNoteImages }, supportsCompletion: { self.hostSupportsRoomNoteCompletion }, supportsStatus: { self.hostSupportsRoomNoteStatus }, supportsDates: { self.hostSupportsRoomNoteDates }, supportsSync: { self.hostSupportsRoomNoteSync }, supportsCatalog: { self.hostSupportsRoomNoteCatalog }, cache: roomNotesCache) { request in
-            let response = try await self.sendCommand(request, paneId: "").get()
+            let timeout: TimeInterval = if case .thumbnail = request.operation {
+                20
+            } else {
+                60
+            }
+            let response = try await self.sendCommand(request, paneId: "", timeout: timeout).get()
             guard response.success, let reply = response.roomNotes else {
                 throw ViewerRelayClientError.commandFailed(response.error ?? "The Host did not return Room notes.")
             }

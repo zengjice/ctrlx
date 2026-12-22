@@ -4,48 +4,208 @@ import Foundation
 
 /// Hashing, image decoding and JSON encoding must not block terminal input on the UI actor.
 actor RoomNotesReadCache {
+    struct Diagnostics: Equatable, Sendable {
+        let identityScopeCount: Int
+        let identityNoteCount: Int
+        let cachedEntryCount: Int
+        let cachedEntryBytes: Int
+        let identityDigestComputations: Int
+    }
+
     private struct Entry {
         let key: String
-        let content: RoomNoteContent?
+        let cacheRevision: UUID?
+        let contentToken: UUID?
         let data: Data
         var bytes: Int {
-            data.count + (content?.images.reduce(0) { $0 + $1.data.count } ?? 0)
+            data.count
         }
     }
 
-    private var entries: [Entry] = []
+    private struct IdentityEntry {
+        let contentToken: UUID
+        let contentID: String
+        let imageID: String?
+    }
 
-    func catalog(_ notes: [RoomNote], roomID: UUID, revision: UUID) throws -> Data {
-        let key = "catalog:\(roomID):\(revision)"
+    private static let maximumIdentityScopes = 64
+
+    private var entries: [Entry] = []
+    private var identitiesByScope: [RoomNoteScope: [UUID: IdentityEntry]] = [:]
+    private var identityScopeOrder: [RoomNoteScope] = []
+    private var identityDigestComputations = 0
+
+    var diagnostics: Diagnostics {
+        .init(
+            identityScopeCount: identitiesByScope.count,
+            identityNoteCount: identitiesByScope.values.reduce(0) { $0 + $1.count },
+            cachedEntryCount: entries.count,
+            cachedEntryBytes: entries.reduce(0) { $0 + $1.bytes },
+            identityDigestComputations: identityDigestComputations
+        )
+    }
+
+    func summaries(
+        for notes: [RoomNote],
+        scope: RoomNoteScope,
+        contentTokens: [UUID: UUID]
+    ) -> [RoomNoteSummary] {
+        let roomCache = identitiesByScope[scope] ?? [:]
+        var nextCache: [UUID: IdentityEntry] = [:]
+        nextCache.reserveCapacity(notes.count)
+        let result = notes.map { note -> RoomNoteSummary in
+            let token = contentTokens[note.id]
+            if let token, let cached = roomCache[note.id], cached.contentToken == token {
+                nextCache[note.id] = cached
+                return RoomNoteSummary(note, contentID: cached.contentID, imageID: cached.imageID)
+            }
+            identityDigestComputations += 1
+            let identity = note.content.summaryIdentity()
+            if let token {
+                nextCache[note.id] = .init(
+                    contentToken: token,
+                    contentID: identity.contentID,
+                    imageID: identity.imageID
+                )
+            }
+            return RoomNoteSummary(note, contentID: identity.contentID, imageID: identity.imageID)
+        }
+        storeIdentities(nextCache, for: scope)
+        return result
+    }
+
+    func catalog(
+        _ notes: [RoomNote],
+        scope: RoomNoteScope,
+        cacheRevision: UUID,
+        contentTokens: [UUID: UUID]
+    ) throws -> Data {
+        let key = "catalog:\(scope.hostID ?? "local"):\(scope.roomID):\(cacheRevision)"
         if let cached = cached(key) {
             return cached.data
         }
-        let data = try encoder().encode(notes.map(RoomNoteSummary.init))
-        store(.init(key: key, content: nil, data: data))
+        let data = try encoder().encode(summaries(for: notes, scope: scope, contentTokens: contentTokens))
+        store(.init(key: key, cacheRevision: cacheRevision, contentToken: nil, data: data))
         return data
     }
 
-    func content(_ content: RoomNoteContent, id: String) throws -> Data {
-        let key = "content:\(id)"
-        if let cached = cached(key), cached.content == content {
+    func verifyContent(
+        _ content: RoomNoteContent,
+        id: String,
+        noteID: UUID,
+        scope: RoomNoteScope,
+        contentToken: UUID?
+    ) -> Bool {
+        if
+            let contentToken,
+            let cached = identitiesByScope[scope]?[noteID],
+            cached.contentToken == contentToken {
+            return cached.contentID == id
+        }
+        return content.contentID == id
+    }
+
+    func verifyImage(
+        _ image: RoomNoteImage,
+        id: String,
+        noteID: UUID,
+        scope: RoomNoteScope,
+        contentToken: UUID?
+    ) -> Bool {
+        if
+            let contentToken,
+            let cached = identitiesByScope[scope]?[noteID],
+            cached.contentToken == contentToken {
+            return cached.imageID == id
+        }
+        return image.contentID == id
+    }
+
+    func content(
+        _ content: RoomNoteContent,
+        id: String,
+        noteID: UUID,
+        scope: RoomNoteScope,
+        contentToken: UUID?
+    ) throws -> Data {
+        let key = "content:\(contentToken?.uuidString ?? "anon"):\(id)"
+        if let contentToken, let cached = cached(key), cached.contentToken == contentToken {
             return cached.data
         }
-        guard content.contentID == id else { throw RoomNotesWire.Failure("This note changed. Reopen it from the notes list.") }
+        guard verifyContent(content, id: id, noteID: noteID, scope: scope, contentToken: contentToken) else {
+            throw RoomNotesWire.Failure("This note changed. Reopen it from the notes list.")
+        }
         let data = try encoder().encode(content)
-        store(.init(key: key, content: content, data: data))
+        store(.init(key: key, cacheRevision: nil, contentToken: contentToken, data: data))
         return data
     }
 
-    func thumbnail(_ image: RoomNoteImage, id: String) async throws -> RoomNoteImage? {
+    func thumbnail(
+        _ image: RoomNoteImage,
+        id: String,
+        noteID: UUID,
+        scope: RoomNoteScope,
+        contentToken: UUID?
+    ) async throws -> RoomNoteImage? {
         let key = "thumbnail:\(id)"
-        guard image.contentID == id else { throw RoomNotesWire.Failure("This note image changed. Refresh Notes to try again.") }
+        guard verifyImage(image, id: id, noteID: noteID, scope: scope, contentToken: contentToken) else {
+            throw RoomNotesWire.Failure("This note image changed. Refresh Notes to try again.")
+        }
         if let cached = cached(key) {
             return cached.data.isEmpty ? nil : .init(data: cached.data, format: .jpeg)
         }
         let data = await image.makePreview()?.data ?? Data()
         try Task.checkCancellation()
-        store(.init(key: key, content: nil, data: data))
+        store(.init(key: key, cacheRevision: nil, contentToken: nil, data: data))
         return data.isEmpty ? nil : .init(data: data, format: .jpeg)
+    }
+
+    func evict(
+        staleTokensByScope: [RoomNoteScope: Set<UUID>],
+        staleRevisions: Set<UUID>
+    ) {
+        var allStaleTokens: Set<UUID> = []
+        for (scope, staleTokens) in staleTokensByScope where !staleTokens.isEmpty {
+            allStaleTokens.formUnion(staleTokens)
+            guard var roomCache = identitiesByScope[scope] else { continue }
+            roomCache = roomCache.filter { !staleTokens.contains($0.value.contentToken) }
+            if roomCache.isEmpty {
+                identitiesByScope.removeValue(forKey: scope)
+                identityScopeOrder.removeAll { $0 == scope }
+            } else {
+                identitiesByScope[scope] = roomCache
+            }
+        }
+        guard !allStaleTokens.isEmpty || !staleRevisions.isEmpty else { return }
+        entries.removeAll { entry in
+            if let cacheRevision = entry.cacheRevision, staleRevisions.contains(cacheRevision) {
+                return true
+            }
+            if let contentToken = entry.contentToken, allStaleTokens.contains(contentToken) {
+                return true
+            }
+            return false
+        }
+    }
+
+    func clear() {
+        entries.removeAll()
+        identitiesByScope.removeAll()
+        identityScopeOrder.removeAll()
+    }
+
+    private func storeIdentities(_ cache: [UUID: IdentityEntry], for scope: RoomNoteScope) {
+        identityScopeOrder.removeAll { $0 == scope }
+        if cache.isEmpty {
+            identitiesByScope.removeValue(forKey: scope)
+            return
+        }
+        identitiesByScope[scope] = cache
+        identityScopeOrder.append(scope)
+        while identityScopeOrder.count > Self.maximumIdentityScopes {
+            let evicted = identityScopeOrder.removeFirst()
+            identitiesByScope.removeValue(forKey: evicted)
+        }
     }
 
     private func cached(_ key: String) -> Entry? {

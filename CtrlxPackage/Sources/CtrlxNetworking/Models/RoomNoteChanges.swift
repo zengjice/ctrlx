@@ -11,15 +11,27 @@ public extension RoomNoteImage {
 }
 
 public extension RoomNoteContent {
-    var contentID: String {
+    /// Computes the content digest and optional first-image digest in a single
+    /// pass so catalog generation never hashes the same image twice.
+    func summaryIdentity() -> (contentID: String, imageID: String?) {
         var hash = SHA256()
+        var firstImageID: String?
         for block in blocks {
             switch block {
             case let .text(text): RoomNoteDigest.append(Data(text.utf8), tag: 0, to: &hash)
-            case let .image(image): RoomNoteDigest.append(Data(image.contentID.utf8), tag: 1, to: &hash)
+            case let .image(image):
+                let id = image.contentID
+                if firstImageID == nil {
+                    firstImageID = id
+                }
+                RoomNoteDigest.append(Data(id.utf8), tag: 1, to: &hash)
             }
         }
-        return RoomNoteDigest.finish(hash)
+        return (RoomNoteDigest.finish(hash), firstImageID)
+    }
+
+    var contentID: String {
+        summaryIdentity().contentID
     }
 }
 

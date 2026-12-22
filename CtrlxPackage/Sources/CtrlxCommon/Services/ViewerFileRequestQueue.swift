@@ -35,6 +35,12 @@ final class ViewerFileRequestQueue {
             } else {
                 false
             }
+        case let .manageRoomNotes(request):
+            if case .thumbnail = request.operation {
+                true
+            } else {
+                false
+            }
         default:
             false
         }
@@ -57,11 +63,18 @@ final class ViewerFileRequestQueue {
     /// Sent work retains its slot until a response, timeout or connection reset.
     func release(_ id: UUID) {
         guard active.remove(id) != nil else { return }
-        while let index = waiting.firstIndex(where: { canAcquire(background: $0.background) }) {
+        while let index = nextWaiterIndex() {
             let next = waiting.remove(at: index)
             active.insert(next.id)
             next.continuation.resume()
         }
+    }
+
+    private func nextWaiterIndex() -> Int? {
+        if canAcquire(background: false), let interactive = waiting.firstIndex(where: { !$0.background }) {
+            return interactive
+        }
+        return waiting.firstIndex(where: { canAcquire(background: $0.background) })
     }
 
     private func canAcquire(background: Bool) -> Bool {

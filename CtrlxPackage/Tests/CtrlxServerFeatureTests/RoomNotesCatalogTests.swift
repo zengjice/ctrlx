@@ -54,7 +54,7 @@ struct RoomNotesCatalogTests {
             bytes = 0
             let note = try await viewer.content(summary)
             #expect(note == host.notes(for: scope).first)
-            #expect(calls > 1 && peak > 1 && peak <= 4)
+            #expect(calls > 1 && peak > 1 && peak <= 2)
             #expect(operations.compactMap {
                 if case let .content(id, _, _) = $0 {
                     id
@@ -66,21 +66,29 @@ struct RoomNotesCatalogTests {
             calls = 0
             bytes = 0
             let reopened = access()
+            #expect(reopened.cachedCatalog()?.notes == list.notes)
+            #expect(try await reopened.load(.list).notes == list.notes)
             #expect(try await reopened.content(summary) == note)
             #expect(try await reopened.thumbnail(summary) == thumbnail)
             #expect(calls == 0)
+            reopened.invalidateCatalog()
+            #expect(reopened.cachedCatalog() == nil)
+            #expect(try await reopened.load(.list).notes == list.notes)
+            #expect(calls == 1)
+            calls = 0
+            bytes = 0
             let changed = try await reopened.load(.setStatus(id: note.id, status: .pendingAcceptance))
-            #expect(calls == 2 && bytes < 8_192)
+            #expect(calls == 1 && bytes < 8_192)
             let pending = try #require(changed.notes.first)
             #expect(try await reopened.content(pending).status == .pendingAcceptance)
-            #expect(calls == 2)
+            #expect(calls == 1)
             calls = 0
             bytes = 0
             let edited = RoomNoteContent(blocks: note.content.blocks + [.text(" edited")])
             let saved = try await reopened.load(.saveContent(id: note.id, content: edited, expectedContent: note.content))
-            #expect(calls == 2 && bytes < 8_192)
+            #expect(calls == 1 && bytes < 8_192)
             #expect(try await reopened.content(#require(saved.notes.first)).content == edited)
-            #expect(calls == 2)
+            #expect(calls == 1)
             print("NOTES_CATALOG save: requests=\(calls) download=\(bytes)")
         }
     }
@@ -313,6 +321,317 @@ struct RoomNotesCatalogTests {
             #expect(try await access.content(summary).text == "Delete local body")
             _ = try await access.load(.delete(id: summary.id))
             await #expect(throws: (any Error).self) { try await access.content(summary) }
+        }
+    }
+
+    @Test("Older Hosts returning acknowledged fall back to catalog fetch, while multi-page inline catalogs paginate cleanly")
+    func inlineCatalogFallbackAndMultiPage() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let host = AgentNotesStore(), room = UUID(), cache = RoomNotesMemoryCache()
+            let scope = RoomNoteScope(hostID: nil, roomID: room)
+            let id = try #require(try host.save("Initial", for: scope))
+
+            // Simulate an older Host that ignores `returnCatalog` and replies `.acknowledged`.
+            var oldHostCalls = 0
+            let oldHostAccess = RoomNotesAccess.remote(roomID: room, revision: { host.revision }, supportsStatus: { true }, supportsCatalog: { true }, cache: cache) { request in
+                oldHostCalls += 1
+                let stripped = ManageRoomNotes(roomID: request.roomID, operation: request.operation, returnCatalog: nil)
+                return try await host.handleRequest(stripped, senderID: "viewer")
+            }
+            let afterOldStatus = try await oldHostAccess.load(.setStatus(id: id, status: .pendingAcceptance))
+            #expect(oldHostCalls == 2)
+            #expect(afterOldStatus.notes.first?.status == .pendingAcceptance)
+
+            // Multi-page (> 256 KiB) inline catalog on a new Host uses chunk 0 from the write reply and fetches remaining chunks.
+            let bulkNotes = (0..<400).map {
+                RoomNote(id: UUID(), text: String(repeating: "x", count: 600), createdAt: .distantPast, updatedAt: .distantPast.addingTimeInterval(Double($0)))
+            }
+            _ = try host.apply(.importLegacy(bulkNotes), for: scope)
+            var catalogOffsets: [Int] = []
+            var totalCalls = 0
+            let newHostAccess = RoomNotesAccess.remote(roomID: room, revision: { host.revision }, supportsStatus: { true }, supportsCatalog: { true }, cache: cache) { request in
+                totalCalls += 1
+                if case let .catalog(offset, _) = request.operation {
+                    catalogOffsets.append(offset)
+                }
+                return try await host.handleRequest(request, senderID: "viewer")
+            }
+            let updated = try await newHostAccess.load(.setStatus(id: bulkNotes[0].id, status: .done))
+            #expect(updated.notes.count == 401)
+            #expect(!catalogOffsets.contains(0))
+            #expect(!catalogOffsets.isEmpty)
+            #expect(totalCalls == 1 + catalogOffsets.count)
+        }
+    }
+
+    @Test("Concurrent thumbnail requests are capped at two in flight and cancel cleanly")
+    func thumbnailConcurrencyBound() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let host = AgentNotesStore(), room = UUID(), cache = RoomNotesMemoryCache()
+            let scope = RoomNoteScope(hostID: nil, roomID: room)
+            for index in 0..<6 {
+                let img = try noisyImage(side: 128, seed: UInt32(index + 10))
+                _ = try host.apply(.saveContent(id: UUID(), content: .init(blocks: [.text("Card \(index)"), .image(img)]), expectedContent: nil), for: scope)
+            }
+            var inFlight = 0
+            var peak = 0
+            var thumbCalls = 0
+            let access = RoomNotesAccess.remote(roomID: room, revision: { host.revision }, supportsCatalog: { true }, cache: cache) { request in
+                if case .thumbnail = request.operation {
+                    thumbCalls += 1
+                    inFlight += 1
+                    peak = max(peak, inFlight)
+                    defer { inFlight -= 1 }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                return try await host.handleRequest(request, senderID: "viewer")
+            }
+            let list = try await access.load(.list).notes
+            try #require(list.count == 6)
+
+            let tasks = list.map { summary in
+                Task { try await access.thumbnail(summary) }
+            }
+            var previews: [RoomNoteImage?] = []
+            for task in tasks {
+                try await previews.append(task.value)
+            }
+            #expect(previews.compactMap(\.self).count == 6)
+            #expect(thumbCalls == 6)
+            #expect(peak == 2)
+
+            // Re-requesting cached thumbnails does not touch the network.
+            for summary in list {
+                _ = try await access.thumbnail(summary)
+            }
+            #expect(thumbCalls == 6)
+
+            // Cancelling a queued thumbnail waiter and resetting the cache while two slots
+            // are held must unwind cleanly and allow a new connection to acquire slots.
+            cache.reset()
+            var heldContinuations: [CheckedContinuation<Void, Never>] = []
+            defer {
+                for continuation in heldContinuations {
+                    continuation.resume()
+                }
+            }
+            var blockedIDs: Set<UUID> = []
+            var blockedStarted = 0
+            let blockedAccess = RoomNotesAccess.remote(roomID: room, revision: { host.revision }, supportsCatalog: { true }, cache: cache) { request in
+                if case let .thumbnail(id, _) = request.operation, blockedIDs.contains(id) {
+                    blockedStarted += 1
+                    await withCheckedContinuation { continuation in
+                        heldContinuations.append(continuation)
+                    }
+                }
+                return try await host.handleRequest(request, senderID: "viewer")
+            }
+            let freshList = try await blockedAccess.load(.list).notes
+            blockedIDs = [freshList[0].id, freshList[1].id]
+            let slotOne = Task { try await blockedAccess.thumbnail(freshList[0]) }
+            let slotTwo = Task { try await blockedAccess.thumbnail(freshList[1]) }
+            for _ in 0..<200 where blockedStarted < 2 {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            try #require(blockedStarted == 2)
+
+            let queued = Task { try await blockedAccess.thumbnail(freshList[2]) }
+            try await Task.sleep(for: .milliseconds(15))
+            queued.cancel()
+            await #expect(throws: CancellationError.self) {
+                try await queued.value
+            }
+
+            cache.reset()
+            for continuation in heldContinuations {
+                continuation.resume()
+            }
+            heldContinuations.removeAll()
+            _ = try? await slotOne.value
+            _ = try? await slotTwo.value
+
+            let recoveredAccess = RoomNotesAccess.remote(roomID: room, revision: { host.revision }, supportsCatalog: { true }, cache: cache) { request in
+                try await host.handleRequest(request, senderID: "viewer")
+            }
+            let recoveredList = try await recoveredAccess.load(.list).notes
+            #expect(try await recoveredAccess.thumbnail(recoveredList[2]) != nil)
+        }
+    }
+
+    @Test("Oversized escaped image notes fail locally with zero chunks while near-limit legal notes save in both write modes")
+    func oversizedEscapedImagesFailBeforeSendingChunks() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            var state: UInt32 = 0x9E3779B9
+            var bytes = Data(count: 6_228_827)
+            bytes.withUnsafeMutableBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for index in 0..<raw.count {
+                    state = 1_664_525 &* state &+ 1_013_904_223
+                    ptr[index] = UInt8(truncatingIfNeeded: state >> 24)
+                }
+            }
+            let oversizedImage = RoomNoteImage(data: bytes, format: .png)
+            let oversized = RoomNoteContent(blocks: [.image(oversizedImage), .text("\n"), .image(oversizedImage)])
+            let legalImage = RoomNoteImage(data: bytes.prefix(6_050_000), format: .png)
+            let legal = RoomNoteContent(blocks: [.image(legalImage), .text("\n"), .image(legalImage)])
+
+            for incremental in [true, false] {
+                let host = AgentNotesStore(), room = UUID(), cache = RoomNotesMemoryCache()
+                var sentRequests = 0
+                let access = RoomNotesAccess.remote(
+                    roomID: room,
+                    revision: { host.revision },
+                    supportsSync: { incremental },
+                    supportsCatalog: { true },
+                    cache: cache
+                ) { request in
+                    sentRequests += 1
+                    return try await host.handleRequest(request, senderID: "viewer")
+                }
+
+                await #expect(throws: RoomNotesWire.Failure.self) {
+                    _ = try await access.load(.saveContent(id: UUID(), content: oversized, expectedContent: nil))
+                }
+                #expect(sentRequests == 0)
+
+                let noteID = UUID()
+                let saved = try await access.load(.saveContent(id: noteID, content: legal, expectedContent: nil))
+                #expect(sentRequests > 0)
+                #expect(saved.notes.count == 1)
+                #expect(saved.notes.first?.id == noteID)
+            }
+        }
+    }
+
+    @Test("Host read cache evicts closed rooms and deleted notes while reusing cached identities across status edits")
+    func readCacheEvictionAndReuse() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[RoomNotesStorageClient.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let host = AgentNotesStore()
+            var rooms: [UUID] = []
+            for index in 0..<12 {
+                let room = UUID()
+                rooms.append(room)
+                let scope = RoomNoteScope(hostID: nil, roomID: room)
+                let image = try noisyImage(side: 96, seed: UInt32(index + 50))
+                let noteID = UUID()
+                _ = try host.apply(.saveContent(id: noteID, content: .init(blocks: [.text("Room \(index)"), .image(image)]), expectedContent: nil), for: scope)
+                let catalogReply = try await host.handleRequest(.init(roomID: room, operation: .catalog(offset: 0, revision: nil)), senderID: "viewer")
+                if index == 0, case let .chunk(chunk) = catalogReply {
+                    let summaries = try await RoomNotesCoding.catalog(chunk.data)
+                    let summary = try #require(summaries.first)
+                    _ = try await host.handleRequest(.init(roomID: room, operation: .content(id: summary.id, contentID: summary.contentID, offset: 0)), senderID: "viewer")
+                }
+            }
+            let beforeClose = await host.readCacheDiagnostics()
+            #expect(beforeClose.identityScopeCount == 12)
+            #expect(beforeClose.identityNoteCount == 12)
+            #expect(beforeClose.cachedEntryCount >= 13)
+            #expect(beforeClose.cachedEntryBytes > 0)
+
+            // Closing all rooms via reconcile must evict identities and cached payloads without reading empty catalogs.
+            host.reconcile(hostID: nil, livePanes: [], resourceRoomIDs: [])
+            await host.flushPersistence()
+            let afterClose = await host.readCacheDiagnostics()
+            #expect(afterClose.identityScopeCount == 0)
+            #expect(afterClose.identityNoteCount == 0)
+            #expect(afterClose.cachedEntryCount == 0)
+            #expect(afterClose.cachedEntryBytes == 0)
+
+            // Status-only edits reuse cached identities; acknowledged-only and CLI deletions evict dead entries.
+            let activeRoom = UUID()
+            host.reconcile(hostID: nil, livePanes: [], resourceRoomIDs: [activeRoom])
+            await host.flushPersistence()
+            let activeScope = RoomNoteScope(hostID: nil, roomID: activeRoom)
+            let noteA = UUID(), noteB = UUID()
+            let imageA = try noisyImage(side: 64, seed: 201)
+            let imageB = try noisyImage(side: 64, seed: 202)
+            let contentB = RoomNoteContent(blocks: [.text("B"), .image(imageB)])
+            _ = try host.apply(.saveContent(id: noteA, content: .init(blocks: [.text("A"), .image(imageA)]), expectedContent: nil), for: activeScope)
+            _ = try host.apply(.saveContent(id: noteB, content: contentB, expectedContent: nil), for: activeScope)
+
+            _ = try await host.handleRequest(.init(roomID: activeRoom, operation: .catalog(offset: 0, revision: nil)), senderID: "viewer")
+            let afterCatalog = await host.readCacheDiagnostics()
+            #expect(afterCatalog.identityScopeCount == 1)
+            #expect(afterCatalog.identityNoteCount == 2)
+
+            _ = try host.apply(.setStatus(id: noteB, status: .pendingAcceptance), for: activeScope)
+            _ = try await host.handleRequest(.init(roomID: activeRoom, operation: .catalog(offset: 0, revision: nil)), senderID: "viewer")
+            let afterStatus = await host.readCacheDiagnostics()
+            #expect(afterStatus.identityDigestComputations == afterCatalog.identityDigestComputations)
+
+            // Delete noteA via acknowledged-only wire request (no catalog rebuild).
+            let ackReply = try await host.handleRequest(.init(roomID: activeRoom, operation: .delete(id: noteA)), senderID: "viewer")
+            #expect(ackReply == .acknowledged)
+            let afterAckDelete = await host.readCacheDiagnostics()
+            #expect(afterAckDelete.identityNoteCount == 1)
+            _ = try await host.handleRequest(.init(roomID: activeRoom, operation: .catalog(offset: 0, revision: nil)), senderID: "viewer")
+            #expect(await host.readCacheDiagnostics().identityDigestComputations == afterCatalog.identityDigestComputations)
+
+            // Replace noteB's image content -> must invalidate cached identity and recompute once.
+            let imageB2 = try noisyImage(side: 64, seed: 203)
+            _ = try host.apply(.saveContent(id: noteB, content: .init(blocks: [.text("B2"), .image(imageB2)]), expectedContent: contentB), for: activeScope)
+            _ = try await host.handleRequest(.init(roomID: activeRoom, operation: .catalog(offset: 0, revision: nil)), senderID: "viewer")
+            #expect(await host.readCacheDiagnostics().identityDigestComputations == afterCatalog.identityDigestComputations + 1)
+
+            // Delete the last note via direct store mutation (CLI path) without reading catalog.
+            _ = try host.apply(.delete(id: noteB), for: activeScope)
+            let afterLastDelete = await host.readCacheDiagnostics()
+            #expect(afterLastDelete.identityScopeCount == 0)
+            #expect(afterLastDelete.identityNoteCount == 0)
+            #expect(afterLastDelete.cachedEntryCount == 0)
+            #expect(afterLastDelete.cachedEntryBytes == 0)
+        }
+    }
+
+    @Test("Local thumbnail access verifies image identity across status changes, replacements and refreshes")
+    func localThumbnailVerifiesImageIdentity() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let host = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+            let noteID = UUID()
+            let imageA = try noisyImage(side: 64, seed: 301)
+            let imageB = try noisyImage(side: 64, seed: 302)
+            let originalContent = RoomNoteContent(blocks: [.text("Original"), .image(imageA)])
+            _ = try host.apply(.saveContent(id: noteID, content: originalContent, expectedContent: nil), for: scope)
+
+            let access = host.access(for: scope)
+            let summaryA = try #require(try await access.load(.list).notes.first)
+            #expect(try await access.thumbnail(summaryA) == imageA)
+
+            // Status-only change keeps the same first image and succeeds with the existing summary.
+            _ = try host.apply(.setStatus(id: noteID, status: .pendingAcceptance), for: scope)
+            #expect(try await access.thumbnail(summaryA) == imageA)
+
+            // Replacing text and first image rejects the stale summary instead of returning image B.
+            _ = try host.apply(.saveContent(id: noteID, content: .init(blocks: [.text("Replaced"), .image(imageB)]), expectedContent: originalContent), for: scope)
+            await #expect(throws: RoomNotesWire.Failure.self) {
+                _ = try await access.thumbnail(summaryA)
+            }
+
+            // Refreshing the catalog returns a summary that loads image B cleanly.
+            let summaryB = try #require(try await access.load(.list).notes.first)
+            #expect(try await access.thumbnail(summaryB) == imageB)
+
+            // Deleting the note also rejects the stale summary.
+            _ = try host.apply(.delete(id: noteID), for: scope)
+            await #expect(throws: RoomNotesWire.Failure.self) {
+                _ = try await access.thumbnail(summaryB)
+            }
         }
     }
 

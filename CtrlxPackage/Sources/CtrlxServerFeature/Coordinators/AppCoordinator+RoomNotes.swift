@@ -62,6 +62,8 @@ extension AppCoordinator {
                 supportsCompletion: local.supportsCompletion,
                 supportsStatus: local.supportsStatus,
                 supportsDates: local.supportsDates,
+                cachedCatalog: local.cachedCatalog,
+                invalidateCatalog: local.invalidateCatalog,
                 update: { operation, known in
                     let result = try await local.update(operation, known)
                     recordIfMutation(operation)
@@ -124,6 +126,15 @@ extension AppCoordinator {
             self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteStatus == true
         }, supportsDates: { [weak self] in
             self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteDates == true
+        }, cachedCatalog: { [weak self] in
+            guard
+                let self,
+                self.agentNotes.hasReadableCatalog,
+                !self.agentNotes.hasNotesOrPendingMigration(for: scope),
+                let client = self.viewerConnectionManager?.connection(for: hostID)?.relayClient else { return nil }
+            return client.roomNotesAccess(roomID: scope.roomID).cachedCatalog()
+        }, invalidateCatalog: { [weak self] in
+            self?.viewerConnectionManager?.connection(for: hostID)?.relayClient.roomNotesAccess(roomID: scope.roomID).invalidateCatalog()
         }, update: update, load: load, content: { summary in
             try await remote().content(summary)
         }, thumbnail: { summary in
