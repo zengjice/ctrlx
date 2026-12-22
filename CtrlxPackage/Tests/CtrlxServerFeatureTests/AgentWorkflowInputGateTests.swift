@@ -204,4 +204,56 @@ struct AgentWorkflowInputGateTests {
     func clicksAndUnknownReportsAreEdits(_ input: String) {
         #expect(AgentWorkflowInputGate.editsInput(Data(input.utf8)))
     }
+
+    @Test
+    func modelSwitchChecksRestartWithoutBlockingWorkflowReservation() async throws {
+        let gate = AgentWorkflowInputGate()
+        let reserved = AgentID(hostID: UUID(), paneID: UUID())
+        gate.reserveWorkflowAgents([reserved])
+
+        // Model switches pass agentID: nil / checkingRestart: true -> allowed while Workflow-reserved.
+        var writes = 0
+        try gate.performNativeControl(agentID: nil, paneID: "%1") { writes += 1 }
+        try gate.perform(gate.claim(paneID: "%1"), checkingRestart: true) { writes += 1 }
+        #expect(writes == 2)
+
+        // Callers that still enforce Workflow reservation (e.g. tab rename) remain blocked.
+        #expect(throws: AgentWorkflowError.self) {
+            try gate.performNativeControl(agentID: reserved, paneID: "%1") { writes += 1 }
+        }
+        #expect(throws: AgentWorkflowError.self) {
+            try gate.perform(gate.claim(paneID: "%1"), checkingWorkflowAgent: reserved) { writes += 1 }
+        }
+        #expect(writes == 2)
+
+        // Active restart still rejects both native and TUI model switches.
+        let barrier = Barrier()
+        let restart = Task {
+            try await gate.restart(paneID: "%1", inputClaim: nil) { _ in
+                await barrier.wait()
+            }
+        }
+        await barrier.waitUntilEntered()
+        #expect(throws: AgentRestartError.self) {
+            try gate.performNativeControl(agentID: nil, paneID: "%1") { writes += 1 }
+        }
+        #expect(throws: AgentRestartError.self) {
+            try gate.perform(gate.claim(paneID: "%1"), checkingRestart: true) { writes += 1 }
+        }
+        #expect(writes == 2)
+        barrier.release()
+        try await restart.value
+
+        // Explicit step-model delivery blocks external native model switches until ended.
+        let token = gate.beginStepModelDelivery(paneID: "%1")
+        #expect(gate.isStepModelDeliveryActive(paneID: "%1"))
+        #expect(throws: AgentWorkflowError.self) {
+            try gate.performNativeControl(agentID: nil, paneID: "%1", rejectDuringStepModelDelivery: true) { writes += 1 }
+        }
+        #expect(writes == 2)
+        gate.endStepModelDelivery(paneID: "%1", token: token)
+        #expect(!gate.isStepModelDeliveryActive(paneID: "%1"))
+        try gate.performNativeControl(agentID: nil, paneID: "%1", rejectDuringStepModelDelivery: true) { writes += 1 }
+        #expect(writes == 3)
+    }
 }

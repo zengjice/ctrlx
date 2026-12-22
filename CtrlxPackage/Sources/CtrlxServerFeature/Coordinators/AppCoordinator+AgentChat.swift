@@ -150,11 +150,7 @@ extension AppCoordinator {
                 throw AgentWorkflowError("Refresh the Agent before choosing a model.")
             }
             if selection != nil {
-                if supportsWorkingModelSwitch(forPane: current.paneID) {
-                    if let issue = try await messages.modelSwitchOccupancy(current.agentID) {
-                        throw AgentWorkflowError(issue)
-                    }
-                } else if let issue = try await messages.availability(current.agentID) {
+                if let issue = try await messages.modelSwitchAvailability(current.agentID, supportsWorkingSwitch: supportsWorkingModelSwitch(forPane: current.paneID)) {
                     throw AgentWorkflowError(issue)
                 }
             }
@@ -345,7 +341,7 @@ extension AppCoordinator {
         if let store = agentWorkflowStore {
             snapshot.workflowID = try await store.snapshot().runs.first { !$0.status.isTerminal && $0.instances.contains { $0.agentID == latest.agentID } }?.id
         }
-        if snapshot.workflowID == nil, roleBlock == nil, supportsWorkingModelSwitch(forPane: latest.paneID) {
+        if roleBlock == nil, supportsWorkingModelSwitch(forPane: latest.paneID) {
             snapshot.supportsWorkingModelSwitch = true
         }
         if includeNavigation, snapshot.workflowID == nil, agentWorkflowStore != nil, tmuxService.workflowInputGate != nil {

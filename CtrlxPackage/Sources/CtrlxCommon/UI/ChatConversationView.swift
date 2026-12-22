@@ -935,7 +935,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         .buttonStyle(.borderless)
         .accessibilityLabel("Model and reasoning: \(modelTitle)")
         .accessibilityIdentifier("agent-chat-model")
-        .disabled(!canOperate || isSwitchingModel || !adapter.supportsModels() || !modelSwitchReadinessAllowed || snapshot?.workflowID != nil)
+        .disabled(!canOperate || isSwitchingModel || !adapter.supportsModels() || !modelSwitchReadinessAllowed)
     }
 
     private var navigationSize: CGFloat {

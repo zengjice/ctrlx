@@ -1364,6 +1364,44 @@
             }
         }
 
+        @Test(arguments: ["ready", "busy-native", "busy-tui", "awaiting-human"])
+        func workflowReservedChatAllowsModelSwitchAccordingToReadiness(mode: String) async throws {
+            let fixture = Fixture(plugin: "codex")
+            fixture.instance.readiness = switch mode {
+            case "ready": .ready
+            case "awaiting-human": .awaitingHuman
+            default: .busy
+            }
+            fixture.state = .init(hostID: fixture.instance.hostID, instance: fixture.instance)
+            fixture.state.workflowID = UUID()
+            fixture.state.canNavigate = true
+            fixture.state.navigationSelection = .terminal
+            fixture.state.supportsWorkingModelSwitch = mode == "busy-native" || mode == "awaiting-human"
+            fixture.preferences.setBool(value: true, forKey: fixture.endpoint.preferenceKey)
+            try await withDependencies { $0[PreferencesService.self] = fixture.preferences } operation: {
+                let host = NSHostingView(rootView: AgentChatPane(endpoint: fixture.endpointWithPane, showsHeader: false) { _ in Color.clear }
+                    .environment(\.agentChatEnabled, true).environment(\.scenePhase, .active))
+                let window = mount(host)
+                defer { window.contentView = nil
+                    window.close()
+                }
+                @MainActor
+                func isEnabled(_ identifier: String) -> Bool? {
+                    guard let button = self.accessible(identifier, in: host) else { return nil }
+                    let selector = NSSelectorFromString("isAccessibilityEnabled")
+                    guard let implementation = button.method(for: selector) else { return nil }
+                    return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(button, selector)
+                }
+                let expectedModelEnabled = mode == "ready" || mode == "busy-native"
+                try await wait("model button readiness settled") {
+                    isEnabled("agent-chat-model") == expectedModelEnabled && isEnabled("agent-chat-up") == false
+                }
+                #expect(isEnabled("agent-chat-model") == expectedModelEnabled)
+                #expect(isEnabled("agent-chat-up") == false)
+                #expect(isEnabled("agent-chat-send") == false)
+            }
+        }
+
         @Test
         func queuedNavigationKeepsTheSelectionFromEachClick() async throws {
             let fixture = Fixture(plugin: "codex", conversationID: "")

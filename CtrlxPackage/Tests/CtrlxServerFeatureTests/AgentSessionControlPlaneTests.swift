@@ -1254,4 +1254,424 @@ struct AgentSessionControlPlaneTests {
             expectedSelection: .init(model: "gpt-5.4", effort: "medium")
         ))
     }
+
+    // MARK: - 13. Model switches are allowed while a Workflow reserves the Agent
+
+    @Test("Users can switch models on a Workflow-reserved Agent while preserving busy-TUI, question, and tab-rename guards", arguments: ["native", "tui"], [false, true])
+    func userModelSwitchAllowedWhileWorkflowReservesAgent(transport: String, busy: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cp-workflow-model-allow-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sep = String(PaneInfo.fieldSeparator)
+        let models = [AgentModelOption(id: "gpt-5.4", name: "GPT-5.4", efforts: ["medium", "high"], defaultEffort: "medium", screenNames: ["GPT-5.4"])]
+        let nativeWrites = LockIsolated(0)
+        let tuiWrites = LockIsolated(0)
+        let renameWrites = LockIsolated(0)
+        let effort = LockIsolated("medium")
+        let isNative = transport == "native"
+        let binding = CodexNativeChatBinding(
+            runtimeID: "runtime", serverPID: 200, serverRuntimeID: "sr", socketPath: "/tmp/s",
+            conversationID: "thr-A", selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+            controlCapabilities: isNative ? fullCaps : nil
+        )
+        let hostID = UUID()
+        let reservedAgentID = AgentID(hostID: hostID, paneID: workspace.paneID)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime" }
+            $0[AgentSessionIdentityClient.self].codexSessionID = { _, _ in "thr-A" }
+            $0[AgentSessionIdentityClient.self].codexNavigationSessionIDAtLaunch = { _, _ in "thr-A" }
+            $0[CodexNativeChatClient.self].binding = { _, _ in binding }
+            $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in binding }
+            $0[CodexNativeChatClient.self].rename = { _, _, _, _, _, beforeWrite in
+                do {
+                    try await MainActor.run {
+                        try beforeWrite { renameWrites.withValue { $0 += 1 } }
+                    }
+                    return .applied("dev")
+                } catch {
+                    return .notSent(reason: error.localizedDescription, fallbackEligible: false)
+                }
+            }
+            $0[CodexNativeChatClient.self].readModels = { _, _, _, _ in
+                guard isNative else { return nil }
+                return .init(models: models, selection: .init(model: "gpt-5.4", effort: effort.value), conversationID: "thr-A", allowsSwitchWhileWorking: true)
+            }
+            $0[CodexNativeChatClient.self].setModel = { _, _, _, _, _, beforeWrite in
+                do {
+                    try await MainActor.run {
+                        try beforeWrite { nativeWrites.withValue { $0 += 1 } }
+                    }
+                    effort.setValue("high")
+                    return .applied(.init(model: "gpt-5.4", effort: "high"))
+                } catch {
+                    return .notSent(reason: error.localizedDescription, fallbackEligible: false)
+                }
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                if executable == "/bin/ps" {
+                    return .init(exitCode: 0, stdout: Data("100 1 zsh\n123 100 codex\n".utf8), stderr: Data())
+                }
+                if args.last?.contains("#{pane_pid}") == true {
+                    return .init(exitCode: 0, stdout: Data("%1\(sep)100\(sep)/repo\n".utf8), stderr: Data())
+                }
+                if args.contains("display-message") {
+                    return .init(exitCode: 0, stdout: Data(self.makeRow().utf8), stderr: Data())
+                }
+                if args.first == "if-shell" {
+                    let out = ["80", "6", "2", "1", "1", "1", "0", "codex"].joined(separator: "\u{1f}") + "\n\n› \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n\n  GPT-5.4 \(effort.value) · /repo\n\n"
+                    return .init(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, launch in
+                try await launch { tuiWrites.withValue { $0 += 1 } }
+                effort.setValue("high")
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            var session = AgentSession(paneId: "%1", pluginID: "codex", state: busy ? .working : .idle, processRuntimeID: "runtime")
+            let pane = PaneState(paneId: "%1", sessionName: "work", tmuxWindowId: "@1", currentPath: "/repo", isActive: true, windowName: "dev", agentSession: session, claudeSessionID: "thr-A", workspaceIdentity: workspace)
+            let (coordinator, registry) = try await makeCodexCoordinator(root: root, paneState: pane)
+            defer { Task { await registry.disable("codex") } }
+            let recovery = WorkspaceRecoveryController(
+                store: .inMemory(),
+                tmux: WorkspaceTmuxClient(
+                    capture: { .init(serverID: "1:1", sessions: []) },
+                    restore: { _ in .init(state: .init(serverID: "1:1", sessions: []), failures: [], createdPaneIDs: []) }
+                ),
+                system: .init(bootID: { "test-boot" }, directoryExists: { _ in true }, pathExists: { _ in true }),
+                mode: { .layoutAndAgents },
+                captureExtras: { $0 },
+                present: { _, _ in },
+                resumeAgents: { source, _, _, _ in (source, []) },
+                resolveHostID: { _ in hostID }
+            )
+            await recovery.start(periodic: false)
+            coordinator.workspaceRecovery = recovery
+
+            let gate = try #require(coordinator.tmuxService.workflowInputGate)
+            gate.reserveWorkflowAgents([reservedAgentID])
+            coordinator.agentWorkflowStore = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID, inputGate: gate)
+            coordinator.agentModelCatalogs["%1"] = .init(runtimeID: "runtime", models: models, pluginID: "codex", conversationID: "thr-A")
+            await coordinator.refreshAgentCommandIdentity()
+
+            // Verify the coordinator resolves this exact pane to the reserved AgentID.
+            #expect(coordinator.agentID(forPane: "%1") == reservedAgentID)
+            #expect(gate.isWorkflowReserved(coordinator.agentID(forPane: "%1")))
+            #expect(coordinator.supportsWorkingModelSwitch(forPane: "%1") == isNative)
+
+            // Tab rename sync on the exact same Workflow-reserved pane must remain blocked (zero writes).
+            let target = AgentSessionControlTarget(workspacePane: workspace, pluginID: "codex", runtimeID: "runtime", conversationID: "thr-A")
+            let renameFeedback = await coordinator.syncAgentSessionTitle(
+                .init(windowId: "@1", expectedTitle: "dev", target: target),
+                expectedWorkspacePane: workspace
+            )
+            #expect(renameFeedback.outcome == (isNative ? .notSent : .deferred))
+            #expect(renameFeedback.message?.contains("A Workflow is using this Agent") == true)
+            #expect(renameWrites.value == 0 && tuiWrites.value == 0)
+
+            let readSnapshot = try await coordinator.handleAgentModels(.init(workspacePane: workspace), paneID: "%1")
+            let switchRequest = AgentModelControls(
+                workspacePane: workspace,
+                runtimeID: "runtime",
+                selection: .init(model: "gpt-5.4", effort: "high"),
+                expectedSelection: .init(model: "gpt-5.4", effort: "medium"),
+                expectedConversationID: "thr-A"
+            )
+            if isNative || !busy {
+                #expect(readSnapshot.unavailableReason == nil)
+                let switched = try await coordinator.handleAgentModels(switchRequest, paneID: "%1")
+                #expect(switched.selection == .init(model: "gpt-5.4", effort: "high"))
+                #expect((isNative ? nativeWrites.value : tuiWrites.value) == 1)
+            } else {
+                #expect(readSnapshot.unavailableReason == "Wait for the Agent to finish before switching models.")
+                await #expect(throws: AgentModelError.self) {
+                    try await coordinator.handleAgentModels(switchRequest, paneID: "%1")
+                }
+                #expect(tuiWrites.value == 0)
+            }
+
+            // Pending human questions still block model switches even on Workflow-reserved native agents.
+            if isNative {
+                session.recordQuestion("q-workflow")
+                if var updated = coordinator.windowManager.paneStates["%1"] {
+                    updated.agentSession = session
+                    coordinator.windowManager.setPaneStatesForPreview([updated])
+                }
+                #expect(coordinator.supportsWorkingModelSwitch(forPane: "%1") == false)
+                await #expect(throws: AgentModelError.self) {
+                    try await coordinator.handleAgentModels(
+                        .init(workspacePane: workspace, runtimeID: "runtime", selection: .init(model: "gpt-5.4", effort: "medium"), expectedConversationID: "thr-A"),
+                        paneID: "%1"
+                    )
+                }
+                #expect(nativeWrites.value == 1)
+            }
+        }
+    }
+
+    @Test("External native model switch cannot overwrite an explicit Workflow step model between configure and task submit")
+    func externalNativeModelSwitchCannotOverwriteStepModelBetweenConfigureAndSubmit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cp-step-model-window-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sep = String(PaneInfo.fieldSeparator)
+        let models = [
+            AgentModelOption(id: "gpt-5.4", name: "GPT-5.4", efforts: ["medium", "high"], defaultEffort: "medium"),
+            AgentModelOption(id: "gpt-5.4-mini", name: "GPT-5.4 Mini", efforts: ["medium"], defaultEffort: "medium"),
+        ]
+        let binding = CodexNativeChatBinding(
+            runtimeID: "runtime", serverPID: 200, serverRuntimeID: "sr", socketPath: "/tmp/s",
+            conversationID: "thr-A", selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+            controlCapabilities: fullCaps
+        )
+        let hostID = UUID()
+        let liveSelection = LockIsolated(AgentModelSelection(model: "gpt-5.4", effort: "medium"))
+        let nativeWrites = LockIsolated(0)
+        let submittedSelection = LockIsolated<AgentModelSelection?>(nil)
+        let (recheckEntered, signalRecheckEntered) = AsyncStream<Void>.makeStream()
+        let (releaseRecheck, signalReleaseRecheck) = AsyncStream<Void>.makeStream()
+        defer { signalReleaseRecheck.finish() }
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime" }
+            $0[CodexNativeChatClient.self].binding = { _, _ in binding }
+            $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in binding }
+            $0[CodexNativeChatClient.self].readModels = { _, _, _, _ in
+                .init(models: models, selection: liveSelection.value, conversationID: "thr-A", allowsSwitchWhileWorking: true)
+            }
+            $0[CodexNativeChatClient.self].setModel = { _, _, _, payloadFile, _, beforeWrite in
+                let raw = (try? Data(contentsOf: payloadFile)) ?? Data()
+                let decoded = (try? JSONSerialization.jsonObject(with: raw) as? [String: Any]) ?? [:]
+                let target = AgentModelSelection(
+                    model: decoded["model"] as? String ?? "gpt-5.4",
+                    effort: decoded["effort"] as? String
+                )
+                do {
+                    try await MainActor.run {
+                        try beforeWrite { nativeWrites.withValue { $0 += 1 } }
+                    }
+                    liveSelection.setValue(target)
+                    return .applied(target)
+                } catch {
+                    return .notSent(reason: error.localizedDescription, fallbackEligible: false)
+                }
+            }
+            $0[ProcessRunner.self].run = { executable, args, _, _ in
+                if executable == "/bin/ps" {
+                    return .init(exitCode: 0, stdout: Data("100 1 zsh\n123 100 codex\n".utf8), stderr: Data())
+                }
+                if args.last?.contains("#{pane_pid}") == true {
+                    return .init(exitCode: 0, stdout: Data("%1\(sep)100\(sep)/repo\n".utf8), stderr: Data())
+                }
+                if args.contains("display-message") {
+                    return .init(exitCode: 0, stdout: Data(self.makeRow().utf8), stderr: Data())
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let pane = PaneState(
+                paneId: "%1", sessionName: "work", tmuxWindowId: "@1", currentPath: "/repo",
+                agentSession: .init(paneId: "%1", pluginID: "codex", state: .idle, processRuntimeID: "runtime"),
+                claudeSessionID: "thr-A", workspaceIdentity: workspace
+            )
+            let (coordinator, registry) = try await makeCodexCoordinator(root: root, paneState: pane)
+            defer { Task { await registry.disable("codex") } }
+            let recovery = WorkspaceRecoveryController(
+                store: .inMemory(),
+                tmux: WorkspaceTmuxClient(
+                    capture: { .init(serverID: "1:1", sessions: []) },
+                    restore: { _ in .init(state: .init(serverID: "1:1", sessions: []), failures: [], createdPaneIDs: []) }
+                ),
+                system: .init(bootID: { "test-boot" }, directoryExists: { _ in true }, pathExists: { _ in true }),
+                mode: { .layoutAndAgents },
+                captureExtras: { $0 },
+                present: { _, _ in },
+                resumeAgents: { source, _, _, _ in (source, []) },
+                resolveHostID: { _ in hostID }
+            )
+            await recovery.start(periodic: false)
+            coordinator.workspaceRecovery = recovery
+
+            let gate = try #require(coordinator.tmuxService.workflowInputGate)
+            let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID, inputGate: gate)
+            coordinator.agentWorkflowStore = store
+            let instances = try await store.reconcile([.init(
+                pluginID: "codex", processID: 123, processRuntimeID: "runtime",
+                workspacePane: workspace, paneID: "%1", conversationID: "thr-A",
+                displayName: "Developer", workingDirectory: "/repo",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )])
+            let instance = try #require(instances.first)
+            let stepSelection = AgentModelSelection(model: "gpt-5.4", effort: "high")
+            let userSelection = AgentModelSelection(model: "gpt-5.4-mini", effort: "medium")
+            let node = AgentWorkflowNode(name: "Implement", agentInstanceID: instance.id, modelSelection: stepSelection)
+            let definition = try await store.saveDefinition(
+                .init(name: "Step Model Guard", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id, initialInput: .init(text: "Task")),
+                expectedRevision: nil
+            )
+            let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: .distantFuture)
+            let preparedRun = try await store.update(runID: run.id) { _ = try $0.prepareInvocation(nodeID: node.id, now: Date()) }
+            let invocation = try #require(preparedRun.invocations.first)
+            await coordinator.refreshAgentCommandIdentity()
+            #expect(coordinator.agentID(forPane: "%1") == instance.agentID)
+            #expect(gate.isWorkflowReserved(coordinator.agentID(forPane: "%1")))
+
+            let inspectCalls = LockIsolated(0)
+            let delivery = AgentWorkflowTerminalTransport(
+                store: store,
+                gate: gate,
+                temporaryDirectory: root.appendingPathComponent("input"),
+                inspect: { current in
+                    let call = inspectCalls.withValue { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    // Call 1 is pre-configure inspect; Call 2 is post-configure recheck before submit.
+                    if call == 2 {
+                        signalRecheckEntered.yield()
+                        for await _ in releaseRecheck {
+                            break
+                        }
+                    }
+                    return current
+                },
+                loadModels: { current in
+                    try await coordinator.handleAgentModels(.init(workspacePane: current.workspacePane), paneID: current.paneID)
+                },
+                configureModel: { current, selection, input in
+                    let target = try #require(input.target)
+                    _ = try await coordinator.handleAgentModels(
+                        .init(
+                            workspacePane: current.workspacePane,
+                            runtimeID: target.runtimeID,
+                            selection: selection,
+                            expectedSelection: target.expectedSelection,
+                            expectedConversationID: target.conversationID
+                        ),
+                        paneID: current.paneID,
+                        workflowInput: input,
+                        expectedConversationID: target.conversationID
+                    )
+                },
+                submit: { _, _, _, validate, _ in
+                    try validate {
+                        submittedSelection.setValue(liveSelection.value)
+                    }
+                },
+                onFailure: { Issue.record("\($0)") }
+            )
+
+            try await delivery.transport.prepare(invocation, instance)
+            _ = try await store.update(runID: run.id) { try $0.beginWriting(invocationID: invocation.id, instance: instance, now: Date()) }
+
+            let writeTask = Task {
+                try await delivery.transport.write(invocation, instance)
+            }
+            for await _ in recheckEntered {
+                break
+            }
+
+            // Workflow has confirmed `gpt-5.4 / high` and is paused before submit.
+            #expect(liveSelection.value == stepSelection)
+            #expect(nativeWrites.value == 1)
+            #expect(coordinator.supportsWorkingModelSwitch(forPane: "%1") == false)
+
+            let midDeliveryRead = try await coordinator.handleAgentModels(.init(workspacePane: workspace), paneID: "%1")
+            #expect(midDeliveryRead.selection == stepSelection)
+            #expect(midDeliveryRead.unavailableReason == AgentWorkflowInputGate.stepModelDeliveryActiveMessage)
+
+            // External user switch using the freshly read `expectedSelection` must be rejected with zero writes.
+            await #expect(throws: AgentModelError.self) {
+                try await coordinator.handleAgentModels(
+                    .init(
+                        workspacePane: workspace,
+                        runtimeID: "runtime",
+                        selection: userSelection,
+                        expectedSelection: midDeliveryRead.selection,
+                        expectedConversationID: "thr-A"
+                    ),
+                    paneID: "%1"
+                )
+            }
+            #expect(liveSelection.value == stepSelection)
+            #expect(nativeWrites.value == 1)
+
+            // Resume delivery: task must be submitted under the step's confirmed model.
+            signalReleaseRecheck.finish()
+            try await writeTask.value
+            await delivery.transport.discard(invocation.id)
+            #expect(submittedSelection.value == stepSelection)
+
+            // Immediately after submit finishes (Workflow still active/reserving Agent), user switch succeeds.
+            #expect(coordinator.supportsWorkingModelSwitch(forPane: "%1") == true)
+            let afterSubmit = try await coordinator.handleAgentModels(
+                .init(
+                    workspacePane: workspace,
+                    runtimeID: "runtime",
+                    selection: userSelection,
+                    expectedSelection: stepSelection,
+                    expectedConversationID: "thr-A"
+                ),
+                paneID: "%1"
+            )
+            #expect(afterSubmit.selection == userSelection)
+            #expect(liveSelection.value == userSelection)
+            #expect(nativeWrites.value == 2)
+        }
+    }
+
+    @Test("AgentMessageService.modelSwitchAvailability ignores Workflow occupancy while keeping message and shutdown guards")
+    func modelSwitchAvailabilityAllowsWorkflowOccupancyWhilePreservingMessageAndShutdownGuards() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cp-model-availability-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID()
+        let instance = AgentWorkflowInstance(
+            hostID: hostID,
+            pluginID: "codex",
+            processID: 42,
+            processRuntimeID: "runtime",
+            workspacePane: workspace,
+            paneID: "%1",
+            conversationID: "thr-A",
+            displayName: "Dev",
+            workingDirectory: root.path,
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )
+        let store = AgentMessageStore(directory: root.appendingPathComponent("messages"))
+        let catalog = AgentRuntimeCatalog(hostID: hostID, bridgeFile: root.appendingPathComponent("bridges.json")) { _ in [AgentWorkflowObservation(instance)] }
+        let writer = AgentInputWriter(gate: AgentWorkflowInputGate(), inspect: { $0 }, submit: { _, _, _, _, _ in })
+        let service = AgentMessageService(
+            store: store,
+            catalog: catalog,
+            writer: writer,
+            temporaryDirectory: root.appendingPathComponent("input"),
+            inspect: { $0 },
+            occupied: { _ in "This Agent is participating in a Workflow. Open Workflows or use its terminal to take over." },
+            provider: { _ in nil },
+            onFailure: { _ in }
+        )
+
+        // Chat sending still sees Workflow occupancy, while model switching is allowed for both transports.
+        #expect(try await service.availability(instance.agentID) != nil)
+        #expect(try await service.modelSwitchAvailability(instance.agentID, supportsWorkingSwitch: false) == nil)
+        #expect(try await service.modelSwitchAvailability(instance.agentID, supportsWorkingSwitch: true) == nil)
+
+        // Pending ordinary chat message still blocks TUI model switches, while native working switch remains allowed.
+        try await store.insert(AgentMessage(id: UUID(), instance: instance, text: "Pending question"))
+        #expect(try await service.modelSwitchAvailability(instance.agentID, supportsWorkingSwitch: false) != nil)
+        #expect(try await service.modelSwitchAvailability(instance.agentID, supportsWorkingSwitch: true) == nil)
+
+        // Shutting down blocks both.
+        await service.shutdown()
+        #expect(try await service.modelSwitchAvailability(instance.agentID, supportsWorkingSwitch: true) != nil)
+    }
 }
