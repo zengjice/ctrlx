@@ -13,6 +13,11 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
     public let imageID: String?
 
     public init(_ note: RoomNote) {
+        let identity = note.content.summaryIdentity()
+        self.init(note, contentID: identity.contentID, imageID: identity.imageID)
+    }
+
+    public init(_ note: RoomNote, contentID: String, imageID: String?) {
         self.id = note.id
         self.preview = note.preview
         self.createdAt = note.createdAt
@@ -20,8 +25,8 @@ public struct RoomNoteSummary: Codable, Equatable, Identifiable, Sendable {
         self.completedAt = note.completedAt
         self.pendingAcceptanceAt = note.pendingAcceptanceAt
         self.reminderDate = note.reminderDate
-        self.contentID = note.content.contentID
-        self.imageID = note.content.images.first?.contentID
+        self.contentID = contentID
+        self.imageID = imageID
     }
 
     public var isCompleted: Bool {

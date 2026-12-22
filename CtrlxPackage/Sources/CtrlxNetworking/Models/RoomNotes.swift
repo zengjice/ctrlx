@@ -61,6 +61,10 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
     public let roomID: UUID
     public let operation: Operation
+    /// When true, updated Hosts may return the first catalog chunk directly on
+    /// commit instead of `.acknowledged`, saving one network round-trip. Older
+    /// Hosts ignore this field and reply `.acknowledged`.
+    public let returnCatalog: Bool?
 
     public enum Operation: Codable, Sendable, Equatable {
         case list
@@ -80,11 +84,34 @@ public struct ManageRoomNotes: CommandSpec, Equatable {
         case setReminderDate(id: UUID, date: RoomNoteDate?, expectedDate: RoomNoteDate?)
         case delete(id: UUID)
         case importLegacy([RoomNote])
+
+        public var isMutation: Bool {
+            switch self {
+            case .list,
+                 .catalog,
+                 .content,
+                 .thumbnail,
+                 .synchronize,
+                 .readChanges,
+                 .read: false
+            case .importChunk,
+                 .save,
+                 .saveContent,
+                 .savePatch,
+                 .writeChunk,
+                 .setCompleted,
+                 .setStatus,
+                 .setReminderDate,
+                 .delete,
+                 .importLegacy: true
+            }
+        }
     }
 
-    public init(roomID: UUID, operation: Operation) {
+    public init(roomID: UUID, operation: Operation, returnCatalog: Bool? = nil) {
         self.roomID = roomID
         self.operation = operation
+        self.returnCatalog = returnCatalog
     }
 
     public var commandType: CommandType {
@@ -124,9 +151,41 @@ public enum RoomNotesWire {
     public static let maximumKnownContentIDs = 2_048
 
     public static func validate(_ request: ManageRoomNotes) throws {
+        if fitsWithoutEncoding(request) {
+            return
+        }
         let message = WebSocketMessage.command(.init(paneId: "", command: request.commandType))
         guard try RelayPayloadLimits.encodeFrame(message).count <= maximumMessageBytes else {
             throw Failure("This note is too large to save from a Viewer. Its draft has been kept; shorten it or edit it on the Host.")
+        }
+    }
+
+    private static func fitsWithoutEncoding(_ request: ManageRoomNotes) -> Bool {
+        let maxTextBytes = maximumMessageBytes / 6 - 2_048
+        return switch request.operation {
+        case .list,
+             .catalog,
+             .read,
+             .readChanges,
+             .setCompleted,
+             .setStatus,
+             .setReminderDate,
+             .delete:
+            true
+        case let .content(_, contentID, _):
+            contentID.utf8.count <= maxTextBytes
+        case let .thumbnail(_, imageID):
+            imageID.utf8.count <= maxTextBytes
+        case let .writeChunk(_, _, _, data),
+             let .importChunk(_, _, _, data):
+            data.count <= chunkBytes
+        case let .save(_, text, expectedText):
+            text.utf8.count <= maxTextBytes && (expectedText?.utf8.count ?? 0) <= maxTextBytes - text.utf8.count
+        case .synchronize,
+             .saveContent,
+             .savePatch,
+             .importLegacy:
+            false
         }
     }
 

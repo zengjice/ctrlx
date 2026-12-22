@@ -72,6 +72,8 @@ public extension WebSocketMessage {
                 .preview
             } else if response.fileBrowser != nil {
                 .file
+            } else if case .thumbnail = response.roomNotes {
+                .background
             } else if response.dashboard != nil || response.orbieChat != nil || response.agentChat != nil || response.agentWorkflow != nil {
                 .background
             } else {
@@ -83,6 +85,13 @@ public extension WebSocketMessage {
             case let .browseBrowser(request): request.operation == .frame || request.operation == .extensions(.frame) ? .preview : .interactive
             case .browseFiles: .file
             case .readDashboard: .background
+            case let .manageRoomNotes(request):
+                switch request.operation {
+                case .thumbnail,
+                     .importChunk,
+                     .importLegacy: .background
+                default: .interactive
+                }
             case let .manageOrbieChat(request): request.operation.isMutation ? .interactive : .background
             case let .manageAgentChat(request): request.operation.isMutation ? .interactive : .background
             case let .manageAgentWorkflows(request): request.operation.isMutation ? .interactive : .background
@@ -109,6 +118,10 @@ public extension WebSocketMessage {
                     }
                 default: "file:" + command.id.uuidString
                 }
+            case let .manageRoomNotes(request):
+                request.operation.isMutation
+                    ? "notes:" + request.roomID.uuidString
+                    : "read:" + command.id.uuidString
             case let .browseBrowser(request):
                 request.operation == .frame || request.operation == .extensions(.frame)
                     ? "preview:" + command.id.uuidString : "browser:" + (request.tabID?.uuidString ?? request.sessionName)

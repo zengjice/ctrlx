@@ -154,4 +154,44 @@ struct ViewerFileRequestQueueTests {
         #expect(CommandType.readDashboard(ReadDashboard()).usesFileRequestQueue)
         #expect(!SendKeystroke([.text("typing")]).commandType.usesFileRequestQueue)
     }
+
+    @Test
+    func roomNoteThumbnailsYieldToInteractiveNoteRequests() async throws {
+        let queue = ViewerFileRequestQueue()
+        defer { queue.reset() }
+        let roomID = UUID()
+        let thumb = ManageRoomNotes(roomID: roomID, operation: .thumbnail(id: UUID(), imageID: "img")).commandType
+        let openNote = ManageRoomNotes(roomID: roomID, operation: .content(id: UUID(), contentID: "body", offset: 0)).commandType
+        let statusToggle = ManageRoomNotes(roomID: roomID, operation: .setStatus(id: UUID(), status: .done)).commandType
+
+        let activeThumbs = (0..<3).map { _ in UUID() }
+        for id in activeThumbs {
+            try await queue.acquire(id, command: thumb)
+        }
+        // Fourth thumbnail must queue so an interactive click still gets the 4th slot immediately.
+        let queuedThumbID = UUID()
+        let queuedThumb = Task { try await queue.acquire(queuedThumbID, command: thumb) }
+        try await waitForWaiter(queue)
+
+        let openID = UUID()
+        try await queue.acquire(openID, command: openNote)
+        #expect(queue.hasSlot(openID) && !queue.hasSlot(queuedThumbID))
+
+        // Another interactive mutation queued behind the waiting thumbnail must overtake it on release.
+        let statusID = UUID()
+        let statusTask = Task { try await queue.acquire(statusID, command: statusToggle) }
+        for _ in 0..<100 where queue.waitingCount != 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(queue.waitingCount == 2)
+
+        queue.release(activeThumbs[0])
+        try await statusTask.value
+        #expect(queue.hasSlot(statusID) && !queue.hasSlot(queuedThumbID))
+
+        queue.release(statusID)
+        queue.release(openID)
+        try await queuedThumb.value
+        #expect(queue.hasSlot(queuedThumbID))
+    }
 }

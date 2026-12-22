@@ -7,6 +7,8 @@ import Foundation
 final public class RoomNotesMemoryCache {
     private static let maximumBodies = 32
     private static let maximumPreviews = 64
+    private static let maximumCatalogs = 32
+    private static let maximumConcurrentThumbnails = 2
     private struct Body {
         let roomID: UUID
         let note: RoomNote
@@ -23,12 +25,88 @@ final public class RoomNotesMemoryCache {
         let image: RoomNoteImage?
     }
 
+    private struct Catalog {
+        let roomID: UUID
+        let revision: UUID
+        let summaries: [RoomNoteSummary]
+    }
+
+    private struct ThumbnailWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
     private var bodies: [Body] = []
     private var previews: [Preview] = []
+    private var catalogs: [Catalog] = []
+    private var activeThumbnails: Set<UUID> = []
+    private var thumbnailWaiters: [ThumbnailWaiter] = []
     private(set) var epoch = UUID()
     @Dependency(RoomNoteThumbnailClient.self) private var thumbnails
 
     public init() { }
+
+    func catalog(roomID: UUID, revision: UUID?) -> [RoomNoteSummary]? {
+        guard let revision, let index = catalogs.firstIndex(where: { $0.roomID == roomID && $0.revision == revision }) else {
+            return nil
+        }
+        let entry = catalogs.remove(at: index)
+        catalogs.append(entry)
+        return entry.summaries
+    }
+
+    func rememberCatalog(_ summaries: [RoomNoteSummary], roomID: UUID, revision: UUID?) {
+        guard let revision else { return }
+        catalogs.removeAll { $0.roomID == roomID }
+        while catalogs.count >= Self.maximumCatalogs {
+            catalogs.removeFirst()
+        }
+        catalogs.append(.init(roomID: roomID, revision: revision, summaries: summaries))
+    }
+
+    func invalidateCatalog(roomID: UUID) {
+        catalogs.removeAll { $0.roomID == roomID }
+    }
+
+    func withThumbnailSlot<T>(_ operation: @MainActor () async throws -> T) async throws -> T {
+        let expectedEpoch = epoch
+        let slotID = UUID()
+        try await acquireThumbnailSlot(slotID)
+        defer { releaseThumbnailSlot(slotID) }
+        try check(expectedEpoch)
+        return try await operation()
+    }
+
+    private func acquireThumbnailSlot(_ id: UUID) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else if activeThumbnails.count < Self.maximumConcurrentThumbnails {
+                    activeThumbnails.insert(id)
+                    continuation.resume()
+                } else {
+                    thumbnailWaiters.append(.init(id: id, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.cancelThumbnailWaiter(id) }
+        }
+    }
+
+    private func releaseThumbnailSlot(_ id: UUID) {
+        guard activeThumbnails.remove(id) != nil else { return }
+        while activeThumbnails.count < Self.maximumConcurrentThumbnails, !thumbnailWaiters.isEmpty {
+            let next = thumbnailWaiters.removeFirst()
+            activeThumbnails.insert(next.id)
+            next.continuation.resume()
+        }
+    }
+
+    private func cancelThumbnailWaiter(_ id: UUID) {
+        guard let index = thumbnailWaiters.firstIndex(where: { $0.id == id }) else { return }
+        thumbnailWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
+    }
 
     func note(_ summary: RoomNoteSummary, roomID: UUID) -> RoomNote? {
         guard let index = bodies.firstIndex(where: { $0.roomID == roomID && $0.note.id == summary.id && $0.contentID == summary.contentID }) else { return nil }
@@ -108,5 +186,12 @@ final public class RoomNotesMemoryCache {
         epoch = UUID()
         bodies.removeAll()
         previews.removeAll()
+        catalogs.removeAll()
+        activeThumbnails.removeAll()
+        let waiters = thumbnailWaiters
+        thumbnailWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume(throwing: ViewerRelayClientError.notConnected)
+        }
     }
 }

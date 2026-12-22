@@ -12,6 +12,15 @@ public extension CommandMessage {
             } else {
                 false
             }
+        case let .manageRoomNotes(request):
+            switch request.operation {
+            case .catalog,
+                 .content,
+                 .thumbnail,
+                 .list,
+                 .read: true
+            default: false
+            }
         default: conditionalReadKey != nil
         }
     }

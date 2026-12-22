@@ -102,6 +102,11 @@ final class AgentNotesStore {
     @ObservationIgnored private var snapshots: [RoomNoteScope: Snapshot] = [:]
     @ObservationIgnored private var changeSnapshots: [ImportKey: Snapshot] = [:]
     @ObservationIgnored private var pendingImports: [ImportKey: PendingImport] = [:]
+    @ObservationIgnored private var roomRevisions: [RoomNoteScope: UUID] = [:]
+    @ObservationIgnored private var noteContentTokens: [RoomNoteScope: [UUID: UUID]] = [:]
+    @ObservationIgnored private var pendingCacheSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var cacheSyncSequence: UInt64 = 0
+    @ObservationIgnored private let emptyRoomRevision = UUID()
     @ObservationIgnored private let readCache = RoomNotesReadCache()
     @ObservationIgnored private let persistenceWriter = RoomNotesPersistenceWriter()
     @ObservationIgnored private var loadTask: Task<Void, Never>?
@@ -184,6 +189,12 @@ final class AgentNotesStore {
                 break
             }
         }
+        await flushReadCacheSync()
+    }
+
+    func readCacheDiagnostics() async -> RoomNotesReadCache.Diagnostics {
+        await flushReadCacheSync()
+        return await readCache.diagnostics
     }
 
     private func applyLoadOutcome(_ outcome: LoadOutcome, notify: Bool) {
@@ -227,6 +238,9 @@ final class AgentNotesStore {
             collections = [:]
             importedIDs = [:]
             pendingPaneNotes = [:]
+            roomRevisions = [:]
+            noteContentTokens = [:]
+            scheduleReadCacheSync { await $0.clear() }
             pendingLegacyCleanupData = nil
             isArchiveUnreadable = true
             issue = message
@@ -299,9 +313,65 @@ final class AgentNotesStore {
     }
 
     private func applyLoadedState(_ state: DecodedState) {
+        let staleTokensByScope = noteContentTokens.mapValues { Set($0.values) }
+        let staleRevisions = Set(roomRevisions.values)
         collections = state.collections
         importedIDs = state.importedIDs
         pendingPaneNotes = state.pendingPaneNotes
+        roomRevisions = Dictionary(uniqueKeysWithValues: state.collections.keys.map { ($0, UUID()) })
+        var tokensByScope: [RoomNoteScope: [UUID: UUID]] = [:]
+        for (scope, notes) in state.collections {
+            var tokens: [UUID: UUID] = [:]
+            tokens.reserveCapacity(notes.count)
+            for note in notes {
+                tokens[note.id] = UUID()
+            }
+            tokensByScope[scope] = tokens
+        }
+        noteContentTokens = tokensByScope
+        if !staleTokensByScope.isEmpty || !staleRevisions.isEmpty {
+            scheduleReadCacheSync {
+                await $0.evict(staleTokensByScope: staleTokensByScope, staleRevisions: staleRevisions)
+            }
+        }
+    }
+
+    private func contentTokens(for scope: RoomNoteScope) -> [UUID: UUID] {
+        noteContentTokens[scope] ?? [:]
+    }
+
+    private func contentToken(for noteID: UUID, in scope: RoomNoteScope) -> UUID? {
+        noteContentTokens[scope]?[noteID]
+    }
+
+    private func scheduleReadCacheSync(_ operation: @escaping @Sendable (RoomNotesReadCache) async -> Void) {
+        let previous = pendingCacheSyncTask
+        let cache = readCache
+        cacheSyncSequence &+= 1
+        pendingCacheSyncTask = Task {
+            await previous?.value
+            await operation(cache)
+        }
+    }
+
+    private func flushReadCacheSync() async {
+        while let syncTask = pendingCacheSyncTask {
+            let target = cacheSyncSequence
+            await syncTask.value
+            if cacheSyncSequence == target {
+                break
+            }
+        }
+    }
+
+    private func roomRevision(for scope: RoomNoteScope) -> UUID {
+        guard collections[scope] != nil else { return emptyRoomRevision }
+        if let existing = roomRevisions[scope] {
+            return existing
+        }
+        let created = UUID()
+        roomRevisions[scope] = created
+        return created
     }
 
     private nonisolated static func decodeArchive(_ data: Data) throws -> DecodedState {
@@ -723,10 +793,66 @@ final class AgentNotesStore {
         let applyOperation: @MainActor (ManageRoomNotes.Operation) async throws -> [RoomNote] = { operation in
             try await self.applyAsync(operation, for: scope, isAvailable: available)
         }
-        return .init(revision: { self.revision }, isAvailable: available, update: { operation, _ in
-            let notes = try await applyOperation(operation)
-            return (notes, self.revision)
-        }) { try await applyOperation($0) }
+        return .init(
+            revision: { self.revision },
+            isAvailable: available,
+            update: { operation, _ in
+                let notes = try await applyOperation(operation)
+                return (notes, self.revision)
+            },
+            load: { operation in
+                let notes = try await applyOperation(operation)
+                let version = self.revision
+                let tokens = self.contentTokens(for: scope)
+                let summaries = await self.readCache.summaries(
+                    for: notes,
+                    scope: scope,
+                    contentTokens: tokens
+                )
+                return (summaries, version)
+            },
+            content: { summary in
+                guard let note = self.notes(for: scope).first(where: { $0.id == summary.id }) else {
+                    throw RoomNotesWire.Failure("This note changed. Reopen it from the notes list.")
+                }
+                let token = self.contentToken(for: note.id, in: scope)
+                let matches = await self.readCache.verifyContent(
+                    note.content,
+                    id: summary.contentID,
+                    noteID: note.id,
+                    scope: scope,
+                    contentToken: token
+                )
+                guard matches else {
+                    throw RoomNotesWire.Failure("This note changed. Reopen it from the notes list.")
+                }
+                guard self.notes(for: scope).first(where: { $0.id == summary.id })?.content == note.content else {
+                    throw RoomNotesWire.Failure("This note changed. Reopen it from the notes list.")
+                }
+                return summary.restoring(note.content)
+            },
+            thumbnail: { summary in
+                guard let imageID = summary.imageID else { return nil }
+                guard let image = self.notes(for: scope).first(where: { $0.id == summary.id })?.content.images.first else {
+                    throw RoomNotesWire.Failure("This note image changed. Refresh Notes to try again.")
+                }
+                let token = self.contentToken(for: summary.id, in: scope)
+                let matches = await self.readCache.verifyImage(
+                    image,
+                    id: imageID,
+                    noteID: summary.id,
+                    scope: scope,
+                    contentToken: token
+                )
+                guard matches else {
+                    throw RoomNotesWire.Failure("This note image changed. Refresh Notes to try again.")
+                }
+                guard self.notes(for: scope).first(where: { $0.id == summary.id })?.content.images.first == image else {
+                    throw RoomNotesWire.Failure("This note image changed. Refresh Notes to try again.")
+                }
+                return image
+            }
+        ) { try await applyOperation($0) }
     }
 
     func handleRequest(
@@ -752,13 +878,30 @@ final class AgentNotesStore {
             guard expectedRevision == nil || expectedRevision == version else {
                 throw NoteError("Notes changed during loading. Refresh Notes to load the current list.")
             }
-            data = try await readCache.catalog(notes(for: scope), roomID: scope.roomID, revision: version)
+            data = try await readCache.catalog(
+                notes(for: scope),
+                scope: scope,
+                cacheRevision: roomRevision(for: scope),
+                contentTokens: contentTokens(for: scope)
+            )
             guard revision == version else { throw NoteError("Notes changed during loading. Refresh Notes to load the current list.") }
             offset = pageOffset
         case let .content(id, contentID, pageOffset):
             guard let note = notes(for: scope).first(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
-            data = try await readCache.content(note.content, id: contentID)
+            let token = contentToken(for: note.id, in: scope)
+            data = try await readCache.content(
+                note.content,
+                id: contentID,
+                noteID: note.id,
+                scope: scope,
+                contentToken: token
+            )
             guard notes(for: scope).first(where: { $0.id == id })?.content == note.content else {
+                if let token {
+                    scheduleReadCacheSync {
+                        await $0.evict(staleTokensByScope: [scope: [token]], staleRevisions: [])
+                    }
+                }
                 throw NoteError("This note changed. Reopen it from the notes list.")
             }
             offset = pageOffset
@@ -766,7 +909,14 @@ final class AgentNotesStore {
             guard let image = notes(for: scope).first(where: { $0.id == id })?.content.images.first else {
                 throw NoteError("This note image changed. Refresh Notes to try again.")
             }
-            let thumbnail = try await readCache.thumbnail(image, id: imageID)
+            let token = contentToken(for: id, in: scope)
+            let thumbnail = try await readCache.thumbnail(
+                image,
+                id: imageID,
+                noteID: id,
+                scope: scope,
+                contentToken: token
+            )
             guard notes(for: scope).first(where: { $0.id == id })?.content.images.first == image else {
                 throw NoteError("This note image changed. Refresh Notes to try again.")
             }
@@ -784,7 +934,7 @@ final class AgentNotesStore {
                 contentWrite = false
             }
             if
-                let operation = try receiveTransferChunk(
+                let completedData = try appendTransferChunk(
                     scope: scope,
                     senderID: senderID,
                     transferID: transferID,
@@ -793,7 +943,9 @@ final class AgentNotesStore {
                     data: chunkData,
                     contentWrite: contentWrite
                 ) {
+                let operation = try await persistenceWriter.decodeTransfer(completedData, contentWrite: contentWrite)
                 _ = try await applyAsync(operation, for: scope, isAvailable: effectiveAvailable)
+                return await mutationReply(for: scope, returnCatalog: request.returnCatalog)
             }
             return .acknowledged
         case .save,
@@ -806,13 +958,34 @@ final class AgentNotesStore {
              .importLegacy:
             pruneTransfers()
             _ = try await applyAsync(request.operation, for: scope, isAvailable: effectiveAvailable)
-            return .acknowledged
+            return await mutationReply(for: scope, returnCatalog: request.returnCatalog)
         default:
             return try handle(request, senderID: senderID)
         }
         guard offset >= 0, offset < data.count else { throw NoteError("Invalid notes page. Refresh Notes to try again.") }
         let end = min(data.count, offset + RoomNotesWire.chunkBytes)
         return .chunk(.init(revision: revision, offset: offset, total: data.count, data: data.subdata(in: offset..<end)))
+    }
+
+    private func mutationReply(for scope: RoomNoteScope, returnCatalog: Bool?) async -> RoomNotesReply {
+        guard returnCatalog == true else { return .acknowledged }
+        let version = revision
+        let cacheRevision = roomRevision(for: scope)
+        let currentNotes = notes(for: scope)
+        let tokens = contentTokens(for: scope)
+        guard
+            let data = try? await readCache.catalog(
+                currentNotes,
+                scope: scope,
+                cacheRevision: cacheRevision,
+                contentTokens: tokens
+            ),
+            revision == version,
+            !data.isEmpty else {
+            return .acknowledged
+        }
+        let end = min(data.count, RoomNotesWire.chunkBytes)
+        return .chunk(.init(revision: version, offset: 0, total: data.count, data: data.subdata(in: 0..<end)))
     }
 
     /// Validate the wire request before changing storage. Writes return a small
@@ -890,6 +1063,28 @@ final class AgentNotesStore {
         contentWrite: Bool
     ) throws -> ManageRoomNotes.Operation? {
         guard
+            let completedData = try appendTransferChunk(
+                scope: scope,
+                senderID: senderID,
+                transferID: transferID,
+                offset: offset,
+                total: total,
+                data: data,
+                contentWrite: contentWrite
+            ) else { return nil }
+        return try Self.decodeTransferData(completedData, contentWrite: contentWrite)
+    }
+
+    private func appendTransferChunk(
+        scope: RoomNoteScope,
+        senderID: String,
+        transferID: UUID,
+        offset: Int,
+        total: Int,
+        data: Data,
+        contentWrite: Bool
+    ) throws -> Data? {
+        guard
             total > 0, offset >= 0, offset < total,
             !data.isEmpty, data.count <= RoomNotesWire.chunkBytes,
             data.count <= total - offset,
@@ -912,15 +1107,19 @@ final class AgentNotesStore {
             pendingImports[key] = transfer
             return nil
         }
+        return transfer.data
+    }
+
+    fileprivate nonisolated static func decodeTransferData(_ data: Data, contentWrite: Bool) throws -> ManageRoomNotes.Operation {
         if contentWrite {
-            let operation = try JSONDecoder().decode(ManageRoomNotes.Operation.self, from: transfer.data)
+            let operation = try JSONDecoder().decode(ManageRoomNotes.Operation.self, from: data)
             switch operation {
             case .saveContent,
                  .savePatch: return operation
             default: throw NoteError("Invalid note write.")
             }
         }
-        return try .importLegacy(RoomNotesWire.decode(transfer.data))
+        return try .importLegacy(RoomNotesWire.decode(data))
     }
 
     private func snapshot(for scope: RoomNoteScope, offset: Int, expectedRevision: UUID?) throws -> RoomNotesReply {
@@ -1314,9 +1513,62 @@ final class AgentNotesStore {
 
     private func publish(_ plan: MutationPlan) {
         clearMigratedLegacyPreferencesIfMatching()
+        let previousCollections = collections
         collections = plan.collections
         pendingPaneNotes = plan.pending
         importedIDs = plan.imports
+        var staleTokensByScope: [RoomNoteScope: Set<UUID>] = [:]
+        var staleRevisions: Set<UUID> = []
+        for scope in Set(previousCollections.keys).union(plan.collections.keys)
+            where previousCollections[scope] != plan.collections[scope] {
+            if let oldRevision = roomRevisions[scope] {
+                staleRevisions.insert(oldRevision)
+            }
+            let previousTokens = noteContentTokens[scope] ?? [:]
+            if let nextNotes = plan.collections[scope] {
+                roomRevisions[scope] = UUID()
+                var previousByID: [UUID: AgentNote] = [:]
+                if let previousNotes = previousCollections[scope] {
+                    previousByID.reserveCapacity(previousNotes.count)
+                    for note in previousNotes {
+                        previousByID[note.id] = note
+                    }
+                }
+                var nextTokens: [UUID: UUID] = [:]
+                nextTokens.reserveCapacity(nextNotes.count)
+                var retainedTokens: Set<UUID> = []
+                for note in nextNotes {
+                    if
+                        let previous = previousByID[note.id],
+                        previous.content == note.content,
+                        let token = previousTokens[note.id] {
+                        nextTokens[note.id] = token
+                        retainedTokens.insert(token)
+                    } else {
+                        nextTokens[note.id] = UUID()
+                    }
+                }
+                noteContentTokens[scope] = nextTokens
+                let removed = Set(previousTokens.values).subtracting(retainedTokens)
+                if !removed.isEmpty {
+                    staleTokensByScope[scope] = removed
+                }
+            } else {
+                roomRevisions.removeValue(forKey: scope)
+                noteContentTokens.removeValue(forKey: scope)
+                let removed = Set(previousTokens.values)
+                if !removed.isEmpty {
+                    staleTokensByScope[scope] = removed
+                }
+            }
+        }
+        if !staleTokensByScope.isEmpty || !staleRevisions.isEmpty {
+            let capturedTokens = staleTokensByScope
+            let capturedRevisions = staleRevisions
+            scheduleReadCacheSync {
+                await $0.evict(staleTokensByScope: capturedTokens, staleRevisions: capturedRevisions)
+            }
+        }
         let updatedTargets = pinnedLegacyPaneTargets.filter { plan.pending[$0.key] != nil }
         if updatedTargets != pinnedLegacyPaneTargets {
             pinnedLegacyPaneTargets = updatedTargets
@@ -1418,6 +1670,10 @@ private actor RoomNotesPersistenceWriter {
 
     func encode(_ archive: AgentNotesStore.Archive?) throws -> Data? {
         try archive.map { try JSONEncoder().encode($0) }
+    }
+
+    func decodeTransfer(_ data: Data, contentWrite: Bool) throws -> ManageRoomNotes.Operation {
+        try AgentNotesStore.decodeTransferData(data, contentWrite: contentWrite)
     }
 
     func write(_ data: Data?, using storage: RoomNotesStorageClient) throws {
