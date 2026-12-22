@@ -5,34 +5,82 @@ import Foundation
 /// One Host-side entry point for local UI and Viewer requests. Plugin commands
 /// and environment never come from the Viewer. Validate before creating a pane.
 enum TmuxWindowCreation {
+    /// Resolves the effective plugin ID whenever the caller explicitly requests
+    /// an Agent launch (via plugin, provider, or Git worktree). Returns `nil`
+    /// for a plain shell window.
+    static func effectiveLaunchPluginID(for request: CreateTmuxWindow) -> String? {
+        if let pluginID = request.pluginID?.trimmingCharacters(in: .whitespacesAndNewlines), !pluginID.isEmpty {
+            return pluginID
+        }
+        if
+            let providerID = request.providerID?.trimmingCharacters(in: .whitespacesAndNewlines), !providerID.isEmpty {
+            return AgentLaunchDefaults.pluginID
+        }
+        if request.worktree != nil {
+            return AgentLaunchDefaults.pluginID
+        }
+        return nil
+    }
+
     static func prepare(_ request: CreateTmuxWindow, core: (any PluginCore)?) async throws -> RoomLaunchPreparation {
-        guard let pluginID = request.pluginID else {
+        guard let pluginID = effectiveLaunchPluginID(for: request) else {
             return RoomLaunchPreparation(workingDirectory: request.workingDirectory, launch: nil)
         }
+        let path = request.workingDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let provider = request.providerID?.trimmingCharacters(in: .whitespacesAndNewlines)
         return try await RoomLaunchPreparation.prepare(
-            path: request.workingDirectory,
+            path: path,
             pluginID: pluginID,
             requireAgentLaunch: true,
             core: core,
-            providerID: request.providerID
+            worktree: request.worktree,
+            providerID: provider?.isEmpty == false ? provider : nil,
+            overridingArguments: request.extraArgs
         )
     }
 
     @MainActor
-    static func create(_ request: CreateTmuxWindow, core: (any PluginCore)?, tmux: TmuxService, expectedWorkspacePane: WorkspacePaneIdentity? = nil, windowName: String? = nil, creationID: UUID? = nil) async throws -> String {
+    static func create(
+        _ request: CreateTmuxWindow,
+        core: (any PluginCore)?,
+        tmux: TmuxService,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        windowName: String? = nil,
+        creationID: UUID? = nil
+    ) async throws -> String {
         let identity = expectedWorkspacePane ?? tmux.panes.first { $0.sessionName == request.sessionName }?.workspaceIdentity
+        // Validate the destination Room (and bound workspace identity when present)
+        // against live tmux BEFORE preparing any Git worktree so missing or replaced
+        // Rooms never leave orphaned worktrees/branches behind (R48).
+        if request.resourceSessionID == nil {
+            if let identity {
+                try await tmux.checkWorkspaceSession(request.sessionName, identity: identity)
+            } else {
+                guard await tmux.sessionExists(named: request.sessionName) else {
+                    throw APIError.notFound("Room '\(request.sessionName)' not found.")
+                }
+            }
+        }
         let prepared = try await prepare(request, core: core)
-        let name = prepared.launch.map { URL(fileURLWithPath: $0.command).lastPathComponent }
-        let agentLaunch = try tmux.agentLaunch(prepared)
-        return try await tmux.newWindow(
-            sessionName: request.sessionName,
-            workingDirectory: prepared.workingDirectory,
-            windowName: windowName ?? name,
-            runCommand: agentLaunch?.command,
-            launchPayload: agentLaunch?.payload,
-            expectedWorkspacePane: identity,
-            resourceSessionID: request.resourceSessionID,
-            creationID: creationID
-        )
+        let explicitName = windowName ?? request.windowName
+        let defaultName = request.worktree?.name ?? prepared.launch.map { URL(fileURLWithPath: $0.command).lastPathComponent }
+        do {
+            let agentLaunch = try tmux.agentLaunch(prepared)
+            return try await tmux.newWindow(
+                sessionName: request.sessionName,
+                workingDirectory: prepared.workingDirectory,
+                windowName: explicitName ?? defaultName,
+                runCommand: agentLaunch?.command,
+                launchPayload: agentLaunch?.payload,
+                expectedWorkspacePane: identity,
+                resourceSessionID: request.resourceSessionID,
+                creationID: creationID
+            )
+        } catch {
+            if prepared.createdWorktreeDirectory != nil {
+                throw APIError.notFound(prepared.failureDescription(error))
+            }
+            throw error
+        }
     }
 }

@@ -8,12 +8,26 @@ enum HostDiagnosticsCLI {
     static func workspace(panes: [String: PaneState], rooms: [ResourceRoom], room: String?, deadPaneIDs: Set<UUID>? = nil, knownPaneIDs: Set<UUID>? = nil) -> [String: JSONValue] {
         let selected = panes.values.filter { room == nil || $0.sessionName == room || (UUID(uuidString: room ?? "") != nil && $0.workspaceIdentity?.sessionID == UUID(uuidString: room ?? "")) }
         let values: [JSONValue] = selected.sorted { $0.target < $1.target }.map { pane in
+            let openForm: JSONValue = if let form = pane.agentSession?.state.openForm {
+                .object([
+                    "request_id": .string(form.requestID),
+                    "kind": .string(Self.openFormKind(form.request)),
+                    "status_label": .string(pane.agentSession?.statusLabel ?? "Awaiting input"),
+                ])
+            } else {
+                .null
+            }
             var value: [String: JSONValue] = [
                 "pane_id": .string(pane.paneId), "room": .string(pane.sessionName),
                 "window_id": .string(pane.stableWindowId), "window_name": .string(pane.windowName),
                 "directory": pane.currentPath.map(JSONValue.string) ?? .null,
                 "plugin_id": pane.agentSession.map { .string($0.pluginID) } ?? .null, "dead": .null,
                 "conversation_id": pane.claudeSessionID.map(JSONValue.string) ?? .null,
+                "control_target": pane.agentControlTarget.map(APIPaneInfo.encodeControlTarget) ?? .null,
+                "agent_state": APIPaneInfo.cliStateName(for: pane.agentSession).map(JSONValue.string) ?? .null,
+                "yolo_mode": .bool(pane.yoloMode),
+                "permission_mode": pane.permissionMode.map(JSONValue.string) ?? .null,
+                "open_form": openForm,
                 "recovery": pane.workspaceRecovery.map { recovery in .object([
                     "reason": .string(recovery.reason), "blocks_input": .bool(recovery.blocksInput),
                     "can_resume": .bool(recovery.canResume), "can_retry": .bool(recovery.canRetry),
@@ -28,6 +42,16 @@ enum HostDiagnosticsCLI {
             return .object(value)
         }
         return ["panes": .array(values), "rooms": .array(rooms.filter { room == nil || $0.name == room || $0.id == UUID(uuidString: room ?? "") }.map { .object(["id": .string($0.id.uuidString), "name": .string($0.name), "directory": .string($0.directory)]) })]
+    }
+
+    static func openFormKind(_ request: AgentResponseRequest) -> String {
+        switch request {
+        case .prompt: "prompt"
+        case .replyAfterStop: "reply_after_stop"
+        case .permission: "permission"
+        case .askUserQuestion: "question"
+        case .approvePlan: "plan"
+        }
     }
 
     static func resourceTabs(files: [HostFileTab], browsers: [RemoteBrowserTab], simulators: [RemoteSimulatorTab], room: String?) -> JSONValue {

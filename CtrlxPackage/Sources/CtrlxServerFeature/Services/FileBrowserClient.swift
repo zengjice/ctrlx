@@ -81,6 +81,8 @@ extension FileBrowserSource {
             let response: FileBrowserResponse
             if case let .repositoryInfo(path, context) = operation {
                 response = try await .info(client.repositoryFile(path, context.projectDirectory))
+            } else if case let .repositoryFile(path, projectDirectory) = operation {
+                response = try await .info(client.repositoryFile(path, projectDirectory))
             } else {
                 var request = operation
                 if case let .list(nil, offset, hidden) = operation {
@@ -139,6 +141,8 @@ actor HostFileBrowser {
             throw FileBrowserError.message("Uploads require a connection-owned writer.")
         case .repositoryInfo:
             throw FileBrowserError.message("Repository links require a current source Agent.")
+        case let .repositoryFile(path, projectDirectory):
+            return try await .info(repositoryFile(path: path, projectDirectory: projectDirectory))
         case let .list(path, offset, hidden):
             return try .listing(list(path: path ?? "~/", offset: offset, hidden: hidden))
         case let .info(path):

@@ -19,36 +19,20 @@ ctrlx list-windows --room work --json
 ctrlx list-panes --window work:0 --json
 ```
 
-- The older CLI names (such as `list-sessions` and `--session`) still work.
-- Use IDs returned by these commands, not example IDs: room targets are tmux session names,
-  windows are `session:index`, panes are `%N`.
-- Most contextual commands infer the calling pane from `$TMUX_PANE`. Outside
-  tmux, defaults may fall back to the active UI target; specify the target.
-  `current-room` returns the first attached room, **not** necessarily the
-  caller's or the UI selection; use `identify` for caller context.
-- Target flags are command-specific even though help lists shared options:
-  `send` uses `--pane`; window creation uses `--room`; pane listing uses
-  `--window`; room labels use `--room` (not `--pane`/`--window`).
-- Socket priority: `--socket` → `$CTRLX_SOCKET` → `$TMPDIR/ctrlx.sock`.
-  This is **not** the tmux socket; do not pass it to `tmux -S`.
+- Older aliases (`list-sessions`, `--session`) still work; use live IDs (rooms = session names, windows = `session:index`, panes = `%N`).
+- Contextual commands infer `$TMUX_PANE`; outside tmux pass explicit targets. Use `identify` for caller context (`current-room` is the first attached room).
+- Target flags are command-specific: `send`/`paste`/`notify`/`identify`/`edit` use `--pane`; `new-window` uses `--room` or `--pane`; `list-panes` uses `--window`; room labels (`set-title`/`set-color`/`set-emoji`/`set-pinned`/`set-state`) take `--room` or `--pane` (not `--window`).
+- `--host <pairID>` forwards supported commands via the Mac's E2EE Viewer link without expanding remote paths locally. Operator writes (Tier 3A/3B) require a non-Agent process (`operator_only` inside Agents).
+- Socket: `--socket` → `$CTRLX_SOCKET` → `$TMPDIR/ctrlx.sock` (not `tmux -S`).
 
-Missing `ctrlx` on PATH does not mean the CLI is unavailable. Before reporting it
-missing or asking to install it, check the bundled executable:
+Missing `ctrlx` on PATH? Use the bundled binary (which includes `browser` and `ios`):
 
 ```sh
 "/Applications/CtrlX.app/Contents/MacOS/CtrlXCLI" --help
 "/Applications/CtrlX.app/Contents/MacOS/CtrlXCLI" browser --help
 ```
 
-Use that quoted absolute path in place of `ctrlx` in every command when needed.
-`browser` and `ios` are subcommands of the same executable; they do not require
-separate `ctrlx-browser`, `agent-browser` or simulator CLI installations. If the
-app is installed elsewhere, use its `Contents/MacOS/CtrlXCLI`. The installed App
-automatically configures the current user's `~/.local/bin/ctrlx`; open a new
-terminal after its first launch. **CtrlX → Install Command Line Tool…** or
-**Reinstall Command Line Tool…** retries setup if needed. A socket connection
-failure means check the app/socket; use `wait-ready --timeout 30` during startup.
-On `not_found`, re-list once and resolve a fresh target; do not retry stale IDs.
+The installed App configures `~/.local/bin/ctrlx` on first launch (**CtrlX → Install/Reinstall Command Line Tool…** retries setup). Use `wait-ready --timeout 30` during startup. On `not_found`, re-list once; never retry stale IDs.
 
 ## Orbie management
 As Orbie, answer questions directly and [delegate every task](references/orbie.md).
@@ -65,9 +49,10 @@ conversation to use these commands.
 | Create a room/window | `ctrlx new-room --name work --path /path/to/project`; `ctrlx new-window --room work --name logs` |
 | Split / focus | `ctrlx split-pane right --pane %3`; `ctrlx select-pane %5` |
 | Switch room/window | `ctrlx select-room work`; `ctrlx select-window work:1` |
-| Rename a window tab | `ctrlx rename-window work:1 logs` |
-| Type / submit / key | `ctrlx send 'text' --pane %3`; add `--enter` to submit; `ctrlx send-key enter --pane %3` |
+| Rename / sync Agent | `ctrlx rename-window work:1 logs [--sync-agent]`; `ctrlx agent inspect --pane %3 --json` |
+| Type / submit / key | `ctrlx send 'text' --pane %3` (add `--enter`); `ctrlx paste` / `ctrlx send-key enter --pane %3` |
 | Close a window/room | `ctrlx close-window work:1`; `ctrlx close-room work` |
+| Live wait / files / remote | `ctrlx wait agent --until idle --pane %3`; `ctrlx files list /path --json`; `ctrlx --host PAIR_ID dashboard --json` |
 
 Inspection does not authorize input or closing rooms. `send` is literal text
 without Enter unless `--enter` is given; submitting may execute a shell command.

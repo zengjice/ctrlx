@@ -10,6 +10,7 @@ actor OrbieQueryService {
         "orbie.agents.create", "orbie.agents.fork", "orbie.agents.associate", "orbie.agents.send", "orbie.agents.restore", "orbie.agents.stopWaiting", "orbie.agents.open",
         "orbie.workflows.templates", "orbie.workflows.template",
         "orbie.workflows.list", "orbie.workflows.show", "orbie.workflows.runs", "orbie.workflows.run",
+        "orbie.workflows.invocations", "orbie.workflows.text", "orbie.workflows.backgroundResult",
         "orbie.workflows.start", "orbie.workflows.pause", "orbie.workflows.resume", "orbie.workflows.end",
         "orbie.workflows.save", "orbie.workflows.validate", "orbie.engines",
         "orbie.vocabulary.show", "orbie.vocabulary.snapshot",
@@ -175,7 +176,7 @@ actor OrbieQueryService {
             }
             if method == "orbie.agents.list" {
                 var summaries: [OrbieAgentSummary] = []
-                for agent in index.agents where agent.vocabularyBotID == nil && (agent.bot == nil || agent.bot?.effectiveState == .active) {
+                for agent in index.agents where agent.vocabularyBotID == nil && (agent.bot == nil || agent.bot?.effectiveState == .active || agent.bot?.effectiveState == .disabled) {
                     summaries += try await summary(agent, instances: instances)
                 }
                 let found = summaries.filter {
@@ -251,10 +252,63 @@ actor OrbieQueryService {
             }
             throw AgentWorkflowError("Workflow or run not found on this Host.")
         }
+        if method == "orbie.workflows.invocations" {
+            try OrbieAPIParameters.only(p, ["runID", "offset", "limit"])
+            let runID = try OrbieAPIParameters.uuid(p, "runID")
+            let offset = p["offset"]?.intValue ?? 0
+            let limit = p["limit"]?.intValue ?? 12
+            guard (1...24).contains(limit), (0...100_000).contains(offset) else {
+                throw AgentWorkflowError("Use limit 1–24 and a nonnegative offset.")
+            }
+            guard
+                let archive = try await workflows(), archive.hostID == caller.hostID,
+                let run = archive.runs.first(where: { $0.id == runID }) else {
+                throw AgentWorkflowError("Workflow run not found on this Host.")
+            }
+            let summaries = try run.invocations.map { try OrbieAPIParameters.encode(AgentWorkflowInvocationSummary($0)) }
+            return page(summaries, key: "invocations", offset: offset, limit: limit)
+        }
+        if method == "orbie.workflows.text" {
+            try OrbieAPIParameters.only(p, ["runID", "invocationID", "part", "offset"])
+            let runID = try OrbieAPIParameters.uuid(p, "runID")
+            let invocationID = try OrbieAPIParameters.uuid(p, "invocationID")
+            let partRaw = p["part"]?.stringValue ?? "result"
+            guard let part = ManageAgentWorkflows.TextPart(rawValue: partRaw) else {
+                throw AgentWorkflowError("part must be 'input' or 'result'.")
+            }
+            let offset = p["offset"]?.intValue ?? 0
+            guard
+                let archive = try await workflows(), archive.hostID == caller.hostID,
+                let run = archive.runs.first(where: { $0.id == runID }),
+                let invocation = run.invocations.first(where: { $0.id == invocationID }) else {
+                throw AgentWorkflowError("Workflow invocation not found on this Host.")
+            }
+            let fullText: String
+            switch part {
+            case .input: fullText = invocation.delivery.input.text
+            case .result:
+                guard let result = invocation.result else {
+                    throw AgentWorkflowError("The Agent has not produced a verified result yet.")
+                }
+                fullText = result.text
+            }
+            let bytes = Array(fullText.utf8)
+            guard (0...bytes.count).contains(offset), offset == bytes.count || bytes[offset] & 0xC0 != 0x80 else {
+                throw AgentWorkflowError("Invalid workflow text offset.")
+            }
+            var end = min(bytes.count, offset + AgentWorkflowWire.textPageBytes)
+            while end < bytes.count, bytes[end] & 0xC0 == 0x80 {
+                end -= 1
+            }
+            guard let slice = String(bytes: bytes[offset..<end], encoding: .utf8) else {
+                throw AgentWorkflowError("Workflow text is not valid UTF-8.")
+            }
+            return try ["text": OrbieAPIParameters.encode(AgentWorkflowTextPage(text: slice, nextOffset: end < bytes.count ? end : nil, totalBytes: bytes.count))]
+        }
         // Automatic reviews can inspect receipts but cannot start a second task
         // via manual send, a preset, or a Workflow. Unconfirmed or failed sends
         // appended to record.messageIDs never lift a still-blocking review.
-        if !["orbie.engines", "orbie.vocabulary.preset", "orbie.vocabulary.show", "orbie.vocabulary.snapshot", "orbie.workflows.validate"].contains(method) {
+        if !["orbie.engines", "orbie.vocabulary.preset", "orbie.vocabulary.show", "orbie.vocabulary.snapshot", "orbie.workflows.validate", "orbie.workflows.backgroundResult"].contains(method) {
             for id in record.messageIDs.reversed() {
                 guard let item = try await interaction.store.message(id) else { continue }
                 guard item.instance.matchesBinding(caller) else { break }
@@ -307,7 +361,9 @@ actor OrbieQueryService {
         let latest = try await interaction.store.messages(agent.messageIDs, limit: 1)
         let result = try await interaction.store.latestAnswer(agent.messageIDs)
         var summaries = OrbieAgentCatalog.summaries(agents: [agent], messages: latest + [result].compactMap { $0 }.filter { item in !latest.contains { $0.id == item.id } }, instances: instances)
-        if let id = agent.agentID {
+        if agent.bot?.effectiveState == .disabled {
+            summaries[0].availability = "This Orbiter is disabled."
+        } else if let id = agent.agentID {
             summaries[0].availability = try await interaction.availability(id)
         }
         return summaries

@@ -822,11 +822,14 @@ final public class ViewerRelayClient {
              .markHandled,
              .splitTmuxPane,
              .selectTmuxPane,
+             .captureTmuxPane,
              .cancelOperation:
             targetBinding = workspaceInputState.binding(paneID: paneId)
         case .resizeTmuxPane,
              .selectTmuxWindow:
             targetBinding = workspaceInputState.windowBinding(target: paneId)
+        case let .selectTmuxSession(spec):
+            targetBinding = workspaceInputState.sessionBinding(name: spec.sessionName)
         case let .killTmuxWindow(spec):
             targetBinding = workspaceInputState.windowBinding(target: spec.windowId)
         case let .setWindowName(spec):
@@ -1153,6 +1156,10 @@ final public class ViewerRelayClient {
         case let .selectTmuxPane(spec):
             return (try? await sendCommand(spec, paneId: paneId, inputBinding: inputBinding).get()) != nil
         case let .selectTmuxWindow(spec):
+            return (try? await sendCommand(spec, paneId: paneId, inputBinding: inputBinding).get()) != nil
+        case let .selectTmuxSession(spec):
+            return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil
+        case let .captureTmuxPane(spec):
             return (try? await sendCommand(spec, paneId: paneId, inputBinding: inputBinding).get()) != nil
         case let .createTmuxWindow(spec):
             return (try? await sendCommand(spec, paneId: "", inputBinding: inputBinding).get()) != nil

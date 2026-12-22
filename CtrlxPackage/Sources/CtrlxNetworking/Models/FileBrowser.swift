@@ -24,6 +24,9 @@ public enum FileBrowserOperation: Codable, Sendable, Equatable {
     case list(path: String?, offset: Int, includeHidden: Bool)
     case info(path: String)
     case repositoryInfo(path: String, context: RepositoryFileContext)
+    /// Explicit directory-scoped repository file lookup for non-pane callers (e.g. CLI).
+    /// Separate from `.repositoryInfo` so Agent link validation never weakens.
+    case repositoryFile(path: String, projectDirectory: String)
     case read(path: String, offset: Int, revision: String)
     /// Explicit export, separate from bounded inline previews. Capability-gated on viewers.
     case download(path: String, offset: Int, revision: String)
@@ -168,8 +171,55 @@ public enum PaneTabGroup: String, Codable, Sendable {
 }
 
 public enum FileBrowserTabOperation: Codable, Sendable, Equatable {
-    case open(sessionName: String, new: Bool)
+    case open(sessionName: String, new: Bool, initialDirectory: String? = nil)
     case close(id: UUID)
+
+    private enum CodingKeys: String, CodingKey {
+        case open
+        case close
+    }
+
+    private enum OpenKeys: String, CodingKey {
+        case sessionName
+        case new
+        case initialDirectory
+    }
+
+    private enum CloseKeys: String, CodingKey {
+        case id
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.open) {
+            let nested = try container.nestedContainer(keyedBy: OpenKeys.self, forKey: .open)
+            let sessionName = try nested.decode(String.self, forKey: .sessionName)
+            let new = try nested.decode(Bool.self, forKey: .new)
+            let initialDirectory = try nested.decodeIfPresent(String.self, forKey: .initialDirectory)
+            self = .open(sessionName: sessionName, new: new, initialDirectory: initialDirectory)
+        } else if container.contains(.close) {
+            let nested = try container.nestedContainer(keyedBy: CloseKeys.self, forKey: .close)
+            self = try .close(id: nested.decode(UUID.self, forKey: .id))
+        } else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "Unknown FileBrowserTabOperation case")
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .open(sessionName, new, initialDirectory):
+            var nested = container.nestedContainer(keyedBy: OpenKeys.self, forKey: .open)
+            try nested.encode(sessionName, forKey: .sessionName)
+            try nested.encode(new, forKey: .new)
+            try nested.encodeIfPresent(initialDirectory, forKey: .initialDirectory)
+        case let .close(id):
+            var nested = container.nestedContainer(keyedBy: CloseKeys.self, forKey: .close)
+            try nested.encode(id, forKey: .id)
+        }
+    }
 }
 
 /// A live Host resource, never restored by rebinding a saved tmux pane ID.

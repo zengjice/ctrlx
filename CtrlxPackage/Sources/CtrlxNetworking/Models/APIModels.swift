@@ -84,6 +84,14 @@ public struct APIPaneInfo: Codable, Sendable {
     public let height: Int
     public let windowId: String
     public let hasAgentSession: Bool
+    public let pluginID: String?
+    public let agentState: String?
+    public let conversationID: String?
+    public let controlTarget: JSONValue?
+    public let yoloMode: Bool?
+    public let permissionMode: String?
+    public let hasOpenForm: Bool?
+    public let progress: JSONValue?
 
     public init(
         id: String,
@@ -94,7 +102,15 @@ public struct APIPaneInfo: Codable, Sendable {
         width: Int,
         height: Int,
         windowId: String,
-        hasAgentSession: Bool
+        hasAgentSession: Bool,
+        pluginID: String? = nil,
+        agentState: String? = nil,
+        conversationID: String? = nil,
+        controlTarget: JSONValue? = nil,
+        yoloMode: Bool? = nil,
+        permissionMode: String? = nil,
+        hasOpenForm: Bool? = nil,
+        progress: JSONValue? = nil
     ) {
         self.id = id
         self.index = index
@@ -105,10 +121,18 @@ public struct APIPaneInfo: Codable, Sendable {
         self.height = height
         self.windowId = windowId
         self.hasAgentSession = hasAgentSession
+        self.pluginID = pluginID
+        self.agentState = agentState
+        self.conversationID = conversationID
+        self.controlTarget = controlTarget
+        self.yoloMode = yoloMode
+        self.permissionMode = permissionMode
+        self.hasOpenForm = hasOpenForm
+        self.progress = progress
     }
 
     public func toJSONValue() -> [String: JSONValue] {
-        [
+        var result: [String: JSONValue] = [
             "id": .string(id),
             "index": .int(index),
             "is_active": .bool(isActive),
@@ -119,6 +143,31 @@ public struct APIPaneInfo: Codable, Sendable {
             "window_id": .string(windowId),
             "has_agent_session": .bool(hasAgentSession),
         ]
+        if let pluginID {
+            result["plugin_id"] = .string(pluginID)
+        }
+        if let agentState {
+            result["agent_state"] = .string(agentState)
+        }
+        if let conversationID {
+            result["conversation_id"] = .string(conversationID)
+        }
+        if let controlTarget {
+            result["control_target"] = controlTarget
+        }
+        if let yoloMode {
+            result["yolo_mode"] = .bool(yoloMode)
+        }
+        if let permissionMode {
+            result["permission_mode"] = .string(permissionMode)
+        }
+        if let hasOpenForm {
+            result["has_open_form"] = .bool(hasOpenForm)
+        }
+        if let progress {
+            result["progress"] = progress
+        }
+        return result
     }
 }
 

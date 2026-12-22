@@ -44,10 +44,10 @@ extension AgentWorkflowService {
             response.definition = try await save(definition, expectedRevision: expectedRevision)
         case let .deleteDefinition(id, expectedRevision):
             try await deleteDefinition(id: id, expectedRevision: expectedRevision)
-        case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings):
+        case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, notifyOnAgentCompletion, additionalAttachmentIDs):
             let run: AgentWorkflowRun
             do {
-                run = try await start(definitionID: definitionID, expectedRevision: expectedRevision, requestID: requestID, authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput, roleBindings: roleBindings)
+                run = try await start(definitionID: definitionID, expectedRevision: expectedRevision, requestID: requestID, authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput, roleBindings: roleBindings, notifyOnAgentCompletion: notifyOnAgentCompletion, additionalAttachmentIDs: additionalAttachmentIDs)
             } catch let rejection as AgentWorkflowStartRejection {
                 response.startRejection = rejection
                 break

@@ -42,11 +42,15 @@ struct NewWindowCommand: ParsableCommand {
         abstract: "Create window in current/specified session"
     )
 
-    @Option(name: .long, help: "Working directory for the new window (defaults to $HOME)")
-    var path: String?
+    @Option(name: .long, help: "Working directory for the new window (defaults to $HOME)") var path: String?
 
-    @Option(name: .long, help: "tmux window name (tab label). Defaults to auto-generated 'terminal N'.")
-    var name: String?
+    @Option(name: .long, help: "tmux window name (tab label). Defaults to auto-generated 'terminal N'.") var name: String?
+
+    @Option(name: .long, help: "Optional Agent plugin ID to launch in the new window") var plugin: String?
+
+    @Option(name: .long, help: "Optional Provider ID for the selected plugin") var provider: String?
+
+    @Option(name: .customLong("resource-session"), help: "Optional Resource Room UUID to bind the new window to") var resourceSession: String?
 
     @OptionGroup var options: GlobalOptions
 
@@ -57,9 +61,25 @@ struct NewWindowCommand: ParsableCommand {
         } else if let pane = options.pane ?? options.callingPaneId {
             params["pane_id"] = .string(pane)
         }
-        if let path { params["path"] = .string(path) }
-        if let name { params["name"] = .string(name) }
-        let response = try executeRequest(method: "window.create", params: params, options: options)
+        if let path {
+            params["path"] = .string(hostPathParameter(path, options: options))
+        }
+        if let name {
+            params["name"] = .string(name)
+        }
+        if let plugin {
+            params["plugin_id"] = .string(plugin)
+        }
+        if let provider {
+            params["provider_id"] = .string(provider)
+        }
+        if let resourceSession {
+            guard UUID(uuidString: resourceSession) != nil else {
+                throw ValidationError("--resource-session must be a UUID.")
+            }
+            params["resource_session_id"] = .string(resourceSession)
+        }
+        let response = try executeRequest(method: "window.create", params: params, options: options, timeoutSeconds: 60)
         if options.json {
             printResponse(response, json: true)
         } else if
@@ -76,8 +96,7 @@ struct SelectWindowCommand: ParsableCommand {
         abstract: "Switch to a window"
     )
 
-    @Argument(help: "Window ID (session:index)")
-    var id: String
+    @Argument(help: "Window ID (session:index)") var id: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -94,37 +113,61 @@ struct SelectWindowCommand: ParsableCommand {
 struct RenameWindowCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "rename-window",
-        abstract: "Rename a window's tab label",
+        abstract: "Rename a window's tab label (and optionally sync the active Agent conversation title)",
         discussion: """
-        Sets the tmux window name (the tab label). Always targets a specific
-        window — there is no `--session` or `--pane` form, since renaming a
-        single tab is the only operation that makes sense at this scope. To
-        change a session-wide title shown in the sidebar, use `ctrlx
-        set-title` instead.
+        Sets the tmux window name (the tab label). Pass --sync-agent to also
+        synchronize the verified active Agent conversation title via the Agent
+        Session Control Plane (native control first, bounded TUI fallback).
+        Tab renaming always succeeds independently of Agent sync; inspect
+        `agent_sync` in the output to see whether native sync applied.
         """
     )
 
-    @Argument(help: "Window ID (session:index)")
-    var id: String
+    @Argument(help: "Window ID (session:index or @window)") var id: String
 
-    @Argument(help: "New window name")
-    var name: String
+    @Argument(help: "New window name") var name: String
+
+    @Flag(name: .customLong("sync-agent"), help: "Also sync the active verified Agent conversation title") var syncAgent = false
+
+    @Option(name: .customLong("expected-conversation"), help: "Optional expected native conversation ID when using --sync-agent") var expectedConversation: String?
+
+    @Option(name: .customLong("expected-runtime"), help: "Optional expected Agent runtime ID when using --sync-agent") var expectedRuntime: String?
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        if !syncAgent, expectedConversation != nil || expectedRuntime != nil {
+            throw ValidationError("--expected-conversation and --expected-runtime require --sync-agent.")
+        }
+        var params: [String: JSONValue] = [
+            "window_id": .string(id),
+            "name": .string(name),
+        ]
+        if syncAgent {
+            params["sync_agent"] = .bool(true)
+        }
+        if let expectedConversation, !expectedConversation.isEmpty {
+            params["expected_conversation_id"] = .string(expectedConversation)
+        }
+        if let expectedRuntime, !expectedRuntime.isEmpty {
+            params["expected_runtime_id"] = .string(expectedRuntime)
+        }
         let response = try executeRequest(
             method: "window.set_name",
-            params: [
-                "window_id": .string(id),
-                "name": .string(name),
-            ],
-            options: options
+            params: params,
+            options: options,
+            timeoutSeconds: syncAgent ? 25 : nil
         )
         if options.json {
             printResponse(response, json: true)
         } else if response.ok {
             print("Renamed window \(id) to \(name).")
+            if
+                case let .object(sync) = response.result?["agent_sync"],
+                let outcome = sync["outcome"]?.stringValue {
+                let detail = sync["message"]?.stringValue.map { " (\($0))" } ?? ""
+                print("Agent title sync: \(outcome)\(detail)")
+            }
         }
     }
 }
@@ -135,8 +178,7 @@ struct CloseWindowCommand: ParsableCommand {
         abstract: "Close a window"
     )
 
-    @Argument(help: "Window ID (session:index)")
-    var id: String
+    @Argument(help: "Window ID (session:index)") var id: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -145,6 +187,59 @@ struct CloseWindowCommand: ParsableCommand {
             method: "window.close",
             params: ["window_id": .string(id)],
             options: options
+        )
+        printResponse(response, json: options.json)
+    }
+}
+
+struct MoveTabCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "move-tab",
+        abstract: "Move an Agent tab (window) to another existing room or a new room"
+    )
+
+    @Argument(help: "Window ID (session:index or @window)") var windowID: String
+    @Option(name: .customLong("to-room"), help: "Destination room name or UUID") var toRoom: String?
+    @Option(name: .customLong("new-room"), help: "Create a new destination room with this name") var newRoom: String?
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard (toRoom != nil) != (newRoom != nil) else {
+            throw ValidationError("Specify exactly one of --to-room or --new-room.")
+        }
+        var params: [String: JSONValue] = ["window_id": .string(windowID)]
+        if let toRoom {
+            params["to_room"] = .string(toRoom)
+        }
+        if let newRoom {
+            params["new_room"] = .string(newRoom)
+        }
+        let response = try executeRequest(method: "window.move_to_room", params: params, options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct ReorderWindowsCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "reorder-windows",
+        abstract: "Reorder tmux windows inside a room"
+    )
+
+    @Argument(help: "Ordered list of window IDs") var windowIDs: [String]
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard let sessionID = options.room, !sessionID.isEmpty else {
+            throw ValidationError("Specify --room <name>.")
+        }
+        guard !windowIDs.isEmpty else {
+            throw ValidationError("Provide at least one window ID.")
+        }
+        let response = try executeRequest(
+            method: "window.reorder",
+            params: ["session_id": .string(sessionID), "window_ids": .array(windowIDs.map(JSONValue.string))],
+            options: options,
+            timeoutSeconds: 30
         )
         printResponse(response, json: options.json)
     }

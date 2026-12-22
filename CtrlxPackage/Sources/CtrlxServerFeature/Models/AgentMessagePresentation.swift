@@ -75,7 +75,8 @@ enum AgentMessagePresentation {
             source: .init(message.instance),
             completionTurn: message.completionTurn,
             recovery: message.recovery,
-            delegationReports: reports
+            delegationReports: reports,
+            isVerifiedBotReply: message.verifiedBotReply != nil
         )
     }
 
@@ -106,7 +107,8 @@ enum AgentMessagePresentation {
             source: row.source,
             completionTurn: message.completionTurn ?? row.completionTurn,
             recovery: message.recovery,
-            delegationReports: reports
+            delegationReports: reports,
+            isVerifiedBotReply: message.verifiedBotReply != nil
         )
     }
 }

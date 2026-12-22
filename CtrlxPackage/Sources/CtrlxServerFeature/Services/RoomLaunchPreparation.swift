@@ -97,7 +97,8 @@ struct RoomLaunchPreparation: Sendable {
         requireAgentLaunch: Bool,
         core: (any PluginCore)?,
         worktree: ForkAgentSession.Worktree? = nil,
-        providerID: String? = nil
+        providerID: String? = nil,
+        overridingArguments: [String]? = nil
     ) async throws -> Self {
         let requireAgentLaunch = requireAgentLaunch || worktree != nil
         guard let path else {
@@ -112,7 +113,8 @@ struct RoomLaunchPreparation: Sendable {
         let launch = try await launchCommand(
             core: core,
             projectPath: directory,
-            providerID: providerID
+            providerID: providerID,
+            overridingArguments: overridingArguments
         )
         if requireAgentLaunch && launch == nil {
             throw LaunchError.autoRunDisabled(pluginID)
@@ -123,7 +125,8 @@ struct RoomLaunchPreparation: Sendable {
         let destinationLaunch = try await launchCommand(
             core: core,
             projectPath: destination,
-            providerID: providerID
+            providerID: providerID,
+            overridingArguments: overridingArguments
         )
         let prepared = Self(
             workingDirectory: destination,
@@ -136,10 +139,11 @@ struct RoomLaunchPreparation: Sendable {
         return prepared
     }
 
-    private static func launchCommand(
+    static func launchCommand(
         core: (any PluginCore)?,
         projectPath: String,
-        providerID: String?
+        providerID: String?,
+        overridingArguments: [String]? = nil
     ) async throws -> LaunchCommand? {
         guard let core else {
             guard providerID == nil else {
@@ -147,13 +151,27 @@ struct RoomLaunchPreparation: Sendable {
             }
             return nil
         }
+        let overrides = (overridingArguments?.isEmpty == false) ? overridingArguments : nil
         if let selecting = core as? any AgentProviderSelecting {
-            return try await selecting.commandForLaunch(projectPath: projectPath, providerID: providerID)
+            return try await selecting.commandForLaunch(
+                projectPath: projectPath,
+                providerID: providerID,
+                overridingArguments: overrides
+            )
         }
         guard providerID == nil else {
             throw AgentProviderError("Update this Host before choosing an Agent Provider.")
         }
-        return await core.commandForLaunch(projectPath: projectPath)
+        guard let base = await core.commandForLaunch(projectPath: projectPath) else {
+            return nil
+        }
+        guard let overrides else { return base }
+        return LaunchCommand(
+            command: base.command,
+            args: overrides,
+            env: base.env,
+            unsetEnvironment: base.unsetEnvironment
+        )
     }
 
     static func inspectWorktree(path: String) async throws -> AgentForkWorktree {

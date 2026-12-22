@@ -11,7 +11,28 @@ import Logging
 final public class MirrorWindowManager {
     /// Unified per-pane state keyed by pane ID.
     /// Contains tmux metadata, agent session, terminal title, and yolo mode.
-    public private(set) var paneStates: [String: PaneState] = [:]
+    public private(set) var paneStates: [String: PaneState] = [:] {
+        didSet {
+            guard !paneStateChangeListeners.isEmpty else { return }
+            let snapshot = paneStates
+            for listener in paneStateChangeListeners.values {
+                listener(snapshot)
+            }
+        }
+    }
+
+    @ObservationIgnored private var paneStateChangeListeners: [UUID: @MainActor ([String: PaneState]) -> Void] = [:]
+
+    func addPaneStateChangeListener(_ listener: @escaping @MainActor ([String: PaneState]) -> Void) -> UUID {
+        let id = UUID()
+        paneStateChangeListeners[id] = listener
+        return id
+    }
+
+    func removePaneStateChangeListener(_ id: UUID) {
+        paneStateChangeListeners.removeValue(forKey: id)
+    }
+
     private var workflowPresentation: [WorkspacePaneIdentity: AgentWorkflowPaneStatus] = [:]
     private var handoffPresentation: [WorkspacePaneIdentity: AgentHandoffPaneStatus] = [:]
 

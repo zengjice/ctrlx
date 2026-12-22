@@ -10,6 +10,7 @@ struct PingCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "ping")
         let response = try executeRequest(method: "system.ping", options: options, timeoutSeconds: 5)
         if options.json {
             printResponse(response, json: true)
@@ -29,11 +30,9 @@ struct WaitReadyCommand: ParsableCommand {
         """
     )
 
-    @Option(name: .long, help: "Maximum seconds to wait before giving up (default: 30)")
-    var timeout: Double = 30
+    @Option(name: .long, help: "Maximum seconds to wait before giving up (default: 30)") var timeout: Double = 30
 
-    @Option(name: .long, help: "Seconds between polls (default: 0.2)")
-    var interval = 0.2
+    @Option(name: .long, help: "Seconds between polls (default: 0.2)") var interval = 0.2
 
     @OptionGroup var options: GlobalOptions
 
@@ -44,6 +43,7 @@ struct WaitReadyCommand: ParsableCommand {
     }
 
     func run() throws {
+        try rejectRemoteHost(options, command: "wait-ready")
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
         let request = JSONRPCRequest(id: UUID().uuidString, method: "system.ping", params: [:])
         while ContinuousClock.now < deadline {
@@ -69,13 +69,11 @@ struct WaitReadyCommand: ParsableCommand {
                 Thread.sleep(forTimeInterval: min(interval, pauseSeconds))
             }
         }
-        // Write to stderr and exit non-zero so login-time scripts can fail fast.
-        // `CleanExit.message` would print to stdout and exit 0, breaking the
-        // contract documented for this command.
-        FileHandle.standardError.write(
-            Data("Error: timed out waiting for CtrlX after \(timeout)s\n".utf8)
+        try emitCLIError(
+            code: "timeout",
+            message: "timed out waiting for CtrlX after \(timeout)s",
+            json: options.json
         )
-        throw ExitCode.failure
     }
 }
 
@@ -112,10 +110,10 @@ struct IdentifyCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "identify")
         var params: [String: JSONValue] = [:]
-        // Pass TMUX_PANE if available for context detection
-        if let tmuxPane = ProcessInfo.processInfo.environment["TMUX_PANE"] {
-            params["pane_id"] = .string(tmuxPane)
+        if let paneId = options.pane ?? options.callingPaneId {
+            params["pane_id"] = .string(paneId)
         }
         let response = try executeRequest(method: "system.identify", params: params, options: options, timeoutSeconds: 5)
         printResponse(response, json: options.json)

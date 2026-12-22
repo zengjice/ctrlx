@@ -39,6 +39,12 @@
             self.system = system
         }
 
+        static let defaultProcessNames: Set = ["codex", "traex", "traecli", "claude", "agy", "opencode", "omp", "pi"]
+
+        /// Dynamic source of enabled agent executable names from `PluginRegistry`.
+        /// Falls back to `defaultProcessNames` when unset (e.g. unit fixtures).
+        var allowedAgentProcessNames: (@MainActor () -> Set<String>)?
+
         func start(root: URL, resolveRoute: @escaping @MainActor (Int32) async throws -> AgentPaneRoute) {
             @Dependency(ProcessRunner.self) var runner
             @Dependency(SimulatorResourceClient.self) var resources
@@ -196,7 +202,8 @@
             onTabsChanged?()
         }
 
-        private func callingAgent(peer: Int32) throws -> SimulatorOwner {
+        func callingAgent(peer: Int32) throws -> SimulatorOwner {
+            let allowedNames = allowedAgentProcessNames?() ?? Self.defaultProcessNames
             var pid = peer
             var seen = Set<Int32>()
             for _ in 0..<64 {
@@ -204,8 +211,9 @@
                 let process = try system.inspect(pid)
                 guard process.owner.uid == getuid() else { break }
                 let executable = URL(fileURLWithPath: process.executable)
-                if ["codex", "traex", "traecli", "claude", "agy", "opencode", "omp", "pi"].contains(executable.lastPathComponent) {
-                    if executable.lastPathComponent == "codex", let parent = try system.nativeTUIParent(process) {
+                let name = executable.lastPathComponent
+                if allowedNames.contains(name) {
+                    if name == "codex", let parent = try system.nativeTUIParent(process) {
                         return parent
                     }
                     return process.owner
@@ -213,9 +221,10 @@
                 // Claude's native installer resolves its launcher to claude/versions/<version>.
                 let directory = executable.deletingLastPathComponent()
                 if
+                    allowedNames.contains("claude"),
                     directory.lastPathComponent == "versions",
                     directory.deletingLastPathComponent().lastPathComponent == "claude",
-                    executable.lastPathComponent.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil {
+                    name.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil {
                     return process.owner
                 }
                 pid = process.parentPID

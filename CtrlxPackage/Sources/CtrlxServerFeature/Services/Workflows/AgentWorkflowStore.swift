@@ -199,9 +199,13 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     var attachments: [AgentWorkflowAttachment]?
     var bridgeEvidence: [AgentWorkflowBridgeEvidence]?
     var retainedRunIDs: [UUID]?
-    // Discovery uses the interaction catalog's instance IDs. Run instances
-    // use workflow IDs and may be rebound when an Agent resumes.
+    /// Discovery uses the interaction catalog's instance IDs. Run instances
+    /// use workflow IDs and may be rebound when an Agent resumes.
     var startSelections: [UUID: [UUID: AgentWorkflowInstance]]?
+    /// Exact caller-supplied attachment IDs merged onto a definition's preset input at start
+    /// time (when `initialInput == nil`), preserved so retries stay idempotent even after the
+    /// saved definition is edited or deleted while conflicting retries are still rejected (R69).
+    var startAppendedAttachmentIDs: [UUID: [UUID]]?
     var pendingReceipts: [UUID: AgentWorkflowPendingReceipt]?
     var earlyCompletions: [UUID: [AgentWorkflowContinuationCompletion]]?
     var notifications: [UUID: AgentWorkflowNotification]?
@@ -229,12 +233,17 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
 
     func existingStart(
         _ requestID: UUID, definitionID: UUID, revision: Int, initialInput: AgentWorkflowInput?,
-        roleBindings: [UUID: AgentWorkflowTarget]?, expectedInstances: [UUID: AgentWorkflowInstance]?
+        roleBindings: [UUID: AgentWorkflowTarget]?, expectedInstances: [UUID: AgentWorkflowInstance]?,
+        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
     ) throws -> AgentWorkflowRun? {
         guard let run = runs.first(where: { $0.id == requestID }) else { return nil }
+        let normalizedAdditional = AgentWorkflowStore.normalizedAttachmentIDs(additionalAttachmentIDs)
         guard
             run.definition.id == definitionID, run.definition.revision == revision,
-            initialInput == nil || initialInput == run.definition.initialInput,
+            initialInput == nil
+            ? startAppendedAttachmentIDs?[requestID] == normalizedAdditional
+            : normalizedAdditional == nil && initialInput == run.definition.initialInput,
+            notifyOnAgentCompletion == nil || run.definition.notifyOnAgentCompletion == notifyOnAgentCompletion,
             Self.sameStartSelection(startSelections?[requestID], expectedInstances),
             roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key]?.agentID == $0.value.agentID }) ?? true else {
             throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
@@ -1030,13 +1039,37 @@ actor AgentWorkflowStore {
         cleanUnreferencedAttachments(removed.attachmentIDs)
     }
 
+    static func normalizedAttachmentIDs(_ ids: [UUID]?) -> [UUID]? {
+        guard let ids, !ids.isEmpty else { return nil }
+        var result: [UUID] = []
+        for id in ids where !result.contains(id) {
+            result.append(id)
+        }
+        return result
+    }
+
+    static func applyingAdditionalAttachments(
+        _ additional: [UUID]?,
+        to definition: inout AgentWorkflowDefinition
+    ) {
+        guard let additional = normalizedAttachmentIDs(additional) else { return }
+        var merged = definition.initialInput.attachmentIDs
+        for id in additional where !merged.contains(id) {
+            merged.append(id)
+        }
+        definition.initialInput.attachmentIDs = merged
+    }
+
     @discardableResult
-    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false) throws -> AgentWorkflowRun {
+    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil) throws -> AgentWorkflowRun {
         var updated = try load()
+        let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
         if
             let existing = try updated.existingStart(
                 requestID, definitionID: definitionID, revision: expectedRevision,
-                initialInput: initialInput, roleBindings: roleBindings, expectedInstances: expectedInstances
+                initialInput: initialInput, roleBindings: roleBindings, expectedInstances: expectedInstances,
+                notifyOnAgentCompletion: notifyOnAgentCompletion,
+                additionalAttachmentIDs: normalizedAdditional
             ) {
             return existing
         }
@@ -1044,7 +1077,19 @@ actor AgentWorkflowStore {
             throw AgentWorkflowError("The workflow changed. Reload before starting.")
         }
         if let initialInput {
+            guard normalizedAdditional == nil else {
+                throw AgentWorkflowError("Pass either an explicit initial input or additional attachments, not both.")
+            }
             definition.initialInput = initialInput
+        } else if let normalizedAdditional {
+            Self.applyingAdditionalAttachments(normalizedAdditional, to: &definition)
+            if updated.startAppendedAttachmentIDs == nil {
+                updated.startAppendedAttachmentIDs = [:]
+            }
+            updated.startAppendedAttachmentIDs?[requestID] = normalizedAdditional
+        }
+        if let notifyOnAgentCompletion {
+            definition.notifyOnAgentCompletion = notifyOnAgentCompletion
         }
         definition = try definition.applyingRoleBindings(roleBindings)
         try AgentWorkflowWire.validate(definition)
@@ -1267,6 +1312,7 @@ actor AgentWorkflowStore {
         guard updated.runs[index].status.isTerminal else { throw AgentWorkflowError("End the workflow before deleting its history.") }
         let removed = updated.runs.remove(at: index)
         updated.startSelections?[id] = nil
+        updated.startAppendedAttachmentIDs?[id] = nil
         try commit(updated)
         cleanUnreferencedAttachments(removed.attachmentIDs)
     }

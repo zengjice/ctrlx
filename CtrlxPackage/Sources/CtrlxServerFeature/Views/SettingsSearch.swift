@@ -10,6 +10,7 @@ enum SettingsSection: String {
     case terminal
     case behavior
     case recovery
+    case cli
     case tmux
     case diagnostics
     case appAppearance
@@ -78,6 +79,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Launch at login", tab: .general, section: .behavior, keywords: "startup 登录 启动"),
         .init(title: "Open rooms window on launch", tab: .general, section: .behavior),
         .init(title: "Show status bar", tab: .general, section: .behavior),
+        .init(title: "Allow external CLI write commands", tab: .general, section: .cli, keywords: "cli socket operator script write automation 命令行 脚本 写入"),
         .init(title: "Auto-copy selected text", tab: .general, section: .behavior, keywords: "clipboard 复制"),
         .init(title: "Keep this Mac awake", tab: .general, section: .behavior, keywords: "prevent idle sleep 防休眠 休眠 睡眠"),
         .init(title: "Workspace Recovery", tab: .general, section: .recovery, keywords: "restore startup 恢复"),

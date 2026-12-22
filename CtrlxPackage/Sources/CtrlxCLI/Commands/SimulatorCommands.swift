@@ -67,6 +67,7 @@ struct SimulatorActionCommand: ParsableCommand {
     )
     @Argument var operation: String
     @Option var socket: String?
+    @Flag(name: .long, help: "Output as JSON (default)") var json = false
     @Option(help: "CtrlX device ID returned by open, distinct from the simulator UDID") var device: String?
     @Option(help: "Exact private simulator UUID from storage; open, erase or delete only. Erase/delete require an idle, shut-down device") var udid: String?
     @Flag(name: .customLong("new"), help: "Open an additional device instead of reusing this pane's default; open only") var newDevice = false

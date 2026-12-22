@@ -28,6 +28,7 @@ struct ContextReadCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
+        try rejectRemoteHost(options, command: "context read")
         guard options.pane == nil, options.room == nil, options.window == nil else {
             throw ValidationError("Handoff context authority comes from the calling Agent; target overrides are not supported.")
         }

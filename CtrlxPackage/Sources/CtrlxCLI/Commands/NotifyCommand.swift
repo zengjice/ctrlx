@@ -7,14 +7,11 @@ struct NotifyCommand: ParsableCommand {
         abstract: "Send a desktop notification"
     )
 
-    @Option(name: .long, help: "Notification title")
-    var title: String
+    @Option(name: .long, help: "Notification title") var title: String
 
-    @Option(name: .long, help: "Notification body")
-    var body: String
+    @Option(name: .long, help: "Notification body") var body: String
 
-    @Flag(name: .long, help: "Also push to paired iOS devices via the relay server")
-    var push = false
+    @Flag(name: .long, help: "Also push to paired iOS devices via the relay server") var push = false
 
     @OptionGroup var options: GlobalOptions
 
@@ -23,8 +20,8 @@ struct NotifyCommand: ParsableCommand {
             "title": .string(title),
             "body": .string(body),
         ]
-        if let tmuxPane = ProcessInfo.processInfo.environment["TMUX_PANE"] {
-            params["pane_id"] = .string(tmuxPane)
+        if let paneId = options.pane ?? options.callingPaneId {
+            params["pane_id"] = .string(paneId)
         }
         if push {
             params["push"] = .bool(true)

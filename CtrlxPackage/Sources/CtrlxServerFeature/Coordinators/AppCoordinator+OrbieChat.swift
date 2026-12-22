@@ -1058,7 +1058,8 @@ extension AppCoordinator {
                                 activity: row.activity, pending: saved.isPending, issue: saved.issue ?? row.issue,
                                 actions: row.actions, activityIDs: row.activityIDs, source: row.source,
                                 completionTurn: saved.completionTurn, recovery: saved.recovery,
-                                delegationReports: saved.delegationReports.isEmpty ? nil : saved.delegationReports.map { $0.displayText(waitingForUser: ctx.waitingForUser) }
+                                delegationReports: saved.delegationReports.isEmpty ? nil : saved.delegationReports.map { $0.displayText(waitingForUser: ctx.waitingForUser) },
+                                isVerifiedBotReply: saved.verifiedBotReply != nil
                             )
                         }
                         return AgentMessagePresentation.decorate(row, saved: saved, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
@@ -1072,7 +1073,8 @@ extension AppCoordinator {
                                 actions: item.actions.filter { $0.id != "stop" && $0.id != "attachments" },
                                 activityIDs: item.activityIDs, source: item.source,
                                 completionTurn: item.completionTurn, recovery: item.recovery,
-                                delegationReports: item.delegationReports
+                                delegationReports: item.delegationReports,
+                                isVerifiedBotReply: item.isVerifiedBotReply
                             )
                         }
                         return AgentMessagePresentation.make(pending, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter && roleIDs.contains(pending.id), waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
@@ -1185,7 +1187,8 @@ extension AppCoordinator {
                         activity: row.activity, pending: saved.isPending, issue: saved.issue ?? row.issue,
                         actions: row.actions, activityIDs: row.activityIDs, source: row.source,
                         completionTurn: saved.completionTurn, recovery: saved.recovery,
-                        delegationReports: saved.delegationReports.isEmpty ? nil : saved.delegationReports.map { $0.displayText(waitingForUser: ctx.waitingForUser) }
+                        delegationReports: saved.delegationReports.isEmpty ? nil : saved.delegationReports.map { $0.displayText(waitingForUser: ctx.waitingForUser) },
+                        isVerifiedBotReply: saved.verifiedBotReply != nil
                     )
                 }
                 return AgentMessagePresentation.decorate(row, saved: saved, agentTitles: ctx.titles, offersGiveToOrbie: isOrbiter, waitingForUser: ctx.waitingForUser, botPolicy: ctx.botPolicy)
@@ -1260,7 +1263,8 @@ extension AppCoordinator {
                         source: only.source,
                         completionTurn: only.completionTurn,
                         recovery: only.recovery,
-                        delegationReports: nil
+                        delegationReports: nil,
+                        isVerifiedBotReply: only.isVerifiedBotReply
                     )]
                     page.textReferences?.removeAll { $0.messageID == only.id }
                     current.snapshot = page
@@ -1307,7 +1311,8 @@ extension AppCoordinator {
                         answer: nil,
                         pending: message.pending,
                         issue: "This reply exceeds the encrypted preview limit. Open the Agent tab to read its full reply.",
-                        actions: message.actions.filter { $0.id != "copy" }
+                        actions: message.actions.filter { $0.id != "copy" },
+                        isVerifiedBotReply: message.isVerifiedBotReply
                     )]
                 } else {
                     throw AgentWorkflowError("This reply is too large for remote preview. Open its Agent tab.")
@@ -1446,7 +1451,8 @@ extension AppCoordinator {
                         source: presented.source,
                         completionTurn: presented.completionTurn,
                         recovery: presented.recovery,
-                        delegationReports: presented.delegationReports
+                        delegationReports: presented.delegationReports,
+                        isVerifiedBotReply: presented.isVerifiedBotReply
                     )
                 }
                 return presented

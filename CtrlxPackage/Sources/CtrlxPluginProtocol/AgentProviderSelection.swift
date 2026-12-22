@@ -9,6 +9,28 @@ public protocol AgentProviderSelecting: PluginCore {
     /// `providerID == nil` means the Host's configured default. Implementations
     /// throw when an explicit/default Provider is unknown or cannot be launched.
     func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand?
+
+    /// Builds a launch command with explicit CLI override arguments (`-- <args>`).
+    /// Implementations with provider routing flags preserve required provider config
+    /// while replacing default model/terminal launch options (R51).
+    func commandForLaunch(projectPath: String, providerID: String?, overridingArguments: [String]?) async throws -> LaunchCommand?
+}
+
+public extension AgentProviderSelecting {
+    func commandForLaunch(projectPath: String, providerID: String?, overridingArguments: [String]?) async throws -> LaunchCommand? {
+        guard let base = try await commandForLaunch(projectPath: projectPath, providerID: providerID) else {
+            return nil
+        }
+        guard let overridingArguments, !overridingArguments.isEmpty else {
+            return base
+        }
+        return LaunchCommand(
+            command: base.command,
+            args: overridingArguments,
+            env: base.env,
+            unsetEnvironment: base.unsetEnvironment
+        )
+    }
 }
 
 /// Optional Fork capability that can switch Provider while preserving the

@@ -1446,6 +1446,20 @@ final public class TmuxService {
         }
     }
 
+    /// Returns the most recently observed shell PIDs for the specified pane IDs,
+    /// used by `CLICallerAuthorizer` to reject privilege escalation from inside
+    /// managed Agent panes without spawning a blocking subprocess.
+    func cachedAgentPaneShellPIDs(for paneIDs: Set<String>) -> Set<Int32>? {
+        guard !paneIDs.isEmpty, let snapshot = cachedAgentProcessSnapshot else { return nil }
+        var result: Set<Int32> = []
+        for paneID in paneIDs {
+            if let pidString = snapshot.paneInfo[paneID]?.pid, let pid = Int32(pidString) {
+                result.insert(pid)
+            }
+        }
+        return result
+    }
+
     private func cacheLatestAgentProcessSnapshot(_ snapshot: AgentProcessSnapshot?) -> AgentProcessSnapshot? {
         guard let snapshot else { return nil }
         // A slow background scan must not replace a newer on-demand result.
@@ -4097,6 +4111,14 @@ final public class TmuxService {
         public let sessionName: String
         public let paneId: String
         public let serverID: String
+        public let created: Bool
+
+        public init(sessionName: String, paneId: String, serverID: String, created: Bool = true) {
+            self.sessionName = sessionName
+            self.paneId = paneId
+            self.serverID = serverID
+            self.created = created
+        }
     }
 
     /// Creates a new tmux session with the specified name and dimensions.
@@ -4126,7 +4148,8 @@ final public class TmuxService {
         creationID: UUID? = nil,
         sessionOptions: [String: String] = [:],
         expectedSourcePaneID: String? = nil,
-        expectedSourceIdentity: WorkspacePaneIdentity? = nil
+        expectedSourceIdentity: WorkspacePaneIdentity? = nil,
+        reuseIfExists: Bool = false
     ) async throws -> CreatedRoom {
         // Get existing session names
         let existingNames = await getExistingSessionNames()
@@ -4136,8 +4159,25 @@ final public class TmuxService {
                 throw TmuxError.commandFailed(message: "The room changed while opening the terminal. Refresh and try again.")
             }
         }
-        // Find a unique name
-        let sessionName = resourceSessionID == nil ? findUniqueSessionName(baseName: baseName, existingNames: existingNames) : baseName
+        let canonicalBase = Self.sanitizedSessionBaseName(baseName)
+        if reuseIfExists, resourceSessionID == nil, existingNames.contains(canonicalBase) {
+            let existing = try await captureWorkspacePane(target: Self.sessionTarget(canonicalBase))
+            return CreatedRoom(
+                sessionName: canonicalBase,
+                paneId: existing.info.paneId,
+                serverID: existing.identity.serverID,
+                created: false
+            )
+        }
+        // Find a unique name unless `reuseIfExists` requires atomic create-or-reuse
+        // on the canonical name without auto-suffixing (R08).
+        let sessionName: String = if resourceSessionID != nil {
+            baseName
+        } else if reuseIfExists {
+            canonicalBase
+        } else {
+            findUniqueSessionName(baseName: baseName, existingNames: existingNames)
+        }
 
         // Build command arguments
         // -d: detached, -x: width, -y: height, -c: working directory
@@ -4208,7 +4248,24 @@ final public class TmuxService {
             guard let hostID = UUID(uuidString: owner) else { throw TmuxError.commandFailed(message: "The Orbie Host identity is invalid.") }
             arguments = OrbieSessionOwnership.guarding(arguments, hostID: hostID, startServer: true)
         }
-        let created = try await runPaneCreation(arguments, guardedFork: creationID != nil && expectedSourcePaneID != nil)
+        let created: TmuxCreatedPane
+        do {
+            created = try await runPaneCreation(arguments, guardedFork: creationID != nil && expectedSourcePaneID != nil)
+        } catch {
+            if
+                reuseIfExists, resourceSessionID == nil,
+                error.localizedDescription.localizedCaseInsensitiveContains("duplicate session"),
+                await getExistingSessionNames().contains(sessionName) {
+                let existing = try await captureWorkspacePane(target: Self.sessionTarget(sessionName))
+                return CreatedRoom(
+                    sessionName: sessionName,
+                    paneId: existing.info.paneId,
+                    serverID: existing.identity.serverID,
+                    created: false
+                )
+            }
+            throw error
+        }
 
         // Apply server-wide options required for extended-key and truecolor
         // passthrough so Shift+Enter (and other modified keys) and 24-bit color
@@ -4453,12 +4510,18 @@ final public class TmuxService {
         return Set(names)
     }
 
-    /// Finds a unique session name by appending numbers if needed
-    private func findUniqueSessionName(baseName: String, existingNames: Set<String>) -> String {
-        // Sanitize base name: tmux session names can't contain colons or periods
-        let sanitized = baseName
+    /// Sanitizes a requested room name into tmux's valid session-name alphabet
+    /// (tmux disallows `:` and `.`). Shared across creation and `--if-missing`
+    /// lookups so duplicate checks always match the actual tmux session name (R08).
+    public nonisolated static func sanitizedSessionBaseName(_ baseName: String) -> String {
+        baseName
             .replacingOccurrences(of: ":", with: "-")
             .replacingOccurrences(of: ".", with: "-")
+    }
+
+    /// Finds a unique session name by appending numbers if needed
+    private func findUniqueSessionName(baseName: String, existingNames: Set<String>) -> String {
+        let sanitized = Self.sanitizedSessionBaseName(baseName)
 
         if !existingNames.contains(sanitized) {
             return sanitized

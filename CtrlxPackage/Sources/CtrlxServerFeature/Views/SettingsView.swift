@@ -235,6 +235,15 @@ struct GeneralSettingsView: View {
 
             .settingsAnchor(.recovery)
 
+            Section("CLI") {
+                Toggle("Allow external CLI write commands", isOn: $settings.operatorCLIEnabled)
+                    .accessibilityIdentifier("operator-cli-enabled-toggle")
+                Text("Allow non-Agent local shell scripts to run management write commands over the CtrlX socket. Read-only queries remain available when off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .settingsAnchor(.cli)
+
             AdvancedSettingsSection(drafts: drafts)
         }
         .formStyle(.grouped)

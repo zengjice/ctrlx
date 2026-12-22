@@ -9,7 +9,9 @@ import Foundation
 enum AgentBrowserTransport {
     struct Failure: Error, CustomStringConvertible {
         let description: String
-        init(_ description: String) { self.description = description }
+        init(_ description: String) {
+            self.description = description
+        }
     }
 
     static let stateDirectory: URL = {
@@ -23,8 +25,9 @@ enum AgentBrowserTransport {
 
     static func privatePath(_ path: String, type: mode_t) throws {
         var info = stat()
-        guard lstat(path, &info) == 0, info.st_uid == getuid(),
-              info.st_mode & S_IFMT == type, info.st_mode & 0o077 == 0 else {
+        guard
+            lstat(path, &info) == 0, info.st_uid == getuid(),
+            info.st_mode & S_IFMT == type, info.st_mode & 0o077 == 0 else {
             throw Failure("Browser control path is missing, not private, or a symlink: \(path)")
         }
     }
@@ -39,7 +42,9 @@ enum AgentBrowserTransport {
             guard lstat(socketPath, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFSOCK else {
                 throw Failure("Invalid managed engine socket.")
             }
-        } else { try privatePath(socketPath, type: S_IFSOCK) }
+        } else {
+            try privatePath(socketPath, type: S_IFSOCK)
+        }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Failure("Cannot create browser socket.") }
         defer { close(fd) }
@@ -72,7 +77,9 @@ enum AgentBrowserTransport {
             var offset = 0
             while offset < raw.count {
                 let count = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
-                if count < 0 && errno == EINTR { continue }
+                if count < 0 && errno == EINTR {
+                    continue
+                }
                 guard count > 0 else { throw Failure("Browser write failed; not retried.") }
                 offset += count
             }
@@ -81,7 +88,9 @@ enum AgentBrowserTransport {
         var buffer = [UInt8](repeating: 0, count: 16_384)
         while !response.contains(10) {
             let count = Darwin.read(fd, &buffer, buffer.count)
-            if count < 0 && errno == EINTR { continue }
+            if count < 0 && errno == EINTR {
+                continue
+            }
             guard count > 0 else { throw Failure("Browser response timed out or disconnected; action outcome unknown. Not retried.") }
             response.append(contentsOf: buffer.prefix(count))
             guard response.count <= 9 * 1_024 * 1_024 else { throw Failure("Browser response too large.") }
@@ -145,7 +154,7 @@ enum AgentBrowserTransport {
         try privatePath(lockPath, type: S_IFREG)
         let deadline = Date().addingTimeInterval(15)
         while flock(lock, LOCK_EX | LOCK_NB) != 0 {
-            guard (errno == EWOULDBLOCK || errno == EINTR), Date() < deadline else {
+            guard errno == EWOULDBLOCK || errno == EINTR, Date() < deadline else {
                 throw Failure("Browser identity is busy. No page action was sent; retry after the current registration finishes.")
             }
             Thread.sleep(forTimeInterval: 0.05)
@@ -155,11 +164,12 @@ enum AgentBrowserTransport {
         var context: [String: Any]
         if FileManager.default.fileExists(atPath: contextURL.path) {
             context = try readPrivateJSON(contextURL)
-            guard (context["pid"] as? NSNumber)?.int32Value == process.pid,
-                  (context["startSeconds"] as? NSNumber)?.uint64Value == process.startSeconds,
-                  (context["startMicros"] as? NSNumber)?.uint64Value == process.startMicros,
-                  let run = context["run"] as? String, UUID(uuidString: run) != nil,
-                  let secret = context["secret"] as? String, secret.count == 64 else {
+            guard
+                (context["pid"] as? NSNumber)?.int32Value == process.pid,
+                (context["startSeconds"] as? NSNumber)?.uint64Value == process.startSeconds,
+                (context["startMicros"] as? NSNumber)?.uint64Value == process.startMicros,
+                let run = context["run"] as? String, UUID(uuidString: run) != nil,
+                let secret = context["secret"] as? String, secret.count == 64 else {
                 throw Failure("Saved browser identity does not match the calling agent. Refusing to reuse it.")
             }
         } else {
@@ -244,9 +254,15 @@ enum AgentBrowserTransport {
         guard let socket = context["socket"] as? String else { throw Failure("Missing browser endpoint.") }
         // Identity cannot be overridden by a CLI command or target flag.
         var request = arguments
-        for key in ["run", "secret", "epoch"] { request[key] = context[key] }
+        for key in ["run", "secret", "epoch"] {
+            request[key] = context[key]
+        }
         return try self.request(request, socketPath: socket)
     }
+}
+
+enum AgentBrowserSocketContext {
+    @TaskLocal static var socketPath: String?
 }
 
 @DependencyClient
@@ -257,9 +273,14 @@ struct AgentBrowserHostClient: Sendable {
 extension AgentBrowserHostClient: DependencyKey {
     static let liveValue = Self(prepare: { state in
         let response = try SocketClient.send(
-            JSONRPCRequest(id: UUID().uuidString, method: "browser.start",
-                           params: ["state": .string(state.resolvingSymlinksInPath().path)]),
-            timeoutSeconds: 15, responseLimit: 4096)
+            JSONRPCRequest(
+                id: UUID().uuidString,
+                method: "browser.start",
+                params: ["state": .string(state.resolvingSymlinksInPath().path)]
+            ),
+            socketPath: AgentBrowserSocketContext.socketPath,
+            timeoutSeconds: 15, responseLimit: 4_096
+        )
         guard response.ok else {
             throw AgentBrowserTransport.Failure(response.error?.message ?? "Browser host could not start. No page action was sent.")
         }

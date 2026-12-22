@@ -291,13 +291,15 @@ actor AgentWorkflowService {
         try await store.deleteDefinition(id: id, expectedRevision: expectedRevision)
     }
 
-    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false) async throws -> AgentWorkflowRun {
+    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil) async throws -> AgentWorkflowRun {
         // A retry after a lost reply must return the original run even when the
         // Agent is now busy, the template changed, or a new scan is unavailable.
         if
             let existing = try await store.snapshot().existingStart(
                 requestID, definitionID: definitionID, revision: expectedRevision,
-                initialInput: initialInput, roleBindings: roleBindings, expectedInstances: expectedInstances
+                initialInput: initialInput, roleBindings: roleBindings, expectedInstances: expectedInstances,
+                notifyOnAgentCompletion: notifyOnAgentCompletion,
+                additionalAttachmentIDs: additionalAttachmentIDs
             ) {
             return existing
         }
@@ -313,13 +315,20 @@ actor AgentWorkflowService {
                 }
             }
         }
-        let attachments = try await store.definitionAttachments(id: definitionID, revision: expectedRevision, initialInput: initialInput)
+        let attachments = try await store.definitionAttachments(
+            id: definitionID,
+            revision: expectedRevision,
+            initialInput: initialInput,
+            additionalAttachmentIDs: additionalAttachmentIDs
+        )
         try await attachmentReader.validate(attachments)
         let run = try await store.start(
             definitionID: definitionID, expectedRevision: expectedRevision,
             requestID: requestID, now: now(), authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput,
             roleBindings: roleBindings,
-            expectedInstances: expectedInstances, retain: retain
+            expectedInstances: expectedInstances, retain: retain,
+            notifyOnAgentCompletion: notifyOnAgentCompletion,
+            additionalAttachmentIDs: additionalAttachmentIDs
         )
         await schedule(run.id)
         return run

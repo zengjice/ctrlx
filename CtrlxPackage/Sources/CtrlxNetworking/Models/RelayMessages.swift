@@ -143,6 +143,14 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsCtrlXAppUpdateCheck: Bool?
     /// Latest Host-owned update state. Absent on older Hosts.
     public let ctrlXAppUpdate: CtrlXAppUpdateState?
+    public let supportsRemotePaneCapture: Bool?
+    public let supportsRemoteSessionSelect: Bool?
+    public let supportsSessionCreateIfMissing: Bool?
+    public let supportsExtendedRemoteLaunch: Bool?
+    public let supportsRepositoryFileQuery: Bool?
+    public let supportsFileTabInitialDirectory: Bool?
+    public let supportsWorkflowStartAttachmentMerge: Bool?
+    public let supportsWorkflowStartNotify: Bool?
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -235,6 +243,14 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsCtrlXAppUpdate
         case supportsCtrlXAppUpdateCheck
         case ctrlXAppUpdate
+        case supportsRemotePaneCapture
+        case supportsRemoteSessionSelect
+        case supportsSessionCreateIfMissing
+        case supportsExtendedRemoteLaunch
+        case supportsRepositoryFileQuery
+        case supportsFileTabInitialDirectory
+        case supportsWorkflowStartAttachmentMerge
+        case supportsWorkflowStartNotify
     }
 
     public init(
@@ -311,7 +327,15 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsRoomNoteStatus: Bool? = nil,
         supportsRoomNoteDates: Bool? = nil,
         supportsRoomNoteSync: Bool? = nil,
-        supportsRoomNoteCatalog: Bool? = nil
+        supportsRoomNoteCatalog: Bool? = nil,
+        supportsRemotePaneCapture: Bool? = nil,
+        supportsRemoteSessionSelect: Bool? = nil,
+        supportsSessionCreateIfMissing: Bool? = nil,
+        supportsExtendedRemoteLaunch: Bool? = nil,
+        supportsRepositoryFileQuery: Bool? = nil,
+        supportsFileTabInitialDirectory: Bool? = nil,
+        supportsWorkflowStartAttachmentMerge: Bool? = nil,
+        supportsWorkflowStartNotify: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -388,6 +412,14 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsCtrlXAppUpdate = supportsCtrlXAppUpdate
         self.supportsCtrlXAppUpdateCheck = supportsCtrlXAppUpdateCheck
         self.ctrlXAppUpdate = ctrlXAppUpdate
+        self.supportsRemotePaneCapture = supportsRemotePaneCapture
+        self.supportsRemoteSessionSelect = supportsRemoteSessionSelect
+        self.supportsSessionCreateIfMissing = supportsSessionCreateIfMissing
+        self.supportsExtendedRemoteLaunch = supportsExtendedRemoteLaunch
+        self.supportsRepositoryFileQuery = supportsRepositoryFileQuery
+        self.supportsFileTabInitialDirectory = supportsFileTabInitialDirectory
+        self.supportsWorkflowStartAttachmentMerge = supportsWorkflowStartAttachmentMerge
+        self.supportsWorkflowStartNotify = supportsWorkflowStartNotify
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -469,7 +501,15 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsRoomNoteStatus: supportsRoomNoteStatus,
             supportsRoomNoteDates: supportsRoomNoteDates,
             supportsRoomNoteSync: supportsRoomNoteSync,
-            supportsRoomNoteCatalog: supportsRoomNoteCatalog
+            supportsRoomNoteCatalog: supportsRoomNoteCatalog,
+            supportsRemotePaneCapture: supportsRemotePaneCapture,
+            supportsRemoteSessionSelect: supportsRemoteSessionSelect,
+            supportsSessionCreateIfMissing: supportsSessionCreateIfMissing,
+            supportsExtendedRemoteLaunch: supportsExtendedRemoteLaunch,
+            supportsRepositoryFileQuery: supportsRepositoryFileQuery,
+            supportsFileTabInitialDirectory: supportsFileTabInitialDirectory,
+            supportsWorkflowStartAttachmentMerge: supportsWorkflowStartAttachmentMerge,
+            supportsWorkflowStartNotify: supportsWorkflowStartNotify
         )
     }
 }

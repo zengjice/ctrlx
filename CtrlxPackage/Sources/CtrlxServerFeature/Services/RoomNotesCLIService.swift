@@ -36,7 +36,7 @@ extension CLIFileReader: DependencyKey {
 
 @MainActor
 final class RoomNotesCLIService {
-    nonisolated static let methods = ["notes.rooms", "notes.list", "notes.get", "notes.create", "notes.update", "notes.setStatus", "notes.setReminderDate", "notes.delete"]
+    nonisolated static let methods = ["notes.rooms", "notes.list", "notes.get", "notes.create", "notes.update", "notes.patch", "notes.thumbnail", "notes.setStatus", "notes.setReminderDate", "notes.delete"]
     private let store: AgentNotesStore
     private let rooms: () -> [ResourceRoom]
     private let roomForPane: (String) -> UUID?
@@ -70,6 +70,8 @@ final class RoomNotesCLIService {
         case "notes.get": allowed = common.union(["id"])
         case "notes.create": allowed = common.union(content).union(["id"])
         case "notes.update": allowed = common.union(content).union(["id", "revision"])
+        case "notes.patch": allowed = common.union(["id", "revision", "patch_file", "patch"])
+        case "notes.thumbnail": allowed = common.union(["id", "image_id", "index"])
         case "notes.setStatus": allowed = common.union(["id", "revision", "status"])
         case "notes.setReminderDate": allowed = common.union(["id", "revision", "date"])
         default: allowed = common.union(["id", "revision"])
@@ -121,6 +123,18 @@ final class RoomNotesCLIService {
                 return ["room_id": .string(room.id.uuidString), "revision": .string(revision.uuidString), "note": .object(value)]
             }.value
         }
+        if request.method == "notes.thumbnail" {
+            guard let note else { throw RoomNotesWire.Failure("This note does not exist in the selected Room.") }
+            let targetImage = try Self.selectNoteImage(from: note, params: p)
+            let preview = await targetImage.makePreview() ?? targetImage
+            return [
+                "room_id": .string(room.id.uuidString),
+                "id": .string(id.uuidString),
+                "image_id": .string(targetImage.contentID),
+                "format": .string(preview.format.rawValue),
+                "data_base64": .string(preview.data.base64EncodedString()),
+            ]
+        }
         let expected = request.method == "notes.create" ? nil : try uuid(p, "revision")
         let operation: ManageRoomNotes.Operation
         switch request.method {
@@ -134,6 +148,20 @@ final class RoomNotesCLIService {
                 throw RoomNotesWire.Failure("This note contains images. Export it and use --content-file to preserve its ordered content.")
             }
             operation = .saveContent(id: id, content: content, expectedContent: request.method == "notes.create" ? nil : note?.content)
+        case "notes.patch":
+            guard let note else {
+                throw RoomNotesWire.Failure("This note was deleted. Refresh Notes before editing.")
+            }
+            let patch: RoomNoteContentPatch
+            if let patchFile = try string(p, "patch_file") {
+                let data = try await files.read(patchFile, 16 * 1_024 * 1_024)
+                patch = try await Task.detached { try JSONDecoder().decode(RoomNoteContentPatch.self, from: data) }.value
+            } else if let rawPatch = p["patch"] {
+                patch = try rawPatch.decode(RoomNoteContentPatch.self)
+            } else {
+                throw RoomNotesWire.Failure("Expected patch_file or patch JSON object.")
+            }
+            operation = .savePatch(id: id, patch: patch, expectedContentID: note.content.contentID)
         case "notes.setStatus":
             guard let name = try string(p, "status"), let status = RoomNoteStatus(rawValue: name) else { throw RoomNotesWire.Failure("Choose active, pendingAcceptance or done.") }
             operation = .setStatus(id: id, status: status)
@@ -176,7 +204,18 @@ final class RoomNotesCLIService {
     }
 
     private func loadContent(_ p: [String: JSONValue]) async throws -> RoomNoteContent {
-        let text = try string(p, "text"), textFile = try string(p, "text_file"), contentFile = try string(p, "content_file")
+        try await Self.loadContent(p, readFile: { path, limit in
+            try await self.files.read(path, limit)
+        })
+    }
+
+    static func loadContent(
+        _ p: [String: JSONValue],
+        readFile: (String, Int) async throws -> Data
+    ) async throws -> RoomNoteContent {
+        let text = try Self.stringParam(p, "text")
+        let textFile = try Self.stringParam(p, "text_file")
+        let contentFile = try Self.stringParam(p, "content_file")
         let images: [String]
         if let raw = p["images"] {
             guard case let .array(values) = raw, values.allSatisfy({ $0.stringValue != nil }), values.count <= 16 else { throw RoomNotesWire.Failure("Use at most 16 image paths.") }
@@ -188,7 +227,7 @@ final class RoomNotesCLIService {
             [text != nil, textFile != nil, contentFile != nil].filter({ $0 }).count <= 1,
             contentFile == nil || images.isEmpty else { throw RoomNotesWire.Failure("Choose one text source or --content-file.") }
         if let contentFile {
-            let data = try await files.read(contentFile, 16 * 1_024 * 1_024)
+            let data = try await readFile(contentFile, 16 * 1_024 * 1_024)
             return try await Task.detached {
                 let content = try JSONDecoder().decode(RoomNoteContent.self, from: data)
                 try content.validate()
@@ -201,14 +240,14 @@ final class RoomNotesCLIService {
         var value = text ?? ""
         guard value.utf8.count <= 64 * 1_024 else { throw RoomNotesWire.Failure("Use a text file for notes larger than 64 KiB.") }
         if let textFile {
-            let data = try await files.read(textFile, 16 * 1_024 * 1_024)
+            let data = try await readFile(textFile, 16 * 1_024 * 1_024)
             guard let decoded = String(data: data, encoding: .utf8) else { throw RoomNotesWire.Failure("The text file must be UTF-8.") }
             value = decoded
         }
         var blocks: [RoomNoteContent.Block] = value.isEmpty ? [] : [.text(value)]
         var minimumBytes = value.utf8.count
         for path in images {
-            let data = try await files.read(path, RoomNoteImage.maximumBytes)
+            let data = try await readFile(path, RoomNoteImage.maximumBytes)
             minimumBytes += (data.count + 2) / 3 * 4
             guard minimumBytes <= 16 * 1_024 * 1_024 else { throw RoomNotesWire.Failure("The note exceeds 16 MiB. Keep its images in separate notes.") }
             let image = try await Task.detached { try Self.image(data) }.value
@@ -219,6 +258,31 @@ final class RoomNotesCLIService {
         return content
     }
 
+    nonisolated static func selectNoteImage(from note: RoomNote, params p: [String: JSONValue]) throws -> RoomNoteImage {
+        let images = note.content.images
+        let hasImageID = p["image_id"] != nil && p["image_id"] != .null
+        let hasIndex = p["index"] != nil && p["index"] != .null
+        if hasImageID && hasIndex {
+            throw RoomNotesWire.Failure("Specify either image_id or index, not both.")
+        }
+        if hasImageID {
+            let raw = try stringParam(p, "image_id") ?? ""
+            let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard normalized.count == 64, normalized.allSatisfy(\.isHexDigit) else {
+                throw RoomNotesWire.Failure("image_id must be a 64-character hex contentID.")
+            }
+            guard let found = images.first(where: { $0.contentID == normalized }) else {
+                throw RoomNotesWire.Failure("Requested note image '\(normalized)' was not found.")
+            }
+            return found
+        }
+        let idx = try intParam(p, "index", default: 0)
+        guard idx >= 0, idx < images.count else {
+            throw RoomNotesWire.Failure("Image index \(idx) is out of bounds (note has \(images.count) image(s)).")
+        }
+        return images[idx]
+    }
+
     private nonisolated static func image(_ data: Data) throws -> RoomNoteImage {
         guard
             let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0,
@@ -226,16 +290,28 @@ final class RoomNotesCLIService {
         return RoomNoteImage(data: data, format: type as String == UTType.png.identifier ? .png : .jpeg)
     }
 
-    private nonisolated static func summary(_ note: RoomNote, now: Date) -> [String: JSONValue] {
+    nonisolated static func summary(_ note: RoomNote, now: Date) -> [String: JSONValue] {
         ["id": .string(note.id.uuidString), "text": .string(String(note.text.prefix(180))), "status": .string(note.status.rawValue), "image_count": .int(note.content.images.count), "reminder_date": note.reminderDate.map { .string($0.description) } ?? .null, "is_due": .bool(note.isReminderDue(at: now)), "created_at": .string(ISO8601DateFormatter().string(from: note.createdAt)), "updated_at": .string(ISO8601DateFormatter().string(from: note.updatedAt))]
     }
 
-    private nonisolated static func parseDate(_ raw: String) -> RoomNoteDate? {
+    nonisolated static func parseDate(_ raw: String) -> RoomNoteDate? {
         let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
         guard
             parts.map(\.count) == [4, 2, 2], parts.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } }),
             let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]) else { return nil }
         return RoomNoteDate(year: year, month: month, day: day)
+    }
+
+    private nonisolated static func stringParam(_ p: [String: JSONValue], _ key: String) throws -> String? {
+        guard let value = p[key] else { return nil }
+        guard case let .string(text) = value else { throw RoomNotesWire.Failure("Expected a string for \(key).") }
+        return text
+    }
+
+    private nonisolated static func intParam(_ p: [String: JSONValue], _ key: String, default fallback: Int) throws -> Int {
+        guard let value = p[key] else { return fallback }
+        guard case let .int(number) = value else { throw RoomNotesWire.Failure("Expected an integer for \(key).") }
+        return number
     }
 
     private func string(_ p: [String: JSONValue], _ key: String) throws -> String? {

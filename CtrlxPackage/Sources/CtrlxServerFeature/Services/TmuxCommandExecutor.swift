@@ -270,6 +270,8 @@ public actor TmuxCommandExecutor {
                  .openPaneSimulator,
                  .closeSimulator,
                  .stopTerminalStream,
+                 .selectTmuxSession,
+                 .captureTmuxPane,
                  .createTmuxSession,
                  .createTmuxWindow,
                  .prepareAgentFork,

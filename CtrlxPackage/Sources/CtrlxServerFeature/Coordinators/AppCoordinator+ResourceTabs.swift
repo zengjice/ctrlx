@@ -233,6 +233,7 @@ extension AppCoordinator {
              .list,
              .info,
              .repositoryInfo,
+             .repositoryFile,
              .read,
              .download,
              .search:

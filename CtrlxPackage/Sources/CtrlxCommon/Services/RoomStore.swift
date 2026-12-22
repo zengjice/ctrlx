@@ -115,6 +115,10 @@ final public class RoomStore {
     /// Hosts that have sent at least one full state update
     private var hostsWithReceivedState: Set<String> = []
 
+    /// Most recent full `SessionStateMessage` per paired Host, exposing Host
+    /// capability flags and resource catalogs to local CLI bridging.
+    public private(set) var latestSessionStateByHost: [String: SessionStateMessage] = [:]
+
     /// The agent's last-turn summary text, cached per pane so it outlives the
     /// transient `AgentState.doneWorking(summary:)` that carries it. Viewing a
     /// finished session flips its state to `.idle` (`markHandled`) and navigating
@@ -330,6 +334,7 @@ final public class RoomStore {
     /// Handle a full session state update from a host
     public func handleStateUpdate(_ state: SessionStateMessage) {
         let hostId = state.pairId
+        latestSessionStateByHost[hostId] = state
         sessionSnapshotIDsByHost[hostId] = UUID()
         resourceRoomsByHost[hostId] = state.independentResources?.rooms ?? []
         let catalog = ViewerWorkspaceCatalog(state: state)
@@ -500,6 +505,7 @@ final public class RoomStore {
 
     /// Clear all sessions and panes for a specific host
     public func clearRooms(for hostId: String) {
+        latestSessionStateByHost.removeValue(forKey: hostId)
         sessionSnapshotIDsByHost.removeValue(forKey: hostId)
         agentModelShortcutsByHost.removeValue(forKey: hostId)
         resourceRoomsByHost.removeValue(forKey: hostId)

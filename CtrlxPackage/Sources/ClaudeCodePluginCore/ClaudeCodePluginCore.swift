@@ -258,12 +258,25 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         settings.providerOptions
     }
 
-    public func commandForLaunch(projectPath _: String, providerID: String?) async throws -> LaunchCommand? {
+    public func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand? {
+        try await commandForLaunch(projectPath: projectPath, providerID: providerID, overridingArguments: nil)
+    }
+
+    public func commandForLaunch(
+        projectPath _: String,
+        providerID: String?,
+        overridingArguments: [String]?
+    ) async throws -> LaunchCommand? {
         guard settings.autoRun else { return nil }
         let provider = try await providerConfiguration(providerID ?? settings.defaultProviderID)
+        let args: [String] = if let overridingArguments, !overridingArguments.isEmpty {
+            provider.arguments + overridingArguments
+        } else {
+            provider.arguments + provider.modelPickerArguments
+        }
         return LaunchCommand(
             command: settings.commandPath,
-            args: provider.arguments + provider.modelPickerArguments,
+            args: args,
             env: provider.environment,
             unsetEnvironment: provider.unsetEnvironment
         )

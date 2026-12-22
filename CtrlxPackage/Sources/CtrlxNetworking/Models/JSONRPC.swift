@@ -49,25 +49,50 @@ public enum JSONValue: Codable, Sendable, Equatable {
 
     /// Convenience accessor for string values.
     public var stringValue: String? {
-        if case let .string(v) = self { return v }
+        if case let .string(v) = self {
+            return v
+        }
         return nil
     }
 
     /// Convenience accessor for bool values.
     public var boolValue: Bool? {
-        if case let .bool(v) = self { return v }
+        if case let .bool(v) = self {
+            return v
+        }
         return nil
     }
 
     /// Convenience accessor for int values.
     public var intValue: Int? {
-        if case let .int(v) = self { return v }
+        if case let .int(v) = self {
+            return v
+        }
+        return nil
+    }
+
+    /// Convenience accessor for double values (promotes integer values to Double).
+    public var doubleValue: Double? {
+        switch self {
+        case let .double(v): v
+        case let .int(v): Double(v)
+        default: nil
+        }
+    }
+
+    /// Convenience accessor for array values.
+    public var arrayValue: [JSONValue]? {
+        if case let .array(v) = self {
+            return v
+        }
         return nil
     }
 
     /// Convenience accessor for object values.
     public var objectValue: [String: JSONValue]? {
-        if case let .object(v) = self { return v }
+        if case let .object(v) = self {
+            return v
+        }
         return nil
     }
 
@@ -112,12 +137,14 @@ public struct JSONRPCError: Codable, Sendable {
 public struct JSONRPCResponse: Codable, Sendable {
     public let id: String
     public let ok: Bool
+    public let stream: Bool?
     public let result: [String: JSONValue]?
     public let error: JSONRPCError?
 
-    public init(id: String, result: [String: JSONValue]) {
+    public init(id: String, result: [String: JSONValue], stream: Bool? = nil) {
         self.id = id
         self.ok = true
+        self.stream = stream
         self.result = result
         self.error = nil
     }
@@ -125,6 +152,7 @@ public struct JSONRPCResponse: Codable, Sendable {
     public init(id: String, error: JSONRPCError) {
         self.id = id
         self.ok = false
+        self.stream = nil
         self.result = nil
         self.error = error
     }
@@ -152,5 +180,31 @@ public struct JSONRPCResponse: Codable, Sendable {
     /// Convenience for internal errors.
     public static func internalError(id: String, _ message: String) -> JSONRPCResponse {
         JSONRPCResponse(id: id, error: JSONRPCError(code: "internal_error", message: message))
+    }
+}
+
+/// One NDJSON event frame emitted after a streaming handshake response.
+public struct JSONRPCStreamEvent: Codable, Sendable, Equatable {
+    public let id: String
+    public let event: String
+    public let seq: UInt64?
+    public let ts: String?
+    public let data: [String: JSONValue]?
+    public let reason: String?
+
+    public init(
+        id: String,
+        event: String,
+        seq: UInt64? = nil,
+        ts: String? = nil,
+        data: [String: JSONValue]? = nil,
+        reason: String? = nil
+    ) {
+        self.id = id
+        self.event = event
+        self.seq = seq
+        self.ts = ts
+        self.data = data
+        self.reason = reason
     }
 }
