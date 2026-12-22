@@ -37,26 +37,37 @@ struct NewRoomCommand: ParsableCommand {
         aliases: ["new-session"]
     )
 
-    @Option(name: .long, help: "Room name")
-    var name: String?
+    @Option(name: .long, help: "Room name") var name: String?
 
-    @Option(name: .long, help: "Working directory for the new room (defaults to $HOME)")
-    var path: String?
+    @Option(name: .long, help: "Working directory for the new room (defaults to $HOME)") var path: String?
 
-    @Option(name: .long, help: "Custom title to display for the room in the sidebar")
-    var title: String?
+    @Option(name: .long, help: "Custom title to display for the room in the sidebar") var title: String?
 
     @Option(
         name: .long,
         help: "Sidebar color: red, orange, yellow, green, blue, purple, pink, gray"
-    )
-    var color: String?
+    ) var color: String?
 
     @Flag(
         name: .long,
         help: "If a room with --name already exists, return its info instead of creating a new one"
-    )
-    var ifMissing = false
+    ) var ifMissing = false
+
+    @Option(name: .long, help: "Optional Agent plugin ID to launch (e.g. codex, claude-code)") var plugin: String?
+
+    @Option(name: .long, help: "Optional Provider ID for the selected plugin") var provider: String?
+
+    @Option(name: .long, help: "Optional Git worktree name to create before launching") var worktree: String?
+
+    @Option(name: .customLong("expected-head"), help: "Expected Git HEAD commit SHA when using --worktree") var expectedHead: String?
+
+    @Flag(name: .customLong("allow-uncommitted"), help: "Allow dirty working tree when creating --worktree") var allowUncommitted = false
+
+    @Option(name: .long, help: "Sidebar emoji icon for the new room") var emoji: String?
+
+    @Flag(name: .long, help: "Pin the new room in the sidebar") var pinned = false
+
+    @Flag(name: .customLong("require-agent"), help: "Fail instead of opening a bare shell if the Agent cannot launch") var requireAgent = false
 
     @OptionGroup var options: GlobalOptions
 
@@ -64,12 +75,18 @@ struct NewRoomCommand: ParsableCommand {
         if ifMissing, name == nil {
             throw ValidationError("--if-missing requires --name to know what to look for")
         }
+        if worktree != nil, expectedHead?.isEmpty ?? true {
+            throw ValidationError("--worktree requires --expected-head <commit-sha>.")
+        }
+        if expectedHead != nil || allowUncommitted, worktree == nil {
+            throw ValidationError("--expected-head and --allow-uncommitted require --worktree.")
+        }
         var params: [String: JSONValue] = [:]
         if let name {
             params["name"] = .string(name)
         }
         if let path {
-            params["path"] = .string(path)
+            params["path"] = .string(hostPathParameter(path, options: options))
         }
         if let title {
             params["title"] = .string(title)
@@ -80,7 +97,29 @@ struct NewRoomCommand: ParsableCommand {
         if ifMissing {
             params["if_missing"] = .bool(true)
         }
-        let response = try executeRequest(method: "session.create", params: params, options: options)
+        if let plugin {
+            params["plugin_id"] = .string(plugin)
+        }
+        if let provider {
+            params["provider_id"] = .string(provider)
+        }
+        if let worktree, let expectedHead {
+            params["worktree"] = .object([
+                "name": .string(worktree),
+                "expected_head": .string(expectedHead),
+                "allow_uncommitted": .bool(allowUncommitted),
+            ])
+        }
+        if let emoji {
+            params["emoji"] = .string(emoji)
+        }
+        if pinned {
+            params["pinned"] = .bool(true)
+        }
+        if requireAgent {
+            params["require_agent"] = .bool(true)
+        }
+        let response = try executeRequest(method: "session.create", params: params, options: options, timeoutSeconds: 60)
         if options.json {
             printResponse(response, json: true)
         } else if
@@ -99,8 +138,7 @@ struct SelectRoomCommand: ParsableCommand {
         aliases: ["select-session"]
     )
 
-    @Argument(help: "Room ID")
-    var id: String
+    @Argument(help: "Room ID") var id: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -142,8 +180,7 @@ struct CloseRoomCommand: ParsableCommand {
         aliases: ["close-session"]
     )
 
-    @Argument(help: "Room ID")
-    var id: String
+    @Argument(help: "Room ID") var id: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -168,23 +205,26 @@ struct SetTitleCommand: ParsableCommand {
         string to clear the title.
 
         Targeting:
-          --room ROOM  the room to update
+          --room ROOM        the room to update
+          --pane PANE        resolve the room owning this pane
           (none)             defaults to the calling pane's room via $TMUX_PANE
 
         To rename the tab label of a single window, use `ctrlx rename-window`.
         """
     )
 
-    @Argument(help: "Title text. Pass an empty string (\"\") to clear.")
-    var title: String
+    @Argument(help: "Title text. Pass an empty string (\"\") to clear.") var title: String
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        guard options.window == nil else {
+            throw ValidationError("Titles apply at room scope; use --room or --pane (not --window).")
+        }
         var params: [String: JSONValue] = ["title": .string(title)]
         if let session = options.room {
             params["session_id"] = .string(session)
-        } else if let pane = options.callingPaneId {
+        } else if let pane = options.pane ?? options.callingPaneId {
             params["pane_id"] = .string(pane)
         }
         let response = try executeRequest(
@@ -230,13 +270,13 @@ struct SetColorCommand: ParsableCommand {
         Valid colors: red, orange, yellow, green, blue, purple, pink, gray.
 
         Targeting:
-          --room ROOM  the room to update
+          --room ROOM        the room to update
+          --pane PANE        resolve the room owning this pane
           (none)             defaults to the calling pane's room via $TMUX_PANE
         """
     )
 
-    @Argument(help: "Color name. Pass an empty string (\"\") or \"none\" to clear.")
-    var color: String
+    @Argument(help: "Color name. Pass an empty string (\"\") or \"none\" to clear.") var color: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -249,10 +289,13 @@ struct SetColorCommand: ParsableCommand {
         } else {
             normalized = color
         }
+        guard options.window == nil else {
+            throw ValidationError("Colors apply at room scope; use --room or --pane (not --window).")
+        }
         var params: [String: JSONValue] = ["color": .string(normalized)]
         if let session = options.room {
             params["session_id"] = .string(session)
-        } else if let pane = options.callingPaneId {
+        } else if let pane = options.pane ?? options.callingPaneId {
             params["pane_id"] = .string(pane)
         }
         let response = try executeRequest(
@@ -298,22 +341,25 @@ struct SetEmojiCommand: ParsableCommand {
         committing.
 
         Targeting:
-          --room ROOM  the room to update
+          --room ROOM        the room to update
+          --pane PANE        resolve the room owning this pane
           (none)             defaults to the calling pane's room via $TMUX_PANE
         """
     )
 
-    @Argument(help: "Emoji character or name (e.g. \"🚀\", \"rocket\"). Pass an empty string (\"\") or \"none\" to clear.")
-    var emoji: String
+    @Argument(help: "Emoji character or name (e.g. \"🚀\", \"rocket\"). Pass an empty string (\"\") or \"none\" to clear.") var emoji: String
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        guard options.window == nil else {
+            throw ValidationError("Emoji apply at room scope; use --room or --pane (not --window).")
+        }
         let resolved = try Self.resolveEmoji(from: emoji)
         var params: [String: JSONValue] = ["emoji": .string(resolved.value)]
         if let session = options.room {
             params["session_id"] = .string(session)
-        } else if let pane = options.callingPaneId {
+        } else if let pane = options.pane ?? options.callingPaneId {
             params["pane_id"] = .string(pane)
         }
         let response = try executeRequest(
@@ -411,11 +457,9 @@ struct FindEmojiCommand: ParsableCommand {
         """
     )
 
-    @Argument(help: "Search query (e.g. \"rocket\", \"smiling face\").")
-    var query: String
+    @Argument(help: "Search query (e.g. \"rocket\", \"smiling face\").") var query: String
 
-    @Flag(name: .long, help: "Output as JSON")
-    var json = false
+    @Flag(name: .long, help: "Output as JSON") var json = false
 
     func run() throws {
         let matches = EmojiNameLookup.search(query: query)
@@ -466,8 +510,7 @@ struct RoomStateCommand: ParsableCommand {
         aliases: ["session-state"]
     )
 
-    @Argument(help: "State to apply: working, idle, waiting, or clear")
-    var state: String
+    @Argument(help: "State to apply: working, idle, waiting, or clear") var state: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -535,8 +578,7 @@ struct SetPinnedCommand: ParsableCommand {
         """
     )
 
-    @Argument(help: "Pinned state: on/true/1 or off/false/0")
-    var state: String
+    @Argument(help: "Pinned state: on/true/1 or off/false/0") var state: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -558,10 +600,13 @@ struct SetPinnedCommand: ParsableCommand {
         default:
             throw ValidationError("Invalid state '\(state)'. Use 'on' or 'off'.")
         }
+        guard options.window == nil else {
+            throw ValidationError("Pinning applies at room scope; use --room or --pane (not --window).")
+        }
         var params: [String: JSONValue] = ["pinned": .bool(pinned)]
         if let session = options.room {
             params["session_id"] = .string(session)
-        } else if let pane = options.callingPaneId {
+        } else if let pane = options.pane ?? options.callingPaneId {
             params["pane_id"] = .string(pane)
         }
         let response = try executeRequest(
@@ -574,5 +619,244 @@ struct SetPinnedCommand: ParsableCommand {
         } else if response.ok {
             print(pinned ? "Pinned room." : "Unpinned room.")
         }
+    }
+}
+
+struct RenameRoomCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "rename-room",
+        abstract: "Rename a room (tmux session name)",
+        aliases: ["rename-session"]
+    )
+
+    @Argument(help: "Current room/session name") var id: String
+    @Argument(help: "New room/session name") var newName: String
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard !newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ValidationError("New room name cannot be empty.")
+        }
+        let response = try executeRequest(
+            method: "session.rename",
+            params: ["session_id": .string(id), "new_name": .string(newName)],
+            options: options,
+            timeoutSeconds: 30
+        )
+        if options.json {
+            printResponse(response, json: true)
+        } else if response.ok {
+            print("Renamed room \(id) to \(newName).")
+        }
+    }
+}
+
+struct SetEnvCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "set-env",
+        abstract: "Set or unset tmux session environment variables for a room"
+    )
+
+    @Argument(help: "KEY=VALUE to set, or KEY= / --unset KEY to remove") var assignments: [String] = []
+    @Option(name: .long, parsing: .singleValue, help: "Environment variable name to unset (repeatable)") var unset: [String] = []
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard let sessionID = options.room, !sessionID.isEmpty else {
+            throw ValidationError("Specify --room <name> to target a room's environment.")
+        }
+        var vars: [String: JSONValue] = [:]
+        for entry in assignments {
+            guard let eq = entry.firstIndex(of: "=") else {
+                throw ValidationError("Invalid assignment '\(entry)'. Expected KEY=VALUE.")
+            }
+            let key = String(entry[..<eq])
+            let value = String(entry[entry.index(after: eq)...])
+            guard !key.isEmpty else { throw ValidationError("Environment variable key cannot be empty.") }
+            vars[key] = .string(value)
+        }
+        for key in unset {
+            guard !key.isEmpty else { throw ValidationError("Environment variable key cannot be empty.") }
+            vars[key] = .null
+        }
+        guard !vars.isEmpty else {
+            throw ValidationError("Provide at least one KEY=VALUE assignment or --unset KEY.")
+        }
+        let response = try executeRequest(
+            method: "system.set_env",
+            params: ["session_id": .string(sessionID), "vars": .object(vars)],
+            options: options,
+            timeoutSeconds: 30
+        )
+        printResponse(response, json: options.json)
+    }
+}
+
+struct TabLayoutCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "tab-layout",
+        abstract: "Edit Room tab order or folder groups (move|move-to-end|group|ungroup|move-group, or --file <json>)"
+    )
+
+    @Argument(help: "Optional action: move, move-to-end, group, ungroup, or move-group") var action: String?
+    @Option(name: .long, help: "Local JSON file encoding EditRoomTabLayout") var file: String?
+    @Option(name: .long, parsing: .singleValue, help: "Tab identifier: window:<uuid>, file:<uuid>, browser:<uuid>, or <uuid> (repeatable)") var tab: [String] = []
+    @Option(name: .long, help: "Anchor tab for move / move-group (window|file|browser:<uuid>)") var before: String?
+    @Option(name: .long, help: "Anchor tab for move-to-end (window|file|browser:<uuid>)") var after: String?
+    @Option(name: .customLong("with"), parsing: .singleValue, help: "Target tab(s) to group with (repeatable)") var withTabs: [String] = []
+    @Option(name: .customLong("group-membership"), help: "keep or leave") var groupMembership: String?
+    @Option(name: .customLong("group-id"), help: "Optional group UUID for move-group") var groupID: String?
+    @OptionGroup var options: GlobalOptions
+
+    static func encodeRoomTabID(_ spec: String) throws -> JSONValue {
+        let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
+        let kind: String
+        let rawUUID: String
+        if parts.count == 2 {
+            kind = parts[0].lowercased()
+            rawUUID = parts[1]
+        } else {
+            kind = "window"
+            rawUUID = spec
+        }
+        guard ["window", "file", "browser"].contains(kind), let uuid = UUID(uuidString: rawUUID) else {
+            throw ValidationError("Invalid tab identifier '\(spec)'. Expected [window|file|browser:]<UUID>.")
+        }
+        return .object([kind: .object(["_0": .string(uuid.uuidString)])])
+    }
+
+    func buildRequestPayload() throws -> JSONValue {
+        if let file {
+            guard action == nil else {
+                throw ValidationError("Provide either --file or a positional action, not both.")
+            }
+            let data = try Data(contentsOf: URL(fileURLWithPath: localCLIPath(file)))
+            return try JSONDecoder().decode(JSONValue.self, from: data)
+        }
+        guard let action = action?.lowercased() else {
+            throw ValidationError("Provide an action (move, move-to-end, group, ungroup, move-group) or --file <json>.")
+        }
+        guard let roomRaw = options.room, let sessionUUID = UUID(uuidString: roomRaw) else {
+            throw ValidationError("Specify --room <room-UUID> for tab-layout \(action).")
+        }
+        if let groupMembership, !["keep", "leave"].contains(groupMembership.lowercased()) {
+            throw ValidationError("--group-membership must be 'keep' or 'leave'.")
+        }
+        let editJSON: JSONValue
+        switch action {
+        case "move":
+            guard let source = tab.first else { throw ValidationError("move requires --tab <tab-id>.") }
+            var fields: [String: JSONValue] = try ["_0": Self.encodeRoomTabID(source)]
+            if let before {
+                fields["before"] = try Self.encodeRoomTabID(before)
+            }
+            if let groupMembership {
+                fields["groupMembership"] = .string(groupMembership.lowercased())
+            }
+            editJSON = .object(["move": .object(fields)])
+        case "move-to-end":
+            guard let source = tab.first else { throw ValidationError("move-to-end requires --tab <tab-id>.") }
+            var fields: [String: JSONValue] = try ["_0": Self.encodeRoomTabID(source)]
+            if let after {
+                fields["after"] = try Self.encodeRoomTabID(after)
+            }
+            if let groupMembership {
+                fields["groupMembership"] = .string(groupMembership.lowercased())
+            }
+            editJSON = .object(["moveToEnd": .object(fields)])
+        case "group":
+            guard let source = tab.first, !withTabs.isEmpty else {
+                throw ValidationError("group requires --tab <tab-id> and at least one --with <tab-id>.")
+            }
+            editJSON = try .object([
+                "group": .object([
+                    "_0": Self.encodeRoomTabID(source),
+                    "with": .array(withTabs.map(Self.encodeRoomTabID)),
+                ]),
+            ])
+        case "ungroup":
+            guard let source = tab.first else { throw ValidationError("ungroup requires --tab <tab-id>.") }
+            editJSON = try .object(["ungroup": .object(["_0": Self.encodeRoomTabID(source)])])
+        case "move-group":
+            guard !tab.isEmpty else { throw ValidationError("move-group requires at least one --tab <tab-id>.") }
+            var fields: [String: JSONValue] = try ["_0": .array(tab.map(Self.encodeRoomTabID))]
+            if let before {
+                fields["before"] = try Self.encodeRoomTabID(before)
+            }
+            if let groupID {
+                guard let uuid = UUID(uuidString: groupID) else { throw ValidationError("--group-id must be a valid UUID.") }
+                fields["groupID"] = .string(uuid.uuidString)
+            }
+            editJSON = .object(["moveGroup": .object(fields)])
+        default:
+            throw ValidationError("Unknown tab-layout action '\(action)'. Use move, move-to-end, group, ungroup, or move-group.")
+        }
+        return .object([
+            "sessionID": .string(sessionUUID.uuidString),
+            "edit": editJSON,
+        ])
+    }
+
+    func run() throws {
+        let payload = try buildRequestPayload()
+        let response = try executeRequest(
+            method: "room.tab_layout",
+            params: ["request": payload],
+            options: options,
+            timeoutSeconds: 30
+        )
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkbenchCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "workbench",
+        abstract: "Configure or clear a room's shared split workbench layout (set-split | clear)"
+    )
+
+    @Argument(help: "Optional action: set-split or clear") var action: String?
+    @Option(name: .customLong("left"), help: "Left-side stable window ID") var leftWindowID: String?
+    @Option(name: .customLong("right"), parsing: .singleValue, help: "Right-side stable window ID (repeatable)") var rightWindowIDs: [String] = []
+    @Option(
+        name: [.customLong("ratio"), .customLong("split-ratio")],
+        help: "Split ratio between 0.1 and 0.9 (default 0.5)"
+    ) var splitRatio = 0.5
+    @Flag(name: .long, help: "Clear the shared split workbench layout") var clear = false
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        guard let sessionID = options.room, !sessionID.isEmpty else {
+            throw ValidationError("Specify --room <name>.")
+        }
+        let loweredAction = action?.lowercased()
+        if let loweredAction, loweredAction != "set-split" && loweredAction != "clear" {
+            throw ValidationError("Unknown workbench action '\(loweredAction)'. Use set-split or clear.")
+        }
+        let isClear = clear || loweredAction == "clear"
+        if isClear && loweredAction == "set-split" {
+            throw ValidationError("Cannot combine set-split with --clear.")
+        }
+        var params: [String: JSONValue] = ["session_id": .string(sessionID)]
+        if isClear {
+            params["clear"] = .bool(true)
+        } else {
+            guard let leftWindowID, !leftWindowID.isEmpty else {
+                throw ValidationError("Provide --left <window_id> or clear.")
+            }
+            guard (0.1...0.9).contains(splitRatio) else {
+                throw ValidationError("--split-ratio must be between 0.1 and 0.9.")
+            }
+            params["left_window_id"] = .string(leftWindowID)
+            params["right_window_ids"] = .array(rightWindowIDs.map(JSONValue.string))
+            params["split_ratio"] = .double(splitRatio)
+        }
+        return params
+    }
+
+    func run() throws {
+        let params = try parameters()
+        let response = try executeRequest(method: "room.workbench_layout", params: params, options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
     }
 }

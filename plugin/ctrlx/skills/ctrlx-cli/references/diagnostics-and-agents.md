@@ -85,3 +85,28 @@ dirty/untracked files are not copied. `--pin ITEM_ID` is repeatable for handoff
 preview items. `--return-to HANDOFF_UUID --target-agent PLUGIN_ID` continues a
 prepared return target and keeps its existing tab/configuration. These reuse
 Host-native verified Fork/Handoff; they do not type commands into terminals.
+
+## Agent Session Control Plane & Operator Authority
+
+```sh
+ctrlx agent inspect --pane %3 --json
+ctrlx agent model list --pane %3 --json
+ctrlx agent model set gpt-5.4 --effort high --expected-conversation CONV_ID --pane %3 --json
+ctrlx rename-window work:0 "Auth Refactor" --sync-agent --json
+ctrlx agent sync-title work:0 "Auth Refactor" --conversation CONV_ID --runtime RUNTIME_ID --json
+ctrlx agent form list --json
+ctrlx hosts reconnect PAIR_ID --json
+ctrlx dashboard --json
+```
+
+- `rename-window --sync-agent` always renames the tmux tab first and reports
+  Agent conversation sync separately under `agent_sync`; use `agent sync-title`
+  to retry syncing the Agent title without modifying the tmux window name.
+- `agent model set` requires `--expected-conversation` so stale scripts cannot
+  switch models after a `/new` or `/resume` session change.
+- Operator-only write commands (cross-pane `agent restart/recover/mark-handled/handoff retry`,
+  `agent yolo`, `agent trust-hooks`, `agent form respond`, operator `workflow`/`orbiter`
+  mutations, `files upload/save-markdown`, `resources authorize`, `hosts reconnect`,
+  and `--host <pairID>` writes) enforce kernel peer-ancestry authorization:
+  managed Agent processes receive `operator_only`, and Tier 3B high-risk actions
+  additionally require interactive confirmation on the Mac Host.

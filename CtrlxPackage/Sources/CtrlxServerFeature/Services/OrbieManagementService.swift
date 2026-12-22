@@ -158,6 +158,20 @@ final class OrbieManagementService {
     private func controlWorkflow(_ request: JSONRPCRequest, caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         guard let service = workflows() else { throw AgentWorkflowError("Workflows are unavailable.") }
         let p = request.params
+        if request.method == "orbie.workflows.backgroundResult" {
+            try OrbieAPIParameters.only(p, ["runID", "invocationID", "offset"])
+            let runID = try OrbieAPIParameters.uuid(p, "runID")
+            let invocationID = try OrbieAPIParameters.uuid(p, "invocationID")
+            let offset = p["offset"]?.intValue ?? 0
+            let response = try await service.handle(
+                .init(.backgroundResult(runID: runID, invocationID: invocationID, offset: offset)),
+                operatorName: "Orbie"
+            )
+            return try [
+                "backgroundResult": response.backgroundResult.map(OrbieAPIParameters.encode) ?? .null,
+                "text": response.text.map(OrbieAPIParameters.encode) ?? .null,
+            ]
+        }
         if request.method == "orbie.workflows.validate" || request.method == "orbie.workflows.save" {
             try OrbieAPIParameters.only(p, ["definition", "revision"])
             guard let value = p["definition"] else { throw AgentWorkflowError("Expected a workflow definition.") }

@@ -312,7 +312,7 @@ actor AgentChatHistory {
                 id: message.id, text: input, answer: answer, answerSegmentStarts: message.answerSegmentStarts,
                 activity: activity, pending: message.pending, issue: issue, actions: actions, activityIDs: ids,
                 source: message.source, completionTurn: message.completionTurn, recovery: message.recovery,
-                delegationReports: message.delegationReports
+                delegationReports: message.delegationReports, isVerifiedBotReply: message.isVerifiedBotReply
             )
         }
         return (result, references)

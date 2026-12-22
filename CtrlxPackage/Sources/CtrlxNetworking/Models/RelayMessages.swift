@@ -143,6 +143,14 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsCtrlXAppUpdateCheck: Bool?
     /// Latest Host-owned update state. Absent on older Hosts.
     public let ctrlXAppUpdate: CtrlXAppUpdateState?
+    public let supportsRemotePaneCapture: Bool?
+    public let supportsRemoteSessionSelect: Bool?
+    public let supportsSessionCreateIfMissing: Bool?
+    public let supportsExtendedRemoteLaunch: Bool?
+    public let supportsRepositoryFileQuery: Bool?
+    public let supportsFileTabInitialDirectory: Bool?
+    public let supportsWorkflowStartAttachmentMerge: Bool?
+    public let supportsWorkflowStartNotify: Bool?
     /// Client-local delivery annotation (never serialized on the wire): pane IDs
     /// that received an `AgentSessionStatusMessage` while a Viewer-initiated
     /// `.requestSessionState` was in flight, so this snapshot may predate that
@@ -240,6 +248,14 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsCtrlXAppUpdate
         case supportsCtrlXAppUpdateCheck
         case ctrlXAppUpdate
+        case supportsRemotePaneCapture
+        case supportsRemoteSessionSelect
+        case supportsSessionCreateIfMissing
+        case supportsExtendedRemoteLaunch
+        case supportsRepositoryFileQuery
+        case supportsFileTabInitialDirectory
+        case supportsWorkflowStartAttachmentMerge
+        case supportsWorkflowStartNotify
     }
 
     public init(
@@ -317,6 +333,14 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsRoomNoteDates: Bool? = nil,
         supportsRoomNoteSync: Bool? = nil,
         supportsRoomNoteCatalog: Bool? = nil,
+        supportsRemotePaneCapture: Bool? = nil,
+        supportsRemoteSessionSelect: Bool? = nil,
+        supportsSessionCreateIfMissing: Bool? = nil,
+        supportsExtendedRemoteLaunch: Bool? = nil,
+        supportsRepositoryFileQuery: Bool? = nil,
+        supportsFileTabInitialDirectory: Bool? = nil,
+        supportsWorkflowStartAttachmentMerge: Bool? = nil,
+        supportsWorkflowStartNotify: Bool? = nil,
         mayPredateRecentStatusPaneIDs: Set<String> = []
     ) {
         self.independentResources = independentResources
@@ -394,6 +418,14 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsCtrlXAppUpdate = supportsCtrlXAppUpdate
         self.supportsCtrlXAppUpdateCheck = supportsCtrlXAppUpdateCheck
         self.ctrlXAppUpdate = ctrlXAppUpdate
+        self.supportsRemotePaneCapture = supportsRemotePaneCapture
+        self.supportsRemoteSessionSelect = supportsRemoteSessionSelect
+        self.supportsSessionCreateIfMissing = supportsSessionCreateIfMissing
+        self.supportsExtendedRemoteLaunch = supportsExtendedRemoteLaunch
+        self.supportsRepositoryFileQuery = supportsRepositoryFileQuery
+        self.supportsFileTabInitialDirectory = supportsFileTabInitialDirectory
+        self.supportsWorkflowStartAttachmentMerge = supportsWorkflowStartAttachmentMerge
+        self.supportsWorkflowStartNotify = supportsWorkflowStartNotify
         self.mayPredateRecentStatusPaneIDs = mayPredateRecentStatusPaneIDs
     }
 
@@ -477,6 +509,14 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsRoomNoteDates: supportsRoomNoteDates,
             supportsRoomNoteSync: supportsRoomNoteSync,
             supportsRoomNoteCatalog: supportsRoomNoteCatalog,
+            supportsRemotePaneCapture: supportsRemotePaneCapture,
+            supportsRemoteSessionSelect: supportsRemoteSessionSelect,
+            supportsSessionCreateIfMissing: supportsSessionCreateIfMissing,
+            supportsExtendedRemoteLaunch: supportsExtendedRemoteLaunch,
+            supportsRepositoryFileQuery: supportsRepositoryFileQuery,
+            supportsFileTabInitialDirectory: supportsFileTabInitialDirectory,
+            supportsWorkflowStartAttachmentMerge: supportsWorkflowStartAttachmentMerge,
+            supportsWorkflowStartNotify: supportsWorkflowStartNotify,
             mayPredateRecentStatusPaneIDs: mayPredateRecentStatusPaneIDs
         )
     }

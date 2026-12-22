@@ -76,6 +76,7 @@
         }
 
         let hostFileTabs = HostFileTabService()
+        let roomCreationGate = RoomCreationGate()
         let resourceRooms = HostResourceRoomStore()
         let sessionTabLayouts = HostRoomTabLayouts()
         var workspaceRecovery: WorkspaceRecoveryController?
@@ -684,6 +685,16 @@
             }
             agentBrowser.resolveResourceIdentity = { [weak self] owner in await self?.resourceIdentity(for: owner) }
             agentSimulator.resolveResourceIdentity = agentBrowser.resolveResourceIdentity
+            agentSimulator.allowedAgentProcessNames = { [weak self] in
+                guard let registry = self?.pluginRegistry, !registry.registeredIDs.isEmpty else {
+                    return AgentSimulatorService.defaultProcessNames
+                }
+                var names = Set<String>()
+                for pluginNames in registry.enabledProcessNamesByPlugin.values {
+                    names.formUnion(pluginNames)
+                }
+                return names
+            }
             agentSimulator.start(root: CtrlxPaths(stateRootOverride: Self.parseCtrlxStateRoot()).stateRoot) { [tmuxService] pid in
                 @Dependency(SimulatorSystemClient.self) var system
                 return try await tmuxService.agentPaneRoute(processID: pid, ancestorPIDs: system.ancestors(of: pid))
@@ -2829,18 +2840,6 @@
 
         // MARK: - Private Setup Methods
 
-        /// Error type for API request handling.
-        enum APIError: Error, LocalizedError {
-            case notFound(String)
-            case invalidParams(String)
-            var errorDescription: String? {
-                switch self {
-                case let .notFound(msg),
-                     let .invalidParams(msg): msg
-                }
-            }
-        }
-
         /// Resolves the session a `set_title` / `set_color` request should
         /// target. Window/pane targeting is intentionally unsupported — the
         /// CLI flags only expose `--session`, and `paneId` (when present) is
@@ -2859,7 +2858,7 @@
                 return try await tmux.captureWorkspacePane(target: paneId)
             }
             let panes = await tmux.refreshPanes()
-            let attached = await tmux.attachedSessionNames
+            let attached = tmux.attachedSessionNames
             guard let pane = panes.first(where: { attached.contains($0.sessionName) }) ?? (allowUnattached ? panes.first : nil) else {
                 throw APIError.notFound("No resolvable session target for \(method)")
             }
@@ -2939,45 +2938,116 @@
                         }
                     }
                 },
-                onSessionCreate: { [tmux, winManager] name, path, title, color, ifMissing in
+                onSessionCreate: { [weak self, tmux, winManager] name, path, title, color, ifMissing in
+                    guard let self else { throw APIError.notFound("Host is shutting down.") }
                     let baseName = name ?? "main"
-                    // Honor `if_missing`: when the requested name already exists,
-                    // return its info with `created: false` so callers can skip
-                    // populating panes they didn't just create.
-                    if
-                        ifMissing, let requestedName = name,
-                        await tmux.sessionExists(named: requestedName) {
+                    let canonicalName = TmuxService.sanitizedSessionBaseName(baseName)
+                    let canonicalRequested = name.map(TmuxService.sanitizedSessionBaseName)
+                    return try await self.roomCreationGate.withLock(canonicalSessionName: canonicalName) {
+                        // Honor `if_missing` using the exact sanitized tmux name (R08, R63).
+                        if
+                            ifMissing, let canonical = canonicalRequested,
+                            await tmux.sessionExists(named: canonical) {
+                            let panes = await tmux.refreshPanes()
+                            let attached = await MainActor.run { tmux.attachedSessionNames }
+                            let windowCount = LocalTmuxWindow.groupPanes(panes)
+                                .filter { $0.sessionName == canonical }.count
+                            return LiveAPIRequestRouter.RoomCreateResult(
+                                info: APISessionInfo(
+                                    id: canonical,
+                                    name: canonical,
+                                    windowCount: max(windowCount, 1),
+                                    isAttached: attached.contains(canonical)
+                                ).toJSONValue(),
+                                created: false
+                            )
+                        }
+                        let workingDirectory = path ?? FileManager.default.homeDirectoryForCurrentUser.path
+                        let created = try await tmux.createSession(
+                            baseName: baseName,
+                            width: 200,
+                            height: 50,
+                            workingDirectory: workingDirectory,
+                            reuseIfExists: ifMissing
+                        )
+                        let sessionName = created.sessionName
+                        if !created.created {
+                            let panes = await tmux.refreshPanes()
+                            let attached = await MainActor.run { tmux.attachedSessionNames }
+                            let windowCount = LocalTmuxWindow.groupPanes(panes)
+                                .filter { $0.sessionName == sessionName }.count
+                            return LiveAPIRequestRouter.RoomCreateResult(
+                                info: APISessionInfo(
+                                    id: sessionName,
+                                    name: sessionName,
+                                    windowCount: max(windowCount, 1),
+                                    isAttached: attached.contains(sessionName)
+                                ).toJSONValue(),
+                                created: false
+                            )
+                        }
+                        let target = try await tmux.captureWorkspacePane(target: created.paneId, expectedServerID: created.serverID)
+                        if let title {
+                            try await winManager.setSessionDescription(title, for: sessionName, expectedWorkspacePane: target.identity)
+                        }
+                        if let color {
+                            try await winManager.setSessionColor(color, for: sessionName, expectedWorkspacePane: target.identity)
+                        }
+                        await MainActor.run { [weak self] in
+                            self?.recordRoomUserInteraction(paneID: created.paneId, sessionName: sessionName, sessionID: target.identity.sessionID)
+                        }
+                        return LiveAPIRequestRouter.RoomCreateResult(
+                            info: APISessionInfo(
+                                id: sessionName,
+                                name: sessionName,
+                                windowCount: 1,
+                                isAttached: false
+                            ).toJSONValue(),
+                            created: true
+                        )
+                    }
+                },
+                onSessionCreateExtended: { [weak self, tmux, winManager] params in
+                    guard let self else { throw APIError.notFound("Host is shutting down.") }
+                    let outcome = try await Self.createLocalSessionExtended(
+                        params: params,
+                        tmux: tmux,
+                        gate: self.roomCreationGate,
+                        coreForPlugin: { [weak self] pluginID in
+                            self?.pluginRegistry?.core(pluginID)
+                        }
+                    )
+                    let sessionName = outcome.sessionName
+                    if !outcome.created {
                         let panes = await tmux.refreshPanes()
                         let attached = await MainActor.run { tmux.attachedSessionNames }
                         let windowCount = LocalTmuxWindow.groupPanes(panes)
-                            .filter { $0.sessionName == requestedName }.count
+                            .filter { $0.sessionName == sessionName }.count
                         return LiveAPIRequestRouter.RoomCreateResult(
                             info: APISessionInfo(
-                                id: requestedName,
-                                name: requestedName,
+                                id: sessionName,
+                                name: sessionName,
                                 windowCount: max(windowCount, 1),
-                                isAttached: attached.contains(requestedName)
+                                isAttached: attached.contains(sessionName)
                             ).toJSONValue(),
                             created: false
                         )
                     }
-                    let workingDirectory = path ?? FileManager.default.homeDirectoryForCurrentUser.path
-                    let created = try await tmux.createSession(
-                        baseName: baseName,
-                        width: 200,
-                        height: 50,
-                        workingDirectory: workingDirectory
-                    )
-                    let sessionName = created.sessionName
-                    let target = try await tmux.captureWorkspacePane(target: created.paneId, expectedServerID: created.serverID)
-                    if let title {
+                    let target = try await tmux.captureWorkspacePane(target: outcome.paneId, expectedServerID: outcome.serverID)
+                    if let title = params["title"]?.stringValue {
                         try await winManager.setSessionDescription(title, for: sessionName, expectedWorkspacePane: target.identity)
                     }
-                    if let color {
+                    if let rawColor = params["color"]?.stringValue, !rawColor.isEmpty, let color = RoomColor.parse(rawColor) {
                         try await winManager.setSessionColor(color, for: sessionName, expectedWorkspacePane: target.identity)
                     }
+                    if let emoji = params["emoji"]?.stringValue, !emoji.isEmpty {
+                        try await winManager.setSessionEmoji(emoji, for: sessionName, expectedWorkspacePane: target.identity)
+                    }
+                    if let pinned = params["pinned"]?.boolValue {
+                        try await self.setCLISessionPinned(pinned, sessionId: sessionName, paneId: outcome.paneId)
+                    }
                     await MainActor.run { [weak self] in
-                        self?.recordRoomUserInteraction(paneID: created.paneId, sessionName: sessionName, sessionID: target.identity.sessionID)
+                        self?.recordRoomUserInteraction(paneID: outcome.paneId, sessionName: sessionName, sessionID: target.identity.sessionID)
                     }
                     return LiveAPIRequestRouter.RoomCreateResult(
                         info: APISessionInfo(
@@ -3155,6 +3225,91 @@
                         sessionId: newPane.sessionName
                     ).toJSONValue()
                 },
+                onWindowCreateExtended: { [weak self, tmux] params in
+                    guard let self else { throw APIError.notFound("Host is shutting down.") }
+                    let sessionId = params["session_id"]?.stringValue
+                    let paneId = params["pane_id"]?.stringValue
+                    let path = params["path"]?.stringValue
+                    let name = params["name"]?.stringValue
+                    let pluginID = params["plugin_id"]?.stringValue
+                    let providerID = params["provider_id"]?.stringValue
+                    let resourceSessionID = params["resource_session_id"]?.stringValue.flatMap(UUID.init(uuidString:))
+                    let specDraft = CreateTmuxWindow(
+                        sessionName: sessionId ?? "",
+                        workingDirectory: path,
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        resourceSessionID: resourceSessionID,
+                        windowName: name
+                    )
+                    let core: (any PluginCore)? = if let effectivePlugin = TmuxWindowCreation.effectiveLaunchPluginID(for: specDraft) {
+                        await self.pluginRegistry?.core(effectivePlugin)
+                    } else {
+                        nil
+                    }
+                    let targetSessionName: String
+                    let expectedWorkspacePane: WorkspacePaneIdentity?
+                    let expectedSessionID: UUID
+                    let expectedServerID: String?
+                    if let resourceSessionID {
+                        guard let requestedRoom = sessionId, !requestedRoom.isEmpty else {
+                            throw APIError.invalidParams("room is required when resource_session_id is provided.")
+                        }
+                        if let existing = try? await tmux.captureWorkspacePane(target: TmuxService.sessionTarget(requestedRoom)) {
+                            guard existing.identity.sessionID == resourceSessionID else {
+                                throw APIError.notFound("The room changed. Select it again.")
+                            }
+                            targetSessionName = existing.info.sessionName
+                            expectedWorkspacePane = existing.identity
+                            expectedSessionID = existing.identity.sessionID
+                            expectedServerID = existing.identity.serverID
+                        } else {
+                            let hasResourceRoom = await MainActor.run {
+                                tmux.resourceRooms.contains { $0.id == resourceSessionID && $0.name == requestedRoom }
+                            }
+                            guard hasResourceRoom else {
+                                throw APIError.notFound("Resource room '\(requestedRoom)' (\(resourceSessionID.uuidString)) not found.")
+                            }
+                            targetSessionName = requestedRoom
+                            expectedWorkspacePane = nil
+                            expectedSessionID = resourceSessionID
+                            expectedServerID = nil
+                        }
+                    } else {
+                        let target = try await Self.resolveSessionTarget(sessionId: sessionId, paneId: paneId, tmux: tmux, method: "window.create", allowUnattached: true)
+                        targetSessionName = target.info.sessionName
+                        expectedWorkspacePane = target.identity
+                        expectedSessionID = target.identity.sessionID
+                        expectedServerID = target.identity.serverID
+                    }
+                    let spec = CreateTmuxWindow(
+                        sessionName: targetSessionName,
+                        workingDirectory: path,
+                        pluginID: pluginID,
+                        providerID: providerID,
+                        resourceSessionID: resourceSessionID
+                    )
+                    let newPaneId = try await TmuxWindowCreation.create(
+                        spec,
+                        core: core,
+                        tmux: tmux,
+                        expectedWorkspacePane: expectedWorkspacePane,
+                        windowName: name
+                    )
+                    let created = try await tmux.captureWorkspacePane(target: newPaneId, expectedServerID: expectedServerID)
+                    guard created.identity.sessionID == expectedSessionID else {
+                        throw APIError.notFound("The new window changed before it could be returned")
+                    }
+                    let newPane = created.info
+                    return APIWindowInfo(
+                        id: newPane.windowId,
+                        index: newPane.windowIndex,
+                        name: newPane.windowName,
+                        paneCount: 1,
+                        isActive: true,
+                        sessionId: newPane.sessionName
+                    ).toJSONValue()
+                },
                 onWindowSelect: { [tmux] windowId in
                     let target = try await tmux.captureWorkspacePane(target: windowId)
                     try await tmux.selectWindow(windowId, expectedWorkspacePane: target.identity)
@@ -3166,7 +3321,66 @@
                     guard let self else { throw AgentWorkflowError("Host unavailable.") }
                     try await self.renameCLIWindow(windowId, name: name)
                 },
-                onPaneList: { [tmux, winManager] windowId, paneId in
+                onWindowSetNameControl: { [weak self, tmux] windowId, name, syncAgent, expectedConversation, expectedRuntime in
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else {
+                        throw APIError.invalidParams("name cannot be empty")
+                    }
+                    guard let self else {
+                        throw APIError.notFound("Host is shutting down.")
+                    }
+                    let target = try await tmux.captureWorkspacePane(target: windowId)
+                    var expectedAgentTarget: AgentSessionControlTarget?
+                    if syncAgent {
+                        await self.refreshAgentCommandIdentity()
+                        let live = await MainActor.run { self.windowManager.liveAgentControlTarget(forPane: target.info.paneId) }
+                        if let expectedConversation, !expectedConversation.isEmpty {
+                            let fallbackPlugin = await MainActor.run { self.windowManager.paneStates[target.info.paneId]?.agentSession?.pluginID }
+                            let pluginID = live?.pluginID ?? fallbackPlugin
+                            let runtimeID = (expectedRuntime?.isEmpty == false ? expectedRuntime : nil) ?? live?.runtimeID
+                            if let pluginID, let runtimeID {
+                                expectedAgentTarget = AgentSessionControlTarget(
+                                    workspacePane: target.identity,
+                                    pluginID: pluginID,
+                                    runtimeID: runtimeID,
+                                    conversationID: expectedConversation
+                                )
+                            }
+                        } else if let expectedRuntime, !expectedRuntime.isEmpty {
+                            if let live {
+                                expectedAgentTarget = AgentSessionControlTarget(
+                                    workspacePane: target.identity,
+                                    pluginID: live.pluginID,
+                                    runtimeID: expectedRuntime,
+                                    conversationID: live.conversationID
+                                )
+                            }
+                        } else {
+                            expectedAgentTarget = live
+                        }
+                    }
+                    let feedback = try await self.renameTerminalWindow(
+                        windowId,
+                        name: trimmed,
+                        expectedWorkspacePane: target.identity,
+                        expectedAgentTarget: expectedAgentTarget
+                    )
+                    var response: [String: JSONValue] = [
+                        "ok": .bool(true),
+                        "renamed": .bool(true),
+                    ]
+                    if let feedback {
+                        response["agent_sync"] = .object(AgentControlCLIService.encodeRenameFeedback(feedback))
+                    } else if syncAgent {
+                        response["agent_sync"] = .object([
+                            "outcome": .string(AgentSessionRenameFeedback.Outcome.notSent.rawValue),
+                            "message": .string("Tab renamed. No verified Agent conversation was found in this window."),
+                            "can_retry": .bool(false),
+                        ])
+                    }
+                    return response
+                },
+                onPaneList: { [weak self, tmux, winManager] windowId, paneId in
                     let panes = await tmux.refreshPanes()
                     return await MainActor.run {
                         let resolvedWindowId = windowId
@@ -3177,6 +3391,9 @@
                             panes
                         }
                         return filtered.map { pane in
+                            if let self {
+                                return self.makeAPIPaneInfo(pane: pane).toJSONValue()
+                            }
                             let hasSession = winManager.paneStates[pane.paneId]?.agentSession != nil
                             return APIPaneInfo(
                                 id: pane.paneId,
@@ -3240,6 +3457,50 @@
                     guard let newPane else {
                         throw APIError.notFound("New pane not found after split")
                     }
+                    return APIPaneInfo(
+                        id: newPane.paneId,
+                        index: newPane.paneIndex,
+                        isActive: newPane.isActive,
+                        command: newPane.command,
+                        cwd: newPane.currentPath,
+                        width: newPane.width,
+                        height: newPane.height,
+                        windowId: newPane.windowId,
+                        hasAgentSession: false
+                    ).toJSONValue()
+                },
+                onPaneSplitExtended: { [tmux, winManager] paneId, direction, path, shellCommand, sizeFraction in
+                    let horizontal = direction == "right" || direction == "horizontal"
+                    let target = try await Self.resolvePaneTarget(paneId, tmux: tmux)
+                    let workingDirectory = path ?? FileManager.default.homeDirectoryForCurrentUser.path
+                    let newPaneId = try await tmux.splitPane(
+                        target.info.paneId,
+                        horizontal: horizontal,
+                        sizeFraction: sizeFraction,
+                        workingDirectory: workingDirectory,
+                        shellCommand: shellCommand,
+                        expectedWorkspacePane: target.identity
+                    )
+                    var newPane: PaneInfo?
+                    for attempt in 0..<PaneSurfaceRetry.attempts {
+                        newPane = nil
+                        let panes = await tmux.refreshPanes()
+                        await MainActor.run { _ = winManager.updatePaneStates(from: tmux.panes) }
+                        if
+                            let found = panes.first(where: { $0.paneId == newPaneId }),
+                            found.tmuxServerID == target.identity.serverID,
+                            found.workspaceIdentity?.sessionID == target.identity.sessionID,
+                            found.workspaceIdentity?.windowID == target.identity.windowID {
+                            newPane = found
+                            if !found.currentPath.isEmpty {
+                                break
+                            }
+                        }
+                        if attempt < PaneSurfaceRetry.attempts - 1 {
+                            try await Task.sleep(for: PaneSurfaceRetry.delay)
+                        }
+                    }
+                    guard let newPane else { throw APIError.notFound("New pane not found after split") }
                     return APIPaneInfo(
                         id: newPane.paneId,
                         index: newPane.paneIndex,
@@ -3323,7 +3584,7 @@
                     _ = await tmux.refreshPanes()
                     try await editorManager.handleAPIEditRequest(paneId: target.info.paneId, filePath: filePath, expectedWorkspacePane: target.identity)
                 },
-                onIdentify: { [tmux, winManager] paneId in
+                onIdentify: { [weak self, tmux, winManager] paneId in
                     let panes = await tmux.refreshPanes()
                     return await MainActor.run { () -> [String: JSONValue]? in
                         guard
@@ -3331,8 +3592,22 @@
                             ?? panes.first(where: { $0.isActive && $0.isWindowActive })
                         else { return nil }
 
-                        let hasSession = winManager.paneStates[pane.paneId]?.agentSession != nil
                         let attached = tmux.attachedSessionNames
+                        let paneInfo: APIPaneInfo = if let self {
+                            self.makeAPIPaneInfo(pane: pane)
+                        } else {
+                            APIPaneInfo(
+                                id: pane.paneId,
+                                index: pane.paneIndex,
+                                isActive: pane.isActive,
+                                command: pane.command,
+                                cwd: pane.currentPath,
+                                width: pane.width,
+                                height: pane.height,
+                                windowId: pane.windowId,
+                                hasAgentSession: winManager.paneStates[pane.paneId]?.agentSession != nil
+                            )
+                        }
                         return APIIdentifyInfo(
                             session: APISessionInfo(
                                 id: pane.sessionName,
@@ -3349,17 +3624,7 @@
                                 isActive: pane.isWindowActive,
                                 sessionId: pane.sessionName
                             ),
-                            pane: APIPaneInfo(
-                                id: pane.paneId,
-                                index: pane.paneIndex,
-                                isActive: pane.isActive,
-                                command: pane.command,
-                                cwd: pane.currentPath,
-                                width: pane.width,
-                                height: pane.height,
-                                windowId: pane.windowId,
-                                hasAgentSession: hasSession
-                            )
+                            pane: paneInfo
                         ).toJSONValue()
                     }
                 },
@@ -3387,17 +3652,16 @@
                     // throwing selection API so a missing default Provider is
                     // reported instead of silently launching an unconfigured CLI.
                     let core = await self?.pluginRegistry?.core(pluginID)
-                    let launch: LaunchCommand?
-                    if let selecting = core as? any AgentProviderSelecting {
-                        launch = try await selecting.commandForLaunch(projectPath: url.path, providerID: nil)
-                    } else {
-                        launch = await core?.commandForLaunch(projectPath: url.path)
-                    }
+                    let launch = try await RoomLaunchPreparation.launchCommand(
+                        core: core,
+                        projectPath: url.path,
+                        providerID: nil,
+                        overridingArguments: args
+                    )
                     let commandPath = launch?.command ?? pluginID
-                    let launchArgs = args.isEmpty ? (launch?.args ?? []) : args
                     let command = LaunchCommand(
                         command: commandPath,
-                        args: launchArgs,
+                        args: launch?.args ?? args,
                         env: launch?.env ?? [:],
                         unsetEnvironment: launch?.unsetEnvironment ?? []
                     )
@@ -3416,6 +3680,94 @@
                     return APISessionInfo(
                         id: sessionName,
                         name: sessionName,
+                        windowCount: 1,
+                        isAttached: false
+                    ).toJSONValue()
+                },
+                onProjectStartExtended: { [tmux, weak self] params in
+                    guard let self else { throw APIError.notFound("Host is shutting down.") }
+                    guard let path = params["path"]?.stringValue, !path.isEmpty else {
+                        throw APIError.invalidParams("path is required.")
+                    }
+                    let pluginID = params["plugin_id"]?.stringValue ?? AgentLaunchDefaults.pluginID
+                    let providerID = params["provider_id"]?.stringValue
+                    let roomName = params["room"]?.stringValue
+                    let windowName = params["name"]?.stringValue
+                    let worktree = try Self.parseWorktreeParam(params["worktree"])
+                    let extraArgs: [String] = if case let .array(arr) = params["args"] {
+                        arr.compactMap(\.stringValue)
+                    } else {
+                        []
+                    }
+
+                    // Validate and capture an existing Room BEFORE creating any Git worktree
+                    // so a missing Room leaves zero orphaned branches or worktrees (R48).
+                    var existingRoomTarget: (info: PaneInfo, identity: WorkspacePaneIdentity)?
+                    if let roomName, !roomName.isEmpty {
+                        guard await tmux.sessionExists(named: roomName) else {
+                            throw APIError.notFound("Room '\(roomName)' not found.")
+                        }
+                        existingRoomTarget = try await tmux.captureWorkspacePane(target: TmuxService.sessionTarget(roomName))
+                    }
+
+                    let core = await self.pluginRegistry?.core(pluginID)
+                    let finalPrep = try await RoomLaunchPreparation.prepare(
+                        path: path,
+                        pluginID: pluginID,
+                        requireAgentLaunch: true,
+                        core: core,
+                        worktree: worktree,
+                        providerID: providerID,
+                        overridingArguments: extraArgs
+                    )
+                    let effectiveLaunch = finalPrep.launch
+                    let workingDir = finalPrep.workingDirectory ?? URL(fileURLWithPath: path).standardizedFileURL.path
+                    let resolvedWindowName = windowName ?? worktree?.name ?? effectiveLaunch?.command ?? pluginID
+                    if let roomName, !roomName.isEmpty, let target = existingRoomTarget {
+                        do {
+                            let agentLaunch = try await MainActor.run { try tmux.agentLaunch(finalPrep) }
+                            let newPaneId = try await tmux.newWindow(
+                                sessionName: roomName,
+                                workingDirectory: workingDir,
+                                windowName: resolvedWindowName,
+                                runCommand: agentLaunch?.command,
+                                launchPayload: agentLaunch?.payload,
+                                expectedWorkspacePane: target.identity
+                            )
+                            let created = try await tmux.captureWorkspacePane(target: newPaneId, expectedServerID: target.identity.serverID)
+                            let panes = await tmux.refreshPanes()
+                            let attached = await MainActor.run { tmux.attachedSessionNames }
+                            let windowCount = LocalTmuxWindow.groupPanes(panes).filter { $0.sessionName == roomName }.count
+                            return [
+                                "id": .string(roomName),
+                                "name": .string(roomName),
+                                "window_id": .string(created.info.windowId),
+                                "window_name": .string(created.info.windowName),
+                                "pane_id": .string(created.info.paneId),
+                                "window_count": .int(max(windowCount, 1)),
+                                "is_attached": .bool(attached.contains(roomName)),
+                            ]
+                        } catch {
+                            if finalPrep.createdWorktreeDirectory != nil {
+                                throw APIError.notFound(finalPrep.failureDescription(error))
+                            }
+                            throw error
+                        }
+                    }
+                    let agentLaunch = try await MainActor.run { try tmux.agentLaunch(finalPrep) }
+                    let baseName = URL(fileURLWithPath: workingDir).lastPathComponent
+                    let created = try await tmux.createSession(
+                        baseName: baseName,
+                        width: 200,
+                        height: 50,
+                        workingDirectory: workingDir,
+                        runCommand: agentLaunch?.command,
+                        launchPayload: agentLaunch?.payload,
+                        firstWindowName: resolvedWindowName
+                    )
+                    return APISessionInfo(
+                        id: created.sessionName,
+                        name: created.sessionName,
                         windowCount: 1,
                         isAttached: false
                     ).toJSONValue()
@@ -3645,6 +3997,10 @@
 
             // Set the router as the request handler on the socket server
             await apiSocketServer.setRequestHandler { [weak self, agentSimulator] request, peer in
+                if let targetHost = CLIRemoteHostBridge.remoteHostID(in: request) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await CLIRemoteHostBridge.handle(request, pairID: targetHost, peer: peer, coordinator: self)
+                }
                 #if DEBUG
                     if
                         request.method == "e2e.openPaneFiles",
@@ -3687,6 +4043,26 @@
                     catch { return .internalError(id: request.id, "Could not verify pending Agent events. Try again after Orbie refreshes.") }
                     return await service.handle(request, peer: peer)
                 }
+                if AgentControlCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await AgentControlCLIService.handle(request, peer: peer, coordinator: self)
+                }
+                if WorkflowOperatorCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await WorkflowOperatorCLIService.handle(request, peer: peer, coordinator: self)
+                }
+                if OrbiterCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await OrbiterCLIService.handle(request, peer: peer, coordinator: self)
+                }
+                if FilesCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await FilesCLIService.handle(request, peer: peer, coordinator: self)
+                }
+                if HostOpsCLIService.methods.contains(request.method) {
+                    guard let self else { return .internalError(id: request.id, "Host is shutting down.") }
+                    return await HostOpsCLIService.handle(request, peer: peer, coordinator: self)
+                }
                 if AgentCLIService.methods.contains(request.method) {
                     guard let service = await self?.agentCLI else { return .internalError(id: request.id, "Agent commands are starting.") }
                     return await service.handle(request, peer: peer)
@@ -3703,6 +4079,23 @@
                     return await self.handleHandoffContextRead(request, peer: peer)
                 }
                 return await router.handleRequest(request)
+            }
+
+            await apiSocketServer.setStreamRequestHandler { [weak self] request, peer, writer in
+                guard let self else {
+                    _ = await writer.sendHandshake(.internalError(id: request.id, "Host is shutting down."))
+                    await writer.finish(id: request.id, reason: "shutdown")
+                    return
+                }
+                if request.method == "files.upload.stream" {
+                    if let pairID = CLIRemoteHostBridge.remoteHostID(in: request) {
+                        await CLIRemoteHostBridge.handleStreamingUpload(request, pairID: pairID, peer: peer, writer: writer, coordinator: self)
+                    } else {
+                        await FilesCLIService.handleStreamingUpload(request, peer: peer, writer: writer, coordinator: self)
+                    }
+                    return
+                }
+                await APISubscriptionHub.handle(request, peer: peer, writer: writer, coordinator: self)
             }
 
             // Start the socket server (use separate path in E2E to avoid conflicts)
@@ -4267,32 +4660,28 @@
                 // Handle create session command
                 if case let .createTmuxSession(spec) = command.command {
                     do {
-                        let preparation = try await RoomLaunchPreparation.prepare(
-                            path: spec.workingDirectory,
-                            pluginID: spec.pluginID,
-                            requireAgentLaunch: spec.requireAgentLaunch,
-                            core: self?.pluginRegistry?.core(spec.pluginID),
-                            worktree: spec.worktree,
-                            providerID: spec.providerID
-                        )
-                        let response = await Self.handleCreateSession(
+                        guard let self else {
+                            return .failure(for: command.id, error: "Host unavailable.")
+                        }
+                        let response = try await Self.executeRemoteCreateSession(
                             command: command,
                             spec: spec,
-                            preparation: preparation,
-                            defaultCommand: self?.pluginRegistry?.manifest(spec.pluginID)?.processNames.first,
-                            modelShortcutDefaults: preparation.launch == nil ? nil : self?.newAgentModelShortcuts(pluginID: spec.pluginID, providerID: spec.providerID),
-                            modelPreferences: self?.agentModelPreferences,
-                            hostID: self?.workspaceRecovery?.hostID,
-                            tmuxService: tmux
+                            gate: self.roomCreationGate,
+                            tmuxService: tmux,
+                            core: self.pluginRegistry?.core(spec.pluginID),
+                            defaultCommand: self.pluginRegistry?.manifest(spec.pluginID)?.processNames.first,
+                            modelShortcutDefaults: { self.newAgentModelShortcuts(pluginID: spec.pluginID, providerID: spec.providerID) },
+                            modelPreferences: self.agentModelPreferences,
+                            hostID: self.workspaceRecovery?.hostID
                         )
                         if response.success {
                             if let paneId = response.paneId {
                                 let panes = await tmux.refreshPanes()
-                                self?.updateResourceRooms(panes)
+                                self.updateResourceRooms(panes)
                                 winManager.updatePaneStates(from: panes)
-                                self?.recordRoomUserInteraction(paneID: paneId)
+                                self.recordRoomUserInteraction(paneID: paneId)
                             }
-                            await self?.connectedViewerManager?.pushSessionStateToAll()
+                            await self.connectedViewerManager?.pushSessionStateToAll()
                         }
                         return response
                     } catch {
@@ -4530,6 +4919,62 @@
                     return response
                 }
 
+                // Handle select session / room (remote CLI select-room, R03)
+                if case let .selectTmuxSession(spec) = command.command {
+                    return await Self.handleSelectSession(
+                        command: command,
+                        spec: spec,
+                        tmuxService: tmux,
+                        windowManager: winManager,
+                        onSelected: { [weak self] sessionName, identity in
+                            self?.recordRoomUserInteraction(sessionName: sessionName, sessionID: identity.sessionID)
+                            self?.revealLocalRoom(sessionName, identity: identity)
+                        }
+                    )
+                }
+
+                // Handle bounded remote pane capture (remote CLI capture-pane, R03)
+                if case let .captureTmuxPane(spec) = command.command {
+                    do {
+                        let targetPane = command.paneId
+                        guard !targetPane.isEmpty else {
+                            return .failure(for: command.id, error: "Pane ID is required.")
+                        }
+                        if let expected = command.expectedWorkspacePane {
+                            let captured = try await tmux.captureWorkspacePane(target: targetPane)
+                            guard expected.isSamePane(as: captured.identity) else {
+                                return .failure(for: command.id, error: "The pane changed. Refresh and try again.")
+                            }
+                        }
+                        let rawText = try await tmux.capturePaneText(targetPane, scrollback: spec.scrollback)
+                        let limit = min(max(1_024, spec.maximumBytes ?? CaptureTmuxPane.defaultMaximumBytes), CaptureTmuxPane.defaultMaximumBytes)
+                        let utf8 = rawText.utf8
+                        let finalText: String
+                        let truncated: Bool
+                        if utf8.count > limit {
+                            // Keep the most recent tail without splitting UTF-8 scalars.
+                            var start = utf8.index(utf8.endIndex, offsetBy: -limit)
+                            while start < utf8.endIndex, String.Index(start, within: rawText) == nil {
+                                start = utf8.index(after: start)
+                            }
+                            finalText = String(rawText[start...])
+                            truncated = true
+                        } else {
+                            finalText = rawText
+                            truncated = false
+                        }
+                        return CommandResponseMessage(
+                            commandId: command.id,
+                            success: true,
+                            paneId: targetPane,
+                            capturedText: finalText,
+                            capturedTruncated: truncated
+                        )
+                    } catch {
+                        return .failure(for: command.id, error: error.localizedDescription)
+                    }
+                }
+
                 // Handle create window (new window in existing session)
                 if case let .prepareAgentFork(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
@@ -4565,11 +5010,12 @@
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
                 if case let .createTmuxWindow(spec) = command.command {
+                    let effectivePlugin = TmuxWindowCreation.effectiveLaunchPluginID(for: spec)
                     return await Self.handleCreateWindow(
                         command: command,
                         spec: spec,
-                        core: spec.pluginID.flatMap { self?.pluginRegistry?.core($0) },
-                        modelShortcutDefaults: spec.pluginID.flatMap { self?.newAgentModelShortcuts(pluginID: $0, providerID: spec.providerID) },
+                        core: effectivePlugin.flatMap { self?.pluginRegistry?.core($0) },
+                        modelShortcutDefaults: effectivePlugin.flatMap { self?.newAgentModelShortcuts(pluginID: $0, providerID: spec.providerID) },
                         modelPreferences: self?.agentModelPreferences,
                         tmuxService: tmux,
                         windowManager: winManager,
@@ -4758,7 +5204,15 @@
                     supportsRoomNoteStatus: true,
                     supportsRoomNoteDates: true,
                     supportsRoomNoteSync: true,
-                    supportsRoomNoteCatalog: true
+                    supportsRoomNoteCatalog: true,
+                    supportsRemotePaneCapture: true,
+                    supportsRemoteSessionSelect: true,
+                    supportsSessionCreateIfMissing: true,
+                    supportsExtendedRemoteLaunch: true,
+                    supportsRepositoryFileQuery: true,
+                    supportsFileTabInitialDirectory: true,
+                    supportsWorkflowStartAttachmentMerge: true,
+                    supportsWorkflowStartNotify: true
                 )
             }
 
@@ -4982,8 +5436,8 @@
             revealPane(.local(paneId: paneId))
         }
 
-        /// Remote notifications resolve panes within their originating Host.
-        private func revealRemotePane(hostId: String, paneId: String) {
+        /// Remote notifications and CLI remote `select-room` resolve panes within their originating Host.
+        func revealRemotePane(hostId: String, paneId: String) {
             let hostName = settings.getHostPairing(id: hostId)?.displayName ?? hostId
             revealPane(.remote(hostId: hostId, hostName: hostName, paneId: paneId))
         }
@@ -5148,7 +5602,192 @@
             }
         }
 
-        private static func handleCreateSession(
+        /// Serializes room creation per canonical tmux session name so concurrent
+        /// requests (including `--if-missing --worktree`) do not race to prepare
+        /// unused Git worktrees before tmux creates the session (R63).
+        @MainActor
+        final class RoomCreationGate {
+            private var active: Set<String> = []
+            private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+            func withLock<T>(
+                canonicalSessionName: String,
+                operation: () async throws -> T
+            ) async throws -> T {
+                while active.contains(canonicalSessionName) {
+                    await withCheckedContinuation { continuation in
+                        waiters[canonicalSessionName, default: []].append(continuation)
+                    }
+                }
+                active.insert(canonicalSessionName)
+                defer {
+                    active.remove(canonicalSessionName)
+                    if var queue = waiters[canonicalSessionName], !queue.isEmpty {
+                        let next = queue.removeFirst()
+                        if queue.isEmpty {
+                            waiters.removeValue(forKey: canonicalSessionName)
+                        } else {
+                            waiters[canonicalSessionName] = queue
+                        }
+                        next.resume()
+                    }
+                }
+                try Task.checkCancellation()
+                return try await operation()
+            }
+        }
+
+        struct RoomReuseWorktreeConflictError: LocalizedError {
+            let sessionName: String
+            let branchName: String?
+
+            var errorDescription: String? {
+                let branchInfo = branchName.map { " (branch '\($0)')" } ?? ""
+                return "Room '\(sessionName)' already exists and was not opened in the newly created Git worktree\(branchInfo)."
+            }
+        }
+
+        struct LocalRoomCreateOutcome: Sendable {
+            let sessionName: String
+            let paneId: String
+            let serverID: String
+            let created: Bool
+        }
+
+        static func createLocalSessionExtended(
+            params: [String: JSONValue],
+            tmux: TmuxService,
+            gate: RoomCreationGate,
+            coreForPlugin: @MainActor (String) async -> (any PluginCore)?
+        ) async throws -> LocalRoomCreateOutcome {
+            let requestedName = params["name"]?.stringValue
+            let baseName = requestedName ?? "main"
+            let ifMissing = params["if_missing"]?.boolValue == true
+            let canonicalName = TmuxService.sanitizedSessionBaseName(baseName)
+            let canonicalRequested = requestedName.map(TmuxService.sanitizedSessionBaseName)
+            return try await gate.withLock(canonicalSessionName: canonicalName) {
+                if ifMissing, let canonical = canonicalRequested, await tmux.sessionExists(named: canonical) {
+                    return LocalRoomCreateOutcome(sessionName: canonical, paneId: "", serverID: "", created: false)
+                }
+                let path = params["path"]?.stringValue
+                let explicitPluginID = params["plugin_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let providerID = params["provider_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let requireAgent = params["require_agent"]?.boolValue == true
+                let worktree = try Self.parseWorktreeParam(params["worktree"])
+                let hasLaunchIntent = (explicitPluginID?.isEmpty == false)
+                    || (providerID?.isEmpty == false)
+                    || requireAgent
+                    || worktree != nil
+                if hasLaunchIntent {
+                    let pluginID = (explicitPluginID?.isEmpty == false ? explicitPluginID! : AgentLaunchDefaults.pluginID)
+                    let core = await coreForPlugin(pluginID)
+                    let preparation = try await RoomLaunchPreparation.prepare(
+                        path: path ?? FileManager.default.homeDirectoryForCurrentUser.path,
+                        pluginID: pluginID,
+                        requireAgentLaunch: true,
+                        core: core,
+                        worktree: worktree,
+                        providerID: providerID?.isEmpty == false ? providerID : nil
+                    )
+                    do {
+                        let agentLaunch = try tmux.agentLaunch(preparation)
+                        let workingDirectory = preparation.workingDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
+                        let firstWindowName = worktree?.name ?? preparation.launch?.command ?? pluginID
+                        let created = try await tmux.createSession(
+                            baseName: baseName,
+                            width: 200,
+                            height: 50,
+                            workingDirectory: workingDirectory,
+                            runCommand: agentLaunch?.command,
+                            launchPayload: agentLaunch?.payload,
+                            firstWindowName: firstWindowName,
+                            reuseIfExists: ifMissing
+                        )
+                        if !created.created, preparation.createdWorktreeDirectory != nil {
+                            throw RoomReuseWorktreeConflictError(
+                                sessionName: created.sessionName,
+                                branchName: worktree?.name
+                            )
+                        }
+                        return LocalRoomCreateOutcome(
+                            sessionName: created.sessionName,
+                            paneId: created.paneId,
+                            serverID: created.serverID,
+                            created: created.created
+                        )
+                    } catch {
+                        if preparation.createdWorktreeDirectory != nil {
+                            throw AgentForkError(preparation.failureDescription(error))
+                        }
+                        throw error
+                    }
+                }
+                let workingDirectory = path ?? FileManager.default.homeDirectoryForCurrentUser.path
+                let created = try await tmux.createSession(
+                    baseName: baseName,
+                    width: 200,
+                    height: 50,
+                    workingDirectory: workingDirectory,
+                    reuseIfExists: ifMissing
+                )
+                return LocalRoomCreateOutcome(
+                    sessionName: created.sessionName,
+                    paneId: created.paneId,
+                    serverID: created.serverID,
+                    created: created.created
+                )
+            }
+        }
+
+        static func executeRemoteCreateSession(
+            command: CommandMessage,
+            spec: CreateTmuxSession,
+            gate: RoomCreationGate,
+            tmuxService: TmuxService,
+            core: (any PluginCore)?,
+            defaultCommand: String?,
+            modelShortcutDefaults: @MainActor () -> AgentModelShortcuts?,
+            modelPreferences: AgentModelPreferences?,
+            hostID: UUID?
+        ) async throws -> CommandResponseMessage {
+            let canonicalName = TmuxService.sanitizedSessionBaseName(spec.sessionName)
+            return try await gate.withLock(canonicalSessionName: canonicalName) {
+                if spec.ifMissing == true, await tmuxService.sessionExists(named: canonicalName) {
+                    let panes = await tmuxService.refreshPanes()
+                    let existingPane = panes.first { $0.sessionName == canonicalName }
+                    return CommandResponseMessage(
+                        commandId: command.id,
+                        success: true,
+                        paneId: existingPane?.paneId,
+                        sessionName: canonicalName,
+                        sessionCreated: false
+                    )
+                }
+                let requireLaunch = spec.requireAgentLaunch || spec.worktree != nil || (spec.providerID?.isEmpty == false)
+                let effectivePath = spec.workingDirectory ?? (requireLaunch ? FileManager.default.homeDirectoryForCurrentUser.path : nil)
+                let preparation = try await RoomLaunchPreparation.prepare(
+                    path: effectivePath,
+                    pluginID: spec.pluginID,
+                    requireAgentLaunch: requireLaunch,
+                    core: core,
+                    worktree: spec.worktree,
+                    providerID: spec.providerID,
+                    overridingArguments: spec.extraArgs
+                )
+                return await Self.handleCreateSession(
+                    command: command,
+                    spec: spec,
+                    preparation: preparation,
+                    defaultCommand: defaultCommand,
+                    modelShortcutDefaults: preparation.launch == nil ? nil : modelShortcutDefaults(),
+                    modelPreferences: modelPreferences,
+                    hostID: hostID,
+                    tmuxService: tmuxService
+                )
+            }
+        }
+
+        static func handleCreateSession(
             command: CommandMessage,
             spec: CreateTmuxSession,
             preparation: RoomLaunchPreparation,
@@ -5178,7 +5817,7 @@
                 // launch command so the tab matches what's running; when
                 // auto-run is off (`launch` is nil) fall back to the plugin's
                 // CLI binary name ("claude") rather than the dashed plugin id.
-                let firstWindowName = spec.worktree?.name ?? (spec.workingDirectory != nil
+                let firstWindowName = spec.windowName ?? spec.worktree?.name ?? (spec.workingDirectory != nil
                     ? (launch?.command ?? defaultCommand ?? spec.pluginID)
                     : "terminal 1")
                 let created = try await tmuxService.createSession(
@@ -5189,8 +5828,25 @@
                     runCommand: agentLaunch?.command,
                     extraEnvironment: extraEnvironment,
                     launchPayload: agentLaunch?.payload,
-                    firstWindowName: firstWindowName
+                    firstWindowName: firstWindowName,
+                    reuseIfExists: spec.ifMissing == true
                 )
+
+                guard created.created else {
+                    if preparation.createdWorktreeDirectory != nil {
+                        throw RoomReuseWorktreeConflictError(
+                            sessionName: created.sessionName,
+                            branchName: spec.worktree?.name
+                        )
+                    }
+                    return CommandResponseMessage(
+                        commandId: command.id,
+                        success: true,
+                        paneId: created.paneId,
+                        sessionName: created.sessionName,
+                        sessionCreated: false
+                    )
+                }
 
                 try? await Task.sleep(for: .milliseconds(500))
 
@@ -5208,11 +5864,43 @@
                     commandId: command.id,
                     success: true,
                     paneId: created.paneId,
+                    sessionName: created.sessionName,
+                    sessionCreated: true,
                     createdPaneScope: hostID.map { .init(hostID: $0, serverID: created.serverID) },
                     agentModelShortcuts: initialization
                 )
             } catch {
                 return .failure(for: command.id, error: preparation.failureDescription(error))
+            }
+        }
+
+        /// Executes `.selectTmuxSession` on the Host, verifying workspace identity,
+        /// updating tmux & pane state, and driving the Host UI selection so cross-Room
+        /// switches actually take effect (R03).
+        static func handleSelectSession(
+            command: CommandMessage,
+            spec: SelectTmuxSession,
+            tmuxService: TmuxService,
+            windowManager: MirrorWindowManager,
+            onSelected: @MainActor (String, WorkspacePaneIdentity) -> Void
+        ) async -> CommandResponseMessage {
+            do {
+                let target = try await tmuxService.captureWorkspacePane(target: TmuxService.sessionTarget(spec.sessionName))
+                if let expected = command.expectedWorkspacePane, !expected.isSameSession(as: target.identity) {
+                    return .failure(for: command.id, error: "The room changed. Refresh and try again.")
+                }
+                try await tmuxService.selectSession(spec.sessionName, expectedWorkspacePane: command.expectedWorkspacePane ?? target.identity)
+                let allPanes = await tmuxService.refreshPanes()
+                windowManager.updatePaneStates(from: allPanes)
+                await onSelected(spec.sessionName, target.identity)
+                return CommandResponseMessage(
+                    commandId: command.id,
+                    success: true,
+                    paneId: target.info.paneId,
+                    sessionName: spec.sessionName
+                )
+            } catch {
+                return .failure(for: command.id, error: error.localizedDescription)
             }
         }
 
@@ -5295,8 +5983,9 @@
                         try? await Task.sleep(for: PaneSurfaceRetry.delay)
                     }
                 }
+                let capturedCreated = try? await tmuxService.captureWorkspacePane(target: paneId)
                 var initialization: AgentModelShortcutInitialization?
-                if let modelShortcutDefaults, let captured = try? await tmuxService.captureWorkspacePane(target: paneId) {
+                if let modelShortcutDefaults, let captured = capturedCreated {
                     initialization = .init(pane: captured.identity, defaults: modelShortcutDefaults)
                 }
                 if let initialization {
@@ -5304,7 +5993,17 @@
                 }
                 windowManager.recordUserInteraction(paneID: paneId)
                 await connectionManager?.pushSessionStateToAll()
-                return CommandResponseMessage(commandId: command.id, success: true, paneId: paneId, agentModelShortcuts: initialization)
+                return CommandResponseMessage(
+                    commandId: command.id,
+                    success: true,
+                    paneId: paneId,
+                    sessionName: capturedCreated?.info.sessionName ?? spec.sessionName,
+                    windowId: capturedCreated?.info.windowId,
+                    tmuxWindowId: capturedCreated?.info.tmuxWindowId,
+                    windowName: capturedCreated?.info.windowName,
+                    windowIndex: capturedCreated?.info.windowIndex,
+                    agentModelShortcuts: initialization
+                )
             } catch {
                 return .failure(for: command.id, error: error.localizedDescription)
             }

@@ -665,6 +665,17 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
     /// Viewers only send it when the matching presentation advertised choices.
     public let providerID: String?
 
+    /// When true on a Host advertising `supportsSessionCreateIfMissing`, reuse
+    /// an existing session with the exact `sessionName` instead of creating a suffixed copy.
+    public let ifMissing: Bool?
+
+    /// Optional explicit name for the first window (requires `supportsExtendedRemoteLaunch`).
+    public let windowName: String?
+
+    /// Optional extra CLI arguments forwarded to the launched Agent command
+    /// (requires `supportsExtendedRemoteLaunch`).
+    public let extraArgs: [String]?
+
     public init(
         sessionName: String,
         width: Int,
@@ -674,7 +685,10 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
         pluginID: String = AgentLaunchDefaults.pluginID,
         requireAgentLaunch: Bool = false,
         worktree: ForkAgentSession.Worktree? = nil,
-        providerID: String? = nil
+        providerID: String? = nil,
+        ifMissing: Bool? = nil,
+        windowName: String? = nil,
+        extraArgs: [String]? = nil
     ) {
         self.sessionName = sessionName
         self.width = width
@@ -685,6 +699,9 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
         self.requireAgentLaunch = requireAgentLaunch
         self.worktree = worktree
         self.providerID = providerID
+        self.ifMissing = ifMissing
+        self.windowName = windowName
+        self.extraArgs = extraArgs
     }
 
     public var commandType: CommandType {
@@ -705,6 +722,9 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
         case requireAgentLaunch
         case worktree
         case providerID
+        case ifMissing
+        case windowName
+        case extraArgs
     }
 
     public init(from decoder: Decoder) throws {
@@ -718,6 +738,9 @@ public struct CreateTmuxSession: CommandSpec, Equatable {
         self.requireAgentLaunch = try container.decodeIfPresent(Bool.self, forKey: .requireAgentLaunch) ?? false
         self.worktree = try container.decodeIfPresent(ForkAgentSession.Worktree.self, forKey: .worktree)
         self.providerID = try container.decodeIfPresent(String.self, forKey: .providerID)
+        self.ifMissing = try container.decodeIfPresent(Bool.self, forKey: .ifMissing)
+        self.windowName = try container.decodeIfPresent(String.self, forKey: .windowName)
+        self.extraArgs = try container.decodeIfPresent([String].self, forKey: .extraArgs)
     }
 }
 
@@ -1148,27 +1171,84 @@ public struct CreateTmuxWindow: CommandSpec, Equatable {
     /// Optional Provider selected on the Host. `nil` uses the Host default.
     public let providerID: String?
     public let resourceSessionID: UUID?
+    /// Optional explicit tmux window name (requires `supportsExtendedRemoteLaunch`).
+    public let windowName: String?
+    /// Optional Git worktree to prepare on the Host before launching (requires `supportsExtendedRemoteLaunch`).
+    public let worktree: ForkAgentSession.Worktree?
+    /// Optional extra CLI arguments forwarded to the launched Agent (requires `supportsExtendedRemoteLaunch`).
+    public let extraArgs: [String]?
 
     public init(
         sessionName: String,
         workingDirectory: String? = nil,
         pluginID: String? = nil,
         providerID: String? = nil,
-        resourceSessionID: UUID? = nil
+        resourceSessionID: UUID? = nil,
+        windowName: String? = nil,
+        worktree: ForkAgentSession.Worktree? = nil,
+        extraArgs: [String]? = nil
     ) {
         self.sessionName = sessionName
         self.workingDirectory = workingDirectory
         self.pluginID = pluginID
         self.providerID = providerID
         self.resourceSessionID = resourceSessionID
+        self.windowName = windowName
+        self.worktree = worktree
+        self.extraArgs = extraArgs
     }
 
     public func inResourceSession(_ id: UUID?) -> Self {
-        .init(sessionName: sessionName, workingDirectory: workingDirectory, pluginID: pluginID, providerID: providerID, resourceSessionID: id)
+        .init(
+            sessionName: sessionName,
+            workingDirectory: workingDirectory,
+            pluginID: pluginID,
+            providerID: providerID,
+            resourceSessionID: id,
+            windowName: windowName,
+            worktree: worktree,
+            extraArgs: extraArgs
+        )
     }
 
     public var commandType: CommandType {
         .createTmuxWindow(self)
+    }
+}
+
+/// Capture plain text from a remote pane (bounded to Relay payload limits).
+/// Requires `supportsRemotePaneCapture`.
+public struct CaptureTmuxPane: CommandSpec, Equatable {
+    public typealias Response = CommandResponseMessage
+
+    public static let defaultMaximumBytes = 192 * 1_024
+
+    public let scrollback: Bool
+    public let maximumBytes: Int?
+
+    public init(scrollback: Bool = false, maximumBytes: Int? = nil) {
+        self.scrollback = scrollback
+        self.maximumBytes = maximumBytes
+    }
+
+    public var commandType: CommandType {
+        .captureTmuxPane(self)
+    }
+}
+
+/// Switch active tmux session and Host sidebar selection to `sessionName`.
+/// Requires `supportsRemoteSessionSelect`.
+public struct SelectTmuxSession: CommandSpec, Equatable {
+    public typealias Response = CommandResponseMessage
+
+    public let sessionName: String
+
+    public init(sessionName: String) {
+        self.sessionName = sessionName
+    }
+
+    public var commandType: CommandType {
+        .selectTmuxSession(self)
     }
 }
 
@@ -1378,6 +1458,10 @@ public enum CommandType: Codable, Sendable, Equatable {
     case selectTmuxPane(SelectTmuxPane)
     /// Select (switch to) a tmux window
     case selectTmuxWindow(SelectTmuxWindow)
+    /// Select (switch to) a tmux session / room
+    case selectTmuxSession(SelectTmuxSession)
+    /// Capture plain text output from a tmux pane (bounded to Relay payload limits)
+    case captureTmuxPane(CaptureTmuxPane)
     /// Create a new tmux window in a session
     case createTmuxWindow(CreateTmuxWindow)
     case prepareAgentFork(PrepareAgentFork)
@@ -1606,9 +1690,11 @@ public extension CommandType {
              .manageOrbieChat,
              .manageAgentChat,
              .browseFiles,
+             .captureTmuxPane,
              .createSessionDirectory,
              .prepareSessionWorktree: true
         case let .createTmuxSession(spec): spec.worktree != nil
+        case let .createTmuxWindow(spec): spec.worktree != nil
         default: false
         }
     }
@@ -1688,6 +1774,22 @@ public struct CommandResponseMessage: Codable, Sendable {
     public let error: String?
     /// Optional pane ID returned by commands that create or affect panes
     public let paneId: String?
+    /// Authoritative tmux session name returned by `createTmuxSession` / `createTmuxWindow`.
+    public let sessionName: String?
+    /// Whether `createTmuxSession` created a new session (`true`) or reused an existing one (`false` with `ifMissing`).
+    public let sessionCreated: Bool?
+    /// Authoritative window identifier (`session:index`) returned by `createTmuxWindow`.
+    public let windowId: String?
+    /// Authoritative tmux stable window identifier (`@N`) returned by `createTmuxWindow`.
+    public let tmuxWindowId: String?
+    /// Authoritative window name returned by `createTmuxWindow`.
+    public let windowName: String?
+    /// Authoritative window index returned by `createTmuxWindow`.
+    public let windowIndex: Int?
+    /// Bounded plain text returned by `captureTmuxPane`.
+    public let capturedText: String?
+    /// Whether `capturedText` was truncated to fit Relay payload limits.
+    public let capturedTruncated: Bool?
     /// Incarnation captured by session creation, before any delayed response.
     public let createdPaneScope: WorkspaceIdentityScope?
     /// Host-assigned layout and revision, captured by a shared-layout commit.
@@ -1731,6 +1833,14 @@ public struct CommandResponseMessage: Codable, Sendable {
         success: Bool,
         error: String? = nil,
         paneId: String? = nil,
+        sessionName: String? = nil,
+        sessionCreated: Bool? = nil,
+        windowId: String? = nil,
+        tmuxWindowId: String? = nil,
+        windowName: String? = nil,
+        windowIndex: Int? = nil,
+        capturedText: String? = nil,
+        capturedTruncated: Bool? = nil,
         createdPaneScope: WorkspaceIdentityScope? = nil,
         sharedTerminalLayout: SharedTerminalLayout? = nil,
         runningProcesses: [RunningProcessInfo]? = nil,
@@ -1767,6 +1877,14 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.success = success
         self.error = error
         self.paneId = paneId
+        self.sessionName = sessionName
+        self.sessionCreated = sessionCreated
+        self.windowId = windowId
+        self.tmuxWindowId = tmuxWindowId
+        self.windowName = windowName
+        self.windowIndex = windowIndex
+        self.capturedText = capturedText
+        self.capturedTruncated = capturedTruncated
         self.createdPaneScope = createdPaneScope
         self.sharedTerminalLayout = sharedTerminalLayout
         self.runningProcesses = runningProcesses

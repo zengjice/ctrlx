@@ -10,6 +10,7 @@ struct BrowserRecordStartCommand: ParsableCommand {
     @Option(help: "New absolute .mp4 path on this Host; never overwrites") var output: String
     @Option(help: "Duration limit, 1...600 seconds") var seconds = 600
     @Option(help: "Capture rate, 1...30 fps") var fps = 10
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func validate() throws {
         guard
@@ -24,9 +25,11 @@ struct BrowserRecordStartCommand: ParsableCommand {
     }
 
     func run() throws {
-        try BrowserRecordingResult.printResult([
-            "command": "record-start", "tab": tab, "output": output, "seconds": seconds, "fps": fps,
-        ])
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
+            try BrowserRecordingResult.printResult([
+                "command": "record-start", "tab": tab, "output": output, "seconds": seconds, "fps": fps,
+            ])
+        }
     }
 }
 
@@ -34,13 +37,16 @@ struct BrowserRecordStopCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "record-stop", abstract: "Stop recording and finalize the MP4; use record-status until completed")
     @Option var tab: String
     @Option(help: "Expected recording ID returned by record-start") var recording: String?
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func run() throws {
-        var action: [String: Any] = ["command": "record-stop", "tab": tab]
-        if let recording {
-            action["recording"] = recording
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
+            var action: [String: Any] = ["command": "record-stop", "tab": tab]
+            if let recording {
+                action["recording"] = recording
+            }
+            try BrowserRecordingResult.printResult(action)
         }
-        try BrowserRecordingResult.printResult(action)
     }
 }
 
@@ -48,13 +54,16 @@ struct BrowserRecordStatusCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "record-status", abstract: "Read recording state, stop reason and Host file path")
     @Option var tab: String
     @Option(help: "Expected recording ID returned by record-start") var recording: String?
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func run() throws {
-        var action: [String: Any] = ["command": "record-status", "tab": tab]
-        if let recording {
-            action["recording"] = recording
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
+            var action: [String: Any] = ["command": "record-status", "tab": tab]
+            if let recording {
+                action["recording"] = recording
+            }
+            try BrowserRecordingResult.printResult(action)
         }
-        try BrowserRecordingResult.printResult(action)
     }
 }
 

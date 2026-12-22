@@ -4,8 +4,40 @@ import Foundation
 struct WorkflowCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "workflow",
-        abstract: "Read task attachments, complete a step, exit a loop or finish a workflow",
-        subcommands: [WorkflowStatusCommand.self, WorkflowFinishCommand.self, WorkflowExitLoopCommand.self, WorkflowCompleteStepCommand.self, WorkflowAttachmentsCommand.self]
+        abstract: "Inspect, orchestrate, approve, or participate in CtrlX Workflows",
+        subcommands: [
+            // Tier 1 participant commands (calling Agent only)
+            WorkflowStatusCommand.self,
+            WorkflowFinishCommand.self,
+            WorkflowExitLoopCommand.self,
+            WorkflowCompleteStepCommand.self,
+            WorkflowAttachmentsCommand.self,
+            // Tier 0 operator read & Tier 3A/3B operator management commands
+            WorkflowTemplatesCommand.self,
+            WorkflowTemplateCommand.self,
+            WorkflowListCommand.self,
+            WorkflowShowCommand.self,
+            WorkflowRunsCommand.self,
+            WorkflowRunCommand.self,
+            WorkflowInvocationsCommand.self,
+            WorkflowTextCommand.self,
+            WorkflowApprovalsCommand.self,
+            WorkflowBackgroundResultCommand.self,
+            WorkflowValidateCommand.self,
+            WorkflowSaveCommand.self,
+            WorkflowDeleteCommand.self,
+            WorkflowStartCommand.self,
+            WorkflowPauseCommand.self,
+            WorkflowResumeCommand.self,
+            WorkflowRenewCommand.self,
+            WorkflowRemindCommand.self,
+            WorkflowEndCommand.self,
+            WorkflowDeleteRunCommand.self,
+            WorkflowAcceptBackgroundCommand.self,
+            WorkflowApproveCommand.self,
+            WorkflowRejectCommand.self,
+            WorkflowAttachmentCommand.self,
+        ]
     )
 }
 
@@ -18,6 +50,7 @@ struct WorkflowStatusCommand: LocalRPCCommand {
     }
 
     func parameters() throws -> [String: JSONValue] {
+        try rejectRemoteHost(options, command: "workflow status")
         guard options.pane == nil, options.room == nil, options.window == nil, let id = UUID(uuidString: invocation) else { throw ValidationError("Use the invocation UUID supplied with this task; target overrides cannot grant authority.") }
         return ["invocationId": .string(id.uuidString)]
     }
@@ -36,6 +69,7 @@ struct WorkflowAttachmentsCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
+        try rejectRemoteHost(options, command: "workflow attachments")
         guard options.pane == nil, options.room == nil, options.window == nil else {
             throw ValidationError("Workflow authority comes from the calling Agent; target overrides are not supported.")
         }
@@ -101,6 +135,7 @@ struct WorkflowTerminationOptions: ParsableArguments {
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
+        try rejectRemoteHost(options, command: "workflow finish/exit-loop")
         guard options.pane == nil, options.room == nil, options.window == nil else {
             throw ValidationError("Workflow authority comes from the calling Agent; target overrides are not supported.")
         }
@@ -136,6 +171,7 @@ struct WorkflowCompleteStepCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
+        try rejectRemoteHost(options, command: "workflow complete-step")
         guard options.pane == nil, options.room == nil, options.window == nil else {
             throw ValidationError("Workflow authority comes from the calling Agent; target overrides are not supported.")
         }
@@ -147,6 +183,644 @@ struct WorkflowCompleteStepCommand: ParsableCommand {
 
     func run() throws {
         let response = try executeRequest(method: "workflow.completeStep", params: parameters(), options: options, timeoutSeconds: 30, responseLimit: 64 * 1_024)
+        printResponse(response, json: options.json)
+    }
+}
+
+// MARK: - Operator Workflow Commands (Tier 0 read, Tier 3A write, Tier 3B approval)
+
+private func requireWorkflowUUID(_ value: String, label: String) throws -> String {
+    guard let id = UUID(uuidString: value) else {
+        throw ValidationError("\(label) must be a valid UUID.")
+    }
+    return id.uuidString
+}
+
+private func readWorkflowDefinitionJSON(_ file: String) throws -> JSONValue {
+    let path = localCLIPath(file)
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    guard data.count <= 256 * 1_024 else {
+        throw ValidationError("Workflow definition exceeds 256 KiB.")
+    }
+    return try JSONDecoder().decode(JSONValue.self, from: data)
+}
+
+struct WorkflowTemplatesCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "templates", abstract: "List built-in workflow scenario templates")
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.templates", options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowTemplateCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "template", abstract: "Generate an unbound workflow definition from a built-in scenario")
+    @Argument(help: "Scenario ID from `workflow templates`") var scenario: String
+    @Flag(help: "Include a local commit step for development scenarios") var commit = false
+    @Flag(help: "Include human approval & publication for release scenarios") var publish = false
+    @Flag(name: .customLong("no-artifacts"), help: "Skip local Git HEAD and artifact SHA-256 verification (requires --publish)") var noArtifacts = false
+    @Option(name: .long, help: "Write the unwrapped definition JSON to a local file") var output: String?
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard !(commit && publish) else { throw ValidationError("Choose at most one of --commit or --publish.") }
+        guard !noArtifacts || publish else { throw ValidationError("--no-artifacts requires --publish.") }
+        var params: [String: JSONValue] = [
+            "scenario": .string(scenario),
+            "commit": .bool(commit),
+            "publish": .bool(publish),
+        ]
+        if noArtifacts {
+            params["requires_artifacts"] = .bool(false)
+        }
+        let response = try executeRequest(method: "workflow.template", params: params, options: options, timeoutSeconds: 30)
+        if let output {
+            let written = try OrbieWorkflowsTemplateCommand.writeDefinition(from: response, to: output)
+            printResponse(.init(id: response.id, result: ["written": .string(written), "scenario": .string(scenario)]), json: options.json)
+        } else {
+            printResponse(response, json: options.json)
+        }
+    }
+}
+
+struct WorkflowListCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "list", abstract: "List saved workflow definitions")
+    @Option(name: .long, help: "Filter workflows by name, scenario, or tag substring") var query: String?
+    @Option(name: .long, help: "Filter workflows by exact tag") var tag: String?
+    @Option(name: .long, help: "Maximum items to return") var limit: Int?
+    @Option(name: .long, help: "Pagination offset") var offset = 0
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        guard offset >= 0 else { throw ValidationError("--offset must be nonnegative.") }
+        if let limit, limit < 1 {
+            throw ValidationError("--limit must be >= 1.")
+        }
+        var params: [String: JSONValue] = ["offset": .int(offset)]
+        if let query, !query.isEmpty {
+            params["query"] = .string(query)
+        }
+        if let tag, !tag.isEmpty {
+            params["tag"] = .string(tag)
+        }
+        if let limit {
+            params["limit"] = .int(limit)
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.list", params: parameters(), options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json, method: "workflow.list")
+    }
+}
+
+struct WorkflowShowCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "show", abstract: "Show one workflow definition by UUID")
+    @Argument(help: "Workflow definition UUID") var id: String
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        let uuid = try requireWorkflowUUID(id, label: "id")
+        let response = try executeRequest(method: "workflow.show", params: ["id": .string(uuid)], options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024)
+        printResponse(response, json: options.json, method: "workflow.show")
+    }
+}
+
+struct WorkflowRunsCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "runs", abstract: "List workflow runs")
+    @Argument(help: "Optional workflow definition UUID filter") var workflowID: String?
+    @Option(name: .customLong("definition-id"), help: "Filter runs by workflow definition UUID") var definitionID: String?
+    @Option(name: .long, help: "Maximum runs to return") var limit: Int?
+    @Option(name: .long, help: "Pagination offset") var offset = 0
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        guard offset >= 0 else { throw ValidationError("--offset must be nonnegative.") }
+        if let limit, limit < 1 {
+            throw ValidationError("--limit must be >= 1.")
+        }
+        if workflowID != nil && definitionID != nil && workflowID != definitionID {
+            throw ValidationError("Specify either positional <workflow_id> or --definition-id, not conflicting values.")
+        }
+        var params: [String: JSONValue] = ["offset": .int(offset)]
+        if let filter = workflowID ?? definitionID {
+            params["definition_id"] = try .string(requireWorkflowUUID(filter, label: "workflow_id"))
+        }
+        if let limit {
+            params["limit"] = .int(limit)
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.runs", params: parameters(), options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024)
+        printResponse(response, json: options.json, method: "workflow.runs")
+    }
+}
+
+struct WorkflowRunCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "run", abstract: "Inspect one workflow run state")
+    @Argument(help: "Workflow run UUID") var id: String
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        let uuid = try requireWorkflowUUID(id, label: "id")
+        let response = try executeRequest(method: "workflow.run", params: ["id": .string(uuid)], options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024)
+        printResponse(response, json: options.json, method: "workflow.run")
+    }
+}
+
+struct WorkflowInvocationsCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "invocations", abstract: "List invocations for a workflow run")
+    @Argument(help: "Workflow run UUID") var runID: String
+    @Option(name: .long, help: "Pagination offset") var offset = 0
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard offset >= 0 else { throw ValidationError("--offset must be nonnegative.") }
+        let uuid = try requireWorkflowUUID(runID, label: "run_id")
+        let response = try executeRequest(method: "workflow.invocations", params: ["run_id": .string(uuid), "offset": .int(offset)], options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024)
+        printResponse(response, json: options.json, method: "workflow.invocations")
+    }
+}
+
+struct WorkflowTextCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "text", abstract: "Read paginated input or verified result text of an invocation")
+    @Argument(help: "Workflow run UUID") var runID: String
+    @Argument(help: "Invocation UUID (or pass --invocation)") var positionalInvocationID: String?
+    @Option(name: .long, help: "Invocation UUID (alias for positional invocation_id)") var invocation: String?
+    @Option(name: .long, help: "Text part: result (default) or input") var part: String?
+    @Option(name: .long, help: "Alias for --part: result or input") var kind: String?
+    @Option(name: .long, help: "UTF-8 byte offset") var offset = 0
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        if let positionalInvocationID, let invocation, positionalInvocationID != invocation {
+            throw ValidationError("Specify either positional <invocation_id> or --invocation, not conflicting values.")
+        }
+        guard let rawInvocation = invocation ?? positionalInvocationID, !rawInvocation.isEmpty else {
+            throw ValidationError("Specify an invocation UUID (positional or via --invocation <uuid>).")
+        }
+        if let part, let kind, part != kind {
+            throw ValidationError("Specify either --part or --kind, not conflicting values.")
+        }
+        let effectivePart = part ?? kind ?? "result"
+        guard effectivePart == "result" || effectivePart == "input" else {
+            throw ValidationError("--part/--kind must be 'result' or 'input'.")
+        }
+        guard offset >= 0 else { throw ValidationError("--offset must be nonnegative.") }
+        return try [
+            "run_id": .string(requireWorkflowUUID(runID, label: "run_id")),
+            "invocation_id": .string(requireWorkflowUUID(rawInvocation, label: "invocation_id")),
+            "part": .string(effectivePart),
+            "offset": .int(offset),
+        ]
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.text", params: parameters(), options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024)
+        if options.json {
+            printResponse(response, json: true)
+        } else if case let .object(textObj) = response.result?["text"], let text = textObj["text"]?.stringValue {
+            print(text, terminator: "")
+        } else {
+            printResponse(response, json: true)
+        }
+    }
+}
+
+struct WorkflowApprovalsCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "approvals", abstract: "List pending human approval gates across workflow runs")
+    @Argument(help: "Optional workflow run UUID filter") var positionalRunID: String?
+    @Option(name: .customLong("run-id"), help: "Filter approvals by run UUID") var runID: String?
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        if positionalRunID != nil && runID != nil && positionalRunID != runID {
+            throw ValidationError("Specify either positional <run_id> or --run-id, not conflicting values.")
+        }
+        var params: [String: JSONValue] = [:]
+        if let filter = positionalRunID ?? runID {
+            params["run_id"] = try .string(requireWorkflowUUID(filter, label: "run_id"))
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.approvals", params: parameters(), options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json, method: "workflow.approvals")
+    }
+}
+
+struct WorkflowBackgroundResultCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "background-result", abstract: "Inspect an unaccepted background reply for a workflow invocation")
+    @Argument(help: "Workflow run UUID") var runID: String
+    @Argument(help: "Optional invocation UUID (resolved automatically when unique)") var positionalInvocationID: String?
+    @Option(name: .long, help: "Optional invocation UUID (alias for positional invocation_id)") var invocation: String?
+    @Option(name: .long, help: "UTF-8 byte offset") var offset = 0
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        guard offset >= 0 else { throw ValidationError("--offset must be nonnegative.") }
+        if let positionalInvocationID, let invocation, positionalInvocationID != invocation {
+            throw ValidationError("Specify either positional <invocation_id> or --invocation, not conflicting values.")
+        }
+        var params: [String: JSONValue] = try [
+            "run_id": .string(requireWorkflowUUID(runID, label: "run_id")),
+            "offset": .int(offset),
+        ]
+        if let rawInvocation = invocation ?? positionalInvocationID, !rawInvocation.isEmpty {
+            params["invocation_id"] = try .string(requireWorkflowUUID(rawInvocation, label: "invocation_id"))
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.background_result", params: parameters(), options: options, timeoutSeconds: 30, responseLimit: 1_024 * 1_024)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowValidateCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "validate", abstract: "Validate a workflow definition JSON file without saving")
+    @Option(name: .long, help: "Local JSON definition file") var file: String
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        let definition = try readWorkflowDefinitionJSON(file)
+        let response = try executeRequest(method: "workflow.validate", params: ["definition": definition], options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowSaveCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "save", abstract: "Save a workflow definition JSON file")
+    @Option(name: .long, help: "Local JSON definition file") var file: String
+    @Option(name: .long, help: "Expected revision for updates") var revision: Int?
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        var params: [String: JSONValue] = try ["definition": readWorkflowDefinitionJSON(file)]
+        if let revision {
+            guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+            params["revision"] = .int(revision)
+        }
+        let response = try executeRequest(method: "workflow.save", params: params, options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowDeleteCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "delete", abstract: "Delete a saved workflow definition")
+    @Argument(help: "Workflow definition UUID") var id: String
+    @Option(name: .long, help: "Expected revision (>= 1)") var revision: Int
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+        let uuid = try requireWorkflowUUID(id, label: "id")
+        let response = try executeRequest(method: "workflow.delete", params: ["id": .string(uuid), "revision": .int(revision)], options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowStartCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "start", abstract: "Start a saved workflow definition")
+    @Argument(help: "Workflow definition UUID") var id: String
+    @Option(name: .long, help: "Expected definition revision (>= 1)") var revision: Int
+    @Option(name: .customLong("request-id"), help: "Optional idempotency request UUID (auto-generated if omitted)") var requestID: String?
+    @Option(name: .customLong("expires-at"), help: "ISO-8601 authorization expiry timestamp") var expiresAt: String
+    @Option(name: .long, help: "Inline initial task text") var task: String?
+    @Option(name: .customLong("task-file"), help: "UTF-8 file containing initial task text") var taskFile: String?
+    @Option(name: .customLong("attachment"), parsing: .singleValue, help: "Uploaded attachment UUID from `workflow attachment upload` (repeatable)") var attachments: [String] = []
+    @Option(name: .long, help: "JSON file mapping role UUIDs to AgentWorkflowTarget objects") var bindings: String?
+    @Flag(name: .long, help: "Enable completion notifications for this workflow run") var notify = false
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+        guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("--expires-at must be an ISO-8601 timestamp.") }
+        guard task == nil || taskFile == nil else { throw ValidationError("Specify at most one of --task or --task-file.") }
+        let attachmentUUIDs = try attachments.map { try requireWorkflowUUID($0, label: "--attachment") }
+        var params: [String: JSONValue] = try [
+            "id": .string(requireWorkflowUUID(id, label: "id")),
+            "revision": .int(revision),
+            "request_id": .string(requireWorkflowUUID(requestID ?? UUID().uuidString, label: "--request-id")),
+            "expires_at": .string(expiresAt),
+        ]
+        if let taskFile {
+            let data = try Data(contentsOf: URL(fileURLWithPath: localCLIPath(taskFile)))
+            guard data.count <= 128 * 1_024, let text = String(data: data, encoding: .utf8) else {
+                throw ValidationError("--task-file must be UTF-8 and <= 128 KiB.")
+            }
+            params["initial_input"] = .object([
+                "text": .string(text),
+                "attachmentIDs": .array(attachmentUUIDs.map(JSONValue.string)),
+            ])
+        } else if let task {
+            params["initial_input"] = .object([
+                "text": .string(task),
+                "attachmentIDs": .array(attachmentUUIDs.map(JSONValue.string)),
+            ])
+        } else if !attachmentUUIDs.isEmpty {
+            params["attachment_ids"] = .array(attachmentUUIDs.map(JSONValue.string))
+        }
+        if let bindings {
+            let data = try Data(contentsOf: URL(fileURLWithPath: localCLIPath(bindings)))
+            params["role_bindings"] = try JSONDecoder().decode(JSONValue.self, from: data)
+        }
+        if notify {
+            params["notify"] = .bool(true)
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.start", params: parameters(), options: options, timeoutSeconds: 60)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowPauseCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "pause", abstract: "Pause an active workflow run")
+    @Argument(help: "Workflow run UUID") var id: String
+    @Option(name: .long, help: "Expected run revision (>= 1)") var revision: Int
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+        let uuid = try requireWorkflowUUID(id, label: "id")
+        let response = try executeRequest(method: "workflow.pause", params: ["id": .string(uuid), "revision": .int(revision)], options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowResumeCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "resume", abstract: "Resume a paused workflow run (optionally renewing authorization)")
+    @Argument(help: "Workflow run UUID") var id: String
+    @Option(name: .long, help: "Expected run revision (>= 1)") var revision: Int
+    @Option(name: .customLong("round-limit"), help: "Optional updated loop round limit") var roundLimit: Int?
+    @Option(name: .customLong("expires-at"), help: "Optional renewed ISO-8601 expiry timestamp") var expiresAt: String?
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+        var params: [String: JSONValue] = try ["id": .string(requireWorkflowUUID(id, label: "id")), "revision": .int(revision)]
+        if let roundLimit {
+            params["round_limit"] = .int(roundLimit)
+        }
+        if let expiresAt {
+            guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("--expires-at must be an ISO-8601 timestamp.") }
+            params["expires_at"] = .string(expiresAt)
+        }
+        let response = try executeRequest(method: "workflow.resume", params: params, options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowRenewCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "renew", abstract: "Renew authorization expiry and resume a workflow run")
+    @Argument(help: "Workflow run UUID") var id: String
+    @Option(name: .long, help: "Expected run revision (>= 1)") var revision: Int
+    @Option(name: .customLong("expires-at"), help: "New ISO-8601 authorization expiry timestamp") var expiresAt: String
+    @Option(name: .customLong("round-limit"), help: "Optional updated loop round limit") var roundLimit: Int?
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+        guard ISO8601DateFormatter().date(from: expiresAt) != nil else { throw ValidationError("--expires-at must be an ISO-8601 timestamp.") }
+        var params: [String: JSONValue] = try [
+            "id": .string(requireWorkflowUUID(id, label: "id")),
+            "revision": .int(revision),
+            "expires_at": .string(expiresAt),
+        ]
+        if let roundLimit {
+            params["round_limit"] = .int(roundLimit)
+        }
+        let response = try executeRequest(method: "workflow.renew", params: params, options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowRemindCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "remind", abstract: "Remind an Agent awaiting step completion")
+    @Argument(help: "Workflow run UUID") var runID: String
+    @Argument(help: "Optional invocation UUID (resolved automatically when unique)") var positionalInvocationID: String?
+    @Option(name: .long, help: "Optional invocation UUID (alias for positional invocation_id)") var invocation: String?
+    @Option(name: .long, help: "Expected run revision (>= 1)") var revision: Int
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+        if let positionalInvocationID, let invocation, positionalInvocationID != invocation {
+            throw ValidationError("Specify either positional <invocation_id> or --invocation, not conflicting values.")
+        }
+        var params: [String: JSONValue] = try [
+            "run_id": .string(requireWorkflowUUID(runID, label: "run_id")),
+            "revision": .int(revision),
+        ]
+        if let rawInvocation = invocation ?? positionalInvocationID, !rawInvocation.isEmpty {
+            params["invocation_id"] = try .string(requireWorkflowUUID(rawInvocation, label: "invocation_id"))
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.remind", params: parameters(), options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowEndCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "end", abstract: "End a workflow run")
+    @Argument(help: "Workflow run UUID") var id: String
+    @Option(name: .long, help: "Expected run revision (>= 1)") var revision: Int
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+        let uuid = try requireWorkflowUUID(id, label: "id")
+        let response = try executeRequest(method: "workflow.end", params: ["id": .string(uuid), "revision": .int(revision)], options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowDeleteRunCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "delete-run", abstract: "Delete a finished or ended workflow run")
+    @Argument(help: "Workflow run UUID") var id: String
+    @Option(name: .long, help: "Optional expected run revision (>= 1; Host resolves terminal run revision when omitted)") var revision: Int?
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        var params: [String: JSONValue] = try ["id": .string(requireWorkflowUUID(id, label: "id"))]
+        if let revision {
+            guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+            params["revision"] = .int(revision)
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.delete_run", params: parameters(), options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowAcceptBackgroundCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "accept-background", abstract: "Accept a verified background reply after reviewing its SHA-256")
+    @Argument(help: "Workflow run UUID") var runID: String
+    @Argument(help: "Optional invocation UUID (resolved automatically when unique)") var positionalInvocationID: String?
+    @Option(name: .long, help: "Optional invocation UUID (alias for positional invocation_id)") var invocation: String?
+    @Option(name: .long, help: "Expected run revision (>= 1)") var revision: Int
+    @Option(name: .long, help: "Expected SHA-256 digest from `workflow background-result`") var sha256: String
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
+        guard !sha256.isEmpty else { throw ValidationError("--sha256 is required.") }
+        if let positionalInvocationID, let invocation, positionalInvocationID != invocation {
+            throw ValidationError("Specify either positional <invocation_id> or --invocation, not conflicting values.")
+        }
+        var params: [String: JSONValue] = try [
+            "run_id": .string(requireWorkflowUUID(runID, label: "run_id")),
+            "revision": .int(revision),
+            "sha256": .string(sha256),
+        ]
+        if let rawInvocation = invocation ?? positionalInvocationID, !rawInvocation.isEmpty {
+            params["invocation_id"] = try .string(requireWorkflowUUID(rawInvocation, label: "invocation_id"))
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.accept_background", params: parameters(), options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowApproveCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "approve",
+        abstract: "Approve a pending workflow human gate (Tier 3B human-confirmed)"
+    )
+    @Argument(help: "Workflow run UUID") var runID: String
+    @Argument(help: "Invocation/approval UUID (or pass --approval-id)") var positionalInvocationID: String?
+    @Option(name: .customLong("approval-id"), help: "Pending approval/invocation UUID") var approvalID: String?
+    @Option(name: .long, help: "Expected run revision (optional; Host binds current revision before prompting)") var revision: Int?
+    @Option(name: .long, help: "Optional operator audit note") var note: String?
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        if let revision, revision < 1 {
+            throw ValidationError("--revision must be >= 1.")
+        }
+        if positionalInvocationID != nil && approvalID != nil && positionalInvocationID != approvalID {
+            throw ValidationError("Specify either positional <invocation_id> or --approval-id, not conflicting values.")
+        }
+        guard let targetID = approvalID ?? positionalInvocationID else {
+            throw ValidationError("Provide --approval-id <uuid> (or positional <invocation_id>).")
+        }
+        var params: [String: JSONValue] = try [
+            "run_id": .string(requireWorkflowUUID(runID, label: "run_id")),
+            "invocation_id": .string(requireWorkflowUUID(targetID, label: "approval_id")),
+            "approve": .bool(true),
+        ]
+        if let revision {
+            params["revision"] = .int(revision)
+        }
+        if let note, !note.isEmpty {
+            params["note"] = .string(note)
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.decide_approval", params: parameters(), options: options, timeoutSeconds: 150)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowRejectCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "reject",
+        abstract: "Reject a pending workflow human gate (Tier 3B human-confirmed)"
+    )
+    @Argument(help: "Workflow run UUID") var runID: String
+    @Argument(help: "Invocation/approval UUID (or pass --approval-id)") var positionalInvocationID: String?
+    @Option(name: .customLong("approval-id"), help: "Pending approval/invocation UUID") var approvalID: String?
+    @Option(name: .long, help: "Expected run revision (optional; Host binds current revision before prompting)") var revision: Int?
+    @Option(name: .long, help: "Optional operator audit note") var note: String?
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        if let revision, revision < 1 {
+            throw ValidationError("--revision must be >= 1.")
+        }
+        if positionalInvocationID != nil && approvalID != nil && positionalInvocationID != approvalID {
+            throw ValidationError("Specify either positional <invocation_id> or --approval-id, not conflicting values.")
+        }
+        guard let targetID = approvalID ?? positionalInvocationID else {
+            throw ValidationError("Provide --approval-id <uuid> (or positional <invocation_id>).")
+        }
+        var params: [String: JSONValue] = try [
+            "run_id": .string(requireWorkflowUUID(runID, label: "run_id")),
+            "invocation_id": .string(requireWorkflowUUID(targetID, label: "approval_id")),
+            "approve": .bool(false),
+        ]
+        if let revision {
+            params["revision"] = .int(revision)
+        }
+        if let note, !note.isEmpty {
+            params["note"] = .string(note)
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.decide_approval", params: parameters(), options: options, timeoutSeconds: 150)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowAttachmentCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "attachment",
+        abstract: "Upload or discard workflow input attachments",
+        subcommands: [WorkflowAttachmentUploadCommand.self, WorkflowAttachmentDiscardCommand.self]
+    )
+}
+
+struct WorkflowAttachmentUploadCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "upload", abstract: "Upload a local file as a workflow attachment")
+    @Argument(help: "Local file path") var path: String
+    @Option(name: .long, help: "Optional attachment filename") var name: String?
+    @Option(name: .customLong("media-type"), help: "Optional MIME type (e.g. image/png, text/plain)") var mediaType: String?
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        var params: [String: JSONValue] = ["path": .string(localCLIPath(path))]
+        if let name, !name.isEmpty {
+            params["name"] = .string(name)
+        }
+        if let mediaType, !mediaType.isEmpty {
+            params["media_type"] = .string(mediaType)
+        }
+        let response = try executeRequest(method: "workflow.attachment.upload", params: params, options: options, timeoutSeconds: 120)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct WorkflowAttachmentDiscardCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "discard", abstract: "Discard an uploaded workflow attachment by UUID")
+    @Argument(help: "Attachment UUID") var id: String
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        let uuid = try requireWorkflowUUID(id, label: "id")
+        let response = try executeRequest(method: "workflow.attachment.discard", params: ["id": .string(uuid)], options: options, timeoutSeconds: 30)
         printResponse(response, json: options.json)
     }
 }

@@ -19,20 +19,35 @@ struct AgentBrowserProcess: Equatable, Sendable {
     }
 
     var agentName: String? {
+        agentName(extraProcessNames: [:], disabledProcessNames: [])
+    }
+
+    func agentName(extraProcessNames: [String: String], disabledProcessNames: Set<String>) -> String? {
         let path = URL(fileURLWithPath: executable)
-        switch path.lastPathComponent {
+        let basename = path.lastPathComponent
+        if disabledProcessNames.contains(basename) {
+            return nil
+        }
+        if let custom = extraProcessNames[basename] {
+            return custom
+        }
+        switch basename {
         case "codex": return "Codex"
         case "traex",
              "traecli": return "Traex"
         case "claude": return "Claude Code"
         case "agy": return "Antigravity"
+        case "opencode": return "OpenCode"
+        case "omp": return "Oh My Pi"
+        case "pi": return "Pi"
         default:
             // Claude's native installer resolves its launcher to claude/versions/<version>.
+            guard !disabledProcessNames.contains("claude") else { return nil }
             let directory = path.deletingLastPathComponent()
             guard
                 directory.lastPathComponent == "versions",
                 directory.deletingLastPathComponent().lastPathComponent == "claude",
-                path.lastPathComponent.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil else { return nil }
+                basename.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil else { return nil }
             return "Claude Code"
         }
     }
@@ -43,23 +58,116 @@ struct AgentBrowserProcess: Equatable, Sendable {
     }
 }
 
+struct AgentBrowserProcessCatalog: Equatable, Sendable {
+    let enabled: [String: String]
+    let disabled: Set<String>
+
+    static let empty = Self(enabled: [:], disabled: [])
+
+    private struct RegistrySnapshot: Decodable {
+        struct Entry: Decodable {
+            let id: String
+            let enabled: Bool
+        }
+
+        let plugins: [Entry]
+    }
+
+    private struct ManifestSnapshot: Decodable {
+        let id: String
+        let display_name: String?
+        let process_names: [String]?
+    }
+
+    private static let bundledProcessNamesByID: [String: [String]] = [
+        "codex": ["codex"],
+        "traex": ["traex", "traecli"],
+        "claude-code": ["claude"],
+        "antigravity": ["agy"],
+        "opencode": ["opencode"],
+        "pi": ["pi"],
+        "omp": ["omp"],
+    ]
+
+    /// Loads installed sidecar plugin manifests (`plugin.json` `process_names`)
+    /// and honors enabled/disabled entries from `~/.ctrlx/registry.json`.
+    static func load(ctrlxRoot: URL? = nil, extraPluginDirectories: [URL] = []) -> Self {
+        let root: URL
+        if let ctrlxRoot {
+            root = ctrlxRoot
+        } else if let stateRoot = ProcessInfo.processInfo.environment["CTRLX_STATE_ROOT"], !stateRoot.isEmpty {
+            root = URL(fileURLWithPath: stateRoot).deletingLastPathComponent()
+        } else {
+            root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ctrlx", isDirectory: true)
+        }
+
+        var enabledByID: [String: Bool] = [:]
+        let registryURL = root.appendingPathComponent("registry.json")
+        if
+            let data = try? Data(contentsOf: registryURL),
+            let registry = try? JSONDecoder().decode(RegistrySnapshot.self, from: data) {
+            for entry in registry.plugins {
+                enabledByID[entry.id] = entry.enabled
+            }
+        }
+
+        var enabled: [String: String] = [:]
+        var disabled = Set<String>()
+
+        for (pluginID, names) in bundledProcessNamesByID where enabledByID[pluginID] == false {
+            disabled.formUnion(names)
+        }
+
+        var pluginDirs = [root.appendingPathComponent("plugins", isDirectory: true)]
+        pluginDirs.append(contentsOf: extraPluginDirectories)
+
+        let fm = FileManager.default
+        for dir in pluginDirs {
+            guard let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            for child in children {
+                let manifestURL = child.appendingPathComponent("plugin.json")
+                guard
+                    let data = try? Data(contentsOf: manifestURL),
+                    let manifest = try? JSONDecoder().decode(ManifestSnapshot.self, from: data),
+                    let names = manifest.process_names, !names.isEmpty else { continue }
+                if enabledByID[manifest.id] == false {
+                    disabled.formUnion(names)
+                    for name in names {
+                        enabled.removeValue(forKey: name)
+                    }
+                } else {
+                    let displayName = manifest.display_name?.isEmpty == false ? manifest.display_name! : manifest.id
+                    for name in names where !name.isEmpty {
+                        enabled[name] = displayName
+                        disabled.remove(name)
+                    }
+                }
+            }
+        }
+
+        return Self(enabled: enabled, disabled: disabled)
+    }
+}
+
 @DependencyClient
 struct AgentBrowserProcessClient: Sendable {
     var inspect: @Sendable (Int32) throws -> AgentBrowserProcess
     var nativeTUIParent: @Sendable (AgentBrowserProcess) throws -> AgentBrowserProcess? = { _ in nil }
+    var processCatalog: (@Sendable () -> AgentBrowserProcessCatalog)?
 
-    /// The nearest supported native agent owns the call. A nested agent must never borrow
-    /// its parent's group, even if it inherited CTRLX_BROWSER_CONTEXT.
+    /// The nearest supported native or enabled sidecar agent owns the call. A nested agent must
+    /// never borrow its parent's group, even if it inherited CTRLX_BROWSER_CONTEXT.
     func callingAgent(from firstPID: Int32, uid: uid_t) throws -> AgentBrowserProcess {
+        let catalog = processCatalog?() ?? AgentBrowserProcessCatalog.load()
         var pid = firstPID
         var visited = Set<Int32>()
         for _ in 0..<64 {
             guard pid > 1, visited.insert(pid).inserted else { break }
             let process = try inspect(pid)
             guard process.pid == pid, process.uid == uid else { break }
-            if process.agentName != nil {
+            if let agentName = process.agentName(extraProcessNames: catalog.enabled, disabledProcessNames: catalog.disabled) {
                 try validate(process)
-                if process.agentName == "Codex", let parent = try nativeTUIParent(process) {
+                if agentName == "Codex", let parent = try nativeTUIParent(process) {
                     try validate(parent)
                     return parent
                 }
@@ -68,7 +176,7 @@ struct AgentBrowserProcessClient: Sendable {
             pid = process.parentPID
         }
         throw AgentBrowserTransport.Failure(
-            "Cannot identify a calling agent process. Run this browser action from a local native Codex, Traex, Claude Code or Antigravity tool; no tab was selected or changed."
+            "Cannot identify a calling agent process. Run this browser action from a local enabled coding agent tool; no tab was selected or changed."
         )
     }
 

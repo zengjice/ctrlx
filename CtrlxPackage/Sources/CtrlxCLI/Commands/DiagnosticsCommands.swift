@@ -34,6 +34,7 @@ struct DoctorCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "doctor")
         guard options.pane == nil, options.room == nil, options.window == nil, configRoot == nil || agent != nil else { throw ValidationError("Doctor is local-App scoped; --config-root requires --agent.") }
         let response = try executeLocalRequest(method: "system.diagnostics", params: [:], options: options)
         var result: [String: JSONValue] = ["cli": .object(CLIBuildInfo.details(socket: options.socket)), "host": .object(response.result ?? [:])]
@@ -42,7 +43,7 @@ struct DoctorCommand: ParsableCommand {
             let installation = try executeLocalRequest(method: "agentPlugin.status", params: p, options: options, timeout: 60)
             result["agent_plugin"] = .object(installation.result ?? [:])
         }
-        printResponse(.init(id: response.id, result: result), json: options.json)
+        printResponse(.init(id: response.id, result: result), json: options.json, method: "system.diagnostics")
     }
 }
 
@@ -60,6 +61,7 @@ struct AgentPluginOptions: ParsableArguments {
     }
 
     static func parameters(id: String, configRoot: String?, options: GlobalOptions) throws -> [String: JSONValue] {
+        try rejectRemoteHost(options, command: "agent-plugin")
         guard options.pane == nil, options.room == nil, options.window == nil else { throw ValidationError("Agent plugins are installed on the Mac owning this socket; target overrides are not supported.") }
         guard !id.isEmpty, configRoot?.isEmpty != true else { throw ValidationError("Provide an Agent ID and a nonempty configuration folder.") }
         var p: [String: JSONValue] = ["plugin_id": .string(id)]

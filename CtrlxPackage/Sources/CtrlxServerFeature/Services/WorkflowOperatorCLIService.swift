@@ -1,0 +1,994 @@
+#if os(macOS)
+    import CryptoKit
+    import CtrlxCommon
+    import CtrlxNetworking
+    import CtrlxPluginProtocol
+    import Dependencies
+    import Foundation
+
+    /// Structured error returned when `AgentWorkflowService` rejects a start request
+    /// (e.g. participating Agents already belong to an unfinished workflow).
+    struct WorkflowStartRejectedError: Error, Sendable {
+        let rejection: AgentWorkflowStartRejection
+
+        var message: String {
+            guard !rejection.conflicts.isEmpty else {
+                return rejection.message
+            }
+            let details = rejection.conflicts.map { conflict in
+                let agents = conflict.agentNames.joined(separator: ", ")
+                return "\(conflict.run.name) (\(conflict.run.id.uuidString)): \(agents)"
+            }.joined(separator: "; ")
+            return "\(rejection.message) Conflicts: \(details)"
+        }
+    }
+
+    /// Operator-facing Workflow CLI methods (Tier 0 read, Tier 3A operator mutation,
+    /// Tier 3B human-confirmed approval). Complements — never relaxes — Tier 1
+    /// participant commands (`workflow.finish/completeStep/exitLoop/attachments/status`)
+    /// and Tier 2 Orbie commands.
+    @MainActor
+    enum WorkflowOperatorCLIService {
+        nonisolated static let methods: [String] = [
+            "workflow.templates",
+            "workflow.template",
+            "workflow.list",
+            "workflow.show",
+            "workflow.runs",
+            "workflow.run",
+            "workflow.invocations",
+            "workflow.text",
+            "workflow.approvals",
+            "workflow.background_result",
+            "workflow.validate",
+            "workflow.save",
+            "workflow.delete",
+            "workflow.start",
+            "workflow.pause",
+            "workflow.resume",
+            "workflow.renew",
+            "workflow.remind",
+            "workflow.end",
+            "workflow.delete_run",
+            "workflow.accept_background",
+            "workflow.decide_approval",
+            "workflow.attachment.upload",
+            "workflow.attachment.discard",
+        ]
+
+        static func handle(
+            _ request: JSONRPCRequest,
+            peer: PluginIngressPeer?,
+            coordinator: AppCoordinator
+        ) async -> JSONRPCResponse {
+            await handle(
+                request,
+                peer: peer,
+                authorizer: coordinator.makeCLICallerAuthorizer(),
+                hostLabel: nil,
+                resolveHostID: {
+                    @Dependency(HostIdentityClient.self) var identityClient
+                    return try await identityClient.load()
+                },
+                perform: { command, operatorName in
+                    try await coordinator.handleAgentWorkflowRequest(command, operatorName: operatorName)
+                }
+            )
+        }
+
+        static func handle(
+            _ request: JSONRPCRequest,
+            peer: PluginIngressPeer?,
+            authorizer: CLICallerAuthorizer,
+            hostLabel: String?,
+            resolveHostID: @escaping @MainActor () async throws -> UUID,
+            perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse,
+            supportsStartAttachmentMerge: Bool = true,
+            supportsStartNotifyOverride: Bool = true,
+            openAttachmentStream: @escaping (String, Int) throws -> FilesCLIService.UploadStream = FilesCLIService.openRegularUploadStream
+        ) async -> JSONRPCResponse {
+            do {
+                let result = try await execute(
+                    request,
+                    peer: peer,
+                    authorizer: authorizer,
+                    hostLabel: hostLabel,
+                    resolveHostID: resolveHostID,
+                    perform: perform,
+                    supportsStartAttachmentMerge: supportsStartAttachmentMerge,
+                    supportsStartNotifyOverride: supportsStartNotifyOverride,
+                    openAttachmentStream: openAttachmentStream
+                )
+                return .init(id: request.id, result: result)
+            } catch let error as CLICallerAuthorizationError {
+                return .init(id: request.id, error: .init(code: error.code, message: error.message))
+            } catch let error as CLIRemoteHostBridge.BridgeError {
+                return .init(id: request.id, error: .init(code: error.code, message: error.message))
+            } catch let error as WorkflowStartRejectedError {
+                return .init(id: request.id, error: .init(code: "workflow_start_rejected", message: error.message))
+            } catch let error as APIError {
+                let code = switch error {
+                case .notFound: "not_found"
+                case .invalidParams: "invalid_params"
+                }
+                return .init(id: request.id, error: .init(code: code, message: error.localizedDescription))
+            } catch {
+                return .init(id: request.id, error: .init(code: "workflow_failed", message: error.localizedDescription))
+            }
+        }
+
+        private static func execute(
+            _ request: JSONRPCRequest,
+            peer: PluginIngressPeer?,
+            authorizer: CLICallerAuthorizer,
+            hostLabel: String?,
+            resolveHostID: @escaping @MainActor () async throws -> UUID,
+            perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse,
+            supportsStartAttachmentMerge: Bool,
+            supportsStartNotifyOverride: Bool,
+            openAttachmentStream: (String, Int) throws -> FilesCLIService.UploadStream
+        ) async throws -> [String: JSONValue] {
+            let p = request.params
+
+            func expectedMutationHostID() async throws -> UUID {
+                if let explicit = try optionalUUID(p, "expected_host_id") {
+                    return explicit
+                }
+                return try await resolveHostID()
+            }
+
+            switch request.method {
+            case "workflow.templates":
+                let hostID = try await resolveHostID()
+                let templates: [JSONValue] = try AgentWorkflowScenario.allCases.map { scenario in
+                    let def = try scenario.definition(hostID: hostID)
+                    let roleNames = Dictionary(uniqueKeysWithValues: def.agents.map { ($0.id, $0.name) })
+                    return .object([
+                        "id": .string(scenario.id),
+                        "title": .string(scenario.title),
+                        "group": .string(scenario.group.rawValue),
+                        "version": .int(AgentWorkflowScenario.currentVersion),
+                        "goal": .string(scenario.goal),
+                        "impact": .string(scenario.impact),
+                        "task_hint": .string(scenario.taskHint),
+                        "deliverable": .string(scenario.deliverable),
+                        "options": .array(scenario.supportedOptions.map(JSONValue.string)),
+                        "loop_max_rounds": def.loop.map { .int($0.maximumRounds) } ?? .null,
+                        "roles": .array(def.agents.map { .string($0.name) }),
+                        "steps": .array(def.nodes.map { node in
+                            .object([
+                                "name": .string(node.name),
+                                "kind": .string(node.kind.rawValue),
+                                "role": node.agentInstanceID.flatMap { roleNames[$0] }.map(JSONValue.string) ?? .null,
+                                "completion": .string(node.completion.rawValue),
+                            ])
+                        }),
+                    ])
+                }
+                return ["templates": .array(templates)]
+
+            case "workflow.template":
+                guard
+                    let raw = p["scenario"]?.stringValue,
+                    let scenario = AgentWorkflowScenario(rawValue: raw) else {
+                    throw APIError.invalidParams("Unknown workflow scenario. Run `ctrlx workflow templates` first.")
+                }
+                let hostID = try await resolveHostID()
+                let commit = p["commit"]?.boolValue ?? false
+                let publish = p["publish"]?.boolValue ?? false
+                let requiresArtifacts = p["requires_artifacts"]?.boolValue ?? true
+                let definition = try scenario.definition(
+                    hostID: hostID,
+                    commit: commit,
+                    publish: publish,
+                    requiresArtifacts: requiresArtifacts
+                )
+                return try ["definition": JSONValue(encoding: definition)]
+
+            case "workflow.list":
+                let offset = p["offset"]?.intValue ?? 0
+                let limit = p["limit"]?.intValue
+                let query = p["query"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let tag = p["tag"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard offset >= 0 else {
+                    throw APIError.invalidParams("offset must be >= 0.")
+                }
+                if let limit, limit < 1 {
+                    throw APIError.invalidParams("limit must be >= 1.")
+                }
+                let hasFilter = (query?.isEmpty == false) || (tag?.isEmpty == false) || limit != nil
+                if !hasFilter {
+                    let response = try await perform(.init(.definitions(offset: offset)), "CLI")
+                    return try encodeResponse(response)
+                }
+                let (allDefs, hostID) = try await fetchAllDefinitions(perform: perform)
+                let filtered = allDefs.filter { def in
+                    let matchesQuery: Bool = if let query, !query.isEmpty {
+                        def.name.localizedStandardContains(query)
+                            || (def.scenarioID?.localizedStandardContains(query) == true)
+                            || (def.tags?.contains { $0.localizedStandardContains(query) } == true)
+                    } else {
+                        true
+                    }
+                    let matchesTag: Bool = if let tag, !tag.isEmpty {
+                        def.tags?.contains { $0.caseInsensitiveCompare(tag) == .orderedSame } == true
+                    } else {
+                        true
+                    }
+                    return matchesQuery && matchesTag
+                }
+                let pageStart = min(offset, filtered.count)
+                let effectiveLimit = limit ?? filtered.count
+                let pageEnd = min(pageStart + effectiveLimit, filtered.count)
+                let pageItems = Array(filtered[pageStart..<pageEnd])
+                let nextOffset: Int? = pageEnd < filtered.count ? pageEnd : nil
+                var response = AgentWorkflowResponse(hostID: hostID)
+                response.definitions = AgentWorkflowPage(items: pageItems, nextOffset: nextOffset)
+                return try encodeResponse(response)
+
+            case "workflow.show":
+                let id = try requireUUID(p, "id")
+                let response = try await perform(.init(.definition(id)), "CLI")
+                return try encodeResponse(response)
+
+            case "workflow.runs":
+                let offset = p["offset"]?.intValue ?? 0
+                let limit = p["limit"]?.intValue
+                let defFilter = try optionalUUID(p, "definition_id")
+                guard offset >= 0 else {
+                    throw APIError.invalidParams("offset must be >= 0.")
+                }
+                if let limit, limit < 1 {
+                    throw APIError.invalidParams("limit must be >= 1.")
+                }
+                if defFilter == nil && limit == nil {
+                    let response = try await perform(.init(.runs(offset: offset)), "CLI")
+                    return try encodeResponse(response)
+                }
+                let (allRuns, hostID) = try await fetchAllRuns(perform: perform)
+                let filtered = defFilter.map { id in allRuns.filter { $0.definitionID == id } } ?? allRuns
+                let pageStart = min(offset, filtered.count)
+                let effectiveLimit = limit ?? filtered.count
+                let pageEnd = min(pageStart + effectiveLimit, filtered.count)
+                let pageItems = Array(filtered[pageStart..<pageEnd])
+                let nextOffset: Int? = pageEnd < filtered.count ? pageEnd : nil
+                var response = AgentWorkflowResponse(hostID: hostID)
+                response.runs = AgentWorkflowPage(items: pageItems, nextOffset: nextOffset)
+                return try encodeResponse(response)
+
+            case "workflow.run":
+                let id = try requireUUID(p, "id")
+                let response = try await perform(.init(.run(id)), "CLI")
+                return try encodeResponse(response)
+
+            case "workflow.invocations":
+                let runID = try requireUUID(p, "run_id")
+                let offset = p["offset"]?.intValue ?? 0
+                let response = try await perform(.init(.invocations(runID: runID, offset: offset)), "CLI")
+                return try encodeResponse(response)
+
+            case "workflow.text":
+                let runID = try requireUUID(p, "run_id")
+                let invocationID = try requireUUID(p, "invocation_id")
+                let partRaw = p["part"]?.stringValue ?? "result"
+                guard let part = ManageAgentWorkflows.TextPart(rawValue: partRaw) else {
+                    throw APIError.invalidParams("part must be 'input' or 'result'.")
+                }
+                let offset = p["offset"]?.intValue ?? 0
+                let response = try await perform(
+                    .init(.text(runID: runID, invocationID: invocationID, part: part, offset: offset)),
+                    "CLI"
+                )
+                return try encodeResponse(response)
+
+            case "workflow.approvals":
+                var pending: [JSONValue] = []
+                if let runFilter = try optionalUUID(p, "run_id") {
+                    let runResp = try await perform(.init(.run(runFilter)), "CLI")
+                    if let state = runResp.run, let approvalID = state.summary.pendingApprovalID {
+                        let proposal = try? await perform(
+                            .init(.text(runID: state.summary.id, invocationID: approvalID, part: .input, offset: 0)),
+                            "CLI"
+                        ).text?.text
+                        pending.append(.object(buildApprovalRecord(state: state, invocationID: approvalID, proposalText: proposal)))
+                    }
+                } else {
+                    let (allRuns, _) = try await fetchAllRuns(perform: perform)
+                    for run in allRuns {
+                        guard let approvalID = run.pendingApprovalID else { continue }
+                        let runResp = try await perform(.init(.run(run.id)), "CLI")
+                        guard let state = runResp.run else { continue }
+                        let proposal = try? await perform(
+                            .init(.text(runID: run.id, invocationID: approvalID, part: .input, offset: 0)),
+                            "CLI"
+                        ).text?.text
+                        pending.append(.object(buildApprovalRecord(state: state, invocationID: approvalID, proposalText: proposal)))
+                    }
+                }
+                return ["approvals": .array(pending)]
+
+            case "workflow.background_result":
+                let runID = try requireUUID(p, "run_id")
+                let invocationID: UUID
+                if let explicit = try optionalUUID(p, "invocation_id") {
+                    invocationID = explicit
+                } else {
+                    let runResp = try await perform(.init(.run(runID)), "CLI")
+                    let candidates = runResp.backgroundResultInvocationIDs ?? []
+                    guard candidates.count == 1, let only = candidates.first else {
+                        if candidates.isEmpty {
+                            throw APIError.notFound("Workflow run \(runID.uuidString) has no pending background result.")
+                        }
+                        throw APIError.invalidParams("Workflow run \(runID.uuidString) has \(candidates.count) background results; specify an invocation UUID.")
+                    }
+                    invocationID = only
+                }
+                let offset = p["offset"]?.intValue ?? 0
+                let response = try await perform(
+                    .init(.backgroundResult(runID: runID, invocationID: invocationID, offset: offset)),
+                    "CLI"
+                )
+                return try encodeResponse(response)
+
+            case "workflow.validate":
+                guard let defValue = p["definition"] else {
+                    throw APIError.invalidParams("definition JSON object is required.")
+                }
+                let definition = try defValue.decode(AgentWorkflowDefinition.self)
+                try AgentWorkflowWire.validate(definition)
+                return try ["valid": .bool(true), "definition": JSONValue(encoding: AgentWorkflowDefinitionSummary(definition))]
+
+            case "workflow.save":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                guard let defValue = p["definition"] else {
+                    throw APIError.invalidParams("definition JSON object is required.")
+                }
+                let definition = try defValue.decode(AgentWorkflowDefinition.self)
+                try AgentWorkflowWire.validate(definition)
+                let expectedRevision = p["revision"]?.intValue
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(
+                    .init(.save(definition, expectedRevision: expectedRevision), expectedHostID: hostID),
+                    "CLI"
+                )
+                return try encodeResponse(response)
+
+            case "workflow.delete":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let id = try requireUUID(p, "id")
+                guard let revision = p["revision"]?.intValue, revision >= 1 else {
+                    throw APIError.invalidParams("revision >= 1 is required.")
+                }
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(
+                    .init(.deleteDefinition(id, expectedRevision: revision), expectedHostID: hostID),
+                    "CLI"
+                )
+                return try encodeResponse(response)
+
+            case "workflow.start":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let id = try requireUUID(p, "id")
+                guard let revision = p["revision"]?.intValue, revision >= 1 else {
+                    throw APIError.invalidParams("revision >= 1 is required.")
+                }
+                let requestID = try requireUUID(p, "request_id")
+                guard
+                    let expiresRaw = p["expires_at"]?.stringValue,
+                    let expiresAt = ISO8601DateFormatter().date(from: expiresRaw) else {
+                    throw APIError.invalidParams("expires_at must be an ISO-8601 timestamp.")
+                }
+                let notifyOnCompletion: Bool?
+                if let rawNotify = p["notify"], rawNotify != .null {
+                    guard let value = rawNotify.boolValue else {
+                        throw APIError.invalidParams("notify must be a boolean.")
+                    }
+                    guard supportsStartNotifyOverride else {
+                        let target = hostLabel ?? "remote Host"
+                        throw CLIRemoteHostBridge.BridgeError(
+                            code: "unsupported_on_remote_host",
+                            message: "Per-run --notify override on workflow start is not supported by '\(target)'. Update CtrlX on that Mac."
+                        )
+                    }
+                    notifyOnCompletion = value
+                } else {
+                    notifyOnCompletion = nil
+                }
+                var initialInput: AgentWorkflowInput? = try p["initial_input"].map { try $0.decode(AgentWorkflowInput.self) }
+                var additionalAttachmentIDs: [UUID]?
+                if case let .array(rawAttachments) = p["attachment_ids"], !rawAttachments.isEmpty {
+                    let parsedAttachmentIDs: [UUID] = try rawAttachments.map { item in
+                        guard let raw = item.stringValue, let uuid = UUID(uuidString: raw) else {
+                            throw APIError.invalidParams("Every entry in attachment_ids must be a valid UUID.")
+                        }
+                        return uuid
+                    }
+                    if var existing = initialInput {
+                        var merged = existing.attachmentIDs
+                        for uuid in parsedAttachmentIDs where !merged.contains(uuid) {
+                            merged.append(uuid)
+                        }
+                        existing.attachmentIDs = merged
+                        initialInput = existing
+                    } else if supportsStartAttachmentMerge {
+                        // Updated Hosts atomically merge `additionalAttachmentIDs` onto the saved
+                        // definition's initialInput and record the caller's exact attachment choice
+                        // for idempotent retries even after definition edits or deletion (R69, R70).
+                        var deduplicated: [UUID] = []
+                        for uuid in parsedAttachmentIDs where !deduplicated.contains(uuid) {
+                            deduplicated.append(uuid)
+                        }
+                        additionalAttachmentIDs = deduplicated
+                    } else {
+                        // Baseline v13 Hosts lack server-side `additionalAttachmentIDs` merge and
+                        // cannot distinguish preset vs appended attachments across definition edits
+                        // or deletions; fail closed before sending any RPC (R69, R70).
+                        let target = hostLabel ?? "remote Host"
+                        throw CLIRemoteHostBridge.BridgeError(
+                            code: "unsupported_on_remote_host",
+                            message: "Appending --attachment without --task on workflow start is not supported by '\(target)'. Update CtrlX on that Mac or pass --task."
+                        )
+                    }
+                }
+                let roleBindings: [UUID: AgentWorkflowTarget]?
+                if let rawBindings = p["role_bindings"] {
+                    let decoded = try rawBindings.decode([String: AgentWorkflowTarget].self)
+                    var map: [UUID: AgentWorkflowTarget] = [:]
+                    for (k, v) in decoded {
+                        guard let roleUUID = UUID(uuidString: k) else {
+                            throw APIError.invalidParams("Invalid role UUID '\(k)' in role_bindings.")
+                        }
+                        map[roleUUID] = v
+                    }
+                    roleBindings = map
+                } else {
+                    roleBindings = nil
+                }
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(
+                    .init(.start(
+                        definitionID: id,
+                        expectedRevision: revision,
+                        requestID: requestID,
+                        authorizationExpiresAt: expiresAt,
+                        initialInput: initialInput,
+                        roleBindings: roleBindings,
+                        notifyOnAgentCompletion: notifyOnCompletion,
+                        additionalAttachmentIDs: additionalAttachmentIDs
+                    ), expectedHostID: hostID),
+                    "CLI"
+                )
+                if let rejection = response.startRejection {
+                    throw WorkflowStartRejectedError(rejection: rejection)
+                }
+                return try encodeResponse(response)
+
+            case "workflow.pause":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let id = try requireUUID(p, "id")
+                guard let revision = p["revision"]?.intValue, revision >= 1 else {
+                    throw APIError.invalidParams("revision >= 1 is required.")
+                }
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(.init(.pause(id, expectedRevision: revision), expectedHostID: hostID), "CLI")
+                return try encodeResponse(response)
+
+            case "workflow.resume":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let id = try requireUUID(p, "id")
+                guard let revision = p["revision"]?.intValue, revision >= 1 else {
+                    throw APIError.invalidParams("revision >= 1 is required.")
+                }
+                let roundLimit = p["round_limit"]?.intValue
+                let hostID = try await expectedMutationHostID()
+                if let expiresRaw = p["expires_at"]?.stringValue {
+                    guard let expiresAt = ISO8601DateFormatter().date(from: expiresRaw) else {
+                        throw APIError.invalidParams("expires_at must be an ISO-8601 timestamp.")
+                    }
+                    let response = try await perform(
+                        .init(.renewAndResume(id, expectedRevision: revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt), expectedHostID: hostID),
+                        "CLI"
+                    )
+                    return try encodeResponse(response)
+                }
+                let response = try await perform(
+                    .init(.resume(id, expectedRevision: revision, roundLimit: roundLimit), expectedHostID: hostID),
+                    "CLI"
+                )
+                return try encodeResponse(response)
+
+            case "workflow.renew":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let id = try requireUUID(p, "id")
+                guard let revision = p["revision"]?.intValue, revision >= 1 else {
+                    throw APIError.invalidParams("revision >= 1 is required.")
+                }
+                guard
+                    let expiresRaw = p["expires_at"]?.stringValue,
+                    let expiresAt = ISO8601DateFormatter().date(from: expiresRaw) else {
+                    throw APIError.invalidParams("expires_at must be an ISO-8601 timestamp.")
+                }
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(
+                    .init(.renewAndResume(id, expectedRevision: revision, roundLimit: p["round_limit"]?.intValue, authorizationExpiresAt: expiresAt), expectedHostID: hostID),
+                    "CLI"
+                )
+                return try encodeResponse(response)
+
+            case "workflow.remind":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let runID = try requireUUID(p, "run_id")
+                guard let revision = p["revision"]?.intValue, revision >= 1 else {
+                    throw APIError.invalidParams("revision >= 1 is required.")
+                }
+                let invocationID: UUID
+                if let explicit = try optionalUUID(p, "invocation_id") {
+                    invocationID = explicit
+                } else {
+                    var awaiting: [UUID] = []
+                    var offset = 0
+                    while true {
+                        let pageResp = try await perform(.init(.invocations(runID: runID, offset: offset)), "CLI")
+                        guard let page = pageResp.invocations else { break }
+                        for inv in page.items where inv.awaitingStepCompletion {
+                            awaiting.append(inv.id)
+                        }
+                        guard let next = page.nextOffset, next > offset else { break }
+                        offset = next
+                    }
+                    guard awaiting.count == 1, let only = awaiting.first else {
+                        if awaiting.isEmpty {
+                            throw APIError.notFound("Workflow run \(runID.uuidString) has no invocation awaiting step completion.")
+                        }
+                        throw APIError.invalidParams("Workflow run \(runID.uuidString) has \(awaiting.count) invocations awaiting completion; specify an invocation UUID.")
+                    }
+                    invocationID = only
+                }
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(
+                    .init(.remindStep(runID: runID, invocationID: invocationID, expectedRevision: revision), expectedHostID: hostID),
+                    "CLI"
+                )
+                return try encodeResponse(response)
+
+            case "workflow.end":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let id = try requireUUID(p, "id")
+                guard let revision = p["revision"]?.intValue, revision >= 1 else {
+                    throw APIError.invalidParams("revision >= 1 is required.")
+                }
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(.init(.end(id, expectedRevision: revision), expectedHostID: hostID), "CLI")
+                return try encodeResponse(response)
+
+            case "workflow.delete_run":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let id = try requireUUID(p, "id")
+                let revision: Int
+                if let explicit = p["revision"]?.intValue {
+                    guard explicit >= 1 else { throw APIError.invalidParams("revision >= 1 is required.") }
+                    revision = explicit
+                } else {
+                    let runResp = try await perform(.init(.run(id)), "CLI")
+                    guard let summary = runResp.run?.summary else {
+                        throw APIError.notFound("Workflow run \(id.uuidString) not found.")
+                    }
+                    guard summary.status.isTerminal else {
+                        throw APIError.invalidParams("Only completed or ended workflow runs can be deleted (current status: \(summary.status.rawValue)).")
+                    }
+                    revision = summary.revision
+                }
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(.init(.deleteRun(id, expectedRevision: revision), expectedHostID: hostID), "CLI")
+                return try encodeResponse(response)
+
+            case "workflow.accept_background":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let runID = try requireUUID(p, "run_id")
+                guard
+                    let revision = p["revision"]?.intValue, revision >= 1,
+                    let sha256 = p["sha256"]?.stringValue, !sha256.isEmpty else {
+                    throw APIError.invalidParams("revision >= 1 and sha256 are required.")
+                }
+                let invocationID: UUID
+                if let explicit = try optionalUUID(p, "invocation_id") {
+                    invocationID = explicit
+                } else {
+                    let runResp = try await perform(.init(.run(runID)), "CLI")
+                    let candidates = runResp.backgroundResultInvocationIDs ?? []
+                    guard candidates.count == 1, let only = candidates.first else {
+                        if candidates.isEmpty {
+                            throw APIError.notFound("Workflow run \(runID.uuidString) has no pending background result.")
+                        }
+                        throw APIError.invalidParams("Workflow run \(runID.uuidString) has \(candidates.count) background results; specify an invocation UUID.")
+                    }
+                    invocationID = only
+                }
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(
+                    .init(.acceptBackgroundResult(runID: runID, invocationID: invocationID, expectedRevision: revision, sha256: sha256), expectedHostID: hostID),
+                    "CLI"
+                )
+                return try encodeResponse(response)
+
+            case "workflow.decide_approval":
+                let runID = try requireUUID(p, "run_id")
+                let invocationID: UUID = if p["invocation_id"] != nil {
+                    try requireUUID(p, "invocation_id")
+                } else {
+                    try requireUUID(p, "approval_id")
+                }
+                guard let approve = p["approve"]?.boolValue else {
+                    throw APIError.invalidParams("boolean approve is required.")
+                }
+                let explicitRevision = p["revision"]?.intValue
+                if let explicitRevision, explicitRevision < 1 {
+                    throw APIError.invalidParams("revision must be >= 1.")
+                }
+                let note = p["note"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                // Read the current run + proposal BEFORE showing the Tier 3B confirmation
+                // dialog so the human reviewer sees the exact target, action, verification
+                // state, and proposal content, and stale proposals fail before prompting.
+                let runResp = try await perform(.init(.run(runID)), "CLI")
+                guard let runState = runResp.run else {
+                    throw APIError.notFound("Workflow run '\(runID.uuidString)' not found.")
+                }
+                let revision = explicitRevision ?? runState.summary.revision
+                guard
+                    runState.summary.revision == revision,
+                    runState.summary.pendingApprovalID == invocationID,
+                    let approval = runState.approvals?[invocationID],
+                    approval.approved == nil else {
+                    throw AgentWorkflowError("The approval changed. Reload the workflow before deciding.")
+                }
+                let proposalText = try? await perform(
+                    .init(.text(runID: runID, invocationID: invocationID, part: .input, offset: 0)),
+                    "CLI"
+                ).text?.text
+                let verb = approve ? "Approve" : "Reject"
+                let message = buildApprovalPromptMessage(
+                    verb: verb,
+                    state: runState,
+                    invocationID: invocationID,
+                    approval: approval,
+                    revision: revision,
+                    proposalText: proposalText,
+                    note: note,
+                    hostLabel: hostLabel
+                )
+                try await authorizer.authorize(
+                    .operatorHumanConfirmed(
+                        title: "\(verb) Workflow Gate?",
+                        message: message
+                    ),
+                    peer: peer
+                )
+                let hostID = try optionalUUID(p, "expected_host_id") ?? runResp.hostID
+                let operatorName: String
+                if let note, !note.isEmpty {
+                    let boundedNote = String(note.prefix(120))
+                    operatorName = "CLI Operator (\(boundedNote))"
+                } else {
+                    operatorName = "CLI Operator"
+                }
+                let response = try await perform(
+                    .init(.decideApproval(runID: runID, invocationID: invocationID, expectedRevision: revision, approve: approve), expectedHostID: hostID),
+                    operatorName
+                )
+                return try encodeResponse(response)
+
+            case "workflow.attachment.upload":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                guard let path = p["path"]?.stringValue, path.hasPrefix("/") else {
+                    throw APIError.invalidParams("Absolute file path is required.")
+                }
+                let fileURL = URL(fileURLWithPath: path)
+                let explicitName = p["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = (explicitName?.isEmpty == false ? explicitName! : fileURL.lastPathComponent)
+                let explicitMediaType = p["media_type"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                // Reuse the shared extension-to-MIME mapping when `--media-type` is omitted so
+                // video/audio/Markdown files keep their real media type and unknown types fail clearly (R65).
+                let mediaType: String
+                if let explicitMediaType, !explicitMediaType.isEmpty {
+                    mediaType = explicitMediaType
+                } else {
+                    mediaType = try AgentWorkflowEndpoint.attachmentMediaType(for: fileURL)
+                }
+
+                // Stream regular files up to `FileBrowserLimits.maximumUploadBytes` (1 GiB) in
+                // bounded chunks rather than buffering the entire file under the 2 MiB text cap (R66).
+                let stream = try openAttachmentStream(path, FileBrowserLimits.maximumUploadBytes)
+                defer { stream.close() }
+                guard stream.size > 0 else {
+                    throw AgentWorkflowError("Choose a non-empty regular file up to 1 GiB.")
+                }
+
+                let uploadID = UUID()
+                let hostID = try await expectedMutationHostID()
+
+                // Only buffer small PNG/JPEG candidates (<= 512 KiB) to test whether they fit
+                // `AgentWorkflowWire.imageEncodedBytes` for the single-shot `.image` fast path (R64, R66).
+                var bufferedSmallImage: (data: Data, sha256: String)?
+                var singleImageOperation: ManageAgentWorkflows.Operation?
+                if ["image/png", "image/jpeg"].contains(mediaType), stream.size <= SendDroppedFiles.maxRawBytes {
+                    var data = Data()
+                    data.reserveCapacity(stream.size)
+                    while data.count < stream.size {
+                        try Task.checkCancellation()
+                        let remaining = stream.size - data.count
+                        let toRead = min(AgentWorkflowWire.attachmentChunkBytes, remaining)
+                        guard let chunk = try await stream.readChunk(toRead), !chunk.isEmpty else {
+                            throw AgentWorkflowError("The source file changed during upload.")
+                        }
+                        data.append(chunk)
+                    }
+                    if let extra = try await stream.readChunk(1), !extra.isEmpty {
+                        throw AgentWorkflowError("The source file changed during upload.")
+                    }
+                    try stream.verifyUnchanged()
+                    let sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                    bufferedSmallImage = (data, sha256)
+                    let candidateOp = ManageAgentWorkflows.Operation.uploadAttachment(
+                        .image(id: uploadID, name: name, mediaType: mediaType, data: data, sha256: sha256)
+                    )
+                    if (try? JSONEncoder().encode(ManageAgentWorkflows(candidateOp, expectedHostID: hostID)).count) ?? Int.max <= AgentWorkflowWire.imageEncodedBytes {
+                        singleImageOperation = candidateOp
+                    }
+                }
+
+                try Task.checkCancellation()
+                let response: AgentWorkflowResponse
+                let expectedSHA256: String
+                do {
+                    if let singleImageOperation, let bufferedSmallImage {
+                        expectedSHA256 = bufferedSmallImage.sha256
+                        response = try await perform(.init(singleImageOperation, expectedHostID: hostID), "CLI")
+                    } else {
+                        let beginResp = try await perform(
+                            .init(.uploadAttachment(.begin(id: uploadID, name: name, mediaType: mediaType, size: stream.size)), expectedHostID: hostID),
+                            "CLI"
+                        )
+                        guard beginResp.uploadedOffset == 0 else {
+                            throw AgentWorkflowError("The Host could not start the attachment upload.")
+                        }
+                        var offset = 0
+                        if let bufferedSmallImage {
+                            while offset < bufferedSmallImage.data.count {
+                                try Task.checkCancellation()
+                                let end = min(offset + AgentWorkflowWire.attachmentChunkBytes, bufferedSmallImage.data.count)
+                                let chunk = Data(bufferedSmallImage.data[offset..<end])
+                                let appendResp = try await perform(
+                                    .init(.uploadAttachment(.append(id: uploadID, offset: offset, data: chunk)), expectedHostID: hostID),
+                                    "CLI"
+                                )
+                                offset = end
+                                guard appendResp.uploadedOffset == offset else {
+                                    throw AgentWorkflowError("The Host could not acknowledge the attachment chunk.")
+                                }
+                            }
+                            expectedSHA256 = bufferedSmallImage.sha256
+                        } else {
+                            var hasher = SHA256()
+                            while offset < stream.size {
+                                try Task.checkCancellation()
+                                let remaining = stream.size - offset
+                                let toRead = min(AgentWorkflowWire.attachmentChunkBytes, remaining)
+                                guard let chunk = try await stream.readChunk(toRead), !chunk.isEmpty else {
+                                    throw AgentWorkflowError("The source file changed during upload.")
+                                }
+                                hasher.update(data: chunk)
+                                let appendResp = try await perform(
+                                    .init(.uploadAttachment(.append(id: uploadID, offset: offset, data: chunk)), expectedHostID: hostID),
+                                    "CLI"
+                                )
+                                offset += chunk.count
+                                guard appendResp.uploadedOffset == offset else {
+                                    throw AgentWorkflowError("The Host could not acknowledge the attachment chunk.")
+                                }
+                            }
+                            if let extra = try await stream.readChunk(1), !extra.isEmpty {
+                                throw AgentWorkflowError("The source file changed during upload.")
+                            }
+                            try stream.verifyUnchanged()
+                            expectedSHA256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                        }
+                        try Task.checkCancellation()
+                        try stream.verifyUnchanged()
+                        response = try await perform(
+                            .init(.uploadAttachment(.finish(id: uploadID, sha256: expectedSHA256)), expectedHostID: hostID),
+                            "CLI"
+                        )
+                    }
+                    guard
+                        response.uploadedOffset == stream.size,
+                        let attachment = response.attachments?.first,
+                        response.attachments?.count == 1,
+                        attachment.id == uploadID,
+                        attachment.name == name,
+                        attachment.mediaType == mediaType,
+                        attachment.byteCount == Int64(stream.size),
+                        attachment.sha256 == expectedSHA256 else {
+                        throw AgentWorkflowError("The Host returned an invalid attachment receipt.")
+                    }
+                    try Task.checkCancellation()
+                } catch {
+                    await Task { @MainActor in
+                        _ = try? await perform(.init(.uploadAttachment(.cancel(id: uploadID)), expectedHostID: hostID), "CLI")
+                        _ = try? await perform(.init(.discardAttachments([uploadID]), expectedHostID: hostID), "CLI")
+                    }.value
+                    throw error
+                }
+                var encoded = try encodeResponse(response)
+                encoded["attachment_id"] = .string((response.attachments?.first?.id ?? uploadID).uuidString)
+                return encoded
+
+            case "workflow.attachment.discard":
+                try await authorizer.authorize(.operatorStandard, peer: peer)
+                let id = try requireUUID(p, "id")
+                let hostID = try await expectedMutationHostID()
+                let response = try await perform(.init(.discardAttachments([id]), expectedHostID: hostID), "CLI")
+                return try encodeResponse(response)
+
+            default:
+                throw APIError.invalidParams("Unsupported workflow method: \(request.method)")
+            }
+        }
+
+        // MARK: - Pagination & Approval Inspection Helpers
+
+        static func fetchAllDefinitions(
+            perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse
+        ) async throws -> (items: [AgentWorkflowDefinitionSummary], hostID: UUID) {
+            var all: [AgentWorkflowDefinitionSummary] = []
+            var offset = 0
+            var resolvedHostID: UUID?
+            var seenOffsets = Set<Int>()
+            while seenOffsets.insert(offset).inserted {
+                let resp = try await perform(.init(.definitions(offset: offset)), "CLI")
+                resolvedHostID = resp.hostID
+                if let page = resp.definitions {
+                    all.append(contentsOf: page.items)
+                    if let next = page.nextOffset {
+                        offset = next
+                        continue
+                    }
+                }
+                break
+            }
+            guard let hostID = resolvedHostID else {
+                throw AgentWorkflowError("Workflows are unavailable.")
+            }
+            return (all, hostID)
+        }
+
+        static func fetchAllRuns(
+            perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse
+        ) async throws -> (items: [AgentWorkflowRunSummary], hostID: UUID) {
+            var all: [AgentWorkflowRunSummary] = []
+            var offset = 0
+            var resolvedHostID: UUID?
+            var seenOffsets = Set<Int>()
+            while seenOffsets.insert(offset).inserted {
+                let resp = try await perform(.init(.runs(offset: offset)), "CLI")
+                resolvedHostID = resp.hostID
+                if let page = resp.runs {
+                    all.append(contentsOf: page.items)
+                    if let next = page.nextOffset {
+                        offset = next
+                        continue
+                    }
+                }
+                break
+            }
+            guard let hostID = resolvedHostID else {
+                throw AgentWorkflowError("Workflows are unavailable.")
+            }
+            return (all, hostID)
+        }
+
+        static func buildApprovalRecord(
+            state: AgentWorkflowRunState,
+            invocationID: UUID,
+            proposalText: String?
+        ) -> [String: JSONValue] {
+            let approval = state.approvals?[invocationID]
+            let gateNode = state.nodes.first { $0.invocation?.id == invocationID }
+            let actionNode = approval.flatMap { app in state.nodes.first { $0.id == app.actionID } }
+            let iso = ISO8601DateFormatter()
+            var record: [String: JSONValue] = [
+                "run_id": .string(state.summary.id.uuidString),
+                "run_revision": .int(state.summary.revision),
+                "workflow_name": .string(state.summary.name),
+                "invocation_id": .string(invocationID.uuidString),
+                "approval_id": .string(invocationID.uuidString),
+                "node_id": gateNode.map { .string($0.id.uuidString) } ?? .null,
+                "gate_name": gateNode.map { .string($0.name) } ?? .null,
+                "action_node_id": approval.map { .string($0.actionID.uuidString) } ?? .null,
+                "action_node_name": actionNode.map { .string($0.name) } ?? .null,
+                "target_agent": approval.map { .string($0.target.displayName) } ?? .null,
+                "target_directory": approval.map { .string($0.target.workingDirectory) } ?? .null,
+                "target_plugin_id": approval.map { .string($0.target.pluginID) } ?? .null,
+                "round": .int(gateNode?.invocation?.round ?? state.summary.round),
+                "status": .string(gateNode?.invocation?.status.rawValue ?? state.summary.status.rawValue),
+                "expires_at": approval.map { .string(iso.string(from: $0.expiresAt)) } ?? .null,
+                "artifacts_verified": approval?.artifactsVerified.map(JSONValue.bool) ?? .null,
+            ]
+            if let proposalText, !proposalText.isEmpty {
+                if let parsed = AgentWorkflowCandidate.extractProposal(from: proposalText) {
+                    record["action_summary"] = .string(String(parsed.action.prefix(500)))
+                    record["candidate_target"] = .string(parsed.candidate.target)
+                    record["candidate_commit"] = .string(parsed.candidate.commit)
+                    record["candidate_risk"] = .string(String(parsed.candidate.risk.prefix(300)))
+                    record["candidate_artifact_count"] = .int(parsed.candidate.artifacts.count)
+                }
+                record["proposal_excerpt"] = .string(String(proposalText.prefix(600)))
+            } else {
+                record["proposal_excerpt"] = .null
+            }
+            return record
+        }
+
+        static func buildApprovalPromptMessage(
+            verb: String,
+            state: AgentWorkflowRunState,
+            invocationID: UUID,
+            approval: AgentWorkflowApproval,
+            revision: Int,
+            proposalText: String?,
+            note: String?,
+            hostLabel: String?
+        ) -> String {
+            let actionNode = state.nodes.first { $0.id == approval.actionID }
+            let iso = ISO8601DateFormatter()
+            var lines: [String] = []
+            if let hostLabel, !hostLabel.isEmpty {
+                lines.append("Host: \(hostLabel)")
+            }
+            lines.append("\(verb) workflow '\(state.summary.name)' (run \(state.summary.id.uuidString), revision \(revision), invocation \(invocationID.uuidString))")
+            lines.append("Action: \(actionNode?.name ?? approval.actionID.uuidString)")
+            lines.append("Target Agent: \(approval.target.displayName) [\(approval.target.pluginID)] in \(approval.target.workingDirectory)")
+            let verifiedLabel = switch approval.artifactsVerified {
+            case true: "Verified against Git HEAD and SHA-256"
+            case false: "Not verified"
+            case nil: "Not required"
+            }
+            lines.append("Artifacts: \(verifiedLabel)")
+            lines.append("Expires: \(iso.string(from: approval.expiresAt))")
+            if let note, !note.isEmpty {
+                lines.append("Note: \(String(note.prefix(200)))")
+            }
+            if let proposalText, !proposalText.isEmpty {
+                if let parsed = AgentWorkflowCandidate.extractProposal(from: proposalText) {
+                    lines.append("Proposed Action: \(String(parsed.action.prefix(280)))")
+                    lines.append("Candidate: target=\(parsed.candidate.target), commit=\(String(parsed.candidate.commit.prefix(12))), artifacts=\(parsed.candidate.artifacts.count), risk=\(String(parsed.candidate.risk.prefix(180)))")
+                } else {
+                    lines.append("Proposal:\n\(String(proposalText.prefix(400)))")
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        private static func requireUUID(_ p: [String: JSONValue], _ key: String) throws -> UUID {
+            guard let raw = p[key]?.stringValue, let id = UUID(uuidString: raw) else {
+                throw APIError.invalidParams("\(key) must be a valid UUID.")
+            }
+            return id
+        }
+
+        private static func optionalUUID(_ p: [String: JSONValue], _ key: String) throws -> UUID? {
+            guard let value = p[key], value != .null else { return nil }
+            guard let raw = value.stringValue, let id = UUID(uuidString: raw) else {
+                throw APIError.invalidParams("\(key) must be a valid UUID.")
+            }
+            return id
+        }
+
+        private static func encodeResponse(_ response: AgentWorkflowResponse) throws -> [String: JSONValue] {
+            guard case let .object(dict) = try JSONValue(encoding: response) else {
+                return try ["response": JSONValue(encoding: response)]
+            }
+            return dict
+        }
+    }
+#endif

@@ -11,7 +11,7 @@ struct OrbieAgentsCommand: ParsableCommand {
 }
 
 struct OrbieWorkflowsCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsTemplatesCommand.self, OrbieWorkflowsTemplateCommand.self, OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self, OrbieWorkflowsRunsCommand.self, OrbieWorkflowsRunCommand.self, OrbieWorkflowsStartCommand.self, OrbieWorkflowsPauseCommand.self, OrbieWorkflowsResumeCommand.self, OrbieWorkflowsEndCommand.self, OrbieWorkflowsValidateCommand.self, OrbieWorkflowsSaveCommand.self])
+    static let configuration = CommandConfiguration(commandName: "workflows", subcommands: [OrbieWorkflowsTemplatesCommand.self, OrbieWorkflowsTemplateCommand.self, OrbieWorkflowsListCommand.self, OrbieWorkflowsShowCommand.self, OrbieWorkflowsRunsCommand.self, OrbieWorkflowsRunCommand.self, OrbieWorkflowsInvocationsCommand.self, OrbieWorkflowsTextCommand.self, OrbieWorkflowsBackgroundResultCommand.self, OrbieWorkflowsStartCommand.self, OrbieWorkflowsPauseCommand.self, OrbieWorkflowsResumeCommand.self, OrbieWorkflowsEndCommand.self, OrbieWorkflowsValidateCommand.self, OrbieWorkflowsSaveCommand.self])
 }
 
 struct OrbieVocabularyCommand: ParsableCommand {
@@ -351,6 +351,7 @@ struct OrbieWorkflowsShowCommand: ParsableCommand {
 }
 
 private func validateOrbieTargets(_ options: GlobalOptions) throws {
+    try rejectRemoteHost(options, command: "orbie")
     guard options.pane == nil, options.room == nil, options.window == nil else { throw ValidationError("Orbie queries authenticate the calling Agent. Target overrides are not supported.") }
 }
 
@@ -590,6 +591,68 @@ struct OrbieWorkflowsRunCommand: OrbieRPCCommand {
     }
 }
 
+struct OrbieWorkflowsInvocationsCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "invocations", abstract: "List paginated invocations for one workflow run")
+    @Argument(transform: parseOrbieUUID) var runID: UUID
+    @Option var offset = 0
+    @Option var limit = 12
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.invocations"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard (1...24).contains(limit), (0...100_000).contains(offset) else {
+            throw ValidationError("Use limit 1–24 and a nonnegative offset.")
+        }
+        return ["runID": .string(runID.uuidString), "offset": .int(offset), "limit": .int(limit)]
+    }
+}
+
+struct OrbieWorkflowsTextCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "text", abstract: "Read paginated input or verified result text for one workflow invocation")
+    @Argument(transform: parseOrbieUUID) var runID: UUID
+    @Argument(transform: parseOrbieUUID) var invocationID: UUID
+    @Option var part = "result"
+    @Option var offset = 0
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.text"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard part == "result" || part == "input", offset >= 0 else {
+            throw ValidationError("Use --part input|result and a nonnegative --offset.")
+        }
+        return [
+            "runID": .string(runID.uuidString),
+            "invocationID": .string(invocationID.uuidString),
+            "part": .string(part),
+            "offset": .int(offset),
+        ]
+    }
+}
+
+struct OrbieWorkflowsBackgroundResultCommand: OrbieRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "background-result", abstract: "Inspect an unaccepted background reply for one workflow invocation")
+    @Argument(transform: parseOrbieUUID) var runID: UUID
+    @Argument(transform: parseOrbieUUID) var invocationID: UUID
+    @Option var offset = 0
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "orbie.workflows.backgroundResult"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        guard offset >= 0 else { throw ValidationError("Use a nonnegative --offset.") }
+        return [
+            "runID": .string(runID.uuidString),
+            "invocationID": .string(invocationID.uuidString),
+            "offset": .int(offset),
+        ]
+    }
+}
+
 struct OrbieWorkflowControlOptions: ParsableArguments {
     @Argument(transform: parseOrbieUUID) var id: UUID
     @Option var revision: Int
@@ -603,6 +666,7 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     static let configuration = CommandConfiguration(commandName: "start")
     @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID?
     @Flag(name: .customLong("no-summarize")) var noSummarize = false
+    @Flag(name: .long, help: "Notify when the workflow run completes or requires attention") var notify = false
     @OptionGroup var target: OrbieWorkflowControlOptions
     @Option(transform: parseOrbieUUID) var requestID: UUID
     @Option var expiresAt: String
@@ -624,6 +688,9 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
         }
         if noSummarize {
             p["summarize"] = .bool(false)
+        }
+        if notify {
+            p["notify"] = .bool(true)
         }
         guard task == nil || taskFile == nil else { throw ValidationError("Choose --task or --task-file.") }
         let text: String?

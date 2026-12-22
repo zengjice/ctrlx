@@ -59,11 +59,29 @@ final class HostFileTabService {
         }
     }
 
-    func open(sessionName: String, paneID: String, new: Bool = false, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws -> HostFileTab {
+    func open(
+        sessionName: String,
+        paneID: String,
+        new: Bool = false,
+        initialDirectory: String? = nil,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil
+    ) async throws -> HostFileTab {
         guard let resolvePane else { throw FileBrowserError.message("Host Files is unavailable.") }
         let revision = routeRevision
         let pane = try await resolvePane(sessionName, paneID)
         try Task.checkCancellation()
+        let explicitDirectory: String?
+        if let rawDir = initialDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDir.isEmpty {
+            let expanded = (rawDir as NSString).expandingTildeInPath
+            let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: standardized, isDirectory: &isDir), isDir.boolValue else {
+                throw FileBrowserError.message("Directory does not exist on Host: \(rawDir)")
+            }
+            explicitDirectory = standardized
+        } else {
+            explicitDirectory = nil
+        }
         if let expectedWorkspacePane, !expectedWorkspacePane.isSamePane(as: pane.workspaceIdentity) {
             throw FileBrowserError.message("The source terminal changed. Select it again to open Files.")
         }
@@ -82,8 +100,12 @@ final class HostFileTabService {
         let retainedIDs = Set(tabs.map(\.id))
         sourceIdentities = sourceIdentities.filter { retainedIDs.contains($0.key) }
         // There is no await between lookup and insertion: simultaneous opens share one default.
+        // An explicit directory opens a dedicated tab so newly mounted FileBrowserTab views
+        // show the requested path without resetting independent per-Viewer navigation on an
+        // already-open primary tab (R53).
+        let openDedicated = new || explicitDirectory != nil
         if
-            !new, let index = tabs.firstIndex(where: { tab in
+            !openDedicated, let index = tabs.firstIndex(where: { tab in
                 (sourceIdentities[tab.id].map { $0.paneID == pane.workspaceIdentity?.paneID } ?? (tab.sourcePaneID == paneID)) && tab.group == .human && tab.isPrimary
             }) {
             let previous = tabs[index]
@@ -105,8 +127,8 @@ final class HostFileTabService {
             sessionName: pane.sessionName,
             windowID: pane.stableWindowId,
             sourcePaneID: paneID,
-            isPrimary: !new,
-            initialDirectory: projectDirectory(paneID) ?? pane.currentPath
+            isPrimary: !openDedicated,
+            initialDirectory: explicitDirectory ?? projectDirectory(paneID) ?? pane.currentPath
         )
         tabs.append(tab)
         sourceIdentities[tab.id] = pane.workspaceIdentity
@@ -200,8 +222,14 @@ final class HostFileTabService {
 
     func handle(_ operation: FileBrowserTabOperation, paneID: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws -> FileBrowserResponse {
         switch operation {
-        case let .open(sessionName, new):
-            return try .tab(await open(sessionName: sessionName, paneID: paneID, new: new, expectedWorkspacePane: expectedWorkspacePane))
+        case let .open(sessionName, new, initialDirectory):
+            return try .tab(await open(
+                sessionName: sessionName,
+                paneID: paneID,
+                new: new,
+                initialDirectory: initialDirectory,
+                expectedWorkspacePane: expectedWorkspacePane
+            ))
         case let .close(id):
             close(id)
             return .tabClosed

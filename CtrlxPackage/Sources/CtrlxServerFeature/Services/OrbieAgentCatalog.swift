@@ -18,6 +18,11 @@ struct OrbieAgentSummary: Codable, Equatable, Identifiable, Sendable {
     var presetID: String?
     var duties: String?
     var botRevision: Int?
+    var botState: OrbiterBot.State?
+    var nextRunAt: Date?
+    var scheduleIssue: String?
+    var lastRunAt: Date?
+    var lastRunStatus: AgentWorkflowInvocationStatus?
 }
 
 enum OrbieAgentCatalog {
@@ -39,7 +44,13 @@ enum OrbieAgentCatalog {
                 conversationID: current?.conversationID,
                 runtimeID: current?.processRuntimeID,
                 presetID: record.bot?.kind == .vocabulary ? VocabularyOrbiterTask.presetID : record.creation?.vocabularyTask.map { _ in VocabularyOrbiterTask.presetID },
-                duties: record.bot.map { bounded($0.instructions, bytes: 2_048) }, botRevision: record.bot?.revision
+                duties: record.bot.map { bounded($0.instructions, bytes: 2_048) },
+                botRevision: record.bot?.revision,
+                botState: record.bot?.effectiveState,
+                nextRunAt: record.nextRun,
+                scheduleIssue: record.scheduleIssue,
+                lastRunAt: history.last?.completedAt ?? history.last?.createdAt,
+                lastRunStatus: history.last?.status
             )
         }.sorted { $0.updatedAt == $1.updatedAt ? $0.id < $1.id : $0.updatedAt > $1.updatedAt }
     }

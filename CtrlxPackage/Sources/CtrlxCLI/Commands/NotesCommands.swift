@@ -2,7 +2,7 @@ import ArgumentParser
 import Foundation
 
 struct NotesCommand: ParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "notes", abstract: "Manage Host-backed Room notes", subcommands: [NotesRoomsCommand.self, NotesListCommand.self, NotesShowCommand.self, NotesExportCommand.self, NotesCreateCommand.self, NotesUpdateCommand.self, NotesStatusCommand.self, NotesReminderCommand.self, NotesDeleteCommand.self], aliases: ["note"])
+    static let configuration = CommandConfiguration(commandName: "notes", abstract: "Manage Host-backed Room notes", subcommands: [NotesRoomsCommand.self, NotesListCommand.self, NotesShowCommand.self, NotesExportCommand.self, NotesCreateCommand.self, NotesUpdateCommand.self, NotesPatchCommand.self, NotesThumbnailCommand.self, NotesStatusCommand.self, NotesReminderCommand.self, NotesDeleteCommand.self], aliases: ["note"])
 }
 
 protocol LocalRPCCommand: ParsableCommand {
@@ -24,7 +24,7 @@ extension LocalRPCCommand {
 
     func run() throws {
         let response = try executeLocalRequest(method: method, params: parameters(), options: options, timeout: timeout, requiredMethods: requiredMethods)
-        printResponse(response, json: options.json)
+        printResponse(response, json: options.json, method: method)
     }
 }
 
@@ -56,6 +56,14 @@ func notesTarget(_ options: GlobalOptions) throws -> [String: JSONValue] {
 func notesUUID(_ value: String) throws -> String {
     guard let id = UUID(uuidString: value) else { throw ValidationError("Expected a note or revision UUID from notes list/show.") }
     return id.uuidString
+}
+
+func notesContentID(_ value: String) throws -> String {
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard trimmed.count == 64, trimmed.allSatisfy(\.isHexDigit) else {
+        throw ValidationError("Expected a 64-character hex image contentID (or omit --image-id and use --index <N>).")
+    }
+    return trimmed
 }
 
 func localCLIPath(_ value: String) -> String {
@@ -269,5 +277,73 @@ struct NotesDeleteCommand: LocalRPCCommand {
 
     func parameters() throws -> [String: JSONValue] {
         try note.parameters(options).merging(["revision": .string(notesUUID(revision))]) { _, new in new }
+    }
+}
+
+struct NotesPatchCommand: LocalRPCCommand {
+    static let configuration = CommandConfiguration(commandName: "patch", abstract: "Apply incremental RoomNoteContentPatch blocks to a note with revision check")
+    @OptionGroup var note: NoteIDOptions
+    @Option var revision: String
+    @Option(name: [.customLong("file"), .customLong("operations-file")], help: "JSON file encoding RoomNoteContentPatch ({\"blocks\": [...]})") var file: String
+    @OptionGroup var options: GlobalOptions
+    var method: String {
+        "notes.patch"
+    }
+
+    func parameters() throws -> [String: JSONValue] {
+        let path = localCLIPath(file)
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        guard data.count <= 16 * 1_024 * 1_024 else { throw ValidationError("--file exceeds 16 MiB.") }
+        let decoded = try JSONDecoder().decode(JSONValue.self, from: data)
+        guard case let .object(obj) = decoded, case .array = obj["blocks"] else {
+            throw ValidationError("--file must contain a RoomNoteContentPatch JSON object with a 'blocks' array.")
+        }
+        var extra: [String: JSONValue] = try [
+            "revision": .string(notesUUID(revision)),
+        ]
+        if options.remoteHostID != nil {
+            extra["patch"] = decoded
+        } else {
+            extra["patch_file"] = .string(path)
+        }
+        return try note.parameters(options).merging(extra) { _, new in new }
+    }
+}
+
+struct NotesThumbnailCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "thumbnail", abstract: "Fetch a note attachment thumbnail (optionally writing PNG/JPEG bytes to --output)")
+    @OptionGroup var note: NoteIDOptions
+    @Option(name: .customLong("image-id"), help: "64-character hex image contentID (mutually exclusive with --index)") var imageID: String?
+    @Option(name: .long, help: "Zero-based image attachment index (default 0; mutually exclusive with --image-id)") var index: Int?
+    @Option(name: .long, help: "Optional local file path to save the thumbnail bytes") var output: String?
+    @OptionGroup var options: GlobalOptions
+
+    func validate() throws {
+        if imageID != nil && index != nil {
+            throw ValidationError("Specify either --image-id or --index, not both.")
+        }
+        if let index, index < 0 {
+            throw ValidationError("--index must be a nonnegative integer.")
+        }
+    }
+
+    func run() throws {
+        var params = try note.parameters(options)
+        if let imageID {
+            params["image_id"] = try .string(notesContentID(imageID))
+        } else {
+            params["index"] = .int(index ?? 0)
+        }
+        let response = try executeLocalRequest(method: "notes.thumbnail", params: params, options: options, responseLimit: 16 * 1_024 * 1_024)
+        if
+            let output,
+            let encoded = response.result?["data_base64"]?.stringValue,
+            let bytes = Data(base64Encoded: encoded) {
+            let dest = localCLIPath(output)
+            try bytes.write(to: URL(fileURLWithPath: dest), options: .atomic)
+            printResponse(.init(id: response.id, result: ["output": .string(dest), "bytes": .int(bytes.count)]), json: options.json)
+        } else {
+            printResponse(response, json: options.json)
+        }
     }
 }

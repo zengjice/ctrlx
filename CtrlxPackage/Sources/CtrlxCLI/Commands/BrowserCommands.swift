@@ -3,6 +3,11 @@ import Darwin
 import Dependencies
 import Foundation
 
+struct BrowserCommonOptions: ParsableArguments {
+    @Option(name: .long, help: "Custom CtrlX socket path") var socket: String?
+    @Flag(name: .long, help: "Output as JSON (default)") var json = false
+}
+
 struct BrowserCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "browser",
@@ -21,9 +26,16 @@ struct BrowserPageCommand: ParsableCommand {
     @Option(help: "New artifact path; never overwrites an existing file") var output: String?
     @Option(help: "UTF-8 JavaScript for eval/init add, or a JSON object for webmcp invoke; max 48 KB") var inputFile: String?
     @Flag(help: "Read eval/init/WebMCP input from a pipe instead of a file or inline argument; max 48 KB") var inputStdin = false
+    @OptionGroup var browserOptions: BrowserCommonOptions
     @Argument(parsing: .captureForPassthrough) var arguments: [String]
 
     func run() throws {
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
+            try runPage()
+        }
+    }
+
+    private func runPage() throws {
         var words = arguments.first == "--" ? Array(arguments.dropFirst()) : arguments
         guard inputFile == nil || !inputStdin else { throw ValidationError("Choose --input-file or --input-stdin, not both.") }
         if let inputFile {
@@ -57,15 +69,18 @@ struct BrowserBatchCommand: ParsableCommand {
     @Option var tab: String
     @Option(help: "JSON array of argv arrays, or objects with command (argv) and optional output (new artifact path)") var commandsJSON: String
     @Flag(help: "Continue after failures without retrying them; inspect per-step success. Exit status remains failure if any step fails.") var continueOnError = false
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func run() throws {
-        let steps = try AgentBrowserBatch.decode(Data(commandsJSON.utf8))
-        let rows = try JSONSerialization.jsonObject(with: JSONEncoder().encode(steps))
-        let result = try AgentBrowserEngine.perform(["command": "batch", "tab": tab, "steps": rows, "continueOnError": continueOnError], explicit: "vercel")
-        let success = (result as? [[String: Any]])?.allSatisfy { $0["success"] as? Bool == true } == true
-        try print(String(decoding: JSONSerialization.data(withJSONObject: ["ok": success, "result": result], options: [.sortedKeys]), as: UTF8.self))
-        if !success {
-            throw ExitCode.failure
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
+            let steps = try AgentBrowserBatch.decode(Data(commandsJSON.utf8))
+            let rows = try JSONSerialization.jsonObject(with: JSONEncoder().encode(steps))
+            let result = try AgentBrowserEngine.perform(["command": "batch", "tab": tab, "steps": rows, "continueOnError": continueOnError], explicit: "vercel")
+            let success = (result as? [[String: Any]])?.allSatisfy { $0["success"] as? Bool == true } == true
+            try print(String(decoding: JSONSerialization.data(withJSONObject: ["ok": success, "result": result], options: [.sortedKeys]), as: UTF8.self))
+            if !success {
+                throw ExitCode.failure
+            }
         }
     }
 }
@@ -75,16 +90,19 @@ struct BrowserSetupCommand: ParsableCommand {
     @Option var tab: String
     @Flag(help: "Install upstream React DevTools hook before subsequent page scripts") var react = false
     @Option(parsing: .singleValue, help: "UTF-8 init script, up to four files; omitting all options clears future injection") var initScript: [String] = []
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func run() throws {
-        guard initScript.count <= 4 else { throw ValidationError("At most four init scripts.") }
-        let sources = try initScript.map { path -> String in
-            let data = try ManagedAgentBrowser.readBaseline(path, image: false)
-            guard data.count <= 48_000, let source = String(data: data, encoding: .utf8) else { throw ValidationError("Init script must be UTF-8 and at most 48 KB.") }
-            return source
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
+            guard initScript.count <= 4 else { throw ValidationError("At most four init scripts.") }
+            let sources = try initScript.map { path -> String in
+                let data = try ManagedAgentBrowser.readBaseline(path, image: false)
+                guard data.count <= 48_000, let source = String(data: data, encoding: .utf8) else { throw ValidationError("Init script must be UTF-8 and at most 48 KB.") }
+                return source
+            }
+            let result = try AgentBrowserEngine.perform(["command": "setup", "tab": tab, "react": react, "sources": sources], explicit: "vercel")
+            try print(String(decoding: JSONSerialization.data(withJSONObject: ["ok": true, "result": result], options: [.sortedKeys]), as: UTF8.self))
         }
-        let result = try AgentBrowserEngine.perform(["command": "setup", "tab": tab, "react": react, "sources": sources], explicit: "vercel")
-        try print(String(decoding: JSONSerialization.data(withJSONObject: ["ok": true, "result": result], options: [.sortedKeys]), as: UTF8.self))
     }
 }
 
@@ -99,8 +117,15 @@ struct BrowserRecordCommand: ParsableCommand {
     @Option(help: "Optional new PNG path for an upstream contact sheet") var contactSheet: String?
     @Option(help: "Changed-pixel ratio for contact-sheet selection, 0...1") var contactSheetThreshold = 0.05
     @Option(help: "Optional JSON argv-array batch to execute while recording; stop on first failure") var commandsJSON: String?
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func run() throws {
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
+            try runRecord()
+        }
+    }
+
+    private func runRecord() throws {
         guard (1...10).contains(seconds), !FileManager.default.fileExists(atPath: output) else { throw ValidationError("Use 1...10 seconds and a new output path.") }
         try AgentBrowserPageCommand.validateRecording(format: format, fps: fps)
         guard contactSheetThreshold.isFinite, (0...1).contains(contactSheetThreshold) else { throw ValidationError("Contact sheet threshold must be 0...1.") }
@@ -160,6 +185,7 @@ struct BrowserRecordCommand: ParsableCommand {
 /// Read-only diagnosis. Does not create credentials or launch the browser.
 struct BrowserIdentityCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "identity", abstract: "Identify the calling Codex or Claude Code without opening the browser (no credentials printed)")
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func run() throws {
         @Dependency(AgentBrowserProcessClient.self) var processes
@@ -212,8 +238,15 @@ struct BrowserActionCommand: ParsableCommand {
     @Option(help: "Read controls offset (default 0)") var controlOffset: Int?
     @Option(help: "Read controls page size (1...100; default 100)") var controlLimit: Int?
     @Option(help: "New PNG path; never overwrites an existing file") var output: String?
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func run() throws {
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
+            try runAction()
+        }
+    }
+
+    private func runAction() throws {
         _ = try AgentBrowserEngine.resolve(engine, saved: nil)
         if new, operation != "open" {
             throw ValidationError("--new is only supported by open.")
@@ -313,22 +346,25 @@ struct BrowserActionCommand: ParsableCommand {
 struct BrowserEngineCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "engine", abstract: "Read/set this agent instance's engine: vercel (default) or ctrlx; existing tabs and logins are kept")
     @Argument var name: String?
+    @OptionGroup var browserOptions: BrowserCommonOptions
 
     func run() throws {
-        if let name {
-            _ = try AgentBrowserEngine.resolve(name, saved: nil)
-        }
-        @Dependency(AgentBrowserProcessClient.self) var processes
-        let owner = try processes.callingAgent(from: getppid(), uid: getuid())
-        let selected = try AgentBrowserTransport.withRunContext(for: owner) { url, context in
-            try processes.validate(owner)
+        try AgentBrowserSocketContext.$socketPath.withValue(browserOptions.socket) {
             if let name {
-                context["engine"] = name
-                try AgentBrowserTransport.writePrivateJSON(context, to: url)
+                _ = try AgentBrowserEngine.resolve(name, saved: nil)
             }
-            return try AgentBrowserEngine.resolve(nil, saved: context["engine"] as? String).rawValue
+            @Dependency(AgentBrowserProcessClient.self) var processes
+            let owner = try processes.callingAgent(from: getppid(), uid: getuid())
+            let selected = try AgentBrowserTransport.withRunContext(for: owner) { url, context in
+                try processes.validate(owner)
+                if let name {
+                    context["engine"] = name
+                    try AgentBrowserTransport.writePrivateJSON(context, to: url)
+                }
+                return try AgentBrowserEngine.resolve(nil, saved: context["engine"] as? String).rawValue
+            }
+            print("{\"engine\":\"\(selected)\",\"scope\":\"calling-agent\",\"vercelVersion\":\"\(ManagedAgentBrowser.version)\"}")
         }
-        print("{\"engine\":\"\(selected)\",\"scope\":\"calling-agent\",\"vercelVersion\":\"\(ManagedAgentBrowser.version)\"}")
     }
 }
 

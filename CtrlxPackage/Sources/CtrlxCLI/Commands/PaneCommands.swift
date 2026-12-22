@@ -43,27 +43,36 @@ struct SplitPaneCommand: ParsableCommand {
         abstract: "Split pane (left/right/up/down, default: right)"
     )
 
-    @Argument(help: "Split direction: left, right, up, down")
-    var direction = "right"
+    @Argument(help: "Split direction: left, right, up, down") var direction = "right"
 
-    @Option(name: .long, help: "Working directory for the new pane (defaults to $HOME)")
-    var path: String?
+    @Option(name: .long, help: "Working directory for the new pane (defaults to $HOME)") var path: String?
 
     @Option(
         name: .long,
         help: "Run this command/shell as the new pane's process instead of the default shell."
-    )
-    var shell: String?
+    ) var shell: String?
+
+    @Option(name: .customLong("size-fraction"), help: "Optional split size fraction (0.1–0.9)") var sizeFraction: Double?
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        if let sizeFraction, !(0.1...0.9).contains(sizeFraction) {
+            throw ValidationError("--size-fraction must be between 0.1 and 0.9.")
+        }
         var params: [String: JSONValue] = ["direction": .string(direction)]
         if let pane = options.pane ?? options.callingPaneId {
             params["pane_id"] = .string(pane)
         }
-        if let path { params["path"] = .string(path) }
-        if let shell { params["shell"] = .string(shell) }
+        if let path {
+            params["path"] = .string(hostPathParameter(path, options: options))
+        }
+        if let shell {
+            params["shell"] = .string(shell)
+        }
+        if let sizeFraction {
+            params["size_fraction"] = .double(sizeFraction)
+        }
         let response = try executeRequest(method: "pane.split", params: params, options: options)
         if options.json {
             printResponse(response, json: true)
@@ -81,8 +90,7 @@ struct SelectPaneCommand: ParsableCommand {
         abstract: "Focus a pane"
     )
 
-    @Argument(help: "Pane ID")
-    var id: String
+    @Argument(help: "Pane ID") var id: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -107,8 +115,7 @@ struct CapturePaneCommand: ParsableCommand {
         """
     )
 
-    @Flag(name: .long, help: "Include the entire scrollback history, not just the visible region")
-    var scrollback = false
+    @Flag(name: .long, help: "Include the entire scrollback history, not just the visible region") var scrollback = false
 
     @OptionGroup var options: GlobalOptions
 
@@ -160,8 +167,7 @@ struct SetProgressCommand: ParsableCommand {
         """
     )
 
-    @Argument(help: "Progress value: 0–100, 'indeterminate', 'warning', 'error', or 'clear'/'none'.")
-    var value: String
+    @Argument(help: "Progress value: 0–100, 'indeterminate', 'warning', 'error', or 'clear'/'none'.") var value: String
 
     @OptionGroup var options: GlobalOptions
 
@@ -201,5 +207,84 @@ struct SetProgressCommand: ParsableCommand {
                 }
             }
         }
+    }
+}
+
+struct SetLayoutCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "set-layout",
+        abstract: "Apply a tmux pane layout preset (e.g. tiled, even-horizontal, main-vertical) or layout string"
+    )
+
+    @Argument(help: "tmux layout name or layout checksum string") var layout: String
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        let target: String
+        if let window = options.window, !window.isEmpty {
+            target = window
+        } else if let room = options.room, !room.isEmpty {
+            target = room
+        } else if let pane = options.pane ?? options.callingPaneId, !pane.isEmpty {
+            target = pane
+        } else {
+            throw ValidationError("Specify --window, --room, or --pane (or run inside tmux).")
+        }
+        let response = try executeRequest(
+            method: "pane.set_layout",
+            params: ["target": .string(target), "layout": .string(layout)],
+            options: options,
+            timeoutSeconds: 30
+        )
+        printResponse(response, json: options.json)
+    }
+}
+
+struct ResizePaneCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "resize-pane",
+        abstract: "Resize a pane's tmux window dimensions (columns x rows)"
+    )
+
+    @Option(name: .long, help: "Width in columns (> 0)") var width: Int
+    @Option(name: .long, help: "Height in rows (> 0)") var height: Int
+    @OptionGroup var options: GlobalOptions
+
+    func run() throws {
+        guard width > 0, height > 0 else {
+            throw ValidationError("--width and --height must be positive integers.")
+        }
+        var params: [String: JSONValue] = ["width": .int(width), "height": .int(height)]
+        if let pane = options.pane ?? options.callingPaneId {
+            params["pane_id"] = .string(pane)
+        }
+        let response = try executeRequest(method: "pane.resize", params: params, options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
+    }
+}
+
+struct PaneProcessesCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "pane-processes",
+        abstract: "List foreground and background processes running in a pane's window"
+    )
+
+    @OptionGroup var options: GlobalOptions
+
+    func validate() throws {
+        if options.window != nil, options.pane != nil {
+            throw ValidationError("Specify either --window or --pane, not both.")
+        }
+    }
+
+    func run() throws {
+        var params: [String: JSONValue] = [:]
+        if let window = options.window, !window.isEmpty {
+            params["window_id"] = .string(window)
+        } else if let pane = options.pane ?? options.callingPaneId {
+            params["pane_id"] = .string(pane)
+        }
+        let response = try executeRequest(method: "pane.processes", params: params, options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
     }
 }

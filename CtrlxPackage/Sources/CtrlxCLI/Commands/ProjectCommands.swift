@@ -37,24 +37,53 @@ struct StartProjectCommand: ParsableCommand {
         abstract: "Start a new tmux session for a project and run an agent (default: Codex)"
     )
 
-    @Argument(help: "Project path (the directory to run the agent in)")
-    var path: String
+    @Argument(help: "Project path (the directory to run the agent in)") var path: String
 
-    @Argument(parsing: .postTerminator, help: "Agent launch arguments replacing its defaults (pass after `--`)")
-    var extraArgs: [String] = []
+    @Argument(parsing: .postTerminator, help: "Agent launch arguments replacing its defaults (pass after `--`)") var extraArgs: [String] = []
 
-    @Option(name: .customLong("agent"), help: "Agent plugin ID, e.g. codex or claude-code")
-    var pluginID: String = "codex"
+    @Option(name: .customLong("agent"), help: "Agent plugin ID, e.g. codex or claude-code") var pluginID = "codex"
+
+    @Option(name: .long, help: "Optional Provider ID for the selected plugin") var provider: String?
+
+    @Option(name: .long, help: "Optional Git worktree name to create before launching") var worktree: String?
+
+    @Option(name: .customLong("expected-head"), help: "Expected Git HEAD commit SHA when using --worktree") var expectedHead: String?
+
+    @Flag(name: .customLong("allow-uncommitted"), help: "Allow dirty working tree when creating --worktree") var allowUncommitted = false
+
+    @Option(name: .long, help: "Optional tab name for the first window") var name: String?
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
-        let expandedPath = (path as NSString).expandingTildeInPath
+        if worktree != nil, expectedHead?.isEmpty ?? true {
+            throw ValidationError("--worktree requires --expected-head <commit-sha>.")
+        }
+        if expectedHead != nil || allowUncommitted, worktree == nil {
+            throw ValidationError("--expected-head and --allow-uncommitted require --worktree.")
+        }
+        let expandedPath = hostPathParameter(path, options: options)
         var params: [String: JSONValue] = ["path": .string(expandedPath), "plugin_id": .string(pluginID)]
         if !extraArgs.isEmpty {
             params["args"] = .array(extraArgs.map { .string($0) })
         }
-        let response = try executeRequest(method: "project.start", params: params, options: options)
+        if let provider, !provider.isEmpty {
+            params["provider_id"] = .string(provider)
+        }
+        if let worktree, let expectedHead {
+            params["worktree"] = .object([
+                "name": .string(worktree),
+                "expected_head": .string(expectedHead),
+                "allow_uncommitted": .bool(allowUncommitted),
+            ])
+        }
+        if let name, !name.isEmpty {
+            params["name"] = .string(name)
+        }
+        if let room = options.room, !room.isEmpty {
+            params["room"] = .string(room)
+        }
+        let response = try executeRequest(method: "project.start", params: params, options: options, timeoutSeconds: 60)
         if options.json {
             printResponse(response, json: true)
         } else if

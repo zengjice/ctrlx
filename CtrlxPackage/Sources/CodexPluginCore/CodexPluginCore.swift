@@ -557,12 +557,25 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         settings.providerOptions.filter { distribution == .codex || $0.id != CodexSettings.builtInProviderID }
     }
 
-    public func commandForLaunch(projectPath _: String, providerID: String?) async throws -> LaunchCommand? {
+    public func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand? {
+        try await commandForLaunch(projectPath: projectPath, providerID: providerID, overridingArguments: nil)
+    }
+
+    public func commandForLaunch(
+        projectPath _: String,
+        providerID: String?,
+        overridingArguments: [String]?
+    ) async throws -> LaunchCommand? {
         guard settings.autoRun else { return nil }
-        let provider = try await providerConfiguration(providerID ?? settings.defaultProviderID)
+        let overrides = (overridingArguments?.isEmpty == false) ? overridingArguments! : nil
+        let provider = try await providerConfiguration(
+            providerID ?? settings.defaultProviderID,
+            overridingArguments: overrides ?? []
+        )
+        let userArgs = overrides ?? terminalLaunchArguments()
         return try terminalCommand(LaunchCommand(
             command: settings.commandPath,
-            args: provider.arguments + terminalLaunchArguments(),
+            args: provider.arguments + userArgs,
             env: provider.environment
         ))
     }

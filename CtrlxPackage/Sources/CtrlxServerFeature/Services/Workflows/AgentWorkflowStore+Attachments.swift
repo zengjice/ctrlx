@@ -100,13 +100,19 @@ extension AgentWorkflowStore {
         return try attachmentFiles(saved.delivery.input.attachmentIDs, instance: instance)
     }
 
-    func definitionAttachments(id: UUID, revision: Int, initialInput: AgentWorkflowInput? = nil) throws -> [AgentWorkflowAttachmentFile] {
+    func definitionAttachments(id: UUID, revision: Int, initialInput: AgentWorkflowInput? = nil, additionalAttachmentIDs: [UUID]? = nil) throws -> [AgentWorkflowAttachmentFile] {
         let archive = try load()
         guard var definition = archive.definitions.first(where: { $0.id == id && $0.revision == revision }) else {
             throw AgentWorkflowError("The workflow changed. Reload before starting.")
         }
+        let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
         if let initialInput {
+            guard normalizedAdditional == nil else {
+                throw AgentWorkflowError("Pass either an explicit initial input or additional attachments, not both.")
+            }
             definition.initialInput = initialInput
+        } else if let normalizedAdditional {
+            Self.applyingAdditionalAttachments(normalizedAdditional, to: &definition)
         }
         try AgentWorkflowWire.validate(definition)
         try validateAttachments(definition.attachmentIDs, in: archive)

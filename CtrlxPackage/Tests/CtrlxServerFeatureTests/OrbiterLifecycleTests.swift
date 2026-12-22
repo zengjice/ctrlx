@@ -33,7 +33,15 @@ struct OrbiterLifecycleTests {
         #expect(changed.bot?.effectiveState == state && changed.bot?.revision == 2 && changed.nextRun == nil)
         #expect(changed.messageIDs == [message.id] && changed.agentID == message.agentID)
         #expect(x.f.writes.count == 1 && x.f.observations.count == 2)
-        #expect(await x.call("agents.list").result?["agents"] == .array([]))
+        let listed = await x.call("agents.list").result?["agents"]?.arrayValue ?? []
+        if state == .disabled {
+            #expect(listed.count == 1)
+            #expect(listed.first?.objectValue?["id"]?.stringValue == record.id)
+            #expect(listed.first?.objectValue?["botState"]?.stringValue == "disabled")
+            #expect(listed.first?.objectValue?["availability"]?.stringValue != nil)
+        } else {
+            #expect(listed.isEmpty)
+        }
         #expect(await x.call("agents.discover", ["query": .string("Watcher")]).result?["agents"] == .array([]))
         let restored = await x.f.orbiters()
         let saved = try #require(restored.record(forChatID: record.id))

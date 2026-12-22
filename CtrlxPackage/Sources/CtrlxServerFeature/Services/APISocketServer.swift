@@ -12,11 +12,224 @@
     /// For editor.open, the handler should block until editing completes, then return.
     public typealias APIRequestHandler = @Sendable (JSONRPCRequest, PluginIngressPeer?) async -> JSONRPCResponse
 
+    /// Handler type for NDJSON streaming requests (`events.subscribe`, `terminal.stream`, `plugin.logs.stream`).
+    public typealias APIStreamRequestHandler = @Sendable (JSONRPCRequest, PluginIngressPeer?, APISocketStreamWriter) async -> Void
+
+    /// Bounded, non-blocking writer for a single NDJSON streaming Unix-socket client.
+    /// Overflow drops the slow consumer with `stream.end(reason: "stream_lagged")`
+    /// rather than applying backpressure to Host actors or terminal input.
+    public actor APISocketStreamWriter {
+        public static let maxBufferedFrames = 256
+        public static let maxBufferedBytes = 4 * 1_024 * 1_024
+        public static let writeTimeoutSeconds = 2
+
+        private let fd: Int32
+        private var queue: [Data] = []
+        private var queuedBytes = 0
+        private var isClosed = false
+        private var closedReason: String?
+        private var writerTask: Task<Void, Never>?
+        private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+        private var closeWaiters: [CheckedContinuation<Void, Never>] = []
+
+        public var isOpen: Bool {
+            !isClosed
+        }
+
+        init(fd: Int32) {
+            self.fd = fd
+            var tv = timeval(tv_sec: Self.writeTimeoutSeconds, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout.size(ofValue: tv)))
+        }
+
+        /// Sends the initial handshake response frame into the queue.
+        public func sendHandshake(_ response: JSONRPCResponse) -> Bool {
+            guard !isClosed, var data = try? JSONEncoder().encode(response) else { return false }
+            data.append(UInt8(ascii: "\n"))
+            return enqueue(data)
+        }
+
+        /// Enqueues one NDJSON event frame. Returns `false` if the stream is closed
+        /// or overflowed (`stream_lagged`).
+        @discardableResult
+        public func sendEvent(_ event: JSONRPCStreamEvent) -> Bool {
+            guard !isClosed, var data = try? JSONEncoder().encode(event) else { return false }
+            data.append(UInt8(ascii: "\n"))
+            if queue.count >= Self.maxBufferedFrames || queuedBytes + data.count > Self.maxBufferedBytes {
+                finish(id: event.id, reason: "stream_lagged")
+                return false
+            }
+            return enqueue(data)
+        }
+
+        /// Sends a terminal `stream.end` frame (best-effort) and closes the stream.
+        public func finish(id: String, reason: String) {
+            guard !isClosed else { return }
+            isClosed = true
+            closedReason = reason
+            if var endData = try? JSONEncoder().encode(JSONRPCStreamEvent(id: id, event: "stream.end", reason: reason)) {
+                endData.append(UInt8(ascii: "\n"))
+                if reason == "stream_lagged" {
+                    queue.removeAll(keepingCapacity: false)
+                    queuedBytes = 0
+                }
+                queue.append(endData)
+                queuedBytes += endData.count
+            }
+            startWriterIfNeeded()
+            resumeDrainWaiters()
+            resumeCloseWaiters()
+        }
+
+        /// Suspends until all queued frames (including `stream.end`) have been
+        /// written to the socket descriptor.
+        public func waitUntilDrained() async {
+            await writerTask?.value
+        }
+
+        /// Probes the peer socket without blocking to detect disconnects immediately
+        /// (even before queued writes encounter EPIPE), closing the stream on EOF (R52).
+        public func isPeerConnected() -> Bool {
+            if isClosed {
+                return false
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLHUP | POLLERR | POLLIN), revents: 0)
+            let rc = poll(&pfd, 1, 0)
+            if rc > 0 {
+                if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    markPeerDisconnected()
+                    return false
+                }
+                if (pfd.revents & Int16(POLLIN)) != 0 {
+                    var probe: UInt8 = 0
+                    let n = Darwin.recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT)
+                    if n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) {
+                        markPeerDisconnected()
+                        return false
+                    }
+                }
+            } else if rc < 0, errno != EINTR {
+                markPeerDisconnected()
+                return false
+            }
+            return !isClosed
+        }
+
+        /// Suspends until the peer disconnects or the stream ends.
+        public func waitUntilClosed() async {
+            if isClosed {
+                await writerTask?.value
+                return
+            }
+            let fdCopy = fd
+            let disconnectTask = Task.detached { [weak self] in
+                var pfd = pollfd(fd: fdCopy, events: Int16(POLLHUP | POLLERR | POLLIN), revents: 0)
+                while !Task.isCancelled {
+                    let rc = poll(&pfd, 1, 25)
+                    if rc > 0 {
+                        if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                            await self?.markPeerDisconnected()
+                            return
+                        }
+                        if (pfd.revents & Int16(POLLIN)) != 0 {
+                            var probe: UInt8 = 0
+                            let n = Darwin.recv(fdCopy, &probe, 1, MSG_PEEK | MSG_DONTWAIT)
+                            if n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) {
+                                await self?.markPeerDisconnected()
+                                return
+                            }
+                        }
+                    } else if rc < 0, errno != EINTR {
+                        await self?.markPeerDisconnected()
+                        return
+                    }
+                }
+            }
+            await withCheckedContinuation { continuation in
+                if isClosed {
+                    continuation.resume()
+                } else {
+                    closeWaiters.append(continuation)
+                }
+            }
+            disconnectTask.cancel()
+            await disconnectTask.value
+            await writerTask?.value
+        }
+
+        private func markPeerDisconnected() {
+            guard !isClosed else { return }
+            isClosed = true
+            closedReason = "client_closed"
+            queue.removeAll(keepingCapacity: false)
+            queuedBytes = 0
+            resumeDrainWaiters()
+            resumeCloseWaiters()
+        }
+
+        private func enqueue(_ data: Data) -> Bool {
+            guard !isClosed else { return false }
+            queue.append(data)
+            queuedBytes += data.count
+            startWriterIfNeeded()
+            resumeDrainWaiters()
+            return true
+        }
+
+        private func startWriterIfNeeded() {
+            guard writerTask == nil else { return }
+            let fdCopy = fd
+            writerTask = Task.detached { [weak self] in
+                while let chunk = await self?.nextChunk() {
+                    do {
+                        try LiveAPISocketServer.writeResponse(chunk, to: fdCopy)
+                    } catch {
+                        await self?.markPeerDisconnected()
+                        return
+                    }
+                }
+            }
+        }
+
+        private func nextChunk() async -> Data? {
+            while true {
+                if !queue.isEmpty {
+                    let first = queue.removeFirst()
+                    queuedBytes = max(0, queuedBytes - first.count)
+                    return first
+                }
+                if isClosed {
+                    return nil
+                }
+                await withCheckedContinuation { continuation in
+                    drainWaiters.append(continuation)
+                }
+            }
+        }
+
+        private func resumeDrainWaiters() {
+            let waiters = drainWaiters
+            drainWaiters.removeAll(keepingCapacity: false)
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+
+        private func resumeCloseWaiters() {
+            let waiters = closeWaiters
+            closeWaiters.removeAll(keepingCapacity: false)
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+    }
+
     /// Unix domain socket server that accepts JSON-RPC connections.
     public struct APISocketServer: Sendable {
         public var start: @Sendable (_ socketPath: String) async throws -> Void = { _ in }
         public var stop: @Sendable () async -> Void = { }
         public var setRequestHandler: @Sendable (_ handler: @escaping APIRequestHandler) async -> Void = { _ in }
+        public var setStreamRequestHandler: @Sendable (_ handler: @escaping APIStreamRequestHandler) async -> Void = { _ in }
         public var getSocketPath: @Sendable () async -> String? = { nil }
     }
 
@@ -37,6 +250,9 @@
                 setRequestHandler: { handler in
                     await server.setRequestHandler(handler)
                 },
+                setStreamRequestHandler: { handler in
+                    await server.setStreamRequestHandler(handler)
+                },
                 getSocketPath: {
                     await server.socketPath
                 }
@@ -50,15 +266,27 @@
 
     /// Actor-based live implementation of the API socket server.
     actor LiveAPISocketServer {
+        static let streamMethods: Set = [
+            "events.subscribe",
+            "terminal.stream",
+            "plugin.logs.stream",
+            "files.upload.stream",
+        ]
+
         private let logger = Logger(label: "com.jicezeng.ctrlx.apisocket")
         private(set) var socketPath: String?
         private var serverFd: Int32 = -1
         private var isRunning = false
         private var acceptTask: Task<Void, Never>?
         private var requestHandler: APIRequestHandler?
+        private var streamRequestHandler: APIStreamRequestHandler?
 
         func setRequestHandler(_ handler: @escaping APIRequestHandler) {
             requestHandler = handler
+        }
+
+        func setStreamRequestHandler(_ handler: @escaping APIStreamRequestHandler) {
+            streamRequestHandler = handler
         }
 
         func start(socketPath: String) throws {
@@ -193,9 +421,10 @@
                 // Handle each connection in its own task so multiple clients
                 // can be served concurrently (important for editor.open which blocks)
                 let handler = requestHandler
+                let streamHandler = streamRequestHandler
                 let logger = logger
                 Task {
-                    await Self.handleConnection(clientFd, handler: handler, logger: logger)
+                    await Self.handleConnection(clientFd, handler: handler, streamHandler: streamHandler, logger: logger)
                 }
             }
         }
@@ -231,6 +460,7 @@
         private static func handleConnection(
             _ fd: Int32,
             handler: APIRequestHandler?,
+            streamHandler: APIStreamRequestHandler?,
             logger: Logger
         ) async {
             defer { close(fd) }
@@ -282,12 +512,30 @@
                     // Evidence stays outside JSON, so a caller cannot forge it
                     // through _peerPID, TMUX_PANE or a claimed instance UUID.
                     @Dependency(PluginIngressPeerClient.self) var peers
-                    let requiresPeer = OrbieQueryService.methods.contains(request.method)
-                        || AgentCLIService.methods.contains(request.method)
-                        || ["workflow.finish", "workflow.exitLoop", "workflow.completeStep", "workflow.attachments", "workflow.status", "handoff.read"].contains(request.method)
+                    let hasRemoteHost = CLIRemoteHostBridge.remoteHostID(in: request) != nil
+                    let requiresPeer = hasRemoteHost
+                        || CLICallerAuthorizer.requiresPeer(for: request.method)
+                        || Self.streamMethods.contains(request.method)
                     let peer = requiresPeer ? peers.capture(fd) : nil
+                    if Self.streamMethods.contains(request.method) {
+                        guard let streamHandler else {
+                            let errResp = JSONRPCResponse.methodNotFound(id: request.id, request.method)
+                            if var errData = try? JSONEncoder().encode(errResp) {
+                                errData.append(UInt8(ascii: "\n"))
+                                try? writeResponse(errData, to: fd)
+                            }
+                            break
+                        }
+                        let writer = APISocketStreamWriter(fd: fd)
+                        await streamHandler(request, peer, writer)
+                        if await writer.isOpen {
+                            await writer.finish(id: request.id, reason: "completed")
+                        }
+                        await writer.waitUntilDrained()
+                        break
+                    }
                     if let handler {
-                        if request.method == "input.send_text" || request.method == "input.send_key" {
+                        if request.method == "input.send_text" || request.method == "input.send_key" || request.method == "input.paste" || request.method == "input.send_raw" {
                             response = await AgentWorkflowInputGate.$receivedAt.withValue(receivedAt) {
                                 await handler(request, peer)
                             }

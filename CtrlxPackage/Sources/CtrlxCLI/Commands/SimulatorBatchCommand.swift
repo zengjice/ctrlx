@@ -5,9 +5,11 @@ import Foundation
 
 struct SimulatorBatchCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
-        commandName: "batch", abstract: "Execute 1...16 simulator argument arrays in one request; stop on the first error")
+        commandName: "batch", abstract: "Execute 1...16 simulator argument arrays in one request; stop on the first error"
+    )
     @Option(help: "JSON file containing simulator argument arrays, up to 64 KB") var input: String
     @Option var socket: String?
+    @Flag(name: .long, help: "Output as JSON (default)") var json = false
 
     func prepare(_ data: Data) throws -> (actions: [SimulatorActionCommand], parameters: [String: JSONValue]) {
         guard data.count <= SimulatorBatchLimits.maximumRequestBytes else { throw ValidationError("Batch input exceeds 64 KB") }
@@ -23,7 +25,7 @@ struct SimulatorBatchCommand: ParsableCommand {
             guard action.operation != "screenshot" || index == words.count - 1 else {
                 throw ValidationError("A batch can contain one screenshot, as its final action")
             }
-            parameters.append(.object(try action.parameters()))
+            try parameters.append(.object(action.parameters()))
             actions.append(action)
         }
         let params: [String: JSONValue] = ["command": .string("batch"), "actions": .array(parameters)]
@@ -40,23 +42,26 @@ struct SimulatorBatchCommand: ParsableCommand {
         let requestedAt = ProcessInfo.processInfo.systemUptime
         let response = try client.send(
             JSONRPCRequest(id: UUID().uuidString, method: "simulator.action", params: prepared.parameters), socket,
-            SimulatorBatchLimits.transportSeconds, SimulatorBatchLimits.maximumResponseBytes)
+            SimulatorBatchLimits.transportSeconds, SimulatorBatchLimits.maximumResponseBytes
+        )
         guard response.ok, var result = response.result else { throw ValidationError(response.error?.message ?? "Simulator batch failed") }
-        guard case var .array(rows)? = result["results"], let success = result["success"]?.boolValue,
-              result["planned"]?.intValue == prepared.actions.count, let completed = result["completed"]?.intValue,
-              (0...prepared.actions.count).contains(completed), rows.count == completed + (success ? 0 : 1),
-              success ? completed == prepared.actions.count : result["stoppedAt"]?.intValue == completed else {
+        guard
+            case var .array(rows)? = result["results"], let success = result["success"]?.boolValue,
+            result["planned"]?.intValue == prepared.actions.count, let completed = result["completed"]?.intValue,
+            (0...prepared.actions.count).contains(completed), rows.count == completed + (success ? 0 : 1),
+            success ? completed == prepared.actions.count : result["stoppedAt"]?.intValue == completed else {
             throw ValidationError("Invalid simulator batch results; no actions were retried")
         }
         for (index, value) in rows.enumerated() {
-            guard case var .object(row) = value, row["index"]?.intValue == index,
-                  row["command"]?.stringValue == prepared.actions[index].operation,
-                  row["ok"]?.boolValue == (index < completed) else {
+            guard
+                case var .object(row) = value, row["index"]?.intValue == index,
+                row["command"]?.stringValue == prepared.actions[index].operation,
+                row["ok"]?.boolValue == (index < completed) else {
                 throw ValidationError("Invalid simulator batch result order; no actions were retried")
             }
             if row["ok"]?.boolValue == true, case let .object(actionResult)? = row["result"] {
                 do {
-                    row["result"] = .object(try prepared.actions[index].saveScreenshot(actionResult, requestedAt: requestedAt))
+                    row["result"] = try .object(prepared.actions[index].saveScreenshot(actionResult, requestedAt: requestedAt))
                 } catch {
                     var metadata = actionResult
                     metadata.removeValue(forKey: "data")
@@ -79,7 +84,9 @@ struct SimulatorBatchCommand: ParsableCommand {
         defer { try? file.close() }
         let data = try file.read(upToCount: SimulatorBatchLimits.maximumRequestBytes + 1) ?? Data()
         let result = try execute(data)
-        print(String(decoding: try JSONEncoder().encode(result), as: UTF8.self))
-        if result["success"]?.boolValue != true { throw ExitCode.failure }
+        try print(String(decoding: JSONEncoder().encode(result), as: UTF8.self))
+        if result["success"]?.boolValue != true {
+            throw ExitCode.failure
+        }
     }
 }

@@ -144,6 +144,11 @@
             manifests.mapValues(\.processNames)
         }
 
+        /// Process names for currently active/enabled plugins only.
+        public var enabledProcessNamesByPlugin: [String: [String]] {
+            manifests.filter { active[$0.key] != nil }.mapValues(\.processNames)
+        }
+
         /// The plugin root for an id, if it has a loaded manifest.
         public func pluginRoot(_ id: String) -> URL? {
             pluginRoots[id]

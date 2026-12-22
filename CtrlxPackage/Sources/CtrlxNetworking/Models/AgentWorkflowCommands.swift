@@ -57,7 +57,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case definition(UUID)
         case save(AgentWorkflowDefinition, expectedRevision: Int?)
         case deleteDefinition(UUID, expectedRevision: Int)
-        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil)
+        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil)
         case runs(offset: Int)
         case run(UUID)
         case acknowledgeNotification(runID: UUID, eventID: UUID)

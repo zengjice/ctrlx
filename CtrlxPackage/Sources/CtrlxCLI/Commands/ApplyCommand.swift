@@ -21,27 +21,22 @@ struct ApplyCommand: ParsableCommand {
         """
     )
 
-    @Argument(help: "Layout file path, directory, or '-' for stdin")
-    var file: String
+    @Argument(help: "Layout file path, directory, or '-' for stdin") var file: String
 
-    @Flag(name: .long, help: "Close existing session first, then build a fresh one")
-    var rebuild = false
+    @Flag(name: .long, help: "Close existing session first, then build a fresh one") var rebuild = false
 
-    @Flag(name: .long, help: "Do not switch to the session after building")
-    var detach = false
+    @Flag(name: .long, help: "Do not switch to the session after building") var detach = false
 
-    @Flag(name: .long, help: "Parse, validate, and print planned actions; do not touch tmux")
-    var dryRun = false
+    @Flag(name: .long, help: "Parse, validate, and print planned actions; do not touch tmux") var dryRun = false
 
-    @Flag(name: .long, help: "Demote unknown-key validation errors to stderr warnings")
-    var lenient = false
+    @Flag(name: .long, help: "Demote unknown-key validation errors to stderr warnings") var lenient = false
 
-    @Flag(name: .long, help: "Fail with exit 3 if the session already exists")
-    var requireCreate = false
+    @Flag(name: .long, help: "Fail with exit 3 if the session already exists") var requireCreate = false
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "apply")
         let configValue: JSONValue
         let configPath: String?
         do {
@@ -49,8 +44,8 @@ struct ApplyCommand: ParsableCommand {
         } catch {
             // File-not-found, encoding, YAML parse errors are all "config
             // can't be applied" failures — spec §3 maps these to exit 2.
-            FileHandle.standardError.write(Data("Error: \(error.localizedDescription)\n".utf8))
-            throw ExitCode(2)
+            let message = CtrlxCLI.readableCLIErrorMessage(for: error)
+            try emitCLIError(code: "validation_error", message: message, json: options.json, exitCode: ExitCode(2))
         }
         var params: [String: JSONValue] = [
             "config": configValue,
@@ -71,14 +66,25 @@ struct ApplyCommand: ParsableCommand {
             method: "layout.apply",
             params: params
         )
-        let response = try SocketClient.send(request, socketPath: options.socket)
+        let response: JSONRPCResponse
+        do {
+            response = try SocketClient.send(request, socketPath: options.socket)
+        } catch {
+            let message = (error as? CLIError)?.description ?? error.localizedDescription
+            try emitCLIError(id: request.id, code: "transport_error", message: message, json: options.json)
+        }
         if !response.ok, let error = response.error {
-            FileHandle.standardError.write(Data("Error: \(error.message)\n".utf8))
-            switch error.code {
-            case "validation_error": throw ExitCode(2)
-            case "session_exists": throw ExitCode(3)
-            default: throw ExitCode.failure
+            let code: ExitCode = switch error.code {
+            case "validation_error": ExitCode(2)
+            case "session_exists": ExitCode(3)
+            default: .failure
             }
+            if options.json {
+                printResponse(response, json: true)
+            } else {
+                FileHandle.standardError.write(Data("Error: \(error.message)\n".utf8))
+            }
+            throw code
         }
         printApplyResult(response)
     }

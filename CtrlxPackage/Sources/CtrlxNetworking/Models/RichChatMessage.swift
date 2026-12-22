@@ -101,8 +101,12 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
     public let references: [Reference]
     public let recovery: Recovery?
     public let delegationReports: [String]?
+    /// Host-authoritative flag indicating the underlying saved message has a verified
+    /// successful reply even if its preview `answer` was omitted due to size limits;
+    /// `nil` on older Hosts that do not publish this field (R61).
+    public let isVerifiedBotReply: Bool?
 
-    public init(id: UUID, text: String, answer: String?, answerSegmentStarts: [Int]? = nil, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil, recovery: Recovery? = nil, delegationReports: [String]? = nil) {
+    public init(id: UUID, text: String, answer: String?, answerSegmentStarts: [Int]? = nil, activity: [String] = [], pending: Bool = false, issue: String? = nil, actions: [Action] = [], activityIDs: [String]? = nil, source: Source? = nil, completionTurn: PluginWorkflowTurn? = nil, recovery: Recovery? = nil, delegationReports: [String]? = nil, isVerifiedBotReply: Bool? = nil) {
         self.id = id
         self.text = text
         self.answer = answer
@@ -117,6 +121,7 @@ public struct RichChatMessage: Codable, Equatable, Identifiable, Sendable {
         self.references = Self.references(in: answer ?? "")
         self.recovery = recovery
         self.delegationReports = delegationReports
+        self.isVerifiedBotReply = isVerifiedBotReply
     }
 
     /// Register validated targets; Marked decides which occurrences are links or examples.

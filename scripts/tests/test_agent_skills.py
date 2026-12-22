@@ -467,11 +467,13 @@ class CLIExamples(unittest.TestCase):
         request, _ = self.request(["current-session"], {"id": "attached", "name": "attached"})
         self.assertEqual(request["params"], {})
 
-    def test_labels_use_session_not_shared_pane_option(self):
+    def test_labels_use_session_or_explicit_pane(self):
         request, _ = self.request(["set-title", "Build", "--session", "work"], {"ok": True})
         self.assertEqual(request["params"], {"title": "Build", "session_id": "work"})
         request, _ = self.request(["set-title", "Build", "--pane", "%17"], {"ok": True})
-        self.assertEqual(request["params"]["pane_id"], "%999")
+        self.assertEqual(request["params"], {"title": "Build", "pane_id": "%17"})
+        request, _ = self.request(["set-title", "Build"], {"ok": True})
+        self.assertEqual(request["params"], {"title": "Build", "pane_id": "%999"})
 
     def test_send_requires_explicit_enter(self):
         request, _ = self.request(["send", "make test", "--pane", "%17"], {"ok": True})

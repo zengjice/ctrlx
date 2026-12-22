@@ -341,6 +341,14 @@ final public class AppSettings {
         workflowRetryRuleOverrides[rule.rawValue] = enabled
     }
 
+    /// Whether non-Agent local shell/script callers can run Tier 3A/3B operator CLI write commands.
+    /// Read-only queries and Agent-self commands remain available when off.
+    public var operatorCLIEnabled: Bool = Defaults.operatorCLIEnabled {
+        didSet {
+            preferences.setBool(operatorCLIEnabled, Keys.operatorCLIEnabled)
+        }
+    }
+
     /// Host-owned defaults for newly detected Agent sessions; live pane overrides stay independent.
     var yoloModeDefaultPluginIDs: Set<String> = [] {
         didSet {
@@ -751,6 +759,7 @@ final public class AppSettings {
         self.hasAskedAboutLaunchAtLogin = preferences.optionalBool(Keys.hasAskedAboutLaunchAtLogin) ?? Defaults.hasAskedAboutLaunchAtLogin
         self.askToHandleIPAFiles = preferences.optionalBool(Keys.askToHandleIPAFiles) ?? true
         self.hasShownFullDiskAccessPrompt = preferences.optionalBool(Keys.hasShownFullDiskAccessPrompt) ?? false
+        self.operatorCLIEnabled = preferences.optionalBool(Keys.operatorCLIEnabled) ?? Defaults.operatorCLIEnabled
         self.quickPhrasePairingsLoaded = true
         updateQuickPhraseSyncPairings()
     }
@@ -840,6 +849,7 @@ final public class AppSettings {
         case hasAskedAboutLaunchAtLogin
         case askToHandleIPAFiles
         case hasShownFullDiskAccessPrompt
+        case operatorCLIEnabled
     }
 
     // MARK: - Defaults
@@ -875,6 +885,7 @@ final public class AppSettings {
         // Launch at Login
         static let launchAtLogin = false
         static let hasAskedAboutLaunchAtLogin = false
+        static let operatorCLIEnabled = true
     }
 
     // MARK: - Computed Properties

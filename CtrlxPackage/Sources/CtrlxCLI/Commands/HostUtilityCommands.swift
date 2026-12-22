@@ -2,6 +2,7 @@ import ArgumentParser
 import Foundation
 
 private func validateLocalUtilityTarget(_ options: GlobalOptions) throws {
+    try rejectRemoteHost(options, command: "cache/relay")
     guard options.pane == nil, options.room == nil, options.window == nil else { throw ValidationError("This command targets the Mac owning --socket; Room/window/pane selectors are not supported.") }
 }
 

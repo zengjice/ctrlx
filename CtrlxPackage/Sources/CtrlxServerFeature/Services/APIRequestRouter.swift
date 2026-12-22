@@ -28,7 +28,10 @@
     }
 
     /// All supported API methods.
-    private let allMethods: [String] = OrbieQueryService.methods + RoomNotesCLIService.methods + HostUtilityCLIService.methods + AgentPluginCLIService.methods + AgentCLIService.methods + [
+    private let allMethods: [String] = OrbieQueryService.methods + RoomNotesCLIService.methods + HostUtilityCLIService.methods + AgentPluginCLIService.methods + AgentCLIService.methods + AgentControlCLIService.methods + WorkflowOperatorCLIService.methods + OrbiterCLIService.methods + FilesCLIService.methods + HostOpsCLIService.methods + [
+        "events.subscribe",
+        "terminal.stream",
+        "plugin.logs.stream",
         "system.ping",
         "system.diagnostics",
         "host.list",
@@ -126,6 +129,10 @@
         let onSessionCreate: (
             @Sendable (String?, String?, String?, RoomColor?, Bool) async throws -> RoomCreateResult
         )?
+        /// Extended creation handler supporting plugin/provider/worktree/emoji/pinned/requireAgent.
+        let onSessionCreateExtended: (
+            @Sendable ([String: JSONValue]) async throws -> RoomCreateResult
+        )?
         let onSessionSelect: (@Sendable (String) async throws -> Void)?
         let onSessionCurrent: (@Sendable () async -> [String: JSONValue]?)?
         let onSessionClose: (@Sendable (String) async throws -> Void)?
@@ -150,12 +157,17 @@
         let onWindowCreate: (
             @Sendable (String?, String?, String?, String?) async throws -> [String: JSONValue]
         )?
+        let onWindowCreateExtended: (
+            @Sendable ([String: JSONValue]) async throws -> [String: JSONValue]
+        )?
         let onWindowSelect: (@Sendable (String) async throws -> Void)?
         let onWindowClose: (@Sendable (String) async throws -> Void)?
         /// Parameters: (windowId, name). Renames a tmux window via
         /// `rename-window`, which also disables tmux's automatic-rename so
         /// the tab stops tracking the running command.
         let onWindowSetName: (@Sendable (String, String) async throws -> Void)?
+        /// Control-plane aware rename: (windowId, name, syncAgent, expectedConversationID, expectedRuntimeID).
+        let onWindowSetNameControl: (@Sendable (String, String, Bool, String?, String?) async throws -> [String: JSONValue])?
 
         let onPaneList: (@Sendable (String?, String?) async -> [[String: JSONValue]])?
         /// Parameters: (paneId, direction, path, shellCommand). When
@@ -163,6 +175,9 @@
         /// (passed as the trailing positional to `tmux split-window`).
         let onPaneSplit: (
             @Sendable (String?, String, String?, String?) async throws -> [String: JSONValue]
+        )?
+        let onPaneSplitExtended: (
+            @Sendable (String?, String, String?, String?, Double?) async throws -> [String: JSONValue]
         )?
         let onPaneSelect: (@Sendable (String) async throws -> Void)?
         let onPaneCapture: (@Sendable (String?, Bool) async throws -> String)?
@@ -191,6 +206,7 @@
         /// Parameters: (path, args, pluginID). `pluginID` defaults to
         /// Codex when callers don't specify one over the wire.
         let onProjectStart: (@Sendable (String, [String], String) async throws -> [String: JSONValue])?
+        let onProjectStartExtended: (@Sendable ([String: JSONValue]) async throws -> [String: JSONValue])?
 
         /// Parameters: (sessionId, [name: optional value]). `nil` value unsets.
         let onSetEnvironment: (@Sendable (String, [String: String?]) async throws -> Void)?
@@ -260,6 +276,9 @@
             onSessionCreate: (
                 @Sendable (String?, String?, String?, RoomColor?, Bool) async throws -> RoomCreateResult
             )? = nil,
+            onSessionCreateExtended: (
+                @Sendable ([String: JSONValue]) async throws -> RoomCreateResult
+            )? = nil,
             onSessionSelect: (@Sendable (String) async throws -> Void)? = nil,
             onSessionCurrent: (@Sendable () async -> [String: JSONValue]?)? = nil,
             onSessionClose: (@Sendable (String) async throws -> Void)? = nil,
@@ -272,12 +291,19 @@
             onWindowCreate: (
                 @Sendable (String?, String?, String?, String?) async throws -> [String: JSONValue]
             )? = nil,
+            onWindowCreateExtended: (
+                @Sendable ([String: JSONValue]) async throws -> [String: JSONValue]
+            )? = nil,
             onWindowSelect: (@Sendable (String) async throws -> Void)? = nil,
             onWindowClose: (@Sendable (String) async throws -> Void)? = nil,
             onWindowSetName: (@Sendable (String, String) async throws -> Void)? = nil,
+            onWindowSetNameControl: (@Sendable (String, String, Bool, String?, String?) async throws -> [String: JSONValue])? = nil,
             onPaneList: (@Sendable (String?, String?) async -> [[String: JSONValue]])? = nil,
             onPaneSplit: (
                 @Sendable (String?, String, String?, String?) async throws -> [String: JSONValue]
+            )? = nil,
+            onPaneSplitExtended: (
+                @Sendable (String?, String, String?, String?, Double?) async throws -> [String: JSONValue]
             )? = nil,
             onPaneSelect: (@Sendable (String) async throws -> Void)? = nil,
             onPaneCapture: (@Sendable (String?, Bool) async throws -> String)? = nil,
@@ -293,6 +319,7 @@
             onBrowserStart: (@Sendable (String) async throws -> Void)? = nil,
             onProjectList: (@Sendable () async -> [[String: JSONValue]])? = nil,
             onProjectStart: (@Sendable (String, [String], String) async throws -> [String: JSONValue])? = nil,
+            onProjectStartExtended: (@Sendable ([String: JSONValue]) async throws -> [String: JSONValue])? = nil,
             onSetEnvironment: (@Sendable (String, [String: String?]) async throws -> Void)? = nil,
             onLayoutApply: (
                 @Sendable (JSONValue, Bool, Bool, Bool, Bool, Bool, String?) async throws -> [String: JSONValue]
@@ -310,6 +337,7 @@
         ) {
             self.onSessionList = onSessionList
             self.onSessionCreate = onSessionCreate
+            self.onSessionCreateExtended = onSessionCreateExtended
             self.onSessionSelect = onSessionSelect
             self.onSessionCurrent = onSessionCurrent
             self.onSessionClose = onSessionClose
@@ -320,11 +348,14 @@
             self.onSessionSetPinned = onSessionSetPinned
             self.onWindowList = onWindowList
             self.onWindowCreate = onWindowCreate
+            self.onWindowCreateExtended = onWindowCreateExtended
             self.onWindowSelect = onWindowSelect
             self.onWindowClose = onWindowClose
             self.onWindowSetName = onWindowSetName
+            self.onWindowSetNameControl = onWindowSetNameControl
             self.onPaneList = onPaneList
             self.onPaneSplit = onPaneSplit
+            self.onPaneSplitExtended = onPaneSplitExtended
             self.onPaneSelect = onPaneSelect
             self.onPaneCapture = onPaneCapture
             self.onPaneSetLayout = onPaneSetLayout
@@ -337,6 +368,7 @@
             self.onBrowserStart = onBrowserStart
             self.onProjectList = onProjectList
             self.onProjectStart = onProjectStart
+            self.onProjectStartExtended = onProjectStartExtended
             self.onSetEnvironment = onSetEnvironment
             self.onLayoutApply = onLayoutApply
             self.onPluginList = onPluginList
@@ -448,6 +480,18 @@
                         color = parsed
                     } else {
                         color = nil
+                    }
+                    let hasExtendedSessionParams = params["plugin_id"] != nil
+                        || params["provider_id"] != nil
+                        || params["worktree"] != nil
+                        || params["emoji"] != nil
+                        || params["pinned"] != nil
+                        || params["require_agent"] != nil
+                    if hasExtendedSessionParams, let extended = onSessionCreateExtended {
+                        let result = try await extended(params)
+                        var info = result.info
+                        info["created"] = .bool(result.created)
+                        return JSONRPCResponse(id: id, result: info)
                     }
                     if let result = try await onSessionCreate?(name, path, title, color, ifMissing) {
                         var info = result.info
@@ -571,6 +615,13 @@
                     let paneId = params["pane_id"]?.stringValue
                     let path = params["path"]?.stringValue
                     let name = params["name"]?.stringValue
+                    let hasExtendedWindowParams = params["plugin_id"] != nil
+                        || params["provider_id"] != nil
+                        || params["resource_session_id"] != nil
+                    if hasExtendedWindowParams, let extended = onWindowCreateExtended {
+                        let result = try await extended(params)
+                        return JSONRPCResponse(id: id, result: result)
+                    }
                     if let result = try await onWindowCreate?(sessionId, path, paneId, name) {
                         return JSONRPCResponse(id: id, result: result)
                     }
@@ -597,6 +648,13 @@
                     guard let name = params["name"]?.stringValue else {
                         return .invalidParams(id: id, "name required")
                     }
+                    let syncAgent = params["sync_agent"]?.boolValue == true
+                    let expectedConversation = params["expected_conversation_id"]?.stringValue
+                    let expectedRuntime = params["expected_runtime_id"]?.stringValue
+                    if let controlCallback = onWindowSetNameControl {
+                        let result = try await controlCallback(windowId, name, syncAgent, expectedConversation, expectedRuntime)
+                        return JSONRPCResponse(id: id, result: result)
+                    }
                     guard let callback = onWindowSetName else {
                         return .internalError(id: id, "Window set_name not available")
                     }
@@ -618,6 +676,11 @@
                     let paneId = params["pane_id"]?.stringValue
                     let path = params["path"]?.stringValue
                     let shell = params["shell"]?.stringValue
+                    let sizeFraction = params["size_fraction"]?.doubleValue
+                    if let sizeFraction, let extended = onPaneSplitExtended {
+                        let result = try await extended(paneId, direction, path, shell, sizeFraction)
+                        return JSONRPCResponse(id: id, result: result)
+                    }
                     if let result = try await onPaneSplit?(paneId, direction, path, shell) {
                         return JSONRPCResponse(id: id, result: result)
                     }
@@ -751,6 +814,14 @@
                     let pluginID = params["plugin_id"]?.stringValue
                         ?? params["agent"]?.stringValue
                         ?? AgentLaunchDefaults.pluginID
+                    let hasExtendedProjectParams = params["provider_id"] != nil
+                        || params["worktree"] != nil
+                        || params["name"] != nil
+                        || params["room"] != nil
+                    if hasExtendedProjectParams, let extended = onProjectStartExtended {
+                        let result = try await extended(params)
+                        return JSONRPCResponse(id: id, result: result)
+                    }
                     if let result = try await onProjectStart?(path, args, pluginID) {
                         return JSONRPCResponse(id: id, result: result)
                     }

@@ -48,6 +48,10 @@ sidecar `PluginEvent`'s camelCase fields). IDs refer to real local tmux objects.
 }
 ```
 
+`pane` also carries optional additive Agent control-plane fields when available:
+`plugin_id`, `agent_state` (`idle`/`working`/`waiting`/`unknown`),
+`conversation_id`, `control_target`, `yolo_mode`, `permission_mode`,
+`has_open_form`, and `progress`. Existing fields remain unchanged.
 `system.identify` returns this container; any of its three entries can be null.
 Session IDs are session names, window IDs are `session:index`, pane IDs are `%N`.
 Pane `command` and `cwd` can be null. Discovery arrays contain the corresponding
@@ -88,11 +92,13 @@ nonzero on timeout rather than sleeping indefinitely.
 | `session.close` / `close-room` | `{session_id: string}` | Ack |
 | `window.create` / `new-window` | `{session_id?: string, pane_id?: string, path?: string, name?: string}` | Window object |
 | `window.select` / `select-window` | `{window_id: string}` | Ack |
-| `window.set_name` / `rename-window` | `{window_id: string, name: string}` | Ack |
+| `window.set_name` / `rename-window` | `{window_id: string, name: string, sync_agent?: bool, expected_conversation_id?: string, expected_runtime_id?: string}` | `{ok: true, renamed: true, agent_sync?: {...}}` |
 | `window.close` / `close-window` | `{window_id: string}` | Ack |
-| `pane.split` / `split-pane` | `{pane_id?: string, direction?: string, path?: string, shell?: string}` | New pane object |
+| `pane.split` / `split-pane` | `{pane_id?: string, direction?: string, path?: string, shell?: string, size_fraction?: double}` | New pane object |
 | `pane.select` / `select-pane` | `{pane_id: string}` | Ack |
-| `pane.set_layout` / API only | `{target: string, layout: string}` | Ack; `window_id` may replace `target` |
+| `pane.set_layout` / `set-layout` | `{target: string, layout: string}` | Ack; `window_id` may replace `target` |
+| `pane.resize` / `resize-pane` | `{pane_id?: string, width: int, height: int}` | `{pane_id, width, height}` |
+| `pane.processes` / `pane-processes` | `{pane_id?: string, window_id?: string}` | `{window_id, processes: [...]}` |
 
 `if_missing` requires `name`; an existing session returns `created: false`.
 Use that flag to avoid creating duplicate panes or rerunning initialization.
@@ -110,9 +116,9 @@ right); `shell` starts that process instead of the default shell.
 | `pane.set_progress` / `set-progress` | `{value: string, pane_id?: string}` | Ack |
 | `notification.create` / `notify` | `{title: string, body: string, pane_id?: string, push?: bool}` | Ack |
 
-Title/color/emoji always affect a whole session. The API can resolve `pane_id`
-to its session, but the label CLI verbs accept only `--room` as an explicit
-target, otherwise using `$TMUX_PANE`. Emoji names/keywords are resolved in the
+Title/color/emoji/pinned always affect a whole session. The label CLI verbs
+accept `--room` or `--pane` as explicit targets (rejecting `--window`), and
+otherwise infer `$TMUX_PANE`. Emoji names/keywords are resolved in the
 CLI; the socket receives the glyph. See [workflows](workflows.md) for accepted
 values, clearing labels, progress overrides and local versus iOS notifications.
 
@@ -143,8 +149,16 @@ lenient?, require_create?}` and returns `{session_name, created, warnings,
 planned_actions}`. Use the CLI to parse YAML/JSON and follow [layouts](layouts.md)
 for idempotence, dry runs and destructive rebuild behavior.
 
-`system.set_env` takes `{session_id: string, vars: {NAME: string|null}}` and returns
-Ack; null unsets a variable. It has no dedicated CLI verb.
+`system.set_env` (`set-env`) takes `{session_id: string, vars: {NAME: string|null}}` and returns
+Ack; null unsets a variable.
+
+### Control-Plane, Operator, Streaming and Remote Methods
+
+- **Agent control (`agent.*`)**: `agent.inspect`, `agent.title.sync`, `agent.model.list`, `agent.model.set` (requires `expected_conversation_id`), `agent.model.shortcuts`, `agent.yolo.get/set`, `agent.hooks.trust`, `agent.mark_handled`, `agent.restart`, `agent.recover`, `agent.handoff.retry`, `agent.form.list/respond`.
+- **Operator Workflows & Orbiters**: `workflow.templates/template/list/show/runs/run/invocations/text/approvals/background_result/validate/save/delete/start/pause/resume/renew/remind/end/delete_run/accept_background/decide_approval/attachment.upload/attachment.discard`; `orbiter.list/directory/show/settings/history/draft/prepare/save/set_state/run_now/clear_baseline/send/restore/open/dismiss_suggestion` (mutations require `--revision N` from `orbiter show`, `clear-baseline` also requires `--expected-baseline UUID`) and `orbiter.main.*`.
+- **Files, Resources & Host Ops**: `files.tabs/open/close/list/info/repo_info/read/download/save_markdown/upload/upload.stream/search`; `resources.list/agents/open/send_path/authorize/revoke/return_control/close_room`; `host.dashboard`, `host.reconnect`, `app.update.check/install`, `pairing.status/code/unpair`, `license.status`, `feishu.status`, `session.rename`, `session.set_pinned`, `window.move_to_room`, `window.reorder`, `room.tab_layout`, `room.workbench_layout`, `input.paste`, `input.send_raw`, `input.drop_files`, `notes.patch`, `notes.thumbnail`.
+- **NDJSON Streaming**: `events.subscribe` (`events`, `wait agent`, `wait workflow`), `terminal.stream` (`stream`), `plugin.logs.stream` (`plugin logs -f`), and `files.upload.stream` (`files upload`). Handshake includes `"stream": true`; subsequent lines are `{id, event, seq, ts, data}` ending with `event: "stream.end"` (unexpected EOF or non-`completed` end reasons exit non-zero).
+- **Remote Host Bridge**: Supply `"host": "<pairID>"` (CLI `--host <pairID>`) to forward supported commands over the local Mac's E2EE Viewer connection. Offline Hosts return `host_offline`; unsupported capabilities return `unsupported_on_remote_host`. All remote writes require Tier 3A non-Agent operator authority.
 
 For `plugin.*` prefer the CLI and [plugin workflows](plugins.md), especially the
 trust step. These methods have their own mixed-case fields; do not infer their

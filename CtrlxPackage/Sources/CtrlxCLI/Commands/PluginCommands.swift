@@ -1,4 +1,5 @@
 import ArgumentParser
+import Darwin
 import Foundation
 
 // MARK: - plugin (parent verb group, spec §14)
@@ -35,6 +36,7 @@ struct PluginListCommand: ParsableCommand {
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin list")
         let response = try executeRequest(method: "plugin.list", options: options)
         if options.json {
             printResponse(response, json: true)
@@ -65,12 +67,12 @@ struct PluginInfoCommand: ParsableCommand {
         abstract: "Show a plugin's manifest, state, and log path"
     )
 
-    @Argument(help: "Plugin id (e.g. claude-code, codex)")
-    var id: String
+    @Argument(help: "Plugin id (e.g. claude-code, codex)") var id: String
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin info")
         let response = try executeRequest(
             method: "plugin.info",
             params: ["id": .string(id)],
@@ -105,12 +107,12 @@ struct PluginEnableCommand: ParsableCommand {
         abstract: "Enable a plugin (construct + initialize its core)"
     )
 
-    @Argument(help: "Plugin id to enable")
-    var id: String
+    @Argument(help: "Plugin id to enable") var id: String
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin enable")
         let response = try executeRequest(
             method: "plugin.enable",
             params: ["id": .string(id)],
@@ -131,12 +133,12 @@ struct PluginDisableCommand: ParsableCommand {
         abstract: "Disable a plugin (shut down its core; files are kept)"
     )
 
-    @Argument(help: "Plugin id to disable")
-    var id: String
+    @Argument(help: "Plugin id to disable") var id: String
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin disable")
         let response = try executeRequest(
             method: "plugin.disable",
             params: ["id": .string(id)],
@@ -158,54 +160,118 @@ struct PluginLogsCommand: ParsableCommand {
         abstract: "Print (or follow) a plugin's log file"
     )
 
-    @Argument(help: "Plugin id whose logs to print")
-    var id: String
+    @Argument(help: "Plugin id whose logs to print") var id: String
 
-    @Flag(name: .shortAndLong, help: "Follow the log file, printing new lines as they arrive")
-    var follow = false
+    @Flag(name: .shortAndLong, help: "Follow the log file, printing new lines as they arrive") var follow = false
 
-    @Option(name: .long, help: "Print only the last N lines")
-    var lines: Int?
+    @Option(name: .long, help: "Print only the last N lines") var lines: Int?
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin logs")
+        if follow {
+            try streamLogs()
+            return
+        }
         var params: [String: JSONValue] = ["id": .string(id)]
         if let lines {
             params["lines"] = .int(lines)
         }
         let response = try executeRequest(method: "plugin.logs", params: params, options: options)
-
         if options.json {
-            // Emit the single JSON-RPC envelope and stop. `-f` is intentionally
-            // ignored in `--json` mode: tailing would append bare (non-JSON) log
-            // lines after the envelope and break the machine-readable contract.
             printResponse(response, json: true)
-            if follow {
-                FileHandle.standardError.write(
-                    Data("note: --follow is ignored with --json (tailing would corrupt the JSON stream)\n".utf8)
-                )
-            }
             return
         }
-
         let initial = extractLines(from: response)
         for line in initial {
             print(line)
         }
-        if follow {
-            followLoop(printedSoFar: initial.count)
+    }
+
+    /// Streams plugin logs in real time via `plugin.logs.stream` (supports both
+    /// human output and `--json` NDJSON frames). Falls back cleanly to legacy
+    /// polling only when talking to an older Host without `plugin.logs.stream`.
+    private func streamLogs() throws {
+        var params: [String: JSONValue] = ["id": .string(id)]
+        if let lines {
+            params["lines"] = .int(lines)
+        }
+        let request = JSONRPCRequest(id: UUID().uuidString, method: "plugin.logs.stream", params: params)
+        let encoder = JSONEncoder()
+        var fallbackToPolling = false
+
+        let termination = try SocketClient.stream(
+            request,
+            socketPath: options.socket,
+            onHandshake: { response in
+                if !response.ok {
+                    if response.error?.code == "method_not_found" {
+                        fallbackToPolling = true
+                        return false
+                    }
+                    try emitCLIError(
+                        id: response.id,
+                        code: response.error?.code ?? "logs_failed",
+                        message: response.error?.message ?? "Failed to open plugin log stream.",
+                        json: options.json
+                    )
+                }
+                if options.json {
+                    printResponse(response, json: true)
+                    fflush(stdout)
+                } else {
+                    for line in extractLines(from: response) {
+                        print(line)
+                    }
+                    fflush(stdout)
+                }
+                return true
+            },
+            onEvent: { event in
+                if options.json {
+                    if let data = try? encoder.encode(event), let str = String(data: data, encoding: .utf8) {
+                        print(str)
+                        fflush(stdout)
+                    }
+                } else if event.event == "plugin.log", let line = event.data?["line"]?.stringValue {
+                    print(line)
+                    fflush(stdout)
+                }
+                return true
+            }
+        )
+
+        if !fallbackToPolling {
+            try verifyCleanStreamTermination(termination, label: "Plugin log stream")
+        }
+
+        if fallbackToPolling {
+            let response = try executeRequest(method: "plugin.logs", params: params, options: options)
+            let initial = extractLines(from: response)
+            if options.json {
+                printResponse(response, json: true)
+                fflush(stdout)
+            } else {
+                for line in initial {
+                    print(line)
+                }
+                fflush(stdout)
+            }
+            followLoop(printedSoFar: initial.count, json: options.json, requestID: response.id)
         }
     }
 
-    /// Poll `plugin.logs` and print lines that appeared after the first
-    /// `printedSoFar` lines. Mirrors `wait-ready`'s `Thread.sleep` polling; the
-    /// server has no push channel, so follow is client-side tailing. Runs until
-    /// interrupted (Ctrl-C).
-    private func followLoop(printedSoFar: Int) {
+    /// Poll `plugin.logs` and emit lines that appeared after the first
+    /// `printedSoFar` lines. Used as a legacy fallback when talking to an older
+    /// Host without `plugin.logs.stream`. Runs until interrupted (Ctrl-C) or EOF.
+    private func followLoop(printedSoFar: Int, json: Bool, requestID: String) {
         var seen = printedSoFar
+        var seq: UInt64 = 0
+        let encoder = JSONEncoder()
+        let formatter = ISO8601DateFormatter()
         while true {
-            Thread.sleep(forTimeInterval: 0.5)
+            Thread.sleep(forTimeInterval: 0.25)
             guard
                 let response = try? executeRequest(
                     method: "plugin.logs",
@@ -213,7 +279,7 @@ struct PluginLogsCommand: ParsableCommand {
                     options: options
                 )
             else {
-                continue
+                return
             }
             let all = extractLines(from: response)
             // The log file rotates at 5 MB; if it shrank we reset and reprint
@@ -223,8 +289,23 @@ struct PluginLogsCommand: ParsableCommand {
             }
             if all.count > seen {
                 for line in all[seen...] {
-                    print(line)
+                    if json {
+                        seq += 1
+                        let event = JSONRPCStreamEvent(
+                            id: requestID,
+                            event: "plugin.log",
+                            seq: seq,
+                            ts: formatter.string(from: Date()),
+                            data: ["id": .string(id), "line": .string(line)]
+                        )
+                        if let data = try? encoder.encode(event), let str = String(data: data, encoding: .utf8) {
+                            print(str)
+                        }
+                    } else {
+                        print(line)
+                    }
                 }
+                fflush(stdout)
                 seen = all.count
             }
         }
@@ -254,24 +335,21 @@ struct PluginCallCommand: ParsableCommand {
         """
     )
 
-    @Argument(help: "Plugin id")
-    var id: String
+    @Argument(help: "Plugin id") var id: String
 
-    @Argument(help: "Method name (e.g. refreshProjects, installStatus, install, uninstall)")
-    var method: String
+    @Argument(help: "Method name (e.g. refreshProjects, installStatus, install, uninstall)") var method: String
 
-    @Argument(help: "Optional JSON argument string")
-    var json: String?
+    @Argument(help: "Optional JSON argument string") var json: String?
 
     @Option(
         name: .customLong("config-root"),
         help: "Config root (CLAUDE_CONFIG_DIR / CODEX_HOME) to scope install/uninstall/installStatus to."
-    )
-    var configRoot: String?
+    ) var configRoot: String?
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin call")
         var params: [String: JSONValue] = [
             "id": .string(id),
             "method": .string(method),
@@ -312,14 +390,11 @@ struct PluginInstallCommand: ParsableCommand {
         """
     )
 
-    @Argument(help: "HTTPS URL of the plugin's plugin.json manifest")
-    var url: String?
+    @Argument(help: "HTTPS URL of the plugin's plugin.json manifest") var url: String?
 
-    @Option(name: .long, help: "Path to a local .zip bundle to install instead of a URL")
-    var zip: String?
+    @Option(name: .long, help: "Path to a local .zip bundle to install instead of a URL") var zip: String?
 
-    @Flag(name: .long, help: "Skip the trust confirmation prompt and install immediately")
-    var yes = false
+    @Flag(name: .long, help: "Skip the trust confirmation prompt and install immediately") var yes = false
 
     @OptionGroup var options: GlobalOptions
 
@@ -330,6 +405,7 @@ struct PluginInstallCommand: ParsableCommand {
     }
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin install")
         // Resolve the install source into the JSON-RPC params + a label for output.
         let baseParams: [String: JSONValue]
         let sourceLabel: String
@@ -342,16 +418,14 @@ struct PluginInstallCommand: ParsableCommand {
                 : URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
                 .appendingPathComponent(expanded).standardizedFileURL.path
             guard FileManager.default.fileExists(atPath: absolute) else {
-                FileHandle.standardError.write(Data("Error: No such file: \(absolute)\n".utf8))
-                throw ExitCode.failure
+                try emitCLIError(code: "not_found", message: "No such file: \(absolute)", json: options.json)
             }
             baseParams = ["path": .string(absolute)]
             sourceLabel = absolute
         } else if let url {
             // Enforce HTTPS on the client side (server validates too).
             guard url.hasPrefix("https://") else {
-                FileHandle.standardError.write(Data("Error: URL must use https:// (got: \(url))\n".utf8))
-                throw ExitCode.failure
+                try emitCLIError(code: "invalid_params", message: "URL must use https:// (got: \(url))", json: options.json)
             }
             baseParams = ["url": .string(url)]
             sourceLabel = url
@@ -474,20 +548,17 @@ struct PluginRemoveCommand: ParsableCommand {
         """
     )
 
-    @Argument(help: "Plugin id to remove")
-    var id: String
+    @Argument(help: "Plugin id to remove") var id: String
 
     @Flag(
         name: .customLong("keep-state"),
         help: "Keep the plugin's state directory after removal (default)"
-    )
-    var keepState = false
+    ) var keepState = false
 
     @Flag(
         name: .customLong("delete-state"),
         help: "Also delete the plugin's state directory"
-    )
-    var deleteState = false
+    ) var deleteState = false
 
     @OptionGroup var options: GlobalOptions
 
@@ -498,6 +569,7 @@ struct PluginRemoveCommand: ParsableCommand {
     }
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin remove")
         // Default: keep state unless --delete-state is explicitly passed.
         let shouldDeleteState = deleteState && !keepState
         let response = try executeRequest(
@@ -529,15 +601,14 @@ struct PluginUpdateCommand: ParsableCommand {
         """
     )
 
-    @Argument(help: "Plugin id to check/update (default: all)")
-    var id: String?
+    @Argument(help: "Plugin id to check/update (default: all)") var id: String?
 
-    @Flag(name: .long, help: "Download and install available updates")
-    var apply = false
+    @Flag(name: .long, help: "Download and install available updates") var apply = false
 
     @OptionGroup var options: GlobalOptions
 
     func run() throws {
+        try rejectRemoteHost(options, command: "plugin update")
         var params: [String: JSONValue] = ["apply": .bool(apply)]
         if let id {
             params["id"] = .string(id)

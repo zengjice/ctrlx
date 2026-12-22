@@ -375,8 +375,8 @@ ctrlx list-windows --room work
   "ok": true,
   "result": {
     "windows": [
-      { "id": "main:0", "index": 0, "name": "editor", "paneCount": 2, "isActive": true, "sessionId": "main" },
-      { "id": "main:1", "index": 1, "name": "server", "paneCount": 1, "isActive": false, "sessionId": "main" }
+      { "id": "main:0", "index": 0, "name": "editor", "pane_count": 2, "is_active": true, "session_id": "main" },
+      { "id": "main:1", "index": 1, "name": "server", "pane_count": 1, "is_active": false, "session_id": "main" }
     ]
   }
 }
@@ -403,7 +403,7 @@ ctrlx new-window --name editor
 {
   "id": "5",
   "ok": true,
-  "result": { "id": "work:1", "index": 1, "name": "bash", "paneCount": 1, "isActive": false, "sessionId": "work" }
+  "result": { "id": "work:1", "index": 1, "name": "bash", "pane_count": 1, "is_active": false, "session_id": "work" }
 }
 ```
 
@@ -481,7 +481,7 @@ ctrlx list-panes --window main:0
         "id": "%3", "index": 0, "isActive": true,
         "command": "claude", "cwd": "/Users/me/project",
         "width": 220, "height": 50,
-        "windowId": "main:0", "hasClaudeSession": true
+        "window_id": "main:0", "has_agent_session": true
       }
     ]
   }
@@ -514,7 +514,7 @@ ctrlx split-pane right --shell /opt/homebrew/bin/fish
     "id": "%6", "index": 1, "isActive": false,
     "command": "bash", "cwd": "/Users/me/project",
     "width": 220, "height": 24,
-    "windowId": "main:0", "hasClaudeSession": false
+    "window_id": "main:0", "has_agent_session": false
   }
 }
 ```
@@ -917,9 +917,9 @@ ctrlx identify
   "id": "9",
   "ok": true,
   "result": {
-    "session": { "id": "main", "name": "main", "windowCount": 2, "isAttached": true },
-    "window":  { "id": "main:0", "index": 0, "name": "editor", "paneCount": 2, "isActive": true, "sessionId": "main" },
-    "pane":    { "id": "%3", "index": 0, "isActive": true, "command": "claude", "cwd": "/Users/me/project", "width": 220, "height": 50, "windowId": "main:0", "hasClaudeSession": true }
+    "session": { "id": "main", "name": "main", "window_count": 2, "is_attached": true },
+    "window":  { "id": "main:0", "index": 0, "name": "editor", "pane_count": 2, "is_active": true, "session_id": "main" },
+    "pane":    { "id": "%3", "index": 0, "is_active": true, "command": "claude", "cwd": "/Users/me/project", "width": 220, "height": 50, "window_id": "main:0", "has_agent_session": true }
   }
 }
 ```
@@ -1305,3 +1305,88 @@ request-ID deduplication, native history and context delivery reuse
 `AgentForkService`/`AgentHandoffService`. Retry an unchanged request ID after a
 transport timeout; do not generate a new one. Source Agents keep running.
 Experimental Agent Chat's full control API remains outside this CLI upgrade.
+
+---
+
+## Full-Capability CLI Surface & Four-Tier Authority Model
+
+CtrlX enforces a four-tier local Unix-socket caller authority model (`CLICallerAuthorizer`)
+derived from kernel peer process ancestry (`LOCAL_PEERPID` / `proc_pidinfo`) rather
+than client-supplied flags or environment variables:
+
+- **Tier 0 (General Local / Read-Only)**: Local discovery, diagnostics, `list-*`,
+  `agent inspect`, `agent model list`, `agent form list`, `workflow list/runs/approvals`,
+  `orbiter list/show/history`, `files list/info/read/search`, `resources list`,
+  `host.dashboard`, `pairing.status`, `license.status`, `feishu.status`, and read streams.
+- **Tier 1 (Authenticated Self-Agent)**: Kernel ancestry matches a single live managed
+  Agent instance (`agent current/receipt/fork`, `workflow status/attachments/complete-step/exit-loop/finish`,
+  `context read`, `browser`, `ios`, and self-pane `agent model set` / `agent.title.sync`).
+- **Tier 2 (Authenticated Main Orbie)**: `orbie.*` commands verified against the enabled
+  main Orbie process and active native conversation (including `orbie workflows invocations`,
+  `orbie workflows text`, `orbie workflows background-result`, and `orbie workflows start --notify`).
+- **Tier 3A (Local Non-Agent Operator)**: Kernel ancestry intersects neither any live
+  managed Agent process nor any Agent pane shell PID (`operator_only` if called from inside
+  an Agent tree, even with `$TMUX_PANE` unset; fail-closed if peer ancestry is unavailable;
+  can be disabled globally in Settings via `operatorCLIEnabled`). Covers operator Workflow/Orbiter
+  mutations, cross-pane Agent controls (`agent restart/recover/mark-handled/handoff retry`,
+  `agent yolo off`), `rename-room`, `move-tab`, `reorder-windows`, `tab-layout`, `workbench`,
+  `resize-pane`, `drop-files`, `files open/close/save-markdown/upload`, `resources open/send-path/revoke/return-control/close-room`,
+  `hosts reconnect`, and ALL remote `--host <pairID>` write commands.
+- **Tier 3B (Operator + Host Human Confirmation)**: Requires Tier 3A AND an interactive
+  confirmation dialog on the Mac Host (cancels safely on decline or 120s timeout with
+  `approval_cancelled` / `approval_timeout`, never downgrades): `workflow approve/reject`
+  (`workflow.decide_approval`), `agent yolo on`, `agent trust-hooks`, `agent form respond`,
+  `resources authorize`, `app update install`, `pairing code`, and `pairing unpair`.
+
+### Agent Session Control Plane Commands
+
+- `rename-window <window> <name> [--sync-agent] [--expected-conversation ID] [--expected-runtime ID]` (`window.set_name`) — Stage A tmux tab rename always succeeds independently; Stage B optionally syncs the active verified Agent title and returns structured `agent_sync`.
+- `agent inspect [--pane %id]` (`agent.inspect`) — Returns full control target, native/effective conversation ID, workflow occupancy (`workflow`), model shortcuts (`model_shortcuts`), YOLO/permission mode, open form, handoff, and recovery status.
+- `agent sync-title <window_id> <title> --conversation ID --runtime ID [--plugin ID]` (`agent.title.sync`) — Retries Agent session title synchronization only without touching the tmux window name.
+- `agent model list|set|shortcuts` (`agent.model.list`, `agent.model.set`, `agent.model.shortcuts`) — Inspects/updates per-pane model & effort; `set` requires `--expected-conversation` to prevent cross-session miswrites; `shortcuts` accepts `show|hide [--model ID] [--effort LEVEL]` or `--hide-model/--hide-effort`.
+- `agent yolo [status|on|off]` (`agent.yolo.get`, `agent.yolo.set`) — Inspects or toggles YOLO mode (`on` is Tier 3B).
+- `agent trust-hooks` (`agent.hooks.trust`, Tier 3B), `agent mark-handled` (`agent.mark_handled`), `agent restart [--logout]` (`agent.restart`), `agent recover resume|shell` (`agent.recover`), `agent handoff retry [--handoff-id UUID]` (`agent.handoff.retry`).
+- `agent form list` (`agent.form.list`) and `agent form respond --request-id ID [--allow|--deny|--approve|--reject|--decision VAL] [--choice VAL] [--text STR]` (`agent.form.respond`, Tier 3B; rejects stale `request_id`).
+
+### Operator Workflows, Orbiters, Files, Resources & Host Operations
+
+- **Operator Workflows (`workflow.*`)**: `workflow templates|template`, `workflow list [--query Q] [--tag TAG] [--limit N] [--offset N]`, `workflow show`, `workflow runs [workflow_id] [--limit N]`, `workflow run`, `workflow invocations`, `workflow text`, `workflow approvals [run_id]` (with target Agent, action node, verification status, and proposal excerpt), `workflow background-result`, `workflow validate|save|delete`, `workflow start ... [--attachment UUID...] [--notify]`, `workflow pause|resume|renew|remind|end|delete-run|accept-background`, `workflow approve|reject <run_id> --approval-id <uuid> [--revision N] [--note TEXT]`, `workflow attachment upload|discard`.
+- **Operator Orbiters (`orbiter.*`)**: `orbiter list|directory [--offset N]`, `orbiter show <id>` (prints reusable `bot/<uuid>` + `revision`), `orbiter settings [<id>]`, `orbiter history <id> [--limit N] [--ending-at UUID]`, `orbiter draft <id> [--message-id UUID]`, `orbiter prepare <id> --revision N`, `orbiter save --file <json>`, `orbiter enable|disable|delete <id> --revision N`, `orbiter run-now <id> --revision N [--message-id UUID]`, `orbiter clear-baseline <id> --revision N --expected-baseline UUID`, `orbiter send <id> (--text STR | <text>) [--message-id UUID]`, `orbiter restore|open <id>`, `orbiter dismiss-suggestion <id> --message-id UUID`, and `orbiter main status|enable|disable|create|reset|clear-unstarted`.
+- **Host Files & Resource Tabs (`files.*`, `resources.*`)**: `files tabs|open [path]|close|list|info|repo-info <rel-path> [--project-dir DIR | --pane %id]|read|download|save-markdown|upload <file> --to <dir-or-path> [--idle-timeout S]|search (<query> --path <dir> | <dir> <query>)`; `resources list|agents --room UUID|open <files|browser|simulator> --room UUID [--location LOC]|send-path --room UUID --tab UUID --path PATH --agent ID|authorize|revoke|return-control --room UUID --kind KIND --tab UUID [--agent ID]|close-room --room UUID`.
+- **Room / Window / Pane / Input / Notes Extensions**: `set-pinned on|off`, `rename-room`, `set-env`, `tab-layout [move|move-to-end|group|ungroup|move-group|--file JSON]`, `workbench [set-split --room NAME --left ID --right ID [--ratio 0.5] | clear --room NAME]`, `new-room --plugin/--provider/--worktree/--expected-head/--allow-uncommitted/--emoji/--pinned/--require-agent`, `new-window --plugin/--provider/--resource-session`, `move-tab`, `reorder-windows`, `split-pane --size-fraction`, `set-layout`, `resize-pane`, `pane-processes [--pane %id | --window ID]`, `start-project --room/--provider/--worktree/--expected-head/--allow-uncommitted/--name`, `paste [--text STR | <text> | --file PATH | --stdin]`, `send-raw --hex`, `drop-files`, `notes patch <id> --revision UUID --file <patch_json>`, `notes thumbnail <id> [--index N | --image-id <64-hex>] [--output FILE]`.
+- **Host Ops & Completion**: `dashboard` (alias `usage`), `hosts reconnect <pair_id>`, `app update check|install`, `pairing status|code|unpair`, `license status`, `feishu status`, `completion zsh|bash|fish`.
+
+### NDJSON Streaming & Event-Driven Wait
+
+Streaming methods reuse the same Unix socket with newline-delimited JSON frames
+(handshake with `"stream": true` and `"subscription_id"`, event frames `JSONRPCStreamEvent`,
+and terminal `stream.end` with `reason`, bounded at 256 frames / 4 MiB with `stream_lagged`
+backpressure protection — never silently dropping terminal bytes):
+
+- `ctrlx events [--topic agent,workflow,rooms,notes] [--pane %id] [--room NAME] [--timeout S] [--json]` (`events.subscribe`)
+- `ctrlx wait agent --until idle|working|waiting|done|ended|form [--pane %id] [--timeout S] [--json]` (exits `124` on timeout; exits `0` immediately when initial snapshot already matches)
+- `ctrlx wait workflow <run_id> --until completed|paused|ended|approval_required|approval|failed|terminal [--timeout S] [--json]` (exits `124` on timeout; exits `0` immediately when initial snapshot already matches)
+- `ctrlx stream [--pane %id] [--raw] [--encoding base64|utf8] [--no-snapshot] [--json]` (`terminal.stream`, reusing `PaneStreamManager` ordered control-mode snapshot + live bytes)
+- `ctrlx plugin logs <id> -f [--json]` (`plugin.logs.stream`, rotation-safe live tailing with legacy polling fallback emitting NDJSON frames in `--json` mode on older Hosts)
+- `ctrlx files upload <local_file> --to <target> [--idle-timeout S]` (`files.upload.stream`, progress-framed chunked upload with per-chunk idle timeout and disconnect cancellation; falls back to unary `files.upload` on older Hosts)
+
+### Cross-Host Remote Execution (`--host <pairID>`)
+
+Passing `--host <pairID>` (before or after the subcommand) forwards supported workspace,
+Agent, notes, files, resources, workflow, orbiter, and dashboard commands through the
+local Mac App's authenticated E2EE `ViewerConnection` (`CLIRemoteHostBridge`):
+
+- Remote `system.capabilities` is computed dynamically from `CLIRemoteHostBridge.RemoteMethod`
+  filtered by the target Host's negotiated `SessionStateMessage` flags; unimplemented
+  methods are never advertised.
+- Offline paired Hosts return `host_offline` immediately (never auto-reconnects;
+  use `ctrlx hosts reconnect <pairID>` explicitly).
+- Missing capabilities on older remote Hosts fail with `unsupported_on_remote_host`.
+- Local `$TMUX_PANE` inference is suppressed and remote path arguments are passed
+  verbatim without local `~` or CWD expansion.
+- Strictly local commands (`ping`, `wait-ready`, `identify`,
+  `current-room`, `set-env`, `set-layout`, `set-progress`, `doctor`, `cache`, `relay`,
+  `plugin`, `agent-plugin`, `agent current/receipt/fork`, `context`, `apply`, `edit`,
+  `notify`, `find-emoji`, `hosts list/workspace/reconnect`, `app update`, `pairing`,
+  `license`, `feishu`, `events`, `wait`, `stream`, `orbie`, Tier 1 `workflow status/attachments/complete-step/exit-loop/finish`)
+  reject `--host` client-side before opening a socket connection.
