@@ -247,6 +247,7 @@ final public class ViewerConnectionManager {
     private func refreshHost(_ host: PairedHost, serverURL: URL, deviceId: String, deviceName: String) async {
         if let connection = connections[host.id] {
             if connection.isHostConnected {
+                await connection.probeConnectionLiveness()
                 await connection.requestSessionState()
             } else {
                 await connection.reconnectImmediately()
@@ -270,8 +271,12 @@ final public class ViewerConnectionManager {
     public func reconnectAllImmediately() async {
         logger.info("Immediate reconnection requested for all connections")
 
-        for connection in connections.values {
-            await connection.reconnectImmediately()
+        await withTaskGroup(of: Void.self) { group in
+            for connection in connections.values {
+                group.addTask {
+                    await connection.reconnectImmediately()
+                }
+            }
         }
     }
 
@@ -311,8 +316,12 @@ final public class ViewerConnectionManager {
 
     /// Request session state from all connected hosts.
     public func requestAllSessionStates() async {
-        for connection in connections.values where connection.isHostConnected {
-            await connection.requestSessionState()
+        await withTaskGroup(of: Void.self) { group in
+            for connection in connections.values where connection.isHostConnected {
+                group.addTask {
+                    await connection.requestSessionState()
+                }
+            }
         }
     }
 

@@ -50,6 +50,7 @@ final public class MirrorWindowManager {
     private(set) var gitWorktreePathsByDirectory: [String: String] = [:]
 
     @ObservationIgnored private var visibleGitDirectories: [UUID: String] = [:]
+    @ObservationIgnored private var visibleLocalAttentionPanes: [UUID: String] = [:]
 
     @ObservationIgnored
     @Dependency(WorktreeStatusClient.self) private var worktreeStatus
@@ -925,11 +926,26 @@ final public class MirrorWindowManager {
             current.workspacePane.isSamePane(as: binding.workspacePane),
             let pid = Int32(current.processID), peer.contains(processID: pid, runtimeID: current.runtimeID),
             let pane = paneStates[binding.paneID] else { return nil }
+        let isObservedNativeState = peer.processes.first?.processID == pid && event.nativeStateRevision != nil
+        if isObservedNativeState, event.state == .idle {
+            switch pane.agentSession?.state {
+            case .doneWorking,
+                 .idle,
+                 nil:
+                return nil
+            case .working,
+                 .awaitingPermission,
+                 .awaitingReplies,
+                 .awaitingPlanApproval:
+                break
+            }
+        }
         if var evidence = conversationEvidence[binding.paneID], evidence.runtimeID == binding.runtimeID {
             if
-                peer.processes.first?.processID == pid, event.state == .working,
+                isObservedNativeState,
+                event.state == .working || event.state == .idle,
                 let revision = event.nativeStateRevision, evidence.conversationID == event.sessionID,
-                !evidence.acceptsWorkingObservation(revision) {
+                !evidence.acceptsNativeStateObservation(revision) {
                 return nil
             }
             guard evidence.accept(event, nativeConversationID: nativeConversationID, source: peer.processes.first, recordSequence: recordSequence) else { return nil }
@@ -1932,6 +1948,7 @@ final public class MirrorWindowManager {
         if paneStates[paneId]?.claudeSessionID != sessionID {
             paneStates[paneId]?.claudeSessionID = sessionID
             paneStates[paneId]?.telemetry = nil
+            paneStates[paneId]?.recap = nil
             paneStates[paneId]?.permissionMode = nil
             paneStates[paneId]?.permissionModeTrigger = nil
         }
@@ -2045,6 +2062,39 @@ final public class MirrorWindowManager {
     /// viewing does not.
     public func lastActivity(for paneId: String) -> Date? {
         paneStates[paneId]?.lastAgentActivityAt
+    }
+
+    /// Tracks local terminal tiles that are actively rendered on the Mac Host so
+    /// completion events can acknowledge synchronously before notification fan-out.
+    func setVisibleLocalAttentionPane(_ paneId: String?, for token: UUID) {
+        visibleLocalAttentionPanes[token] = paneId
+    }
+
+    func isLocalPaneActivelyViewed(_ paneId: String, isAppActive: Bool) -> Bool {
+        isAppActive && visibleLocalAttentionPanes.values.contains(paneId)
+    }
+
+    /// Synchronously acknowledges a freshly completed turn when its terminal is
+    /// already visible on the active Mac Host, preventing a race where APNs fires
+    /// before `VisiblePaneAttentionModifier` clears `.doneWorking` to `.idle`.
+    @discardableResult
+    func acknowledgeLocallyViewedCompletionIfNeeded(paneId: String, isAppActive: Bool) -> Bool {
+        guard
+            isLocalPaneActivelyViewed(paneId, isAppActive: isAppActive),
+            case .doneWorking = paneStates[paneId]?.agentSession?.state else { return false }
+        return markRoomHandled(paneId: paneId)
+    }
+
+    /// Completion notifications are suppressed once the pane is no longer in
+    /// `.doneWorking` (for example, already acknowledged by an active Mac tile,
+    /// chat read, remote `MarkHandled`, or superseded by a new turn). Blocking
+    /// forms and questions are never suppressed here.
+    func shouldDeliverPluginNotification(formState: AgentState?, isQuestion: Bool, paneId: String?) -> Bool {
+        guard case .doneWorking = formState, !isQuestion, let paneId else { return true }
+        if case .doneWorking = paneStates[paneId]?.agentSession?.state {
+            return true
+        }
+        return false
     }
 
     /// Marks a session as handled (user has seen it). Only a finished session

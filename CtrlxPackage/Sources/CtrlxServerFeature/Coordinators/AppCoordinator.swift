@@ -2162,14 +2162,30 @@
                 )
                 windowManager.applyRecap(recap, forPane: paneId)
             }
+            var followUpState: AgentState?
+            if
+                let paneId = tmuxPane, !paneId.isEmpty,
+                case .doneWorking = state,
+                windowManager.acknowledgeLocallyViewedCompletionIfNeeded(
+                    paneId: paneId,
+                    isAppActive: NSApp?.isActive == true
+                ) {
+                followUpState = windowManager.paneStates[paneId]?.agentSession?.state ?? .idle
+            }
             // High-frequency per-session update to iOS (spec §7.2). Keyed by the
-            // pane, matching how the session is keyed locally.
+            // pane, matching how the session is keyed locally. When Mac already
+            // acknowledged a completion synchronously, atomically enqueue
+            // `.doneWorking(summary)` followed by `.idle` so every Viewer version
+            // updates (or clears) its last-turn summary and immediately converges
+            // to idle with zero snapshot duplication.
             if let paneId = tmuxPane, windowManager.paneStates[paneId]?.sessionName.isEmpty == false {
                 await connectedViewerManager?.sendAgentSessionStatusToAll(
                     sessionId: paneId,
                     pluginId: pluginID,
                     state: state,
-                    completionTurn: windowManager.paneStates[paneId]?.agentSession?.completionTurn
+                    followUpState: followUpState,
+                    completionTurn: windowManager.paneStates[paneId]?.agentSession?.completionTurn,
+                    conversationID: windowManager.paneStates[paneId]?.claudeSessionID
                 )
             }
             await windowManager.reconcileResolvedQuestions(forPane: tmuxPane)
@@ -2301,7 +2317,9 @@
                     logger.error("Could not associate workflow approval: \(error)")
                 }
             }
-            guard currentPluginEventIsValid else { return }
+            guard
+                currentPluginEventIsValid,
+                windowManager.shouldDeliverPluginNotification(formState: formState, isQuestion: isQuestion, paneId: paneId) else { return }
             await deliverNotification(presentation, paneID: paneId, action: action, isQuestion: isQuestion)
         }
 

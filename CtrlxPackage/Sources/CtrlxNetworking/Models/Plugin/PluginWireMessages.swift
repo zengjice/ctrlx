@@ -12,6 +12,9 @@ public struct AgentSessionStatusMessage: Codable, Sendable, Equatable {
     public let state: AgentState
     public let timestamp: Date
     public let completionTurn: PluginWorkflowTurn?
+    /// Native conversation ID for this pane's active session (matches
+    /// `PaneState.claudeSessionID`). Optional for compatibility with older Hosts.
+    public let conversationID: String?
 
     public init(
         pairId: String,
@@ -19,7 +22,8 @@ public struct AgentSessionStatusMessage: Codable, Sendable, Equatable {
         pluginId: String,
         state: AgentState,
         timestamp: Date,
-        completionTurn: PluginWorkflowTurn? = nil
+        completionTurn: PluginWorkflowTurn? = nil,
+        conversationID: String? = nil
     ) {
         self.pairId = pairId
         self.sessionId = sessionId
@@ -27,6 +31,7 @@ public struct AgentSessionStatusMessage: Codable, Sendable, Equatable {
         self.state = state
         self.timestamp = timestamp
         self.completionTurn = completionTurn
+        self.conversationID = conversationID
     }
 
     /// Returns a copy with `pairId` replaced (filled per-connection on send).
@@ -37,7 +42,8 @@ public struct AgentSessionStatusMessage: Codable, Sendable, Equatable {
             pluginId: pluginId,
             state: state,
             timestamp: timestamp,
-            completionTurn: completionTurn
+            completionTurn: completionTurn,
+            conversationID: conversationID
         )
     }
 }

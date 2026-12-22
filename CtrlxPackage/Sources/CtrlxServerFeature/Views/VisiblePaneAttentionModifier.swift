@@ -12,6 +12,7 @@ struct VisiblePaneAttentionModifier: ViewModifier {
     @Environment(\.agentChatTerminalVisible) private var terminalVisible
     @Environment(AppCoordinator.self) private var coordinator
     @State private var isVisible = false
+    @State private var visibilityToken = UUID()
 
     private var target: VisiblePaneAttention {
         if let connection {
@@ -31,19 +32,34 @@ struct VisiblePaneAttentionModifier: ViewModifier {
             .task {
                 guard !Task.isCancelled else { return }
                 isVisible = true
+                updateVisibleLocalRegistration()
                 markHandledIfActive()
             }
-            .onDisappear { isVisible = false }
-            .onChange(of: target) { markHandledIfActive() }
+            .onDisappear {
+                isVisible = false
+                coordinator.windowManager.setVisibleLocalAttentionPane(nil, for: visibilityToken)
+            }
+            .onChange(of: target) {
+                updateVisibleLocalRegistration()
+                markHandledIfActive()
+            }
             .onChange(of: target.state(
                 windowManager: coordinator.windowManager,
                 remoteStore: coordinator.remoteRoomStore
             )) { markHandledIfActive() }
-            .onChange(of: terminalVisible) { markHandledIfActive() }
+            .onChange(of: terminalVisible) {
+                updateVisibleLocalRegistration()
+                markHandledIfActive()
+            }
             .onChange(of: canAcknowledge) { markHandledIfActive() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 markHandledIfActive()
             }
+    }
+
+    private func updateVisibleLocalRegistration() {
+        let localPaneId = connection == nil && isVisible && terminalVisible ? paneId : nil
+        coordinator.windowManager.setVisibleLocalAttentionPane(localPaneId, for: visibilityToken)
     }
 
     private func markHandledIfActive() {

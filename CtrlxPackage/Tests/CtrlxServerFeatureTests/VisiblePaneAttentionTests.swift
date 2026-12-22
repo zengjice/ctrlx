@@ -1,6 +1,7 @@
 #if os(macOS)
     import ConcurrencyExtras
     import CtrlxCommon
+    import CtrlxEncryption
     import CtrlxNetworking
     import Dependencies
     import Foundation
@@ -242,6 +243,198 @@
             #expect(first.state(windowManager: manager, remoteStore: store)?.needsAttention == true)
             #expect(local.state(windowManager: manager, remoteStore: store)?.needsAttention == true)
             #expect(second.state(windowManager: manager, remoteStore: store) == .idle)
+        }
+
+        @Test("Active Mac visible tile synchronously acknowledges completion and suppresses redundant completion notification")
+        func activeVisibleTileSuppressesCompletionNotification() {
+            let manager = makeWindowManager()
+            let tokenA = UUID()
+            let tokenB = UUID()
+            manager.setVisibleLocalAttentionPane("%1", for: tokenA)
+            manager.setVisibleLocalAttentionPane("%2", for: tokenB)
+
+            #expect(!manager.isLocalPaneActivelyViewed("%1", isAppActive: false))
+            #expect(manager.isLocalPaneActivelyViewed("%1", isAppActive: true))
+            #expect(manager.isLocalPaneActivelyViewed("%2", isAppActive: true))
+            #expect(!manager.isLocalPaneActivelyViewed("%3", isAppActive: true))
+
+            apply(.doneWorking(summary: "Finished"), paneId: "%1", to: manager)
+            apply(.doneWorking(summary: "Hidden finished"), paneId: "%3", to: manager)
+
+            // Inactive Mac keeps .doneWorking and delivers completion notifications.
+            #expect(!manager.acknowledgeLocallyViewedCompletionIfNeeded(paneId: "%1", isAppActive: false))
+            #expect(manager.shouldDeliverPluginNotification(formState: .doneWorking(summary: "Finished"), isQuestion: false, paneId: "%1"))
+
+            // Active Mac synchronously marks the visible pane handled and suppresses its completion push.
+            #expect(manager.acknowledgeLocallyViewedCompletionIfNeeded(paneId: "%1", isAppActive: true))
+            #expect(manager.paneStates["%1"]?.agentSession?.state == .idle)
+            #expect(!manager.shouldDeliverPluginNotification(formState: .doneWorking(summary: "Finished"), isQuestion: false, paneId: "%1"))
+
+            // Hidden tabs still keep .doneWorking and deliver completion notifications.
+            #expect(!manager.acknowledgeLocallyViewedCompletionIfNeeded(paneId: "%3", isAppActive: true))
+            #expect(manager.paneStates["%3"]?.agentSession?.state == .doneWorking(summary: "Hidden finished"))
+            #expect(manager.shouldDeliverPluginNotification(formState: .doneWorking(summary: "Hidden finished"), isQuestion: false, paneId: "%3"))
+
+            // Unmounting one split token leaves the sibling visible pane unaffected.
+            manager.setVisibleLocalAttentionPane(nil, for: tokenA)
+            #expect(!manager.isLocalPaneActivelyViewed("%1", isAppActive: true))
+            #expect(manager.isLocalPaneActivelyViewed("%2", isAppActive: true))
+        }
+
+        @Test("Blocking forms, questions and bare notifications are never suppressed by local visibility")
+        func blockingFormsAndQuestionsAreNotSuppressed() {
+            let manager = makeWindowManager()
+            let token = UUID()
+            manager.setVisibleLocalAttentionPane("%1", for: token)
+
+            let states: [AgentState] = [
+                .awaitingPermission(PermissionRequest(title: "Bash", description: "ls"), requestID: "p1"),
+                .awaitingReplies(AskUserQuestionRequest(questions: []), requestID: "q1"),
+                .awaitingPlanApproval(ApprovePlanRequest(title: "Plan", plan: "ship"), requestID: "a1"),
+            ]
+            for state in states {
+                apply(state, paneId: "%1", to: manager)
+                #expect(!manager.acknowledgeLocallyViewedCompletionIfNeeded(paneId: "%1", isAppActive: true))
+                #expect(manager.paneStates["%1"]?.agentSession?.state == state)
+                #expect(manager.shouldDeliverPluginNotification(formState: state, isQuestion: false, paneId: "%1"))
+            }
+
+            apply(.idle, paneId: "%1", to: manager)
+            #expect(manager.shouldDeliverPluginNotification(formState: .doneWorking(summary: nil), isQuestion: true, paneId: "%1"))
+            #expect(manager.shouldDeliverPluginNotification(formState: nil, isQuestion: false, paneId: "%1"))
+            #expect(manager.shouldDeliverPluginNotification(formState: .doneWorking(summary: nil), isQuestion: false, paneId: nil))
+        }
+
+        @Test("Host completion acknowledged on active Mac delivers summary and clears consecutive messageless stops without wire bloat")
+        func activeVisibleCompletionPreservesViewerLastTurnSummary() {
+            let manager = makeWindowManager()
+            let token = UUID()
+            manager.setVisibleLocalAttentionPane("%1", for: token)
+
+            // Turn 1 starts, finishes with a summary, and has no OTEL telemetry/recap.
+            apply(.working, paneId: "%1", to: manager)
+            let firstStop = AgentState.doneWorking(summary: "All done.")
+            apply(firstStop, paneId: "%1", to: manager)
+            #expect(manager.paneStates["%1"]?.recap == nil)
+            #expect(manager.acknowledgeLocallyViewedCompletionIfNeeded(paneId: "%1", isAppActive: true))
+
+            let hostPane = manager.paneStates["%1"]
+            #expect(hostPane?.agentSession?.state == .idle)
+            #expect(manager.pendingSessionCount == 0)
+            #expect(!manager.shouldDeliverPluginNotification(formState: firstStop, isQuestion: false, paneId: "%1"))
+
+            // Connected Viewer (including 3.1.50 legacy schema) receives the atomic
+            // `.doneWorking(summary)` → `.idle` pair followed by the `.idle` snapshot.
+            let connectedStore = RoomStore()
+            connectedStore.handleAgentStatus(AgentSessionStatusMessage(
+                pairId: "host",
+                sessionId: "%1",
+                pluginId: "codex",
+                state: .working,
+                timestamp: Date()
+            ))
+            for statusState in [firstStop, hostPane?.agentSession?.state ?? .idle] {
+                connectedStore.handleAgentStatus(AgentSessionStatusMessage(
+                    pairId: "host",
+                    sessionId: "%1",
+                    pluginId: "codex",
+                    state: statusState,
+                    timestamp: Date(),
+                    completionTurn: hostPane?.agentSession?.completionTurn
+                ))
+            }
+            #expect(connectedStore.session(for: "%1", hostId: "host")?.state == .idle)
+            #expect(connectedStore.lastTurnSummary(for: "%1", hostId: "host") == "All done.")
+            #expect(Array(connectedStore.paneStates.values).pendingSessionCount == 0)
+
+            connectedStore.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: manager.paneStates))
+            #expect(connectedStore.session(for: "%1", hostId: "host")?.state == .idle)
+            #expect(connectedStore.lastTurnSummary(for: "%1", hostId: "host") == "All done.")
+            #expect(Array(connectedStore.paneStates.values).pendingSessionCount == 0)
+
+            // A consecutive completion with no intervening `.working` and no summary
+            // clears the previous summary even when Mac acknowledges it immediately.
+            let messagelessStop = AgentState.doneWorking(summary: nil)
+            apply(messagelessStop, paneId: "%1", to: manager)
+            #expect(manager.acknowledgeLocallyViewedCompletionIfNeeded(paneId: "%1", isAppActive: true))
+            for statusState in [messagelessStop, manager.paneStates["%1"]?.agentSession?.state ?? .idle] {
+                connectedStore.handleAgentStatus(AgentSessionStatusMessage(
+                    pairId: "host",
+                    sessionId: "%1",
+                    pluginId: "codex",
+                    state: statusState,
+                    timestamp: Date()
+                ))
+            }
+            connectedStore.handleStateUpdate(SessionStateMessage(pairId: "host", paneStates: manager.paneStates))
+            #expect(connectedStore.session(for: "%1", hostId: "host")?.state == .idle)
+            #expect(connectedStore.lastTurnSummary(for: "%1", hostId: "host") == nil)
+            #expect(Array(connectedStore.paneStates.values).pendingSessionCount == 0)
+
+            // Starting a new turn also clears any cached summary.
+            apply(firstStop, paneId: "%1", to: manager)
+            #expect(manager.acknowledgeLocallyViewedCompletionIfNeeded(paneId: "%1", isAppActive: true))
+            for statusState in [firstStop, AgentState.idle] {
+                connectedStore.handleAgentStatus(AgentSessionStatusMessage(
+                    pairId: "host",
+                    sessionId: "%1",
+                    pluginId: "codex",
+                    state: statusState,
+                    timestamp: Date()
+                ))
+            }
+            #expect(connectedStore.lastTurnSummary(for: "%1", hostId: "host") == "All done.")
+            apply(.working, paneId: "%1", to: manager)
+            connectedStore.handleAgentStatus(AgentSessionStatusMessage(
+                pairId: "host",
+                sessionId: "%1",
+                pluginId: "codex",
+                state: .working,
+                timestamp: Date()
+            ))
+            #expect(connectedStore.lastTurnSummary(for: "%1", hostId: "host") == nil)
+
+            // Switching to a new conversation clears any end-of-turn recap from the prior session.
+            manager.applyRecap(SessionRecap(tokensUsed: 1_000, summary: "Prior session recap"), forPane: "%1")
+            #expect(manager.paneStates["%1"]?.recap?.summary == "Prior session recap")
+            manager.applyState(
+                pluginID: "codex",
+                sessionID: "session-next",
+                state: .idle,
+                tmuxPane: "%1",
+                projectPath: "/tmp/project"
+            )
+            #expect(manager.paneStates["%1"]?.recap == nil)
+        }
+
+        @Test("Large unread and handled completion snapshots avoid duplicating summaries and stay within transport limits")
+        func largeUnreadAndHandledSnapshotsStayWithinTransportLimit() async throws {
+            let manager = makeWindowManager()
+            let summary = String(repeating: "x", count: 16 * 1_024)
+            for index in 1...32 {
+                apply(.doneWorking(summary: summary), paneId: "%\(index)", to: manager)
+            }
+
+            let unreadSnapshot = SessionStateMessage(pairId: "host", paneStates: manager.paneStates)
+            let unreadPlaintext = try RelayPayloadLimits.encodeFrame(.sessionState(unreadSnapshot))
+            #expect(unreadPlaintext.count <= RelayPlaintextCodec.maximumBytes)
+            #expect(unreadPlaintext.count < 650_000, "Completion summaries must not be encoded twice in PaneState")
+
+            let transport = RelayPeerTransport()
+            let admitted = await transport.enqueue(
+                .sessionState(unreadSnapshot),
+                waitForForwarding: false,
+                encode: { EncryptedPayload(ciphertext: $0, senderKeyId: "k") },
+                send: { _ in true }
+            ).value
+            #expect(admitted)
+
+            for index in 1...32 {
+                #expect(manager.markRoomHandled(paneId: "%\(index)"))
+            }
+            let handledSnapshot = SessionStateMessage(pairId: "host", paneStates: manager.paneStates)
+            let handledPlaintext = try RelayPayloadLimits.encodeFrame(.sessionState(handledSnapshot))
+            #expect(handledPlaintext.count < 100_000)
         }
 
         @Test("Missing and disconnected stores are no-ops")

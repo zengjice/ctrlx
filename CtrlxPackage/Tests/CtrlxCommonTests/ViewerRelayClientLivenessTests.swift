@@ -1,5 +1,6 @@
 import CryptoKit
 import CtrlxNetworking
+import Darwin
 import Dependencies
 import DependenciesTestSupport
 import Foundation
@@ -766,6 +767,152 @@ struct ViewerRelayClientLivenessTests {
         #expect(upgrades.inboundFrames > framesBeforeDelayedSend)
     }
 
+    @Test("Foreground liveness probe reconnects a half-open socket without waiting for keepalive rounds")
+    func foregroundLivenessProbeReconnectsHalfOpenSocket() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let client = ViewerRelayClient(
+            pingIntervalSeconds: 60,
+            pongTimeoutSeconds: 60,
+            foregroundProbeTimeout: .milliseconds(250)
+        )
+        var interruptions = 0
+        client.onTransportInterrupted = { interruptions += 1 }
+        try await client.connect(
+            serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")),
+            pairId: "fg-probe-dead",
+            deviceId: "viewer",
+            deviceName: "Viewer",
+            publicKey: e2ee.publicKey.base64EncodedString(),
+            publicKeyId: e2ee.keyId,
+            e2eeService: e2ee
+        )
+        defer { Task { await client.disconnect() } }
+
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.viewerRegistered(.init(success: true, hostDeviceName: "Host")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+
+        let framesBeforeProbe = upgrades.inboundFrames
+        await client.reconnectImmediately()
+        #expect(await waitUntil { upgrades.inboundFrames > framesBeforeProbe })
+
+        let reconnected = await waitUntil(timeout: .seconds(2)) { upgrades.value >= 2 && interruptions == 1 }
+        #expect(reconnected, "Half-open socket should reconnect after foregroundProbeTimeout instead of waiting for 60s keepalive")
+    }
+
+    @Test("Foreground liveness probe preserves a healthy socket when an inbound frame arrives")
+    func foregroundLivenessProbePreservesHealthySocket() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let client = ViewerRelayClient(
+            pingIntervalSeconds: 60,
+            pongTimeoutSeconds: 60,
+            foregroundProbeTimeout: .milliseconds(300)
+        )
+        var interruptions = 0
+        client.onTransportInterrupted = { interruptions += 1 }
+        try await client.connect(
+            serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")),
+            pairId: "fg-probe-live",
+            deviceId: "viewer",
+            deviceName: "Viewer",
+            publicKey: e2ee.publicKey.base64EncodedString(),
+            publicKeyId: e2ee.keyId,
+            e2eeService: e2ee
+        )
+        defer { Task { await client.disconnect() } }
+
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+        try await upgrades.send(.viewerRegistered(.init(success: true, hostDeviceName: "Host")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try #require(await waitUntil { client.isHostConnected })
+
+        await client.reconnectImmediately()
+        try await upgrades.send(.pong)
+        try await Task.sleep(for: .milliseconds(550))
+
+        #expect(upgrades.value == 1)
+        #expect(interruptions == 0)
+        #expect(client.isHostConnected)
+    }
+
+    @Test("Foreground liveness probe reconnects on time when socket writes are blocked, and stale write unwinds cannot tear down the replacement socket")
+    func foregroundLivenessProbeReconnectsWhenWriteBlocked() async throws {
+        let server = try BackpressureWebSocketServer()
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let client = ViewerRelayClient(
+            pingIntervalSeconds: 60,
+            pongTimeoutSeconds: 60,
+            foregroundProbeTimeout: .milliseconds(250)
+        )
+        var interruptions = 0
+        client.onTransportInterrupted = { interruptions += 1 }
+        try await client.connect(
+            serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")),
+            pairId: "fg-probe-blocked",
+            deviceId: "viewer",
+            deviceName: "Viewer",
+            publicKey: e2ee.publicKey.base64EncodedString(),
+            publicKeyId: e2ee.keyId,
+            e2eeService: e2ee
+        )
+        defer { Task { await client.disconnect() } }
+
+        try #require(await waitUntil { server.upgradeCount == 1 && client.state.isConnected })
+        try server.send(.viewerRegistered(.init(success: true, hostDeviceName: "Host")), onConnection: 1)
+        try server.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")), onConnection: 1)
+        try #require(await waitUntil { client.isHostConnected })
+
+        // Fill the loopback send/receive buffers while the server stops reading
+        // connection #1 so subsequent `task.send` calls block.
+        let fillerPayload = String(repeating: "a", count: 256 * 1_024)
+        var fillerTasks: [Task<Void, Never>] = []
+        for _ in 0..<24 {
+            fillerTasks.append(Task { await client.sendPushToken(fillerPayload) })
+        }
+        defer { fillerTasks.forEach { $0.cancel() } }
+
+        // Confirm writes are actually backpressured before invoking foreground probe.
+        var sentinelFinished = false
+        let sentinelTask = Task {
+            await client.sendPushToken("sentinel")
+            sentinelFinished = true
+        }
+        defer { sentinelTask.cancel() }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(!sentinelFinished, "Expected socket writes to be blocked by backpressure")
+
+        // Foreground probe must return immediately (not hang on the blocked `.ping` write)
+        // and replace the connection after `foregroundProbeTimeout`.
+        let probeStart = ContinuousClock.now
+        await client.reconnectImmediately()
+        #expect(ContinuousClock.now - probeStart < .milliseconds(150))
+
+        let reconnected = await waitUntil(timeout: .seconds(2)) { server.upgradeCount >= 2 && interruptions == 1 }
+        #expect(reconnected, "Blocked socket should reconnect within foregroundProbeTimeout")
+
+        // Bring connection #2 up to Host-ready, then drain/close stale connection #1
+        // so any late write errors or completions on socket #1 cannot disrupt socket #2.
+        try server.send(.viewerRegistered(.init(success: true, hostDeviceName: "Host")), onConnection: 2)
+        try server.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")), onConnection: 2)
+        try #require(await waitUntil { client.isHostConnected })
+
+        server.drainAndClose(connection: 1)
+        try await Task.sleep(for: .milliseconds(350))
+
+        #expect(server.upgradeCount == 2)
+        #expect(interruptions == 1)
+        #expect(client.state.isConnected)
+        #expect(client.isHostConnected)
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(4),
         _ condition: () async -> Bool
@@ -866,5 +1013,201 @@ final private class UpgradeCounter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return frameCount
+    }
+}
+
+// MARK: - Backpressure loopback WebSocket server
+
+/// Minimal RFC 6455 loopback server that completes the WebSocket handshake and
+/// then deliberately stops reading accepted sockets (with a tiny `SO_RCVBUF`)
+/// so client `URLSessionWebSocketTask.send` calls deterministically block.
+final private class BackpressureWebSocketServer: @unchecked Sendable {
+    let port: Int
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var stopped = false
+    private var acceptedFDs: [Int32] = []
+    private var acceptTask: Task<Void, Never>?
+
+    init() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw MuteRelayError.noPort }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var smallBuf: Int32 = 4_096
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &smallBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0, listen(fd, 8) == 0 else {
+            close(fd)
+            throw MuteRelayError.noPort
+        }
+
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &boundLen)
+            }
+        }
+        guard nameResult == 0 else {
+            close(fd)
+            throw MuteRelayError.noPort
+        }
+
+        self.listenFD = fd
+        self.port = Int(UInt16(bigEndian: bound.sin_port))
+        self.acceptTask = Task.detached { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    var upgradeCount: Int {
+        lock.withLock { acceptedFDs.count }
+    }
+
+    func send(_ message: WebSocketMessage, onConnection index: Int) throws {
+        let fd: Int32? = lock.withLock {
+            guard index >= 1, index <= acceptedFDs.count else { return nil }
+            return acceptedFDs[index - 1]
+        }
+        let clientFD = try #require(fd)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let payload = try encoder.encode(message)
+        let frame = Self.makeTextFrame(payload)
+        Self.writeAll(fd: clientFD, data: frame)
+    }
+
+    func drainAndClose(connection index: Int) {
+        let fd: Int32? = lock.withLock {
+            guard index >= 1, index <= acceptedFDs.count else { return nil }
+            let existing = acceptedFDs[index - 1]
+            acceptedFDs[index - 1] = -1
+            return existing
+        }
+        guard let fd, fd >= 0 else { return }
+        var flags = fcntl(fd, F_GETFL, 0)
+        flags |= O_NONBLOCK
+        _ = fcntl(fd, F_SETFL, flags)
+        var scratch = [UInt8](repeating: 0, count: 65_536)
+        while Darwin.recv(fd, &scratch, scratch.count, 0) > 0 { }
+        shutdown(fd, SHUT_RDWR)
+        close(fd)
+    }
+
+    func stop() {
+        acceptTask?.cancel()
+        let fds: [Int32] = lock.withLock {
+            stopped = true
+            let current = acceptedFDs
+            acceptedFDs.removeAll()
+            return current
+        }
+        shutdown(listenFD, SHUT_RDWR)
+        close(listenFD)
+        for fd in fds where fd >= 0 {
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+    }
+
+    private func acceptLoop() {
+        while !Task.isCancelled {
+            if lock.withLock({ stopped }) {
+                break
+            }
+            var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, 50)
+            if ready <= 0 {
+                continue
+            }
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    accept(listenFD, $0, &clientLen)
+                }
+            }
+            guard clientFD >= 0 else { continue }
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var smallBuf: Int32 = 4_096
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVBUF, &smallBuf, socklen_t(MemoryLayout<Int32>.size))
+            if Self.performWebSocketHandshake(fd: clientFD) {
+                lock.withLock { acceptedFDs.append(clientFD) }
+                // Deliberately stop reading `clientFD` so client sends hit TCP backpressure.
+            } else {
+                close(clientFD)
+            }
+        }
+    }
+
+    private static func performWebSocketHandshake(fd: Int32) -> Bool {
+        var headerData = Data()
+        var buffer = [UInt8](repeating: 0, count: 4_096)
+        let separator = Data("\r\n\r\n".utf8)
+        while headerData.range(of: separator) == nil, headerData.count < 16_384 {
+            let n = Darwin.recv(fd, &buffer, buffer.count, 0)
+            guard n > 0 else { return false }
+            headerData.append(buffer, count: n)
+        }
+        guard let request = String(data: headerData, encoding: .utf8) else { return false }
+        var key: String?
+        for line in request.components(separatedBy: "\r\n") {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "sec-websocket-key" {
+                key = parts[1].trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        guard let key else { return false }
+        let acceptDigest = Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))
+        let acceptValue = Data(acceptDigest).base64EncodedString()
+        let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(acceptValue)\r\n\r\n"
+        writeAll(fd: fd, data: Data(response.utf8))
+        return true
+    }
+
+    private static func makeTextFrame(_ payload: Data) -> Data {
+        var frame = Data([0x81])
+        let count = payload.count
+        if count < 126 {
+            frame.append(UInt8(count))
+        } else if count <= Int(UInt16.max) {
+            frame.append(126)
+            var len = UInt16(count).bigEndian
+            withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
+        } else {
+            frame.append(127)
+            var len = UInt64(count).bigEndian
+            withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
+        }
+        frame.append(payload)
+        return frame
+    }
+
+    private static func writeAll(fd: Int32, data: Data) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let written = Darwin.send(fd, base.advanced(by: offset), raw.count - offset, 0)
+                if written <= 0 {
+                    break
+                }
+                offset += written
+            }
+        }
     }
 }

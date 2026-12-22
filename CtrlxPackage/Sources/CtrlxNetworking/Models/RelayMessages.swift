@@ -143,6 +143,11 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsCtrlXAppUpdateCheck: Bool?
     /// Latest Host-owned update state. Absent on older Hosts.
     public let ctrlXAppUpdate: CtrlXAppUpdateState?
+    /// Client-local delivery annotation (never serialized on the wire): pane IDs
+    /// that received an `AgentSessionStatusMessage` while a Viewer-initiated
+    /// `.requestSessionState` was in flight, so this snapshot may predate that
+    /// status on older Hosts that do not rebuild stale snapshots.
+    public var mayPredateRecentStatusPaneIDs: Set<String> = []
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -311,7 +316,8 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsRoomNoteStatus: Bool? = nil,
         supportsRoomNoteDates: Bool? = nil,
         supportsRoomNoteSync: Bool? = nil,
-        supportsRoomNoteCatalog: Bool? = nil
+        supportsRoomNoteCatalog: Bool? = nil,
+        mayPredateRecentStatusPaneIDs: Set<String> = []
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -388,6 +394,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsCtrlXAppUpdate = supportsCtrlXAppUpdate
         self.supportsCtrlXAppUpdateCheck = supportsCtrlXAppUpdateCheck
         self.ctrlXAppUpdate = ctrlXAppUpdate
+        self.mayPredateRecentStatusPaneIDs = mayPredateRecentStatusPaneIDs
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -469,7 +476,8 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsRoomNoteStatus: supportsRoomNoteStatus,
             supportsRoomNoteDates: supportsRoomNoteDates,
             supportsRoomNoteSync: supportsRoomNoteSync,
-            supportsRoomNoteCatalog: supportsRoomNoteCatalog
+            supportsRoomNoteCatalog: supportsRoomNoteCatalog,
+            mayPredateRecentStatusPaneIDs: mayPredateRecentStatusPaneIDs
         )
     }
 }

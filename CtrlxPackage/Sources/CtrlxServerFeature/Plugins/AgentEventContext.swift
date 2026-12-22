@@ -46,8 +46,12 @@ struct AgentConversationEvidence {
         completedNativeStateRevision = nil
     }
 
-    func acceptsWorkingObservation(_ revision: Int) -> Bool {
+    func acceptsNativeStateObservation(_ revision: Int) -> Bool {
         revision >= 0 && (completedNativeStateRevision.map { revision > $0 } ?? true)
+    }
+
+    func acceptsWorkingObservation(_ revision: Int) -> Bool {
+        acceptsNativeStateObservation(revision)
     }
 
     mutating func completedNativeState(_ revision: Int) {

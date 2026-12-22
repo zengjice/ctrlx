@@ -155,6 +155,8 @@ final public class ConnectedViewer: Identifiable {
     private var statePush: Task<Void, Never>?
     private var statePushRequested = false
     private var pendingStateSnapshot: SessionStateMessage?
+    private var pendingStateSnapshotStatusRevision: UInt64?
+    private var agentStatusRevision: UInt64 = 0
 
     private var receiveTask: Task<Void, Never>?
     private var connectionCleanup: Task<Void, Never>?
@@ -423,23 +425,55 @@ final public class ConnectedViewer: Identifiable {
         sessionId: String,
         pluginId: String,
         state: AgentState,
-        completionTurn: PluginWorkflowTurn? = nil
+        followUpState: AgentState? = nil,
+        completionTurn: PluginWorkflowTurn? = nil,
+        conversationID: String? = nil
     ) async {
-        guard self.state.isConnected else {
+        let states = followUpState.map { [state, $0] } ?? [state]
+        await enqueueAgentSessionStatuses(
+            sessionId: sessionId,
+            pluginId: pluginId,
+            states: states,
+            completionTurn: completionTurn,
+            conversationID: conversationID
+        )?.value
+    }
+
+    /// Enqueues one or more per-session state updates synchronously on MainActor
+    /// before any suspension so a locally handled `.doneWorking(summary)` → `.idle`
+    /// pair stays contiguous in the encrypted send queue and cannot interleave
+    /// with a subsequent `.working` turn.
+    func enqueueAgentSessionStatuses(
+        sessionId: String,
+        pluginId: String,
+        states: [AgentState],
+        completionTurn: PluginWorkflowTurn? = nil,
+        conversationID: String? = nil
+    ) -> Task<Void, Never>? {
+        guard state.isConnected, !states.isEmpty else {
             logger.debug("Not connected to \(viewerName), cannot send agent session status")
-            return
+            return nil
         }
-        let message = WebSocketMessage.agentSessionStatus(
-            AgentSessionStatusMessage(
-                pairId: id,
-                sessionId: sessionId,
-                pluginId: pluginId,
-                state: state,
-                timestamp: Date(),
-                completionTurn: completionTurn
-            )
-        )
-        await sendEncrypted(message)
+        agentStatusRevision &+= 1
+        let timestamp = Date()
+        let tasks = states.map { state in
+            enqueueEncrypted(.agentSessionStatus(
+                AgentSessionStatusMessage(
+                    pairId: id,
+                    sessionId: sessionId,
+                    pluginId: pluginId,
+                    state: state,
+                    timestamp: timestamp,
+                    completionTurn: completionTurn,
+                    conversationID: conversationID
+                )
+            ))
+        }
+        return Task {
+            for task in tasks {
+                await task.value
+            }
+        }
     }
 
     /// Send an encrypted push notification with arbitrary title/body to this
@@ -645,6 +679,7 @@ final public class ConnectedViewer: Identifiable {
     func enqueueSessionState(_ snapshot: SessionStateMessage? = nil) -> Task<Void, Never> {
         statePushRequested = true
         pendingStateSnapshot = snapshot
+        pendingStateSnapshotStatusRevision = snapshot == nil ? nil : agentStatusRevision
         if let statePush {
             return statePush
         }
@@ -655,14 +690,23 @@ final public class ConnectedViewer: Identifiable {
                 statePushRequested = false
                 guard state.isConnected, isViewerConnected, connectionGeneration.isCurrent(generation) else { break }
                 let snapshot = pendingStateSnapshot
+                let snapshotStatusRevision = pendingStateSnapshotStatusRevision
                 pendingStateSnapshot = nil
+                pendingStateSnapshotStatusRevision = nil
+                let statusRevisionBeforeBuild = agentStatusRevision
                 let state: SessionStateMessage?
-                if let snapshot {
+                if let snapshot, snapshotStatusRevision == statusRevisionBeforeBuild {
                     state = snapshot
                 } else {
                     state = await onSessionStateRequest?()
                 }
                 guard connectionGeneration.isCurrent(generation), let state else { break }
+                if agentStatusRevision != statusRevisionBeforeBuild {
+                    // A newer incremental status was enqueued while this snapshot was
+                    // being built; discard the stale snapshot and rebuild fresh.
+                    statePushRequested = true
+                    continue
+                }
                 await sendEncrypted(.sessionState(state.withPairId(id)))
             } while
                 statePushRequested && !Task.isCancelled
@@ -1664,6 +1708,7 @@ final public class ConnectedViewer: Identifiable {
         statePush?.cancel()
         statePush = nil
         pendingStateSnapshot = nil
+        pendingStateSnapshotStatusRevision = nil
         statePushRequested = false
         localTransportHelloSent = false
         peerSupportsTransport = false

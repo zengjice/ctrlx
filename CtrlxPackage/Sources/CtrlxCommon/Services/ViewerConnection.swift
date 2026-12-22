@@ -112,6 +112,11 @@ final public class ViewerConnection: Identifiable {
         await relayClient.reconnectImmediately()
     }
 
+    /// Verify that an apparently healthy socket still delivers inbound frames.
+    public func probeConnectionLiveness() async {
+        await relayClient.probeConnectionLiveness()
+    }
+
     /// Re-enable reconnection after a terminal failure (e.g. version mismatch)
     /// and immediately attempt to reconnect. Forwards to the relay client.
     public func enableReconnectAndRetry() async {

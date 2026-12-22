@@ -123,7 +123,87 @@ final public class RoomStore {
     /// (issue #707). Lifecycle mirrors `PaneState.recap`: stamped when a turn
     /// finishes with a message, cleared when a new turn starts (`working`) or the
     /// session ends.
-    private var lastTurnSummaryByPane: [PaneKey: String] = [:]
+    private struct LegacyAttributionContext: Equatable {
+        let preStatusBaseline: AcceptedSnapshotBaseline
+        let replacedConfirmedConversationID: String?
+        let statusTimestampSecond: TimeInterval
+        var skippedPreStatusSnapshot = false
+    }
+
+    private struct CachedTurnSummary: Equatable {
+        let text: String
+        let pluginID: String
+        var conversationID: String?
+        let completionTurn: PluginWorkflowTurn?
+        var legacyAttribution: LegacyAttributionContext?
+        var tentativeRolloverSecond: TimeInterval?
+    }
+
+    private enum LegacySummaryConfirmation {
+        case none(skippedPreStatusSnapshot: Bool)
+        case confirmed
+        case tentativeRollover(TimeInterval)
+    }
+
+    private struct AcceptedSnapshotBaseline: Equatable {
+        let conversationID: String?
+        let pluginID: String?
+        let state: AgentState?
+        let completionTurn: PluginWorkflowTurn?
+        let pendingQuestionIDs: Set<String>
+        let recap: SessionRecap?
+        let telemetry: SessionTelemetry?
+        let activitySecond: TimeInterval?
+
+        init(paneState: PaneState) {
+            self.conversationID = paneState.claudeSessionID?.isEmpty == false ? paneState.claudeSessionID : nil
+            self.pluginID = paneState.agentSession?.pluginID
+            self.state = paneState.agentSession?.state
+            self.completionTurn = paneState.agentSession?.completionTurn
+            self.pendingQuestionIDs = Set(paneState.agentSession?.pendingQuestionIDs ?? [])
+            self.recap = paneState.recap
+            self.telemetry = paneState.telemetry
+            self.activitySecond = paneState.lastAgentActivityAt.map { $0.timeIntervalSince1970.rounded(.down) }
+        }
+
+        /// Compares pane session state without `pendingQuestionIDs` or `recap`,
+        /// so a late question-only `.working` snapshot cannot masquerade as a brand-new
+        /// turn after a newer `.doneWorking` status already landed in the same second.
+        func matchesSessionState(_ other: Self) -> Bool {
+            conversationID == other.conversationID &&
+                pluginID == other.pluginID &&
+                state == other.state &&
+                activitySecond == other.activitySecond
+        }
+
+        /// Compares pane session state and pending questions, excluding `recap`
+        /// so recap updates never alter stale-snapshot filtering.
+        func matchesSessionStateAndQuestions(_ other: Self) -> Bool {
+            matchesSessionState(other) && pendingQuestionIDs == other.pendingQuestionIDs
+        }
+    }
+
+    private struct PendingIncrementalStatus: Equatable {
+        let state: AgentState
+        let pluginID: String
+        let conversationID: String?
+        /// Latest whole-second Host timestamp seen from a non-idle incremental
+        /// status since the last accepted snapshot. `.idle` statuses do not update
+        /// `PaneState.lastAgentActivityAt` on the Host, so they never advance this.
+        let latestNonIdleTimestampSecond: TimeInterval?
+        /// Tracks `.doneWorking` and `.idle` incremental updates since the last
+        /// accepted snapshot so `.idle` snapshots only confirm legacy summary
+        /// ownership when backed by positive single-completion evidence.
+        let completionCount: Int
+        let sawIdle: Bool
+        let sawIdleBeforeCompletion: Bool
+    }
+
+    private var lastTurnSummaryByPane: [PaneKey: CachedTurnSummary] = [:]
+    @ObservationIgnored
+    private var lastAcceptedSnapshotByPane: [PaneKey: AcceptedSnapshotBaseline] = [:]
+    @ObservationIgnored
+    private var pendingStatusByPane: [PaneKey: PendingIncrementalStatus] = [:]
 
     // MARK: - Computed Properties (All Hosts Combined)
 
@@ -310,8 +390,30 @@ final public class RoomStore {
         let paneId = status.sessionId
         let key = PaneKey(pairId: hostId, paneId: paneId)
 
+        let previousPlugin = lastTurnSummaryByPane[key]?.pluginID ?? paneStates[key]?.agentSession?.pluginID
+        let pluginChanged = previousPlugin != nil && previousPlugin != status.pluginId
+        let previousConversation: String? = if let cachedID = lastTurnSummaryByPane[key]?.conversationID, !cachedID.isEmpty {
+            cachedID
+        } else if let paneConversation = paneStates[key]?.claudeSessionID, !paneConversation.isEmpty {
+            paneConversation
+        } else {
+            nil
+        }
+        let incomingConversation = status.conversationID?.isEmpty == false ? status.conversationID : nil
+        let conversationChanged =
+            incomingConversation != nil &&
+            previousConversation != nil &&
+            previousConversation != incomingConversation
+        if pluginChanged || conversationChanged {
+            lastTurnSummaryByPane.removeValue(forKey: key)
+            paneStates[key]?.recap = nil
+        }
+
         // Upsert the agent session within the pane state, setting its state.
         var session = paneStates[key]?.agentSession ?? AgentSession(paneId: paneId, pluginID: status.pluginId)
+        if pluginChanged {
+            session.processRuntimeID = nil
+        }
         session.pluginID = status.pluginId
         session.state = status.state
         session.completionTurn = status.completionTurn
@@ -321,10 +423,76 @@ final public class RoomStore {
         } else {
             paneStates[key] = PaneState(paneId: paneId, agentSession: session)
         }
+        switch status.state {
+        case .working:
+            paneStates[key]?.recap = nil
+        case let .doneWorking(summary) where summary?.isEmpty ?? true:
+            paneStates[key]?.recap = nil
+        case .doneWorking,
+             .idle,
+             .awaitingPlanApproval,
+             .awaitingPermission,
+             .awaitingReplies:
+            break
+        }
+
+        let previousConfirmedConversation = lastTurnSummaryByPane[key]?.conversationID
+        let statusSecond = status.timestamp.timeIntervalSince1970.rounded(.down)
+        let previousPending = pendingStatusByPane[key]
+        let previousNonIdleSecond = previousPending?.latestNonIdleTimestampSecond
+        let latestNonIdleSecond: TimeInterval? = if status.state != .idle {
+            previousNonIdleSecond.map { max($0, statusSecond) } ?? statusSecond
+        } else {
+            previousNonIdleSecond
+        }
+        let isDoneWorking = if case .doneWorking = status.state {
+            true
+        } else {
+            false
+        }
+        let completionCount = (previousPending?.completionCount ?? 0) + (isDoneWorking ? 1 : 0)
+        let sawIdle = (previousPending?.sawIdle ?? false) || status.state == .idle
+        let sawIdleBeforeCompletion: Bool = if isDoneWorking {
+            previousPending?.sawIdle ?? false
+        } else {
+            previousPending?.sawIdleBeforeCompletion ?? false
+        }
+        let legacyAttribution: LegacyAttributionContext? = if
+            isDoneWorking,
+            incomingConversation == nil,
+            status.completionTurn == nil,
+            completionCount == 1,
+            !sawIdleBeforeCompletion,
+            let preStatusBaseline = lastAcceptedSnapshotByPane[key] {
+            LegacyAttributionContext(
+                preStatusBaseline: preStatusBaseline,
+                replacedConfirmedConversationID: previousConfirmedConversation,
+                statusTimestampSecond: statusSecond
+            )
+        } else {
+            nil
+        }
 
         // Keep the durable last-turn summary (issue #707) in step with the state:
         // a finished turn stamps its message; a new turn clears it.
-        updateLastTurnSummary(for: key, from: status.state)
+        updateLastTurnSummary(
+            for: key,
+            from: status.state,
+            pluginID: status.pluginId,
+            conversationID: status.conversationID,
+            completionTurn: status.completionTurn,
+            legacyAttribution: legacyAttribution
+        )
+
+        pendingStatusByPane[key] = PendingIncrementalStatus(
+            state: status.state,
+            pluginID: status.pluginId,
+            conversationID: incomingConversation,
+            latestNonIdleTimestampSecond: latestNonIdleSecond,
+            completionCount: completionCount,
+            sawIdle: sawIdle,
+            sawIdleBeforeCompletion: sawIdleBeforeCompletion
+        )
     }
 
     /// Handle a full session state update from a host
@@ -346,6 +514,8 @@ final public class RoomStore {
             roomTabLayoutsByHost.removeValue(forKey: hostId)
             sharedTerminalLayoutsByHost.removeValue(forKey: hostId)
             lastTurnSummaryByPane = lastTurnSummaryByPane.filter { $0.key.pairId != hostId }
+            lastAcceptedSnapshotByPane = lastAcceptedSnapshotByPane.filter { $0.key.pairId != hostId }
+            pendingStatusByPane = pendingStatusByPane.filter { $0.key.pairId != hostId }
         }
 
         logger.info(
@@ -356,12 +526,39 @@ final public class RoomStore {
         // Drop this host's existing panes first, then add the incoming ones keyed by `(hostId, paneId)`.
         var newPaneStates = paneStates.filter { $0.key.pairId != hostId }
 
+        var stalePanes: Set<PaneKey> = []
         for (paneId, paneState) in state.paneStates {
-            let old = paneStates[PaneKey(pairId: hostId, paneId: paneId)]?.workspaceIdentity
-            if let old, !old.isSamePane(as: paneState.workspaceIdentity) {
-                lastTurnSummaryByPane.removeValue(forKey: PaneKey(pairId: hostId, paneId: paneId))
+            let key = PaneKey(pairId: hostId, paneId: paneId)
+            if let old = paneStates[key] {
+                if
+                    Self.isStaleSnapshot(
+                        pending: pendingStatusByPane[key],
+                        baseline: lastAcceptedSnapshotByPane[key],
+                        cached: lastTurnSummaryByPane[key],
+                        old: old,
+                        incoming: paneState
+                    ) {
+                    stalePanes.insert(key)
+                    // Keep the newer incremental agent state and recap intact while
+                    // still letting unrelated pane metadata update.
+                    var merged = paneState
+                    merged.agentSession = old.agentSession
+                    merged.recap = old.recap
+                    newPaneStates[key] = merged
+                    continue
+                }
+                if
+                    let cached = lastTurnSummaryByPane[key],
+                    Self.shouldInvalidateCachedSummary(
+                        cached,
+                        from: old,
+                        to: paneState,
+                        pending: pendingStatusByPane[key]
+                    ) {
+                    lastTurnSummaryByPane.removeValue(forKey: key)
+                }
             }
-            newPaneStates[PaneKey(pairId: hostId, paneId: paneId)] = paneState
+            newPaneStates[key] = paneState
         }
 
         paneStates = newPaneStates
@@ -371,14 +568,77 @@ final public class RoomStore {
         // session) or vanished so a reused pane never inherits a stale summary.
         for (paneId, paneState) in state.paneStates {
             let key = PaneKey(pairId: hostId, paneId: paneId)
+            if stalePanes.contains(key) {
+                continue
+            }
+            pendingStatusByPane.removeValue(forKey: key)
+            let previousBaseline = lastAcceptedSnapshotByPane[key]
+            let incomingBaseline = AcceptedSnapshotBaseline(paneState: paneState)
+            lastAcceptedSnapshotByPane[key] = incomingBaseline
             if let session = paneState.agentSession {
-                updateLastTurnSummary(for: key, from: session.state)
+                updateLastTurnSummary(
+                    for: key,
+                    from: session.state,
+                    pluginID: session.pluginID,
+                    conversationID: paneState.claudeSessionID,
+                    completionTurn: session.completionTurn
+                )
+                if
+                    session.state == .idle,
+                    var cached = lastTurnSummaryByPane[key],
+                    cached.pluginID == session.pluginID,
+                    let incomingConversation = incomingBaseline.conversationID {
+                    if cached.conversationID == nil {
+                        switch Self.evaluateLegacySummaryConfirmation(
+                            cached: cached,
+                            incomingConversation: incomingConversation,
+                            incomingTurn: session.completionTurn,
+                            incomingRecap: incomingBaseline.recap,
+                            incomingTelemetry: incomingBaseline.telemetry,
+                            incomingCLISessionState: paneState.cliSessionState,
+                            incomingActivity: incomingBaseline.activitySecond,
+                            snapshotMayPredateRecentStatus: state.mayPredateRecentStatusPaneIDs.contains(paneId),
+                            previousBaseline: previousBaseline
+                        ) {
+                        case .confirmed:
+                            cached.conversationID = incomingConversation
+                            cached.legacyAttribution = nil
+                            cached.tentativeRolloverSecond = nil
+                            lastTurnSummaryByPane[key] = cached
+                        case let .tentativeRollover(rolloverSecond):
+                            cached.conversationID = incomingConversation
+                            cached.legacyAttribution = nil
+                            cached.tentativeRolloverSecond = rolloverSecond
+                            lastTurnSummaryByPane[key] = cached
+                        case let .none(skippedPreStatusSnapshot):
+                            if skippedPreStatusSnapshot, var attribution = cached.legacyAttribution {
+                                attribution.skippedPreStatusSnapshot = true
+                                cached.legacyAttribution = attribution
+                                lastTurnSummaryByPane[key] = cached
+                            }
+                        }
+                    } else if let rolloverSecond = cached.tentativeRolloverSecond {
+                        if
+                            incomingConversation != cached.conversationID ||
+                            (incomingBaseline.activitySecond.map { $0 >= rolloverSecond } ?? false) {
+                            cached.conversationID = incomingConversation
+                            cached.tentativeRolloverSecond = nil
+                            lastTurnSummaryByPane[key] = cached
+                        }
+                    }
+                }
             } else {
                 lastTurnSummaryByPane.removeValue(forKey: key)
             }
         }
         for key in lastTurnSummaryByPane.keys.filter({ $0.pairId == hostId && paneStates[$0] == nil }) {
             lastTurnSummaryByPane.removeValue(forKey: key)
+        }
+        for key in lastAcceptedSnapshotByPane.keys.filter({ $0.pairId == hostId && paneStates[$0] == nil }) {
+            lastAcceptedSnapshotByPane.removeValue(forKey: key)
+        }
+        for key in pendingStatusByPane.keys.filter({ $0.pairId == hostId && paneStates[$0] == nil }) {
+            pendingStatusByPane.removeValue(forKey: key)
         }
 
         worktreeRepositoriesByHost[hostId] = state.worktreeRepositories
@@ -506,6 +766,8 @@ final public class RoomStore {
         workspaceCatalogsByHost.removeValue(forKey: hostId)
         paneStates = paneStates.filter { $0.key.pairId != hostId }
         lastTurnSummaryByPane = lastTurnSummaryByPane.filter { $0.key.pairId != hostId }
+        lastAcceptedSnapshotByPane = lastAcceptedSnapshotByPane.filter { $0.key.pairId != hostId }
+        pendingStatusByPane = pendingStatusByPane.filter { $0.key.pairId != hostId }
 
         worktreeRepositoriesByHost.removeValue(forKey: hostId)
 
@@ -550,18 +812,33 @@ final public class RoomStore {
     /// flip that viewing triggers, so the reply-after-stop box can still show the
     /// agent's last message after the user navigates away and back.
     public func lastTurnSummary(for paneId: String, hostId: String) -> String? {
-        lastTurnSummaryByPane[PaneKey(pairId: hostId, paneId: paneId)]
+        lastTurnSummaryByPane[PaneKey(pairId: hostId, paneId: paneId)]?.text
     }
 
     /// Tracks the last-turn summary cache against an incoming agent state: a
-    /// finished turn (`doneWorking`) stamps its message; a new turn (`working`)
-    /// clears it. `idle` and the `awaiting*` states leave it untouched so the
-    /// summary survives the `doneWorking → idle` flip that viewing triggers.
-    private func updateLastTurnSummary(for key: PaneKey, from state: AgentState) {
+    /// finished turn (`doneWorking`) stamps its message and owning conversation;
+    /// a new turn (`working`) clears it. `idle` and the `awaiting*` states leave
+    /// it untouched so the summary survives the `doneWorking → idle` flip that
+    /// viewing triggers.
+    private func updateLastTurnSummary(
+        for key: PaneKey,
+        from state: AgentState,
+        pluginID: String,
+        conversationID: String?,
+        completionTurn: PluginWorkflowTurn?,
+        legacyAttribution: LegacyAttributionContext? = nil
+    ) {
+        let normalizedConversation = conversationID?.isEmpty == false ? conversationID : nil
         switch state {
         case let .doneWorking(summary):
             if let summary, !summary.isEmpty {
-                lastTurnSummaryByPane[key] = summary
+                lastTurnSummaryByPane[key] = CachedTurnSummary(
+                    text: summary,
+                    pluginID: pluginID,
+                    conversationID: normalizedConversation,
+                    completionTurn: completionTurn,
+                    legacyAttribution: normalizedConversation == nil ? legacyAttribution : nil
+                )
             } else {
                 // A message-less stop is still a new turn boundary: drop any
                 // prior turn's summary so it isn't misattributed to this stop.
@@ -575,6 +852,367 @@ final public class RoomStore {
              .awaitingReplies:
             break
         }
+    }
+
+    /// Returns whether an incoming pane snapshot was captured before a newer
+    /// incremental status already received for this pane — covering both explicit
+    /// conversation switches (newer Hosts with `conversationID`) and in-flight
+    /// snapshots from older Hosts (3.1.50 without `conversationID`) across both
+    /// cross-second and same-second transitions.
+    private static func isStaleSnapshot(
+        pending: PendingIncrementalStatus?,
+        baseline: AcceptedSnapshotBaseline?,
+        cached: CachedTurnSummary?,
+        old: PaneState,
+        incoming: PaneState
+    ) -> Bool {
+        if let oldWorkspace = old.workspaceIdentity, !oldWorkspace.isSamePane(as: incoming.workspaceIdentity) {
+            return false
+        }
+        guard let incomingSession = incoming.agentSession else {
+            return false
+        }
+
+        if let cached, isStalePreSwitchSnapshot(cached: cached, old: old, incoming: incoming) {
+            return true
+        }
+
+        guard let pending, let nonIdleSecond = pending.latestNonIdleTimestampSecond else {
+            return false
+        }
+
+        let incomingBaseline = AcceptedSnapshotBaseline(paneState: incoming)
+        let incomingActivity = incomingBaseline.activitySecond
+
+        if let incomingActivity {
+            // A snapshot whose Host activity timestamp is at least 2 seconds older
+            // than the latest non-idle incremental status was captured before that
+            // status, regardless of whether the reply text happens to match (leaving
+            // a 1-second margin for `T.999s` applyState -> `(T+1).000s` rollover).
+            if incomingActivity < nonIdleSecond - 1 {
+                return true
+            }
+            if incomingSession.state != .idle, incomingActivity < nonIdleSecond {
+                // Any real non-idle transition occurring after `pending` cannot have
+                // an earlier whole-second `lastAgentActivityAt`, and repeating the
+                // earlier pre-status baseline is provably stale even on matching text.
+                if incomingSession.state != pending.state || baseline?.matchesSessionStateAndQuestions(incomingBaseline) == true {
+                    return true
+                }
+            }
+        }
+
+        // Same-second stale non-idle snapshot:
+        // - When `incomingSession.state != pending.state`, compare session state
+        //   without `pendingQuestionIDs` so an in-flight `.working` snapshot whose
+        //   only delta is resolved questions cannot wipe a newer `.doneWorking`
+        //   summary (`P2-13`).
+        // - When `incomingSession.state == pending.state`, block only identical
+        //   `.doneWorking` baselines (`repeat0`: `"Done" -> "Done"`) while letting
+        //   repeated `.working` snapshots clear `pending` so subsequent question-only
+        //   updates (`pendingQuestionIDs`) are never masked (`P2-12`).
+        // Never reject a same-second, 1s-rollover, or nil-activity `.idle` snapshot:
+        // `markRoomHandled` does not advance `lastAgentActivityAt`.
+        let isDoneWorking = if case .doneWorking = incomingSession.state {
+            true
+        } else {
+            false
+        }
+        if
+            let baseline,
+            incomingSession.state != .idle,
+            incomingActivity != nil {
+            if incomingSession.state != pending.state, baseline.matchesSessionState(incomingBaseline) {
+                return true
+            }
+            if isDoneWorking, baseline.matchesSessionStateAndQuestions(incomingBaseline) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Evaluates whether an accepted `.idle` snapshot provides positive evidence
+    /// that an unattributed legacy summary (`conversationID == nil`) belongs to
+    /// `incomingConversation`, without misattributing a delayed pre-status `.idle`
+    /// snapshot of an earlier conversation or discarding attribution evidence when
+    /// a delayed pre-status snapshot is skipped.
+    private static func evaluateLegacySummaryConfirmation(
+        cached: CachedTurnSummary,
+        incomingConversation: String,
+        incomingTurn: PluginWorkflowTurn?,
+        incomingRecap: SessionRecap?,
+        incomingTelemetry: SessionTelemetry?,
+        incomingCLISessionState: CLIRoomState?,
+        incomingActivity: TimeInterval?,
+        snapshotMayPredateRecentStatus: Bool,
+        previousBaseline: AcceptedSnapshotBaseline?
+    ) -> LegacySummaryConfirmation {
+        // When the completion status carried a native turn ID (Codex / Claude Code
+        // Stop hooks on 3.1.50+), `markHandled()` preserves that turn on the read
+        // `.idle` snapshot, whereas delayed old-conversation snapshots and newly
+        // switched conversations carry a different or nil turn.
+        if let cachedTurn = cached.completionTurn {
+            return incomingTurn == cachedTurn ? .confirmed : .none(skippedPreStatusSnapshot: false)
+        }
+        if previousBaseline?.conversationID != incomingConversation {
+            return .confirmed
+        }
+        guard let attribution = cached.legacyAttribution else {
+            return .none(skippedPreStatusSnapshot: false)
+        }
+        // `applyState(.doneWorking, completionTurn: nil)` clears any prior turn ID
+        // on the Host, so a snapshot still carrying one (or marked as a preempted
+        // Viewer refresh) predates this completion and must not claim ownership for
+        // the old conversation. Retain `legacyAttribution` for the real post-read
+        // snapshot.
+        if incomingTurn != nil || snapshotMayPredateRecentStatus {
+            return .none(skippedPreStatusSnapshot: true)
+        }
+        let preBaseline = attribution.preStatusBaseline
+        let incomingRecapSummary = incomingRecap?.summary?.isEmpty == false ? incomingRecap?.summary : nil
+        let activityStrictlyAdvanced = if let incomingActivity, let previousActivity = preBaseline.activitySecond {
+            incomingActivity > previousActivity
+        } else {
+            false
+        }
+        // On 3.1.50+, `AppCoordinator` stamps `SessionRecap(telemetry:summary:)`
+        // on every `.doneWorking(summary)` whenever cumulative telemetry is
+        // positive (`tokensUsed > 0`). Thus when both the pre-status baseline and
+        // this same-conversation snapshot carry positive telemetry:
+        // - A missing recap or one whose summary mismatches `cached.text`
+        //   provably predates this completion.
+        // - Replaying `preBaseline.recap` verbatim without advancing activity
+        //   while its recorded counters lag `preBaseline.telemetry` on any
+        //   non-reset counter also provably predates this completion (`P2-07`:
+        //   same-text reply with late usage).
+        // Conversely, a newly stamped matching recap (`incomingRecap !=
+        // preBaseline.recap`) was written after `preBaseline` and must confirm
+        // `A` even if `OTLPTelemetryAccumulator` eviction reset A's counters and
+        // post-completion usage later climbed back to `>= preStatus` (`P2-09`).
+        if
+            let preTelemetry = preBaseline.telemetry,
+            preTelemetry.tokensUsed > 0,
+            let incomingTelemetry,
+            incomingTelemetry.tokensUsed > 0 {
+            if incomingRecapSummary != cached.text {
+                return .none(skippedPreStatusSnapshot: true)
+            }
+            if
+                incomingRecap == preBaseline.recap,
+                !activityStrictlyAdvanced,
+                Self.recapPredatesTelemetry(incomingRecap, preStatus: preTelemetry, incoming: incomingTelemetry) {
+                return .none(skippedPreStatusSnapshot: true)
+            }
+        }
+        // When telemetry produced a recap on 3.1.50, `applyRecap` stamps the turn's
+        // summary and cumulative usage verbatim and `markHandled()` preserves it on
+        // `.idle`. Any change in the recap (text or usage counters) matching
+        // `cached.text` positively attributes this turn to `incomingConversation`.
+        if
+            let incomingRecap,
+            let incomingRecapSummary,
+            incomingRecapSummary == cached.text,
+            incomingRecap != preBaseline.recap {
+            return .confirmed
+        }
+        // Without positive telemetry, a contradicting non-empty recap still
+        // identifies a pre-status snapshot on first sight; only a clean follow-up
+        // carrying `preBaseline.recap` verbatim after skipping a pre-status
+        // snapshot may fall through.
+        if let incomingRecapSummary, incomingRecapSummary != cached.text {
+            let untouchedPriorRecapAfterSkippedSnapshot =
+                attribution.skippedPreStatusSnapshot &&
+                incomingRecap == preBaseline.recap
+            if !untouchedPriorRecapAfterSkippedSnapshot {
+                return .none(skippedPreStatusSnapshot: true)
+            }
+        }
+        if preBaseline.state == .working {
+            return .confirmed
+        }
+        // Both `markHandled()` and `setCLISessionState()` preserve an existing
+        // `completionTurn`, whereas `applyState(.doneWorking, completionTurn: nil)`
+        // clears it. Seeing a prior non-nil turn vanish on the same conversation
+        // positively confirms the turn-less completion even if the user set a
+        // manual room override before the first post-read snapshot shipped.
+        if preBaseline.completionTurn != nil, incomingTurn == nil {
+            return .confirmed
+        }
+        if let incomingActivity {
+            if let previousActivity = preBaseline.activitySecond {
+                if incomingActivity > previousActivity {
+                    return .confirmed
+                }
+            } else {
+                return .confirmed
+            }
+        }
+        // Same-second or 1-second send-rollover consecutive direct read on an
+        // already-idle conversation whose previous summary was confirmed on
+        // `incomingConversation`.
+        // - A non-nil `cliSessionState` here (where neither state, activity, nor
+        //   recap advanced) indicates a pre-status manual room-state broadcast
+        //   (`applyState(.doneWorking)` clears `cliSessionState` to `nil`), so
+        //   skip it while retaining `legacyAttribution`.
+        // - A 1-second delta with unchanged activity always confirms tentatively
+        //   (even after an earlier skipped snapshot, e.g. when a 3.1.50 Host shares
+        //   one pre-status build across a broadcast and Viewer refresh) so an
+        //   immediately following switch whose activity advanced to
+        //   `statusTimestampSecond` can reclaim ownership, while silent switches
+        //   (unchanged activity) clear.
+        if
+            preBaseline.state == .idle,
+            attribution.replacedConfirmedConversationID == incomingConversation,
+            let incomingActivity,
+            incomingActivity == preBaseline.activitySecond,
+            attribution.statusTimestampSecond >= incomingActivity {
+            if incomingCLISessionState != nil {
+                return .none(skippedPreStatusSnapshot: true)
+            }
+            let delta = attribution.statusTimestampSecond - incomingActivity
+            if delta == 0 {
+                return .confirmed
+            }
+            if delta == 1 {
+                return .tentativeRollover(attribution.statusTimestampSecond)
+            }
+        }
+        return .none(skippedPreStatusSnapshot: false)
+    }
+
+    private static func recapPredatesTelemetry(
+        _ recap: SessionRecap?,
+        preStatus: SessionTelemetry,
+        incoming: SessionTelemetry
+    ) -> Bool {
+        guard let recap else { return true }
+        return (incoming.tokensUsed >= preStatus.tokensUsed && recap.tokensUsed < preStatus.tokensUsed) ||
+            (incoming.costUSD >= preStatus.costUSD && recap.costUSD < preStatus.costUSD) ||
+            (incoming.toolInvocations >= preStatus.toolInvocations && recap.toolInvocations < preStatus.toolInvocations) ||
+            (incoming.commitCount >= preStatus.commitCount && recap.commitCount < preStatus.commitCount) ||
+            (incoming.pullRequestCount >= preStatus.pullRequestCount && recap.pullRequestCount < preStatus.pullRequestCount) ||
+            (incoming.activeTimeSeconds >= preStatus.activeTimeSeconds && recap.activeTimeSeconds < preStatus.activeTimeSeconds) ||
+            (incoming.linesAdded >= preStatus.linesAdded && recap.linesAdded < preStatus.linesAdded) ||
+            (incoming.linesRemoved >= preStatus.linesRemoved && recap.linesRemoved < preStatus.linesRemoved)
+    }
+
+    /// Returns whether an incoming snapshot still describes the pre-switch
+    /// conversation on the same physical pane while `cached` already holds a
+    /// newer conversation's summary received via incremental status.
+    private static func isStalePreSwitchSnapshot(
+        cached: CachedTurnSummary,
+        old: PaneState,
+        incoming: PaneState
+    ) -> Bool {
+        if let oldWorkspace = old.workspaceIdentity, !oldWorkspace.isSamePane(as: incoming.workspaceIdentity) {
+            return false
+        }
+        guard
+            let cachedConversation = cached.conversationID, !cachedConversation.isEmpty,
+            let oldConversation = old.claudeSessionID, !oldConversation.isEmpty,
+            let incomingConversation = incoming.claudeSessionID, !incomingConversation.isEmpty else {
+            return false
+        }
+        return oldConversation == incomingConversation && cachedConversation != incomingConversation
+    }
+
+    /// Returns whether an updated snapshot invalidates `cached` because the pane
+    /// represents a different physical pane, process incarnation, plugin, or
+    /// conversation — while preserving a summary that already belongs to the
+    /// incoming conversation/plugin (e.g. when a new conversation's incremental
+    /// completion arrived ahead of its first full snapshot).
+    private static func shouldInvalidateCachedSummary(
+        _ cached: CachedTurnSummary,
+        from old: PaneState,
+        to incoming: PaneState,
+        pending: PendingIncrementalStatus?
+    ) -> Bool {
+        if let oldWorkspace = old.workspaceIdentity, !oldWorkspace.isSamePane(as: incoming.workspaceIdentity) {
+            return true
+        }
+        let oldPlugin = old.agentSession?.pluginID
+        let incomingPlugin = incoming.agentSession?.pluginID
+        let oldConversation = old.claudeSessionID?.isEmpty == false ? old.claudeSessionID : nil
+        let incomingConversation = incoming.claudeSessionID?.isEmpty == false ? incoming.claudeSessionID : nil
+        let cachedMatchesNewPlugin =
+            incomingPlugin != nil &&
+            incomingPlugin != oldPlugin &&
+            cached.pluginID == incomingPlugin
+        let cachedMatchesNewConversation =
+            incomingConversation != nil &&
+            incomingConversation != oldConversation &&
+            cached.conversationID == incomingConversation
+        // On 3.1.50 legacy Hosts, `markRoomHandled` never emits `status(.idle)`,
+        // so a standalone `.idle` status with no new completion signals `SessionStart`.
+        // Likewise, when the cached summary carries a native `completionTurn`, a
+        // snapshot for another conversation with a different (or nil) turn cannot
+        // belong to that completion.
+        let standaloneIdlePending = pending?.state == .idle && pending?.completionCount == 0
+        let turnMismatchOnSwitch =
+            cached.completionTurn != nil &&
+            incoming.agentSession?.completionTurn != cached.completionTurn
+        let cachedIsUnconfirmedLegacyForSamePlugin =
+            cached.conversationID == nil &&
+            incomingPlugin != nil &&
+            cached.pluginID == incomingPlugin &&
+            !standaloneIdlePending &&
+            !turnMismatchOnSwitch
+        let incomingActivity = incoming.lastAgentActivityAt.map { $0.timeIntervalSince1970.rounded(.down) }
+        let oldActivity = old.lastAgentActivityAt.map { $0.timeIntervalSince1970.rounded(.down) }
+        let tentativeRolloverReclaimedBySwitch: Bool = {
+            guard
+                let rolloverSecond = cached.tentativeRolloverSecond,
+                incoming.agentSession?.state == .idle,
+                incomingPlugin != nil,
+                cached.pluginID == incomingPlugin,
+                incomingConversation != nil,
+                incomingConversation != oldConversation,
+                !standaloneIdlePending,
+                !turnMismatchOnSwitch,
+                incoming.agentSession?.completionTurn == nil,
+                let incomingActivity,
+                incomingActivity >= rolloverSecond else {
+                return false
+            }
+            if let oldActivity, incomingActivity <= oldActivity {
+                return false
+            }
+            if
+                let recapSummary = incoming.recap?.summary,
+                !recapSummary.isEmpty,
+                recapSummary != cached.text {
+                return false
+            }
+            return true
+        }()
+
+        if let oldPlugin, incomingPlugin != oldPlugin, cached.pluginID != incomingPlugin {
+            return true
+        }
+        if oldConversation != nil, incomingConversation != oldConversation {
+            if let incomingConversation {
+                if
+                    cached.conversationID != incomingConversation,
+                    !cachedIsUnconfirmedLegacyForSamePlugin,
+                    !tentativeRolloverReclaimedBySwitch {
+                    return true
+                }
+            } else if !(cached.conversationID == nil && cachedMatchesNewPlugin) {
+                return true
+            }
+        }
+        if
+            let oldRuntime = old.agentSession?.processRuntimeID, !oldRuntime.isEmpty,
+            incoming.agentSession?.processRuntimeID != oldRuntime,
+            !cachedMatchesNewConversation,
+            !cachedMatchesNewPlugin,
+            !(cachedIsUnconfirmedLegacyForSamePlugin && incomingConversation != nil && incomingConversation != oldConversation),
+            !tentativeRolloverReclaimedBySwitch {
+            return true
+        }
+        return false
     }
 
     /// Check if a pane is currently active (has an agent session)

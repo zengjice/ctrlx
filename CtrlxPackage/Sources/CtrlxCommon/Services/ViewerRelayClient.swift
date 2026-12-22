@@ -88,7 +88,19 @@ final public class ViewerRelayClient {
     public private(set) var state: ConnectionState = .disconnected
 
     /// Whether the host is currently connected to the relay
-    public private(set) var isHostConnected = false
+    public private(set) var isHostConnected = false {
+        didSet {
+            if !isHostConnected {
+                hasInFlightStateRequest = false
+                preemptedStateRequestPaneIDs.removeAll()
+            }
+        }
+    }
+
+    @ObservationIgnored
+    private var hasInFlightStateRequest = false
+    @ObservationIgnored
+    private var preemptedStateRequestPaneIDs: Set<String> = []
 
     public private(set) var hasReceivedSessionState = false
     /// Last received workspace for local read-only diagnostics. Connection flags
@@ -123,7 +135,13 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsFileDownloads = false
     public private(set) var hostSupportsFileUploads = false
     public private(set) var hostSupportsMarkdownEditing = false
-    public private(set) var hostConnectionEpoch = UUID()
+    public private(set) var hostConnectionEpoch = UUID() {
+        didSet {
+            hasInFlightStateRequest = false
+            preemptedStateRequestPaneIDs.removeAll()
+        }
+    }
+
     public var fileTransferEpoch: UUID {
         hostConnectionEpoch
     }
@@ -272,6 +290,14 @@ final public class ViewerRelayClient {
     /// Task for ping/pong keep-alive
     private var pingTask: Task<Void, Never>?
 
+    /// Short liveness watchdog armed on foreground resume / manual refresh so a
+    /// half-open socket recovers immediately instead of waiting for two full
+    /// keepalive rounds.
+    private var foregroundProbeTask: Task<Void, Never>?
+    private var foregroundProbeSendTask: Task<Void, Never>?
+    private let foregroundProbeTimeout: Duration
+    private var inboundFrameCount: UInt64 = 0
+
     /// Task for delayed reconnection (exponential backoff)
     private var reconnectionTask: Task<Void, Never>?
 
@@ -395,10 +421,18 @@ final public class ViewerRelayClient {
     /// - Parameters:
     ///   - pingIntervalSeconds: Seconds between keep-alive pings (default matches production).
     ///   - pongTimeoutSeconds: Seconds to await a pong before declaring the socket half-open.
-    public init(pingIntervalSeconds: Int = 20, pongTimeoutSeconds: Int = 10, handshakeRetryInterval: Duration = .seconds(5)) {
+    ///   - handshakeRetryInterval: Interval between handshake retries before replacing a stalled socket.
+    ///   - foregroundProbeTimeout: Time to wait for any inbound frame after a foreground liveness probe.
+    public init(
+        pingIntervalSeconds: Int = 20,
+        pongTimeoutSeconds: Int = 10,
+        handshakeRetryInterval: Duration = .seconds(5),
+        foregroundProbeTimeout: Duration = .seconds(3)
+    ) {
         self.pingIntervalSeconds = pingIntervalSeconds
         self.pongTimeoutSeconds = pongTimeoutSeconds
         self.handshakeRetryInterval = handshakeRetryInterval
+        self.foregroundProbeTimeout = foregroundProbeTimeout
     }
 
     private func setState(_ newState: ConnectionState) {
@@ -530,7 +564,8 @@ final public class ViewerRelayClient {
 
         if state.isConnected {
             guard !viewerRegistrationConfirmed || !isHostConnected else {
-                logger.debug("Relay and Host are already connected")
+                logger.debug("Relay and Host are already connected; probing liveness")
+                await probeConnectionLiveness()
                 return
             }
 
@@ -551,6 +586,48 @@ final public class ViewerRelayClient {
 
         reconnectionAttempt = 0
         await performConnect()
+    }
+
+    /// Sends a lightweight keep-alive ping on an apparently healthy connection
+    /// and replaces the socket immediately if no inbound frame arrives within
+    /// `foregroundProbeTimeout`. Arms the timeout BEFORE attempting the socket
+    /// write so a full/stalled send buffer on a half-open socket cannot prevent
+    /// the watchdog from firing or stall sibling host refreshes.
+    public func probeConnectionLiveness() async {
+        guard
+            shouldReconnect, state.isConnected, viewerRegistrationConfirmed, isHostConnected,
+            foregroundProbeTask == nil, let task = webSocketTask else { return }
+        let generation = connectionGeneration.current
+        let baseline = inboundFrameCount
+        let timeout = foregroundProbeTimeout
+
+        foregroundProbeTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            guard
+                let self, !Task.isCancelled,
+                self.connectionGeneration.isCurrent(generation),
+                self.webSocketTask === task,
+                self.state.isConnected,
+                self.inboundFrameCount == baseline else { return }
+            self.foregroundProbeTask = nil
+            self.foregroundProbeSendTask?.cancel()
+            self.foregroundProbeSendTask = nil
+            self.logger.warning("No inbound frame after foreground liveness probe — reconnecting immediately")
+            await self.handleDisconnection(failedTask: task, generation: generation, reconnectImmediately: true)
+        }
+
+        foregroundProbeSendTask?.cancel()
+        foregroundProbeSendTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.send(.ping, using: task, generation: generation)
+            if self.connectionGeneration.isCurrent(generation), self.webSocketTask === task {
+                self.foregroundProbeSendTask = nil
+            }
+        }
     }
 
     /// Re-enable reconnection after a terminal failure (e.g. version mismatch) and
@@ -1195,7 +1272,18 @@ final public class ViewerRelayClient {
             return false
         }
 
-        return await send(.requestSessionState)
+        let epoch = hostConnectionEpoch
+        let hadInFlight = hasInFlightStateRequest
+        let armedInFlight = isHostConnected
+        if armedInFlight {
+            hasInFlightStateRequest = true
+        }
+        let sent = await send(.requestSessionState)
+        if !sent, armedInFlight, hostConnectionEpoch == epoch, !hadInFlight {
+            hasInFlightStateRequest = false
+            preemptedStateRequestPaneIDs.removeAll()
+        }
+        return sent
     }
 
     /// Send this viewer's peerHello to the host once the E2EE session is up.
@@ -1460,6 +1548,12 @@ final public class ViewerRelayClient {
         // Any inbound frame proves the socket is alive; clear the keep-alive watchdog.
         awaitingPong = false
         livenessPolicy.receivedInboundFrame()
+        inboundFrameCount &+= 1
+        foregroundProbeTask?.cancel()
+        foregroundProbeTask = nil
+
+        foregroundProbeSendTask?.cancel()
+        foregroundProbeSendTask = nil
 
         let data: Data
         switch message {
@@ -1602,6 +1696,9 @@ final public class ViewerRelayClient {
 
         case let .agentSessionStatus(status):
             logger.trace("Received agent session status from host")
+            if hasInFlightStateRequest {
+                preemptedStateRequestPaneIDs.insert(status.sessionId)
+            }
             onAgentSessionStatus?(status)
 
         case let .pluginPresentations(presentations):
@@ -1613,10 +1710,16 @@ final public class ViewerRelayClient {
             onAgentNotification?(notification)
 
         case let .sessionState(sessionState):
-            diagnosticSessionState = sessionState
+            var annotatedSessionState = sessionState
+            if !preemptedStateRequestPaneIDs.isEmpty {
+                annotatedSessionState.mayPredateRecentStatusPaneIDs = preemptedStateRequestPaneIDs
+            }
+            hasInFlightStateRequest = false
+            preemptedStateRequestPaneIDs.removeAll()
+            diagnosticSessionState = annotatedSessionState
             diagnosticSessionStateAt = Date()
             logger.info("Received session state from host")
-            workspaceInputState.update(sessionState)
+            workspaceInputState.update(annotatedSessionState)
             hostSupportsTerminalPaste = sessionState.supportsTerminalPaste == true
             hostSupportsCodexQuestionAcknowledgement = sessionState.supportsCodexQuestionAcknowledgement == true
             hostSupportsDirectoryCreation = sessionState.supportsDirectoryCreation == true
@@ -1669,7 +1772,7 @@ final public class ViewerRelayClient {
             hostSupportsCtrlXAppUpdateCheck = sessionState.supportsCtrlXAppUpdateCheck == true
             ctrlXAppUpdateState = sessionState.ctrlXAppUpdate
             hasReceivedSessionState = true
-            onSessionState?(sessionState)
+            onSessionState?(annotatedSessionState)
 
         case let .commandResponse(response):
             logger.info("Received command response from host")
@@ -2231,7 +2334,8 @@ final public class ViewerRelayClient {
 
     private func handleDisconnection(
         failedTask: URLSessionWebSocketTask,
-        generation: UInt64
+        generation: UInt64,
+        reconnectImmediately: Bool = false
     ) async {
         // A delayed receive/send failure from an old socket must never tear down
         // its replacement.
@@ -2242,9 +2346,16 @@ final public class ViewerRelayClient {
         isHostConnected = false
         connectedHostName = nil
         await cleanupConnection()
+        let cleanupGeneration = connectionGeneration.current
         await onTransportInterrupted?()
 
-        guard shouldReconnect else { return }
+        guard shouldReconnect, connectionGeneration.isCurrent(cleanupGeneration) else { return }
+
+        if reconnectImmediately {
+            reconnectionAttempt = 0
+            await performConnect()
+            return
+        }
 
         reconnectionAttempt += 1
         // Exponential backoff: 1s, 2s, 4s, 8s, ... capped at maxBackoffDelay
@@ -2306,6 +2417,12 @@ final public class ViewerRelayClient {
 
         pingTask?.cancel()
         pingTask = nil
+
+        foregroundProbeTask?.cancel()
+        foregroundProbeTask = nil
+
+        foregroundProbeSendTask?.cancel()
+        foregroundProbeSendTask = nil
 
         reconnectionTask?.cancel()
         reconnectionTask = nil

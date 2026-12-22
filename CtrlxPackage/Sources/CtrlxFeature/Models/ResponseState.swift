@@ -9,10 +9,10 @@ import Foundation
 @Observable
 final public class ResponseState {
     /// The open request this state is responding to.
-    public let request: AgentResponseRequest
+    public private(set) var request: AgentResponseRequest
 
     /// Plugin that emitted the request (carried back on submission).
-    public let pluginID: String
+    public private(set) var pluginID: String
 
     /// Stable request id correlating the submission to the request.
     public let requestID: String
@@ -74,5 +74,22 @@ final public class ResponseState {
             self.response = roomStore?.response(forRequestID: requestID)
         #endif
         self.isInitialized = true
+    }
+
+    /// Updates a reused reply-after-stop box in place when the latest summary
+    /// or owning plugin changes without replacing `ResponseState` or its
+    /// `viewIdentity`, keeping typed draft text and focus intact across ordinary
+    /// `doneWorking → idle` reads.
+    func updateReplyAfterStop(_ reply: ReplyAfterStopRequest, pluginID: String) {
+        let updated = AgentResponseRequest.replyAfterStop(reply)
+        if request != updated {
+            if case let .replyAfterStop(previous) = request, previous.summary != reply.summary {
+                isSummaryExpanded = false
+            }
+            request = updated
+        }
+        if self.pluginID != pluginID {
+            self.pluginID = pluginID
+        }
     }
 }

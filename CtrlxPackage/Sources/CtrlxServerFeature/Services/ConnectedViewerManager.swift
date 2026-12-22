@@ -62,10 +62,11 @@ final public class ConnectedViewerManager {
     /// Called ONLY when a snapshot is broadcast to all connected viewers, carrying the
     /// activity revision captured when that snapshot was built.
     var onDidBroadcastSessionState: (@MainActor @Sendable (UInt64) -> Void)?
-    private var sessionStateBuild: Task<(snapshot: SessionStateMessage, generation: UInt64, activityRevision: UInt64), Never>?
+    private var sessionStateBuild: Task<(snapshot: SessionStateMessage, generation: UInt64, activityRevision: UInt64, statusGeneration: UInt64), Never>?
     private var stateBroadcast: Task<Void, Never>?
     private var stateBroadcastRequested = false
     private var broadcastRequestGeneration: UInt64 = 0
+    private var agentStatusGeneration: UInt64 = 0
     private var requiredBroadcastActivityRevision: UInt64 = 0
 
     /// Called when partner's public key is received (for persisting to settings)
@@ -301,18 +302,30 @@ final public class ConnectedViewerManager {
         sessionId: String,
         pluginId: String,
         state: AgentState,
-        completionTurn: PluginWorkflowTurn? = nil
+        followUpState: AgentState? = nil,
+        completionTurn: PluginWorkflowTurn? = nil,
+        conversationID: String? = nil
     ) async {
+        // Enqueue synchronously on MainActor before awaiting child tasks so
+        // paired updates (e.g. locally acknowledged `.doneWorking` → `.idle`)
+        // cannot reorder against a subsequent `.working` event, and bump the
+        // status generation so any in-flight snapshot built earlier is rebuilt
+        // before sending.
+        agentStatusGeneration &+= 1
+        let states = followUpState.map { [state, $0] } ?? [state]
+        let sends = connections.values.compactMap { connection -> Task<Void, Never>? in
+            guard connection.state.isConnected else { return nil }
+            return connection.enqueueAgentSessionStatuses(
+                sessionId: sessionId,
+                pluginId: pluginId,
+                states: states,
+                completionTurn: completionTurn,
+                conversationID: conversationID
+            )
+        }
         await withTaskGroup(of: Void.self) { group in
-            for connection in connections.values where connection.state.isConnected {
-                group.addTask {
-                    await connection.sendAgentSessionStatus(
-                        sessionId: sessionId,
-                        pluginId: pluginId,
-                        state: state,
-                        completionTurn: completionTurn
-                    )
-                }
+            for send in sends {
+                group.addTask { await send.value }
             }
         }
     }
@@ -396,35 +409,52 @@ final public class ConnectedViewerManager {
         connections[viewerId]?.terminalSendQueueSnapshot ?? .empty
     }
 
-    /// Builds (or joins an in-flight) session state snapshot. When `minimumGeneration`
-    /// or `minimumActivityRevision` exceeds the in-flight snapshot's captured values
-    /// (e.g. a single-viewer read started before a pin/metadata write or activity wakeup),
-    /// waits for that read and builds a fresh snapshot covering the latest state.
+    /// Builds (or joins an in-flight) session state snapshot. When `minimumGeneration`,
+    /// `minimumActivityRevision`, or a newer `agentStatusGeneration` exceeds the
+    /// snapshot's captured values (e.g. a refresh started before an incremental
+    /// completion was enqueued), discards the stale snapshot and builds a fresh one.
     private func currentSessionState(
         minimumGeneration: UInt64 = 0,
         minimumActivityRevision: UInt64 = 0
-    ) async -> (snapshot: SessionStateMessage, generation: UInt64, activityRevision: UInt64) {
-        while let existing = sessionStateBuild {
-            let result = await existing.value
-            if sessionStateBuild == existing {
+    ) async -> (snapshot: SessionStateMessage, generation: UInt64, activityRevision: UInt64, statusGeneration: UInt64) {
+        func isFresh(_ result: (snapshot: SessionStateMessage, generation: UInt64, activityRevision: UInt64, statusGeneration: UInt64)) -> Bool {
+            Task.isCancelled
+                || (result.generation >= minimumGeneration
+                    && result.activityRevision >= minimumActivityRevision
+                    && result.statusGeneration >= agentStatusGeneration)
+        }
+        while true {
+            if let existing = sessionStateBuild {
+                let result = await existing.value
+                if sessionStateBuild == existing {
+                    sessionStateBuild = nil
+                }
+                if isFresh(result) {
+                    return result
+                }
+                continue
+            }
+            let generation = broadcastRequestGeneration
+            let revision = onWillBuildSessionState?() ?? 0
+            let statusGeneration = agentStatusGeneration
+            let build = Task {
+                let snapshot = await onSessionStateRequest?() ?? SessionStateMessage(pairId: "", paneStates: [:])
+                return (
+                    snapshot: snapshot,
+                    generation: generation,
+                    activityRevision: revision,
+                    statusGeneration: statusGeneration
+                )
+            }
+            sessionStateBuild = build
+            let result = await build.value
+            if sessionStateBuild == build {
                 sessionStateBuild = nil
             }
-            if result.generation >= minimumGeneration, result.activityRevision >= minimumActivityRevision {
+            if isFresh(result) {
                 return result
             }
         }
-        let generation = broadcastRequestGeneration
-        let revision = onWillBuildSessionState?() ?? 0
-        let build = Task {
-            let snapshot = await onSessionStateRequest?() ?? SessionStateMessage(pairId: "", paneStates: [:])
-            return (snapshot: snapshot, generation: generation, activityRevision: revision)
-        }
-        sessionStateBuild = build
-        let result = await build.value
-        if sessionStateBuild == build {
-            sessionStateBuild = nil
-        }
-        return result
     }
 
     func requestSingleViewerSessionState() async -> SessionStateMessage {

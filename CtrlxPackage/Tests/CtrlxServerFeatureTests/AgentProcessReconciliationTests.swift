@@ -641,6 +641,88 @@
             }
         }
 
+        @Test("Observed Antigravity idle events cannot overwrite Stop completion or stale turns, while still recovering stuck working and cancelled permissions")
+        func observedAntigravityIdleProtectsCompletion() throws {
+            let conversation = UUID().uuidString
+            let agentProcess = PluginIngressPeer.Process(processID: 101, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            let hookProcess = PluginIngressPeer.Process(processID: 202, parentProcessID: 101, userID: 501, startSeconds: 105, startMicroseconds: 0)
+            let observedPeer = try #require(PluginIngressPeer.capture(peerPID: 101, userID: 501) { pid in
+                pid == 101 ? agentProcess : nil
+            })
+            let hookPeer = try #require(PluginIngressPeer.capture(peerPID: 202, userID: 501) { pid in
+                pid == 202 ? hookProcess : (pid == 101 ? agentProcess : nil)
+            })
+            try withDependencies {
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in agentProcess.runtimeID }
+            } operation: {
+                let manager = makeWindowManager()
+                var pane = try #require(manager.paneStates["%5"])
+                pane.workspaceIdentity = .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                manager.setPaneStatesForPreview([pane])
+                _ = manager.reconcileDetectedAgentSessions(detected(pluginID: "antigravity"))
+                let binding = try #require(manager.currentAgentBinding(forPane: "%5"))
+
+                // Turn 4 starts working, then finishes with Stop (.doneWorking).
+                var startTurn4 = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: .working, tmuxPane: "%5", sourceSequence: 10)
+                startTurn4.nativeStateRevision = 4
+                #expect(manager.acceptCurrentEvent(startTurn4, binding: binding, peer: hookPeer, nativeConversationID: nil) != nil)
+                manager.applyState(pluginID: "antigravity", sessionID: conversation, state: .working, tmuxPane: "%5", projectPath: nil)
+
+                var stopTurn4 = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: .doneWorking(summary: "Finished"), tmuxPane: "%5", sourceSequence: 11)
+                stopTurn4.nativeStateRevision = 4
+                #expect(manager.acceptCurrentEvent(stopTurn4, binding: binding, peer: hookPeer, nativeConversationID: nil) != nil)
+                manager.applyState(pluginID: "antigravity", sessionID: conversation, state: .doneWorking(summary: "Finished"), tmuxPane: "%5", projectPath: nil)
+                #expect(manager.pendingSessionCount == 1)
+
+                // A 500ms native-state poll observing idle for the completed turn must be rejected.
+                var lateIdleTurn4 = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: .idle, tmuxPane: "%5", sourceSequence: 99)
+                lateIdleTurn4.nativeStateRevision = 4
+                #expect(manager.acceptCurrentEvent(lateIdleTurn4, binding: binding, peer: observedPeer, nativeConversationID: nil) == nil)
+                #expect(manager.paneStates["%5"]?.agentSession?.state == .doneWorking(summary: "Finished"))
+                #expect(manager.pendingSessionCount == 1)
+
+                // Once handled (.idle), another idle poll for the same turn is also a no-op.
+                #expect(manager.markRoomHandled(paneId: "%5"))
+                #expect(manager.acceptCurrentEvent(lateIdleTurn4, binding: binding, peer: observedPeer, nativeConversationID: nil) == nil)
+
+                // Turn 6 starts working; a stale idle poll for turn 4 cannot clobber it.
+                var startTurn6 = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: .working, tmuxPane: "%5", sourceSequence: 12)
+                startTurn6.nativeStateRevision = 6
+                #expect(manager.acceptCurrentEvent(startTurn6, binding: binding, peer: hookPeer, nativeConversationID: nil) != nil)
+                manager.applyState(pluginID: "antigravity", sessionID: conversation, state: .working, tmuxPane: "%5", projectPath: nil)
+                #expect(manager.acceptCurrentEvent(lateIdleTurn4, binding: binding, peer: observedPeer, nativeConversationID: nil) == nil)
+
+                // If turn 6 gets stuck in .working without Stop, native idle for turn 6 recovers it.
+                var idleTurn6 = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: .idle, tmuxPane: "%5", sourceSequence: 100)
+                idleTurn6.nativeStateRevision = 6
+                #expect(manager.acceptCurrentEvent(idleTurn6, binding: binding, peer: observedPeer, nativeConversationID: nil) != nil)
+                manager.applyState(pluginID: "antigravity", sessionID: conversation, state: .idle, tmuxPane: "%5", projectPath: nil)
+                #expect(manager.paneStates["%5"]?.agentSession?.state == .idle)
+
+                // If turn 8 cancels a native permission without PostToolUse/Stop, native idle still clears it.
+                let permissionState = AgentState.awaitingPermission(.init(title: "Run command", description: "ls"), requestID: "req-8")
+                var permTurn8 = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: permissionState, tmuxPane: "%5", sourceSequence: 13)
+                permTurn8.nativeStateRevision = 8
+                #expect(manager.acceptCurrentEvent(permTurn8, binding: binding, peer: hookPeer, nativeConversationID: nil) != nil)
+                manager.applyState(pluginID: "antigravity", sessionID: conversation, state: permissionState, tmuxPane: "%5", projectPath: nil)
+
+                var idleTurn8 = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: .idle, tmuxPane: "%5", sourceSequence: 101)
+                idleTurn8.nativeStateRevision = 8
+                #expect(manager.acceptCurrentEvent(idleTurn8, binding: binding, peer: observedPeer, nativeConversationID: nil) != nil)
+                manager.applyState(pluginID: "antigravity", sessionID: conversation, state: .idle, tmuxPane: "%5", projectPath: nil)
+                #expect(manager.paneStates["%5"]?.agentSession?.state == .idle)
+
+                // Explicit hook-originated SessionStart (.idle) remains unaffected even after .doneWorking.
+                var stopTurn10 = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: .doneWorking(summary: "Done"), tmuxPane: "%5", sourceSequence: 14)
+                stopTurn10.nativeStateRevision = 10
+                #expect(manager.acceptCurrentEvent(stopTurn10, binding: binding, peer: hookPeer, nativeConversationID: nil) != nil)
+                manager.applyState(pluginID: "antigravity", sessionID: conversation, state: .doneWorking(summary: "Done"), tmuxPane: "%5", projectPath: nil)
+
+                let sessionStart = PluginEvent(pluginID: "antigravity", sessionID: conversation, state: .idle, tmuxPane: "%5", conversationStarted: true, sourceSequence: 15)
+                #expect(manager.acceptCurrentEvent(sessionStart, binding: binding, peer: hookPeer, nativeConversationID: nil) != nil)
+            }
+        }
+
         @Test("detections for unknown panes are ignored")
         func unknownPaneIsIgnored() {
             let manager = makeWindowManager()

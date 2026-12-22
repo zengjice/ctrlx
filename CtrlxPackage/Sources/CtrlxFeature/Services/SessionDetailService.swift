@@ -37,9 +37,6 @@ final public class SessionDetailService {
     /// Tracks the last request ID we built response state for.
     private var lastProcessedRequestID: String?
 
-    /// Task handling observation tracking (allows cancellation if needed)
-    private var observationTask: Task<Void, Never>?
-
     // MARK: - Computed Properties
 
     /// Live session from store (always up-to-date via observation tracking)
@@ -120,27 +117,28 @@ final public class SessionDetailService {
 
     // MARK: - Observation
 
-    /// Starts observing RoomStore for changes using withObservationTracking
+    /// Registers a single-shot `RoomStore` observation synchronously on MainActor
+    /// so back-to-back updates cannot slip through an unmonitored scheduling gap.
     private func startObservingRoomStore() {
-        // Cancel any existing observation task
-        observationTask?.cancel()
-
-        observationTask = Task { [weak self] in
-            guard let self else { return }
-
-            withObservationTracking {
-                // Observe the session; its `state` carries the open response form.
-                _ = self.roomStore.session(for: self.paneId, hostId: self.hostId)
-            } onChange: {
-                // Schedule update on main actor when store changes
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.updateResponseState()
-                    // Re-register for next change (withObservationTracking is single-shot)
-                    self.startObservingRoomStore()
-                }
+        withObservationTracking {
+            // Observe the session, cached last-turn summary, and recap so live
+            // reply-after-stop summaries stay synchronized in place.
+            _ = roomStore.session(for: paneId, hostId: hostId)
+            _ = roomStore.lastTurnSummary(for: paneId, hostId: hostId)
+            _ = roomStore.paneState(for: paneId, hostId: hostId)?.recap
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.handleRoomStoreChange()
             }
         }
+    }
+
+    private func handleRoomStoreChange() {
+        // Re-register synchronously before applying the post-mutation state so
+        // subsequent mutations immediately schedule another sync.
+        startObservingRoomStore()
+        updateResponseState()
     }
 
     /// Stable request id for the synthesized reply-after-stop box (see
@@ -198,10 +196,16 @@ final public class SessionDetailService {
         roomStore.lastTurnSummary(for: paneId, hostId: hostId) ?? recap?.summary
     }
 
-    /// Builds `ResponseState` for a form, but only when the request id changes so
-    /// the view (and its per-request `@State`) is preserved across no-op updates.
+    /// Builds `ResponseState` for a form, or updates a reused reply-after-stop
+    /// box in place so summary/plugin changes propagate immediately without
+    /// replacing `viewIdentity` or dropping draft text on ordinary reads.
     private func applyForm(_ request: AgentResponseRequest, requestID: String, pluginID: String) {
-        guard requestID != lastProcessedRequestID else { return }
+        if requestID == lastProcessedRequestID {
+            if case let .replyAfterStop(reply) = request {
+                responseState?.updateReplyAfterStop(reply, pluginID: pluginID)
+            }
+            return
+        }
         lastProcessedRequestID = requestID
         #if os(iOS)
             // reply-after-stop is a live composer, not a completed response.
