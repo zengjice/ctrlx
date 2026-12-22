@@ -95,11 +95,13 @@ actor AgentWorkflowEventRouter {
         var following: HookCompletion?
         var continuations: [PendingContinuation] = []
         var retry: Task<Void, Never>?
+        var lastBlockingReason: String?
     }
 
     private let submissionReaders = AgentWorkflowTranscriptReaders()
     private var stopped = false
     private var pending: [UUID: PendingSubmission] = [:]
+    private var verificationWaiters: [UUID: [(id: UUID, continuation: CheckedContinuation<Void, Never>)]] = [:]
     private let verificationTimeout: Duration
     private let clock: AnyClock<Duration>
     private let onVerified: @Sendable (AgentWorkflowTurnContext) async -> Void
@@ -134,6 +136,11 @@ actor AgentWorkflowEventRouter {
         stopped = true
         let tasks = pending.values.compactMap(\.retry)
         pending.removeAll()
+        let waiters = verificationWaiters.values.flatMap { $0 }
+        verificationWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume()
+        }
         await submissionReaders.removeAll()
         for task in tasks {
             task.cancel()
@@ -141,6 +148,48 @@ actor AgentWorkflowEventRouter {
         for task in tasks {
             await task.value
         }
+    }
+
+    private func resumeVerificationWaiters(for id: UUID) {
+        guard let waiters = verificationWaiters.removeValue(forKey: id) else { return }
+        for waiter in waiters {
+            waiter.continuation.resume()
+        }
+    }
+
+    private func cancelVerificationWaiter(invocationID: UUID, waiterID: UUID) {
+        guard var waiters = verificationWaiters[invocationID] else { return }
+        guard let index = waiters.firstIndex(where: { $0.id == waiterID }) else { return }
+        let waiter = waiters.remove(at: index)
+        if waiters.isEmpty {
+            verificationWaiters.removeValue(forKey: invocationID)
+        } else {
+            verificationWaiters[invocationID] = waiters
+        }
+        waiter.continuation.resume()
+    }
+
+    private func waitForVerification(_ invocationID: UUID) async throws {
+        guard !stopped, pending[invocationID]?.verifying == true else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, !stopped, pending[invocationID]?.verifying == true else {
+                    continuation.resume()
+                    return
+                }
+                verificationWaiters[invocationID, default: []].append((waiterID, continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelVerificationWaiter(invocationID: invocationID, waiterID: waiterID) }
+        }
+        try Task.checkCancellation()
+    }
+
+    private func noteBlockingReason(_ reason: String, for id: UUID, generation: UUID? = nil) {
+        guard var submission = pending[id], generation == nil || submission.generation == generation else { return }
+        submission.lastBlockingReason = reason
+        pending[id] = submission
     }
 
     func requireVerifiedSubmission(_ invocationID: UUID, allowingStoppedReplay: Bool = false) async throws {
@@ -152,12 +201,16 @@ actor AgentWorkflowEventRouter {
         }
         // A timed-out receipt still supersedes the old turn. An explicit retry
         // may verify it, but must never fall back to completing that old turn.
-        while !stopped, let submission = pending[invocationID], !submission.verifying {
+        var attempted = Set<String>()
+        while !stopped, let submission = pending[invocationID] {
+            if submission.verifying {
+                try await waitForVerification(invocationID)
+                continue
+            }
+            let stateKey = "\(submission.generation.uuidString):\(submission.revision)"
+            guard attempted.insert(stateKey).inserted else { break }
             if let context = try await verifySubmission(invocationID, generation: submission.generation) {
                 await onVerified(context)
-            }
-            if pending[invocationID]?.generation == submission.generation {
-                break
             }
         }
         let remaining = try await store.snapshot().pendingReceipts?[invocationID]
@@ -172,6 +225,12 @@ actor AgentWorkflowEventRouter {
             return
         }
         guard !stopped, try await !blocksCompletion(invocationID) else {
+            if allowingStoppedReplay {
+                if let detail = pending[invocationID]?.lastBlockingReason, !detail.isEmpty {
+                    throw AgentWorkflowError("Cannot continue yet because the Agent's submission receipt is still awaiting verification (\(detail)). Check the Agent before continuing; the task will not be resent.")
+                }
+                throw AgentWorkflowError("Cannot continue yet because the Agent's submission receipt is still awaiting verification. Check the Agent before continuing; the task will not be resent.")
+            }
             throw AgentWorkflowError("The Agent's current turn is awaiting receipt verification. Retry the completion command after verification.")
         }
     }
@@ -181,6 +240,7 @@ actor AgentWorkflowEventRouter {
         for (id, submission) in pending where submission.context.runID == run.id
             && Self.confirmedFirstReceipt(submission, in: run) {
             pending.removeValue(forKey: id)?.retry?.cancel()
+            resumeVerificationWaiters(for: id)
             if !submission.continuations.isEmpty {
                 pending[id] = .init(
                     context: submission.context, bindFirstConversation: false, isStepContinuation: true,
@@ -195,6 +255,7 @@ actor AgentWorkflowEventRouter {
         for (id, submission) in pending where submission.context.runID == run.id {
             if !Self.isUnsettled(id, in: run) {
                 pending.removeValue(forKey: id)?.retry?.cancel()
+                resumeVerificationWaiters(for: id)
             }
         }
     }
@@ -204,6 +265,7 @@ actor AgentWorkflowEventRouter {
             $0.id == submission.context.runID && Self.isUnsettled(id, in: $0)
         }) {
             pending.removeValue(forKey: id)?.retry?.cancel()
+            resumeVerificationWaiters(for: id)
         }
     }
 
@@ -305,6 +367,9 @@ actor AgentWorkflowEventRouter {
                 return false
             } catch {
                 try Task.checkCancellation()
+                if let invocationID {
+                    noteBlockingReason(error.localizedDescription, for: invocationID)
+                }
             }
         }
         return nil
@@ -909,6 +974,7 @@ actor AgentWorkflowEventRouter {
             guard pending[id] == nil else { return nil }
             pending[id] = submission
             pending[id]?.verifying = true
+            defer { resumeVerificationWaiters(for: id) }
             do {
                 let recorded = try await store.recordPendingReceipt(submission.context)
                 guard pending[id]?.generation == submission.generation, !stopped else { return nil }
@@ -951,10 +1017,12 @@ actor AgentWorkflowEventRouter {
     private func verifySubmission(_ id: UUID, generation: UUID) async throws -> AgentWorkflowTurnContext? {
         guard let submission = pending[id], submission.generation == generation, !submission.verifying else { return nil }
         pending[id]?.verifying = true
+        pending[id]?.lastBlockingReason = nil
         defer {
             if pending[id]?.generation == generation {
                 pending[id]?.verifying = false
             }
+            resumeVerificationWaiters(for: id)
         }
         let candidate = submission.context
         var useInitialReceipt = !submission.isStepContinuation
@@ -971,6 +1039,7 @@ actor AgentWorkflowEventRouter {
                 return nil
             }
             if retired.waiting {
+                noteBlockingReason("an earlier Agent process or turn has not settled", for: id, generation: generation)
                 scheduleSubmissionRetry(id)
                 return nil
             }
@@ -998,6 +1067,7 @@ actor AgentWorkflowEventRouter {
             }
         } catch is AgentWorkflowInspectionUnavailable {
             guard pending[id]?.generation == generation, !Task.isCancelled else { return nil }
+            noteBlockingReason("the Agent process or active session is currently unavailable", for: id, generation: generation)
             if !submission.bindFirstConversation {
                 try await store.update(runID: candidate.runID) {
                     guard Self.isUnsettled(id, in: $0.run) else { return }
@@ -1029,6 +1099,7 @@ actor AgentWorkflowEventRouter {
                 )
                 guard pending[id]?.generation == generation else { return nil }
                 guard order != .deferred else {
+                    noteBlockingReason("the native transcript is still updating or does not yet contain this turn", for: id, generation: generation)
                     scheduleSubmissionRetry(id)
                     return nil
                 }
@@ -1112,6 +1183,7 @@ actor AgentWorkflowEventRouter {
                     hookStartedAt: receipt.submission.startedAt(for: writer), following: receipt.following, verifiedSubmission: receipt.proof
                 )
                 if !recorded, receipt.following?.event.kind != .failed {
+                    noteBlockingReason("the native transcript changed while confirming the resumed turn", for: id, generation: generation)
                     scheduleSubmissionRetry(id)
                     return nil
                 }
@@ -1246,6 +1318,7 @@ actor AgentWorkflowEventRouter {
     private func reloadContinuations(_ id: UUID, removing entries: [AgentWorkflowContinuationReceipt]) async throws {
         try await store.removeContinuations(entries, invocationID: id)
         pending.removeValue(forKey: id)?.retry?.cancel()
+        resumeVerificationWaiters(for: id)
         try restoreContinuations(id, from: await store.snapshot())
     }
 
@@ -1488,23 +1561,47 @@ actor AgentWorkflowEventRouter {
         let conversation = afterSelected ? invocation.instance?.conversationID ?? receipt.conversationID : receipt.conversationID
         var originalWriter = instance
         originalWriter.conversationID = conversation
-        let originalFile = try await submissionReader(
-            anchor, instance: originalWriter, prompt: invocation.submissionText(pluginID: instance.pluginID),
-            provider: provider, invocationID: invocation.id
-        )
         let input = invocation.submissionText(pluginID: instance.pluginID)
         let selectedIsDelivery = receipt.selectedSubmission.map { receipt.isOriginalSubmission($0, prompt: input) } ?? ((invocation.stepTurn?.prompt ?? input) == input)
         let usesDelivery = anchor == receipt.turn && (!afterSelected || selectedIsDelivery)
-        if usesDelivery, originalFile.delivery?.isCurrent != true {
-            return nil
+        let original: AgentWorkflowTranscriptFile.VerifiedSubmission
+        if usesDelivery {
+            var delivery = (anchor.transcriptPath == turn.transcriptPath && conversation == receipt.conversationID) ? file.delivery : nil
+            if
+                delivery == nil
+                || (candidate.isCurrent && (delivery?.isCurrent != true
+                        || (anchor.transcriptPath == turn.transcriptPath && delivery.map { !candidate.hasSameRevision(as: $0) } == true))) {
+                let latestReceipt = try await store.snapshot().pendingReceipts?[invocation.id] ?? receipt
+                do {
+                    delivery = try await submissionReaders.delivery(
+                        for: invocation, turn: receipt.turn, instance: originalWriter, receipt: latestReceipt, provider: provider
+                    )
+                } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                    try Task.checkCancellation()
+                    delivery = nil
+                }
+                if let delivery {
+                    try await store.rememberDelivery(delivery, invocationID: invocation.id)
+                }
+            }
+            guard
+                let delivery, !delivery.isRejection, candidate.isCurrent, delivery.isCurrent,
+                anchor.transcriptPath != turn.transcriptPath || candidate.hasSameRevision(as: delivery) else { return nil }
+            original = delivery
+        } else {
+            let originalFile = try await submissionReader(
+                anchor, instance: originalWriter, prompt: input,
+                provider: provider, invocationID: invocation.id
+            )
+            guard
+                let verifiedOriginal = try await originalFile.file.verifySubmittedTurn(
+                    anchor, firstOccurrence: !afterSelected && receipt.submittedHookStartedAt == nil,
+                    hookStartedAt: afterSelected ? receipt.selectedSubmission?.submittedAt : receipt.submittedHookStartedAt,
+                    nativeStart: receipt.selectedSubmission?.nativeStart
+                ), candidate.isCurrent, verifiedOriginal.isCurrent,
+                anchor.transcriptPath != turn.transcriptPath || candidate.hasSameRevision(as: verifiedOriginal) else { return nil }
+            original = verifiedOriginal
         }
-        guard
-            let original = try await originalFile.file.verifySubmittedTurn(
-                anchor, firstOccurrence: !usesDelivery && !afterSelected && receipt.submittedHookStartedAt == nil,
-                hookStartedAt: afterSelected ? receipt.selectedSubmission?.submittedAt : receipt.submittedHookStartedAt,
-                nativeStart: usesDelivery ? originalFile.delivery?.nativeStart : receipt.selectedSubmission?.nativeStart
-            ), candidate.isCurrent, original.isCurrent,
-            !usesDelivery || originalFile.delivery.map({ original.hasSameRevision(as: $0) && $0.isCurrent }) == true else { return nil }
         if afterSelected {
             try await store.rememberSubmission(original, invocationID: invocation.id)
         }
@@ -1527,10 +1624,16 @@ actor AgentWorkflowEventRouter {
         guard
             let current = try await store.snapshot().instances.first(where: {
                 $0.agentID == target.agentID && $0.pluginID == target.pluginID && $0.workspacePane.isSamePane(as: target.workspacePane)
-            }) else { return (nil, true) }
+            }) else {
+            noteBlockingReason("the Agent tab is not currently active in the catalog", for: revision.id, generation: revision.generation)
+            return (nil, true)
+        }
 
         let owned = submission.continuations.reversed().filter { $0.owns(current) }
-        guard !owned.isEmpty else { return (nil, true) }
+        guard !owned.isEmpty else {
+            noteBlockingReason("the pending turn belongs to an older Agent process", for: revision.id, generation: revision.generation)
+            return (nil, true)
+        }
 
         // A turn can be the latest on disk while a later receipt is still
         // waiting for its native turn to appear.
@@ -1554,10 +1657,27 @@ actor AgentWorkflowEventRouter {
                 if !older {
                     guard let call, let saved = archive.pendingReceipts?[call.id] else { return (nil, true) }
                     let entry = AgentWorkflowContinuationReceipt(writer: writer, submission: receipt.native, submittedAt: receipt.startedAt(for: writer))
-                    guard let belongs = try await continuationBelongs(entry, invocation: call, receipt: saved, instance: writer) else { return (nil, true) }
+                    guard let belongs = try await continuationBelongs(entry, invocation: call, receipt: saved, instance: writer) else {
+                        noteBlockingReason("the original task or continuation turn could not yet be correlated in a settled native transcript", for: revision.id, generation: revision.generation)
+                        return (nil, true)
+                    }
                     if belongs {
-                        guard let follows = try await continuationBelongs(entry, invocation: call, receipt: saved, instance: writer, afterSelected: true) else {
-                            return (nil, true)
+                        let sameAnchor = (call.nativeTurnID ?? saved.turn.nativeTurnID) == saved.turn.nativeTurnID
+                            && (call.nativeTranscriptPath ?? saved.turn.transcriptPath) == saved.turn.transcriptPath
+                            && (call.resultTurnID ?? saved.turn.nativeTurnID) == saved.turn.nativeTurnID
+                            && (call.resultTranscriptPath ?? saved.turn.transcriptPath) == saved.turn.transcriptPath
+                            && (call.instance?.conversationID ?? saved.conversationID) == saved.conversationID
+                            && (call.continuationTurnID == nil || call.continuationTurnID == call.resultTurnID)
+                            && call.isOriginalDelivery(saved.turn, receipt: saved, pluginID: writer.pluginID)
+                        let follows: Bool
+                        if sameAnchor {
+                            follows = true
+                        } else {
+                            guard let verifiedFollows = try await continuationBelongs(entry, invocation: call, receipt: saved, instance: writer, afterSelected: true) else {
+                                noteBlockingReason("the selected turn or continuation turn could not yet be correlated in a settled native transcript", for: revision.id, generation: revision.generation)
+                                return (nil, true)
+                            }
+                            follows = verifiedFollows
                         }
                         if follows {
                             latest.append((receipt, writer))
@@ -1572,12 +1692,18 @@ actor AgentWorkflowEventRouter {
                 let disposition = await conversationDisposition(receipt, admitting: false, confirmed: .deferred)
                 guard matchesPendingRevision(revision) else { return (nil, false) }
                 if disposition != .superseded {
+                    if pending[revision.id]?.lastBlockingReason == nil {
+                        noteBlockingReason("the turn is not yet confirmed in a settled native transcript", for: revision.id, generation: revision.generation)
+                    }
                     return (nil, true)
                 }
             }
         }
 
         var isDeferred = latest.isEmpty && missingNewerReceipt
+        if isDeferred, pending[revision.id]?.lastBlockingReason == nil {
+            noteBlockingReason("waiting for a newer submission receipt to arrive", for: revision.id, generation: revision.generation)
+        }
         for (receipt, instance) in latest {
             let disposition = await conversationDisposition(receipt, admitting: true, confirmed: .ready)
             guard matchesPendingRevision(revision) else { return (nil, false) }
@@ -1592,6 +1718,7 @@ actor AgentWorkflowEventRouter {
             do {
                 verified = !submission.continuationOnly && instance.matchesBinding(live) ? live : try await inspect(instance)
             } catch is AgentWorkflowInspectionUnavailable {
+                noteBlockingReason("the Agent process or active session is currently unavailable", for: revision.id, generation: revision.generation)
                 isDeferred = true
                 continue
             }
@@ -1608,6 +1735,9 @@ actor AgentWorkflowEventRouter {
             )
             guard matchesPendingRevision(revision) else { return (nil, false) }
             guard let proof else {
+                if pending[revision.id]?.lastBlockingReason == nil {
+                    noteBlockingReason("the current turn could not yet be confirmed in a settled native transcript", for: revision.id, generation: revision.generation)
+                }
                 isDeferred = true
                 continue
             }
@@ -1636,6 +1766,9 @@ actor AgentWorkflowEventRouter {
             return try await file.file.verifyCurrentSubmission(turn, hookStartedAt: hookStartedAt)
         } catch {
             try Task.checkCancellation()
+            if let invocationID {
+                noteBlockingReason(error.localizedDescription, for: invocationID)
+            }
             return nil
         }
     }
@@ -1732,7 +1865,8 @@ actor AgentWorkflowEventRouter {
                         discardRecoveredSubmissions(in: run)
                     }
                 } else if !Task.isCancelled, Self.isUnsettled(id, in: run) {
-                    onFailure("Could not verify a workflow submission receipt: \(error.localizedDescription)")
+                    let detail = unresolved.lastBlockingReason.map { " (\($0))" } ?? ""
+                    onFailure("Could not verify a workflow submission receipt: \(error.localizedDescription)\(detail)")
                 }
             } catch { onFailure("Could not pause the workflow: \(error.localizedDescription)") }
         }

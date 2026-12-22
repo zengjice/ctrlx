@@ -339,11 +339,7 @@ extension AppCoordinator {
                     if let block = roleBlockReason(conversationID: conversationID, orbiters: activeOrbiters) {
                         throw AgentWorkflowError(block)
                     }
-                    if supportsWorkingModelSwitch(forPane: live.paneID) {
-                        if let issue = try await messages.modelSwitchOccupancy(live.agentID) {
-                            throw AgentWorkflowError(issue)
-                        }
-                    } else if let issue = try await messages.availability(live.agentID) {
+                    if let issue = try await messages.modelSwitchAvailability(live.agentID, supportsWorkingSwitch: supportsWorkingModelSwitch(forPane: live.paneID)) {
                         throw AgentWorkflowError(issue)
                     }
                 }
@@ -586,11 +582,7 @@ extension AppCoordinator {
                 if let block = roleBlockReason(conversationID: conversationID, orbiters: activeOrbiters) {
                     throw AgentWorkflowError(block)
                 }
-                if supportsWorkingModelSwitch(forPane: current.paneID) {
-                    if let issue = try await messages.modelSwitchOccupancy(current.agentID) {
-                        throw AgentWorkflowError(issue)
-                    }
-                } else if let issue = try await messages.availability(current.agentID) {
+                if let issue = try await messages.modelSwitchAvailability(current.agentID, supportsWorkingSwitch: supportsWorkingModelSwitch(forPane: current.paneID)) {
                     throw AgentWorkflowError(issue)
                 }
             }

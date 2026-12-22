@@ -22,6 +22,7 @@
             #expect(settings.binding(for: .newRoom) == MacKeyBinding("n", modifiers: [.command, .shift]))
             #expect(settings.binding(for: .findInFiles) == MacKeyBinding("f", modifiers: [.command, .shift]))
             #expect(settings.binding(for: .voiceInput) == MacKeyBinding("m", modifiers: [.command, .shift]))
+            #expect(settings.binding(for: .showWorkflows) == MacKeyBinding("w", modifiers: [.command, .shift]))
             #expect(settings.binding(for: .showStatusBar) == MacKeyBinding("/"))
             #expect(MacShortcutAction.tabActions.count == 9)
         }

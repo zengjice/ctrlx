@@ -12,6 +12,7 @@
         let undoID: String?
         let onFocus: () -> Void
         let onBlur: () -> Void
+        let onCompositionChange: (Bool) -> Void
         let send: () -> Void
         let dismiss: () -> Void
         var receiveImages: (([AgentWorkflowImageSource]) -> Void)?
@@ -27,13 +28,14 @@
         var accessibilityID = "orbie-panel-draft"
         var accessibilityLabel = "Message to the selected Agent"
 
-        public init(text: Binding<String>, autoFocus: Bool = true, focusID: String?, undoID: String? = nil, onFocus: @escaping () -> Void = { }, onBlur: @escaping () -> Void = { }, send: @escaping () -> Void, dismiss: @escaping () -> Void, accessibilityID: String = "orbie-panel-draft", accessibilityLabel: String = "Message to the selected Agent") {
+        public init(text: Binding<String>, autoFocus: Bool = true, focusID: String?, undoID: String? = nil, onFocus: @escaping () -> Void = { }, onBlur: @escaping () -> Void = { }, onCompositionChange: @escaping (Bool) -> Void = { _ in }, send: @escaping () -> Void, dismiss: @escaping () -> Void, accessibilityID: String = "orbie-panel-draft", accessibilityLabel: String = "Message to the selected Agent") {
             self._text = text
             self.autoFocus = autoFocus
             self.focusID = focusID
             self.undoID = undoID
             self.onFocus = onFocus
             self.onBlur = onBlur
+            self.onCompositionChange = onCompositionChange
             self.send = send
             self.dismiss = dismiss
             self.accessibilityID = accessibilityID
@@ -77,6 +79,7 @@
             view.autoFocus = autoFocus
             view.onFocus = onFocus
             view.onBlur = onBlur
+            view.onCompositionChange = onCompositionChange
             view.receiveImages = receiveImages
             view.pasteError = pasteError
             view.send = send
@@ -129,6 +132,7 @@
 
             public func textDidChange(_ notification: Notification) {
                 guard let view = notification.object as? NSTextView else { return }
+                (view as? TextView)?.notifyCompositionIfNeeded()
                 parent.text = view.string
             }
         }
@@ -193,9 +197,34 @@
 
             public var onFocus: (() -> Void)?
             public var onBlur: (() -> Void)?
+            public var onCompositionChange: ((Bool) -> Void)?
+            private var reportedComposing = false
+
+            func notifyCompositionIfNeeded() {
+                let composing = hasMarkedText()
+                guard composing != reportedComposing else { return }
+                reportedComposing = composing
+                onCompositionChange?(composing)
+            }
+
+            public override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+                super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+                notifyCompositionIfNeeded()
+            }
+
+            public override func unmarkText() {
+                super.unmarkText()
+                notifyCompositionIfNeeded()
+            }
+
+            public override func insertText(_ string: Any, replacementRange: NSRange) {
+                super.insertText(string, replacementRange: replacementRange)
+                notifyCompositionIfNeeded()
+            }
 
             public override func resignFirstResponder() -> Bool {
                 let accepted = super.resignFirstResponder()
+                notifyCompositionIfNeeded()
                 if accepted {
                     onBlur?()
                 }

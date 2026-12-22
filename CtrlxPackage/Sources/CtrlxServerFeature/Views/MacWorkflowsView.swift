@@ -19,15 +19,29 @@
         }
 
         public var body: some View {
-            AgentWorkflowsView(endpoints: endpoints, openAgent: openAgent, createAgent: createAgent, close: close ?? { dismissWindow(id: "workflows") }, navigation: navigation ?? coordinator.workflowNavigation)
-                .frame(minWidth: 560, minHeight: 480)
-                .alert("Could not open Agent", isPresented: Binding(get: { error != nil }, set: {
-                    if !$0 {
-                        error = nil
-                    }
-                })) {
-                    Button("OK") { error = nil }
-                } message: { Text(error ?? "") }
+            let isStandalone = close == nil
+            AgentWorkflowsView(
+                endpoints: endpoints,
+                openAgent: openAgent,
+                createAgent: createAgent,
+                close: close ?? { dismissWindow(id: "workflows") },
+                navigation: navigation ?? coordinator.workflowNavigation,
+                usesSplitView: isStandalone,
+                openAllWorkflows: isStandalone ? nil : { route in
+                    coordinator.workflowNavigation.openHost(route: route)
+                    close?()
+                    openWindow(id: "workflows")
+                }
+            )
+            .environment(\.agentChatVoiceCorrection, coordinator.settings.voiceCorrection)
+            .frame(minWidth: isStandalone ? 780 : 560, minHeight: isStandalone ? 520 : 480)
+            .alert("Could not open Agent", isPresented: Binding(get: { error != nil }, set: {
+                if !$0 {
+                    error = nil
+                }
+            })) {
+                Button("OK") { error = nil }
+            } message: { Text(error ?? "") }
         }
 
         private func endpoints() -> [AgentWorkflowEndpoint] {

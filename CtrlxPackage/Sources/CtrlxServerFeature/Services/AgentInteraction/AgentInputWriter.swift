@@ -138,6 +138,14 @@ final class AgentInputWriter {
                         throw AgentWorkflowError("The Agent changed while validating the handoff. Nothing was sent.")
                     }
                 }
+                // Protect explicit step model settings from out-of-band native switches
+                // between model configuration and final task submission.
+                let stepModelDelivery = configure != nil ? self.gate.beginStepModelDelivery(paneID: claim.paneID) : nil
+                defer {
+                    if let stepModelDelivery {
+                        self.gate.endStepModelDelivery(paneID: claim.paneID, token: stepModelDelivery)
+                    }
+                }
                 if let configure {
                     try authorization.beginConfiguration()
                     defer { authorization.endConfiguration() }

@@ -20,6 +20,7 @@ struct RemoteWindowPaneLayoutView: View {
     let connection: ViewerConnection
     let settings: AppSettings
     @Environment(AppCoordinator.self) private var coordinator
+    @Environment(\.openWindow) private var openWindow
     /// Handler invoked when a URL is clicked inside any of this window's
     /// remote terminals. Returning `true` consumes the click; `false` lets
     /// `InteractiveTerminalView` fall back to `URLOpener` (system default
@@ -141,8 +142,16 @@ struct RemoteWindowPaneLayoutView: View {
             .remote(hostID: connection.id, paneID: instance.paneID, connection: connection)
         })
         .overlay(alignment: .top) {
-            if let status = pane.workflow, status.canContinueInterruptedStep == true {
-                AgentWorkflowContinuationBanner(status: status, endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager))
+            if let status = pane.workflow, AgentWorkflowContinuationBanner.shouldDisplay(for: status) {
+                AgentWorkflowContinuationBanner(
+                    status: status,
+                    endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager),
+                    paneID: pane.workspaceIdentity?.paneID,
+                    openRun: {
+                        coordinator.workflowNavigation.open(.init(hostID: status.hostID, runID: status.runID, eventID: UUID()), route: connection.id)
+                        openWindow(id: "workflows")
+                    }
+                )
             }
         }
         .overlay(alignment: .bottomLeading) { WorkspaceRecoveryDraftView(paneID: pane.paneId, hostID: connection.id) }
@@ -176,6 +185,7 @@ struct RemoteWindowPaneLayoutView: View {
         let onOpenURL: TerminalOpenURLHandler?
 
         @Environment(AppCoordinator.self) private var coordinator
+        @Environment(\.openWindow) private var openWindow
         @State private var isHovering = false
 
         var body: some View {
@@ -244,8 +254,16 @@ struct RemoteWindowPaneLayoutView: View {
                 WorkspaceRecoveryDraftView(paneID: paneState.paneId, hostID: connection.id)
             }
             .overlay(alignment: .top) {
-                if let status = paneState.workflow, status.canContinueInterruptedStep == true {
-                    AgentWorkflowContinuationBanner(status: status, endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager))
+                if let status = paneState.workflow, AgentWorkflowContinuationBanner.shouldDisplay(for: status) {
+                    AgentWorkflowContinuationBanner(
+                        status: status,
+                        endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager),
+                        paneID: paneState.workspaceIdentity?.paneID,
+                        openRun: {
+                            coordinator.workflowNavigation.open(.init(hostID: status.hostID, runID: status.runID, eventID: UUID()), route: connection.id)
+                            openWindow(id: "workflows")
+                        }
+                    )
                 }
             }
             .onHover { isHovering = $0 }

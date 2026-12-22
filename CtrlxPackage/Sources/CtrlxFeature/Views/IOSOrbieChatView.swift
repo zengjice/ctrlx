@@ -8,11 +8,10 @@
         let host: PairedHost
         let expectedHostID: UUID?
         let openSession: (RoomNavigation) -> Void
-        let openWorkflows: () -> Void
+        let openWorkflows: ([AgentWorkflowNavigation.Destination]?) -> Void
         @Environment(RoomStore.self) private var sessions
         @Environment(ViewerConnectionManager.self) private var connections
         @Environment(IOSFileBrowserWorkspaceStore.self) private var workspaces
-        @Environment(\.agentWorkflowNavigation) private var workflowNavigation
         @Environment(\.dismiss) private var dismiss
         @State private var drafts = OrbieChatDrafts()
         @State private var conversation = OrbieChatWire.mainConversation
@@ -39,7 +38,7 @@
             initialConversation: String = OrbieChatWire.mainConversation,
             expectedHostID: UUID? = nil,
             openSession: @escaping (RoomNavigation) -> Void,
-            openWorkflows: @escaping () -> Void
+            openWorkflows: @escaping ([AgentWorkflowNavigation.Destination]?) -> Void
         ) {
             self.host = host
             self.expectedHostID = expectedHostID
@@ -267,8 +266,8 @@
                     }
                 }
                 Button {
+                    openWorkflows(nil)
                     dismiss()
-                    openWorkflows()
                 } label: { Label("Workflows", symbol: .flowchart) }
             } label: { Symbols.ellipsisCircle.image.frame(width: 32, height: 44) }
                 .accessibilityLabel("Conversation options")
@@ -336,13 +335,11 @@
                 } else if action.hasPrefix("orbiter:") {
                     select(String(action.dropFirst("orbiter:".count)))
                 } else if action.hasPrefix("workflow-run:"), let runID = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
-                    workflowNavigation?.path = [.host(host.id), .run(route: host.id, hostID: captured.hostID, id: runID)]
+                    openWorkflows([.host(host.id), .run(route: host.id, hostID: captured.hostID, id: runID)])
                     dismiss()
-                    openWorkflows()
                 } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
-                    workflowNavigation?.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: workflowID)]
+                    openWorkflows([.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: workflowID)])
                     dismiss()
-                    openWorkflows()
                 }
             }
         }

@@ -198,7 +198,7 @@ extension AppCoordinator {
                 let nativeUnavailableReason = nativeModelUnavailableReason(
                     paneID: paneID,
                     allowsSwitchWhileWorking: nativeState.allowsSwitchWhileWorking,
-                    workflowInput: workflowInput
+                    isWorkflowConfiguration: workflowInput != nil
                 )
 
                 if let targetSelection = request.selection {
@@ -220,7 +220,7 @@ extension AppCoordinator {
                                 let liveReason = nativeModelUnavailableReason(
                                     paneID: paneID,
                                     allowsSwitchWhileWorking: nativeState.allowsSwitchWhileWorking,
-                                    workflowInput: workflowInput
+                                    isWorkflowConfiguration: workflowInput != nil
                                 ) {
                                 return .notSent(reason: liveReason, fallbackEligible: false)
                             }
@@ -257,7 +257,12 @@ extension AppCoordinator {
                                         try workflowInput.authorization.performConfiguration(launch)
                                     }
                                 } else {
-                                    try gate.performNativeControl(agentID: agentID(forPane: paneID), paneID: paneID, write: launch)
+                                    try gate.performNativeControl(
+                                        agentID: nil,
+                                        paneID: paneID,
+                                        rejectDuringStepModelDelivery: true,
+                                        write: launch
+                                    )
                                 }
                             }
                             return await AgentControlLiveCheck.$deadline.withValue(deadline) {
@@ -412,7 +417,7 @@ extension AppCoordinator {
             // A missing effort is unknown; never borrow it from last-turn telemetry.
             cache.selection = current
         }
-        let reason = agentModelInputIssue(paneID: paneID, screen: screen, provider: provider, models: models, workflowInput: workflowInput)
+        let reason = agentModelInputIssue(paneID: paneID, screen: screen, provider: provider, models: models, isWorkflowConfiguration: workflowInput != nil)
         if let selection = request.selection {
             guard ContinuousClock.now < deadline else {
                 throw AgentModelError("Model switch timed out before terminal submission.")
@@ -438,7 +443,7 @@ extension AppCoordinator {
                     expectedConversationID: expectedConversationID ?? verifiedConversationID,
                     isNativeAuthoritative: resolved.isNativeBindingAuthoritative
                 )
-                if let issue = agentModelInputIssue(paneID: paneID, screen: current, provider: provider, models: models, workflowInput: workflowInput) {
+                if let issue = agentModelInputIssue(paneID: paneID, screen: current, provider: provider, models: models, isWorkflowConfiguration: workflowInput != nil) {
                     throw AgentModelError(issue)
                 }
                 if
@@ -586,7 +591,7 @@ extension AppCoordinator {
     private func nativeModelUnavailableReason(
         paneID: String,
         allowsSwitchWhileWorking: Bool,
-        workflowInput: AgentWorkflowModelInput?
+        isWorkflowConfiguration: Bool
     ) -> String? {
         guard let pane = windowManager.paneStates[paneID], let session = pane.agentSession else {
             return "The Agent is not ready."
@@ -595,8 +600,8 @@ extension AppCoordinator {
         if session.needsHumanResponse {
             return "Answer the Agent's question or permission request first."
         }
-        if workflowInput == nil, let gate = tmuxService.workflowInputGate, gate.isWorkflowReserved(agentID(forPane: paneID)) {
-            return "A Workflow is using this Agent. Wait for it to finish before switching models."
+        if !isWorkflowConfiguration, let gate = tmuxService.workflowInputGate, gate.isStepModelDeliveryActive(paneID: paneID) {
+            return AgentWorkflowInputGate.stepModelDeliveryActiveMessage
         }
         if !allowsSwitchWhileWorking, session.state.isActiveWorking {
             return "Wait for the Agent to finish before switching models."
@@ -642,7 +647,7 @@ extension AppCoordinator {
                 expectedConversationID: expectedConversationID,
                 isNativeAuthoritative: isNativeAuthoritative
             )
-            if let issue = agentModelInputIssue(paneID: paneID, screen: screen, provider: provider, models: models, workflowInput: workflowInput) {
+            if let issue = agentModelInputIssue(paneID: paneID, screen: screen, provider: provider, models: models, isWorkflowConfiguration: workflowInput != nil) {
                 throw AgentModelError(issue)
             }
             if
@@ -686,7 +691,7 @@ extension AppCoordinator {
                         }
                     }
                 } else {
-                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID)) {
+                    try gate.perform(claim, checkingRestart: true) {
                         try self.verifyNonNativeConversationWriterAtLaunch(
                             paneID: paneID,
                             pluginID: pluginID,
@@ -720,14 +725,14 @@ extension AppCoordinator {
         screen: AgentWorkflowTerminalCapture,
         provider: any AgentModelProviding,
         models: [AgentModelOption],
-        workflowInput: AgentWorkflowModelInput? = nil
+        isWorkflowConfiguration: Bool = false
     ) -> String? {
         guard let pane = windowManager.paneStates[paneID], let session = pane.agentSession else { return "The Agent is not ready." }
         if session.needsHumanResponse {
             return "Answer the Agent's question or permission request first."
         }
-        if workflowInput == nil, let gate = tmuxService.workflowInputGate, gate.isWorkflowReserved(agentID(forPane: paneID)) {
-            return "A Workflow is using this Agent. Wait for it to finish before switching models."
+        if !isWorkflowConfiguration, let gate = tmuxService.workflowInputGate, gate.isStepModelDeliveryActive(paneID: paneID) {
+            return AgentWorkflowInputGate.stepModelDeliveryActiveMessage
         }
         if session.state.isActiveWorking {
             return "Wait for the Agent to finish before switching models."
@@ -855,7 +860,7 @@ extension AppCoordinator {
                         }
                     }
                 } else {
-                    try gate.perform(claim, checkingWorkflowAgent: self.agentID(forPane: paneID)) {
+                    try gate.perform(claim, checkingRestart: true) {
                         if key != .escape {
                             try self.verifyNonNativeConversationWriterAtLaunch(
                                 paneID: paneID,

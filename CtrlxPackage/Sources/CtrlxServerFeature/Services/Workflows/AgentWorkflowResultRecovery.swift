@@ -30,7 +30,7 @@ struct AgentWorkflowResultRecovery: Sendable {
             guard
                 receipt?.continuationFailure == nil,
                 receipt?.continuations?.contains(where: { $0.isRetired != true }) != true,
-                [.uncertain, .running].contains(invocation.status),
+                [.uncertain, .running].contains(invocation.status) || (invocation.status == .awaitingAcceptance && receipt != nil),
                 var bound = reconciled.instance(for: invocation),
                 let node = original.definition.nodes.first(where: { $0.id == invocation.nodeID }) else { continue }
             let turn: PluginWorkflowTurn
@@ -81,11 +81,17 @@ struct AgentWorkflowResultRecovery: Sendable {
                 && completion == nil && invocation.interruptedTurnID == nil && invocation.hasAskedQuestion != true
             guard
                 !turn.nativeTurnID.isEmpty, receipt?.backgroundTurn != turn,
-                invocation.status == .uncertain || receipt?.needsResultRecovery == true || knownFailure || missingStop,
+                invocation.status == .uncertain || (invocation.status == .awaitingAcceptance && receipt != nil) || receipt?.needsResultRecovery == true || knownFailure || missingStop,
                 canSucceed || needsAcceptance || knownFailure else { continue }
             let current: AgentWorkflowInstance
             if needsAcceptance {
-                current = bound
+                if
+                    receipt != nil, !archive.instances.contains(where: { $0.matchesProcess(bound) }),
+                    let instance = archive.instances.first(where: { $0.matchesConversation(bound) }) {
+                    current = instance
+                } else {
+                    current = bound
+                }
             } else if let instance = archive.instances.first(where: { $0.matchesConversation(bound) }) {
                 current = instance
             } else if archive.instances.contains(where: { $0.matchesProcess(bound) }) {
@@ -93,7 +99,12 @@ struct AgentWorkflowResultRecovery: Sendable {
             } else {
                 throw AgentWorkflowError("\(bound.displayName): Restore the accepted task's conversation in its Agent tab before continuing. Nothing was resent.")
             }
-            let live = try await inspect(current)
+            let live: AgentWorkflowInstance
+            do {
+                live = try await inspect(current)
+            } catch is AgentWorkflowInspectionUnavailable where invocation.status == .awaitingAcceptance {
+                continue
+            }
             guard live.matchesBinding(current) else { throw AgentWorkflowError("The Agent changed while recovering its result.") }
             if needsAcceptance, let issue = live.capabilityIssue {
                 throw AgentWorkflowError(issue)
@@ -216,10 +227,18 @@ private extension AgentWorkflowArchive {
                         receipt.turn == PluginWorkflowTurn(nativeTurnID: nativeTurnID, transcriptPath: path) else { throw changed }
                 }
                 let firstConversation = old.nativeTurnID == nil && expected.instance(for: old)?.conversationID != writer.conversationID
-                try confirmed.accept(
-                    invocationID: old.id, instance: writer, nativeTurnID: nativeTurnID,
-                    transcriptPath: path, bindFirstConversation: firstConversation
-                )
+                if old.nativeTurnID == nil, expected.instance(for: old)?.matchesProcess(writer) != true {
+                    try confirmed.recoverAcceptance(
+                        invocationID: old.id, instance: writer,
+                        turn: .init(nativeTurnID: nativeTurnID, transcriptPath: path),
+                        allowFirstConversationBinding: firstConversation
+                    )
+                } else {
+                    try confirmed.accept(
+                        invocationID: old.id, instance: writer, nativeTurnID: nativeTurnID,
+                        transcriptPath: path, bindFirstConversation: firstConversation
+                    )
+                }
             }
             let recorded = confirmed.run.invocations.first { $0.id == new.id }?.stepTurn
             if let failure, let turn = new.stepTurn, recorded?.id != turn.id {
@@ -245,9 +264,13 @@ private extension AgentWorkflowArchive {
                 }
                 if turn.stopped, recorded?.id != turn.id || recorded?.stopped != true || reopened {
                     if failure == nil, result == nil {
-                        guard
-                            let stop = receipt?.completion(for: .init(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath)),
-                            !stop.hasPendingWork else { throw changed }
+                        let stopTurn = PluginWorkflowTurn(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath)
+                        let hasHookStop = receipt?.completion(for: stopTurn).map { !$0.hasPendingWork } == true
+                        let hasRecoveredNativeStop = receipt?.stopBoundary?.nativeRecord == true
+                            && receipt?.resumedHookStartedAt == nil
+                            && receipt?.backgroundTurn != stopTurn
+                            && (receipt?.turn == stopTurn || old.resultTurnID == turn.id)
+                        guard hasHookStop || hasRecoveredNativeStop else { throw changed }
                     }
                     try confirmed.stopStepTurn(invocationID: new.id, turnID: turn.id)
                 }
@@ -379,10 +402,17 @@ extension AgentWorkflowStore {
             }
             let bindFirstConversation = current.instance(for: invocation)?.conversationID != instance.conversationID
             if discoveredSubmission == nil {
-                try execution.accept(
-                    invocationID: invocation.id, instance: instance, nativeTurnID: turn.nativeTurnID,
-                    transcriptPath: turn.transcriptPath, bindFirstConversation: bindFirstConversation
-                )
+                if current.instance(for: invocation)?.matchesProcess(instance) != true {
+                    try execution.recoverAcceptance(
+                        invocationID: invocation.id, instance: instance, turn: turn,
+                        allowFirstConversationBinding: bindFirstConversation
+                    )
+                } else {
+                    try execution.accept(
+                        invocationID: invocation.id, instance: instance, nativeTurnID: turn.nativeTurnID,
+                        transcriptPath: turn.transcriptPath, bindFirstConversation: bindFirstConversation
+                    )
+                }
             }
             if bindFirstConversation, let catalog {
                 archive.instances[catalog].conversationID = instance.conversationID

@@ -5,17 +5,45 @@ import SwiftUI
 public struct AgentWorkflowContinuationBanner: View {
     let status: AgentWorkflowPaneStatus
     let endpoint: AgentWorkflowEndpoint
+    let paneID: UUID?
+    let openRun: (() -> Void)?
+    @Environment(\.agentWorkflowNavigation) private var navigation
     @State private var changing = false
     @State private var error: String?
 
-    public init(status: AgentWorkflowPaneStatus, endpoint: AgentWorkflowEndpoint) {
+    public init(
+        status: AgentWorkflowPaneStatus,
+        endpoint: AgentWorkflowEndpoint,
+        paneID: UUID? = nil,
+        openRun: (() -> Void)? = nil
+    ) {
         self.status = status
         self.endpoint = endpoint
+        self.paneID = paneID
+        self.openRun = openRun
+    }
+
+    public static func shouldDisplay(for status: AgentWorkflowPaneStatus) -> Bool {
+        status.canContinueInterruptedStep == true
+            || (status.status == .running && status.awaitingStepCompletion == true)
+            || (status.status == .paused && status.needsAttention)
+    }
+
+    private var canOpenRun: Bool {
+        openRun != nil || navigation != nil
+    }
+
+    private func openWorkflowRun() {
+        if let openRun {
+            openRun()
+        } else {
+            navigation?.open(.init(hostID: status.hostID, runID: status.runID, eventID: UUID()), route: endpoint.id)
+        }
     }
 
     public var body: some View {
         if status.canContinueInterruptedStep == true {
-            HStack(spacing: 12) {
+            bannerContainer(identifier: "workflow-interruption-banner", alertTitle: "Could not continue workflow") {
                 Label("This step was interrupted. The workflow is paused.", symbol: .pauseCircleFill)
                     .font(.callout)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -25,20 +53,69 @@ public struct AgentWorkflowContinuationBanner: View {
                 Button("Continue workflow") { resume() }
                     .disabled(changing || !endpoint.isConnected)
                     .accessibilityIdentifier("workflow-continue-interrupted-step")
-            }
-            .padding(12)
-            .background(.regularMaterial, in: .rect(cornerRadius: 12))
-            .padding(8)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("workflow-interruption-banner")
-            .alert("Could not continue workflow", isPresented: Binding(get: { error != nil }, set: {
-                if !$0 {
-                    error = nil
+                if canOpenRun {
+                    Button("View") { openWorkflowRun() }
+                        .accessibilityIdentifier("workflow-banner-open-run")
                 }
-            })) {
-                Button("OK") { error = nil }
-            } message: { Text(error ?? "") }
+            }
+        } else if status.status == .running, status.awaitingStepCompletion == true {
+            bannerContainer(identifier: "workflow-awaiting-completion-banner", alertTitle: "Could not remind step") {
+                Label("\(status.name) · Waiting for step completion", symbol: .bubbleLeftAndExclamationmarkBubbleRight)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if changing {
+                    ProgressView().controlSize(.small)
+                }
+                if paneID != nil {
+                    Button("Remind") { remind() }
+                        .disabled(changing || !endpoint.isConnected)
+                        .accessibilityIdentifier("workflow-banner-remind")
+                }
+                if canOpenRun {
+                    Button("View") { openWorkflowRun() }
+                        .accessibilityIdentifier("workflow-banner-open-run")
+                }
+            }
+        } else if status.status == .paused, status.needsAttention {
+            bannerContainer(identifier: "workflow-attention-banner", alertTitle: "Workflow") {
+                Label("\(status.name) · Needs approval or attention", symbol: .exclamationmarkTriangle)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if canOpenRun {
+                    Button("Review workflow") { openWorkflowRun() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("workflow-banner-open-run")
+                }
+            }
         }
+    }
+
+    private func bannerContainer<Content: View>(
+        identifier: String,
+        alertTitle: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(spacing: 12) {
+            content()
+        }
+        .padding(12)
+        .background(.regularMaterial, in: .rect(cornerRadius: 12))
+        .padding(8)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(identifier)
+        .alert(alertTitle, isPresented: Binding(get: { error != nil }, set: {
+            if !$0 {
+                error = nil
+            }
+        })) {
+            Button("OK") { error = nil }
+        } message: { Text(error ?? "") }
     }
 
     private func resume() {
@@ -52,6 +129,26 @@ public struct AgentWorkflowContinuationBanner: View {
                 }
                 guard run.summary.status == .paused else { return }
                 _ = try await endpoint.request(.resume(status.runID, expectedRevision: run.summary.revision, roundLimit: nil), hostID: status.hostID)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func remind() {
+        guard !changing, let paneID else { return }
+        changing = true
+        Task {
+            defer { changing = false }
+            do {
+                guard let run = try await endpoint.request(.run(status.runID), hostID: status.hostID).run else {
+                    throw AgentWorkflowError("The workflow run is no longer available.")
+                }
+                guard run.summary.status == .running else { return }
+                guard
+                    let invocation = run.nodes.first(where: { node in
+                        node.invocation?.awaitingStepCompletion == true
+                            && node.instance?.workspacePane.paneID == paneID
+                    })?.invocation else { return }
+                _ = try await endpoint.request(.remindStep(runID: status.runID, invocationID: invocation.id, expectedRevision: run.summary.revision), hostID: status.hostID)
             } catch { self.error = error.localizedDescription }
         }
     }

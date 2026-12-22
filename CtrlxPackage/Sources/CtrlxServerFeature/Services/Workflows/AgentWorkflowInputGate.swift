@@ -27,7 +27,10 @@ final class AgentWorkflowInputGate: Sendable {
         var tails: [String: Tail] = [:]
         var restarts: [String: RestartPhase] = [:]
         var lastExit: [String: ContinuousClock.Instant] = [:]
+        var stepModelDeliveries: [String: UUID] = [:]
     }
+
+    static let stepModelDeliveryActiveMessage = "This Workflow step is applying its model and submitting its task. Try again in a moment."
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -40,13 +43,39 @@ final class AgentWorkflowInputGate: Sendable {
         return state.withLock { $0.workflowAgents.contains(agentID) }
     }
 
-    /// Atomically verifies workflow reservation and restart posture before
-    /// launching an out-of-band native control write for an ordinary user action.
-    /// Does not increment the pane's terminal input generation.
-    func performNativeControl(agentID: AgentID?, paneID: String, write: () throws -> Void) throws {
+    func beginStepModelDelivery(paneID: String) -> UUID {
+        let token = UUID()
+        state.withLock { $0.stepModelDeliveries[paneID] = token }
+        return token
+    }
+
+    func endStepModelDelivery(paneID: String, token: UUID) {
+        state.withLock { state in
+            if state.stepModelDeliveries[paneID] == token {
+                state.stepModelDeliveries.removeValue(forKey: paneID)
+            }
+        }
+    }
+
+    func isStepModelDeliveryActive(paneID: String) -> Bool {
+        state.withLock { $0.stepModelDeliveries[paneID] != nil }
+    }
+
+    /// Atomically verifies workflow reservation, active step-model delivery, and
+    /// restart posture before launching an out-of-band native control write for
+    /// an ordinary user action. Does not increment the pane's terminal input generation.
+    func performNativeControl(
+        agentID: AgentID?,
+        paneID: String,
+        rejectDuringStepModelDelivery: Bool = false,
+        write: () throws -> Void
+    ) throws {
         try state.withLockUnchecked { state in
             if let agentID, state.workflowAgents.contains(agentID) {
                 throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
+            }
+            if rejectDuringStepModelDelivery, state.stepModelDeliveries[paneID] != nil {
+                throw AgentWorkflowError(Self.stepModelDeliveryActiveMessage)
             }
             guard state.restarts[paneID] == nil else { throw Self.rejectedInput }
             if let receivedAt = Self.receivedAt, let lastExit = state.lastExit[paneID], receivedAt <= lastExit {
@@ -154,6 +183,7 @@ final class AgentWorkflowInputGate: Sendable {
         _ claim: Claim,
         beginsAgentExit: Bool = false,
         checkingWorkflowAgent agentID: AgentID? = nil,
+        checkingRestart: Bool = false,
         write: () throws -> Void
     ) throws {
         // This nonescaping callback runs on its caller's executor while the
@@ -166,7 +196,7 @@ final class AgentWorkflowInputGate: Sendable {
             if let agentID, state.workflowAgents.contains(agentID) {
                 throw AgentWorkflowError("A Workflow is using this Agent. Wait for it to finish before changing its settings.")
             }
-            if agentID != nil {
+            if checkingRestart || agentID != nil {
                 guard state.restarts[claim.paneID] == nil else { throw Self.rejectedInput }
             }
             try write()

@@ -147,6 +147,7 @@ struct WindowPaneLayoutView: View {
         @Environment(MirrorWindowManager.self) private var windowManager
         @Environment(TmuxService.self) private var tmuxService
         @Environment(AppCoordinator.self) private var coordinator
+        @Environment(\.openWindow) private var openWindow
         @State private var isHovering = false
 
         var body: some View {
@@ -246,8 +247,16 @@ struct WindowPaneLayoutView: View {
                 .local(paneID: instance.paneID, tmux: coordinator.tmuxService, windows: windowManager, expectedWorkspacePane: instance.workspacePane)
             })
             .overlay(alignment: .top) {
-                if let status = paneState.workflow, status.canContinueInterruptedStep == true {
-                    AgentWorkflowContinuationBanner(status: status, endpoint: coordinator.localWorkflowEndpoint())
+                if let status = paneState.workflow, AgentWorkflowContinuationBanner.shouldDisplay(for: status) {
+                    AgentWorkflowContinuationBanner(
+                        status: status,
+                        endpoint: coordinator.localWorkflowEndpoint(),
+                        paneID: paneState.workspaceIdentity?.paneID,
+                        openRun: {
+                            coordinator.workflowNavigation.open(.init(hostID: status.hostID, runID: status.runID, eventID: UUID()), route: "local")
+                            openWindow(id: "workflows")
+                        }
+                    )
                 }
             }
             .overlay {

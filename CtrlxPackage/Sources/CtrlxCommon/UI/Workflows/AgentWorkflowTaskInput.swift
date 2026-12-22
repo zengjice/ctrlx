@@ -19,25 +19,73 @@ struct AgentWorkflowTaskInput: View {
     var thumbnails: [UUID: Data] = [:]
     var pasteError: (String) -> Void = { _ in }
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.agentChatVoiceCorrection) private var voiceCorrection
     @Dependency(ClipboardClient.self) private var clipboard
     @State private var targeted = false
+    @State private var voice: VoiceInputController
+    @State private var recordingBaseText = ""
+    @State private var isComposing = false
+
+    init(
+        title: String,
+        text: Binding<String>,
+        ids: [UUID],
+        attachments: [UUID: AgentWorkflowAttachment],
+        add: @escaping () -> Void,
+        photos: @escaping () -> Void,
+        canAddPhotos: Bool,
+        receive: @escaping ([AgentWorkflowImageSource]) -> Void,
+        remove: @escaping (UUID) -> Void,
+        progress: (name: String, value: Double)?,
+        error: String?,
+        thumbnails: [UUID: Data] = [:],
+        pasteError: @escaping (String) -> Void = { _ in },
+        voice: VoiceInputController? = nil
+    ) {
+        self.title = title
+        self._text = text
+        self.ids = ids
+        self.attachments = attachments
+        self.add = add
+        self.photos = photos
+        self.canAddPhotos = canAddPhotos
+        self.receive = receive
+        self.remove = remove
+        self.progress = progress
+        self.error = error
+        self.thumbnails = thumbnails
+        self.pasteError = pasteError
+        self._voice = State(initialValue: voice ?? VoiceInputController())
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            AgentWorkflowTextInput(title: title, text: $text, isEditable: isEnabled, receive: receive, pasteError: pasteError)
-                // A locked task still allows selection and copying.
-                .environment(\.isEnabled, true)
-                .overlay(alignment: .topLeading) {
-                    if text.isEmpty {
-                        Text(title).foregroundStyle(.tertiary).padding(.top, 8).allowsHitTesting(false)
-                    }
+            if voice.isFeedbackVisible {
+                VoiceInputPreview(voice: voice, cancel: cancelVoice)
+            }
+            AgentWorkflowTextInput(
+                title: title,
+                text: $text,
+                isEditable: isEnabled,
+                receive: receive,
+                pasteError: pasteError,
+                onCompositionChange: { isComposing = $0 }
+            )
+            // A locked task still allows selection and copying.
+            .environment(\.isEnabled, true)
+            .overlay(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text(title).foregroundStyle(.tertiary).padding(.top, 8).allowsHitTesting(false)
                 }
+            }
             AgentWorkflowAttachmentRows(ids: ids, attachments: attachments, remove: remove, thumbnails: thumbnails)
             HStack(spacing: 16) {
                 Menu {
                     Button("Photo Library…", action: photos).disabled(!canAddPhotos)
                     Button("Choose image files…", action: add)
                 } label: { Label("Add images", symbol: .photoBadgePlus) }
+                voiceButton
                 #if os(macOS)
                     PasteButton(supportedContentTypes: AgentWorkflowImageSource.contentTypes + [UTType(exportedAs: RoomNoteClipboardClient.contentType), .flatRTFD]) { providers in
                         do {
@@ -76,6 +124,74 @@ struct AgentWorkflowTaskInput: View {
                 RoundedRectangle(cornerRadius: 8).stroke(.tint, lineWidth: 2).allowsHitTesting(false)
             }
         }
+        .onChange(of: voice.completedTranscript) { deliverVoiceTranscript() }
+        .onChange(of: isComposing) {
+            if isComposing, voice.phase != .idle {
+                cancelVoice()
+            }
+        }
+        .onChange(of: text) {
+            if voice.phase != .idle, text != recordingBaseText {
+                cancelVoice()
+            }
+        }
+        .onChange(of: isEnabled) {
+            if !isEnabled {
+                cancelVoice()
+            }
+        }
+        .onChange(of: scenePhase) {
+            if scenePhase != .active {
+                cancelVoice()
+            }
+        }
+        .onDisappear { cancelVoice() }
+        .modifier(VoiceInputErrorAlert(voice: voice))
+    }
+
+    private var voiceButton: some View {
+        Button {
+            let starting = voice.phase == .idle
+            if starting {
+                guard isEnabled, !isComposing, scenePhase == .active else { return }
+                recordingBaseText = text
+            }
+            voice.toggleRecording(
+                context: starting ? .init(paneMetadata: [title], inputDraft: recordingBaseText) : nil,
+                correctionSelection: starting ? voiceCorrection?.selection : nil
+            ) {
+                isEnabled && !isComposing && scenePhase == .active && text == recordingBaseText
+            }
+        } label: {
+            if voice.phase == .requestingPermission || voice.phase == .finalizing {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(voice.phase == .finalizing ? "Transcribing…" : "Starting…")
+                }
+            } else {
+                Label(voice.isRecording ? "Finish voice" : "Voice input", symbol: voice.isRecording ? .micFill : .mic)
+                    .foregroundStyle(voice.isRecording ? Color.red : .accentColor)
+            }
+        }
+        .disabled(((!isEnabled || isComposing) && voice.phase == .idle) || voice.phase.tapAction == .none)
+        .accessibilityLabel(voice.isRecording ? "Finish Voice Input" : "Voice Input")
+        .accessibilityValue(voice.phase.accessibilityValue)
+        .accessibilityIdentifier("workflow-task-voice-input")
+    }
+
+    private func deliverVoiceTranscript() {
+        guard let result = voice.takeCompletedTranscript() else { return }
+        let baseText = recordingBaseText
+        let trimmed = VoiceInputTextComposer.terminalTranscript(result)
+        let valid = !trimmed.isEmpty && !isComposing && text == baseText && isEnabled && scenePhase == .active
+        if valid {
+            text = VoiceInputTextComposer.appending(trimmed, to: baseText)
+        }
+        voice.recordDelivery(enqueued: valid)
+    }
+
+    private func cancelVoice() {
+        voice.cancel()
     }
 
     private func receiveProviders(_ providers: [NSItemProvider]) {

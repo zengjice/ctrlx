@@ -11,10 +11,21 @@ struct AgentWorkflowRunView: View {
         }
     }
 
+    private struct InspectedInvocation: Identifiable {
+        let invocation: AgentWorkflowInvocationSummary
+        let initialPart: ManageAgentWorkflows.TextPart
+        var id: UUID {
+            invocation.id
+        }
+    }
+
     let endpoint: AgentWorkflowEndpoint
     let hostID: UUID
     let runID: UUID
     let openAgent: (AgentWorkflowInstance) -> Void
+    let navigation: AgentWorkflowNavigation?
+    let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
+    let onDeleted: (() -> Void)?
     @AppStorage private var viewedCompletion: Bool
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
@@ -27,6 +38,9 @@ struct AgentWorkflowRunView: View {
     @State private var confirmingEnd = false
     @State private var confirmingDelete = false
     @State private var renewingAuthorization = false
+    @State private var showingRunAgain = false
+    @State private var inspectedInvocation: InspectedInvocation?
+    @State private var selectedDiagramStepID: UUID?
     @State private var roundLimit = 1
     @State private var taskRefresh = 0
     @State private var detailVisible = false
@@ -35,12 +49,24 @@ struct AgentWorkflowRunView: View {
     @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
     @State private var notificationReadError: String?
     @Dependency(\.continuousClock) private var clock
+    @Dependency(ClipboardClient.self) private var clipboard
 
-    init(endpoint: AgentWorkflowEndpoint, hostID: UUID, runID: UUID, openAgent: @escaping (AgentWorkflowInstance) -> Void) {
+    init(
+        endpoint: AgentWorkflowEndpoint,
+        hostID: UUID,
+        runID: UUID,
+        openAgent: @escaping (AgentWorkflowInstance) -> Void,
+        navigation: AgentWorkflowNavigation? = nil,
+        createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)? = nil,
+        onDeleted: (() -> Void)? = nil
+    ) {
         self.endpoint = endpoint
         self.hostID = hostID
         self.runID = runID
         self.openAgent = openAgent
+        self.navigation = navigation
+        self.createAgent = createAgent
+        self.onDeleted = onDeleted
         self._viewedCompletion = AppStorage(wrappedValue: false, "workflow-viewed-\(hostID)-\(runID)")
     }
 
@@ -53,95 +79,34 @@ struct AgentWorkflowRunView: View {
                     Text("This workflow will load automatically when the Host is ready.").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if endpoint.isReady || state != nil {
-                AgentWorkflowRunTaskView(endpoint: endpoint, hostID: hostID, runID: runID, refresh: taskRefresh, definition: runDefinition)
-                    .id("\(endpoint.id):\(hostID):\(runID)")
-            }
             if let state {
-                if state.summary.pendingApprovalID != nil {
-                    Section("Human approval required") {
-                        Button("Review proposed action…") { reviewingAction = ApprovalReview(snapshot: state) }
-                            .disabled(changing || !endpoint.isReady)
-                            .accessibilityIdentifier("workflow-review-action")
-                    }
-                } else if state.summary.blockedApprovedAction == true {
-                    Text("Check the approved action directly. It cannot be repeated in this run.").foregroundStyle(.orange)
-                }
-                if state.summary.status == .running, state.summary.awaitingStepCompletion == true {
-                    let waiting = state.nodes.filter { $0.invocation?.awaitingStepCompletion == true }
-                    if !waiting.isEmpty {
-                        Section("Waiting for reply or completion") {
-                            ForEach(waiting) { node in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("\(node.name) stopped without completing the step. Reply in its Agent tab or send a completion reminder.")
-                                        .font(.callout).foregroundStyle(.orange)
-                                    HStack(spacing: 12) {
-                                        if let instance = node.instance {
-                                            Button("Open Agent tab") { openAgent(instance) }
-                                                .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
-                                        }
-                                        if let invocation = node.invocation {
-                                            Button("Remind to complete step") {
-                                                change(.remindStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
-                                            }
-                                            .disabled(changing || !endpoint.isReady)
-                                            .accessibilityIdentifier("workflow-remind-step-\(invocation.id)")
-                                        }
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
-                            }
-                        }
-                    }
-                }
+                statusSummarySection(state)
                 if let output = latestOutput {
                     AgentWorkflowRunOutputView(
                         endpoint: endpoint, hostID: hostID, runID: runID, invocation: output,
-                        nodeName: state.nodes.first(where: { $0.id == output.nodeID })?.name ?? "Node", refresh: taskRefresh
+                        nodeName: state.nodes.first(where: { $0.id == output.nodeID })?.name ?? "Node", refresh: taskRefresh,
+                        copyText: { clipboard.setString($0) }
                     )
                     .id("\(endpoint.id):\(hostID):\(runID):\(output.id)")
                 }
-                Section {
-                    LabeledContent("Status", value: state.summary.status.title)
-                    if endpoint.isConnected, let retry = state.summary.automaticRetry {
-                        AgentWorkflowRetryLabel(status: retry)
-                    }
-                    LabeledContent("Round", value: "\(state.summary.round) / \(state.summary.roundLimit)")
-                    LabeledContent("Authorization expires", value: state.summary.authorizationExpiresAt.formatted(date: .abbreviated, time: .shortened))
-                    if let issue = state.summary.issue {
-                        Text(issue).foregroundStyle(.orange).textSelection(.enabled)
-                    }
-                    if let finish = state.finishRequest {
-                        Text("Completion requested: \(finish.reason)").textSelection(.enabled)
-                    }
-                    if let exit = state.loopExitRequest {
-                        Text(state.hasExitedLoop == true ? "Loop approved: \(exit.reason)" : "Loop exit requested: \(exit.reason)")
-                            .textSelection(.enabled)
-                    }
-                    if !endpoint.isConnected {
-                        Text("Host offline · showing the last received state").foregroundStyle(.secondary)
-                    }
-                }
                 if let definition = runDefinition.wrappedValue {
-                    Section("Workflow map") { AgentWorkflowDiagram(definition: definition, state: state) }
+                    Section("Workflow map") {
+                        AgentWorkflowDiagram(definition: definition, state: state, selectedStepID: selectedDiagramStepID) { stepID in
+                            handleDiagramStepSelection(stepID, in: state)
+                        }
+                    }
                 }
-                if let notification = state.notification {
-                    WorkflowNotificationStatus(notification: notification, supportsRead: supportsNotificationRead, readError: notificationReadError)
-                }
+            } else if error == nil, endpoint.isReady {
+                ProgressView("Loading workflow…")
+            }
+            if endpoint.isReady || state != nil {
+                AgentWorkflowRunTaskView(endpoint: endpoint, hostID: hostID, runID: runID, refresh: taskRefresh, definition: runDefinition, copyText: { clipboard.setString($0) })
+                    .id("\(endpoint.id):\(hostID):\(runID)")
+            }
+            if let state {
                 Section("Steps · current round") {
                     ForEach(state.nodes) { node in
-                        if let instance = node.instance {
-                            Button { openAgent(instance) } label: { nodeLabel(node, state: state) }
-                                .buttonStyle(.plain)
-                                .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
-                                .accessibilityIdentifier("workflow-open-agent-\(node.id)")
-                        } else if let invocation = node.invocation, invocation.status == .succeeded {
-                            NavigationLink {
-                                AgentWorkflowInvocationView(endpoint: endpoint, hostID: hostID, runID: runID, invocation: invocation, initialPart: .result)
-                            } label: { nodeLabel(node, state: state) }
-                        } else {
-                            nodeLabel(node, state: state)
-                        }
+                        stepRow(node, state: state)
                         if let call = node.invocation, state.summary.status == .paused, backgroundResultIDs.contains(call.id) {
                             Button("Review saved background reply…") { reviewingBackgroundResult = call }
                                 .disabled(changing || !endpoint.isReady)
@@ -149,34 +114,10 @@ struct AgentWorkflowRunView: View {
                         }
                     }
                 }
-                if !state.summary.status.isTerminal {
-                    Section {
-                        if state.summary.status == .paused {
-                            if !state.summary.requiresActionReview {
-                                if state.summary.isLooping {
-                                    TextField("Maximum rounds", value: $roundLimit, format: .number)
-                                }
-                                Button(state.summary.authorizationExpiresAt <= Date() ? "Renew authorization and continue…" : "Continue", action: continueRun)
-                            }
-                        } else {
-                            Button("Pause workflow") { change(.pause(runID, expectedRevision: state.summary.revision)) }
-                                .accessibilityIdentifier("workflow-pause")
-                        }
-                        Button("End workflow", role: .destructive) { confirmingEnd = true }
-                    } footer: {
-                        Text("You can use the Agent terminals at any time. Pausing stops new task deliveries; current tasks can still finish. Continue resumes deliveries and retries failed steps, keeping completed results. Ending keeps the Agent tabs and current tasks open.")
-                    }
-                    .disabled(changing || !endpoint.isReady)
-                } else {
-                    Section {
-                        Button("Delete run", role: .destructive) { confirmingDelete = true }
-                            .disabled(changing || !endpoint.isReady)
-                    }
-                }
                 Section("Handoff history") {
                     ForEach(history.reversed()) { invocation in
                         NavigationLink {
-                            AgentWorkflowInvocationView(endpoint: endpoint, hostID: hostID, runID: runID, invocation: invocation)
+                            AgentWorkflowInvocationView(endpoint: endpoint, hostID: hostID, runID: runID, invocation: invocation, copyText: { clipboard.setString($0) })
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(state.nodes.first(where: { $0.id == invocation.nodeID })?.name ?? "Node")
@@ -189,8 +130,16 @@ struct AgentWorkflowRunView: View {
                         Text("No tasks have been sent yet.").foregroundStyle(.secondary)
                     }
                 }
-            } else if error == nil, endpoint.isReady {
-                ProgressView("Loading workflow…")
+                Section("Details") {
+                    LabeledContent("Authorization expires", value: state.summary.authorizationExpiresAt.formatted(date: .abbreviated, time: .shortened))
+                    if state.summary.status.isTerminal {
+                        Button("Delete run", role: .destructive) { confirmingDelete = true }
+                            .disabled(changing || !endpoint.isReady)
+                    }
+                }
+                if let notification = state.notification {
+                    WorkflowNotificationStatus(notification: notification, supportsRead: supportsNotificationRead, readError: notificationReadError)
+                }
             }
             if let error, endpoint.isReady {
                 Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
@@ -265,6 +214,33 @@ struct AgentWorkflowRunView: View {
                 continueRun(authorizationExpiresAt: expiresAt)
             })
         }
+        .sheet(isPresented: $showingRunAgain) {
+            if let state, let navigation {
+                AgentWorkflowStartView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    definitionID: state.summary.definitionID,
+                    createAgent: createAgent,
+                    initialInputOverride: runDefinition.wrappedValue?.initialInput,
+                    sourceRunID: runID,
+                    navigation: navigation,
+                    openAgent: openAgent
+                )
+            }
+        }
+        .sheet(item: $inspectedInvocation) { item in
+            NavigationStack {
+                AgentWorkflowInvocationView(endpoint: endpoint, hostID: hostID, runID: runID, invocation: item.invocation, initialPart: item.initialPart, copyText: { clipboard.setString($0) })
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { inspectedInvocation = nil }
+                        }
+                    }
+            }
+            #if os(macOS)
+            .frame(minWidth: 520, idealWidth: 640, minHeight: 420, idealHeight: 560)
+            #endif
+        }
         .sheet(item: $reviewingBackgroundResult) { invocation in
             NavigationStack {
                 AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: invocation.id, accepted: { updated in
@@ -291,6 +267,186 @@ struct AgentWorkflowRunView: View {
             await acknowledgeNotification(event.target)
         }
         .accessibilityIdentifier("workflow-run")
+    }
+
+    @ViewBuilder
+    private func statusSummarySection(_ state: AgentWorkflowRunState) -> some View {
+        let appearance = statusAppearance(for: state)
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label(state.progressTitle, symbol: appearance.symbol)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(appearance.color)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(appearance.color.opacity(0.14), in: .capsule)
+                    Text("Round \(state.summary.round) / \(state.summary.roundLimit)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !endpoint.isConnected {
+                        Text("Offline")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if endpoint.isConnected, let retry = state.summary.automaticRetry {
+                    AgentWorkflowRetryLabel(status: retry)
+                }
+                if let issue = state.summary.issue {
+                    Text(issue).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                }
+                if let finish = state.finishRequest {
+                    Text("Completion requested: \(finish.reason)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                if let exit = state.loopExitRequest {
+                    Text(state.hasExitedLoop == true ? "Loop approved: \(exit.reason)" : "Loop exit requested: \(exit.reason)")
+                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                if state.summary.pendingApprovalID != nil {
+                    Button("Review proposed action…") { reviewingAction = ApprovalReview(snapshot: state) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .disabled(changing || !endpoint.isReady)
+                        .accessibilityIdentifier("workflow-review-action")
+                } else if state.summary.blockedApprovedAction == true {
+                    Text("Check the approved action directly. It cannot be repeated in this run.")
+                        .font(.callout).foregroundStyle(.orange)
+                }
+                if state.summary.status == .running, state.summary.awaitingStepCompletion == true {
+                    let waiting = state.nodes.filter { $0.invocation?.awaitingStepCompletion == true }
+                    ForEach(waiting) { node in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("\(node.name) stopped without completing the step. Reply in its Agent tab or send a completion reminder.")
+                                .font(.callout).foregroundStyle(.orange)
+                            HStack(spacing: 12) {
+                                if let instance = node.instance {
+                                    Button("Open Agent tab") { openAgent(instance) }
+                                        .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
+                                }
+                                if let invocation = node.invocation {
+                                    Button("Remind to complete step") {
+                                        change(.remindStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
+                                    }
+                                    .disabled(changing || !endpoint.isReady)
+                                    .accessibilityIdentifier("workflow-remind-step-\(invocation.id)")
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                if !state.summary.status.isTerminal {
+                    if state.summary.status == .paused, !state.summary.requiresActionReview, state.summary.isLooping {
+                        HStack {
+                            Text("Maximum rounds").font(.caption).foregroundStyle(.secondary)
+                            TextField("Maximum rounds", value: $roundLimit, format: .number)
+                                .frame(maxWidth: 80)
+                        }
+                    }
+                    HStack(spacing: 12) {
+                        if state.summary.status == .paused {
+                            if !state.summary.requiresActionReview {
+                                Button(state.summary.authorizationExpiresAt <= Date() ? "Renew & continue…" : "Continue", action: continueRun)
+                                    .buttonStyle(.borderedProminent)
+                            }
+                        } else {
+                            Button("Pause workflow") { change(.pause(runID, expectedRevision: state.summary.revision)) }
+                                .buttonStyle(.bordered)
+                                .accessibilityIdentifier("workflow-pause")
+                        }
+                        Button("End workflow", role: .destructive) { confirmingEnd = true }
+                            .buttonStyle(.bordered)
+                    }
+                    .disabled(changing || !endpoint.isReady)
+                } else if navigation != nil {
+                    HStack(spacing: 12) {
+                        Button { showingRunAgain = true } label: {
+                            Label("Run again…", symbol: .arrowClockwise)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(changing || !endpoint.isConnected)
+                        .accessibilityIdentifier("workflow-run-again")
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        } footer: {
+            if !state.summary.status.isTerminal {
+                Text("You can use the Agent terminals at any time. Pausing stops new task deliveries; ending keeps Agent tabs and saved results open.")
+            } else if !endpoint.isConnected {
+                Text("Host offline · showing the last received state")
+            }
+        }
+    }
+
+    private func statusAppearance(for state: AgentWorkflowRunState) -> (symbol: Symbols, color: Color) {
+        if state.summary.pendingApprovalID != nil {
+            return (.shield, .orange)
+        }
+        if state.summary.status == .running, state.summary.awaitingStepCompletion == true {
+            return (.bubbleLeftAndExclamationmarkBubbleRight, .orange)
+        }
+        switch state.summary.status {
+        case .running: return (.playFill, .blue)
+        case .paused: return (.pauseCircleFill, .orange)
+        case .finishing: return (.hourglass, .blue)
+        case .completed: return (.checkmarkCircleFill, .green)
+        case .ended: return (.stopCircleFill, .secondary)
+        }
+    }
+
+    private func handleDiagramStepSelection(_ stepID: UUID, in state: AgentWorkflowRunState) {
+        selectedDiagramStepID = stepID
+        if let latest = latestInvocation(for: stepID, in: state) {
+            inspectedInvocation = InspectedInvocation(
+                invocation: latest,
+                initialPart: latest.status == .succeeded ? .result : .input
+            )
+        } else if let node = state.nodes.first(where: { $0.id == stepID }), let instance = node.instance, endpoint.isConnected, instance.readiness != .unavailable {
+            openAgent(instance)
+        }
+    }
+
+    private func latestInvocation(for nodeID: UUID, in state: AgentWorkflowRunState) -> AgentWorkflowInvocationSummary? {
+        if let current = state.nodes.first(where: { $0.id == nodeID })?.invocation {
+            return current
+        }
+        return history.filter { $0.nodeID == nodeID }.max { ($0.completedAt ?? $0.createdAt) < ($1.completedAt ?? $1.createdAt) }
+    }
+
+    @ViewBuilder
+    private func stepRow(_ node: AgentWorkflowRunState.Node, state: AgentWorkflowRunState) -> some View {
+        let invocation = latestInvocation(for: node.id, in: state)
+        if let instance = node.instance {
+            HStack(spacing: 8) {
+                Button { openAgent(instance) } label: { nodeLabel(node, state: state) }
+                    .buttonStyle(.plain)
+                    .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
+                    .accessibilityIdentifier("workflow-open-agent-\(node.id)")
+                if let invocation {
+                    Button {
+                        inspectedInvocation = InspectedInvocation(
+                            invocation: invocation,
+                            initialPart: invocation.status == .succeeded ? .result : .input
+                        )
+                    } label: {
+                        Label(invocation.status == .succeeded ? "Output" : "Input", symbol: .docTextFill)
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!endpoint.isReady)
+                    .help(invocation.status == .succeeded ? "View step output" : "View step input")
+                    .accessibilityIdentifier("workflow-step-invocation-\(node.id)")
+                }
+            }
+        } else if let invocation, invocation.status == .succeeded {
+            NavigationLink {
+                AgentWorkflowInvocationView(endpoint: endpoint, hostID: hostID, runID: runID, invocation: invocation, initialPart: .result, copyText: { clipboard.setString($0) })
+            } label: { nodeLabel(node, state: state) }
+        } else {
+            nodeLabel(node, state: state)
+        }
     }
 
     private func nodeLabel(_ node: AgentWorkflowRunState.Node, state: AgentWorkflowRunState) -> some View {
@@ -452,7 +608,11 @@ struct AgentWorkflowRunView: View {
                     state = updated
                 }
                 if case .deleteRun = operation {
-                    dismiss()
+                    if let onDeleted {
+                        onDeleted()
+                    } else {
+                        dismiss()
+                    }
                 }
                 error = nil
             } catch {
@@ -471,21 +631,36 @@ private struct AgentWorkflowRunTaskView: View {
     let runID: UUID
     let refresh: Int
     @Binding var definition: AgentWorkflowDefinition?
+    let copyText: (String) -> Void
     @State private var attachments: [AgentWorkflowAttachment]?
     @State private var error: String?
     @State private var retry = 0
+    @State private var expanded = false
+    @State private var copied = false
 
     private var input: AgentWorkflowInput? {
         definition?.initialInput
     }
 
+    private var isLongTask: Bool {
+        guard let text = input?.text else { return false }
+        return text.count > 240 || text.components(separatedBy: "\n").count > 4
+    }
+
     var body: some View {
-        Section("Initial task") {
+        Section {
             if let input {
                 if !input.text.isEmpty {
                     Text(verbatim: input.text)
                         .textSelection(.enabled)
+                        .lineLimit(expanded || !isLongTask ? nil : 4)
                         .accessibilityIdentifier("workflow-run-initial-task")
+                    if isLongTask {
+                        Button(expanded ? "Show less" : "Show full task") { expanded.toggle() }
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("workflow-run-task-toggle")
+                    }
                 } else if input.attachmentIDs.isEmpty {
                     Text("No initial task was provided for this run.").foregroundStyle(.secondary)
                 }
@@ -512,6 +687,29 @@ private struct AgentWorkflowRunTaskView: View {
                     .accessibilityIdentifier("workflow-run-retry-task")
             } else if input == nil, endpoint.isReady {
                 ProgressView("Loading initial task…")
+            }
+        } header: {
+            HStack {
+                Text("Initial task")
+                Spacer()
+                if let text = input?.text, !text.isEmpty {
+                    Button {
+                        copyText(text)
+                        copied = true
+                    } label: {
+                        Label(copied ? "Copied" : "Copy", symbol: copied ? .checkmark : .docOnClipboard)
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("workflow-run-copy-task")
+                }
+            }
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled {
+                copied = false
             }
         }
         .task(id: "\(endpoint.isReady):\(refresh):\(retry)") {
@@ -548,29 +746,44 @@ private struct AgentWorkflowInvocationView: View {
     let hostID: UUID
     let runID: UUID
     let invocation: AgentWorkflowInvocationSummary
+    let copyText: (String) -> Void
     @State private var part: ManageAgentWorkflows.TextPart = .input
     @State private var text: String?
     @State private var attachments: [AgentWorkflowAttachment] = []
     @State private var error: String?
+    @State private var copied = false
 
-    init(endpoint: AgentWorkflowEndpoint, hostID: UUID, runID: UUID, invocation: AgentWorkflowInvocationSummary, initialPart: ManageAgentWorkflows.TextPart = .input) {
+    init(endpoint: AgentWorkflowEndpoint, hostID: UUID, runID: UUID, invocation: AgentWorkflowInvocationSummary, initialPart: ManageAgentWorkflows.TextPart = .input, copyText: @escaping (String) -> Void) {
         self.endpoint = endpoint
         self.hostID = hostID
         self.runID = runID
         self.invocation = invocation
+        self.copyText = copyText
         self._part = State(initialValue: initialPart)
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Picker("Content", selection: $part) {
-                    Text("Input").tag(ManageAgentWorkflows.TextPart.input)
-                    if invocation.status == .succeeded {
-                        Text("Output").tag(ManageAgentWorkflows.TextPart.result)
+                HStack {
+                    Picker("Content", selection: $part) {
+                        Text("Input").tag(ManageAgentWorkflows.TextPart.input)
+                        if invocation.status == .succeeded {
+                            Text("Output").tag(ManageAgentWorkflows.TextPart.result)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    if let text, !text.isEmpty {
+                        Button {
+                            copyText(text)
+                            copied = true
+                        } label: {
+                            Label(copied ? "Copied" : "Copy", symbol: copied ? .checkmark : .docOnClipboard)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
-                .pickerStyle(.segmented)
                 if !attachments.isEmpty {
                     Text("Attachments").font(.headline)
                     ForEach(attachments) { AgentWorkflowAttachmentLabel(attachment: $0) }
@@ -591,6 +804,13 @@ private struct AgentWorkflowInvocationView: View {
             .padding()
         }
         .navigationTitle("Round \(invocation.round)")
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled {
+                copied = false
+            }
+        }
         .task(id: part) {
             text = nil
             attachments = []

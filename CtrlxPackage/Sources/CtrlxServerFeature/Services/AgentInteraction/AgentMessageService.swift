@@ -226,11 +226,14 @@ actor AgentMessageService {
         return status.issue ?? "This Agent has an unfinished message. Open its terminal for questions or approvals."
     }
 
-    /// Checks only hard occupancy (shutdown / active Workflow reservation) without
-    /// blocking on an ordinary in-progress message turn for native working-state model switches.
-    func modelSwitchOccupancy(_ agentID: AgentID) async throws -> String? {
+    /// Checks messaging shutdown and (for TUI switches) pending ordinary messages,
+    /// without blocking model switches solely because a Workflow is using the Agent.
+    func modelSwitchAvailability(_ agentID: AgentID, supportsWorkingSwitch: Bool) async throws -> String? {
         guard !stopped else { return "Agent messaging is shutting down." }
-        return try await occupied(agentID)
+        if !supportsWorkingSwitch, let pending = try await store.blockingMessage(for: agentID) {
+            return pending.issue ?? "This Agent has an unfinished message. Open its terminal for questions or approvals."
+        }
+        return nil
     }
 
     func sendChat(id: UUID, instance: AgentWorkflowInstance, text: String, followUp: Bool, expectedParentMessageID: UUID? = nil, validate: (@Sendable () async throws -> Void)? = nil) async throws {

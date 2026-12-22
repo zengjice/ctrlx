@@ -3260,11 +3260,15 @@ request ID/source binding. It releases only that delivery's wait through the
 shared message service; it never sends terminal bytes or interrupts the Agent.
 Draft text is retained, and sending again requires an explicit action and the
 usual current-process readiness checks. Old request IDs cannot stop newer waits.
-Workflow-reserved Agents, including paused runs, reject ordinary sends and model
-changes. Current questions/approvals remain answerable through the owning
-plugin's validated request ID. A large form that cannot fit the transport is
-answered in Terminal. Explicit interruption is confirmed and is unavailable
-while a Workflow reserves the Agent.
+Workflow-reserved Agents, including paused runs, still reject ordinary sends,
+chat navigation, explicit interruption, and automatic tab-rename sync. Model
+changes remain allowed on Workflow-reserved Agents (native working/idle paths
+and idle TUI paths with no terminal draft or pending ordinary message), except
+while awaiting a human response (`needsHumanResponse`), while a TUI-only Agent
+is busy, during a pane restart, or during the brief delivery window while a
+Workflow step applies an explicit step model and submits its task. Current
+questions/approvals remain answerable through the owning plugin's validated
+request ID. A large form that cannot fit the transport is answered in Terminal.
 
 ### Ordinary messages and shared Agent interaction
 

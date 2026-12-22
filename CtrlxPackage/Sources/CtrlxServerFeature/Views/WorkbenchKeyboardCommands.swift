@@ -5,10 +5,12 @@ import SwiftUI
 /// Standard menu routing keeps shortcuts in the active workbench scene.
 public struct WorkbenchKeyboardCommands: Commands {
     private let settings: AppSettings
+    private let openWorkflows: (@MainActor () -> Void)?
     @FocusedValue(\.workbenchMenuActions) private var actions
 
-    public init(settings: AppSettings) {
+    public init(settings: AppSettings, openWorkflows: (@MainActor () -> Void)? = nil) {
         self.settings = settings
+        self.openWorkflows = openWorkflows
     }
 
     public var body: some Commands {
@@ -36,6 +38,15 @@ public struct WorkbenchKeyboardCommands: Commands {
                 .disabled(actions?.showAgentNotes == nil)
         }
         CommandGroup(before: .windowList) {
+            Button("Workflows") {
+                if let show = actions?.showWorkflows {
+                    show()
+                } else {
+                    openWorkflows?()
+                }
+            }
+            .macKeyboardShortcut(.showWorkflows, settings: settings.keyboardShortcuts)
+            .disabled(actions?.showWorkflows == nil && openWorkflows == nil)
             Button("Switch Room…") { actions?.switchRoom?() }
                 .macKeyboardShortcut(.switchRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.switchRoom == nil)

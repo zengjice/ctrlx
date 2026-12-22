@@ -461,7 +461,7 @@ extension AppCoordinator {
             !session.needsHumanResponse else {
             return false
         }
-        if let gate = tmuxService.workflowInputGate, gate.isWorkflowReserved(agentID(forPane: paneID)) {
+        if let gate = tmuxService.workflowInputGate, gate.isStepModelDeliveryActive(paneID: paneID) {
             return false
         }
         guard

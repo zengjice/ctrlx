@@ -4,14 +4,43 @@ import SwiftUI
 @MainActor
 struct AgentWorkflowScenarios: View {
     let hostID: UUID
+    var title = "Scenario templates"
     var existingConfigurations: [AgentWorkflowDefinitionSummary] = []
     var startExisting: ((AgentWorkflowDefinitionSummary) -> Void)?
+    var onChooseBlank: (() -> Void)?
+    var dismissesOnSelection = true
     let apply: (AgentWorkflowDefinition, AgentWorkflowScenario?) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             List {
+                if let onChooseBlank {
+                    Section("Start from scratch") {
+                        Button {
+                            onChooseBlank()
+                            if dismissesOnSelection {
+                                dismiss()
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Symbols.plusCircleFill.image
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Blank workflow").font(.headline)
+                                    Text("Build custom roles, steps and review loops from scratch.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Symbols.chevronRight.image.foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("workflow-scenario-blank")
+                    }
+                }
                 ForEach(AgentWorkflowScenario.Group.allCases, id: \.rawValue) { group in
                     Section(group.rawValue) {
                         ForEach(AgentWorkflowScenario.allCases.filter { $0.group == group }) { scenario in
@@ -22,11 +51,15 @@ struct AgentWorkflowScenarios: View {
                                     existing: existingConfigurations.first { $0.scenarioID == scenario.id },
                                     startExisting: startExisting.map { start in { saved in
                                         start(saved)
-                                        dismiss()
+                                        if dismissesOnSelection {
+                                            dismiss()
+                                        }
                                     } }
                                 ) { definition in
                                     apply(definition, scenario)
-                                    dismiss()
+                                    if dismissesOnSelection {
+                                        dismiss()
+                                    }
                                 }
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -48,7 +81,9 @@ struct AgentWorkflowScenarios: View {
                     NavigationLink {
                         AgentWorkflowReviewTemplatePreview(hostID: hostID) { definition in
                             apply(definition, nil)
-                            dismiss()
+                            if dismissesOnSelection {
+                                dismiss()
+                            }
                         }
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
@@ -60,7 +95,7 @@ struct AgentWorkflowScenarios: View {
                     }.accessibilityIdentifier("workflow-review-template")
                 }
             }
-            .navigationTitle("Scenario templates")
+            .navigationTitle(title)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             }
@@ -230,6 +265,94 @@ extension AgentWorkflowNode.Kind {
         case .agent: "Agent"
         case .content: "Content"
         case .approval: "Human approval"
+        }
+    }
+}
+
+extension AgentWorkflowDefinition {
+    /// Pre-binds the first role to `target` (adding a default role if none exist)
+    /// when creating a workflow directly from an Agent's panel.
+    func prebindingFirstRole(to target: AgentWorkflowTarget, defaultRoleName: String = "Developer") -> Self {
+        var copy = self
+        if copy.agents.isEmpty {
+            copy.addRole(name: defaultRoleName)
+        }
+        if let role = copy.agents.first {
+            copy.bind(target, to: role.id)
+        }
+        return copy
+    }
+}
+
+/// Unified single-sheet flow: template/blank picker -> streamlined editor (or direct start of a saved template).
+@MainActor
+struct AgentWorkflowCreationSheet: View {
+    private enum Stage {
+        case picker
+        case editor(definition: AgentWorkflowDefinition, scenario: AgentWorkflowScenario?, isBlank: Bool, expandRoles: Bool)
+        case startSaved(AgentWorkflowDefinitionSummary)
+    }
+
+    let endpoint: AgentWorkflowEndpoint
+    let hostID: UUID
+    var title = "New workflow"
+    let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
+    let existingConfigurations: [AgentWorkflowDefinitionSummary]
+    let initialActiveRuns: [AgentWorkflowRunSummary]?
+    let navigation: AgentWorkflowNavigation
+    let openAgent: (AgentWorkflowInstance) -> Void
+    var preboundAgent: AgentWorkflowTarget?
+    var fromSplitSidebar = false
+    var onStartSaved: ((AgentWorkflowDefinitionSummary) -> Void)?
+    @State private var stage: Stage = .picker
+
+    var body: some View {
+        switch stage {
+        case .picker:
+            AgentWorkflowScenarios(
+                hostID: hostID,
+                title: title,
+                existingConfigurations: existingConfigurations,
+                startExisting: { saved in
+                    stage = .startSaved(saved)
+                },
+                onChooseBlank: {
+                    var blank = AgentWorkflowDefinition(name: "", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())
+                    if let preboundAgent {
+                        blank = blank.prebindingFirstRole(to: preboundAgent)
+                    }
+                    stage = .editor(definition: blank, scenario: nil, isBlank: true, expandRoles: preboundAgent != nil)
+                },
+                dismissesOnSelection: false
+            ) { definition, scenario in
+                let prepared = preboundAgent.map { definition.prebindingFirstRole(to: $0) } ?? definition
+                stage = .editor(definition: prepared, scenario: scenario, isBlank: false, expandRoles: true)
+            }
+        case let .editor(definition, scenario, isBlank, expandRoles):
+            AgentWorkflowEditor(
+                endpoint: endpoint,
+                definition: definition,
+                isNew: true,
+                createAgent: createAgent,
+                existingConfigurations: existingConfigurations,
+                initialActiveRuns: initialActiveRuns,
+                onStart: onStartSaved,
+                initialScenario: scenario,
+                initialBlank: isBlank,
+                expandRolesOnOpen: expandRoles
+            )
+        case let .startSaved(saved):
+            AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: saved.id,
+                expectedRevision: saved.revision,
+                createAgent: createAgent,
+                initialActiveRuns: initialActiveRuns,
+                fromSplitSidebar: fromSplitSidebar,
+                navigation: navigation,
+                openAgent: openAgent
+            )
         }
     }
 }

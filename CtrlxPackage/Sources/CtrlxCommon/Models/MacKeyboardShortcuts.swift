@@ -96,6 +96,7 @@
         case refresh
         case showStatusBar
         case showRooms = "showSessions"
+        case showWorkflows
         case browserAddress
         case browserBack
         case browserForward
@@ -138,6 +139,7 @@
             case .refresh: "Refresh Rooms / Reload Browser"
             case .showStatusBar: "Show Status Bar"
             case .showRooms: "Show Rooms Window"
+            case .showWorkflows: "Show Workflows Window"
             case .browserAddress: "Focus Browser Address"
             case .browserBack: "Browser Back"
             case .browserForward: "Browser Forward"
@@ -204,6 +206,7 @@
             case .refresh: .init("r")
             case .showStatusBar: .init("/")
             case .showRooms: .init("p", modifiers: [.command, .option])
+            case .showWorkflows: .init("w", modifiers: [.command, .shift])
             case .browserAddress: .init("l")
             case .browserBack: .init("[")
             case .browserForward: .init("]")

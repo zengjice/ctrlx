@@ -9,16 +9,38 @@ struct AgentWorkflowRunOutputView: View {
     let invocation: AgentWorkflowInvocationSummary
     let nodeName: String
     let refresh: Int
+    let copyText: (String) -> Void
     @State private var text: String?
     @State private var attachments: [AgentWorkflowAttachment]?
     @State private var error: String?
     @State private var retry = 0
+    @State private var expanded = false
+    @State private var copied = false
+
+    private var isLongOutput: Bool {
+        guard let text else { return false }
+        return text.count > 480 || text.components(separatedBy: "\n").count > 10
+    }
 
     var body: some View {
         Section("Latest output") {
-            Text("\(nodeName) · Round \(invocation.round)")
-                .font(.caption).foregroundStyle(.secondary)
-                .accessibilityIdentifier("workflow-run-output-source")
+            HStack {
+                Text("\(nodeName) · Round \(invocation.round)")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("workflow-run-output-source")
+                Spacer()
+                if let text, !text.isEmpty {
+                    Button {
+                        copyText(text)
+                        copied = true
+                    } label: {
+                        Label(copied ? "Copied" : "Copy", symbol: copied ? .checkmark : .docOnClipboard)
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("workflow-run-copy-output")
+                }
+            }
             if invocation.operatorConfirmedAt != nil {
                 Text("Saved reply confirmed by operator; original background completion was not verified.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -27,8 +49,18 @@ struct AgentWorkflowRunOutputView: View {
                 if text.isEmpty {
                     Text("This step returned no text.").foregroundStyle(.secondary)
                 } else {
-                    Text(verbatim: text).textSelection(.enabled)
+                    Text(verbatim: text)
+                        .textSelection(.enabled)
+                        .lineLimit(expanded || !isLongOutput ? nil : 10)
                         .accessibilityIdentifier("workflow-run-output-\(invocation.id)")
+                    if isLongOutput {
+                        Button(expanded ? "Collapse output" : "Show full output") {
+                            expanded.toggle()
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("workflow-run-output-toggle")
+                    }
                 }
             }
             if let attachments {
@@ -41,6 +73,13 @@ struct AgentWorkflowRunOutputView: View {
                     .accessibilityIdentifier("workflow-run-retry-output")
             } else if endpoint.isReady, text == nil || attachments == nil {
                 ProgressView("Loading output…")
+            }
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled {
+                copied = false
             }
         }
         .task(id: "\(endpoint.isReady):\(refresh):\(retry)") {

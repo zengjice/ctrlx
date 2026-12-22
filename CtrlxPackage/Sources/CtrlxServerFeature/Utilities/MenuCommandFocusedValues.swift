@@ -18,6 +18,7 @@ public struct WorkbenchMenuActions {
     public var toggleVoiceInput: (@MainActor () -> Void)?
     public var newAgentNote: (@MainActor () -> Void)? = nil
     public var showAgentNotes: (@MainActor () -> Void)? = nil
+    public var showWorkflows: (@MainActor () -> Void)? = nil
     public var reloadsBrowser = false
 }
 

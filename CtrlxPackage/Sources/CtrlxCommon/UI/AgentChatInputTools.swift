@@ -47,6 +47,7 @@ struct AgentChatImagePaste {
 @MainActor
 struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation: View>: View {
     let isEditing: Bool
+    let isComposing: Bool
     let editor: Editor
     let model: Model
     let refresh: Refresh
@@ -71,7 +72,8 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     @Environment(\.agentChatQuickPhrases) private var sharedPhrases
     @Environment(\.agentChatVoiceCorrection) private var correction
     @State private var voice: VoiceInputController
-    @State private var recordingScope: AgentChatInputScope?
+    @State private var recordingScope: VoiceScope?
+    @State private var recordingBaseText = ""
     @State private var pickerScope: AgentChatInputScope?
     @State private var pickingPhotos = false
     @State private var importing = false
@@ -79,6 +81,24 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     @State private var task: Task<Void, Never>?
     @State private var busy = false
     @State private var operationID: UUID?
+
+    private struct VoiceScope: Sendable {
+        let instance: AgentWorkflowInstance?
+        let draftID: String
+
+        func matches(_ current: AgentWorkflowInstance?, draftID: String) -> Bool {
+            guard self.draftID == draftID else { return false }
+            switch (instance, current) {
+            case let (.some(captured), .some(active)):
+                return captured.matchesBinding(active) && captured.workingDirectory == active.workingDirectory
+            case (.none, .none):
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     #if os(iOS)
         private struct QuickActionPresentation: Identifiable {
             let id = UUID()
@@ -109,12 +129,14 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in },
         voice: VoiceInputController? = nil,
         isEditing: Bool = false,
+        isComposing: Bool = false,
         @ViewBuilder editor: () -> Editor,
         @ViewBuilder model: () -> Model,
         @ViewBuilder refresh: () -> Refresh,
         @ViewBuilder navigation: () -> Navigation
     ) {
         self.isEditing = isEditing
+        self.isComposing = isComposing
         self.editor = editor()
         self.model = model()
         self.refresh = refresh()
@@ -138,7 +160,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         self._voice = State(initialValue: voice ?? VoiceInputController())
     }
 
-    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, imagePaste: Binding<AgentChatImagePaste?> = .constant(nil), uploading: Binding<Bool> = .constant(false), receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in }, voice: VoiceInputController? = nil, isEditing: Bool = false, @ViewBuilder editor: () -> Editor, @ViewBuilder model: () -> Model, @ViewBuilder refresh: () -> Refresh, @ViewBuilder navigation: () -> Navigation) {
+    init(text: Binding<String>, endpoint: AgentChatEndpoint, instance: AgentWorkflowInstance?, draftID: String, isVisible: Bool, enabled: Bool, openTerminal: @escaping () -> Void, report: @escaping (String) -> Void, imagePaste: Binding<AgentChatImagePaste?> = .constant(nil), uploading: Binding<Bool> = .constant(false), receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in }, voice: VoiceInputController? = nil, isEditing: Bool = false, isComposing: Bool = false, @ViewBuilder editor: () -> Editor, @ViewBuilder model: () -> Model, @ViewBuilder refresh: () -> Refresh, @ViewBuilder navigation: () -> Navigation) {
         self.init(
             text: text,
             title: endpoint.title,
@@ -166,6 +188,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
             receiveAttachments: receiveAttachments,
             voice: voice,
             isEditing: isEditing,
+            isComposing: isComposing,
             editor: editor,
             model: model,
             refresh: refresh,
@@ -175,49 +198,54 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
 
     var body: some View {
         VStack(spacing: 6) {
-            HStack(alignment: .bottom, spacing: 0) {
-                if !isEditing {
-                    attachments
-                }
-                editor
-                if !isEditing {
-                    microphone
-                }
+            if voice.isFeedbackVisible {
+                VoiceInputPreview(voice: voice, cancel: cancelVoice)
             }
-            GeometryReader { geometry in
-                let navigationWidth = showsNavigation ? navigationSize * 2 : 0
-                let remaining = max(0, geometry.size.width - navigationWidth - (isEditing ? toolSize * 2 : 0))
-                let actionWidth = (showsCommands ? toolSize : 0) + toolSize + navigationSize
-                let modelWidth = max(32, remaining - actionWidth)
-                HStack(spacing: 0) {
-                    if isEditing {
+            VStack(spacing: 6) {
+                HStack(alignment: .bottom, spacing: 0) {
+                    if !isEditing {
                         attachments
                     }
-                    model.frame(width: modelWidth, alignment: .leading)
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 0) {
-                            if showsCommands {
-                                commands
-                            }
-                            quickPhrases
-                            refresh
-                        }
-                    }
-                    .scrollDisabled(remaining >= modelWidth + actionWidth)
-                    .scrollIndicators(.hidden)
-                    .frame(width: max(0, remaining - modelWidth))
-                    if showsNavigation {
-                        navigation
-                    }
-                    if isEditing {
+                    editor
+                    if !isEditing {
                         microphone
                     }
                 }
+                GeometryReader { geometry in
+                    let navigationWidth = showsNavigation ? navigationSize * 2 : 0
+                    let remaining = max(0, geometry.size.width - navigationWidth - (isEditing ? toolSize * 2 : 0))
+                    let actionWidth = (showsCommands ? toolSize : 0) + toolSize + navigationSize
+                    let modelWidth = max(32, remaining - actionWidth)
+                    HStack(spacing: 0) {
+                        if isEditing {
+                            attachments
+                        }
+                        model.frame(width: modelWidth, alignment: .leading)
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 0) {
+                                if showsCommands {
+                                    commands
+                                }
+                                quickPhrases
+                                refresh
+                            }
+                        }
+                        .scrollDisabled(remaining >= modelWidth + actionWidth)
+                        .scrollIndicators(.hidden)
+                        .frame(width: max(0, remaining - modelWidth))
+                        if showsNavigation {
+                            navigation
+                        }
+                        if isEditing {
+                            microphone
+                        }
+                    }
+                }
+                .frame(height: 44)
             }
-            .frame(height: 44)
+            .labelStyle(.iconOnly).buttonStyle(.plain)
+            .controlSize(.small)
         }
-        .labelStyle(.iconOnly).buttonStyle(.plain)
-        .controlSize(.small)
         .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: 8, matching: .images)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .image], allowsMultipleSelection: true) { result in
             guard pickerScope?.matches(instance, draftID: draftID) == true, isVisible else { return }
@@ -232,10 +260,16 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         }
         .onChange(of: photos) { attachPhotos() }
         .onChange(of: imagePaste?.id) { pasteImages() }
-        .onChange(of: voice.completedTranscript) {
-            guard let result = voice.completedTranscript, recordingScope?.matches(instance, draftID: draftID) == true, isVisible else { return }
-            append(result)
-            recordingScope = nil
+        .onChange(of: voice.completedTranscript) { deliverVoiceTranscript() }
+        .onChange(of: isComposing) {
+            if isComposing, voice.phase != .idle {
+                cancelVoice()
+            }
+        }
+        .onChange(of: text) {
+            if voice.phase != .idle, text != recordingBaseText {
+                cancelVoice()
+            }
         }
         .onChange(of: draftID) { cancel() }
         .onChange(of: instance) { previous, current in
@@ -249,6 +283,11 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
                 cancel()
             }
         }
+        .onChange(of: enabled) {
+            if !enabled {
+                cancelVoice()
+            }
+        }
         .onChange(of: scenePhase) {
             if scenePhase != .active {
                 cancel()
@@ -256,31 +295,26 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         }
         .onDisappear { cancel() }
         .modifier(VoiceInputErrorAlert(voice: voice))
-        .overlay(alignment: .bottomLeading) {
-            if voice.isFeedbackVisible {
-                VoiceInputPreview(voice: voice, cancel: { voice.cancel() }).offset(y: -44)
-            }
-        }
         #if os(iOS)
-        .sheet(item: $quickAction) { selection in
-            AgentChatQuickActionList(
-                kind: selection.kind, pluginID: pluginID ?? instance?.pluginID ?? "",
-                phrases: phrases, loadError: sharedPhrases?.loadError,
-                isEnabled: isVisible && enabled && !busy,
-                chooseCommand: { command in
-                    guard selection.scope.matches(instance, draftID: draftID), isVisible, enabled, !busy else { return }
-                    quickAction = nil
-                    insertCommand(command)
-                },
-                choosePhrase: { phrase in
-                    guard selection.scope.matches(instance, draftID: draftID), isVisible, enabled, !busy else { return }
-                    quickAction = nil
-                    append(phrase.text)
-                },
-                close: { quickAction = nil }
-            )
-            .id(selection.id)
-        }
+            .sheet(item: $quickAction) { selection in
+                AgentChatQuickActionList(
+                    kind: selection.kind, pluginID: pluginID ?? instance?.pluginID ?? "",
+                    phrases: phrases, loadError: sharedPhrases?.loadError,
+                    isEnabled: isVisible && enabled && !busy,
+                    chooseCommand: { command in
+                        guard selection.scope.matches(instance, draftID: draftID), isVisible, enabled, !busy else { return }
+                        quickAction = nil
+                        insertCommand(command)
+                    },
+                    choosePhrase: { phrase in
+                        guard selection.scope.matches(instance, draftID: draftID), isVisible, enabled, !busy else { return }
+                        quickAction = nil
+                        append(phrase.text)
+                    },
+                    close: { quickAction = nil }
+                )
+                .id(selection.id)
+            }
         #endif
     }
 
@@ -303,19 +337,47 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
 
     private var microphone: some View {
         Button {
-            if voice.phase == .idle {
-                guard let instance else { return }
+            let starting = voice.phase == .idle
+            if starting {
+                guard isVisible, enabled, !isComposing, scenePhase == .active else { return }
+                recordingBaseText = text
                 recordingScope = .init(instance: instance, draftID: draftID)
+            } else if voice.phase.tapAction == .cancelPreparation {
+                recordingScope = nil
             }
-            voice.toggleRecording(context: .init(paneMetadata: [title], inputDraft: text), correctionSelection: correction?.selection) {
-                isVisible && enabled && recordingScope?.matches(instance, draftID: draftID) == true
+            voice.toggleRecording(
+                context: starting ? .init(paneMetadata: [title], inputDraft: recordingBaseText) : nil,
+                correctionSelection: starting ? correction?.selection : nil
+            ) {
+                isVisible && enabled && !isComposing && scenePhase == .active
+                    && text == recordingBaseText
+                    && recordingScope?.matches(instance, draftID: draftID) == true
+            }
+            if starting, voice.phase == .idle {
+                recordingScope = nil
             }
         } label: {
-            Label(voice.isRecording ? "Finish Voice Input" : "Voice Input", symbol: .mic)
-                .foregroundStyle(voice.isRecording ? Color.red : .primary)
+            Group {
+                if voice.phase == .requestingPermission || voice.phase == .finalizing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    (voice.isRecording ? Symbols.micFill : Symbols.mic).image
+                        .foregroundStyle(voice.isRecording ? Color.red : .primary)
+                        .frame(width: voiceHighlightSize, height: voiceHighlightSize)
+                        .background(
+                            Circle()
+                                .fill(voice.isRecording ? Color.red.opacity(0.12) : Color.clear)
+                        )
+                }
+            }
+            .frame(width: toolSize, height: toolSize)
+            .contentShape(Rectangle())
         }
-        .frame(width: toolSize, height: toolSize)
-        .disabled(!enabled && voice.phase == .idle)
+        .disabled(((!enabled || isComposing) && voice.phase == .idle) || voice.phase.tapAction == .none)
+        .accessibilityLabel(voice.isRecording ? "Finish Voice Input" : "Voice Input")
+        .accessibilityValue(voice.phase.accessibilityValue)
+        .accessibilityHint(voice.phase.accessibilityHint)
+        .sensoryFeedback(.impact(weight: .light), trigger: voice.isRecording)
         .accessibilityIdentifier("agent-chat-voice")
     }
 
@@ -383,6 +445,14 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         #endif
     }
 
+    private var voiceHighlightSize: CGFloat {
+        #if os(iOS)
+            30
+        #else
+            20
+        #endif
+    }
+
     private var phrases: [QuickPhrase] {
         sharedPhrases?.phrases ?? []
     }
@@ -398,6 +468,25 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         }
     #endif
 
+    private func deliverVoiceTranscript() {
+        guard let result = voice.takeCompletedTranscript() else { return }
+        let scope = recordingScope
+        let baseText = recordingBaseText
+        recordingScope = nil
+        let trimmed = VoiceInputTextComposer.terminalTranscript(result)
+        let matchesScope = scope?.matches(instance, draftID: draftID) == true
+        let valid = !trimmed.isEmpty && !isComposing && text == baseText && matchesScope && isVisible && enabled && scenePhase == .active
+        if valid {
+            text = VoiceInputTextComposer.appending(trimmed, to: baseText)
+        }
+        voice.recordDelivery(enqueued: valid)
+    }
+
+    private func cancelVoice() {
+        recordingScope = nil
+        voice.cancel()
+    }
+
     private func cancel() {
         #if os(iOS)
             quickAction = nil
@@ -412,8 +501,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         pickingPhotos = false
         pickerScope = nil
         photos = []
-        recordingScope = nil
-        voice.cancel()
+        cancelVoice()
     }
 
     private func presentPicker(forPhotos: Bool) {
