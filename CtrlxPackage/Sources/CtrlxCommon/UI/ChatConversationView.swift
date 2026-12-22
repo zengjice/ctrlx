@@ -69,6 +69,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     @State private var imagePaste: AgentChatImagePaste?
     @State private var uploading = false
     @State private var composerFocused = false
+    @State private var composerComposing = false
     @State private var navigationTask: Task<Void, Never>?
     @State private var latestRequestID: UUID?
     @State private var handledLatestJumpID: UUID?
@@ -442,7 +443,9 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             }
         }
         .onChange(of: automaticTextRead, initial: true) { _, read in synchronizeTextReads(read) }
+        .onChange(of: editorIdentity) { composerComposing = false }
         .onDisappear {
+            composerComposing = false
             textReader.reset()
             pageRequestVersion = nil
             clearLoadedPagination()
@@ -785,6 +788,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                     drafts.setAttachments(saved.attachments + attachments, host: adapter.draftScopeHost, conversation: captured.draftID)
                 },
                 isEditing: composerFocused,
+                isComposing: composerComposing,
                 editor: { composerEditor },
                 model: { modelButton },
                 refresh: { refreshButton },
@@ -798,23 +802,38 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         onActivate()
     }
 
+    private var editorIdentity: String {
+        #if os(macOS)
+            adapter.isRoleSession ? adapter.id + ":" + scope : adapter.id
+        #else
+            adapter.id + ":" + scope
+        #endif
+    }
+
     private var composerEditor: some View {
-        HStack(alignment: .bottom, spacing: 0) {
+        let currentScope = scope
+        let currentEditorIdentity = editorIdentity
+        return HStack(alignment: .bottom, spacing: 0) {
             Group {
                 #if os(macOS)
                     ChatTextComposer(
                         text: text,
                         autoFocus: autoFocus,
                         focusID: isVisible && isActive && focusEnabled ? adapter.id : nil,
-                        undoID: adapter.id + ":" + scope,
+                        undoID: adapter.id + ":" + currentScope,
                         onFocus: focusComposer,
                         onBlur: { composerFocused = false },
+                        onCompositionChange: { composing in
+                            if editorIdentity == currentEditorIdentity {
+                                composerComposing = composing
+                            }
+                        },
                         send: send,
                         dismiss: onDismiss,
                         accessibilityID: adapter.draftAccessibilityID
                     )
                     .onImagePaste(receive: pasteImages, error: { issue = $0 })
-                    .id(adapter.isRoleSession ? adapter.id + ":" + scope : adapter.id)
+                    .id(currentEditorIdentity)
                     .overlay(alignment: .topLeading) {
                         if adapter.isRoleSession, draft.text.isEmpty {
                             Text("Message \(displayTitle)…")
@@ -832,11 +851,16 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                         accessibilityID: adapter.draftAccessibilityID,
                         onFocus: focusComposer,
                         onBlur: { composerFocused = false },
+                        onCompositionChange: { composing in
+                            if editorIdentity == currentEditorIdentity {
+                                composerComposing = composing
+                            }
+                        },
                         isVisible: isVisible,
                         includesImageMarkers: false,
                         verticalInset: 4
                     )
-                    .id(adapter.id + ":" + scope)
+                    .id(currentEditorIdentity)
                 #endif
             }
             .padding(.vertical, 9)

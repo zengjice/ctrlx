@@ -2290,7 +2290,551 @@
                     try await wait("cancelled analyzer released") { recorder.cancelled }
                 }
                 #expect(text == (replace ? "Kept draft" : "Kept draft Fixture transcript"))
+                #expect(voice.completedTranscript == nil)
                 #expect(fixture.sends == 0)
+            }
+        }
+
+        @MainActor @Observable
+        final class VoiceDraftBox {
+            var text = ""
+            var isComposing = false
+        }
+
+        @Test(arguments: [false, true], [false, true])
+        func voicePreviewNeverCoversComposerControlsAndAllowsFinishAndSend(editing: Bool, debugMode: Bool) async throws {
+            guard #available(macOS 26.0, *) else { return }
+            let fixture = Fixture(plugin: "codex")
+            if debugMode {
+                fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
+            }
+            let recorder = VoiceRecorder()
+            let draftBox = VoiceDraftBox()
+            var sent: [String] = []
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            } operation: {
+                let voice = VoiceInputController(
+                    ownership: .init(),
+                    makeSession: { _, _ in recorder },
+                    correct: { result, _, _, _, _ in .init(text: result.bestAvailableTranscript, outcome: .accepted) }
+                )
+                @MainActor
+                struct Harness: View {
+                    @Bindable var draftBox: VoiceDraftBox
+                    let instance: AgentWorkflowInstance
+                    let voice: VoiceInputController
+                    let editing: Bool
+                    let onSend: (String) -> Void
+
+                    var body: some View {
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            AgentChatInputTools(
+                                text: $draftBox.text,
+                                title: "Orbie",
+                                instance: instance,
+                                draftID: "orbie-voice",
+                                isVisible: true,
+                                enabled: true,
+                                openTerminal: { },
+                                report: { Issue.record("\($0)") },
+                                voice: voice,
+                                isEditing: editing,
+                                editor: {
+                                    HStack(alignment: .bottom, spacing: 0) {
+                                        ChatTextComposer(
+                                            text: $draftBox.text,
+                                            autoFocus: false,
+                                            focusID: "orbie-voice",
+                                            send: { onSend(draftBox.text) },
+                                            dismiss: { },
+                                            accessibilityID: "orbie-composer"
+                                        )
+                                        .padding(.vertical, 9)
+                                        .frame(minHeight: OrbieSendButton.minimumHitSize)
+                                        OrbieSendButton(
+                                            enabled: !draftBox.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                            compact: true
+                                        ) {
+                                            onSend(draftBox.text)
+                                        }
+                                        .accessibilityIdentifier("orbie-send")
+                                    }
+                                },
+                                model: {
+                                    Button("GPT-6.1-Sol · Xhigh") { }
+                                        .accessibilityIdentifier("agent-chat-model")
+                                },
+                                refresh: { EmptyView() },
+                                navigation: { EmptyView() }
+                            )
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                        }
+                        .environment(\.agentChatEnabled, true)
+                        .environment(\.scenePhase, .active)
+                    }
+                }
+                let host = NSHostingView(rootView: Harness(draftBox: draftBox, instance: fixture.instance, voice: voice, editing: editing) { sent.append($0) })
+                let window = mount(host)
+                window.setContentSize(.init(width: 390, height: 480))
+                defer {
+                    voice.cancel()
+                    recorder.result?.resume(returning: .init(primaryTranscript: ""))
+                    recorder.result = nil
+                    window.contentView = nil
+                    window.close()
+                }
+                @MainActor
+                func accessibilityFrame(of control: NSObject) throws -> CGRect {
+                    let selector = NSSelectorFromString("accessibilityFrame")
+                    guard control.responds(to: selector), let implementation = control.method(for: selector) else {
+                        throw AgentWorkflowError("Missing accessibilityFrame on \(control)")
+                    }
+                    return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(control, selector)
+                }
+                @MainActor
+                func frame(_ id: String) throws -> CGRect {
+                    try accessibilityFrame(of: #require(self.accessible(id, in: host)))
+                }
+                @MainActor
+                func allAccessible(_ text: String, in object: NSObject, attribute: String = "accessibilityIdentifier") -> [NSObject] {
+                    var matches: [NSObject] = []
+                    let selector = NSSelectorFromString(attribute)
+                    if object.responds(to: selector), object.perform(selector)?.takeUnretainedValue() as? String == text {
+                        matches.append(object)
+                    }
+                    let children = NSSelectorFromString("accessibilityChildren")
+                    if object.responds(to: children) {
+                        for child in object.perform(children)?.takeUnretainedValue() as? [NSObject] ?? [] {
+                            matches.append(contentsOf: allAccessible(text, in: child, attribute: attribute))
+                        }
+                    }
+                    for child in (object as? NSView)?.subviews ?? [] {
+                        matches.append(contentsOf: allAccessible(text, in: child, attribute: attribute))
+                    }
+                    return matches
+                }
+                try await wait("composer mounted") {
+                    self.accessible("agent-chat-voice", in: host) != nil
+                        && self.accessible("orbie-send", in: host) != nil
+                        && self.editor(in: host) != nil
+                }
+                let editor = try #require(editor(in: host))
+                if editing {
+                    #expect(window.makeFirstResponder(editor))
+                }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("voice recording") { voice.phase == .recording }
+                try await wait("voice preview visible") {
+                    !allAccessible("voice-input-preview", in: host).isEmpty
+                        && self.accessible("Cancel Voice Input", in: host, attribute: "accessibilityLabel") != nil
+                }
+                let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
+                let previewFrames = try allAccessible("voice-input-preview", in: host).map(accessibilityFrame(of:)).filter { $0.width > 0 && $0.height > 0 }
+                let previewUnion = try #require(previewFrames.reduce(nil) { $0?.union($1) ?? $1 })
+                let cancelFrame = try accessibilityFrame(of: #require(accessible("Cancel Voice Input", in: host, attribute: "accessibilityLabel")))
+                let voiceFrame = try frame("agent-chat-voice")
+                let sendFrame = try frame("orbie-send")
+                let editorFrame = window.convertToScreen(editor.convert(editor.bounds, to: nil))
+                let modelFrame = try frame("agent-chat-model")
+                #expect(previewUnion.width >= 100 && previewUnion.height >= 20)
+                #expect(cancelFrame.minX >= bounds.minX - 1 && cancelFrame.maxX <= bounds.maxX + 1)
+                #expect(cancelFrame.minY >= bounds.minY - 1 && cancelFrame.maxY <= bounds.maxY + 1)
+                for control in [voiceFrame, sendFrame, editorFrame, modelFrame] {
+                    #expect(!previewUnion.intersects(control))
+                    #expect(!cancelFrame.intersects(control))
+                    #expect(previewUnion.minY >= control.maxY - 1)
+                }
+                if editing {
+                    #expect(self.editor(in: host) === editor && window.firstResponder === editor)
+                }
+
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("finalizing voice") { recorder.result != nil && voice.phase == .finalizing }
+                recorder.result?.resume(returning: .init(primaryTranscript: "深圳接下来五天的天气怎么样？"))
+                recorder.result = nil
+                try await wait("transcript inserted") { voice.phase == .idle && draftBox.text == "深圳接下来五天的天气怎么样？" && editor.string == "深圳接下来五天的天气怎么样？" }
+                #expect(voice.completedTranscript == nil)
+                if debugMode {
+                    try await wait("debug notice visible above composer") {
+                        voice.correctionNotice != nil && self.accessible("Dismiss Voice Notice", in: host, attribute: "accessibilityLabel") != nil
+                    }
+                    let noticeCancel = try accessibilityFrame(of: #require(accessible("Dismiss Voice Notice", in: host, attribute: "accessibilityLabel")))
+                    let updatedSend = try frame("orbie-send")
+                    #expect(!noticeCancel.intersects(updatedSend) && noticeCancel.minY >= updatedSend.maxY - 1)
+                } else {
+                    try await wait("preview hidden after delivery") {
+                        allAccessible("voice-input-preview", in: host).isEmpty
+                    }
+                }
+                try press(#require(accessible("orbie-send", in: host)))
+                try await wait("voice draft sent") { sent == ["深圳接下来五天的天气怎么样？"] }
+            }
+        }
+
+        @Test
+        func voiceInputHandlesDormantOrbiterEmptyTranscriptAndDisableCancellation() async throws {
+            guard #available(macOS 26.0, *) else { return }
+            let fixture = Fixture(plugin: "codex")
+            fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
+            let firstRecorder = VoiceRecorder()
+            let secondRecorder = VoiceRecorder()
+            let thirdRecorder = VoiceRecorder()
+            var recorders = [firstRecorder, secondRecorder, thirdRecorder]
+            var text = ""
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            } operation: {
+                let voice = VoiceInputController(
+                    ownership: .init(),
+                    makeSession: { _, _ in recorders.removeFirst() },
+                    correct: { result, _, _, _, _ in .init(text: result.bestAvailableTranscript, outcome: .accepted) }
+                )
+                @MainActor
+                func root(instance: AgentWorkflowInstance?, enabled: Bool) -> some View {
+                    AgentChatInputTools(
+                        text: .init(get: { text }, set: { text = $0 }),
+                        title: "Dormant Orbiter",
+                        instance: instance,
+                        draftID: "orbiter-dormant",
+                        isVisible: true,
+                        enabled: enabled,
+                        openTerminal: { },
+                        report: { Issue.record("\($0)") },
+                        voice: voice,
+                        editor: { EmptyView() },
+                        model: { EmptyView() },
+                        refresh: { EmptyView() },
+                        navigation: { EmptyView() }
+                    )
+                    .environment(\.agentChatEnabled, true)
+                    .environment(\.scenePhase, .active)
+                }
+                let host = NSHostingView(rootView: root(instance: nil, enabled: true))
+                let window = mount(host)
+                defer {
+                    voice.cancel()
+                    for recorder in [firstRecorder, secondRecorder, thirdRecorder] {
+                        recorder.result?.resume(returning: .init(primaryTranscript: ""))
+                        recorder.result = nil
+                    }
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait("voice button mounted") { self.accessible("agent-chat-voice", in: host) != nil }
+
+                // 1. Dormant Orbiter with nil instance can dictate into its draft.
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("dormant voice recording") { voice.phase == .recording }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("dormant voice finalizing") { firstRecorder.result != nil }
+                firstRecorder.result?.resume(returning: .init(primaryTranscript: "启动新任务"))
+                firstRecorder.result = nil
+                try await wait("dormant voice inserted") { voice.phase == .idle && text == "启动新任务" }
+                #expect(voice.completedTranscript == nil)
+
+                // 2. Empty transcript does not append a stray trailing space or show a success notice.
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("empty pass recording") { voice.phase == .recording }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("empty pass finalizing") { secondRecorder.result != nil }
+                secondRecorder.result?.resume(returning: .init(primaryTranscript: "   "))
+                secondRecorder.result = nil
+                try await wait("empty pass finished") { voice.phase == .idle }
+                try await Task.sleep(for: .milliseconds(90))
+                #expect(text == "启动新任务")
+                #expect(voice.completedTranscript == nil && voice.correctionNotice == nil)
+
+                // 3. Cancel button dismisses preview, cancels recording, and allows a fresh pass.
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("third pass recording") {
+                    voice.phase == .recording && self.accessible("Cancel Voice Input", in: host, attribute: "accessibilityLabel") != nil
+                }
+                try press(#require(accessible("Cancel Voice Input", in: host, attribute: "accessibilityLabel")))
+                try await wait("cancel button stops recording") { voice.phase == .idle && thirdRecorder.cancelled }
+                #expect(text == "启动新任务")
+
+                // 4. Disabling composer input (for example on send or disconnect) cancels active recording.
+                let fourthRecorder = VoiceRecorder()
+                recorders.append(fourthRecorder)
+                defer {
+                    fourthRecorder.result?.resume(returning: .init(primaryTranscript: ""))
+                    fourthRecorder.result = nil
+                }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("fourth pass recording") { voice.phase == .recording }
+                host.rootView = root(instance: nil, enabled: false)
+                try await wait("disable cancels voice") { voice.phase == .idle && fourthRecorder.cancelled }
+                #expect(text == "启动新任务")
+            }
+        }
+
+        @Test(arguments: [false, true], [false, true])
+        func voiceCancelsAndNeverDivergesDraftDuringIMEComposition(dormant: Bool, sendBeforeCommit: Bool) async throws {
+            guard #available(macOS 26.0, *) else { return }
+            let fixture = Fixture(plugin: "codex")
+            fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
+            let drafts = ChatDrafts(preferences: fixture.preferences, namespace: "test.voice.ime.")
+            let draftHost = "host-ime"
+            let draftConversation = dormant ? "orbiter-dormant" : "main"
+            drafts.setText("原草稿", host: draftHost, conversation: draftConversation)
+            let firstRecorder = VoiceRecorder()
+            let secondRecorder = VoiceRecorder()
+            var recorders = [firstRecorder, secondRecorder]
+            let box = VoiceDraftBox()
+            var sent: [String] = []
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            } operation: {
+                let voice = VoiceInputController(
+                    ownership: .init(),
+                    makeSession: { _, _ in recorders.removeFirst() },
+                    correct: { result, _, _, _, _ in .init(text: result.bestAvailableTranscript, outcome: .accepted) }
+                )
+                @MainActor
+                struct Harness: View {
+                    let drafts: ChatDrafts
+                    let host: String
+                    let conversation: String
+                    let instance: AgentWorkflowInstance?
+                    let voice: VoiceInputController
+                    @Bindable var box: VoiceDraftBox
+                    let onSend: (String) -> Void
+
+                    private var textBinding: Binding<String> {
+                        .init(
+                            get: { drafts.draft(host: host, conversation: conversation).text },
+                            set: { drafts.setText($0, host: host, conversation: conversation) }
+                        )
+                    }
+
+                    var body: some View {
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            AgentChatInputTools(
+                                text: textBinding,
+                                title: "Orbie",
+                                instance: instance,
+                                draftID: conversation,
+                                isVisible: true,
+                                enabled: true,
+                                openTerminal: { },
+                                report: { Issue.record("\($0)") },
+                                voice: voice,
+                                isEditing: true,
+                                isComposing: box.isComposing,
+                                editor: {
+                                    HStack(alignment: .bottom, spacing: 0) {
+                                        ChatTextComposer(
+                                            text: textBinding,
+                                            autoFocus: false,
+                                            focusID: conversation,
+                                            onCompositionChange: { box.isComposing = $0 },
+                                            send: { onSend(drafts.draft(host: host, conversation: conversation).text) },
+                                            dismiss: { },
+                                            accessibilityID: "orbie-composer"
+                                        )
+                                        .padding(.vertical, 9)
+                                        .frame(minHeight: OrbieSendButton.minimumHitSize)
+                                        OrbieSendButton(
+                                            enabled: !drafts.draft(host: host, conversation: conversation).text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                            compact: true
+                                        ) {
+                                            onSend(drafts.draft(host: host, conversation: conversation).text)
+                                        }
+                                        .accessibilityIdentifier("orbie-send")
+                                    }
+                                },
+                                model: { EmptyView() },
+                                refresh: { EmptyView() },
+                                navigation: { EmptyView() }
+                            )
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                        }
+                        .environment(\.agentChatEnabled, true)
+                        .environment(\.scenePhase, .active)
+                    }
+                }
+                let host = NSHostingView(rootView: Harness(
+                    drafts: drafts, host: draftHost, conversation: draftConversation,
+                    instance: dormant ? nil : fixture.instance, voice: voice, box: box
+                ) { sent.append($0) })
+                let window = mount(host)
+                window.setContentSize(.init(width: 390, height: 480))
+                defer {
+                    voice.cancel()
+                    for recorder in [firstRecorder, secondRecorder] {
+                        recorder.result?.resume(returning: .init(primaryTranscript: ""))
+                        recorder.result = nil
+                    }
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait("ime composer mounted") {
+                    self.accessible("agent-chat-voice", in: host) != nil
+                        && self.editor(in: host)?.string == "原草稿"
+                }
+                let editor = try #require(editor(in: host))
+                #expect(window.makeFirstResponder(editor))
+
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("ime first recording") { voice.phase == .recording }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("ime first finalizing") { firstRecorder.result != nil && voice.phase == .finalizing }
+
+                // Start Chinese Pinyin IME composition while finalization is pending.
+                editor.setSelectedRange(.init(location: editor.string.utf16.count, length: 0))
+                editor.setMarkedText("zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init(location: NSNotFound, length: 0))
+                #expect(editor.hasMarkedText() && box.isComposing)
+                try await wait("ime cancels finalizing") { voice.phase == .idle }
+                firstRecorder.result?.resume(returning: .init(primaryTranscript: "听写结果"))
+                firstRecorder.result = nil
+                try await wait("ime cancelled analyzer released") { firstRecorder.cancelled }
+                try await Task.sleep(for: .milliseconds(90))
+
+                // Draft never receives hidden dictation, and debug mode never reports false insertion.
+                #expect(!drafts.draft(host: draftHost, conversation: draftConversation).text.contains("听写结果"))
+                #expect(voice.correctionNotice == nil && voice.completedTranscript == nil)
+
+                if sendBeforeCommit {
+                    try press(#require(accessible("orbie-send", in: host)))
+                    try await wait("send while composing read current draft") { sent.count == 1 }
+                    #expect(!sent[0].contains("听写结果"))
+                }
+
+                // Commit candidate and verify editor and draft stay consistent.
+                editor.insertText("中", replacementRange: editor.markedRange())
+                #expect(!editor.hasMarkedText() && !box.isComposing)
+                try await wait("committed candidate synced") {
+                    editor.string == "原草稿中"
+                        && drafts.draft(host: draftHost, conversation: draftConversation).text == "原草稿中"
+                        && (self.accessible("agent-chat-voice", in: host)?.value(forKey: "accessibilityEnabled") as? Bool) == true
+                }
+
+                // After IME finishes, a fresh dictation appends cleanly and reports delivery.
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("post-ime recording") { voice.phase == .recording }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("post-ime finalizing") { secondRecorder.result != nil && voice.phase == .finalizing }
+                secondRecorder.result?.resume(returning: .init(primaryTranscript: "听写结果"))
+                secondRecorder.result = nil
+                try await wait("post-ime inserted") {
+                    voice.phase == .idle
+                        && editor.string == "原草稿中 听写结果"
+                        && drafts.draft(host: draftHost, conversation: draftConversation).text == "原草稿中 听写结果"
+                        && voice.correctionNotice != nil
+                }
+                try press(#require(accessible("orbie-send", in: host)))
+                try await wait("post-ime sent") { sent.last == "原草稿中 听写结果" }
+            }
+        }
+
+        @Test
+        func voiceRejectsSameTickIMELateResultAndCancelsOnManualEdit() async throws {
+            guard #available(macOS 26.0, *) else { return }
+            let fixture = Fixture(plugin: "codex")
+            fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
+            let firstRecorder = VoiceRecorder()
+            let secondRecorder = VoiceRecorder()
+            var recorders = [firstRecorder, secondRecorder]
+            let box = VoiceDraftBox()
+            box.text = "原草稿"
+            try await withDependencies {
+                $0[PreferencesService.self] = fixture.preferences
+                $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            } operation: {
+                let voice = VoiceInputController(
+                    ownership: .init(),
+                    makeSession: { _, _ in recorders.removeFirst() },
+                    correct: { result, _, _, _, _ in .init(text: result.bestAvailableTranscript, outcome: .accepted) }
+                )
+                @MainActor
+                struct Harness: View {
+                    let instance: AgentWorkflowInstance
+                    let voice: VoiceInputController
+                    @Bindable var box: VoiceDraftBox
+
+                    var body: some View {
+                        AgentChatInputTools(
+                            text: $box.text,
+                            title: "Orbie",
+                            instance: instance,
+                            draftID: "ime-race",
+                            isVisible: true,
+                            enabled: true,
+                            openTerminal: { },
+                            report: { Issue.record("\($0)") },
+                            voice: voice,
+                            isEditing: true,
+                            isComposing: box.isComposing,
+                            editor: {
+                                ChatTextComposer(
+                                    text: $box.text,
+                                    autoFocus: false,
+                                    focusID: "ime-race",
+                                    onCompositionChange: { box.isComposing = $0 },
+                                    send: { },
+                                    dismiss: { },
+                                    accessibilityID: "orbie-composer"
+                                )
+                            },
+                            model: { EmptyView() },
+                            refresh: { EmptyView() },
+                            navigation: { EmptyView() }
+                        )
+                        .environment(\.agentChatEnabled, true)
+                        .environment(\.scenePhase, .active)
+                    }
+                }
+                let host = NSHostingView(rootView: Harness(instance: fixture.instance, voice: voice, box: box))
+                let window = mount(host)
+                defer {
+                    voice.cancel()
+                    for recorder in [firstRecorder, secondRecorder] {
+                        recorder.result?.resume(returning: .init(primaryTranscript: ""))
+                        recorder.result = nil
+                    }
+                    window.contentView = nil
+                    window.close()
+                }
+                try await wait("race editor mounted") {
+                    self.accessible("agent-chat-voice", in: host) != nil && self.editor(in: host)?.string == "原草稿"
+                }
+                let editor = try #require(editor(in: host))
+                #expect(window.makeFirstResponder(editor))
+
+                // 1. Same-tick IME start + transcript resume must never inject dictation.
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("race first recording") { voice.phase == .recording }
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("race first finalizing") { firstRecorder.result != nil }
+                editor.setSelectedRange(.init(location: editor.string.utf16.count, length: 0))
+                editor.setMarkedText("zhong", selectedRange: .init(location: 5, length: 0), replacementRange: .init(location: NSNotFound, length: 0))
+                firstRecorder.result?.resume(returning: .init(primaryTranscript: "听写结果"))
+                firstRecorder.result = nil
+                try await wait("race settled") { voice.phase == .idle }
+                try await Task.sleep(for: .milliseconds(90))
+                #expect(!box.text.contains("听写结果"))
+                #expect(voice.correctionNotice == nil && voice.completedTranscript == nil)
+                editor.insertText("中", replacementRange: editor.markedRange())
+                try await wait("race candidate committed") {
+                    box.text == "原草稿中"
+                        && !box.isComposing
+                        && (self.accessible("agent-chat-voice", in: host)?.value(forKey: "accessibilityEnabled") as? Bool) == true
+                }
+
+                // 2. Manual non-IME edit during recording cancels dictation and keeps the edit.
+                try press(#require(accessible("agent-chat-voice", in: host)))
+                try await wait("manual edit recording") { voice.phase == .recording }
+                editor.insertText(" 手动", replacementRange: .init(location: editor.string.utf16.count, length: 0))
+                try await wait("manual edit cancels recording") { voice.phase == .idle && secondRecorder.cancelled }
+                #expect(box.text == "原草稿中 手动" && editor.string == "原草稿中 手动")
             }
         }
 
