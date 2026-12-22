@@ -7,6 +7,19 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.50 — Agent session controls and Workflow verification
+
+- Rename Agent sessions and switch models through verified native controls
+  where supported. Local and remote controls check the intended conversation
+  before each change.
+- Reduce terminal input and tab-switch latency. Save Room notes in the
+  background and streamline Antigravity status polling.
+- Improve built-in Workflow templates, waiting-step reminders, and artifact
+  verification before approval. Orbie reports retain the comparison baseline
+  and prioritize the final verdict.
+- Run an Orbiter on demand, inspect or clear its saved baseline, and see
+  disabled Orbiters in the conversation picker.
+
 ## 3.1.49 — Orbiter bots and chat reading position
 
 - Save recurring responsibilities as Orbiters after confirmation. Schedule
