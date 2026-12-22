@@ -5,6 +5,23 @@ import Foundation
 import os
 
 extension AppCoordinator {
+    /// CLI `window.set_name` entry point: tab-only rename that shares Stage A
+    /// revision tracking and persisted role-recovery cancellation without any
+    /// Stage B native session write.
+    func renameCLIWindow(_ windowID: String, name: String) async throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw APIError.invalidParams("name cannot be empty")
+        }
+        let target = try await tmuxService.captureWorkspacePane(target: windowID)
+        _ = try await renameTerminalWindow(
+            windowID,
+            name: trimmed,
+            expectedWorkspacePane: target.identity,
+            expectedAgentTarget: nil
+        )
+    }
+
     /// Two-stage decoupled tab rename:
     /// - Stage A: renames the tmux window (checked strictly by window identity)
     ///   and increments `windowRenameRevisions[windowID]` synchronously.
@@ -35,6 +52,33 @@ extension AppCoordinator {
             committedRevision = (winUUID, next)
         } else {
             committedRevision = nil
+        }
+
+        if let roleRecovery = agentRoleRecovery {
+            var affectedPaneIDs = Set<UUID>()
+            if let winUUID = windowIdentity?.windowID {
+                let liveTarget = active?.identity.windowID == winUUID
+                    ? (active?.info.stableWindowId ?? windowID)
+                    : windowID
+                if
+                    let livePaneIDs = try? await tmuxService.liveWindowPaneIDs(
+                        target: liveTarget,
+                        expectedWindowID: winUUID,
+                        expectedServerID: windowIdentity?.serverID
+                    ) {
+                    affectedPaneIDs = livePaneIDs
+                } else if let activeIdentity = active?.identity, activeIdentity.windowID == winUUID {
+                    affectedPaneIDs.insert(activeIdentity.paneID)
+                }
+            } else if let paneID = active?.identity.paneID {
+                affectedPaneIDs.insert(paneID)
+            }
+            if !affectedPaneIDs.isEmpty || windowIdentity?.windowID != nil {
+                await roleRecovery.cancelPendingTitleSyncForManualRename(
+                    paneIDs: affectedPaneIDs,
+                    windowID: windowIdentity?.windowID
+                )
+            }
         }
 
         let refreshedPanes = await tmuxService.refreshPanes()

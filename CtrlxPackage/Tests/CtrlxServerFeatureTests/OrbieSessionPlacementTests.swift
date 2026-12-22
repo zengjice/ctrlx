@@ -1256,6 +1256,3574 @@ struct OrbieSessionPlacementTests {
         }
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func roleResumeRestoresOrbiterTabTitleInTmux(inPlace: Bool, existingRoom: Bool) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                // When inPlace && !existingRoom, reuse an external room to verify non-bot custom title preservation.
+                var sourcePane: PaneInfo?
+                if existingRoom {
+                    let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                    sourcePane = tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true }
+                } else if inPlace {
+                    let room = try await tmux.createSession(baseName: "work", width: 120, height: 40, firstWindowName: "Custom Research")
+                    sourcePane = try await tmux.captureWorkspacePane(target: room.paneId).info
+                }
+
+                let targetPaneID: UUID
+                if inPlace, let source = sourcePane, let sourceIdentity = source.workspaceIdentity {
+                    targetPaneID = sourceIdentity.paneID
+                    if existingRoom {
+                        try await tmux.renameWindow(target: source.stableWindowId, name: "Resume", expectedWorkspacePane: sourceIdentity)
+                    }
+                } else {
+                    targetPaneID = UUID()
+                }
+
+                let agentID = AgentID(hostID: f.hostID, paneID: targetPaneID)
+                let expectedTitle: String
+                let record: OrbiterRecord
+                if inPlace, !existingRoom {
+                    expectedTitle = "Custom Research"
+                    record = OrbiterRecord(
+                        agentID: agentID,
+                        creation: .init(id: UUID(), title: "Initial Task Title", directory: f.root.path, pluginID: "codex", providerID: nil, forkSource: nil)
+                    )
+                } else {
+                    var bot = OrbiterBot()
+                    bot.icon = "✦"
+                    bot.name = "Daily Digest"
+                    bot.directory = f.root.path
+                    expectedTitle = bot.displayName
+                    record = OrbiterRecord(bot: bot, agentID: agentID)
+                }
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [record]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: UUID().uuidString, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    if inPlace, let source = sourcePane {
+                        let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                        try #require(stopped.isSuccess)
+                        for _ in 0..<100 {
+                            do {
+                                _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                                break
+                            } catch { try await Task.sleep(for: .milliseconds(10)) }
+                        }
+                    }
+
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    let intent = try #require(try await recovery.entry(agentID)?.intent)
+                    let resumedPane = try #require(intent.pane)
+                    let panes = await tmux.refreshPanes()
+                    let livePane = try #require(panes.first { $0.workspaceIdentity?.isSamePane(as: resumedPane) == true })
+                    #expect(livePane.windowName == expectedTitle)
+                    #expect(intent.title == expectedTitle)
+                    if inPlace, existingRoom {
+                        #expect(coordinator.windowRenameTitles[resumedPane.windowID] == expectedTitle)
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: ["native-applied", "deferred-retry", "uncertain-no-retry", "manual-rename-supersedes"])
+    func resumedRoleTitleSyncRenamesNativeSessionAndHonorsGuards(scenario: String) async throws {
+        let f = try await AgentInteractionTestSupport()
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let conversationID = UUID().uuidString
+        let expectedTitle = "✦ Daily Digest"
+        let liveWindowTitle = LockIsolated(scenario == "manual-rename-supersedes" ? "Manual Title" : expectedTitle)
+        let renameAttempts = LockIsolated<[String]>([])
+        let sep = String(PaneInfo.fieldSeparator)
+        let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+        let binding = CodexNativeChatBinding(
+            runtimeID: "runtime-1", serverPID: 200, serverRuntimeID: "sr", socketPath: "/tmp/s",
+            conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+            controlCapabilities: caps
+        )
+
+        do {
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[LoginItemService.self] = .previewValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-1" }
+                $0[CodexNativeChatClient.self].binding = { _, _ in binding }
+                $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in binding }
+                $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                    #expect(convID == conversationID)
+                    let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                    let attempt = renameAttempts.withValue { list -> Int in
+                        list.append(title)
+                        return list.count
+                    }
+                    switch scenario {
+                    case "deferred-retry" where attempt == 1:
+                        return .deferred(reason: "Still starting", canRetry: true)
+                    case "uncertain-no-retry":
+                        return .uncertain(reason: "RPC reply lost")
+                    default:
+                        try! await MainActor.run {
+                            try beforeWrite { }
+                        }
+                        return .applied(title)
+                    }
+                }
+                $0[ProcessRunner.self].run = { executable, args, _, _ in
+                    let out: String
+                    if executable == "/bin/ps" {
+                        out = "100 1 zsh\n123 100 codex\n"
+                    } else if args.last?.contains("#{pane_pid}") == true {
+                        out = "%1\(sep)100\(sep)\(f.root.path)\n"
+                    } else if args.contains("list-panes") || args.contains("display-message") {
+                        out = [
+                            "%1", "Orbie", "0", "0", "codex", f.root.path, "120", "40",
+                            "1", "", "", liveWindowTitle.value, "1",
+                            "", "", "", "@1", workspace.serverID, workspace.sessionID.uuidString,
+                            workspace.windowID.uuidString, workspace.paneID.uuidString, "$1", "0",
+                        ].joined(separator: sep)
+                    } else {
+                        out = ""
+                    }
+                    return .init(exitCode: 0, stdout: Data(out.utf8), stderr: Data())
+                }
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = "/bin/sh"
+                let coordinator = AppCoordinator(settings: settings)
+                coordinator.agentRuntimeCatalog = f.catalog
+                coordinator.tmuxService.workflowInputGate = f.gate
+                coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20), .milliseconds(20)]
+                let registry = PluginRegistry()
+                coordinator.pluginRegistry = registry
+                try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                    pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                    settings: JSONEncoder().encode(CodexSettings(exportTelemetry: false)),
+                    marketplaceSource: f.root
+                ))
+                coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+
+                let pane = PaneState(
+                    paneId: "%1", sessionName: "Orbie", tmuxWindowId: "@1", currentPath: f.root.path,
+                    isActive: true, windowName: liveWindowTitle.value,
+                    agentSession: .init(paneId: "%1", pluginID: "codex", state: .idle, processRuntimeID: "runtime-1"),
+                    claudeSessionID: conversationID,
+                    workspaceIdentity: workspace
+                )
+                coordinator.windowManager.setPaneStatesForPreview([pane])
+
+                let intentID = UUID()
+                if scenario == "native-applied" {
+                    // Drive end-to-end through AgentRoleRecovery.confirmResume -> onResumedTitleSync -> scheduleResumedRoleTitleSync.
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let agentID = AgentID(hostID: f.hostID, paneID: workspace.paneID)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: true
+                    )
+                    let file = f.paths.orbieStateRoot.appendingPathComponent("resume.json")
+                    try FileManager.default.createDirectory(at: f.paths.orbieStateRoot, withIntermediateDirectories: true)
+                    let entry = AgentRoleRecovery.Entry(
+                        agentID: agentID,
+                        descriptor: descriptor,
+                        intent: .init(id: intentID, attempted: true, pane: workspace, inPlace: true, title: expectedTitle)
+                    )
+                    try JSONEncoder().encode([entry]).write(to: file)
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 123, processRuntimeID: "runtime-1",
+                        workspacePane: workspace, paneID: "%1", conversationID: conversationID,
+                        displayName: "Orbie · \(expectedTitle)", workingDirectory: f.root.path,
+                        capabilities: nil, readiness: .ready
+                    )
+                    try await recovery.confirmResume(live)
+                    for _ in 0..<100 where renameAttempts.value.isEmpty {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    await coordinator.roleResumeTitleSyncTasks[intentID]?.value
+                } else {
+                    let sync = AgentRoleRecovery.ResumedTitleSync(
+                        intentID: intentID,
+                        paneID: "%1",
+                        workspacePane: workspace,
+                        pluginID: "codex",
+                        runtimeID: "runtime-1",
+                        conversationID: conversationID,
+                        title: expectedTitle
+                    )
+                    coordinator.scheduleResumedRoleTitleSync(sync)
+                    await coordinator.roleResumeTitleSyncTasks[intentID]?.value
+                }
+
+                switch scenario {
+                case "native-applied":
+                    #expect(renameAttempts.value == [expectedTitle])
+                case "deferred-retry":
+                    #expect(renameAttempts.value == [expectedTitle, expectedTitle])
+                case "uncertain-no-retry":
+                    #expect(renameAttempts.value == [expectedTitle])
+                case "manual-rename-supersedes":
+                    #expect(renameAttempts.value.isEmpty)
+                default:
+                    Issue.record("Unexpected scenario \(scenario)")
+                }
+                #expect(coordinator.roleResumeTitleSyncTasks.isEmpty)
+                await registry.disable("codex")
+            }
+        } catch {
+            try await f.cleanup()
+            throw error
+        }
+        try await f.cleanup()
+    }
+
+    @Test(arguments: [true, false])
+    func concurrentManualRenameWinsOverAutomaticRoleResumeRename(manualFirst: Bool) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: "Resume", expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "During Rename"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let autoRenameEntered = LockIsolated(false)
+                let releaseAutoRename = LockIsolated(false)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[CodexNativeChatClient.self].rename = { _, _, _, titleFile, _, _ in
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        renameCalls.withValue { $0.append(title) }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { path, arguments, environment, timeout, launch in
+                        let isAutoRename = arguments.contains(where: { $0.contains("During Rename") })
+                        if isAutoRename, manualFirst {
+                            // Pass the Swift launch-boundary revision check first, then delay the
+                            // tmux subprocess until after the manual rename has committed in tmux.
+                            try await MainActor.run {
+                                try launch { }
+                            }
+                            autoRenameEntered.setValue(true)
+                            while !releaseAutoRename.value {
+                                try await Task.sleep(for: .milliseconds(10))
+                            }
+                            return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                        }
+                        return try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    if manualFirst {
+                        let restoreTask = Task {
+                            await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                        }
+                        for _ in 0..<200 where !autoRenameEntered.value {
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                        #expect(autoRenameEntered.value)
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "Manual Choice",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                        let mid = try await tmux.captureWorkspacePane(target: source.paneId)
+                        #expect(mid.info.windowName == "Manual Choice")
+                        #expect(coordinator.windowRenameRevisions[original.windowID] == 1)
+                        releaseAutoRename.setValue(true)
+                        _ = await restoreTask.value
+                    } else {
+                        await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                        let afterAuto = try await tmux.captureWorkspacePane(target: source.paneId)
+                        #expect(afterAuto.info.windowName == "✦ During Rename")
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "Manual Choice",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                    }
+
+                    let finalPane = try await tmux.captureWorkspacePane(target: source.paneId)
+                    #expect(finalPane.info.windowName == "Manual Choice")
+                    #expect(coordinator.windowRenameTitles[original.windowID] == "Manual Choice")
+
+                    // Confirming the resumed runtime must never push the superseded automatic title.
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 123, processRuntimeID: "rt",
+                        workspacePane: finalPane.identity, paneID: finalPane.info.paneId, conversationID: conversationID,
+                        displayName: "Orbie · Manual Choice", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    try await recovery.confirmResume(live)
+                    for task in coordinator.roleResumeTitleSyncTasks.values {
+                        await task.value
+                    }
+                    #expect(renameCalls.value.isEmpty)
+                    let untouched = try await tmux.captureWorkspacePane(target: source.paneId)
+                    #expect(untouched.info.windowName == "Manual Choice")
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: ["checkPendingRestore", "captureSnapshot"], [false, true])
+    func inPlaceResumeLostReplyCompensatesWindowTitleAndSessionSync(route: String, manualRename: Bool) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: "Resume", expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-lost", serverPID: 200, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-lost" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        let real = try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                        if let script = String(data: input, encoding: .utf8), script.contains(AgentRoleRecovery.launchTokenOption) {
+                            launchAttempts.withValue { $0 += 1 }
+                            // Simulate a lost reply AFTER tmux has executed respawn-pane and stored the resume token.
+                            return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated lost ack".utf8))
+                        }
+                        return real
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n777 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    // Lost reply throws before applyResumedRoleWindowTitle runs, leaving tmux window at "Resume".
+                    await #expect(throws: AgentRestartError.self) { try await recovery.restore(agentID) }
+                    #expect(launchAttempts.value == 1)
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                    #expect(savedIntent.attempted)
+                    #expect(savedIntent.pane == nil)
+                    #expect(savedIntent.windowTitleApplied == false)
+                    #expect(savedIntent.previousWindowName == "Resume")
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "Resume")
+
+                    if manualRename {
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "Manual Override",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                    }
+
+                    let current = try await tmux.captureWorkspacePane(target: source.paneId)
+                    let refreshedPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(coordinator.windowManager.paneStates[source.paneId])
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-lost")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 777, processRuntimeID: "runtime-lost",
+                        workspacePane: current.identity, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "checkPendingRestore" {
+                        let verified = try #require(try await recovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "777", runtimeID: "runtime-lost")
+                        let snapshot = WorkspaceRecoveryPane(id: original.paneID, runtimeID: source.paneId, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await recovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["777"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-lost" }
+                        )
+                    }
+
+                    if !manualRename {
+                        for _ in 0..<100 {
+                            if coordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                    }
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    // Allow any scheduled MainActor hop to settle when manualRename aborted immediately.
+                    try await Task.sleep(for: .milliseconds(50))
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(try await recovery.entry(agentID)?.intent == nil)
+                    let finalPane = try await tmux.captureWorkspacePane(target: source.paneId)
+                    if manualRename {
+                        #expect(finalPane.info.windowName == "Manual Override")
+                        #expect(renameCalls.value.isEmpty)
+                    } else {
+                        #expect(finalPane.info.windowName == "✦ Lost Reply")
+                        #expect(coordinator.windowRenameTitles[original.windowID] == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: ["✦ Team #Swift", "✦ Docs ## Product", "✦ Issue #123"])
+    func roleResumeAndOrdinaryCreationPreserveHashFormatTitlesInTmux(title: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                try FileManager.default.createDirectory(at: f.root, withIntermediateDirectories: true)
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                // Control group: ordinary unguarded session & window creation keep literal `#` / `##` without double-escaping.
+                let plain = try await tmux.createSession(baseName: "plain", width: 120, height: 40, firstWindowName: title)
+                #expect(try await tmux.captureWorkspacePane(target: plain.paneId).info.windowName == title)
+                let plainSecond = try await tmux.newWindow(sessionName: plain.sessionName, windowName: title)
+                #expect(try await tmux.captureWorkspacePane(target: plainSecond).info.windowName == title)
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                    coordinator.orbieSessionPlacement = placement
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+
+                    func makeBotRecord(agentID: AgentID) -> OrbiterRecord {
+                        var bot = OrbiterBot()
+                        bot.icon = String(title.prefix(1))
+                        bot.name = String(title.dropFirst(2))
+                        bot.directory = f.root.path
+                        #expect(bot.displayName == title)
+                        return OrbiterRecord(bot: bot, agentID: agentID)
+                    }
+
+                    // 1. Closed-tab resume creating a brand-new Orbie room.
+                    let firstAgent = AgentID(hostID: f.hostID, paneID: UUID())
+                    let secondAgent = AgentID(hostID: f.hostID, paneID: UUID())
+                    try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(
+                        hostID: f.hostID,
+                        agents: [makeBotRecord(agentID: firstAgent), makeBotRecord(agentID: secondAgent)]
+                    ))
+                    let descriptor1 = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: UUID().uuidString, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(firstAgent, descriptor: descriptor1, invalidated: false)
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(firstAgent) }
+                    let firstIntent = try #require(try await recovery.entry(firstAgent)?.intent)
+                    let firstPane = try #require(firstIntent.pane)
+                    let firstLive = try #require(await tmux.refreshPanes().first { $0.workspaceIdentity?.isSamePane(as: firstPane) == true })
+                    #expect(firstLive.windowName == title)
+                    #expect(firstIntent.title == title)
+
+                    // 2. Closed-tab resume adding a window to the existing Orbie room.
+                    let descriptor2 = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: UUID().uuidString, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(secondAgent, descriptor: descriptor2, invalidated: false)
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(secondAgent) }
+                    let secondIntent = try #require(try await recovery.entry(secondAgent)?.intent)
+                    let secondPane = try #require(secondIntent.pane)
+                    let secondLive = try #require(await tmux.refreshPanes().first { $0.workspaceIdentity?.isSamePane(as: secondPane) == true })
+                    #expect(secondLive.windowName == title)
+                    #expect(secondIntent.title == title)
+
+                    // 3. In-place resume restoring a "Resume" tab to the exact literal title.
+                    try await tmux.renameWindow(target: secondLive.stableWindowId, name: "Resume", expectedWorkspacePane: secondPane)
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", secondLive.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(secondLive)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+                    let inPlaceAgent = AgentID(hostID: f.hostID, paneID: secondPane.paneID)
+                    try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [makeBotRecord(agentID: inPlaceAgent)]))
+                    try await recovery.capture(inPlaceAgent, descriptor: descriptor2, invalidated: false)
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(inPlaceAgent) }
+                    let thirdIntent = try #require(try await recovery.entry(inPlaceAgent)?.intent)
+                    let thirdLive = try await tmux.captureWorkspacePane(target: secondLive.paneId)
+                    #expect(thirdLive.info.windowName == title)
+                    #expect(thirdIntent.title == title)
+
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: ["Resume", "✦ Old Bot"], ["checkPendingRestore", "captureSnapshot"])
+    func preflightManualRenameWinsOverAutomaticRoleResumeRename(initialTitle: String, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: initialTitle, expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let preflightPaused = LockIsolated(false)
+                let releasePreflight = LockIsolated(false)
+                let pauseArmed = LockIsolated(false)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-preflight", serverPID: 200, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-preflight" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, _, titleFile, _, _ in
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        renameCalls.withValue { $0.append(title) }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments.first == "-t", pauseArmed.value {
+                            let shouldPause = preflightPaused.withValue { already in
+                                if already {
+                                    return false
+                                }
+                                already = true
+                                return true
+                            }
+                            if shouldPause {
+                                while !releasePreflight.value {
+                                    try await Task.sleep(for: .milliseconds(10))
+                                }
+                            }
+                        }
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n778 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    pauseArmed.setValue(true)
+                    let restoreTask = Task {
+                        await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    }
+                    for _ in 0..<200 where !preflightPaused.value {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    #expect(preflightPaused.value)
+
+                    _ = try await coordinator.renameTerminalWindow(
+                        source.stableWindowId,
+                        name: "Manual Choice",
+                        expectedWorkspacePane: original,
+                        expectedAgentTarget: nil
+                    )
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "Manual Choice")
+                    #expect(coordinator.windowRenameRevisions[original.windowID] == 1)
+
+                    releasePreflight.setValue(true)
+                    _ = await restoreTask.value
+
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "Manual Choice")
+                    #expect(coordinator.windowRenameTitles[original.windowID] == "Manual Choice")
+
+                    let current = try await tmux.captureWorkspacePane(target: source.paneId)
+                    let refreshedPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(coordinator.windowManager.paneStates[source.paneId])
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-preflight")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 778, processRuntimeID: "runtime-preflight",
+                        workspacePane: current.identity, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · Manual Choice", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "checkPendingRestore" {
+                        let verified = try #require(try await recovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "778", runtimeID: "runtime-preflight")
+                        let snapshot = WorkspaceRecoveryPane(id: original.paneID, runtimeID: source.paneId, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await recovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["778"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-preflight" }
+                        )
+                    }
+
+                    try await Task.sleep(for: .milliseconds(50))
+                    for task in coordinator.roleResumeTitleSyncTasks.values {
+                        await task.value
+                    }
+
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "Manual Choice")
+                    #expect(coordinator.windowRenameTitles[original.windowID] == "Manual Choice")
+                    #expect(renameCalls.value.isEmpty)
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: ["lost-ack", "not-sent", "not-sent-manual-override"], ["Resume", "✦ Old Bot"])
+    func inPlaceWindowRenameFailureRecoversTitleAndNeverWritesStaleTitle(failureMode: String, initialTitle: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: initialTitle, expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let failedFirstRename = LockIsolated(false)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-rename-fail", serverPID: 200, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-rename-fail" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        if let script = String(data: input, encoding: .utf8), script.contains(AgentRoleRecovery.launchTokenOption) {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        return try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { path, arguments, environment, timeout, launch in
+                        let isAutoRename = arguments.contains(where: { $0.contains("Lost Reply") })
+                        if isAutoRename {
+                            let shouldFail = failedFirstRename.withValue { already in
+                                if already {
+                                    return false
+                                }
+                                already = true
+                                return true
+                            }
+                            if shouldFail {
+                                if failureMode == "lost-ack" {
+                                    // tmux executes and changes the window title, then reply is lost.
+                                    _ = try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                                }
+                                return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated rename failure".utf8))
+                            }
+                        }
+                        return try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n779 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    if initialTitle == "✦ Old Bot" {
+                        // Simulate a prior manual rename to verify tracked title reconciliation on lost-ack.
+                        coordinator.windowRenameRevisions[original.windowID] = 1
+                        coordinator.windowRenameTitles[original.windowID] = initialTitle
+                    }
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    #expect(launchAttempts.value == 1)
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                    #expect(savedIntent.title == "✦ Lost Reply")
+                    #expect(savedIntent.windowTitleApplied == false)
+                    #expect(savedIntent.previousWindowName == initialTitle)
+
+                    if failureMode == "lost-ack" {
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Lost Reply")
+                    } else {
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == initialTitle)
+                    }
+
+                    if failureMode == "not-sent-manual-override" {
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "Manual Override",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                    }
+
+                    let current = try await tmux.captureWorkspacePane(target: source.paneId)
+                    let refreshedPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(coordinator.windowManager.paneStates[source.paneId])
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-rename-fail")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 779, processRuntimeID: "runtime-rename-fail",
+                        workspacePane: current.identity, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    try await recovery.confirmResume(live)
+
+                    if failureMode != "not-sent-manual-override" {
+                        for _ in 0..<100 {
+                            if coordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                    }
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    try await Task.sleep(for: .milliseconds(50))
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    let finalPane = try await tmux.captureWorkspacePane(target: source.paneId)
+                    if failureMode == "not-sent-manual-override" {
+                        #expect(finalPane.info.windowName == "Manual Override")
+                        #expect(coordinator.windowRenameTitles[original.windowID] == "Manual Override")
+                        #expect(renameCalls.value.isEmpty)
+                    } else {
+                        #expect(finalPane.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: [false, true], [true, false])
+    func historyLookupManualRenameWinsOverAutomaticRoleResumeRename(hasDescriptor: Bool, manualRename: Bool) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: "Resume", expectedWorkspacePane: original)
+
+                let conversationID = UUID().uuidString
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                let savedBinding = AgentWorkflowInstance(
+                    id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 780, processRuntimeID: "runtime-history-prev",
+                    workspacePane: original, paneID: source.paneId, conversationID: conversationID,
+                    displayName: "Orbie · Resume", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                )
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(
+                    .init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID, binding: savedBinding)])
+                )
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let historyPaused = LockIsolated(false)
+                let releaseHistory = LockIsolated(false)
+                let historyCalls = LockIsolated(0)
+                let launchAttempts = LockIsolated(0)
+                let renameCalls = LockIsolated<[String]>([])
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-history", serverPID: 201, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in
+                        let callIndex = historyCalls.withValue { count -> Int in
+                            count += 1
+                            return count
+                        }
+                        if callIndex == 1 {
+                            historyPaused.setValue(true)
+                            while !releaseHistory.value {
+                                try await Task.sleep(for: .milliseconds(10))
+                            }
+                        }
+                        return f.root.path
+                    }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-history" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        if let script = String(data: input, encoding: .utf8), script.contains(AgentRoleRecovery.launchTokenOption) {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        return try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n781 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    if hasDescriptor {
+                        let descriptor = AgentResumeDescriptor(
+                            pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                            configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                        )
+                        try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+                    }
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    let restoreTask = Task {
+                        await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    }
+                    for _ in 0..<200 where !historyPaused.value {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    #expect(historyPaused.value)
+
+                    if manualRename {
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "Manual Choice",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "Manual Choice")
+                        #expect(coordinator.windowRenameRevisions[original.windowID] == 1)
+                    }
+
+                    releaseHistory.setValue(true)
+                    _ = await restoreTask.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(historyCalls.value == (hasDescriptor ? 1 : 2))
+
+                    let current = try await tmux.captureWorkspacePane(target: source.paneId)
+                    let refreshedPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(coordinator.windowManager.paneStates[source.paneId])
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-history")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 781, processRuntimeID: "runtime-history",
+                        workspacePane: current.identity, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    let verified = try #require(try await recovery.checkPendingRestore(agentID))
+                    #expect(verified.conversationID == conversationID)
+
+                    if !manualRename {
+                        for _ in 0..<100 {
+                            if !coordinator.roleResumeTitleSyncTasks.isEmpty || !renameCalls.value.isEmpty {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(50))
+                    for task in coordinator.roleResumeTitleSyncTasks.values {
+                        await task.value
+                    }
+
+                    #expect(launchAttempts.value == 1)
+                    let finalPane = try await tmux.captureWorkspacePane(target: source.paneId)
+                    if manualRename {
+                        #expect(finalPane.info.windowName == "Manual Choice")
+                        #expect(coordinator.windowRenameTitles[original.windowID] == "Manual Choice")
+                        #expect(renameCalls.value.isEmpty)
+                    } else {
+                        #expect(finalPane.info.windowName == "✦ Lost Reply")
+                        #expect(coordinator.windowRenameTitles[original.windowID] == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: ["revert-to-original", "change-to-third", "none"], ["confirmResume", "captureSnapshot", "checkPendingRestore"])
+    func lostAckWindowRenameRespectsSubsequentManualRevertOrChange(manualAction: String, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: "✦ Old Bot", expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let autoRenameAttempts = LockIsolated(0)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-lost-revert", serverPID: 202, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-lost-revert" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        if let script = String(data: input, encoding: .utf8), script.contains(AgentRoleRecovery.launchTokenOption) {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        return try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { path, arguments, environment, timeout, launch in
+                        if arguments.contains(where: { $0.contains("Lost Reply") }) {
+                            let attempt = autoRenameAttempts.withValue { count -> Int in
+                                count += 1
+                                return count
+                            }
+                            if attempt == 1 {
+                                _ = try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                                return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated lost ack".utf8))
+                            }
+                        }
+                        return try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n782 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    #expect(launchAttempts.value == 1)
+                    #expect(autoRenameAttempts.value == 1)
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Lost Reply")
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                    #expect(savedIntent.windowTitleApplied == false)
+
+                    if manualAction == "revert-to-original" {
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "✦ Old Bot",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Old Bot")
+                        #expect(coordinator.windowRenameRevisions[original.windowID] == 1)
+                    } else if manualAction == "change-to-third" {
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "Third Choice",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "Third Choice")
+                        #expect(coordinator.windowRenameRevisions[original.windowID] == 1)
+                    }
+
+                    let current = try await tmux.captureWorkspacePane(target: source.paneId)
+                    let refreshedPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(coordinator.windowManager.paneStates[source.paneId])
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-lost-revert")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 782, processRuntimeID: "runtime-lost-revert",
+                        workspacePane: current.identity, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "confirmResume" {
+                        try await recovery.confirmResume(live)
+                    } else if route == "checkPendingRestore" {
+                        let verified = try #require(try await recovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "782", runtimeID: "runtime-lost-revert")
+                        let snapshot = WorkspaceRecoveryPane(id: original.paneID, runtimeID: source.paneId, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await recovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["782"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-lost-revert" }
+                        )
+                    }
+
+                    if manualAction == "none" {
+                        for _ in 0..<100 {
+                            if coordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                    }
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    try await Task.sleep(for: .milliseconds(50))
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(autoRenameAttempts.value == 1)
+                    let finalPane = try await tmux.captureWorkspacePane(target: source.paneId)
+                    if manualAction == "revert-to-original" {
+                        #expect(finalPane.info.windowName == "✦ Old Bot")
+                        #expect(coordinator.windowRenameTitles[original.windowID] == "✦ Old Bot")
+                        #expect(renameCalls.value.isEmpty)
+                    } else if manualAction == "change-to-third" {
+                        #expect(finalPane.info.windowName == "Third Choice")
+                        #expect(coordinator.windowRenameTitles[original.windowID] == "Third Choice")
+                        #expect(renameCalls.value.isEmpty)
+                    } else {
+                        #expect(finalPane.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: ["lost-ack-manual-revert", "lost-ack-no-manual", "not-sent-no-manual"], ["confirmResume", "checkPendingRestore", "captureSnapshot"])
+    func lostAckWindowRenameAcrossHostRestartRespectsManualRevertAndCompensatesUnmodified(scenario: String, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: "✦ Old Bot", expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let autoRenameAttempts = LockIsolated(0)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-restart-revert", serverPID: 203, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-restart-revert" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        if let script = String(data: input, encoding: .utf8), script.contains(AgentRoleRecovery.launchTokenOption) {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        return try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { path, arguments, environment, timeout, launch in
+                        if arguments.contains(where: { $0.contains("Lost Reply") }) {
+                            let attempt = autoRenameAttempts.withValue { count -> Int in
+                                count += 1
+                                return count
+                            }
+                            if attempt == 1 {
+                                if scenario != "not-sent-no-manual" {
+                                    _ = try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                                }
+                                return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated rename failure".utf8))
+                            }
+                        }
+                        return try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n783 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    #expect(launchAttempts.value == 1)
+                    #expect(autoRenameAttempts.value == 1)
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                    #expect(savedIntent.windowTitleApplied == false)
+
+                    if scenario == "lost-ack-manual-revert" {
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Lost Reply")
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "✦ Old Bot",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Old Bot")
+                        #expect(coordinator.windowRenameRevisions[original.windowID] == 1)
+                    } else if scenario == "lost-ack-no-manual" {
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Lost Reply")
+                    } else {
+                        #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Old Bot")
+                    }
+                    await registry.disable("codex")
+
+                    // Simulate Host restart: fresh coordinator, fresh in-memory rename maps,
+                    // fresh AgentRoleRecovery reading the same persisted resume.json and tmux server.
+                    let restartedCoordinator = makeCoordinator(f, socket: socket)
+                    restartedCoordinator.tmuxService.zdotDirOverride = f.root.path
+                    restartedCoordinator.tmuxService.workflowInputGate = f.gate
+                    restartedCoordinator.orbieSessionPlacement = OrbieSessionPlacement(hostID: f.hostID, tmux: restartedCoordinator.tmuxService)
+                    restartedCoordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let restartedRegistry = PluginRegistry()
+                    restartedCoordinator.pluginRegistry = restartedRegistry
+                    try await restartedRegistry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    restartedCoordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let restartedRecovery = try #require(restartedCoordinator.agentRoleRecovery)
+                    #expect(restartedCoordinator.windowRenameRevisions.isEmpty)
+                    #expect(restartedCoordinator.windowRenameTitles.isEmpty)
+
+                    let current = try await tmux.captureWorkspacePane(target: source.paneId)
+                    let refreshedPanes = await restartedCoordinator.tmuxService.refreshPanes()
+                    restartedCoordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(restartedCoordinator.windowManager.paneStates[source.paneId])
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-restart-revert")
+                    state.claudeSessionID = conversationID
+                    restartedCoordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 783, processRuntimeID: "runtime-restart-revert",
+                        workspacePane: current.identity, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "confirmResume" {
+                        try await restartedRecovery.confirmResume(live)
+                    } else if route == "checkPendingRestore" {
+                        let verified = try #require(try await restartedRecovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "783", runtimeID: "runtime-restart-revert")
+                        let snapshot = WorkspaceRecoveryPane(id: original.paneID, runtimeID: source.paneId, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await restartedRecovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["783"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-restart-revert" }
+                        )
+                    }
+
+                    if scenario != "lost-ack-manual-revert" {
+                        for _ in 0..<100 {
+                            if restartedCoordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                    }
+                    await restartedCoordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    try await Task.sleep(for: .milliseconds(50))
+                    await restartedCoordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(try await restartedRecovery.entry(agentID)?.intent == nil)
+                    let finalPane = try await tmux.captureWorkspacePane(target: source.paneId)
+                    if scenario == "lost-ack-manual-revert" {
+                        #expect(autoRenameAttempts.value == 1)
+                        #expect(finalPane.info.windowName == "✦ Old Bot")
+                        #expect(renameCalls.value.isEmpty)
+                    } else if scenario == "lost-ack-no-manual" {
+                        #expect(autoRenameAttempts.value == 1)
+                        #expect(finalPane.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    } else {
+                        #expect(autoRenameAttempts.value == 2)
+                        #expect(finalPane.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await restartedRegistry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: [false, true], ["confirmResume", "checkPendingRestore", "captureSnapshot"])
+    func cliWindowRenameAfterLostAckPreventsOverwriteInProcessAndAcrossRestart(simulateRestart: Bool, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: "✦ Old Bot", expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let autoRenameAttempts = LockIsolated(0)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-cli-rename", serverPID: 204, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-cli-rename" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        if let script = String(data: input, encoding: .utf8), script.contains(AgentRoleRecovery.launchTokenOption) {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        return try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { path, arguments, environment, timeout, launch in
+                        if arguments.contains(where: { $0.contains("Lost Reply") }) {
+                            let attempt = autoRenameAttempts.withValue { count -> Int in
+                                count += 1
+                                return count
+                            }
+                            if attempt == 1 {
+                                _ = try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                                return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated lost ack".utf8))
+                            }
+                        }
+                        return try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n784 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    #expect(launchAttempts.value == 1)
+                    #expect(autoRenameAttempts.value == 1)
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Lost Reply")
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                    #expect(savedIntent.windowTitleApplied == false)
+
+                    let router = LiveAPIRequestRouter(
+                        onWindowSetName: { windowId, name in
+                            try await coordinator.renameCLIWindow(windowId, name: name)
+                        }
+                    )
+                    let emptyResponse = await router.handleRequest(
+                        JSONRPCRequest(id: "cli-empty", method: "window.set_name", params: [
+                            "window_id": .string(source.stableWindowId),
+                            "name": .string("   "),
+                        ])
+                    )
+                    #expect(emptyResponse.error != nil)
+
+                    let cliResponse = await router.handleRequest(
+                        JSONRPCRequest(id: "cli-revert", method: "window.set_name", params: [
+                            "window_id": .string(source.stableWindowId),
+                            "name": .string("✦ Old Bot"),
+                        ])
+                    )
+                    #expect(cliResponse.error == nil)
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Old Bot")
+                    #expect(coordinator.windowRenameRevisions[original.windowID] == 1)
+                    #expect(renameCalls.value.isEmpty)
+
+                    let activeCoordinator: AppCoordinator
+                    let activeRegistry: PluginRegistry
+                    let activeRecovery: AgentRoleRecovery
+                    if simulateRestart {
+                        await registry.disable("codex")
+                        let restarted = makeCoordinator(f, socket: socket)
+                        restarted.tmuxService.zdotDirOverride = f.root.path
+                        restarted.tmuxService.workflowInputGate = f.gate
+                        restarted.orbieSessionPlacement = OrbieSessionPlacement(hostID: f.hostID, tmux: restarted.tmuxService)
+                        restarted.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                        let newRegistry = PluginRegistry()
+                        restarted.pluginRegistry = newRegistry
+                        try await newRegistry.enable("codex", host: MockPluginHost(), env: .init(
+                            pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                            settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                            marketplaceSource: f.root
+                        ))
+                        restarted.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                        activeCoordinator = restarted
+                        activeRegistry = newRegistry
+                        activeRecovery = try #require(restarted.agentRoleRecovery)
+                    } else {
+                        activeCoordinator = coordinator
+                        activeRegistry = registry
+                        activeRecovery = recovery
+                    }
+
+                    let current = try await tmux.captureWorkspacePane(target: source.paneId)
+                    let refreshedPanes = await activeCoordinator.tmuxService.refreshPanes()
+                    activeCoordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(activeCoordinator.windowManager.paneStates[source.paneId])
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-cli-rename")
+                    state.claudeSessionID = conversationID
+                    activeCoordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 784, processRuntimeID: "runtime-cli-rename",
+                        workspacePane: current.identity, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · ✦ Old Bot", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "confirmResume" {
+                        try await activeRecovery.confirmResume(live)
+                    } else if route == "checkPendingRestore" {
+                        let verified = try #require(try await activeRecovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "784", runtimeID: "runtime-cli-rename")
+                        let snapshot = WorkspaceRecoveryPane(id: original.paneID, runtimeID: source.paneId, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await activeRecovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["784"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-cli-rename" }
+                        )
+                    }
+
+                    await activeCoordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    try await Task.sleep(for: .milliseconds(50))
+                    await activeCoordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(autoRenameAttempts.value == 1)
+                    #expect(try await activeRecovery.entry(agentID)?.intent == nil)
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Old Bot")
+                    #expect(renameCalls.value.isEmpty)
+                    await activeRegistry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(arguments: ["rename-old-window-stale-identity", "rename-new-window"], ["confirmResume", "checkPendingRestore", "captureSnapshot"])
+    func renamingOriginalSplitWindowWithPreMoveIdentityPreservesMovedOrbiterSessionRename(action: String, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                _ = try await launchTestRole(placement, tmux: tmux, token: UUID())
+
+                let project = try await tmux.createSession(baseName: "project", width: 120, height: 40, firstWindowName: "Project")
+                let siblingBefore = try await tmux.captureWorkspacePane(target: project.paneId)
+                let splitPaneID = try await tmux.splitPane(project.paneId, horizontal: true)
+                let roleBeforeMove = try await tmux.captureWorkspacePane(target: splitPaneID)
+                let preMoveEditorIdentity = roleBeforeMove.identity
+                let originalWindowStableID = roleBeforeMove.info.stableWindowId
+                #expect(preMoveEditorIdentity.windowID == siblingBefore.identity.windowID)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: preMoveEditorIdentity.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-split-move", serverPID: 205, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-split-move" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        if let script = String(data: input, encoding: .utf8), script.contains(AgentRoleRecovery.launchTokenOption) {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        return try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", splitPaneID, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n785 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        return try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", splitPaneID, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(roleBeforeMove.info)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    #expect(launchAttempts.value == 1)
+
+                    let moved = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    let retained = try await tmux.captureWorkspacePane(target: project.paneId)
+                    #expect(moved.identity.paneID == preMoveEditorIdentity.paneID)
+                    #expect(moved.identity.windowID != preMoveEditorIdentity.windowID)
+                    #expect(retained.identity.windowID == preMoveEditorIdentity.windowID)
+                    #expect(moved.info.windowName == "✦ Lost Reply")
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                    #expect(savedIntent.pane?.windowID == moved.identity.windowID)
+
+                    let panesAfterMove = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: panesAfterMove)
+
+                    if action == "rename-old-window-stale-identity" {
+                        _ = try await coordinator.renameTerminalWindow(
+                            originalWindowStableID,
+                            name: "Project title",
+                            expectedWorkspacePane: preMoveEditorIdentity,
+                            expectedAgentTarget: nil
+                        )
+                        #expect(try await tmux.captureWorkspacePane(target: project.paneId).info.windowName == "Project title")
+                        #expect(try await tmux.captureWorkspacePane(target: splitPaneID).info.windowName == "✦ Lost Reply")
+                    } else {
+                        _ = try await coordinator.renameTerminalWindow(
+                            moved.info.stableWindowId,
+                            name: "Manual Orbiter",
+                            expectedWorkspacePane: moved.identity,
+                            expectedAgentTarget: nil
+                        )
+                        #expect(try await tmux.captureWorkspacePane(target: splitPaneID).info.windowName == "Manual Orbiter")
+                        #expect(try await tmux.captureWorkspacePane(target: project.paneId).info.windowName == "Project")
+                    }
+
+                    let current = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    let refreshedPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(coordinator.windowManager.paneStates[splitPaneID])
+                    state.agentSession = .init(paneId: splitPaneID, pluginID: "codex", state: .idle, processRuntimeID: "runtime-split-move")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 785, processRuntimeID: "runtime-split-move",
+                        workspacePane: current.identity, paneID: splitPaneID, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "confirmResume" {
+                        try await recovery.confirmResume(live)
+                    } else if route == "checkPendingRestore" {
+                        let verified = try #require(try await recovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "785", runtimeID: "runtime-split-move")
+                        let snapshot = WorkspaceRecoveryPane(id: preMoveEditorIdentity.paneID, runtimeID: splitPaneID, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await recovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["785"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-split-move" }
+                        )
+                    }
+
+                    if action == "rename-old-window-stale-identity" {
+                        for _ in 0..<100 {
+                            if coordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                    }
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    try await Task.sleep(for: .milliseconds(50))
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(try await recovery.entry(agentID)?.intent == nil)
+                    let finalRetained = try await tmux.captureWorkspacePane(target: project.paneId)
+                    let finalMoved = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    if action == "rename-old-window-stale-identity" {
+                        #expect(finalRetained.info.windowName == "Project title")
+                        #expect(finalMoved.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    } else {
+                        #expect(finalRetained.info.windowName == "Project")
+                        #expect(finalMoved.info.windowName == "Manual Orbiter")
+                        #expect(renameCalls.value.isEmpty)
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(
+        arguments: [
+            "after-split-before-move-return",
+            "after-launch-before-return",
+            "after-auto-rename-before-writeback-cli",
+            "launch-lost-ack",
+            "rename-moved-window-after-launch-lost-ack",
+        ],
+        ["confirmResume", "checkPendingRestore", "captureSnapshot"]
+    )
+    func splitMigrationInFlightOriginalWindowRenamePreservesMovedOrbiterSync(timing: String, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                _ = try await launchTestRole(placement, tmux: tmux, token: UUID())
+
+                let project = try await tmux.createSession(baseName: "project", width: 120, height: 40, firstWindowName: "✦ Old Bot")
+                let siblingBefore = try await tmux.captureWorkspacePane(target: project.paneId)
+                let splitPaneID = try await tmux.splitPane(project.paneId, horizontal: true)
+                let roleBeforeMove = try await tmux.captureWorkspacePane(target: splitPaneID)
+                #expect(roleBeforeMove.identity.windowID == siblingBefore.identity.windowID)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: roleBeforeMove.identity.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let paused = LockIsolated(false)
+                let released = LockIsolated(false)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-split-timing", serverPID: 206, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-split-timing" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        let isRoleLaunch = String(data: input, encoding: .utf8)?.contains(AgentRoleRecovery.launchTokenOption) == true
+                        if isRoleLaunch {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        let result = try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                        if isRoleLaunch {
+                            if timing == "after-launch-before-return" {
+                                paused.setValue(true)
+                                while !released.value {
+                                    try await Task.sleep(for: .milliseconds(10))
+                                }
+                            } else if timing == "launch-lost-ack" || timing == "rename-moved-window-after-launch-lost-ack" {
+                                return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated lost launch ack".utf8))
+                            }
+                        }
+                        return result
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { path, arguments, environment, timeout, launch in
+                        let result = try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                        if timing == "after-auto-rename-before-writeback-cli", arguments.contains(where: { $0.contains("Lost Reply") }) {
+                            let shouldPause = paused.withValue { already in
+                                if already {
+                                    return false
+                                }
+                                already = true
+                                return true
+                            }
+                            if shouldPause {
+                                while !released.value {
+                                    try await Task.sleep(for: .milliseconds(10))
+                                }
+                            }
+                        }
+                        return result
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", splitPaneID, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n786 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        let result = try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                        if timing == "after-split-before-move-return", arguments.contains(where: { $0.contains("break-pane") }) {
+                            let shouldPause = paused.withValue { already in
+                                if already {
+                                    return false
+                                }
+                                already = true
+                                return true
+                            }
+                            if shouldPause {
+                                while !released.value {
+                                    try await Task.sleep(for: .milliseconds(10))
+                                }
+                            }
+                        }
+                        return result
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", splitPaneID, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(roleBeforeMove.info)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    let lostAck = timing == "launch-lost-ack" || timing == "rename-moved-window-after-launch-lost-ack"
+                    if lostAck {
+                        await #expect(throws: AgentRestartError.self) { try await recovery.restore(agentID) }
+                        let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                        #expect(savedIntent.pane == nil)
+                        #expect(savedIntent.windowTitleApplied == false)
+
+                        let retainedNow = try await tmux.captureWorkspacePane(target: project.paneId)
+                        let movedNow = try await tmux.captureWorkspacePane(target: splitPaneID)
+                        #expect(movedNow.identity.windowID != retainedNow.identity.windowID)
+                        let panesNow = await coordinator.tmuxService.refreshPanes()
+                        coordinator.windowManager.updatePaneStates(from: panesNow)
+
+                        if timing == "launch-lost-ack" {
+                            _ = try await coordinator.renameTerminalWindow(
+                                retainedNow.info.stableWindowId,
+                                name: "Project title",
+                                expectedWorkspacePane: retainedNow.identity,
+                                expectedAgentTarget: nil
+                            )
+                        } else {
+                            _ = try await coordinator.renameTerminalWindow(
+                                movedNow.info.stableWindowId,
+                                name: "Manual Orbiter",
+                                expectedWorkspacePane: movedNow.identity,
+                                expectedAgentTarget: nil
+                            )
+                        }
+                    } else {
+                        let restoreTask = Task {
+                            await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                        }
+                        for _ in 0..<200 where !paused.value {
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                        #expect(paused.value)
+
+                        let retainedNow = try await tmux.captureWorkspacePane(target: project.paneId)
+                        let movedNow = try await tmux.captureWorkspacePane(target: splitPaneID)
+                        #expect(movedNow.identity.windowID != retainedNow.identity.windowID)
+                        let panesNow = await coordinator.tmuxService.refreshPanes()
+                        coordinator.windowManager.updatePaneStates(from: panesNow)
+
+                        if timing == "after-auto-rename-before-writeback-cli" {
+                            let router = LiveAPIRequestRouter(
+                                onWindowSetName: { windowId, name in
+                                    try await coordinator.renameCLIWindow(windowId, name: name)
+                                }
+                            )
+                            let response = await router.handleRequest(
+                                JSONRPCRequest(id: "cli-split-old", method: "window.set_name", params: [
+                                    "window_id": .string(retainedNow.info.stableWindowId),
+                                    "name": .string("Project title"),
+                                ])
+                            )
+                            #expect(response.error == nil)
+                        } else {
+                            _ = try await coordinator.renameTerminalWindow(
+                                retainedNow.info.stableWindowId,
+                                name: "Project title",
+                                expectedWorkspacePane: retainedNow.identity,
+                                expectedAgentTarget: nil
+                            )
+                        }
+
+                        released.setValue(true)
+                        _ = await restoreTask.value
+                    }
+
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                    let current = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    let refreshedPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(coordinator.windowManager.paneStates[splitPaneID])
+                    state.agentSession = .init(paneId: splitPaneID, pluginID: "codex", state: .idle, processRuntimeID: "runtime-split-timing")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 786, processRuntimeID: "runtime-split-timing",
+                        workspacePane: current.identity, paneID: splitPaneID, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "confirmResume" {
+                        try await recovery.confirmResume(live)
+                    } else if route == "checkPendingRestore" {
+                        let verified = try #require(try await recovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "786", runtimeID: "runtime-split-timing")
+                        let snapshot = WorkspaceRecoveryPane(id: roleBeforeMove.identity.paneID, runtimeID: splitPaneID, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await recovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["786"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-split-timing" }
+                        )
+                    }
+
+                    if timing != "rename-moved-window-after-launch-lost-ack" {
+                        for _ in 0..<100 {
+                            if coordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                    }
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    try await Task.sleep(for: .milliseconds(50))
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(try await recovery.entry(agentID)?.intent == nil)
+                    let finalRetained = try await tmux.captureWorkspacePane(target: project.paneId)
+                    let finalMoved = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    if timing == "rename-moved-window-after-launch-lost-ack" {
+                        #expect(finalRetained.info.windowName == "✦ Old Bot")
+                        #expect(finalMoved.info.windowName == "Manual Orbiter")
+                        #expect(renameCalls.value.isEmpty)
+                    } else {
+                        #expect(finalRetained.info.windowName == "Project title")
+                        #expect(finalMoved.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(
+        arguments: [
+            "edit-old-after-launch-in-flight",
+            "edit-old-after-launch-lost-ack",
+            "edit-new-revert-cli-restart",
+            "edit-new-same-target-cli-restart",
+        ],
+        ["confirmResume", "checkPendingRestore", "captureSnapshot"]
+    )
+    func splitMigrationWithOverlappingRefreshUsesLiveWindowMembership(scenario: String, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                _ = try await launchTestRole(placement, tmux: tmux, token: UUID())
+
+                let project = try await tmux.createSession(baseName: "project", width: 120, height: 40, firstWindowName: "✦ Old Bot")
+                let siblingBefore = try await tmux.captureWorkspacePane(target: project.paneId)
+                let splitPaneID = try await tmux.splitPane(project.paneId, horizontal: true)
+                let roleBeforeMove = try await tmux.captureWorkspacePane(target: splitPaneID)
+                #expect(roleBeforeMove.identity.windowID == siblingBefore.identity.windowID)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: roleBeforeMove.identity.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let launchPaused = LockIsolated(false)
+                let releaseLaunch = LockIsolated(false)
+                let armRefreshPause = LockIsolated(false)
+                let refreshPaused = LockIsolated(false)
+                let releaseRefresh = LockIsolated(false)
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-split-refresh", serverPID: 207, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-split-refresh" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        let isRoleLaunch = String(data: input, encoding: .utf8)?.contains(AgentRoleRecovery.launchTokenOption) == true
+                        if isRoleLaunch {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        let result = try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                        if isRoleLaunch {
+                            if scenario == "edit-old-after-launch-in-flight" {
+                                launchPaused.setValue(true)
+                                while !releaseLaunch.value {
+                                    try await Task.sleep(for: .milliseconds(10))
+                                }
+                            } else {
+                                return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated lost launch ack".utf8))
+                            }
+                        }
+                        return result
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", splitPaneID, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n787 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        let result = try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                        if armRefreshPause.value, arguments.contains("list-panes"), arguments.contains("-a") {
+                            let shouldPause = refreshPaused.withValue { already in
+                                if already {
+                                    return false
+                                }
+                                already = true
+                                return true
+                            }
+                            if shouldPause {
+                                while !releaseRefresh.value {
+                                    try await Task.sleep(for: .milliseconds(10))
+                                }
+                            }
+                        }
+                        return result
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", splitPaneID, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(roleBeforeMove.info)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    // Populate stale pre-move cache (@1 owns both %1 and %2) before restore.
+                    let preMovePanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: preMovePanes)
+                    #expect(coordinator.tmuxService.hasAuthoritativePaneSnapshot)
+
+                    var restoreTask: Task<Void, Never>?
+                    if scenario == "edit-old-after-launch-in-flight" {
+                        restoreTask = Task {
+                            await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                        }
+                        for _ in 0..<200 where !launchPaused.value {
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                        #expect(launchPaused.value)
+                    } else {
+                        await #expect(throws: AgentRestartError.self) { try await recovery.restore(agentID) }
+                    }
+
+                    // Verify real tmux already split %2 into @2 while coordinator cache is still stale.
+                    let retainedNow = try await tmux.captureWorkspacePane(target: project.paneId)
+                    let movedNow = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    #expect(movedNow.identity.windowID != retainedNow.identity.windowID)
+                    #expect(try await recovery.entry(agentID)?.intent?.pane == nil)
+
+                    // Start an overlapping refreshPanes() and hold its list-panes -a return so
+                    // refreshInFlight stays true with the stale pre-move cache during manual rename.
+                    armRefreshPause.setValue(true)
+                    let overlappingRefresh = Task {
+                        _ = await coordinator.tmuxService.refreshPanes()
+                    }
+                    for _ in 0..<200 where !refreshPaused.value {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    #expect(refreshPaused.value)
+
+                    let router = LiveAPIRequestRouter(
+                        onWindowSetName: { windowId, name in
+                            try await coordinator.renameCLIWindow(windowId, name: name)
+                        }
+                    )
+
+                    if scenario == "edit-old-after-launch-in-flight" {
+                        _ = try await coordinator.renameTerminalWindow(
+                            retainedNow.info.stableWindowId,
+                            name: "Project title",
+                            expectedWorkspacePane: retainedNow.identity,
+                            expectedAgentTarget: nil
+                        )
+                        let intentDuringRefresh = try #require(try await recovery.entry(agentID)?.intent)
+                        #expect(intentDuringRefresh.title == "✦ Lost Reply")
+                        #expect(intentDuringRefresh.titleSyncDone != true)
+                    } else if scenario == "edit-old-after-launch-lost-ack" {
+                        let response = await router.handleRequest(
+                            JSONRPCRequest(id: "cli-old-refresh", method: "window.set_name", params: [
+                                "window_id": .string(retainedNow.info.stableWindowId),
+                                "name": .string("Project title"),
+                            ])
+                        )
+                        #expect(response.error == nil)
+                        let intentDuringRefresh = try #require(try await recovery.entry(agentID)?.intent)
+                        #expect(intentDuringRefresh.title == "✦ Lost Reply")
+                        #expect(intentDuringRefresh.titleSyncDone != true)
+                    } else if scenario == "edit-new-revert-cli-restart" {
+                        let first = await router.handleRequest(
+                            JSONRPCRequest(id: "cli-new-1", method: "window.set_name", params: [
+                                "window_id": .string(movedNow.info.stableWindowId),
+                                "name": .string("Manual Bot"),
+                            ])
+                        )
+                        #expect(first.error == nil)
+                        let second = await router.handleRequest(
+                            JSONRPCRequest(id: "cli-new-2", method: "window.set_name", params: [
+                                "window_id": .string(movedNow.info.stableWindowId),
+                                "name": .string("✦ Old Bot"),
+                            ])
+                        )
+                        #expect(second.error == nil)
+                        let intentAfterCLI = try #require(try await recovery.entry(agentID)?.intent)
+                        #expect(intentAfterCLI.title == nil)
+                        #expect(intentAfterCLI.titleSyncDone == true)
+                    } else {
+                        let direct = await router.handleRequest(
+                            JSONRPCRequest(id: "cli-new-target", method: "window.set_name", params: [
+                                "window_id": .string(movedNow.info.stableWindowId),
+                                "name": .string("✦ Lost Reply"),
+                            ])
+                        )
+                        #expect(direct.error == nil)
+                        let intentAfterCLI = try #require(try await recovery.entry(agentID)?.intent)
+                        #expect(intentAfterCLI.title == nil)
+                        #expect(intentAfterCLI.titleSyncDone == true)
+                    }
+
+                    releaseRefresh.setValue(true)
+                    await overlappingRefresh.value
+                    if let restoreTask {
+                        releaseLaunch.setValue(true)
+                        await restoreTask.value
+                    }
+
+                    let simulateRestart = scenario == "edit-new-revert-cli-restart" || scenario == "edit-new-same-target-cli-restart"
+                    let activeCoordinator: AppCoordinator
+                    let activeRegistry: PluginRegistry
+                    let activeRecovery: AgentRoleRecovery
+                    if simulateRestart {
+                        await registry.disable("codex")
+                        let restarted = makeCoordinator(f, socket: socket)
+                        restarted.tmuxService.zdotDirOverride = f.root.path
+                        restarted.tmuxService.workflowInputGate = f.gate
+                        restarted.orbieSessionPlacement = OrbieSessionPlacement(hostID: f.hostID, tmux: restarted.tmuxService)
+                        restarted.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                        let newRegistry = PluginRegistry()
+                        restarted.pluginRegistry = newRegistry
+                        try await newRegistry.enable("codex", host: MockPluginHost(), env: .init(
+                            pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                            settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                            marketplaceSource: f.root
+                        ))
+                        restarted.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                        activeCoordinator = restarted
+                        activeRegistry = newRegistry
+                        activeRecovery = try #require(restarted.agentRoleRecovery)
+                    } else {
+                        activeCoordinator = coordinator
+                        activeRegistry = registry
+                        activeRecovery = recovery
+                    }
+
+                    let savedIntent = try #require(try await activeRecovery.entry(agentID)?.intent)
+                    let current = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    let refreshedPanes = await activeCoordinator.tmuxService.refreshPanes()
+                    activeCoordinator.windowManager.updatePaneStates(from: refreshedPanes)
+                    var state = try #require(activeCoordinator.windowManager.paneStates[splitPaneID])
+                    state.agentSession = .init(paneId: splitPaneID, pluginID: "codex", state: .idle, processRuntimeID: "runtime-split-refresh")
+                    state.claudeSessionID = conversationID
+                    activeCoordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 787, processRuntimeID: "runtime-split-refresh",
+                        workspacePane: current.identity, paneID: splitPaneID, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "confirmResume" {
+                        try await activeRecovery.confirmResume(live)
+                    } else if route == "checkPendingRestore" {
+                        let verified = try #require(try await activeRecovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "787", runtimeID: "runtime-split-refresh")
+                        let snapshot = WorkspaceRecoveryPane(id: roleBeforeMove.identity.paneID, runtimeID: splitPaneID, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await activeRecovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["787"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-split-refresh" }
+                        )
+                    }
+
+                    if !simulateRestart {
+                        for _ in 0..<100 {
+                            if activeCoordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                                break
+                            }
+                            try await Task.sleep(for: .milliseconds(10))
+                        }
+                    }
+                    await activeCoordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    try await Task.sleep(for: .milliseconds(50))
+                    await activeCoordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(try await activeRecovery.entry(agentID)?.intent == nil)
+                    let finalRetained = try await tmux.captureWorkspacePane(target: project.paneId)
+                    let finalMoved = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    if scenario == "edit-new-revert-cli-restart" {
+                        #expect(finalRetained.info.windowName == "✦ Old Bot")
+                        #expect(finalMoved.info.windowName == "✦ Old Bot")
+                        #expect(renameCalls.value.isEmpty)
+                    } else if scenario == "edit-new-same-target-cli-restart" {
+                        #expect(finalRetained.info.windowName == "✦ Old Bot")
+                        #expect(finalMoved.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value.isEmpty)
+                    } else {
+                        #expect(finalRetained.info.windowName == "Project title")
+                        #expect(finalMoved.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await activeRegistry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test
+    func resumedRoleTitleSyncWaitsForOverlappingBackgroundRefreshOnImmediateRestore() async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: "✦ Old Bot", expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let delayNextRefresh = LockIsolated(false)
+                let refreshInFlightObserved = LockIsolated(false)
+                let startBackgroundRefresh = LockIsolated<(@Sendable () -> Void)?>(nil)
+                let backgroundTasks = LockIsolated<[Task<Void, Never>]>([])
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-immediate-bg", serverPID: 208, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-immediate-bg" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        if let script = String(data: input, encoding: .utf8), script.contains(AgentRoleRecovery.launchTokenOption) {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        return try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { path, arguments, environment, timeout, launch in
+                        let result = try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                        if arguments.contains(where: { $0.contains("Lost Reply") }) {
+                            delayNextRefresh.setValue(true)
+                            startBackgroundRefresh.value?()
+                            for _ in 0..<200 where !refreshInFlightObserved.value {
+                                try await Task.sleep(for: .milliseconds(5))
+                            }
+                        }
+                        return result
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n788 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        let result = try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                        if arguments.contains("list-panes"), arguments.contains("-a") {
+                            let shouldDelay = delayNextRefresh.withValue { armed -> Bool in
+                                guard armed else { return false }
+                                armed = false
+                                return true
+                            }
+                            if shouldDelay {
+                                refreshInFlightObserved.setValue(true)
+                                // Independently timed background refresh return (never waits for sync task).
+                                try await Task.sleep(for: .milliseconds(120))
+                            }
+                        }
+                        return result
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    startBackgroundRefresh.setValue {
+                        let task = Task { @MainActor in
+                            _ = await coordinator.tmuxService.refreshPanes()
+                        }
+                        backgroundTasks.withValue { $0.append(task) }
+                    }
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    // Populate stale "✦ Old Bot" cache before restore and make live observation ready immediately.
+                    let initialPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: initialPanes)
+                    var state = try #require(coordinator.windowManager.paneStates[source.paneId])
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-immediate-bg")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 788, processRuntimeID: "runtime-immediate-bg",
+                        workspacePane: original, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · ✦ Old Bot", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    let restored = try await recovery.restore(agentID)
+                    #expect(restored.conversationID == conversationID)
+                    #expect(refreshInFlightObserved.value)
+
+                    for _ in 0..<100 {
+                        if !coordinator.roleResumeTitleSyncTasks.isEmpty || !renameCalls.value.isEmpty {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    for task in coordinator.roleResumeTitleSyncTasks.values {
+                        await task.value
+                    }
+                    for bg in backgroundTasks.value {
+                        await bg.value
+                    }
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(try await tmux.captureWorkspacePane(target: source.paneId).info.windowName == "✦ Lost Reply")
+                    #expect(renameCalls.value == ["✦ Lost Reply"])
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(
+        arguments: [
+            "normal-delayed",
+            "launch-lost-ack-compensation",
+            "window-rename-not-sent-compensation",
+            "manual-rename-during-refresh-wait",
+        ],
+        ["confirmResume", "checkPendingRestore", "captureSnapshot"]
+    )
+    func resumedRoleTitleSyncWaitsForOverlappingBackgroundRefreshAcrossConfirmationRoutes(scenario: String, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                let shared = try await launchTestRole(placement, tmux: tmux, token: UUID())
+                let source = try #require(tmux.panes.first { $0.workspaceIdentity?.isSamePane(as: shared) == true })
+                let original = try #require(source.workspaceIdentity)
+                try await tmux.renameWindow(target: source.stableWindowId, name: "✦ Old Bot", expectedWorkspacePane: original)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: original.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let failedFirstWindowRename = LockIsolated(false)
+                let delayNextRefresh = LockIsolated(false)
+                let refreshInFlightObserved = LockIsolated(false)
+                let startBackgroundRefresh = LockIsolated<(@Sendable () -> Void)?>(nil)
+                let backgroundTasks = LockIsolated<[Task<Void, Never>]>([])
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-delayed-bg", serverPID: 209, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+                let refreshDelayMs = scenario == "manual-rename-during-refresh-wait" ? 220 : 120
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-delayed-bg" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        let isRoleLaunch = String(data: input, encoding: .utf8)?.contains(AgentRoleRecovery.launchTokenOption) == true
+                        if isRoleLaunch {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        let result = try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                        if isRoleLaunch, scenario == "launch-lost-ack-compensation" {
+                            return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated lost launch ack".utf8))
+                        }
+                        return result
+                    }
+                    $0[ProcessRunner.self].runWithLaunch = { path, arguments, environment, timeout, launch in
+                        if arguments.contains(where: { $0.contains("Lost Reply") }) {
+                            if scenario == "window-rename-not-sent-compensation" {
+                                let shouldFail = failedFirstWindowRename.withValue { already -> Bool in
+                                    if already {
+                                        return false
+                                    }
+                                    already = true
+                                    return true
+                                }
+                                if shouldFail {
+                                    return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated rename not sent".utf8))
+                                }
+                            }
+                            let result = try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                            if scenario == "launch-lost-ack-compensation" || scenario == "window-rename-not-sent-compensation" {
+                                delayNextRefresh.setValue(true)
+                                startBackgroundRefresh.value?()
+                                for _ in 0..<200 where !refreshInFlightObserved.value {
+                                    try await Task.sleep(for: .milliseconds(5))
+                                }
+                            }
+                            return result
+                        }
+                        return try await runner.runWithLaunch(executable: path, arguments: arguments, environment: environment, timeout: timeout, launch: launch)
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", source.paneId, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n789 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        let result = try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                        if arguments.contains("list-panes"), arguments.contains("-a") {
+                            let shouldDelay = delayNextRefresh.withValue { armed -> Bool in
+                                guard armed else { return false }
+                                armed = false
+                                return true
+                            }
+                            if shouldDelay {
+                                refreshInFlightObserved.setValue(true)
+                                // Independently timed background refresh return (never waits for sync task).
+                                try await Task.sleep(for: .milliseconds(refreshDelayMs))
+                            }
+                        }
+                        return result
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    startBackgroundRefresh.setValue {
+                        let task = Task { @MainActor in
+                            _ = await coordinator.tmuxService.refreshPanes()
+                        }
+                        backgroundTasks.withValue { $0.append(task) }
+                    }
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", source.paneId, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(source)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    // Populate stale "✦ Old Bot" cache before restore.
+                    let initialPanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: initialPanes)
+
+                    if scenario == "launch-lost-ack-compensation" {
+                        await #expect(throws: AgentRestartError.self) { try await recovery.restore(agentID) }
+                    } else {
+                        await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    }
+
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+                    var state = try #require(coordinator.windowManager.paneStates[source.paneId])
+                    // Keep stale "✦ Old Bot" title in cache right before confirmation.
+                    state.windowName = "✦ Old Bot"
+                    state.agentSession = .init(paneId: source.paneId, pluginID: "codex", state: .idle, processRuntimeID: "runtime-delayed-bg")
+                    state.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([state])
+
+                    if scenario == "normal-delayed" || scenario == "manual-rename-during-refresh-wait" {
+                        delayNextRefresh.setValue(true)
+                        startBackgroundRefresh.value?()
+                        for _ in 0..<200 where !refreshInFlightObserved.value {
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                        #expect(refreshInFlightObserved.value)
+                    }
+
+                    let current = try await tmux.captureWorkspacePane(target: source.paneId)
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 789, processRuntimeID: "runtime-delayed-bg",
+                        workspacePane: current.identity, paneID: source.paneId, conversationID: conversationID,
+                        displayName: "Orbie · \(current.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "confirmResume" {
+                        try await recovery.confirmResume(live)
+                    } else if route == "checkPendingRestore" {
+                        let verified = try #require(try await recovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: state)), processID: "789", runtimeID: "runtime-delayed-bg")
+                        let snapshot = WorkspaceRecoveryPane(id: original.paneID, runtimeID: source.paneId, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await recovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: state,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["789"]),
+                            scanAvailable: true,
+                            windowName: current.info.windowName,
+                            runtimeID: { _ in "runtime-delayed-bg" }
+                        )
+                    }
+
+                    for _ in 0..<100 {
+                        if coordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+
+                    if scenario == "manual-rename-during-refresh-wait" {
+                        // User manually renames while post-resume sync is awaiting the background refresh.
+                        try await Task.sleep(for: .milliseconds(30))
+                        _ = try await coordinator.renameTerminalWindow(
+                            source.stableWindowId,
+                            name: "Manual Choice",
+                            expectedWorkspacePane: original,
+                            expectedAgentTarget: nil
+                        )
+                    }
+
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    for bg in backgroundTasks.value {
+                        await bg.value
+                    }
+                    try await Task.sleep(for: .milliseconds(30))
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(refreshInFlightObserved.value)
+                    #expect(try await recovery.entry(agentID)?.intent == nil)
+                    let finalPane = try await tmux.captureWorkspacePane(target: source.paneId)
+                    if scenario == "manual-rename-during-refresh-wait" {
+                        #expect(finalPane.info.windowName == "Manual Choice")
+                        #expect(coordinator.windowRenameTitles[original.windowID] == "Manual Choice")
+                        #expect(renameCalls.value.isEmpty)
+                    } else {
+                        #expect(finalPane.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test
+    func splitMigrationSameTitleImmediateConfirmWaitsForStaleWindowCache() async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                _ = try await launchTestRole(placement, tmux: tmux, token: UUID())
+
+                let project = try await tmux.createSession(baseName: "project", width: 120, height: 40, firstWindowName: "✦ Lost Reply")
+                let siblingBefore = try await tmux.captureWorkspacePane(target: project.paneId)
+                let splitPaneID = try await tmux.splitPane(project.paneId, horizontal: true)
+                let roleBeforeMove = try await tmux.captureWorkspacePane(target: splitPaneID)
+                #expect(roleBeforeMove.identity.windowID == siblingBefore.identity.windowID)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: roleBeforeMove.identity.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let delayNextRefresh = LockIsolated(false)
+                let refreshInFlightObserved = LockIsolated(false)
+                let startBackgroundRefresh = LockIsolated<(@Sendable () -> Void)?>(nil)
+                let publishLiveAfterLaunch = LockIsolated<(@Sendable () async -> Void)?>(nil)
+                let backgroundTasks = LockIsolated<[Task<Void, Never>]>([])
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-split-immediate", serverPID: 210, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-split-immediate" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        let isRoleLaunch = String(data: input, encoding: .utf8)?.contains(AgentRoleRecovery.launchTokenOption) == true
+                        if isRoleLaunch {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        let result = try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                        if isRoleLaunch {
+                            await publishLiveAfterLaunch.value?()
+                            delayNextRefresh.setValue(true)
+                            startBackgroundRefresh.value?()
+                            for _ in 0..<200 where !refreshInFlightObserved.value {
+                                try await Task.sleep(for: .milliseconds(5))
+                            }
+                        }
+                        return result
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", splitPaneID, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n790 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        let result = try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                        if arguments.contains("list-panes"), arguments.contains("-a") {
+                            let shouldDelay = delayNextRefresh.withValue { armed -> Bool in
+                                guard armed else { return false }
+                                armed = false
+                                return true
+                            }
+                            if shouldDelay {
+                                refreshInFlightObserved.setValue(true)
+                                try await Task.sleep(for: .milliseconds(150))
+                            }
+                        }
+                        return result
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    startBackgroundRefresh.setValue {
+                        let task = Task { @MainActor in
+                            _ = await coordinator.tmuxService.refreshPanes()
+                        }
+                        backgroundTasks.withValue { $0.append(task) }
+                    }
+                    publishLiveAfterLaunch.setValue {
+                        if let moved = try? await tmux.captureWorkspacePane(target: splitPaneID) {
+                            await MainActor.run {
+                                let live = AgentWorkflowInstance(
+                                    id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 790, processRuntimeID: "runtime-split-immediate",
+                                    workspacePane: moved.identity, paneID: splitPaneID, conversationID: conversationID,
+                                    displayName: "Orbie · ✦ Lost Reply", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                                )
+                                f.observations = [AgentWorkflowObservation(live)]
+                            }
+                        }
+                    }
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", splitPaneID, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(roleBeforeMove.info)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    // Populate stale pre-move @1 cache with identical title "✦ Lost Reply".
+                    let preMovePanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: preMovePanes)
+                    var staleState = try #require(coordinator.windowManager.paneStates[splitPaneID])
+                    staleState.agentSession = .init(paneId: splitPaneID, pluginID: "codex", state: .idle, processRuntimeID: "runtime-split-immediate")
+                    staleState.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([staleState])
+                    #expect(coordinator.windowManager.paneStates[splitPaneID]?.workspaceIdentity?.windowID == roleBeforeMove.identity.windowID)
+
+                    let restored = try await recovery.restore(agentID)
+                    #expect(restored.conversationID == conversationID)
+                    #expect(restored.workspacePane.windowID != roleBeforeMove.identity.windowID)
+                    #expect(refreshInFlightObserved.value)
+
+                    for _ in 0..<100 {
+                        if !coordinator.roleResumeTitleSyncTasks.isEmpty || !renameCalls.value.isEmpty {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    for task in coordinator.roleResumeTitleSyncTasks.values {
+                        await task.value
+                    }
+                    for bg in backgroundTasks.value {
+                        await bg.value
+                    }
+
+                    // Re-confirming must not replay the native rename.
+                    try await recovery.confirmResume(restored)
+                    try await Task.sleep(for: .milliseconds(30))
+                    for task in coordinator.roleResumeTitleSyncTasks.values {
+                        await task.value
+                    }
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(try await recovery.entry(agentID)?.intent == nil)
+                    let finalMoved = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    #expect(finalMoved.identity.windowID != roleBeforeMove.identity.windowID)
+                    #expect(finalMoved.info.windowName == "✦ Lost Reply")
+                    #expect(renameCalls.value == ["✦ Lost Reply"])
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
+    @Test(
+        arguments: [
+            "same-title-normal",
+            "same-title-launch-lost-ack",
+            "old-title-launch-lost-ack",
+            "same-title-manual-rename-during-wait",
+        ],
+        ["confirmResume", "checkPendingRestore", "captureSnapshot"]
+    )
+    func splitMigrationStaleWindowCacheSyncsAndHonorsManualRename(scenario: String, route: String) async throws {
+        try await withTmux { tmux, _, socket in
+            let f = try await AgentInteractionTestSupport()
+            do {
+                tmux.zdotDirOverride = f.root.path
+                let placement = OrbieSessionPlacement(hostID: f.hostID, tmux: tmux)
+                _ = try await launchTestRole(placement, tmux: tmux, token: UUID())
+
+                let initialTitle = scenario == "old-title-launch-lost-ack" ? "✦ Old Bot" : "✦ Lost Reply"
+                let project = try await tmux.createSession(baseName: "project", width: 120, height: 40, firstWindowName: initialTitle)
+                let siblingBefore = try await tmux.captureWorkspacePane(target: project.paneId)
+                let splitPaneID = try await tmux.splitPane(project.paneId, horizontal: true)
+                let roleBeforeMove = try await tmux.captureWorkspacePane(target: splitPaneID)
+                #expect(roleBeforeMove.identity.windowID == siblingBefore.identity.windowID)
+
+                var bot = OrbiterBot()
+                bot.icon = "✦"
+                bot.name = "Lost Reply"
+                bot.directory = f.root.path
+                let agentID = AgentID(hostID: f.hostID, paneID: roleBeforeMove.identity.paneID)
+                try await OrbiterStore(paths: f.paths, hostID: f.hostID).save(.init(hostID: f.hostID, agents: [OrbiterRecord(bot: bot, agentID: agentID)]))
+
+                let executable = f.root.appendingPathComponent("fixture-codex")
+                try "#!/bin/sh\nexec /bin/cat\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+                let runner = ProcessRunner.liveValue
+                let launchAttempts = LockIsolated(0)
+                let delayNextRefresh = LockIsolated(false)
+                let refreshInFlightObserved = LockIsolated(false)
+                let startBackgroundRefresh = LockIsolated<(@Sendable () -> Void)?>(nil)
+                let backgroundTasks = LockIsolated<[Task<Void, Never>]>([])
+                let renameCalls = LockIsolated<[String]>([])
+                let conversationID = UUID().uuidString
+                let caps = CodexNativeControlCapabilities(threadNameSet: true, threadSettingsUpdate: true, modelList: true, threadReadSettings: true)
+                let nativeBinding = CodexNativeChatBinding(
+                    runtimeID: "runtime-split-stale", serverPID: 211, serverRuntimeID: "sr", socketPath: "/tmp/s",
+                    conversationID: conversationID, selectionState: .verified, hasHadConversation: true, selectionEpoch: 1,
+                    controlCapabilities: caps
+                )
+                let isLostAck = scenario == "same-title-launch-lost-ack" || scenario == "old-title-launch-lost-ack"
+                let refreshDelayMs = scenario == "same-title-manual-rename-during-wait" ? 220 : 150
+
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in f.root.path }
+                    $0[RoomDirectoryClient.self].resolve = { $0 }
+                    $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime-split-stale" }
+                    $0[CodexNativeChatClient.self].binding = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].bindingAtLaunch = { _, _ in nativeBinding }
+                    $0[CodexNativeChatClient.self].rename = { _, _, convID, titleFile, _, beforeWrite in
+                        #expect(convID == conversationID)
+                        let title = try! String(contentsOf: titleFile, encoding: .utf8)
+                        try! await MainActor.run {
+                            try beforeWrite { renameCalls.withValue { $0.append(title) } }
+                        }
+                        return .applied(title)
+                    }
+                    $0[ProcessRunner.self].runWithInput = { path, arguments, environment, timeout, input in
+                        let isRoleLaunch = String(data: input, encoding: .utf8)?.contains(AgentRoleRecovery.launchTokenOption) == true
+                        if isRoleLaunch {
+                            launchAttempts.withValue { $0 += 1 }
+                        }
+                        let result = try await runner.runWithInput(executable: path, arguments: arguments, environment: environment, timeout: timeout, input: input)
+                        if isRoleLaunch, isLostAck {
+                            return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("simulated lost launch ack".utf8))
+                        }
+                        return result
+                    }
+                    $0[ProcessRunner.self].run = { path, arguments, environment, timeout in
+                        if path == "/bin/ps", arguments == ["-eo", "pid,ppid,comm"] {
+                            let panePID = try await runner.run(executable: "/opt/homebrew/bin/tmux", arguments: ["-S", socket, "display-message", "-p", "-t", splitPaneID, "#{pane_pid}"], environment: ["TMUX": "", "TMUX_PANE": ""], timeout: 5).stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return ProcessResult(exitCode: 0, stdout: Data("PID PPID COMM\n\(panePID) 1 zsh\n791 \(panePID) codex\n".utf8), stderr: Data())
+                        }
+                        let result = try await runner.run(executable: path, arguments: arguments, environment: environment, timeout: timeout)
+                        if arguments.contains("list-panes"), arguments.contains("-a") {
+                            let shouldDelay = delayNextRefresh.withValue { armed -> Bool in
+                                guard armed else { return false }
+                                armed = false
+                                return true
+                            }
+                            if shouldDelay {
+                                refreshInFlightObserved.setValue(true)
+                                try await Task.sleep(for: .milliseconds(refreshDelayMs))
+                            }
+                        }
+                        return result
+                    }
+                } operation: {
+                    let coordinator = makeCoordinator(f, socket: socket)
+                    coordinator.tmuxService.zdotDirOverride = f.root.path
+                    coordinator.tmuxService.workflowInputGate = f.gate
+                    coordinator.orbieSessionPlacement = placement
+                    coordinator.roleResumeTitleSyncRetryDelays = [.milliseconds(20)]
+                    startBackgroundRefresh.setValue {
+                        let task = Task { @MainActor in
+                            _ = await coordinator.tmuxService.refreshPanes()
+                        }
+                        backgroundTasks.withValue { $0.append(task) }
+                    }
+                    let registry = PluginRegistry()
+                    coordinator.pluginRegistry = registry
+                    try await registry.enable("codex", host: MockPluginHost(), env: .init(
+                        pluginRoot: f.root, stateDir: f.root, appVersion: "test",
+                        settings: JSONEncoder().encode(CodexSettings(commandPath: executable.path, exportTelemetry: false)),
+                        marketplaceSource: f.root
+                    ))
+                    coordinator.setupAgentRoleRecovery(hostID: f.hostID, paths: f.paths)
+                    let recovery = try #require(coordinator.agentRoleRecovery)
+                    let descriptor = AgentResumeDescriptor(
+                        pluginID: "codex", sessionID: conversationID, projectPath: f.root.path,
+                        configurationRoot: f.root.path, usesDefaultConfiguration: false, executable: executable.path
+                    )
+                    try await recovery.capture(agentID, descriptor: descriptor, invalidated: false)
+
+                    let stopped = try await tmux.runTmuxCommand(["respawn-pane", "-k", "-t", splitPaneID, "/bin/zsh", "-f"])
+                    try #require(stopped.isSuccess)
+                    for _ in 0..<100 {
+                        do {
+                            _ = try await coordinator.tmuxService.stoppedRoleSnapshot(roleBeforeMove.info)
+                            break
+                        } catch { try await Task.sleep(for: .milliseconds(10)) }
+                    }
+
+                    // Populate stale pre-move @1 cache before restore and intentionally keep it unrefreshed.
+                    let preMovePanes = await coordinator.tmuxService.refreshPanes()
+                    coordinator.windowManager.updatePaneStates(from: preMovePanes)
+                    var staleState = try #require(coordinator.windowManager.paneStates[splitPaneID])
+                    #expect(staleState.workspaceIdentity?.windowID == roleBeforeMove.identity.windowID)
+
+                    if isLostAck {
+                        await #expect(throws: AgentRestartError.self) { try await recovery.restore(agentID) }
+                    } else {
+                        await #expect(throws: AgentRoleRecovery.Starting.self) { try await recovery.restore(agentID) }
+                    }
+
+                    let moved = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    #expect(moved.identity.windowID != roleBeforeMove.identity.windowID)
+                    let savedIntent = try #require(try await recovery.entry(agentID)?.intent)
+
+                    // Attach live agent metadata onto the still-stale @1 cached PaneState (no post-move refresh).
+                    staleState.agentSession = .init(paneId: splitPaneID, pluginID: "codex", state: .idle, processRuntimeID: "runtime-split-stale")
+                    staleState.claudeSessionID = conversationID
+                    coordinator.windowManager.setPaneStatesForPreview([staleState])
+                    #expect(coordinator.windowManager.paneStates[splitPaneID]?.workspaceIdentity?.windowID == roleBeforeMove.identity.windowID)
+
+                    if !isLostAck {
+                        delayNextRefresh.setValue(true)
+                        startBackgroundRefresh.value?()
+                        for _ in 0..<200 where !refreshInFlightObserved.value {
+                            try await Task.sleep(for: .milliseconds(5))
+                        }
+                        #expect(refreshInFlightObserved.value)
+                    }
+
+                    let live = AgentWorkflowInstance(
+                        id: UUID(), hostID: f.hostID, pluginID: "codex", processID: 791, processRuntimeID: "runtime-split-stale",
+                        workspacePane: moved.identity, paneID: splitPaneID, conversationID: conversationID,
+                        displayName: "Orbie · \(moved.info.windowName)", workingDirectory: f.root.path, capabilities: nil, readiness: .ready
+                    )
+                    f.observations = [AgentWorkflowObservation(live)]
+
+                    if route == "confirmResume" {
+                        try await recovery.confirmResume(live)
+                    } else if route == "checkPendingRestore" {
+                        let verified = try #require(try await recovery.checkPendingRestore(agentID))
+                        #expect(verified.conversationID == conversationID)
+                    } else {
+                        let identity = try AgentSessionIdentity(source: #require(AgentForkSource(pane: staleState)), processID: "791", runtimeID: "runtime-split-stale")
+                        let snapshot = WorkspaceRecoveryPane(id: roleBeforeMove.identity.paneID, runtimeID: splitPaneID, directory: f.root.path, agent: descriptor, agentIdentity: identity)
+                        try await recovery.captureSnapshot(
+                            agentID,
+                            pane: snapshot,
+                            state: staleState,
+                            detected: .init(path: f.root.path, pluginID: "codex", processIDs: ["791"]),
+                            scanAvailable: true,
+                            windowName: staleState.windowName,
+                            runtimeID: { _ in "runtime-split-stale" }
+                        )
+                    }
+
+                    for _ in 0..<100 {
+                        if coordinator.roleResumeTitleSyncTasks[savedIntent.id] != nil || !renameCalls.value.isEmpty {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+
+                    if scenario == "same-title-manual-rename-during-wait" {
+                        try await Task.sleep(for: .milliseconds(30))
+                        _ = try await coordinator.renameTerminalWindow(
+                            moved.info.stableWindowId,
+                            name: "Manual Choice",
+                            expectedWorkspacePane: moved.identity,
+                            expectedAgentTarget: nil
+                        )
+                    }
+
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+                    for bg in backgroundTasks.value {
+                        await bg.value
+                    }
+                    try await Task.sleep(for: .milliseconds(30))
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    // Duplicate confirmation must not replay.
+                    try await recovery.confirmResume(live)
+                    try await Task.sleep(for: .milliseconds(30))
+                    await coordinator.roleResumeTitleSyncTasks[savedIntent.id]?.value
+
+                    #expect(launchAttempts.value == 1)
+                    #expect(try await recovery.entry(agentID)?.intent == nil)
+                    let finalMoved = try await tmux.captureWorkspacePane(target: splitPaneID)
+                    #expect(finalMoved.identity.windowID == moved.identity.windowID)
+                    if scenario == "same-title-manual-rename-during-wait" {
+                        #expect(finalMoved.info.windowName == "Manual Choice")
+                        #expect(coordinator.windowRenameTitles[moved.identity.windowID] == "Manual Choice")
+                        #expect(renameCalls.value.isEmpty)
+                    } else {
+                        #expect(finalMoved.info.windowName == "✦ Lost Reply")
+                        #expect(renameCalls.value == ["✦ Lost Reply"])
+                    }
+                    await registry.disable("codex")
+                }
+            } catch {
+                try await f.cleanup()
+                throw error
+            }
+            try await f.cleanup()
+        }
+    }
+
     private func withTmux(_ body: @MainActor (TmuxService, UUID, String) async throws -> Void) async throws {
         let binary = "/opt/homebrew/bin/tmux"
         try #require(FileManager.default.isExecutableFile(atPath: binary))

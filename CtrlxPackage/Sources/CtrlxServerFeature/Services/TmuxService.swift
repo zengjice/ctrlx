@@ -984,11 +984,12 @@ final public class TmuxService {
     }
 
     /// A refresh which began before the move may still publish the old routes.
-    func refreshAfterTabMove() async {
+    @discardableResult
+    func refreshAfterTabMove() async -> [PaneInfo] {
         while refreshInFlight {
             await withCheckedContinuation { paneRefreshWaiters.append($0) }
         }
-        await refreshPanes()
+        return await refreshPanes()
     }
 
     /// Placement needs all session routes from a successful read, not the UI's
@@ -1197,6 +1198,29 @@ final public class TmuxService {
             throw TmuxError.commandFailed(message: "The terminal changed while resolving the command. Try again.")
         }
         return (current, identity)
+    }
+
+    /// Reads the live pane UUIDs currently belonging to `target` directly from tmux,
+    /// bypassing `refreshInFlight` caching so overlapping refreshes never supply stale membership.
+    func liveWindowPaneIDs(
+        target: String,
+        expectedWindowID: UUID,
+        expectedServerID: String?
+    ) async throws -> Set<UUID> {
+        let result = try await runTmuxCommand(["list-panes", "-t", target, "-F", Self.paneListFormat])
+        guard result.isSuccess else {
+            throw TmuxError.commandFailed(message: result.stderrString)
+        }
+        return Set(
+            result.stdoutString
+                .split(separator: "\n")
+                .compactMap { PaneInfo(fromTmuxOutput: String($0))?.workspaceIdentity }
+                .filter { identity in
+                    identity.windowID == expectedWindowID
+                        && (expectedServerID == nil || identity.serverID == expectedServerID)
+                }
+                .map(\.paneID)
+        )
     }
 
     /// Detects tmux panes that have a running coding-agent process as a descendant.
@@ -3281,7 +3305,8 @@ final public class TmuxService {
         if let windowName, !windowName.isEmpty {
             // Set the name at creation so the tab label is correct from the
             // first frame, before any `rename-window` round trip.
-            args += ["-n", windowName]
+            // tmux expands `#` formats in `-n`, so escape literal `#` once.
+            args += ["-n", Self.literalWindowName(windowName)]
         }
 
         let command = await instrumentedShellCommand()
@@ -3337,18 +3362,48 @@ final public class TmuxService {
         return paneId
     }
 
+    /// Escapes `#` once so tmux format expansion in `new-session -n`,
+    /// `new-window -n`, and `rename-window` preserves the literal title.
+    nonisolated static func literalWindowName(_ name: String) -> String {
+        name.replacingOccurrences(of: "#", with: "##")
+    }
+
     /// Renames an existing tmux window.
     /// - Parameters:
     ///   - target: The window target in the form `sessionName:windowIndex`.
     ///   - name: The new window name.
     public func renameWindow(target: String, name: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
         // tmux expands formats in rename-window; preserve the entered title.
-        let literalName = name.replacingOccurrences(of: "#", with: "##")
+        let literalName = Self.literalWindowName(name)
         _ = try await runWorkspaceCommand([[
             "rename-window",
             "-t", target,
             "--", literalName,
         ]], target: target, identity: expectedWorkspacePane, scope: .window)
+    }
+
+    /// Renames a tmux window atomically inside tmux's command queue only when
+    /// both its persistent window identity and current `window_name` match.
+    /// Returns `false` if the window identity or title changed before write.
+    func renameWindowIfUnchanged(
+        target: String,
+        from expectedWindowName: String,
+        to name: String,
+        expectedWorkspacePane: WorkspacePaneIdentity,
+        launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil
+    ) async throws -> Bool {
+        let literalName = Self.literalWindowName(name)
+        let expectedCondition = "#{==:#{window_name},\(AgentModelTmuxSubmission.escapeTmuxFormatLiteral(expectedWindowName))}"
+        let arguments = try WorkspaceTerminalInputGuard.arguments(
+            target: target,
+            identity: expectedWorkspacePane,
+            scope: .window,
+            extraCondition: expectedCondition,
+            commands: [["rename-window", "-t", target, "--", literalName]]
+        )
+        let result = try await runTmuxCommand(arguments, launch: launch)
+        guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
+        return result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != WorkspaceTerminalInputGuard.rejection
     }
 
     /// Renames an existing tmux session without recreating its panes.
@@ -3852,7 +3907,7 @@ final public class TmuxService {
     }
 
     /// Known shell executables that indicate an idle pane.
-    static let knownShells: Set = [
+    nonisolated static let knownShells: Set = [
         "bash", "zsh", "sh", "fish", "dash", "csh", "tcsh", "ksh",
     ]
 
@@ -4166,7 +4221,7 @@ final public class TmuxService {
             "new-session",
             "-d", "-P", "-F", TmuxCreatedPane.format,
             "-s", sessionName,
-            "-n", firstWindowName,
+            "-n", Self.literalWindowName(firstWindowName),
             "-x", String(width),
             "-y", String(height),
         ] + allEnvironmentVars.flatMap { ["-e", $0] }

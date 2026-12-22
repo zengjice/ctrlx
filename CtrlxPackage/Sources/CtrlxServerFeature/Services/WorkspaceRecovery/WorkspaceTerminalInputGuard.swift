@@ -31,7 +31,13 @@ enum WorkspaceTerminalInputGuard {
         return commands.enumerated().flatMap { ($0.offset == 0 ? [] : [";"]) + $0.element }
     }
 
-    static func arguments(target: String, identity: WorkspacePaneIdentity, scope: Scope = .pane, commands: [[String]]) throws -> [String] {
+    static func arguments(
+        target: String,
+        identity: WorkspacePaneIdentity,
+        scope: Scope = .pane,
+        extraCondition: String? = nil,
+        commands: [[String]]
+    ) throws -> [String] {
         let serverParts = identity.serverID.split(separator: ":", omittingEmptySubsequences: false)
         guard
             !target.isEmpty,
@@ -44,7 +50,10 @@ enum WorkspaceTerminalInputGuard {
         case .window: (WorkspaceTmuxRecovery.windowKey, identity.windowID)
         case .session: (WorkspaceTmuxRecovery.sessionKey, identity.sessionID)
         }
-        let condition = "#{&&:#{==:#{pid}:#{start_time},\(identity.serverID)},#{==:#{\(key)},\(id.uuidString)}}"
+        var condition = "#{&&:#{==:#{pid}:#{start_time},\(identity.serverID)},#{==:#{\(key)},\(id.uuidString)}}"
+        if let extraCondition {
+            condition = "#{&&:\(condition),\(extraCondition)}"
+        }
         return arguments(target: target, condition: condition, commands: commands)
     }
 

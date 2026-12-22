@@ -125,10 +125,15 @@ extension AppCoordinator {
         let processNames = pluginRegistry?.processNamesByPlugin ?? [:]
         let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: processNames)
         var capturedPanes: [UUID: WorkspaceRecoveryPane] = [:]
+        var capturedWindowNames: [UUID: String] = [:]
         for sessionIndex in snapshot.sessions.indices {
             for windowIndex in snapshot.sessions[sessionIndex].windows.indices {
+                let windowName = snapshot.sessions[sessionIndex].windows[windowIndex].name
                 for paneIndex in snapshot.sessions[sessionIndex].windows[windowIndex].panes.indices {
                     var pane = snapshot.sessions[sessionIndex].windows[windowIndex].panes[paneIndex]
+                    if capturedWindowNames[pane.id] == nil {
+                        capturedWindowNames[pane.id] = windowName
+                    }
                     if let captured = capturedPanes[pane.id] {
                         snapshot.sessions[sessionIndex].windows[windowIndex].panes[paneIndex] = captured
                         continue
@@ -201,7 +206,15 @@ extension AppCoordinator {
                 for pane in capturedPanes.values {
                     let id = AgentID(hostID: hostID, paneID: pane.id)
                     if roles.contains(id) {
-                        try await roleRecovery.captureSnapshot(id, pane: pane, state: windowManager.paneStates[pane.runtimeID], detected: detected?[pane.runtimeID], scanAvailable: detected != nil, runtimeID: identities.runtimeID)
+                        try await roleRecovery.captureSnapshot(
+                            id,
+                            pane: pane,
+                            state: windowManager.paneStates[pane.runtimeID],
+                            detected: detected?[pane.runtimeID],
+                            scanAvailable: detected != nil,
+                            windowName: capturedWindowNames[pane.id],
+                            runtimeID: identities.runtimeID
+                        )
                     }
                 }
             }
