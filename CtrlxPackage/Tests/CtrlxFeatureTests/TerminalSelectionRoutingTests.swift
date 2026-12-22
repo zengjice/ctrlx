@@ -110,10 +110,11 @@
             }
         }
 
-        @Test("Redraws cannot replace selected text or clear the copy action", arguments: [false, true])
-        func selectionHoldsStreamingRedraw(alternate: Bool) async throws {
+        @Test("Redraws cannot replace selected text or clear the copy action", arguments: ["codex", "claude-code", "antigravity"], [false, true])
+        func selectionHoldsStreamingRedraw(agent: String, alternate: Bool) async throws {
             let (window, view) = await makeView()
             defer { close(window, view) }
+            view.scrollingAgentID = agent
             if alternate {
                 feed(view, "\u{1b}[?1049h")
             }

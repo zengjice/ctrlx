@@ -8,7 +8,7 @@
     @MainActor
     @Suite("iOS fullscreen mouse scrolling", .serialized)
     struct TerminalMouseScrollRoutingTests {
-        @Test("A retained selection keeps both buffers local, independent of Agent name", arguments: ["codex", "traex"], [false, true])
+        @Test("A retained selection keeps both buffers local, independent of Agent name", arguments: ["codex", "traex", "claude-code", "antigravity"], [false, true])
         func selectedDragUsesTheActiveBuffer(agent: String, alternate: Bool) async throws {
             let fixture = TerminalSelectionRoutingTests()
             let (window, view) = await fixture.makeView()
