@@ -58,4 +58,28 @@ struct WorkflowToolbarBadgeTests {
         #expect(state.progressTitle == "Waiting for reply")
         #expect(WorkflowToolbarBadge(run: state, viewedCompletion: false) == .attention)
     }
+
+    @Test
+    func approvalNotificationShowsNeedsApprovalWhileRunningAndClearsBackToRunning() {
+        let hostID = UUID()
+        let node = AgentWorkflowNode(name: "Repair", content: .init(text: "Fix"))
+        let definition = AgentWorkflowDefinition(name: "Bugfix", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+        let run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+        var state = AgentWorkflowRunState(run, currentInstances: [])
+        #expect(state.progressTitle == "Running")
+        #expect(WorkflowToolbarBadge(run: state, viewedCompletion: false) == .running)
+        var approval = AgentWorkflowNotification(run: run, hostID: hostID, kind: .attention)
+        approval.nodeName = "Repair"
+        approval.approvalRequestID = "req-1"
+        approval.attentionDetail = "Run command: ./scripts/unit-tests.sh"
+        state.notification = approval
+        #expect(state.hasPendingApprovalNotification)
+        #expect(state.progressTitle == "Needs approval")
+        #expect(state.pendingApprovalSummary == "Repair: approval required. Run command: ./scripts/unit-tests.sh")
+        #expect(WorkflowToolbarBadge(run: state, viewedCompletion: false) == .attention)
+        state.notification = nil
+        #expect(!state.hasPendingApprovalNotification)
+        #expect(state.progressTitle == "Running")
+        #expect(WorkflowToolbarBadge(run: state, viewedCompletion: false) == .running)
+    }
 }

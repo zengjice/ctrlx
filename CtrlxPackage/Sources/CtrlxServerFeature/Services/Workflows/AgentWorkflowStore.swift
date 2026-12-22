@@ -205,6 +205,97 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     var pendingReceipts: [UUID: AgentWorkflowPendingReceipt]?
     var earlyCompletions: [UUID: [AgentWorkflowContinuationCompletion]]?
     var notifications: [UUID: AgentWorkflowNotification]?
+    var approvalNotifications: [UUID: [AgentWorkflowNotification]]?
+    var suppressedApprovalRunIDs: Set<UUID>?
+
+    func hasActiveFailure(in run: AgentWorkflowRun) -> Bool {
+        if pendingFailure(in: run) != nil {
+            return true
+        }
+        let activeNodeIDs = run.activeNodeIDs
+        var latest: [UUID: AgentWorkflowInvocation] = [:]
+        for call in run.invocations where call.round == run.round && activeNodeIDs.contains(call.nodeID) {
+            latest[call.nodeID] = call
+        }
+        return latest.values.contains { $0.status == .failed }
+    }
+
+    func activeApprovalNotifications(for run: AgentWorkflowRun) -> [AgentWorkflowNotification] {
+        guard
+            let events = approvalNotifications?[run.id], !events.isEmpty,
+            !run.status.isTerminal, run.pendingApproval == nil,
+            suppressedApprovalRunIDs?.contains(run.id) != true,
+            !hasActiveFailure(in: run) else { return [] }
+        if let primary = notifications?[run.id], primary.kind == .completed || run.status == .paused {
+            return []
+        }
+        return events.filter { event in
+            guard event.approvalRequestID != nil else { return false }
+            if let invocationID = event.invocationID {
+                return run.invocations.contains {
+                    $0.id == invocationID && $0.round == run.round
+                        && [.running, .uncertain, .awaitingAcceptance].contains($0.status)
+                }
+            }
+            return true
+        }
+    }
+
+    mutating func migrateLegacyApprovalNotifications() {
+        guard var legacyNotifications = notifications else { return }
+        var migrated = false
+        for (runID, event) in legacyNotifications where event.approvalRequestID != nil {
+            var approvals = approvalNotifications?[runID] ?? []
+            let duplicate = approvals.contains { existing in
+                existing.id == event.id
+                    || (existing.invocationID == event.invocationID && existing.approvalRequestID == event.approvalRequestID)
+            }
+            if !duplicate {
+                approvals.append(event)
+                if approvalNotifications == nil {
+                    approvalNotifications = [:]
+                }
+                approvalNotifications?[runID] = approvals
+            }
+            legacyNotifications.removeValue(forKey: runID)
+            migrated = true
+        }
+        if migrated {
+            notifications = legacyNotifications.isEmpty ? nil : legacyNotifications
+        }
+    }
+
+    func notification(for runID: UUID) -> AgentWorkflowNotification? {
+        let primary = notifications?[runID]
+        guard let run = runs.first(where: { $0.id == runID }) else { return primary }
+        if let primary, primary.kind == .completed || run.status == .paused {
+            return primary
+        }
+        if let latestApproval = activeApprovalNotifications(for: run).last {
+            return latestApproval
+        }
+        return primary
+    }
+
+    var attentionRunIDs: Set<UUID> {
+        Set(runs.compactMap { run in
+            notification(for: run.id)?.needsAttention == true ? run.id : nil
+        })
+    }
+
+    var deliverableNotifications: [AgentWorkflowNotification] {
+        let primary = notifications?.values.filter { $0.viewedAt == nil } ?? []
+        let approvals = runs.flatMap { activeApprovalNotifications(for: $0) }.filter { $0.viewedAt == nil }
+        return (primary + approvals).sorted { $0.createdAt < $1.createdAt }
+    }
+
+    func deliverableNotification(eventID: UUID, runID: UUID) -> AgentWorkflowNotification? {
+        if let primary = notifications?[runID], primary.id == eventID {
+            return primary
+        }
+        guard let run = runs.first(where: { $0.id == runID }) else { return nil }
+        return activeApprovalNotifications(for: run).first { $0.id == eventID }
+    }
 
     private static func sameStartSelection(
         _ lhs: [UUID: AgentWorkflowInstance]?,
@@ -1498,6 +1589,7 @@ actor AgentWorkflowStore {
         if migrateRolesOnLoad {
             try loaded.migrateRoles(using: loaded.instancesForNames)
         }
+        loaded.migrateLegacyApprovalNotifications()
         if loaded.schemaVersion < AgentWorkflowArchive.currentSchemaVersion {
             let backup = fileURL.appendingPathExtension("schema-\(loaded.schemaVersion).backup")
             if !FileManager.default.fileExists(atPath: backup.path) {
@@ -1506,10 +1598,10 @@ actor AgentWorkflowStore {
         }
         loaded.schemaVersion = AgentWorkflowArchive.currentSchemaVersion
         try commit(loaded)
-        return loaded
+        return archive ?? loaded
     }
 
-    func commit(_ updated: AgentWorkflowArchive, notification override: AgentWorkflowNotification? = nil) throws {
+    func commit(_ updated: AgentWorkflowArchive) throws {
         var updated = updated
         updated.schemaVersion = AgentWorkflowArchive.currentSchemaVersion
         var addedNotification = false
@@ -1518,9 +1610,7 @@ actor AgentWorkflowStore {
                 guard let old = previous.runs.first(where: { $0.id == run.id }) else { continue }
                 let kind: AgentWorkflowNotification.Kind?
                 var awaitingInvocation: AgentWorkflowInvocation?
-                if override?.target.runID == run.id {
-                    kind = override?.kind
-                } else if run.status == .completed, old.status != .completed {
+                if run.status == .completed, old.status != .completed {
                     kind = .completed
                 } else if
                     run.status == .paused, old.status != .paused || run.issue != old.issue,
@@ -1569,19 +1659,37 @@ actor AgentWorkflowStore {
                         updated.notifications = [:]
                     }
                     let awaitingDetail = awaitingInvocation.flatMap { updated.pendingReceipts?[$0.id]?.completion?.text }
-                    let notification = override.flatMap { $0.target.runID == run.id ? $0 : nil }
-                        ?? AgentWorkflowNotification(
-                            run: run, hostID: updated.hostID, kind: kind, hostName: notificationHostName,
-                            invocationID: awaitingInvocation?.id, awaitingStepReply: awaitingInvocation != nil, detail: awaitingDetail
-                        )
+                    let notification = AgentWorkflowNotification(
+                        run: run, hostID: updated.hostID, kind: kind, hostName: notificationHostName,
+                        invocationID: awaitingInvocation?.id, awaitingStepReply: awaitingInvocation != nil, detail: awaitingDetail
+                    )
                     updated.notifications?[run.id] = notification
                     addedNotification = true
+                }
+                let isAuthorizationRenewalOnly = old.status == .paused && run.status == .paused
+                    && old.authorizationExpiresAt != run.authorizationExpiresAt
+                    && old.issue == run.issue
+                    && old.automaticRetrySuppressed == run.automaticRetrySuppressed
+                if run.status == .paused, (run.controlRevision ?? 0) != (old.controlRevision ?? 0), !isAuthorizationRenewalOnly {
+                    var suppressed = updated.suppressedApprovalRunIDs ?? []
+                    suppressed.insert(run.id)
+                    updated.suppressedApprovalRunIDs = suppressed
                 }
             }
         }
         updated.notifications = updated.notifications?.filter { id, event in
             updated.runs.contains { run in
                 guard run.id == id else { return false }
+                if event.approvalRequestID != nil {
+                    guard !run.status.isTerminal else { return false }
+                    if let invocationID = event.invocationID {
+                        return run.invocations.contains {
+                            $0.id == invocationID && $0.round == run.round
+                                && [.running, .uncertain, .awaitingAcceptance].contains($0.status)
+                        }
+                    }
+                    return true
+                }
                 if event.kind == .completed || run.status == .paused {
                     return true
                 }
@@ -1591,6 +1699,37 @@ actor AgentWorkflowStore {
                 }
                 return run.hasAwaitingStepCompletion
             }
+        }
+        if let approvals = updated.approvalNotifications {
+            var retained: [UUID: [AgentWorkflowNotification]] = [:]
+            for (id, events) in approvals {
+                guard let run = updated.runs.first(where: { $0.id == id }), !run.status.isTerminal else { continue }
+                let valid = events.filter { event in
+                    guard event.approvalRequestID != nil else { return false }
+                    if let invocationID = event.invocationID {
+                        return run.invocations.contains {
+                            $0.id == invocationID && $0.round == run.round
+                                && [.running, .uncertain, .awaitingAcceptance].contains($0.status)
+                        }
+                    }
+                    return true
+                }
+                if !valid.isEmpty {
+                    retained[id] = valid
+                }
+            }
+            updated.approvalNotifications = retained.isEmpty ? nil : retained
+        }
+        if let suppressed = updated.suppressedApprovalRunIDs {
+            let retained = suppressed.filter { id in
+                updated.runs.contains { $0.id == id && $0.status == .paused }
+            }
+            updated.suppressedApprovalRunIDs = retained.isEmpty ? nil : retained
+        }
+        let previousActiveApprovalIDs = Set(archive?.runs.flatMap { archive?.activeApprovalNotifications(for: $0).map(\.id) ?? [] } ?? [])
+        let updatedActiveApprovalIDs = Set(updated.runs.flatMap { updated.activeApprovalNotifications(for: $0).map(\.id) })
+        if !updatedActiveApprovalIDs.subtracting(previousActiveApprovalIDs).isEmpty {
+            addedNotification = true
         }
         if let receipts = updated.pendingReceipts {
             let waiting = Set(updated.runs.flatMap { run in

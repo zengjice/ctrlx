@@ -40,8 +40,8 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
 
     public var title: String {
         switch status {
-        case .running: verifying ? "Verifying" : (awaitingStepCompletion == true ? "Waiting for reply" : "Running")
-        case .finishing: "Finishing"
+        case .running: verifying ? "Verifying" : (awaitingStepCompletion == true ? "Waiting for reply" : (needsAttention ? "Needs attention" : "Running"))
+        case .finishing: needsAttention ? "Needs attention" : "Finishing"
         case .paused: needsAttention ? "Needs attention" : "Paused"
         case .completed: "Completed"
         case .ended: "Ended"

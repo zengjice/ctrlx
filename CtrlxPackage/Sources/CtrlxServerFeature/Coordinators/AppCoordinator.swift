@@ -2188,6 +2188,9 @@
                     conversationID: windowManager.paneStates[paneId]?.claudeSessionID
                 )
             }
+            if let paneID = tmuxPane, !paneID.isEmpty {
+                await clearWorkflowApprovalNotificationsIfNeeded(forPane: paneID)
+            }
             await windowManager.reconcileResolvedQuestions(forPane: tmuxPane)
             await connectedViewerManager?.pushSessionStateToAll()
             // The two pushes above only reach *connected* viewers over the live
@@ -2309,8 +2312,16 @@
             if
                 let workflowContext, let formState, let requestID = formState.openForm?.requestID, !isQuestion,
                 let store = agentWorkflowStore {
+                let activeApprovalID = paneId.flatMap { activeWorkflowApprovalRequestID(for: windowManager.paneStates[$0]?.agentSession?.state) }
+                guard activeApprovalID == requestID else { return }
                 do {
-                    if try await store.pauseForApproval(context: workflowContext, requestID: requestID, body: presentation.body, action: action) {
+                    let recorded = try await store.recordApprovalNotification(context: workflowContext, requestID: requestID, body: presentation.body, action: action)
+                    if
+                        recorded, let paneId,
+                        activeWorkflowApprovalRequestID(for: windowManager.paneStates[paneId]?.agentSession?.state) != requestID {
+                        await clearWorkflowApprovalNotificationsIfNeeded(forPane: paneId, agentID: agentID)
+                    }
+                    if recorded {
                         return
                     }
                 } catch {
@@ -2650,10 +2661,12 @@
                 }
                 // End only the binding validated above; no suspension between
                 // validation and clearing pane-local state.
+                let endedAgentID = agentID(forPane: sessionID)
                 agentModelCatalogs.removeValue(forKey: sessionID)
                 if windowManager.endAgentSession(forPane: sessionID) {
                     sessionStateChanged = true
                 }
+                await clearWorkflowApprovalNotificationsIfNeeded(forPane: sessionID, agentID: endedAgentID)
                 if sessionStateChanged {
                     await connectedViewerManager?.pushSessionStateToAll()
                 }
@@ -4827,6 +4840,7 @@
             // snapshot and potentially the iOS badge.
             windowManager.onAgentProcessReconciliationChanged = {
                 [weak self, weak connectionManager] in
+                await self?.reconcileWorkflowApprovalNotifications()
                 await connectionManager?.pushSessionStateToAll()
                 await self?.broadcastBadgeDecreaseIfNeeded()
             }

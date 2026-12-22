@@ -2389,10 +2389,14 @@ Hosts. The Host broadcasts the updated state and badge decrease to paired
 Viewers. Open approvals and unanswered questions remain pending.
 
 Workflow questions carry the workflow and step names and open the asking Agent.
-Permission/plan approvals atomically pause the run and save one actionable
-workflow alert instead of sending a second Agent alert. Workflow-owned failures
-likewise use the run's blocking alert. Repeated checks of one approval request
-do not create new alerts. Mac and iOS group/replace delivered alerts by Host/run,
+Agent permission/plan approvals save an actionable workflow alert instead of
+sending a second Agent alert without pausing the run: other branches keep
+running, and the step advances automatically once the approval is handled and
+completion is verified. Handling an Agent approval does not clear a manual or
+fault pause; explicit workflow Approval nodes still pause the run until
+decided. Workflow-owned failures likewise use the run's blocking alert.
+Repeated checks of one approval request do not create new alerts. Mac and iOS
+group/replace delivered alerts by Host/run,
 while preserving Agent destinations and current-request checks for questions
 and approvals. Distinct runs and paired Hosts keep separate groups.
 
@@ -2479,7 +2483,8 @@ invocation. The workflow and other branches continue; a later `working` state
 does not close this permission. Verified task completion revokes the permission
 before the next automatic handoff. Questions retain their Agent notification
 delivery path, with workflow context when the current invocation is verified.
-Permission and plan approvals still pause the workflow.
+Agent permission and plan approvals alert through the workflow without pausing
+the run, while explicit workflow Approval nodes still pause the run.
 
 Antigravity bridge 0.1.4 subscribes to native `ask_question` PreToolUse/PostToolUse
 hooks. Question notifications and pending IDs use the same Mac/iOS attention path,

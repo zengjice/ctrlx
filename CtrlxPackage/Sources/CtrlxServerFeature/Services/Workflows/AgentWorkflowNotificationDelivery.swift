@@ -9,6 +9,7 @@ actor AgentWorkflowNotificationDelivery {
     private let send: @Sendable (AgentWorkflowNotification, String) async throws -> Void
     private let now: @Sendable () -> Date
     private var flushing = false
+    private var needsReflush = false
 
     init(
         store: AgentWorkflowStore,
@@ -23,39 +24,48 @@ actor AgentWorkflowNotificationDelivery {
     }
 
     func flush() async throws {
-        guard !flushing else { return }
-        flushing = true
-        defer { flushing = false }
-        let currentDestinations = Set(await destinations())
-        let events = try await store.snapshot().notifications?.values.filter { $0.viewedAt == nil }.sorted { $0.createdAt < $1.createdAt } ?? []
-        for event in events {
-            let deliveries = event.deliveries ?? currentDestinations.sorted().map { .init(destination: $0) }
-            try await store.setNotificationDeliveries(eventID: event.id, runID: event.target.runID, deliveries: deliveries)
-            for var delivery in deliveries where delivery.submittedAt == nil && currentDestinations.contains(delivery.destination) {
-                try Task.checkCancellation()
-                let timestamp = now()
-                let delay = min(300.0, 10 * pow(2, Double(min(delivery.attempts, 5))))
-                if let last = delivery.lastAttemptAt, timestamp.timeIntervalSince(last) < delay {
-                    continue
-                }
-                guard
-                    let current = try await store.snapshot().notifications?[event.target.runID],
-                    current.id == event.id, current.viewedAt == nil else { break }
-                delivery.attempts += 1
-                delivery.lastAttemptAt = timestamp
-                do {
-                    try await send(current, delivery.destination)
-                    delivery.submittedAt = timestamp
-                    delivery.error = nil
-                } catch {
-                    if Task.isCancelled {
-                        throw error
-                    }
-                    delivery.error = String(error.localizedDescription.prefix(300))
-                }
-                try await store.recordNotificationDelivery(eventID: event.id, runID: event.target.runID, delivery: delivery)
-            }
+        if flushing {
+            needsReflush = true
+            return
         }
+        flushing = true
+        defer {
+            flushing = false
+            needsReflush = false
+        }
+        repeat {
+            needsReflush = false
+            let currentDestinations = Set(await destinations())
+            let events = try await store.snapshot().deliverableNotifications
+            for event in events {
+                let deliveries = event.deliveries ?? currentDestinations.sorted().map { .init(destination: $0) }
+                try await store.setNotificationDeliveries(eventID: event.id, runID: event.target.runID, deliveries: deliveries)
+                for var delivery in deliveries where delivery.submittedAt == nil && currentDestinations.contains(delivery.destination) {
+                    try Task.checkCancellation()
+                    let timestamp = now()
+                    let delay = min(300.0, 10 * pow(2, Double(min(delivery.attempts, 5))))
+                    if let last = delivery.lastAttemptAt, timestamp.timeIntervalSince(last) < delay {
+                        continue
+                    }
+                    guard
+                        let current = try await store.snapshot().deliverableNotification(eventID: event.id, runID: event.target.runID),
+                        current.viewedAt == nil else { break }
+                    delivery.attempts += 1
+                    delivery.lastAttemptAt = timestamp
+                    do {
+                        try await send(current, delivery.destination)
+                        delivery.submittedAt = timestamp
+                        delivery.error = nil
+                    } catch {
+                        if Task.isCancelled {
+                            throw error
+                        }
+                        delivery.error = String(error.localizedDescription.prefix(300))
+                    }
+                    try await store.recordNotificationDelivery(eventID: event.id, runID: event.target.runID, delivery: delivery)
+                }
+            }
+        } while needsReflush
     }
 }
 
@@ -104,9 +114,10 @@ extension AgentWorkflowStore {
         return nil
     }
 
-    /// Persist the pause and its actionable alert together. The Agent alert is
-    /// replaced by this intent, so approval and automatic pause cannot double-alert.
-    func pauseForApproval(context: NotificationContext, requestID: String, body: String, action: NotificationActionContext?) throws -> Bool {
+    /// Persist the approval alert without pausing the run. The Agent alert is
+    /// replaced by this intent so workflow and Agent notifications cannot
+    /// double-alert, while resolving the approval lets the workflow continue.
+    func recordApprovalNotification(context: NotificationContext, requestID: String, body: String, action: NotificationActionContext?) throws -> Bool {
         var archive = try load()
         guard
             let index = archive.runs.firstIndex(where: { $0.id == context.run.id }),
@@ -115,40 +126,136 @@ extension AgentWorkflowStore {
             [.running, .uncertain, .awaitingAcceptance].contains(call.status),
             archive.runs[index].instance(for: call)?.matchesBinding(context.instance) == true else { return false }
         let current = archive.runs[index]
-        if current.invocations.contains(where: { $0.round == current.round && $0.status == .failed }) || archive.pendingFailure(in: current) != nil {
+        let hasActiveFailure = archive.hasActiveFailure(in: current)
+        guard
+            current.controlRevision == context.run.controlRevision,
+            archive.suppressedApprovalRunIDs?.contains(current.id) != true,
+            current.status != .paused || hasActiveFailure else { return false }
+        if
+            archive.approvalNotifications?[context.run.id]?.contains(where: {
+                $0.invocationID == context.invocation.id && $0.approvalRequestID == requestID
+            }) == true || (
+                archive.notifications?[context.run.id]?.invocationID == context.invocation.id
+                    && archive.notifications?[context.run.id]?.approvalRequestID == requestID
+            ) {
             return true
         }
-        guard current.controlRevision == context.run.controlRevision else { return false }
-        if archive.notifications?[context.run.id]?.approvalRequestID == requestID {
-            return true
-        }
-        var execution = try AgentWorkflowExecution(validating: archive.runs[index])
-        execution.pause(reason: "\(context.nodeName): approval required. \(String(body.prefix(200)))")
-        archive.runs[index] = execution.run
-        var event = AgentWorkflowNotification(run: execution.run, hostID: archive.hostID, kind: .attention, hostName: notificationHostName, invocationID: context.invocation.id)
+        var approvalRun = current
+        approvalRun.issue = nil
+        var event = AgentWorkflowNotification(run: approvalRun, hostID: archive.hostID, kind: .attention, hostName: notificationHostName, invocationID: context.invocation.id)
         event.nodeName = context.nodeName
         event.agentID = context.instance.agentID
         event.paneID = context.instance.paneID
         event.action = action
         event.approvalRequestID = requestID
         event.attentionDetail = NotificationCopy.preview(body)
-        try commit(archive, notification: event)
+        if
+            let legacy = archive.notifications?[context.run.id],
+            legacy.approvalRequestID != nil, legacy.invocationID == context.invocation.id {
+            archive.notifications?.removeValue(forKey: context.run.id)
+        }
+        var approvals = archive.approvalNotifications?[context.run.id] ?? []
+        approvals.removeAll { $0.invocationID == context.invocation.id }
+        approvals.append(event)
+        if archive.approvalNotifications == nil {
+            archive.approvalNotifications = [:]
+        }
+        archive.approvalNotifications?[context.run.id] = approvals
+        try commit(archive)
         return true
+    }
+
+    func clearApprovalNotifications(forPane paneID: String, agentID: AgentID? = nil, keepingRequestID activeRequestID: String? = nil) throws {
+        var archive = try load()
+        var changed = false
+        let matchesTarget: (AgentWorkflowNotification) -> Bool = { event in
+            guard let requestID = event.approvalRequestID, requestID != activeRequestID else { return false }
+            if let agentID, let eventAgentID = event.agentID {
+                return eventAgentID == agentID
+            }
+            return event.paneID == paneID
+        }
+        if let notifications = archive.notifications {
+            for (runID, event) in notifications where matchesTarget(event) {
+                archive.notifications?.removeValue(forKey: runID)
+                changed = true
+            }
+        }
+        if var approvalMap = archive.approvalNotifications {
+            for (runID, events) in approvalMap {
+                let remaining = events.filter { !matchesTarget($0) }
+                if remaining.count != events.count {
+                    approvalMap[runID] = remaining.isEmpty ? nil : remaining
+                    changed = true
+                }
+            }
+            archive.approvalNotifications = approvalMap.isEmpty ? nil : approvalMap
+        }
+        if changed {
+            try commit(archive)
+        }
+    }
+
+    func reconcileApprovalNotifications(
+        activeApprovalsByPane: [String: String],
+        activeApprovalsByAgent: [AgentID: String]
+    ) throws {
+        var archive = try load()
+        var changed = false
+        let isStale: (AgentWorkflowNotification) -> Bool = { event in
+            guard let requestID = event.approvalRequestID else { return false }
+            let active = event.agentID.flatMap { activeApprovalsByAgent[$0] }
+                ?? event.paneID.flatMap { activeApprovalsByPane[$0] }
+            return active != requestID
+        }
+        if let notifications = archive.notifications {
+            for (runID, event) in notifications where isStale(event) {
+                archive.notifications?.removeValue(forKey: runID)
+                changed = true
+            }
+        }
+        if var approvalMap = archive.approvalNotifications {
+            for (runID, events) in approvalMap {
+                let remaining = events.filter { !isStale($0) }
+                if remaining.count != events.count {
+                    approvalMap[runID] = remaining.isEmpty ? nil : remaining
+                    changed = true
+                }
+            }
+            archive.approvalNotifications = approvalMap.isEmpty ? nil : approvalMap
+        }
+        if changed {
+            try commit(archive)
+        }
     }
 
     func setNotificationDeliveries(eventID: UUID, runID: UUID, deliveries: [AgentWorkflowNotification.Delivery]) throws {
         var archive = try snapshot()
-        guard archive.notifications?[runID]?.id == eventID, archive.notifications?[runID]?.deliveries == nil else { return }
-        archive.notifications?[runID]?.deliveries = deliveries
+        if archive.notifications?[runID]?.id == eventID {
+            guard archive.notifications?[runID]?.deliveries == nil else { return }
+            archive.notifications?[runID]?.deliveries = deliveries
+            try commit(archive)
+            return
+        }
+        guard
+            let index = archive.approvalNotifications?[runID]?.firstIndex(where: { $0.id == eventID }),
+            archive.approvalNotifications?[runID]?[index].deliveries == nil else { return }
+        archive.approvalNotifications?[runID]?[index].deliveries = deliveries
         try commit(archive)
     }
 
     func recordNotificationDelivery(eventID: UUID, runID: UUID, delivery: AgentWorkflowNotification.Delivery) throws {
         var archive = try snapshot()
+        if archive.notifications?[runID]?.id == eventID {
+            guard let index = archive.notifications?[runID]?.deliveries?.firstIndex(where: { $0.destination == delivery.destination }) else { return }
+            archive.notifications?[runID]?.deliveries?[index] = delivery
+            try commit(archive)
+            return
+        }
         guard
-            archive.notifications?[runID]?.id == eventID,
-            let index = archive.notifications?[runID]?.deliveries?.firstIndex(where: { $0.destination == delivery.destination }) else { return }
-        archive.notifications?[runID]?.deliveries?[index] = delivery
+            let eventIndex = archive.approvalNotifications?[runID]?.firstIndex(where: { $0.id == eventID }),
+            let deliveryIndex = archive.approvalNotifications?[runID]?[eventIndex].deliveries?.firstIndex(where: { $0.destination == delivery.destination }) else { return }
+        archive.approvalNotifications?[runID]?[eventIndex].deliveries?[deliveryIndex] = delivery
         try commit(archive)
     }
 }

@@ -296,6 +296,17 @@ struct AgentWorkflowRunView: View {
                 if let issue = state.summary.issue {
                     Text(issue).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
                 }
+                if let approvalSummary = state.pendingApprovalSummary, state.summary.issue == nil {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(approvalSummary).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
+                            .accessibilityIdentifier("workflow-approval-notice")
+                        if let instance = approvalInstance(in: state) {
+                            Button("Open Agent tab") { openAgent(instance) }
+                                .buttonStyle(.borderless)
+                                .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
+                        }
+                    }
+                }
                 if let finish = state.finishRequest {
                     Text("Completion requested: \(finish.reason)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
@@ -380,9 +391,23 @@ struct AgentWorkflowRunView: View {
         }
     }
 
+    private func approvalInstance(in state: AgentWorkflowRunState) -> AgentWorkflowInstance? {
+        guard let notification = state.notification else { return nil }
+        if let invocationID = notification.invocationID, let instance = state.nodes.first(where: { $0.invocation?.id == invocationID })?.instance {
+            return instance
+        }
+        if let agentID = notification.agentID {
+            return state.nodes.first(where: { $0.instance?.agentID == agentID })?.instance
+        }
+        return nil
+    }
+
     private func statusAppearance(for state: AgentWorkflowRunState) -> (symbol: Symbols, color: Color) {
         if state.summary.pendingApprovalID != nil {
             return (.shield, .orange)
+        }
+        if state.hasPendingApprovalNotification {
+            return (.exclamationmarkCircleFill, .orange)
         }
         if state.summary.status == .running, state.summary.awaitingStepCompletion == true {
             return (.bubbleLeftAndExclamationmarkBubbleRight, .orange)

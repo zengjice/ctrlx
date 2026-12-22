@@ -176,7 +176,7 @@ struct AntigravityFormIngressTests {
         #expect(await host.events.isEmpty == false)
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: ["inconclusive", "reviewed", "wrappedReview", "explicitAsk", "forceAsk", "hookAsk", "otherCommand"], [false, true])
+    @Test(.timeLimit(.minutes(1)), arguments: ["inconclusive", "reviewed", "wrappedReview", "agy16WrappedReview", "agy16FullCommand", "explicitAsk", "forceAsk", "hookAsk", "otherCommand"], [false, true])
     func nativeRecordFlowsThroughTheFormAndAllowOnce(scenario: String, yolo: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-form-chain-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -190,7 +190,9 @@ struct AntigravityFormIngressTests {
         case "forceAsk": AntigravityNativePermissionFixtures.forceAsk
         case "hookAsk": AntigravityNativePermissionFixtures.hookAsk
         case "reviewed",
-             "wrappedReview": AntigravityNativePermissionFixtures.reviewed
+             "wrappedReview",
+             "agy16WrappedReview",
+             "agy16FullCommand": AntigravityNativePermissionFixtures.reviewed
         default: AntigravityNativePermissionFixtures.inconclusive
         }
         let bytes = try #require(Data(base64Encoded: encoded))
@@ -208,7 +210,13 @@ struct AntigravityFormIngressTests {
         }
         let sidecar = FormTranslationSidecar(arrivals.continuation)
         let core = AntigravityPluginCore(sidecar: sidecar)
-        let lines = scenario == "wrappedReview" ? AntigravityNativePermissionFixtures.wrappedReviewedLines : scenario == "reviewed" ? AntigravityNativePermissionFixtures.reviewedLines : AntigravityNativePermissionFixtures.lines
+        let lines: [String] = switch scenario {
+        case "agy16WrappedReview": AntigravityNativePermissionFixtures.agy16WrappedReviewedLines
+        case "agy16FullCommand": AntigravityNativePermissionFixtures.agy16FullCommandLines
+        case "wrappedReview": AntigravityNativePermissionFixtures.wrappedReviewedLines
+        case "reviewed": AntigravityNativePermissionFixtures.reviewedLines
+        default: AntigravityNativePermissionFixtures.lines
+        }
         let host = FormIngressHost(lines.map {
             scenario == "otherCommand" && $0 == "  " + AntigravityNativePermissionFixtures.command ? "  printf another-command" : $0
         })
@@ -237,7 +245,7 @@ struct AntigravityFormIngressTests {
                 await core.shutdown()
                 return
             }
-            let eligible = ["inconclusive", "reviewed", "wrappedReview"].contains(scenario)
+            let eligible = ["inconclusive", "reviewed", "wrappedReview", "agy16WrappedReview", "agy16FullCommand"].contains(scenario)
             #expect(permission.isAutoApprovable == eligible)
             #expect(await host.permissionKeys == (yolo && eligible ? [[.enter]] : []))
             await core.shutdown()

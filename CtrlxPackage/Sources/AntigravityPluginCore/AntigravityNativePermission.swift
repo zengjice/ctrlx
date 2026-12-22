@@ -52,6 +52,7 @@ extension AntigravityNativePermissionClient: DependencyKey {
             return nil
         }
         defer { sqlite3_close(database) }
+        _ = sqlite3_busy_timeout(database, 250)
         guard sqlite3_exec(database, "PRAGMA query_only=ON", nil, nil, nil) == SQLITE_OK else { return nil }
         var statement: OpaquePointer?
         let query = "SELECT status,step_payload FROM steps WHERE idx=? AND step_type=132 AND step_format=0 AND length(step_payload)<=4194304"
@@ -119,12 +120,42 @@ enum AntigravityNativePermission {
             !reason.isEmpty,
             let marker = lines.lastIndex(where: { $0 == "Requesting permission for:" }),
             let reasonStart = lines[..<marker].lastIndex(where: { $0.hasPrefix("Reason: ") }),
-            matchesWrappedText("Reason: " + reason, lines: Array(lines[reasonStart..<marker]), indentation: ""),
+            matchesReason(reason, lines: Array(lines[reasonStart..<marker])),
             let end = lines[(marker + 1)...].firstIndex(where: { $0 == "Run this command?" }) else { return false }
-        return matchesWrappedText(command, lines: Array(lines[(marker + 1)..<end]), indentation: "  ")
+        return matchesCommandSection(command, lines: Array(lines[(marker + 1)..<end]))
     }
 
-    private static func matchesWrappedText(_ expected: String, lines: [String], indentation: String) -> Bool {
+    private static func matchesReason(_ reason: String, lines: [String]) -> Bool {
+        // agy 1.6 indents wrapped Reason continuation lines with 8 spaces under "Reason: ".
+        ["", "        "].contains {
+            matchesWrappedText("Reason: " + reason, lines: lines, firstLineIndentation: "", continuationIndentation: $0)
+        }
+    }
+
+    private static func matchesCommandSection(_ command: String, lines: [String]) -> Bool {
+        if matchesCommandLines(command, lines: lines) {
+            return true
+        }
+        // agy 1.6 splits abbreviated previews from the complete command with a "Full command:" header.
+        guard
+            let fullMarker = lines.lastIndex(where: { $0 == "Full command:" }),
+            lines[..<fullMarker].contains(where: { !$0.isEmpty }) else { return false }
+        return matchesCommandLines(command, lines: Array(lines[(fullMarker + 1)...]))
+    }
+
+    private static func matchesCommandLines(_ command: String, lines: [String]) -> Bool {
+        // agy 1.5 indents command lines with 2 spaces; agy 1.6 indents with 3 spaces.
+        ["  ", "   "].contains {
+            matchesWrappedText(command, lines: lines, firstLineIndentation: $0, continuationIndentation: $0)
+        }
+    }
+
+    private static func matchesWrappedText(
+        _ expected: String,
+        lines: [String],
+        firstLineIndentation: String,
+        continuationIndentation: String
+    ) -> Bool {
         guard !expected.isEmpty, expected.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else { return false }
         var body = lines
         while body.first == "" {
@@ -134,7 +165,10 @@ enum AntigravityNativePermission {
             body.removeLast()
         }
         guard !body.isEmpty else { return false }
-        let content = body.map { $0.hasPrefix(indentation) ? String($0.dropFirst(indentation.count)) : $0 }
+        let content = body.enumerated().map { index, line in
+            let indentation = index == 0 ? firstLineIndentation : continuationIndentation
+            return line.hasPrefix(indentation) ? String(line.dropFirst(indentation.count)) : line
+        }
         var remaining = expected[...]
         for (index, text) in content.enumerated() {
             guard !text.isEmpty, remaining.hasPrefix(text) else { return false }

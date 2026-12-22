@@ -69,12 +69,14 @@ struct AgentWorkflowAgentListView: View {
                                 AgentWorkflowListLink(destination: .run(route: endpoint.id, hostID: overview.hostID, id: run.summary.id), navigation: navigation) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(run.summary.name)
-                                        Text(run.progressDetail).font(.caption).foregroundStyle(run.summary.requiresActionReview || run.summary.awaitingStepCompletion == true ? Color.orange : .secondary)
+                                        Text(run.progressDetail).font(.caption).foregroundStyle(run.summary.requiresActionReview || run.summary.awaitingStepCompletion == true || run.hasPendingApprovalNotification ? Color.orange : .secondary)
                                         if endpoint.isConnected, let retry = run.summary.automaticRetry {
                                             AgentWorkflowRetryLabel(status: retry).font(.caption)
                                         }
                                         if let issue = run.summary.issue {
                                             Text(issue).font(.caption).foregroundStyle(.orange).lineLimit(2)
+                                        } else if let approvalSummary = run.pendingApprovalSummary {
+                                            Text(approvalSummary).font(.caption).foregroundStyle(.orange).lineLimit(2)
                                         }
                                         if run.summary.status.isTerminal {
                                             Text("View result").font(.caption).foregroundStyle(.tint)

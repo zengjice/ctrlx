@@ -126,7 +126,7 @@ extension AgentWorkflowService {
         }
         if let runID = response.run?.summary.id {
             let current = try await snapshot()
-            response.run?.notification = current.notifications?[runID]
+            response.run?.notification = current.notification(for: runID)
             if backgroundRecovery != nil, let run = current.runs.first(where: { $0.id == runID }), run.status == .paused {
                 response.backgroundResultInvocationIDs = run.invocations.filter { call in
                     call.round == run.round && call.status == .uncertain && current.pendingReceipts?[call.id]?.backgroundTurn != nil

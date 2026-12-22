@@ -494,6 +494,45 @@ extension AppCoordinator {
         catch { workflowLogger.error("Workflow notification bookkeeping failed: \(error)") }
     }
 
+    func activeWorkflowApprovalRequestID(for state: AgentState?) -> String? {
+        switch state {
+        case let .awaitingPermission(_, requestID),
+             let .awaitingPlanApproval(_, requestID):
+            requestID
+        default:
+            nil
+        }
+    }
+
+    func clearWorkflowApprovalNotificationsIfNeeded(forPane paneID: String, agentID: AgentID? = nil) async {
+        guard let store = agentWorkflowStore else { return }
+        let resolvedAgentID = agentID ?? self.agentID(forPane: paneID)
+        let activeApprovalID = activeWorkflowApprovalRequestID(for: windowManager.paneStates[paneID]?.agentSession?.state)
+        do {
+            try await store.clearApprovalNotifications(forPane: paneID, agentID: resolvedAgentID, keepingRequestID: activeApprovalID)
+        } catch {
+            workflowLogger.error("Could not clear workflow approval notification: \(error)")
+        }
+    }
+
+    func reconcileWorkflowApprovalNotifications() async {
+        guard let store = agentWorkflowStore, !windowManager.paneStates.isEmpty else { return }
+        var activeByPane: [String: String] = [:]
+        var activeByAgent: [AgentID: String] = [:]
+        for (paneID, pane) in windowManager.paneStates {
+            guard let requestID = activeWorkflowApprovalRequestID(for: pane.agentSession?.state) else { continue }
+            activeByPane[paneID] = requestID
+            if let agentID = agentID(forPane: paneID) {
+                activeByAgent[agentID] = requestID
+            }
+        }
+        do {
+            try await store.reconcileApprovalNotifications(activeApprovalsByPane: activeByPane, activeApprovalsByAgent: activeByAgent)
+        } catch {
+            workflowLogger.error("Could not reconcile workflow approval notifications: \(error)")
+        }
+    }
+
     func workflowNotificationDestinations() -> [String] {
         ["local"] + settings.pairedViewers.flatMap { ["push:\($0.id)", "live:\($0.id)"] }
     }
@@ -501,7 +540,7 @@ extension AppCoordinator {
     private func publishWorkflowPresentation(_ archive: AgentWorkflowArchive) async {
         let statuses = AgentWorkflowPaneStatus.presentations(
             runs: archive.runs, hostID: archive.hostID,
-            attentionRunIDs: Set(archive.notifications?.values.filter(\.needsAttention).map { $0.target.runID } ?? [])
+            attentionRunIDs: archive.attentionRunIDs
         )
         if windowManager.applyWorkflowPresentation(statuses) {
             await connectedViewerManager?.pushSessionStateToAll()

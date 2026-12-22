@@ -16,14 +16,14 @@ public struct WorkflowPaneStatusLabel: View {
         case .paused: status.needsAttention ? .exclamationmarkTriangle : .pause
         case .running where status.awaitingStepCompletion == true: .bubbleLeftAndExclamationmarkBubbleRight
         case .running,
-             .finishing: .flowchart
+             .finishing: status.needsAttention ? .exclamationmarkTriangle : .flowchart
         }
     }
 
     public var body: some View {
         Label("Workflow · \(status.title) · \(status.detail)", symbol: symbol)
             .font(.caption)
-            .foregroundStyle(status.status == .completed ? Color.green : (status.awaitingStepCompletion == true ? Color.orange : .secondary))
+            .foregroundStyle(status.status == .completed ? Color.green : (status.needsAttention ? Color.orange : .secondary))
             .lineLimit(2)
             .accessibilityIdentifier("workflow-pane-status")
     }
@@ -136,10 +136,9 @@ enum WorkflowToolbarBadge: Equatable {
 
     init?(run: AgentWorkflowRunState, viewedCompletion: Bool) {
         switch run.summary.status {
-        case .running where run.summary.awaitingStepCompletion == true:
-            self = .attention
         case .running,
-             .finishing: self = .running
+             .finishing:
+            self = (run.summary.awaitingStepCompletion == true || run.notification?.needsAttention == true) ? .attention : .running
         case .paused: self = run.notification?.needsAttention == true ? .attention : .paused
         case .completed:
             guard !viewedCompletion, run.notification?.viewedAt == nil else { return nil }
@@ -150,9 +149,24 @@ enum WorkflowToolbarBadge: Equatable {
 }
 
 public extension AgentWorkflowRunState {
+    var hasPendingApprovalNotification: Bool {
+        !summary.status.isTerminal && notification?.approvalRequestID != nil && notification?.needsAttention == true
+    }
+
+    var pendingApprovalSummary: String? {
+        guard hasPendingApprovalNotification, let notification else { return nil }
+        if let nodeName = notification.nodeName, !nodeName.isEmpty {
+            return "\(nodeName): approval required. \(notification.body)"
+        }
+        return "Approval required. \(notification.body)"
+    }
+
     var progressTitle: String {
+        if hasPendingApprovalNotification {
+            return "Needs approval"
+        }
         if summary.status == .paused, let notification, notification.needsAttention {
-            return notification.approvalRequestID == nil ? "Needs attention" : "Needs approval"
+            return "Needs attention"
         }
         if summary.status == .running, summary.awaitingStepCompletion == true {
             return "Waiting for reply"

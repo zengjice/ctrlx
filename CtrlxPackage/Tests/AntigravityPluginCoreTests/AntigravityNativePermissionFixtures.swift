@@ -22,6 +22,21 @@ enum AntigravityNativePermissionFixtures {
         "  git -C /private/fixture/Swift",
         "Term push fork main",
     ] + Array(reviewedLines.dropFirst(3))
+    static let agy16WrappedReviewedLines = [
+        "Reason: Pushing to the `main` branch on remote `fork`",
+        "        updates the remote default branch and publishes GitHub Pages.",
+        "Requesting permission for:",
+        "   git -C /private/fixture/Swift",
+        "Term push fork main",
+    ] + Array(reviewedLines.dropFirst(3))
+    static let agy16FullCommandLines = [
+        "Reason: " + reviewedReason,
+        "Requesting permission for:",
+        "   git push fork main",
+        "",
+        "Full command:",
+        "   " + reviewedCommand,
+    ] + Array(reviewedLines.dropFirst(3))
     // Captured reasoned auto-review projected to the verifier's fields, with
     // IDs/command/reason sanitized and pending status restored. Never executed.
     static let reviewed = "CIQBIAkqkQIiXgoLbmF0aXZlLWNhbGwSC3J1bl9jb21tYW5kGkJ7IkNvbW1hbmRMaW5lIjoiZ2l0IC1DIC9wcml2YXRlL2ZpeHR1cmUvU3dpZnRUZXJtIHB1c2ggZm9yayBtYWluIn2iASgQAiIkMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAxkgIOIgxhdXRvX2FwcHJvdmWSAnIiA2FzayprUHVzaGluZyB0byB0aGUgYG1haW5gIGJyYW5jaCBvbiByZW1vdGUgYGZvcmtgIHVwZGF0ZXMgdGhlIHJlbW90ZSBkZWZhdWx0IGJyYW5jaCBhbmQgcHVibGlzaGVzIEdpdEh1YiBQYWdlcy6aCbUBCrIBqgGuAQo7Cgdjb21tYW5kEjBnaXQgLUMgL3ByaXZhdGUvZml4dHVyZS9Td2lmdFRlcm0gcHVzaCBmb3JrIG1haW4ia1B1c2hpbmcgdG8gdGhlIGBtYWluYCBicmFuY2ggb24gcmVtb3RlIGBmb3JrYCB1cGRhdGVzIHRoZSByZW1vdGUgZGVmYXVsdCBicmFuY2ggYW5kIHB1Ymxpc2hlcyBHaXRIdWIgUGFnZXMuMgIIBQ=="

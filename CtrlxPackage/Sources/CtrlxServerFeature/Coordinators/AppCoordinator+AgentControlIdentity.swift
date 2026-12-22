@@ -491,6 +491,7 @@ extension AppCoordinator {
             openCodeControlRuntimeByPane.removeValue(forKey: target.paneID)
             agentModelCatalogs.removeValue(forKey: target.paneID)
             skippedCodexHookReviews.removeValue(forKey: target.paneID)
+            await clearWorkflowApprovalNotificationsIfNeeded(forPane: target.paneID)
         }
         for windowID in activePrunedWindowIDs {
             windowRenameRevisions.removeValue(forKey: windowID)

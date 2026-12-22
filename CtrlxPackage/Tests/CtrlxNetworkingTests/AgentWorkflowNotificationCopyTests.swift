@@ -106,6 +106,12 @@ struct AgentWorkflowNotificationCopyTests {
         #expect(event.body == "Which option do you prefer?")
         let status = AgentWorkflowPaneStatus(run: run, hostID: run.definition.hostID, paneID: run.instances[0].workspacePane.paneID)
         #expect(status.awaitingStepCompletion == true && status.needsAttention && status.title == "Waiting for reply")
+        var approvalRun = self.run(names: ["Repair"])
+        approvalRun.status = .running
+        let attentionStatus = AgentWorkflowPaneStatus(run: approvalRun, hostID: approvalRun.definition.hostID, needsAttention: true)
+        #expect(attentionStatus.status == .running && attentionStatus.needsAttention && attentionStatus.title == "Needs attention")
+        let normalStatus = AgentWorkflowPaneStatus(run: approvalRun, hostID: approvalRun.definition.hostID, needsAttention: false)
+        #expect(normalStatus.title == "Running")
     }
 
     private func run(names: [String]) -> AgentWorkflowRun {

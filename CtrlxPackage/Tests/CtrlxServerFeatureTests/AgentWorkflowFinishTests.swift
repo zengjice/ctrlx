@@ -313,25 +313,26 @@ struct AgentWorkflowFinishTests {
         #expect(result.invocations.map(\.nodeID) == [f.invocation.nodeID, repair.id])
     }
 
-    @Test("Approval pause and actionable notification are durable and deduplicated")
+    @Test("Approval notification is durable, deduplicated, and keeps the workflow running")
     func approvalNotification() async throws {
         let f = try await fixture(completion: .explicit)
         defer { try? FileManager.default.removeItem(at: f.directory) }
         #expect(try await f.store.notificationContext(agentID: f.instance.agentID, runtimeID: "replaced", conversationID: f.instance.conversationID) == nil)
         let context = try #require(await f.store.notificationContext(agentID: f.instance.agentID, runtimeID: f.instance.processRuntimeID, conversationID: f.instance.conversationID))
         let action = NotificationActionContext(sessionId: f.instance.paneID, pluginId: f.instance.pluginID, requestId: "approve", form: .permission(.init(alwaysSuggestionID: nil)))
-        #expect(try await f.store.pauseForApproval(context: context, requestID: "approve", body: "Allow Bash?", action: action))
-        let first = try #require(await f.store.snapshot().notifications?[f.run.id])
+        #expect(try await f.store.recordApprovalNotification(context: context, requestID: "approve", body: "Allow Bash?", action: action))
+        let first = try #require(await f.store.snapshot().notification(for: f.run.id))
         #expect(first.eventType == "agent.approval")
         #expect(first.agentID == f.instance.agentID && first.action == action)
         #expect(first.title.contains(f.run.definition.name))
         #expect(first.subtitle?.contains(context.nodeName) == true && first.body == "Allow Bash?")
-        #expect(try await f.store.snapshot().runs.first?.status == .paused)
-        #expect(try await f.store.pauseForApproval(context: context, requestID: "approve", body: "Allow Bash?", action: action))
-        #expect(try await f.store.snapshot().notifications?[f.run.id]?.id == first.id)
+        #expect(try await f.store.snapshot().runs.first?.status == .running)
+        #expect(try await f.store.snapshot().runs.first?.issue == nil)
+        #expect(try await f.store.recordApprovalNotification(context: context, requestID: "approve", body: "Allow Bash?", action: action))
+        #expect(try await f.store.snapshot().notification(for: f.run.id)?.id == first.id)
         let fileURL = await f.store.fileURL
         let reopened = AgentWorkflowStore(fileURL: fileURL, hostID: f.instance.hostID)
-        #expect(try await reopened.snapshot().notifications?[f.run.id] == first)
+        #expect(try await reopened.snapshot().notification(for: f.run.id) == first)
         let run = try #require(await reopened.snapshot().runs.first)
         let status = AgentWorkflowPaneStatus(run: run, hostID: f.instance.hostID, needsAttention: true)
         #expect(status.title == "Needs attention" && status.nodeName == context.nodeName)
@@ -346,17 +347,92 @@ struct AgentWorkflowFinishTests {
         #expect(pending.map(\.paneId) == ["%2"])
         let presentations = AgentWorkflowPaneStatus.presentations(runs: [run], hostID: f.instance.hostID, attentionRunIDs: [run.id])
         #expect(presentations[f.instance.workspacePane]?.runID == run.id)
+
+        // Keeping the active approval retains the notification; resolving clears it without pausing.
+        try await f.store.clearApprovalNotifications(forPane: f.instance.paneID, agentID: f.instance.agentID, keepingRequestID: "approve")
+        #expect(try await f.store.snapshot().notification(for: f.run.id)?.id == first.id)
+        try await f.store.clearApprovalNotifications(forPane: f.instance.paneID, agentID: f.instance.agentID, keepingRequestID: nil)
+        #expect(try await f.store.snapshot().notification(for: f.run.id) == nil)
+        #expect(try await f.store.snapshot().runs.first?.status == .running)
     }
 
-    @Test("An older approval cannot replace a newer operator pause")
+    @Test("Approval notification does not block automatic advancement after step completion")
+    func approvalAllowsAutomaticWorkflowContinuation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-approval-continue-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID)
+        let instance = try #require(await store.reconcile([.init(
+            pluginID: "antigravity", processID: 10, processRuntimeID: "501:10:100:0",
+            workspacePane: .init(serverID: "1:100", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%205", conversationID: "conversation", displayName: "Repair", workingDirectory: directory.path,
+            capabilities: .init(maximumInputBytes: 10_000), readiness: .ready
+        )]).first)
+        let repair = AgentWorkflowNode(name: "Repair", agentInstanceID: instance.id, completion: .explicit)
+        let handoff = AgentWorkflowNode(name: "Handoff", content: .init(text: "Done"))
+        let definition = try await store.saveDefinition(.init(
+            name: "Dev", hostID: hostID, nodes: [repair, handoff],
+            edges: [.init(source: repair.id, target: handoff.id)], entryNodeID: repair.id
+        ), expectedRevision: nil)
+        let started = try await store.start(
+            definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(),
+            now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600)
+        )
+        let active = try await store.update(runID: started.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: repair.id, now: Date())
+            try execution.beginWriting(invocationID: call.id, instance: instance, now: Date())
+            try execution.accept(invocationID: call.id, instance: instance, nativeTurnID: "turn-1", transcriptPath: "/fixture/native.jsonl")
+        }
+        let invocation = try #require(active.invocations.first)
+        let context = try #require(await store.notificationContext(agentID: instance.agentID, runtimeID: instance.processRuntimeID, conversationID: instance.conversationID))
+        let action = NotificationActionContext(sessionId: instance.paneID, pluginId: instance.pluginID, requestId: "approve-run", form: .permission(.init(alwaysSuggestionID: nil)))
+        #expect(try await store.recordApprovalNotification(context: context, requestID: "approve-run", body: "Run command: ./scripts/unit-tests.sh", action: action))
+        #expect(try await store.snapshot().runs.first?.status == .running)
+        #expect(try await store.snapshot().notification(for: active.id)?.approvalRequestID == "approve-run")
+
+        // Even if the step completes before a separate clear event, the workflow
+        // stays running, prunes the obsolete approval alert, and advances downstream.
+        _ = try await store.update(runID: active.id) { execution in
+            try execution.requestStepCompletion(invocationID: invocation.id, instance: instance, turnID: "turn-1", now: .now)
+        }
+        try await store.recordVerifiedAnswer(
+            runID: active.id,
+            result: .init(invocationID: invocation.id, nativeTurnID: "turn-1", text: "Fixed and verified.", completedAt: .now),
+            instance: instance,
+            nativeEnd: nil,
+            now: .now
+        )
+        let after = try await store.snapshot()
+        let updatedRun = try #require(after.runs.first)
+        #expect(updatedRun.status == .running)
+        #expect(updatedRun.invocations.first(where: { $0.id == invocation.id })?.status == .succeeded)
+        #expect(after.notification(for: active.id) == nil)
+        #expect(after.approvalNotifications == nil)
+
+        // Runner immediately schedules and executes the downstream node without manual resume.
+        let runner = AgentWorkflowRunner(store: store, transport: .init(inspect: { $0 }, prepare: { _, _ in }, write: { _, _ in }), onFailure: {
+            Issue.record(Comment(rawValue: $0))
+        })
+        await runner.schedule(runID: active.id)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while try await store.snapshot().runs.first?.status != .completed, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let completed = try #require(await store.snapshot().runs.first)
+        #expect(completed.status == .completed)
+        #expect(completed.invocations.count == 2)
+        #expect(try await store.snapshot().notifications?[active.id]?.kind == .completed)
+    }
+
+    @Test("An older approval cannot replace a newer operator pause or existing pause")
     func approvalPreservesOperatorControl() async throws {
         let f = try await fixture(completion: .explicit)
         defer { try? FileManager.default.removeItem(at: f.directory) }
         let context = try #require(await f.store.notificationContext(agentID: f.instance.agentID, runtimeID: f.instance.processRuntimeID, conversationID: f.instance.conversationID))
         _ = try await f.store.update(runID: f.run.id) { $0.pause(reason: "Operator pause", operatorInitiated: true) }
-        #expect(try await !f.store.pauseForApproval(context: context, requestID: "old", body: "Allow?", action: nil))
+        #expect(try await !f.store.recordApprovalNotification(context: context, requestID: "old", body: "Allow?", action: nil))
         #expect(try await f.store.snapshot().runs.first?.issue == "Operator pause")
-        #expect(try await f.store.snapshot().notifications?[f.run.id] == nil)
+        #expect(try await f.store.snapshot().notification(for: f.run.id) == nil)
     }
 
     @Test("Workflow alerts once and individual stop alerts are opt-in", arguments: [nil, true] as [Bool?])
