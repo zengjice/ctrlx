@@ -159,6 +159,7 @@ const faqs = [
         </a>
 
         <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#topology" data-i18n-en="Architecture" data-i18n-zh="协作架构">Architecture</a>
           <a href="#workbench" data-i18n-en="Workbench" data-i18n-zh="工作台">Workbench</a>
           <a href="#handoff" data-i18n-en="Handoff" data-i18n-zh="跨端交接">Handoff</a>
           <a href="#agents" data-i18n-en="Agents" data-i18n-zh="支持 Agent">Agents</a>
@@ -187,22 +188,22 @@ const faqs = [
     </header>
 
     <main>
-      <section class="hero" id="workbench">
+      <section class="hero" id="topology">
         <div class="hero-ambient" aria-hidden="true"></div>
         <div class="shell hero-inner">
           <h1
             class="hero-title"
-            data-i18n-en="Run on Mac. Take over anywhere."
-            data-i18n-zh="Mac 全力跑，手机随时接手。"
+            data-i18n-en="Every Mac is a node. Take over anywhere."
+            data-i18n-zh="每台 Mac 都是节点，任意设备随时接管。"
           >
-            Run on Mac. Take over anywhere.
+            Every Mac is a node. Take over anywhere.
           </h1>
           <p
             class="hero-lede"
-            data-i18n-en="One open-source AI Agent workbench for your real tmux terminals, built-in browser, and private iOS Simulator."
-            data-i18n-zh="把真实 tmux 终端、内置 Chromium 浏览器与私有 iOS 模拟器装进同一个开源工作台。"
+            data-i18n-en="An open-source AI Agent control plane built on real tmux—link all your personal Macs into a peer mesh, or run shared Mac Hosts for your team from native Mac and mobile Viewers."
+            data-i18n-zh="基于真实 tmux 的开源 AI Agent 协作控制面：个人多台 Mac 互联成网，或团队共用集中式 Host 节点，通过原生 Mac 与移动端随时高效接管。"
           >
-            One open-source AI Agent workbench for your real tmux terminals, built-in browser, and private iOS Simulator.
+            An open-source AI Agent control plane built on real tmux—link all your personal Macs into a peer mesh, or run shared Mac Hosts for your team from native Mac and mobile Viewers.
           </p>
 
           <div class="hero-cta">
@@ -214,7 +215,412 @@ const faqs = [
             >Install for Mac and iOS</a>
           </div>
 
-          <div class="stage-controls" aria-label="Workbench view controls">
+          <div class="hero-topo">
+            <div class="topo-toolbar">
+              <div class="seg-control" role="tablist" aria-label="Collaboration topology">
+                <button
+                  type="button"
+                  role="tab"
+                  class="seg-btn is-active"
+                  aria-selected="true"
+                  data-topo-tab="personal"
+                  data-i18n-en="Personal · Multi-Mac Mesh"
+                  data-i18n-zh="个人 · 多机互联网络"
+                >Personal · Multi-Mac Mesh</button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="seg-btn"
+                  aria-selected="false"
+                  data-topo-tab="team"
+                  data-i18n-en="Team · Shared Hosts"
+                  data-i18n-zh="团队 · 共享 Host 托管"
+                >Team · Shared Hosts</button>
+              </div>
+
+              <div class="topo-legend mono" aria-label="Node role legend">
+                <span class="legend-item">
+                  <span class="legend-dot legend-dot--host" aria-hidden="true"></span>
+                  <span data-i18n-en="Host: runs tmux, agents &amp; tools" data-i18n-zh="Host：运行 tmux、Agent 与工具">Host: runs tmux, agents &amp; tools</span>
+                </span>
+                <span class="legend-item">
+                  <span class="legend-dot legend-dot--viewer" aria-hidden="true"></span>
+                  <span data-i18n-en="Viewer: controls any paired Host" data-i18n-zh="Viewer：操控任意已配对 Host">Viewer: controls any paired Host</span>
+                </span>
+              </div>
+            </div>
+
+            <div class="topo-panel is-active" data-topo-panel="personal">
+              <div class="diagram-card">
+                <div class="diagram-scroll">
+                  <svg
+                    class="topology-svg"
+                    id="personal-mesh-svg"
+                    viewBox="0 0 1040 392"
+                    fill="none"
+                    xmlns="http://www.w3.org/2000/svg"
+                    role="img"
+                    aria-label="Personal multi-Mac peer mesh architecture: Mac Studio, MacBook Pro, and Mac mini fully interconnected with bidirectional Host and Viewer links, plus iPhone and iPad Viewers over an E2EE transport layer."
+                  >
+                    <defs>
+                      <linearGradient id="topoBusPersonal" x1="0" y1="0" x2="1" y2="0">
+                        <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.38" />
+                        <stop offset="50%" stop-color="#9CC4FF" stop-opacity="0.45" />
+                        <stop offset="100%" stop-color="#6EE2B4" stop-opacity="0.38" />
+                      </linearGradient>
+                      <linearGradient id="topoArchGrad" x1="0" y1="0" x2="1" y2="0">
+                        <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.85" />
+                        <stop offset="50%" stop-color="#9CC4FF" stop-opacity="0.9" />
+                        <stop offset="100%" stop-color="#6EE2B4" stop-opacity="0.85" />
+                      </linearGradient>
+                      <linearGradient id="topoCardDual" x1="0" y1="0" x2="1" y2="1">
+                        <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.34" />
+                        <stop offset="55%" stop-color="#9CC4FF" stop-opacity="0.24" />
+                        <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08" />
+                      </linearGradient>
+                    </defs>
+
+                    <!-- Direct Peer Mesh Overhead Arch: Mac Studio <-> Mac mini -->
+                    <g class="mesh-edge" data-mesh-edge="arch-studio-mini">
+                      <path
+                        d="M 162 58 L 162 32 Q 162 20 174 20 L 866 20 Q 878 20 878 32 L 878 58"
+                        stroke="url(#topoArchGrad)"
+                        stroke-opacity="0.52"
+                        stroke-width="1.5"
+                      />
+                      <path d="M 157 51 L 162 58 L 167 51" stroke="#6EE2B4" stroke-opacity="0.7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                      <path d="M 873 51 L 878 58 L 883 51" stroke="#6EE2B4" stroke-opacity="0.7" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+
+                    <!-- Centered Peer Mesh Badge on Overhead Arch -->
+                    <rect x="336" y="7" width="368" height="26" rx="13" fill="#0D111A" stroke="rgba(110,226,180,0.42)" />
+                    <text x="520" y="24" text-anchor="middle" fill="#6EE2B4" font-family="SF Mono, ui-monospace, monospace" font-size="11" font-weight="700" data-i18n-en="FULL PEER MESH · ANY MAC CONTROLS EVERY OTHER MAC" data-i18n-zh="全互联对等网络 · 任一台 Mac 均可操作其余节点">
+                      FULL PEER MESH · ANY MAC CONTROLS EVERY OTHER MAC
+                    </text>
+
+                    <!-- Direct Horizontal Peer Link 1: Mac Studio <-> MacBook Pro -->
+                    <g class="mesh-edge" data-mesh-edge="studio-to-mbp">
+                      <path d="M 306 115 L 374 115" stroke="#9CC4FF" stroke-opacity="0.42" stroke-width="1.5" />
+                      <path d="M 368 110 L 375 115 L 368 120" stroke="#9CC4FF" stroke-opacity="0.58" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                    <g class="mesh-edge" data-mesh-edge="mbp-to-studio">
+                      <path d="M 374 133 L 306 133" stroke="#9CC4FF" stroke-opacity="0.42" stroke-width="1.5" />
+                      <path d="M 312 128 L 305 133 L 312 138" stroke="#9CC4FF" stroke-opacity="0.58" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+
+                    <!-- Direct Horizontal Peer Link 2: MacBook Pro <-> Mac mini -->
+                    <g class="mesh-edge" data-mesh-edge="mbp-to-mini">
+                      <path d="M 664 115 L 732 115" stroke="#9CC4FF" stroke-opacity="0.42" stroke-width="1.5" />
+                      <path d="M 726 110 L 733 115 L 726 120" stroke="#9CC4FF" stroke-opacity="0.58" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                    <g class="mesh-edge" data-mesh-edge="mini-to-mbp">
+                      <path d="M 732 133 L 664 133" stroke="#9CC4FF" stroke-opacity="0.42" stroke-width="1.5" />
+                      <path d="M 670 128 L 663 133 L 670 138" stroke="#9CC4FF" stroke-opacity="0.58" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+
+                    <!-- Underlying E2EE Transport Drops (Macs <-> Transport Layer) -->
+                    <g class="mesh-edge" data-mesh-edge="relay-studio">
+                      <path d="M 162 188 L 162 222" stroke="#6EE2B4" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="3 3" />
+                      <circle cx="162" cy="205" r="3" fill="#6EE2B4" />
+                    </g>
+                    <g class="mesh-edge" data-mesh-edge="relay-mbp">
+                      <path d="M 520 188 L 520 222" stroke="#6EE2B4" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="3 3" />
+                      <circle cx="520" cy="205" r="3" fill="#6EE2B4" />
+                    </g>
+                    <g class="mesh-edge" data-mesh-edge="relay-mini">
+                      <path d="M 878 188 L 878 222" stroke="#6EE2B4" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="3 3" />
+                      <circle cx="878" cy="205" r="3" fill="#6EE2B4" />
+                    </g>
+
+                    <!-- Mobile Viewer Uplinks (iPhone / iPad -> Transport Layer) -->
+                    <g class="mesh-edge" data-mesh-edge="mobile-iphone">
+                      <path d="M 345 296 L 345 268" stroke="#9CC4FF" stroke-opacity="0.62" stroke-width="1.5" stroke-dasharray="4 4" />
+                      <path d="M 340 274 L 345 267 L 350 274" stroke="#9CC4FF" stroke-opacity="0.8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+                    <g class="mesh-edge" data-mesh-edge="mobile-ipad">
+                      <path d="M 695 296 L 695 268" stroke="#9CC4FF" stroke-opacity="0.62" stroke-width="1.5" stroke-dasharray="4 4" />
+                      <path d="M 690 274 L 695 267 L 700 274" stroke="#9CC4FF" stroke-opacity="0.8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </g>
+
+                    <!-- Mac Node 1: Mac Studio -->
+                    <g class="mesh-node" data-mesh-node="studio" tabindex="0" role="button" aria-label="Select Mac Studio as active control device">
+                      <rect class="node-bg" x="20" y="60" width="284" height="128" rx="14" fill="#10131B" stroke="url(#topoCardDual)" stroke-width="1.2" />
+                      <text x="38" y="88" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700">Mac Studio</text>
+                      <rect x="180" y="72" width="106" height="22" rx="6" fill="rgba(110,226,180,0.12)" stroke="rgba(110,226,180,0.38)" />
+                      <text x="233" y="87" text-anchor="middle" fill="#6EE2B4" font-family="SF Mono, ui-monospace, monospace" font-size="10" font-weight="700">HOST + VIEWER</text>
+                      <line x1="38" y1="104" x2="286" y2="104" stroke="rgba(255,255,255,0.07)" />
+                      <text x="38" y="126" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="13" data-i18n-en="Local Host: agents &amp; simulator" data-i18n-zh="本机 Host：Agent 与模拟器">Local Host: agents &amp; simulator</text>
+                      <text x="38" y="147" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12" data-i18n-en="Views MacBook Pro &amp; Mac mini" data-i18n-zh="同时作为 Viewer 操控其余两台">Views MacBook Pro &amp; Mac mini</text>
+                      <text x="38" y="173" fill="#9CC4FF" font-family="SF Mono, ui-monospace, monospace" font-size="11" font-weight="600" data-node-badge="studio">⇄ Controlled over mesh</text>
+                    </g>
+
+                    <!-- Mac Node 2: MacBook Pro (Default Active via CSS .is-active) -->
+                    <g class="mesh-node is-active" data-mesh-node="mbp" tabindex="0" role="button" aria-label="Select MacBook Pro as active control device">
+                      <rect class="node-bg" x="378" y="60" width="284" height="128" rx="14" fill="#10131B" stroke="url(#topoCardDual)" stroke-width="1.2" />
+                      <text x="396" y="88" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700">MacBook Pro</text>
+                      <rect x="538" y="72" width="106" height="22" rx="6" fill="rgba(110,226,180,0.12)" stroke="rgba(110,226,180,0.38)" />
+                      <text x="591" y="87" text-anchor="middle" fill="#6EE2B4" font-family="SF Mono, ui-monospace, monospace" font-size="10" font-weight="700">HOST + VIEWER</text>
+                      <line x1="396" y1="104" x2="644" y2="104" stroke="rgba(255,255,255,0.07)" />
+                      <text x="396" y="126" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="13" data-i18n-en="Local Host: active laptop repos" data-i18n-zh="本机 Host：随身开发与调试">Local Host: active laptop repos</text>
+                      <text x="396" y="147" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12" data-i18n-en="Views Mac Studio &amp; Mac mini" data-i18n-zh="同时作为 Viewer 操控其余两台">Views Mac Studio &amp; Mac mini</text>
+                      <text x="396" y="173" fill="#6EE2B4" font-family="SF Mono, ui-monospace, monospace" font-size="11" font-weight="700" data-node-badge="mbp">● Active control desk</text>
+                    </g>
+
+                    <!-- Mac Node 3: Mac mini -->
+                    <g class="mesh-node" data-mesh-node="mini" tabindex="0" role="button" aria-label="Select Mac mini as active control device">
+                      <rect class="node-bg" x="736" y="60" width="284" height="128" rx="14" fill="#10131B" stroke="url(#topoCardDual)" stroke-width="1.2" />
+                      <text x="754" y="88" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700">Mac mini</text>
+                      <rect x="896" y="72" width="106" height="22" rx="6" fill="rgba(110,226,180,0.12)" stroke="rgba(110,226,180,0.38)" />
+                      <text x="949" y="87" text-anchor="middle" fill="#6EE2B4" font-family="SF Mono, ui-monospace, monospace" font-size="10" font-weight="700">HOST + VIEWER</text>
+                      <line x1="754" y1="104" x2="1002" y2="104" stroke="rgba(255,255,255,0.07)" />
+                      <text x="754" y="126" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="13" data-i18n-en="Local Host: 24/7 builds &amp; web" data-i18n-zh="本机 Host：常驻构建与浏览器">Local Host: 24/7 builds &amp; web</text>
+                      <text x="754" y="147" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12" data-i18n-en="Views Mac Studio &amp; MacBook Pro" data-i18n-zh="同时作为 Viewer 操控其余两台">Views Mac Studio &amp; MacBook Pro</text>
+                      <text x="754" y="173" fill="#9CC4FF" font-family="SF Mono, ui-monospace, monospace" font-size="11" font-weight="600" data-node-badge="mini">⇄ Controlled over mesh</text>
+                    </g>
+
+                    <!-- Underlying Encrypted Transport Plane -->
+                    <rect x="20" y="222" width="1000" height="42" rx="10" fill="#0F141E" stroke="url(#topoBusPersonal)" stroke-width="1.1" />
+                    <text x="520" y="247" text-anchor="middle" fill="#CBD4E1" font-family="SF Mono, ui-monospace, monospace" font-size="11.5" data-i18n-en="E2EE TRANSPORT RELAY  ·  X25519 + ChaCha20-Poly1305  ·  Outbound only (zero open ports)" data-i18n-zh="端到端加密传输中继  ·  X25519 + ChaCha20-Poly1305  ·  全出站连接，零入站端口">
+                      E2EE TRANSPORT RELAY  ·  X25519 + ChaCha20-Poly1305  ·  Outbound only (zero open ports)
+                    </text>
+
+                    <!-- Mobile Viewer 1: iPhone -->
+                    <g class="mesh-node is-mobile" data-mesh-node="iphone" tabindex="0" role="button" aria-label="Select iPhone as active control device">
+                      <rect class="node-bg" x="195" y="296" width="300" height="86" rx="14" fill="#10131B" stroke="rgba(156,196,255,0.28)" />
+                      <text x="215" y="324" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700">iPhone</text>
+                      <rect x="411" y="308" width="66" height="22" rx="6" fill="rgba(156,196,255,0.12)" stroke="rgba(156,196,255,0.38)" />
+                      <text x="444" y="323" text-anchor="middle" fill="#9CC4FF" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="700">VIEWER</text>
+                      <text x="215" y="346" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12.5" data-i18n-en="Push approvals, voice &amp; annotate" data-i18n-zh="随时审批、语音输入与圈红标注">Push approvals, voice &amp; annotate</text>
+                      <text x="215" y="367" fill="#647084" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" data-node-badge="iphone">○ Ready for any Host</text>
+                    </g>
+
+                    <!-- Mobile Viewer 2: iPad -->
+                    <g class="mesh-node is-mobile" data-mesh-node="ipad" tabindex="0" role="button" aria-label="Select iPad as active control device">
+                      <rect class="node-bg" x="545" y="296" width="300" height="86" rx="14" fill="#10131B" stroke="rgba(156,196,255,0.28)" />
+                      <text x="565" y="324" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700">iPad</text>
+                      <rect x="761" y="308" width="66" height="22" rx="6" fill="rgba(156,196,255,0.12)" stroke="rgba(156,196,255,0.38)" />
+                      <text x="794" y="323" text-anchor="middle" fill="#9CC4FF" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="700">VIEWER</text>
+                      <text x="565" y="346" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12.5" data-i18n-en="Split panes, diffs &amp; Workflow map" data-i18n-zh="分屏终端、Diff 与 Workflow 图">Split panes, diffs &amp; Workflow map</text>
+                      <text x="565" y="367" fill="#647084" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" data-node-badge="ipad">○ Ready for any Host</text>
+                    </g>
+                  </svg>
+                </div>
+
+                <div class="diagram-status">
+                  <span class="diagram-status-main">
+                    <span class="diagram-status-dot" id="mesh-status-dot" aria-hidden="true"></span>
+                    <span id="mesh-readout">Active desk: MacBook Pro — Hosts local sessions while controlling Mac Studio &amp; Mac mini.</span>
+                  </span>
+                  <span
+                    class="diagram-status-hint mono"
+                    data-i18n-en="Click any device above"
+                    data-i18n-zh="点击上方任意设备切换操作端"
+                  >Click any device above</span>
+                </div>
+              </div>
+
+              <div class="three-col-notes">
+                <div>
+                  <h3 data-i18n-en="Every Mac is both Host and Viewer" data-i18n-zh="每台电脑既是 Host 也是 Viewer">
+                    Every Mac is both Host and Viewer
+                  </h3>
+                  <p
+                    data-i18n-en="Run agents locally on your Mac Studio, MacBook Pro, and always-on Mac mini at once. Each machine hosts its own sessions while viewing every paired Mac in the same sidebar."
+                    data-i18n-zh="书房 Mac Studio、随身 MacBook Pro 与常开 Mac mini 各自托管本地任务，同时每台设备都内置完整 Viewer，在同一个侧边栏直连其余节点。"
+                  >
+                    Run agents locally on your Mac Studio, MacBook Pro, and always-on Mac mini at once. Each machine hosts its own sessions while viewing every paired Mac in the same sidebar.
+                  </p>
+                </div>
+                <div>
+                  <h3 data-i18n-en="Operate the whole network from any desk" data-i18n-zh="在任意一台电脑操作整个网络">
+                    Operate the whole network from any desk
+                  </h3>
+                  <p
+                    data-i18n-en="Sit down at any Mac and take over another machine's tmux rooms, built-in Chromium browser, files, or iOS Simulator directly—without SSH tunnels or port forwarding."
+                    data-i18n-zh="坐到任意一台 Mac 前，都能直接接管另一台机器上的 tmux Room、内置浏览器、文件与 iOS 模拟器，无需折腾 SSH 隧道或内网穿透。"
+                  >
+                    Sit down at any Mac and take over another machine's tmux rooms, built-in Chromium browser, files, or iOS Simulator directly—without SSH tunnels or port forwarding.
+                  </p>
+                </div>
+                <div>
+                  <h3 data-i18n-en="Pair one or two mobile devices alongside" data-i18n-zh="搭配一两台移动端随时接力">
+                    Pair one or two mobile devices alongside
+                  </h3>
+                  <p
+                    data-i18n-en="Keep your iPhone and iPad paired to all your Hosts. Step away from every desk and still review diffs, approve permissions, annotate screens, or nudge running agents."
+                    data-i18n-zh="把常用的 iPhone 和 iPad 同步配对到所有 Mac Host，离开桌面也能随时接收关键提醒、圈红标注并调度整张个人设备网。"
+                  >
+                    Keep your iPhone and iPad paired to all your Hosts. Step away from every desk and still review diffs, approve permissions, annotate screens, or nudge running agents.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div class="topo-panel" data-topo-panel="team" hidden>
+              <div class="diagram-card">
+                <div class="diagram-scroll">
+                  <svg
+                    class="topology-svg"
+                    viewBox="0 0 1040 368"
+                    fill="none"
+                    xmlns="http://www.w3.org/2000/svg"
+                    role="img"
+                    aria-label="Team shared Host architecture: one or more dedicated Mac Hosts centralizing accounts, context, and configs, accessed by team members through native Mac Viewers and mobile Viewers over an encrypted Relay."
+                  >
+                    <defs>
+                      <linearGradient id="topoBusTeam" x1="0" y1="0" x2="1" y2="0">
+                        <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.45" />
+                        <stop offset="50%" stop-color="#9CC4FF" stop-opacity="0.55" />
+                        <stop offset="100%" stop-color="#6EE2B4" stop-opacity="0.45" />
+                      </linearGradient>
+                      <linearGradient id="topoHostStroke" x1="0" y1="0" x2="1" y2="1">
+                        <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.52" />
+                        <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08" />
+                      </linearGradient>
+                    </defs>
+
+                    <!-- Shared Host Pool Enclosure -->
+                    <rect x="20" y="12" width="1000" height="138" rx="16" fill="rgba(110,226,180,0.03)" stroke="rgba(110,226,180,0.26)" stroke-dasharray="6 5" />
+                    <text x="40" y="36" fill="#6EE2B4" font-family="SF Mono, ui-monospace, monospace" font-size="11.5" font-weight="700" data-i18n-en="SHARED HOST POOL  ·  CENTRALIZED ACCOUNTS, CONTEXT, CONFIGS &amp; COMPUTE" data-i18n-zh="团队共享 HOST 节点池  ·  统一管理账号、上下文、配置与算力">
+                      SHARED HOST POOL  ·  CENTRALIZED ACCOUNTS, CONTEXT, CONFIGS &amp; COMPUTE
+                    </text>
+
+                    <!-- Connectors: Host Pool -> Relay -->
+                    <path d="M 273 150 L 273 188" stroke="#6EE2B4" stroke-opacity="0.75" stroke-width="1.5" />
+                    <circle cx="273" cy="169" r="3" fill="#6EE2B4" />
+                    <path d="M 767 150 L 767 188" stroke="#6EE2B4" stroke-opacity="0.75" stroke-width="1.5" />
+                    <circle cx="767" cy="169" r="3" fill="#6EE2B4" />
+
+                    <!-- Connectors: Relay -> Team Members -->
+                    <path d="M 170 242 L 170 274" stroke="#9CC4FF" stroke-opacity="0.75" stroke-width="1.5" />
+                    <circle cx="170" cy="258" r="3" fill="#9CC4FF" />
+                    <path d="M 520 242 L 520 274" stroke="#9CC4FF" stroke-opacity="0.75" stroke-width="1.5" />
+                    <circle cx="520" cy="258" r="3" fill="#9CC4FF" />
+                    <path d="M 870 242 L 870 274" stroke="#9CC4FF" stroke-opacity="0.75" stroke-width="1.5" />
+                    <circle cx="870" cy="258" r="3" fill="#9CC4FF" />
+
+                    <!-- Shared Host A -->
+                    <rect x="40" y="50" width="466" height="84" rx="12" fill="#11151E" stroke="url(#topoHostStroke)" stroke-width="1.3" />
+                    <text x="60" y="78" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700" data-i18n-en="Shared Host A · Mac Studio" data-i18n-zh="共享主机 A · Mac Studio">Shared Host A · Mac Studio</text>
+                    <rect x="418" y="61" width="68" height="22" rx="6" fill="rgba(110,226,180,0.12)" stroke="rgba(110,226,180,0.38)" />
+                    <text x="452" y="76" text-anchor="middle" fill="#6EE2B4" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="700">HOST</text>
+                    <text x="60" y="103" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="13" data-i18n-en="Team CLI logins, API providers, MCPs, Skills &amp; warm repos" data-i18n-zh="统一维护 CLI 账号、API Provider、MCP、Skill 与热代码库">Team CLI logins, API providers, MCPs, Skills &amp; warm repos</text>
+                    <text x="60" y="123" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12" data-i18n-en="Shared native agent history, Rooms &amp; team Workflows" data-i18n-zh="集中沉淀原生会话上下文、Room 与标准化 Workflow">Shared native agent history, Rooms &amp; team Workflows</text>
+
+                    <!-- Shared Host B -->
+                    <rect x="534" y="50" width="466" height="84" rx="12" fill="#11151E" stroke="url(#topoHostStroke)" stroke-width="1.3" />
+                    <text x="554" y="78" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700" data-i18n-en="Shared Host B · Mac Studio" data-i18n-zh="共享主机 B · Mac Studio">Shared Host B · Mac Studio</text>
+                    <rect x="912" y="61" width="68" height="22" rx="6" fill="rgba(110,226,180,0.12)" stroke="rgba(110,226,180,0.38)" />
+                    <text x="946" y="76" text-anchor="middle" fill="#6EE2B4" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="700">HOST</text>
+                    <text x="554" y="103" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="13" data-i18n-en="Scale out dedicated Macs for builds, browsers &amp; Simulators" data-i18n-zh="按需横向扩展多台主机，承接构建、浏览器与模拟器">Scale out dedicated Macs for builds, browsers &amp; Simulators</text>
+                    <text x="554" y="123" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12" data-i18n-en="Zero duplicate credential setup across member laptops" data-i18n-zh="新成员无需在本机重复折腾环境、工具链与密钥">Zero duplicate credential setup across member laptops</text>
+
+                    <!-- Team Encrypted Relay Bar -->
+                    <rect x="20" y="188" width="1000" height="54" rx="12" fill="#111621" stroke="url(#topoBusTeam)" stroke-width="1.2" />
+                    <text x="520" y="212" text-anchor="middle" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="14" font-weight="700" data-i18n-en="Team Encrypted Relay  ·  Hosted or Self-Hosted on Your Own Infrastructure" data-i18n-zh="团队端到端加密中继  ·  支持自有服务器 Docker Compose 一键自建">
+                      Team Encrypted Relay  ·  Hosted or Self-Hosted on Your Own Infrastructure
+                    </text>
+                    <text x="520" y="232" text-anchor="middle" fill="#9CC4FF" font-family="SF Mono, ui-monospace, monospace" font-size="11.5" data-i18n-en="Native E2EE streams  ·  No web VDI lag  ·  Pair members directly to shared Hosts" data-i18n-zh="原生端到端加密流  ·  告别远程桌面卡顿  ·  成员按需配对直连共享 Host">
+                      Native E2EE streams  ·  No web VDI lag  ·  Pair members directly to shared Hosts
+                    </text>
+
+                    <!-- Team Member 1 -->
+                    <rect x="20" y="274" width="300" height="80" rx="14" fill="#10131B" stroke="rgba(156,196,255,0.28)" />
+                    <text x="40" y="302" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700" data-i18n-en="Engineer A" data-i18n-zh="成员 A">Engineer A</text>
+                    <rect x="234" y="286" width="66" height="22" rx="6" fill="rgba(156,196,255,0.12)" stroke="rgba(156,196,255,0.38)" />
+                    <text x="267" y="301" text-anchor="middle" fill="#9CC4FF" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="700">VIEWER</text>
+                    <text x="40" y="326" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="13" data-i18n-en="Mac Viewer + iPhone" data-i18n-zh="Mac Viewer + 移动端">Mac Viewer + iPhone</text>
+                    <text x="40" y="345" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12" data-i18n-en="Native splits, shortcuts &amp; browser" data-i18n-zh="原生分屏、快捷键与浏览器零损耗">Native splits, shortcuts &amp; browser</text>
+
+                    <!-- Team Member 2 -->
+                    <rect x="370" y="274" width="300" height="80" rx="14" fill="#10131B" stroke="rgba(156,196,255,0.28)" />
+                    <text x="390" y="302" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700" data-i18n-en="Engineer B" data-i18n-zh="成员 B">Engineer B</text>
+                    <rect x="584" y="286" width="66" height="22" rx="6" fill="rgba(156,196,255,0.12)" stroke="rgba(156,196,255,0.38)" />
+                    <text x="617" y="301" text-anchor="middle" fill="#9CC4FF" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="700">VIEWER</text>
+                    <text x="390" y="326" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="13" data-i18n-en="Mac Viewer + iPad" data-i18n-zh="Mac Viewer + 移动端">Mac Viewer + iPad</text>
+                    <text x="390" y="345" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12" data-i18n-en="Instant team context &amp; configs" data-i18n-zh="开箱复用团队上下文与 Skill 配置">Instant team context &amp; configs</text>
+
+                    <!-- Team Member 3 -->
+                    <rect x="720" y="274" width="300" height="80" rx="14" fill="#10131B" stroke="rgba(156,196,255,0.28)" />
+                    <text x="740" y="302" fill="#F4F7FB" font-family="Archivo, sans-serif" font-size="15.5" font-weight="700" data-i18n-en="Tech Lead" data-i18n-zh="研发负责人">Tech Lead</text>
+                    <rect x="934" y="286" width="66" height="22" rx="6" fill="rgba(156,196,255,0.12)" stroke="rgba(156,196,255,0.38)" />
+                    <text x="967" y="301" text-anchor="middle" fill="#9CC4FF" font-family="SF Mono, ui-monospace, monospace" font-size="10.5" font-weight="700">VIEWER</text>
+                    <text x="740" y="326" fill="#CBD4E1" font-family="Archivo, sans-serif" font-size="13" data-i18n-en="Mac Viewer + iPhone" data-i18n-zh="Mac Viewer + 移动端">Mac Viewer + iPhone</text>
+                    <text x="740" y="345" fill="#98A3B5" font-family="Archivo, sans-serif" font-size="12" data-i18n-en="Review, approve &amp; steer anywhere" data-i18n-zh="随时评审、验收并跨端介入排障">Review, approve &amp; steer anywhere</text>
+                  </svg>
+                </div>
+
+                <div class="diagram-status">
+                  <span class="diagram-status-main">
+                    <span class="diagram-status-dot" aria-hidden="true"></span>
+                    <span
+                      data-i18n-en="Shared Hosts centralize accounts, context &amp; configs — every member works at native Mac &amp; iOS speed."
+                      data-i18n-zh="共享 Host 统一承载账号、上下文与配置，成员通过原生 Mac 与移动端接入，不牺牲使用效率。"
+                    >Shared Hosts centralize accounts, context &amp; configs — every member works at native Mac &amp; iOS speed.</span>
+                  </span>
+                  <span class="diagram-status-hint mono" data-i18n-en="1+ Shared Mac Hosts" data-i18n-zh="支持单机或多机共享池">1+ Shared Mac Hosts</span>
+                </div>
+              </div>
+
+              <div class="three-col-notes">
+                <div>
+                  <h3 data-i18n-en="Centralized accounts, context, and config" data-i18n-zh="账号、上下文与配置集中化管理">
+                    Centralized accounts, context, and config
+                  </h3>
+                  <p
+                    data-i18n-en="Maintain CLI accounts, API providers, MCP servers, skills, workflows, and warm repositories once on shared Mac Hosts—instead of repeating setup across every laptop."
+                    data-i18n-zh="将 Agent 账号、API Provider、MCP、Skill、Workflow 与代码上下文统一维护在共享 Mac Host 上，成员开箱即用，告别逐台分发配置与凭证。"
+                  >
+                    Maintain CLI accounts, API providers, MCP servers, skills, workflows, and warm repositories once on shared Mac Hosts—instead of repeating setup across every laptop.
+                  </p>
+                </div>
+                <div>
+                  <h3 data-i18n-en="Full desktop speed, never web VDI" data-i18n-zh="集中管理，但不牺牲使用效率">
+                    Full desktop speed, never web VDI
+                  </h3>
+                  <p
+                    data-i18n-en="Members connect through the native Swift Mac Viewer—keeping crisp PTY rendering, local-grade keyboard ergonomics, multi-pane splits, file previews, and interactive browser control."
+                    data-i18n-zh="每位成员通过原生 Swift Mac Viewer 接入，保留完整 PTY 终端响应、快捷键、多窗格分屏、文件预览与浏览器操控，不向卡顿的远程桌面妥协。"
+                  >
+                    Members connect through the native Swift Mac Viewer—keeping crisp PTY rendering, local-grade keyboard ergonomics, multi-pane splits, file previews, and interactive browser control.
+                  </p>
+                </div>
+                <div>
+                  <h3 data-i18n-en="Desktop-to-mobile continuity on shared Hosts" data-i18n-zh="移动端无缝接力同一套团队节点">
+                    Desktop-to-mobile continuity on shared Hosts
+                  </h3>
+                  <p
+                    data-i18n-en="Every member can pair their iPhone or iPad to the same Host pool for on-the-go reviews and approvals—with optional self-hosted Relay deployment on your own domain."
+                    data-i18n-zh="成员的手机与平板同样直连共享 Host，离席也能及时审批与推进任务；团队还可在自有服务器一键自建 Relay，完全掌控连接基础设施。"
+                  >
+                    Every member can pair their iPhone or iPad to the same Host pool for on-the-go reviews and approvals—with optional self-hosted Relay deployment on your own domain.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="band band--rule" id="workbench">
+        <div class="shell">
+          <div class="section-head">
+            <h2
+              data-i18n-en="One workbench for real tmux, browser, and iOS Simulator."
+              data-i18n-zh="终端、浏览器与模拟器，装进同一个原生工作台。"
+            >
+              One workbench for real tmux, browser, and iOS Simulator.
+            </h2>
+            <p
+              class="body-copy"
+              data-i18n-en="Every Host Mac pairs your real CLI agents with a built-in Chromium browser, a private iOS Simulator, and Orbie—never a closed chat wrapper."
+              data-i18n-zh="每台 Host Mac 都将真实 tmux 终端、内置 Chromium 浏览器、私有 iOS 模拟器与全局助理 Orbie 整合在同一工作台，不做封闭聊天套壳。"
+            >
+              Every Host Mac pairs your real CLI agents with a built-in Chromium browser, a private iOS Simulator, and Orbie—never a closed chat wrapper.
+            </p>
+          </div>
+
+          <div class="stage-controls stage-controls--band" aria-label="Workbench view controls">
             <div class="seg-control" role="tablist" aria-label="Workbench view">
               <button
                 type="button"
@@ -1045,7 +1451,103 @@ cd ctrlx
 
         updateStage();
         updatePhone();
+        updateMeshState();
       }
+
+      const meshStateMeta = {
+        studio: {
+          mobile: false,
+          hot: ["studio-to-mbp", "arch-studio-mini"],
+          en: "Active desk: Mac Studio — Hosts local sessions while controlling MacBook Pro & Mac mini.",
+          zh: "当前操作端：Mac Studio — 本机运行 Host 的同时，直连操控 MacBook Pro 与 Mac mini。",
+        },
+        mbp: {
+          mobile: false,
+          hot: ["mbp-to-studio", "mbp-to-mini"],
+          en: "Active desk: MacBook Pro — Hosts local sessions while controlling Mac Studio & Mac mini.",
+          zh: "当前操作端：MacBook Pro — 本机运行 Host 的同时，直连操控 Mac Studio 与 Mac mini。",
+        },
+        mini: {
+          mobile: false,
+          hot: ["mini-to-mbp", "arch-studio-mini"],
+          en: "Active desk: Mac mini — Hosts local sessions while controlling Mac Studio & MacBook Pro.",
+          zh: "当前操作端：Mac mini — 本机运行 Host 的同时，直连操控 Mac Studio 与 MacBook Pro。",
+        },
+        iphone: {
+          mobile: true,
+          hot: ["mobile-iphone", "relay-studio", "relay-mbp", "relay-mini"],
+          en: "Active mobile: iPhone Viewer — Connected over E2EE to Mac Studio, MacBook Pro & Mac mini.",
+          zh: "当前操作端：iPhone Viewer — 通过端到端加密随时接管全网三台 Mac Host。",
+        },
+        ipad: {
+          mobile: true,
+          hot: ["mobile-ipad", "relay-studio", "relay-mbp", "relay-mini"],
+          en: "Active mobile: iPad Viewer — Split-screen remote control of Mac Studio, MacBook Pro & Mac mini.",
+          zh: "当前操作端：iPad Viewer — 平板端分屏直连全网三台 Mac Host。",
+        },
+      };
+
+      let activeMeshNode = "mbp";
+      const meshReadout = document.getElementById("mesh-readout");
+      const meshDot = document.getElementById("mesh-status-dot");
+
+      function updateMeshState() {
+        const cfg = meshStateMeta[activeMeshNode] || meshStateMeta.mbp;
+        const isZh = currentLang === "zh";
+        const hotSet = new Set(cfg.hot);
+
+        document.querySelectorAll("[data-mesh-node]").forEach((node) => {
+          const id = node.getAttribute("data-mesh-node");
+          const isActive = id === activeMeshNode;
+          node.classList.toggle("is-active", isActive);
+        });
+
+        document.querySelectorAll("[data-mesh-edge]").forEach((edge) => {
+          const id = edge.getAttribute("data-mesh-edge");
+          const isHot = hotSet.has(id);
+          edge.classList.toggle("is-hot", isHot);
+          edge.classList.toggle("is-hot-viewer", isHot && cfg.mobile);
+          edge.classList.toggle("is-dim", cfg.mobile && !isHot);
+        });
+
+        document.querySelectorAll("[data-node-badge]").forEach((badge) => {
+          const id = badge.getAttribute("data-node-badge");
+          const isMac = id === "studio" || id === "mbp" || id === "mini";
+          if (id === activeMeshNode) {
+            badge.textContent = isMac
+              ? (isZh ? "● 当前操作端" : "● Active control desk")
+              : (isZh ? "● 当前移动端接管中" : "● Active mobile Viewer");
+            badge.setAttribute("fill", isMac ? "#6EE2B4" : "#9CC4FF");
+          } else if (isMac) {
+            badge.textContent = cfg.mobile
+              ? (isZh ? "← 正由移动端操控" : "← Controlled by mobile")
+              : (isZh ? "⇄ 已被当前电脑接管" : "⇄ Controlled over mesh");
+            badge.setAttribute("fill", cfg.mobile ? "#6EE2B4" : "#9CC4FF");
+          } else {
+            badge.textContent = isZh ? "○ 随时可接入任意 Host" : "○ Ready for any Host";
+            badge.setAttribute("fill", "#647084");
+          }
+        });
+
+        if (meshReadout) meshReadout.textContent = isZh ? cfg.zh : cfg.en;
+        if (meshDot) meshDot.classList.toggle("is-viewer", cfg.mobile);
+      }
+
+      document.querySelectorAll("[data-mesh-node]").forEach((node) => {
+        const activate = () => {
+          activeMeshNode = node.getAttribute("data-mesh-node") || "mbp";
+          updateMeshState();
+        };
+        node.addEventListener("click", activate);
+        node.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            activate();
+          }
+        });
+      });
+
+      updateMeshState();
 
       document.querySelectorAll("[data-lang-btn]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1109,6 +1611,7 @@ cd ctrlx
         });
       }
 
+      wireTabs("data-topo-tab", "data-topo-panel");
       wireTabs("data-arch-tab", "data-arch-panel");
       wireTabs("data-install-tab", "data-install-panel");
 
@@ -1421,7 +1924,7 @@ cd ctrlx
       /* Hero */
       .hero {
         position: relative;
-        padding: 136px 0 96px;
+        padding: 96px 0 80px;
         overflow: hidden;
       }
 
@@ -1444,10 +1947,10 @@ cd ctrlx
 
       .hero-title {
         margin: 0;
-        max-width: 15ch;
-        font-size: clamp(2.75rem, 6.4vw, 5.25rem);
+        max-width: 17ch;
+        font-size: clamp(2.35rem, 4.9vw, 3.85rem);
         font-weight: 800;
-        line-height: 0.98;
+        line-height: 1.03;
         letter-spacing: -0.04em;
         background: linear-gradient(180deg, #ffffff 30%, #b8c2d1 100%);
         -webkit-background-clip: text;
@@ -1457,8 +1960,8 @@ cd ctrlx
       }
 
       html[data-lang="zh"] .hero-title {
-        max-width: 16ch;
-        line-height: 1.14;
+        max-width: 12em;
+        line-height: 1.16;
         letter-spacing: -0.02em;
       }
 
@@ -1467,24 +1970,34 @@ cd ctrlx
       }
 
       .hero-lede {
-        margin: 24px 0 0;
-        max-width: 52ch;
+        margin: 14px 0 0;
+        max-width: 60ch;
         font-size: var(--text-b);
         color: var(--ink-muted);
         text-wrap: pretty;
       }
 
       .hero-cta {
-        margin-top: 32px;
+        margin-top: 22px;
+      }
+
+      .hero-topo {
+        width: 100%;
+        margin-top: 30px;
+        text-align: left;
       }
 
       .stage-controls {
-        margin-top: 48px;
+        margin-top: 36px;
         display: flex;
         align-items: center;
         justify-content: center;
         flex-wrap: wrap;
         gap: 12px;
+      }
+
+      .stage-controls--band {
+        justify-content: space-between;
       }
 
       .workbench-stage {
@@ -1535,9 +2048,13 @@ cd ctrlx
       .workflow-split > *,
       .cli-split > *,
       .install-split > *,
+      .hero-topo,
+      .topo-panel,
       .arch-panel,
       .install-panel,
       .code-shell,
+      .diagram-card,
+      .diagram-scroll,
       .diagram-surface,
       .matrix-wrap {
         min-width: 0;
@@ -1674,7 +2191,158 @@ cd ctrlx
         color: var(--ink-muted);
       }
 
-      /* Section 3: Orchestration Theater */
+      /* Collaboration Architecture Topology */
+      .topo-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 14px 24px;
+      }
+
+      .topo-legend {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px 22px;
+        font-size: var(--text-s);
+        color: var(--ink-muted);
+      }
+
+      .legend-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .legend-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        flex-shrink: 0;
+      }
+
+      .legend-dot--host {
+        background: var(--accent);
+        box-shadow: 0 0 10px rgba(110, 226, 180, 0.55);
+      }
+
+      .legend-dot--viewer {
+        background: #9cc4ff;
+        box-shadow: 0 0 10px rgba(156, 196, 255, 0.45);
+      }
+
+      .topo-panel {
+        margin-top: 18px;
+      }
+
+      .diagram-card {
+        border-radius: 16px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+        overflow: hidden;
+      }
+
+      .diagram-scroll {
+        padding: 18px 24px 14px;
+        overflow-x: auto;
+      }
+
+      .diagram-status {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px 20px;
+        padding: 13px 24px;
+        border-top: 1px solid var(--line);
+        background: rgba(255, 255, 255, 0.02);
+        font-size: var(--text-s);
+      }
+
+      .diagram-status-main {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--ink);
+        font-weight: 500;
+      }
+
+      .diagram-status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--accent);
+        box-shadow: 0 0 10px rgba(110, 226, 180, 0.75);
+        flex-shrink: 0;
+        transition: background-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
+      }
+
+      .diagram-status-dot.is-viewer {
+        background: #9cc4ff;
+        box-shadow: 0 0 10px rgba(156, 196, 255, 0.75);
+      }
+
+      .diagram-status-hint {
+        color: var(--ink-muted);
+        font-size: 0.8125rem;
+      }
+
+      .topology-svg {
+        width: 100%;
+        min-width: 760px;
+        height: auto;
+        display: block;
+      }
+
+      .mesh-node {
+        cursor: pointer;
+        outline: none;
+      }
+
+      .mesh-node .node-bg {
+        transition: fill 180ms var(--ease-out), stroke 180ms var(--ease-out), stroke-width 180ms var(--ease-out);
+      }
+
+      .mesh-node:hover .node-bg,
+      .mesh-node:focus-visible .node-bg {
+        fill: #151c28;
+        stroke: rgba(255, 255, 255, 0.42);
+      }
+
+      .mesh-node.is-active .node-bg {
+        fill: #141d26;
+        stroke: #6ee2b4;
+        stroke-width: 1.8;
+      }
+
+      .mesh-node.is-mobile.is-active .node-bg {
+        fill: #121a28;
+        stroke: #9cc4ff;
+        stroke-width: 1.8;
+      }
+
+      .mesh-edge path {
+        transition: stroke 200ms var(--ease-out), stroke-opacity 200ms var(--ease-out), stroke-width 200ms var(--ease-out);
+      }
+
+      .mesh-edge.is-hot path {
+        stroke: #6ee2b4 !important;
+        stroke-opacity: 1 !important;
+        stroke-width: 2.2 !important;
+      }
+
+      .mesh-edge.is-hot-viewer path {
+        stroke: #9cc4ff !important;
+      }
+
+      .mesh-edge.is-dim path,
+      .mesh-edge.is-dim circle {
+        opacity: 0.24;
+      }
+
+      /* Section 4: Orchestration Theater */
       .arch-tabs {
         margin-top: 36px;
       }
@@ -2035,8 +2703,13 @@ cd ctrlx
           border-radius: 11px;
         }
 
-        .diagram-surface {
+        .diagram-surface,
+        .diagram-scroll {
           padding: 18px 14px;
+        }
+
+        .diagram-status {
+          padding: 12px 14px;
         }
 
         .seg-control {
