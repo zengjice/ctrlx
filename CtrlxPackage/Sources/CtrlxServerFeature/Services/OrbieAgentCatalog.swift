@@ -151,14 +151,36 @@ enum OrbieAgentCatalog {
     }
 
     static func displayAnswer(_ text: String) -> String {
+        displayAnswerSegment(text, stripResultMarker: true)
+    }
+
+    static func displayAnswer(_ answer: String, segmentStarts: [Int]?) -> (text: String, segmentStarts: [Int]?) {
+        guard let segmentStarts, !segmentStarts.isEmpty else {
+            return (displayAnswer(answer), nil)
+        }
+        let segments = AgentChatHistory.answerSegments(answer, starts: segmentStarts)
+        guard segments.count > 1 else {
+            return (displayAnswer(answer), nil)
+        }
+        var cleaned = segments.map { stripInternalReferences($0) }
+        if let lastIndex = cleaned.lastIndex(where: { !OrbiterRecord.sanitizedBaseline($0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            let earlierText = cleaned[..<lastIndex].joined(separator: "\n\n")
+            if !OrbiterResultMarker.containsStandaloneMarker(earlierText) {
+                let hasEarlierBody = OrbiterResultMarker.hasSubstantiveBody(earlierText)
+                cleaned[lastIndex] = OrbiterResultMarker.strip(from: cleaned[lastIndex], requireBody: !hasEarlierBody)
+            }
+        }
+        var rebuilt = AgentChatHistory.Answer()
+        for segment in cleaned where !segment.isEmpty {
+            rebuilt.append(segment)
+        }
+        return (rebuilt.text, rebuilt.segmentStarts)
+    }
+
+    static func stripInternalReferences(_ text: String) -> String {
         var result = text
         if OrbiterSuggestion.parse(text) != nil, let start = text.range(of: "[CtrlX Bot: ", options: .backwards) {
             result = String(text[..<start.lowerBound])
-        }
-        for marker in ["[CtrlX result: changed]", "[CtrlX result: unchanged]", "[CtrlX result: failed]"] {
-            if result.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(marker), let start = result.range(of: marker, options: .backwards) {
-                result = String(result[..<start.lowerBound])
-            }
         }
         for id in candidates(in: text) {
             result = result.replacingOccurrences(of: "[CtrlX Agent: \(id)]", with: "", options: .caseInsensitive)
@@ -167,5 +189,10 @@ enum OrbieAgentCatalog {
             result = result.replacingOccurrences(of: "[CtrlX Workflow: \(id.uuidString)]", with: "", options: .caseInsensitive)
         }
         return result
+    }
+
+    private static func displayAnswerSegment(_ text: String, stripResultMarker: Bool) -> String {
+        let stripped = stripInternalReferences(text)
+        return stripResultMarker ? OrbiterResultMarker.strip(from: stripped) : stripped
     }
 }

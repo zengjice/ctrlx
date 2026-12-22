@@ -14,7 +14,7 @@ extension AgentMessage {
 
 extension OrbiterRecord {
     var chatEntry: OrbieChatConversation {
-        .init(id: id, title: OrbieAgentCatalog.bounded(title, bytes: 160))
+        .init(id: id, title: OrbieAgentCatalog.bounded(title, bytes: 160), state: bot?.effectiveState)
     }
 
     func contextForBot(scheduled: Bool) -> String {
@@ -30,7 +30,10 @@ extension OrbiterRecord {
             context.append("Selected references:\n" + bot.materials.joined(separator: "\n"))
         }
         if let baseline, let baselineMessageID {
-            context.append("Previous comparison data from verified reply \(baselineMessageID):\n" + baseline)
+            let safeBaseline = Self.sanitizedBaseline(baseline).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !safeBaseline.isEmpty {
+                context.append("Previous comparison data from verified reply \(baselineMessageID):\n" + safeBaseline)
+            }
         }
         if scheduled {
             context.append("Scheduled check. Perform only the configured duties. State evidence and changes. If a check fails or a source is unavailable, explain why. End with exactly one line: [CtrlX result: changed], [CtrlX result: unchanged] or [CtrlX result: failed].")
@@ -49,35 +52,199 @@ extension OrbiterRecord {
                 switch message.botResult {
                 case .changed,
                      .unchanged: scheduleIssue = nil
-                case nil: scheduleIssue = message.issue ?? "Scheduled check was unsuccessful or unconfirmed. Review the Bot reply."
+                case .failed,
+                     nil: scheduleIssue = message.issue ?? "Scheduled check was unsuccessful or unconfirmed. Review the Bot reply."
                 }
             }
             if
                 message.id != baselineMessageID, message.botResult == .changed, let answer = message.verifiedBotReply,
                 let candidate = messageIDs.lastIndex(of: message.id),
                 baselineMessageID.flatMap({ messageIDs.lastIndex(of: $0) }).map({ $0 < candidate }) ?? true {
-                baseline = OrbieAgentCatalog.replyExcerpt(OrbieAgentCatalog.displayAnswer(answer).trimmingCharacters(in: .whitespacesAndNewlines))
-                baselineMessageID = message.id
+                let nextBaseline = OrbieAgentCatalog.replyExcerpt(
+                    Self.sanitizedBaseline(OrbieAgentCatalog.displayAnswer(answer)).trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                if !nextBaseline.isEmpty {
+                    baseline = nextBaseline
+                    baselineMessageID = message.id
+                }
             }
         }
+    }
+
+    static func sanitizedBaseline(_ text: String) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return String(normalized.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) || $0 == "\n" || $0 == "\t"
+        })
     }
 }
 
 extension AgentMessage {
-    enum BotResult { case changed, unchanged }
+    enum BotResult: Equatable { case changed, unchanged, failed }
     static let changedMarker = "[CtrlX result: changed]"
 
     var botResult: BotResult? {
+        guard let text = verifiedBotReply else { return nil }
+        return OrbiterResultMarker.parse(OrbieAgentCatalog.stripInternalReferences(text))?.result
+    }
+}
+
+/// Parses and strips a trailing standalone `[CtrlX result: changed|unchanged|failed]`
+/// marker while tolerating common model formatting variations (case, inner spacing,
+/// Markdown emphasis/code/blockquote/list wrappers, a single-line trailing code fence,
+/// and trailing punctuation). Prose lines mentioning the marker or marker-only replies
+/// without substantive evidence are rejected.
+enum OrbiterResultMarker {
+    struct Match: Equatable {
+        let result: AgentMessage.BotResult
+        let stripped: String
+    }
+
+    static func parse(_ text: String, requireBody: Bool = true) -> Match? {
+        let trimmedEnd = trimTrailingWhitespaceAndNewlines(text)
+        guard !trimmedEnd.isEmpty else { return nil }
+        if let fenced = parseTrailingFence(in: trimmedEnd, requireBody: requireBody) {
+            return fenced
+        }
+        return parseTrailingLine(in: trimmedEnd, requireBody: requireBody)
+    }
+
+    static func strip(from text: String, requireBody: Bool = true) -> String {
+        parse(text, requireBody: requireBody)?.stripped ?? text
+    }
+
+    private static func parseTrailingFence(in trimmedEnd: String, requireBody: Bool) -> Match? {
+        let (beforeClose, closeLine) = splitLastLine(trimmedEnd)
+        let closeTrimmed = closeLine.trimmingCharacters(in: .whitespaces)
+        guard closeTrimmed.count >= 3, closeTrimmed.allSatisfy({ $0 == "`" }) else { return nil }
+        let fencePrefix = closeTrimmed
+        let withoutClose = trimTrailingWhitespaceAndNewlines(beforeClose)
+        guard !withoutClose.isEmpty else { return nil }
+
+        let (beforeMarker, markerLine) = splitLastLine(withoutClose)
+        guard let result = parseStandaloneMarkerLine(markerLine) else { return nil }
+        let withoutMarker = trimTrailingWhitespaceAndNewlines(beforeMarker)
+        guard !withoutMarker.isEmpty else { return nil }
+
+        let (beforeOpen, openLine) = splitLastLine(withoutMarker)
+        let openTrimmed = openLine.trimmingCharacters(in: .whitespaces)
+        guard openTrimmed.hasPrefix(fencePrefix) else { return nil }
+        let fenceInfo = openTrimmed.dropFirst(fencePrefix.count).trimmingCharacters(in: .whitespaces)
+        guard !fenceInfo.contains("`") else { return nil }
+        return finalizeMatch(before: beforeOpen, result: result, requireBody: requireBody)
+    }
+
+    private static func parseTrailingLine(in trimmedEnd: String, requireBody: Bool) -> Match? {
+        let (beforeLine, lastLine) = splitLastLine(trimmedEnd)
+        guard let result = parseStandaloneMarkerLine(lastLine) else { return nil }
+        return finalizeMatch(before: beforeLine, result: result, requireBody: requireBody)
+    }
+
+    private static func finalizeMatch(before: String, result: AgentMessage.BotResult, requireBody: Bool) -> Match? {
+        if containsStandaloneMarker(before) {
+            return nil
+        }
+        if hasSubstantiveBody(before) {
+            return Match(result: result, stripped: before)
+        }
+        guard !requireBody, before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return Match(result: result, stripped: "")
+    }
+
+    static func hasSubstantiveBody(_ text: String) -> Bool {
+        let cleaned = OrbiterRecord.sanitizedBaseline(OrbieAgentCatalog.stripInternalReferences(text))
+        var hasContent = false
+        for rawLine in cleaned.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                continue
+            }
+            if parseStandaloneMarkerLine(trimmed) != nil {
+                return false
+            }
+            if isFenceLine(trimmed) {
+                continue
+            }
+            hasContent = true
+        }
+        return hasContent
+    }
+
+    static func containsStandaloneMarker(_ text: String) -> Bool {
+        let cleaned = OrbiterRecord.sanitizedBaseline(OrbieAgentCatalog.stripInternalReferences(text))
+        return cleaned.components(separatedBy: .newlines).contains { line in
+            parseStandaloneMarkerLine(line.trimmingCharacters(in: .whitespaces)) != nil
+        }
+    }
+
+    private static func isFenceLine(_ trimmed: String) -> Bool {
+        guard let first = trimmed.first, first == "`" || first == "~" else { return false }
+        let fenceCount = trimmed.prefix { $0 == first }.count
+        guard fenceCount >= 3 else { return false }
+        let rest = trimmed.dropFirst(fenceCount)
+        return first == "~" || !rest.contains("`")
+    }
+
+    private static func parseStandaloneMarkerLine(_ line: String) -> AgentMessage.BotResult? {
+        var trimmed = line.trimmingCharacters(in: .whitespaces)
+        // Allow optional leading list/blockquote markers such as "- ", "* ", "> ".
+        while let first = trimmed.first, first == ">" || first == "-" || first == "*" {
+            if first == "*", trimmed.hasPrefix("**") {
+                break
+            }
+            let next = trimmed.dropFirst()
+            guard next.first?.isWhitespace == true else { break }
+            trimmed = String(next).trimmingCharacters(in: .whitespaces)
+        }
         guard
-            let text = verifiedBotReply?.trimmingCharacters(in: .whitespacesAndNewlines),
-            let last = text.split(separator: "\n").last, last.count < text.count else { return nil }
-        if last == Self.changedMarker {
-            return .changed
+            let openIndex = trimmed.firstIndex(of: "["),
+            let closeIndex = trimmed.lastIndex(of: "]"),
+            openIndex < closeIndex else { return nil }
+
+        let inside = trimmed[trimmed.index(after: openIndex)..<closeIndex]
+        // Reject lines quoting multiple markers (e.g. repeating instructions).
+        guard !inside.contains("["), !inside.contains("]") else { return nil }
+
+        let prefix = trimmed[..<openIndex].trimmingCharacters(in: .whitespaces)
+        let suffix = trimmed[trimmed.index(after: closeIndex)...].trimmingCharacters(in: .whitespaces)
+        guard
+            prefix.allSatisfy({ "`*_".contains($0) }),
+            suffix.allSatisfy({ "`*_ .。!！;；".contains($0) }) else { return nil }
+
+        guard let colon = inside.firstIndex(of: ":") else { return nil }
+        let label = inside[..<colon].split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        guard label == "ctrlx result" else { return nil }
+
+        let token = inside[inside.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
+        switch token {
+        case "changed": return .changed
+        case "unchanged": return .unchanged
+        case "failed": return .failed
+        default: return nil
         }
-        if last == "[CtrlX result: unchanged]" {
-            return .unchanged
+    }
+
+    private static func trimTrailingWhitespaceAndNewlines(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            if text[prev].isWhitespace || text[prev].isNewline {
+                end = prev
+            } else {
+                break
+            }
         }
-        return nil
+        return String(text[..<end])
+    }
+
+    private static func splitLastLine(_ text: String) -> (before: String, last: String) {
+        guard let newline = text.lastIndex(where: \.isNewline) else { return ("", text) }
+        let lineStart = text.index(after: newline)
+        return (String(text[..<lineStart]), String(text[lineStart...]))
     }
 }
 
@@ -96,6 +263,7 @@ extension OrbiterService {
             nextOffset: offset + page.count < history.count ? offset + page.count : nil
         )
         result.lifecycleVersion = 1
+        result.managementVersion = 1
         result.archived = agents.filter { $0.bot?.effectiveState == .archived }.map(\.chatEntry)
         return result
     }
@@ -154,7 +322,13 @@ extension OrbiterService {
         }
         if record.bot?.schedule != bot.schedule {
             record.nextRun = bot.effectiveState == .active ? bot.schedule.next(after: now, calendar: calendar) : nil
-            record.scheduleIssue = nil
+            if record.scheduleNoticePending == true, record.scheduledMessageID == nil {
+                record.scheduleNoticePending = false
+                record.scheduledManualTrigger = nil
+                record.scheduleIssue = nil
+            } else if record.scheduleNoticePending != true {
+                record.scheduleIssue = nil
+            }
         }
         bot.revision += 1
         record.bot = bot
@@ -179,6 +353,43 @@ extension OrbiterService {
         }
         guard bot.effectiveState != .deleted else { throw AgentWorkflowError("This Orbiter was deleted.") }
         guard bot.revision == revision else { throw AgentWorkflowError("These settings changed. Reopen them before continuing.") }
+        try await ensureBotSettledAndIdle(record)
+        bot.state = state
+        bot.revision += 1
+        record.bot = bot
+        record.nextRun = state == .active ? bot.schedule.next(after: now) : nil
+        record.scheduleIssue = nil
+        try await replace(record)
+    }
+
+    @discardableResult
+    func clearBotBaseline(_ id: String, revision: Int, expectedBaselineMessageID: UUID) async throws -> OrbiterRecord {
+        try await begin()
+        defer { finishOperation() }
+        try await reconcile(inspect: true)
+        guard var record = record(forChatID: id), var bot = record.bot else {
+            throw AgentWorkflowError("This Orbiter is no longer available.")
+        }
+        guard bot.effectiveState != .deleted else { throw AgentWorkflowError("This Orbiter was deleted.") }
+        if record.baseline == nil, revision == bot.revision || revision == bot.revision - 1 {
+            return record
+        }
+        guard bot.revision == revision else { throw AgentWorkflowError("These settings changed. Reopen them before continuing.") }
+        guard record.baselineMessageID == expectedBaselineMessageID else {
+            throw AgentWorkflowError("The saved baseline changed. Reopen settings to review it before clearing.")
+        }
+        try await ensureBotSettledAndIdle(record)
+        record.baseline = nil
+        // Keep the latest message ID as a high-water mark so reconcile/updateBotResults
+        // never resurrects an older `[CtrlX result: changed]` reply as the baseline.
+        record.baselineMessageID = record.messageIDs.last ?? record.baselineMessageID
+        bot.revision += 1
+        record.bot = bot
+        try await replace(record)
+        return record
+    }
+
+    private func ensureBotSettledAndIdle(_ record: OrbiterRecord) async throws {
         try await checkBotIdle(record)
         if record.scheduleNoticePending == true || record.directCollection != nil {
             throw AgentWorkflowError("Wait for the current result to be settled before changing this Orbiter.")
@@ -188,12 +399,103 @@ extension OrbiterService {
                 throw AgentWorkflowError("This Orbiter is busy or needs attention. Finish its current work first.")
             }
         }
-        bot.state = state
-        bot.revision += 1
-        record.bot = bot
-        record.nextRun = state == .active ? bot.schedule.next(after: now) : nil
-        record.scheduleIssue = nil
+    }
+
+    @discardableResult
+    func runBotNow(_ id: String, revision: Int, messageID: UUID = UUID()) async throws -> UUID {
+        guard let claim = try await claimManualRun(id, revision: revision, messageID: messageID) else {
+            return messageID
+        }
+        do {
+            let target = try await prepareBot(id, revision: claim.bot.revision)
+            try await send(id, text: claim.bot.instructions, messageID: messageID, expected: target, botRevision: claim.bot.revision, scheduled: true, botTrigger: .manualRun)
+            return messageID
+        } catch is CancellationError {
+            await Task { @MainActor in
+                await self.rollbackUnpersistedManualRun(id, messageID: messageID, previousIssue: claim.previousIssue, failure: nil)
+            }.value
+            throw CancellationError()
+        } catch {
+            await rollbackUnpersistedManualRun(id, messageID: messageID, previousIssue: claim.previousIssue, failure: error.localizedDescription)
+            throw error
+        }
+    }
+
+    private func rollbackUnpersistedManualRun(_ id: String, messageID: UUID, previousIssue: String?, failure: String?) async {
+        do {
+            try await begin()
+            defer { finishOperation() }
+            guard var record = record(forChatID: id), record.scheduledMessageID == messageID else { return }
+            let ownedInStore = if record.messageIDs.contains(messageID) {
+                try await interaction.store.message(messageID) != nil
+            } else {
+                false
+            }
+            if !ownedInStore {
+                record.messageIDs.removeAll { $0 == messageID }
+                record.scheduledMessageID = nil
+                record.scheduledManualTrigger = nil
+                record.scheduleNoticePending = false
+                record.scheduleIssue = previousIssue
+            } else if let failure {
+                record.scheduleIssue = failure
+            }
+            try await replace(record)
+        } catch { issue = error.localizedDescription }
+    }
+
+    private func claimManualRun(_ id: String, revision: Int, messageID: UUID) async throws -> (bot: OrbiterBot, previousIssue: String?)? {
+        try await begin()
+        defer { finishOperation() }
+        try await reconcile(inspect: true)
+        guard enabled() else { throw AgentWorkflowError("Enable Orbie on this Mac before running this Orbiter.") }
+        guard var record = record(forChatID: id), let bot = record.bot else {
+            throw AgentWorkflowError("This Orbiter is no longer available.")
+        }
+        if let saved = try await interaction.store.message(messageID) {
+            guard record.messageIDs.contains(messageID), saved.botTrigger == .manualRun, saved.botRevision == revision else {
+                throw AgentWorkflowError("This run request belongs to another message or conversation.")
+            }
+            return nil
+        }
+        guard !agents.contains(where: { $0.messageIDs.contains(messageID) || ($0.id != id && $0.scheduledMessageID == messageID) }) else {
+            throw AgentWorkflowError("This run request belongs to another message or conversation.")
+        }
+        if record.scheduledMessageID == messageID {
+            throw AgentWorkflowError("This run is already in progress or unconfirmed. Check the Bot before retrying.")
+        }
+        guard bot.kind != .vocabulary else {
+            throw AgentWorkflowError("Send /collect in Vocabulary Assistant chat to add terms.")
+        }
+        guard bot.effectiveState == .active else {
+            throw AgentWorkflowError("Enable this Orbiter in Manage Orbiters before running it.")
+        }
+        guard bot.revision == revision else {
+            throw AgentWorkflowError("The Bot configuration changed. Refresh before running.")
+        }
+        if let problem = availability(record) {
+            throw AgentWorkflowError(problem)
+        }
+        guard effectiveLocalDraft(for: id).isEmpty, !hasLocalAttachments(for: id), !hasUnconfirmedLocalAttempt(for: id) else {
+            throw AgentWorkflowError("Send or clear your draft before running this Orbiter.")
+        }
+        if record.scheduleNoticePending == true || record.directCollection != nil {
+            throw AgentWorkflowError("Wait for the current result to be settled before running again.")
+        }
+        try await checkBotIdle(record)
+        if let instance = currentInstance(record) {
+            guard instance.readiness == .ready, try await interaction.availability(instance.agentID) == nil else {
+                throw AgentWorkflowError("This Orbiter is busy or needs attention. Finish its current work first.")
+            }
+        }
+        let previousIssue = record.scheduleIssue
+        record.scheduledMessageID = messageID
+        record.scheduledChangesOnly = false
+        record.scheduledManualTrigger = true
+        record.scheduleNoticePending = true
+        record.scheduleIssue = "Run not yet confirmed. Check the Bot before retrying."
         try await replace(record)
+        return (bot, previousIssue)
     }
 
     /// A saved contact can span multiple execution tabs. Keep attachments and
@@ -210,7 +512,7 @@ extension OrbiterService {
     }
 
     func canStartBot(_ record: OrbiterRecord) -> Bool {
-        guard record.bot != nil else { return false }
+        guard record.bot?.effectiveState == .active else { return false }
         guard let agent = record.agentID else { return record.creation == nil }
         return closedAgents.contains(agent) && currentInstance(record) == nil && !restoringAgents.contains(agent) && recoveryIssues[agent] == nil
     }
@@ -297,16 +599,21 @@ extension OrbiterService {
             if record.scheduleNoticePending == true, let bot = record.bot {
                 let target = OrbiterNotificationTarget(hostID: updated.hostID, botID: bot.id)
                 if let id = record.scheduledMessageID {
-                    if let message = try await interaction.store.settledBotResult(id) {
+                    if record.messageIDs.contains(id), let message = try await interaction.store.settledBotResult(id) {
                         record.updateBotResults([message])
                         record.scheduleNoticePending = false
+                        record.scheduledManualTrigger = nil
                         let quiet = record.scheduledChangesOnly == true && message.botResult == .unchanged
                         outcomes.append(.init(title: record.title, target: target, message: message, quiet: quiet, failure: record.scheduleIssue))
                     }
                 } else if let failure = record.scheduleIssue {
                     // A failed launch has no message receipt or pane to wait for.
                     record.scheduleNoticePending = false
+                    record.scheduledManualTrigger = nil
                     outcomes.append(.init(title: record.title, target: target, message: nil, quiet: false, failure: failure))
+                } else {
+                    record.scheduleNoticePending = false
+                    record.scheduledManualTrigger = nil
                 }
             }
             updated.agents[i] = record
@@ -334,7 +641,7 @@ extension OrbiterService {
             do {
                 guard let bot = try await claimSchedule(id, messageID: messageID, now: now, calendar: calendar) else { continue }
                 let target = try await prepareBot(id, revision: bot.revision)
-                try await send(id, text: bot.instructions, messageID: messageID, expected: target, botRevision: bot.revision, scheduled: true)
+                try await send(id, text: bot.instructions, messageID: messageID, expected: target, botRevision: bot.revision, scheduled: true, botTrigger: .scheduled)
             } catch is CancellationError { return }
             catch {
                 do {
@@ -351,7 +658,13 @@ extension OrbiterService {
                         record.scheduleNoticePending = false
                         record.scheduleIssue = nil
                     } else {
-                        if try await interaction.store.message(messageID) == nil {
+                        let ownedInStore = if record.messageIDs.contains(messageID) {
+                            try await interaction.store.message(messageID) != nil
+                        } else {
+                            false
+                        }
+                        if !ownedInStore {
+                            record.messageIDs.removeAll { $0 == messageID }
                             record.scheduledMessageID = nil
                         }
                         record.scheduleIssue = error.localizedDescription
@@ -369,11 +682,13 @@ extension OrbiterService {
         guard
             enabled(), var record = record(forChatID: id), let bot = record.bot, bot.effectiveState == .active, bot.schedule.frequency != .manual,
             let due = record.nextRun, due <= now, availability(record) == nil,
+            record.scheduleNoticePending != true, record.scheduledMessageID.map({ !record.messageIDs.contains($0) }) != true, record.directCollection == nil,
             effectiveLocalDraft(for: id).isEmpty, !hasLocalAttachments(for: id), !hasUnconfirmedLocalAttempt(for: id) else { return nil }
         try await checkBotIdle(record)
         record.nextRun = bot.schedule.next(after: now, calendar: calendar)
         record.scheduledMessageID = messageID
         record.scheduledChangesOnly = bot.schedule.changesOnly
+        record.scheduledManualTrigger = nil
         record.scheduleNoticePending = true
         record.scheduleIssue = "Scheduled delivery not yet confirmed. Check the Bot before retrying."
         try await replace(record)

@@ -99,7 +99,14 @@ final class OrbiterService {
         var saved = try await store.load()
         // Only a cold load can distinguish an interrupted launch from one still preparing a receipt.
         for i in saved.agents.indices where saved.agents[i].scheduleNoticePending == true {
-            guard let id = saved.agents[i].scheduledMessageID, try await interaction.store.message(id) == nil else { continue }
+            guard let id = saved.agents[i].scheduledMessageID else { continue }
+            let ownedInStore = if saved.agents[i].messageIDs.contains(id) {
+                try await interaction.store.message(id) != nil
+            } else {
+                false
+            }
+            guard !ownedInStore else { continue }
+            saved.agents[i].messageIDs.removeAll { $0 == id }
             saved.agents[i].scheduledMessageID = nil
             saved.agents[i].scheduleIssue = "The Host stopped before scheduled delivery could be confirmed. Check the Bot before retrying."
         }
@@ -468,7 +475,7 @@ final class OrbiterService {
             let role = agents.first(where: { $0.agentID == original.agentID && $0.messageIDs.last == original.id }) else {
             throw AgentRestartError("The role or its latest message changed. Nothing was retried.")
         }
-        try await send(role.id, text: original.text, messageID: retryID, expected: live, automaticRetryOf: original.id, inputClaim: claim, botRevision: original.botRevision)
+        try await send(role.id, text: original.text, messageID: retryID, expected: live, automaticRetryOf: original.id, inputClaim: claim, botRevision: original.botRevision, botTrigger: original.botTrigger)
     }
 
     func send(
@@ -483,6 +490,7 @@ final class OrbiterService {
         delegationParent: UUID? = nil,
         botRevision: Int? = nil,
         scheduled: Bool = false,
+        botTrigger: AgentMessage.BotTrigger? = nil,
         useNativeChat: Bool = false,
         allowsFollowUp: Bool = false,
         expectedParentMessageID: UUID? = nil,
@@ -518,7 +526,8 @@ final class OrbiterService {
             if scheduledRun {
                 guard
                     record.scheduledMessageID == (automaticRetryOf ?? messageID),
-                    bot.schedule.frequency != .manual,
+                    bot.effectiveState == .active,
+                    record.scheduledManualTrigger == true || bot.schedule.frequency != .manual,
                     effectiveLocalDraft(for: id).isEmpty,
                     !hasLocalAttachments(for: id),
                     !hasUnconfirmedLocalAttempt(for: id) else {
@@ -613,6 +622,11 @@ final class OrbiterService {
             instructions += try await directVocabularyContext(record: &record, text: text, id: messageID, retryOf: automaticRetryOf)
         }
         var message = AgentMessage(id: messageID, instance: current, text: text, instructions: instructions, botRevision: record.bot?.revision)
+        if let botTrigger {
+            message.botTrigger = botTrigger
+        } else if scheduledRun {
+            message.botTrigger = record.scheduledManualTrigger == true ? .manualRun : .scheduled
+        }
         message.delegationParentID = delegationParent
         message.retryOf = automaticRetryOf
         if allowsFollowUp, delegationParent == nil, automaticRetryOf == nil, !isVocabularyFirst {
@@ -630,6 +644,14 @@ final class OrbiterService {
             try await replace(record)
         }
         try await interaction.send(message, inputClaim: inputClaim, useNativeChat: nativeCodex, validate: validate)
+        if
+            scheduledRun,
+            record.scheduleIssue != nil,
+            let saved = try await interaction.store.message(message.id),
+            saved.status == .awaitingAcceptance || saved.status == .running || saved.status == .succeeded {
+            record.scheduleIssue = nil
+            try await replace(record)
+        }
         if consumesDraft, try await interaction.store.message(message.id)?.status != .failed {
             if drafts[id] == text {
                 drafts[id] = ""

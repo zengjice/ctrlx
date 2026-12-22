@@ -6,6 +6,7 @@ struct OrbieChatSidebar: View {
         let id: String
         let title: String
         var detail: String? = nil
+        var isDisabled = false
     }
 
     let items: [Item]
@@ -25,9 +26,19 @@ struct OrbieChatSidebar: View {
                         Button { select(item.id) } label: {
                             HStack(alignment: .top, spacing: 9) {
                                 (item.id == "orbie" ? Symbols.sparkles : Symbols.arrowTriangleBranch).image
-                                    .foregroundStyle(OrbieChatStyle.accent).frame(width: 18)
+                                    .foregroundStyle(item.isDisabled ? AnyShapeStyle(.secondary) : AnyShapeStyle(OrbieChatStyle.accent)).frame(width: 18)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.title).font(.subheadline.weight(.medium)).lineLimit(2)
+                                    HStack(spacing: 6) {
+                                        Text(item.title).font(.subheadline.weight(.medium)).lineLimit(2)
+                                        if item.isDisabled {
+                                            Text("Disabled")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(.secondary.opacity(0.14), in: Capsule())
+                                        }
+                                    }
                                     if let detail = item.detail {
                                         Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                                     }

@@ -16,6 +16,12 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case followUp
     }
 
+    enum BotTrigger: String, Codable, Sendable {
+        case manualRun
+        case scheduled
+    }
+
+    var botTrigger: BotTrigger?
     var chatDelivery: ChatDelivery?
     /// Persisted on role main requests only; missing on legacy records means false.
     var allowsFollowUp: Bool?
@@ -56,6 +62,7 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case instance
         case text
         case botRevision
+        case botTrigger
         case prompt
         case chatDelivery
         case allowsFollowUp

@@ -58,7 +58,12 @@ public struct MacOrbiePanelView: View {
 
     private var conversations: [OrbieChatSidebar.Item] {
         [.init(id: "orbie", title: "Orbie")] + (coordinator.orbiters?.contacts ?? []).map {
-            .init(id: $0.id, title: $0.title, detail: $0.bot?.kind == .vocabulary ? "Built-in · Vocabulary" : $0.directory)
+            .init(
+                id: $0.id,
+                title: $0.title,
+                detail: $0.bot?.kind == .vocabulary ? "Built-in · Vocabulary" : $0.directory,
+                isDisabled: $0.bot?.effectiveState == .disabled
+            )
         }
     }
 
@@ -320,7 +325,13 @@ public struct MacOrbiePanelView: View {
         } message: { Text("Orbie’s existing tab, messages and files will be kept. You can create a new Orbie afterward.") }
         .sheet(item: $orbitersSheet, onDismiss: { refreshRevision += 1 }) { route in
             if let hostID = coordinator.orbie?.record?.hostID {
-                OrbiterBotManager(route: route, hostID: hostID, endpoint: coordinator.localBotEndpoint) { id in
+                OrbiterBotManager(
+                    route: route,
+                    hostID: hostID,
+                    endpoint: coordinator.localBotEndpoint,
+                    drafts: coordinator.localOrbieDrafts,
+                    draftHost: "local"
+                ) { id in
                     selectAgent(id == OrbieChatWire.mainConversation ? nil : id)
                     refreshRevision += 1
                 }
@@ -449,7 +460,14 @@ public struct MacOrbiePanelView: View {
                     }
                     if let service = coordinator.orbiters {
                         let entries = OrbieAgentCatalog.search(OrbieAgentCatalog.summaries(agents: service.contacts, messages: service.messages, instances: service.instances), query: query, limit: service.contacts.count)
-                        ForEach(entries) { entry in agentChoice(id: entry.id, title: entry.title, subtitle: entry.project) }
+                        ForEach(entries) { entry in
+                            agentChoice(
+                                id: entry.id,
+                                title: entry.title,
+                                subtitle: entry.project,
+                                isDisabled: service.record(forChatID: entry.id)?.bot?.effectiveState == .disabled
+                            )
+                        }
                         if entries.isEmpty {
                             Text("No matching Orbiters").font(.caption).foregroundStyle(.secondary).padding(8)
                         }
@@ -462,11 +480,21 @@ public struct MacOrbiePanelView: View {
         }.padding(12).frame(width: 320)
     }
 
-    private func agentChoice(id: String?, title: String, subtitle: String?) -> some View {
+    private func agentChoice(id: String?, title: String, subtitle: String?, isDisabled: Bool = false) -> some View {
         Button { selectAgent(id) } label: {
             VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Label(title, symbol: id == nil ? .sparkles : .arrowTriangleBranch).lineLimit(1)
+                HStack(spacing: 6) {
+                    Label(title, symbol: id == nil ? .sparkles : .arrowTriangleBranch)
+                        .foregroundStyle(isDisabled ? .secondary : .primary)
+                        .lineLimit(1)
+                    if isDisabled {
+                        Text("Disabled")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.secondary.opacity(0.14), in: Capsule())
+                    }
                     Spacer()
                     if selectedID == id {
                         Symbols.checkmark.image

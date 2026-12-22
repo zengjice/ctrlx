@@ -102,7 +102,9 @@ struct RemoteOrbieConversation: View {
     }
 
     private var conversations: [OrbieChatSidebar.Item] {
-        (snapshot?.conversations ?? [.init(id: conversation, title: "Orbie")]).map { .init(id: $0.id, title: $0.title) }
+        (snapshot?.conversations ?? [.init(id: conversation, title: "Orbie")]).map {
+            .init(id: $0.id, title: $0.title, isDisabled: $0.isDisabled)
+        }
     }
 
     private var olderCursor: UUID? {
@@ -144,7 +146,7 @@ struct RemoteOrbieConversation: View {
         }
         .sheet(item: $botRoute, onDismiss: { refreshRevision += 1 }) { route in
             if let snapshot {
-                OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint) { id in
+                OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint, drafts: drafts, draftHost: host.id) { id in
                     select(id)
                     refreshRevision += 1
                 }

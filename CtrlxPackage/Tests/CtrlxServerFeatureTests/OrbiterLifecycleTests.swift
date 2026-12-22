@@ -42,15 +42,24 @@ struct OrbiterLifecycleTests {
         await restored.runDueBots(now: Date().addingTimeInterval(864_000))
         #expect(x.f.writes.count == 1)
         let directory = try restored.directory(offset: 0, engine: "codex", providerID: nil)
-        #expect(directory.lifecycleVersion == 1)
+        #expect(directory.lifecycleVersion == 1 && directory.managementVersion == 1)
         #expect(directory.bots.contains { $0.id == record.id } == (state == .disabled))
+        if state == .disabled {
+            #expect(directory.bots.first { $0.id == record.id }?.state == .disabled)
+            #expect(directory.bots.first { $0.id == record.id }?.isDisabled == true)
+        }
         #expect(directory.archived?.contains { $0.id == record.id } == (state == .archived))
+        if state == .archived {
+            #expect(directory.archived?.first { $0.id == record.id }?.state == .archived)
+            #expect(directory.archived?.first { $0.id == record.id }?.isDisabled == false)
+        }
         if state != .deleted {
             try await restored.changeBotState(record.id, revision: 2, state: .active)
             #expect(restored.record(forChatID: record.id)?.nextRun != nil)
             #expect(restored.contacts.count == 1)
         } else {
             await #expect(throws: AgentWorkflowError.self) { try await restored.saveBot(#require(saved.bot)) }
+            await #expect(throws: AgentWorkflowError.self) { try await restored.clearBotBaseline(record.id, revision: 2, expectedBaselineMessageID: message.id) }
         }
         try await x.f.cleanup()
     }
@@ -80,7 +89,21 @@ struct OrbiterLifecycleTests {
         let restored = try JSONDecoder().decode(OrbiterBot.self, from: JSONEncoder().encode(original))
         #expect(restored.effectiveState == .active)
         let directory = OrbiterDirectory(bots: [], history: [], vocabularyID: nil, timeZoneID: "UTC", engine: "codex", providerID: nil, nextOffset: nil)
-        #expect(directory.lifecycleVersion == nil && directory.archived == nil)
+        #expect(directory.lifecycleVersion == nil && directory.managementVersion == nil && directory.archived == nil)
+        let legacyEntry = try JSONDecoder().decode(OrbieChatConversation.self, from: Data(#"{"id":"bot/1","title":"Watcher"}"#.utf8))
+        #expect(legacyEntry.state == nil && !legacyEntry.isDisabled)
+    }
+
+    @Test
+    func disabledNeverStartedBotCannotStartOnDemand() async throws {
+        let x = try await Fixture()
+        let saved = try await x.orbiters.saveBot(bot())
+        #expect(x.orbiters.canStartBot(saved))
+        try await x.orbiters.changeBotState(saved.id, revision: 1, state: .disabled)
+        let disabled = try #require(x.orbiters.record(forChatID: saved.id))
+        #expect(!x.orbiters.canStartBot(disabled))
+        #expect(disabled.chatEntry.state == .disabled && disabled.chatEntry.isDisabled)
+        try await x.f.cleanup()
     }
 
     @Test(arguments: [OrbiterBot.State.active, .disabled, .archived, .deleted])

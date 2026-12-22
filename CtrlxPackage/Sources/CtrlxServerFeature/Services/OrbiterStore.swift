@@ -50,6 +50,7 @@ struct OrbiterRecord: Codable, Equatable, Sendable, Identifiable {
     var nextRun: Date?
     var scheduledMessageID: UUID?
     var scheduledChangesOnly: Bool?
+    var scheduledManualTrigger: Bool?
     var scheduleNoticePending: Bool?
     var scheduleIssue: String?
     var baseline: String?

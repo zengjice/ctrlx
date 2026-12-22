@@ -139,6 +139,8 @@ extension AppCoordinator {
              .orbiterSettings,
              .orbiterDraft,
              .changeBotState,
+             .clearBotBaseline,
+             .runBotNow,
              .saveBot,
              .prepareBot,
              .dismissOrbiterSuggestion: overrideOrbiters == nil
@@ -397,6 +399,8 @@ extension AppCoordinator {
         case let .orbiterSettings(id):
             guard let record = activeOrbiters?.record(forChatID: id), let bot = record.bot, bot.effectiveState != .deleted else { throw AgentWorkflowError("This Orbiter is no longer available.") }
             response.bot = bot
+            response.baseline = record.baseline
+            response.baselineMessageID = record.baseline == nil ? nil : record.baselineMessageID
             response.nextRun = record.nextRun
             response.scheduleIssue = record.scheduleIssue
         case let .orbiterDraft(conversationID, messageID):
@@ -406,6 +410,17 @@ extension AppCoordinator {
         case let .changeBotState(id, revision, state):
             guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
             try await activeOrbiters.changeBotState(id, revision: revision, state: state)
+        case let .clearBotBaseline(id, revision, expectedBaselineMessageID):
+            guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
+            let record = try await activeOrbiters.clearBotBaseline(id, revision: revision, expectedBaselineMessageID: expectedBaselineMessageID)
+            response.bot = record.bot
+            response.baseline = record.baseline
+            response.baselineMessageID = record.baseline == nil ? nil : record.baselineMessageID
+            response.nextRun = record.nextRun
+            response.scheduleIssue = record.scheduleIssue
+        case let .runBotNow(id, revision, messageID):
+            guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
+            response.acceptedMessageID = try await activeOrbiters.runBotNow(id, revision: revision, messageID: messageID)
         case let .saveBot(bot):
             guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
             let record = try await activeOrbiters.saveBot(bot)
@@ -748,7 +763,7 @@ extension AppCoordinator {
         state.botVersion = activeOrbiters == nil ? nil : 1
         state.enabled = orbie?.record?.enabled ?? (overrideOrbiters != nil)
         state.conversations = [.init(id: OrbieChatWire.mainConversation, title: "Orbie")]
-            + (activeOrbiters?.contacts.prefix(200).map { .init(id: $0.id, title: AgentWorkflowWire.boundedName($0.title)) } ?? [])
+            + (activeOrbiters?.contacts.prefix(200).map { .init(id: $0.id, title: AgentWorkflowWire.boundedName($0.title), state: $0.bot?.effectiveState) } ?? [])
         if isMain, let orbie {
             state.creationID = orbie.record?.creation?.id
             state.hasCreation = orbie.record?.creation != nil
@@ -1315,7 +1330,7 @@ extension AppCoordinator {
         state.botVersion = activeOrbiters == nil ? nil : 1
         state.enabled = orbie?.record?.enabled ?? (overrideOrbiters != nil)
         state.conversations = [.init(id: OrbieChatWire.mainConversation, title: "Orbie")]
-            + (activeOrbiters?.contacts.prefix(200).map { .init(id: $0.id, title: AgentWorkflowWire.boundedName($0.title)) } ?? [])
+            + (activeOrbiters?.contacts.prefix(200).map { .init(id: $0.id, title: AgentWorkflowWire.boundedName($0.title), state: $0.bot?.effectiveState) } ?? [])
         if conversationID == OrbieChatWire.mainConversation, let orbie {
             state.creationID = orbie.record?.creation?.id
             state.hasCreation = orbie.record?.creation != nil

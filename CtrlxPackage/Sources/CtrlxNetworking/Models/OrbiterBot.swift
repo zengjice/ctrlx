@@ -75,6 +75,7 @@ public struct OrbiterBot: Identifiable, Codable, Equatable, Sendable {
 /// Directory entries stay small. Load a single configuration only when editing.
 public struct OrbiterDirectory: Codable, Equatable, Sendable {
     public var lifecycleVersion: Int?
+    public var managementVersion: Int?
     public var archived: [OrbieChatConversation]?
     public let bots: [OrbieChatConversation]
     public let history: [OrbieChatConversation]

@@ -126,7 +126,12 @@
                     ToolbarItem(placement: .principal) {
                         Menu {
                             ForEach(snapshot?.conversations ?? [.init(id: OrbieChatWire.mainConversation, title: "Orbie")]) { item in
-                                Button(item.title) { select(item.id) }
+                                Button { select(item.id) } label: {
+                                    Text(item.title)
+                                    if item.isDisabled {
+                                        Text("Disabled")
+                                    }
+                                }
                             }
                             Divider()
                             botActions
@@ -189,7 +194,7 @@
                 }
                 .sheet(item: $botRoute, onDismiss: { refreshRevision += 1 }) { route in
                     if let snapshot {
-                        OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint) { id in
+                        OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint, drafts: drafts, draftHost: host.id) { id in
                             select(id)
                             refreshRevision += 1
                         }

@@ -46,6 +46,10 @@ public struct OrbieChatDraft: Codable, Equatable, Sendable {
         return text + (text.isEmpty || references.isEmpty ? "" : "\n\n") + references
     }
 
+    public var hasUnsentInput: Bool {
+        !text.isEmpty || !attachments.isEmpty || attempt != nil
+    }
+
     /// Agent Chat frees its editor immediately. Keep the submitted input with its
     /// receipt so a later edit (even identical text) is a separate draft.
     fileprivate struct SubmittedInput: Codable, Equatable, Sendable {

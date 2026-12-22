@@ -321,4 +321,40 @@ struct OrbieChatClientTests {
         let loaded = try await endpoint.text(reference, conversationID: "orbie", hostID: hostID, historySource: .saved)
         #expect(loaded == full)
     }
+
+    @Test
+    func localDeviceDraftAttachmentsAndAttemptsBlockRunNowScopedByHostAndConversation() throws {
+        let store = OrbieChatDrafts(preferences: .inMemory())
+        let hostID = UUID()
+        let botA = "bot/11111111-1111-1111-1111-111111111111"
+        let botB = "bot/22222222-2222-2222-2222-222222222222"
+
+        #expect(!OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botA))
+
+        // Unsent text blocks only the matching host + conversation.
+        store.setText("Unsent text", host: "host-a", conversation: botA)
+        #expect(OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botA))
+        #expect(!OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botB))
+        #expect(!OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-b", conversationID: botA))
+        store.setText("", host: "host-a", conversation: botA)
+        #expect(!OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botA))
+
+        // Attachment-only draft blocks Run Now.
+        store.setAttachments([.init(name: "spec.md", path: "/tmp/spec.md")], host: "host-a", conversation: botA)
+        #expect(OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botA))
+        store.setAttachments([], host: "host-a", conversation: botA)
+        #expect(!OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botA))
+
+        // Unconfirmed attempt (even with empty composer via clearComposer) blocks Run Now until discarded.
+        store.setText("In flight", host: "host-a", conversation: botA)
+        var snapshot = OrbieChatSnapshot(hostID: hostID)
+        snapshot.conversationID = botA
+        snapshot.instance = instance(hostID: hostID)
+        _ = try store.beginSend(host: "host-a", snapshot: snapshot, clearComposer: true)
+        #expect(store.draft(host: "host-a", conversation: botA).text.isEmpty)
+        #expect(OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botA))
+        store.discardAttempt(host: "host-a", conversation: botA)
+        store.setText("", host: "host-a", conversation: botA)
+        #expect(!OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botA))
+    }
 }

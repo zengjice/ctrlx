@@ -2679,24 +2679,42 @@ Changed or missing Bot revisions require a new user request. An already
 accepted message ID still returns its original receipt on a Viewer retry.
 Older role records remain accessible through management history.
 
-Bot directories advertise `lifecycleVersion = 1` and an optional archived list.
-Older clients see no new lifecycle operations. The shared editor can disable,
-archive, restore or delete a Bot after checking the saved revision and that its
-current work is settled and idle. Disabled Bots stay in the picker, archived Bots
-appear only in management, and deleted Bots keep a durable identity tombstone for
-old receipts. These actions pause schedules without closing terminals or removing
-files. A stale settings save cannot reactivate an inactive or deleted Bot.
-Vocabulary batch retries resolve the original Bot from the durable index and
-require it to remain active, even when it no longer appears in the picker.
+Bot directories advertise `lifecycleVersion = 1`, `managementVersion = 1` and an
+optional archived list; conversation entries carry an optional `OrbiterBot.State`
+so local and remote switchers display a `Disabled` indicator without breaking
+older clients. Older clients see no unsupported lifecycle or management actions.
+The shared editor can disable, archive, restore or delete a Bot after checking
+the saved revision and that its current work is settled and idle. Disabled Bots
+stay in the picker (marked disabled and non-startable), archived Bots appear only
+in management, and deleted Bots keep a durable identity tombstone for old receipts.
+These actions pause schedules without closing terminals or removing files. A stale
+settings save cannot reactivate an inactive or deleted Bot. Vocabulary batch
+retries resolve the original Bot from the durable index and require it to remain
+active, even when it no longer appears in the picker.
 
 Saving a Bot persists its duties, selected references, private preferences
 and optional schedule. First use launches the execution tab. The durable
 `@ctrlx-creation-id` token reconciles lost launch replies. A confirmed closed
 tab can be replaced on the next request. Sends still validate the actual
 Agent and native instance. Prior receipts retain their original ownership.
-Only a verified comparison explicitly reporting changed data advances
-the bounded baseline. The Host checks daily or weekly plans in its own time
-zone. Drafts and pending work defer execution. Before attempting delivery
+Only a verified reply ending with a standalone `[CtrlX result: changed]` line
+(or single-line trailing code fence, tolerating case, inner whitespace, Markdown
+wrappers and trailing punctuation while rejecting empty-body or prose-prefixed
+lines) advances the bounded baseline; matched trailing `changed`/`unchanged`/
+`failed` markers are stripped from displayed answers. `orbiterSettings` returns
+the saved `baseline` and `baselineMessageID` for inspection, and
+`clearBotBaseline(id, revision, expectedBaselineMessageID)` clears the baseline
+after checking revision, baseline identity and idle/settled state (including
+live instance readiness/occupancy), advancing the revision and preserving a
+message high-water mark so earlier replies never resurrect the cleared baseline
+while saved chat messages remain intact. Saved baselines normalize CRLF/CR line
+endings and strip disallowed control characters before persistence and prompt
+injection. `runBotNow(id, revision, messageID)` executes an active,
+non-vocabulary Bot once using the scheduled check prompt and idempotent
+`messageID` handling, enforcing revision, device and Host draft/attachment,
+approval and idle guards without modifying `nextRun` and without
+quiet-suppressing the manual run's outcome. The Host checks daily or weekly plans in its own time zone. Drafts,
+unsettled runs and pending work defer execution. Before attempting delivery
 the Host saves the next due date, collapsing missed checks into one.
 If startup reveals an approval, a busy terminal or a new chat or terminal
 draft before message reservation, the check stays due. A failed launch can
@@ -2704,8 +2722,8 @@ send a single alert using the Host and Bot IDs even when no pane exists.
 On restart, a pending check with no saved receipt produces one unconfirmed
 delivery alert and keeps the next due date. Existing receipts continue
 through verification and login recovery with their original role and schedule.
-Changes-only notifications suppress a verified unchanged result. Failed
-checks retain the previous baseline.
+Changes-only notifications suppress a verified unchanged result on scheduled
+runs. Failed checks retain the previous baseline.
 
 Orbie and its associated Orbiters share one tmux session. The Host adopts the
 existing Orbie session by persistent pane/session identity and marks it with

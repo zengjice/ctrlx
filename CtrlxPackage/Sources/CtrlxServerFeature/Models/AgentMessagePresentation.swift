@@ -90,7 +90,7 @@ enum AgentMessagePresentation {
     ) -> RichChatMessage {
         let rawAnswer = row.answer ?? message.answer
         let rawStarts = row.answer != nil ? row.answerSegmentStarts : nil
-        let transformed = rawAnswer.map { AgentChatHistory.transformAnswer($0, starts: rawStarts, transform: OrbieAgentCatalog.displayAnswer) }
+        let transformed = rawAnswer.map { OrbieAgentCatalog.displayAnswer($0, segmentStarts: rawStarts) }
         let actions = actions(for: message, rawAnswer: rawAnswer, agentTitles: agentTitles, offersGiveToOrbie: offersGiveToOrbie, botPolicy: botPolicy)
         let reports = message.delegationReports.isEmpty ? nil : message.delegationReports.map { $0.displayText(waitingForUser: waitingForUser) }
         return .init(

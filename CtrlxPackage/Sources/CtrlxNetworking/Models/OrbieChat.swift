@@ -52,6 +52,8 @@ public struct ManageOrbieChat: CommandSpec, Equatable {
         case orbiterSettings(id: String)
         case orbiterDraft(conversationID: String, messageID: UUID)
         case changeBotState(id: String, revision: Int, state: OrbiterBot.State)
+        case clearBotBaseline(id: String, revision: Int, expectedBaselineMessageID: UUID)
+        case runBotNow(id: String, revision: Int, messageID: UUID)
         case saveBot(OrbiterBot)
         case prepareBot(id: String, revision: Int)
         case dismissOrbiterSuggestion(messageID: UUID)
@@ -161,10 +163,16 @@ public struct OrbieChatOrbiterDraft: Codable, Equatable, Sendable {
 public struct OrbieChatConversation: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let title: String
+    public var state: OrbiterBot.State?
 
-    public init(id: String, title: String) {
+    public var isDisabled: Bool {
+        state == .disabled
+    }
+
+    public init(id: String, title: String, state: OrbiterBot.State? = nil) {
         self.id = id
         self.title = title
+        self.state = state
     }
 }
 
@@ -251,6 +259,8 @@ public struct OrbieChatResponse: Codable, Equatable, Sendable {
     public var models: AgentModelSnapshot?
     public var directory: OrbiterDirectory?
     public var bot: OrbiterBot?
+    public var baseline: String?
+    public var baselineMessageID: UUID?
     public var nextRun: Date?
     public var scheduleIssue: String?
     public var acceptedMessageID: UUID?

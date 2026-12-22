@@ -1105,4 +1105,67 @@ struct OrbieChatHostTests {
         #expect(response.acceptedMessageID == sentID && response.acceptedMessageFailed == false)
         #expect(f.nativeWrites.count == 1)
     }
+
+    @Test
+    func hostEndpointSupportsBaselineInspectionClearRunNowAndDisabledState() async throws {
+        let f = try await AgentInteractionTestSupport()
+        let service = await f.orbie()
+        try await service.create(pluginID: "codex", providerID: nil)
+        let host = coordinator(f, service: service)
+        let orbiters = await f.orbiters()
+        host.orbiters = orbiters
+        let client = host.localBotEndpoint
+
+        let directory = try #require(try await client.request(.orbiterDirectory(offset: 0), hostID: f.hostID).directory)
+        #expect(directory.lifecycleVersion == 1 && directory.managementVersion == 1)
+
+        var bot = OrbiterBot()
+        bot.name = "Release Watcher"
+        bot.instructions = "Check latest release tags"
+        let saved = try await client.request(.saveBot(bot), hostID: f.hostID)
+        let conversationID = try #require(saved.createdConversationID)
+
+        // Mutations require matching hostID.
+        let runID = UUID()
+        await #expect(throws: AgentWorkflowError.self) {
+            try await client.request(.runBotNow(id: conversationID, revision: 1, messageID: runID))
+        }
+
+        // Run Now launches on demand and sends the scheduled check prompt.
+        let runResponse = try await client.request(.runBotNow(id: conversationID, revision: 1, messageID: runID), hostID: f.hostID)
+        #expect(runResponse.acceptedMessageID == runID)
+        let sent = try #require(try await f.interaction.store.message(runID))
+        try await f.complete(sent, answer: "Release 5.0\n[CtrlX result: changed]")
+        await orbiters.refresh()
+        _ = try await orbiters.consumeBotOutcomes()
+
+        // Settings exposes baseline and baselineMessageID.
+        let beforeClear = try await client.request(.orbiterSettings(id: conversationID), hostID: f.hostID)
+        #expect(beforeClear.baseline == "Release 5.0" && beforeClear.baselineMessageID == runID)
+
+        // Stale expectedBaselineMessageID is rejected over the wire without clearing the current baseline.
+        await #expect(throws: AgentWorkflowError.self) {
+            try await client.request(.clearBotBaseline(id: conversationID, revision: 1, expectedBaselineMessageID: UUID()), hostID: f.hostID)
+        }
+        let stillSet = try await client.request(.orbiterSettings(id: conversationID), hostID: f.hostID)
+        #expect(stillSet.baseline == "Release 5.0" && stillSet.baselineMessageID == runID)
+
+        // Clear baseline over the wire clears both fields and bumps revision without leaking watermark.
+        let cleared = try await client.request(.clearBotBaseline(id: conversationID, revision: 1, expectedBaselineMessageID: runID), hostID: f.hostID)
+        #expect(cleared.baseline == nil && cleared.baselineMessageID == nil && cleared.bot?.revision == 2)
+        let afterClear = try await client.request(.orbiterSettings(id: conversationID), hostID: f.hostID)
+        #expect(afterClear.baseline == nil && afterClear.baselineMessageID == nil && afterClear.bot?.revision == 2)
+
+        // Disabling exposes disabled state in both snapshot conversations and directory entries, and blocks Run Now.
+        _ = try await client.request(.changeBotState(id: conversationID, revision: 2, state: .disabled), hostID: f.hostID)
+        let snapshot = try #require(try await client.request(.snapshot(conversationID: conversationID, endingAt: nil), hostID: f.hostID).snapshot)
+        let entry = try #require(snapshot.conversations.first { $0.id == conversationID })
+        #expect(entry.state == .disabled && entry.isDisabled)
+        let updatedDirectory = try #require(try await client.request(.orbiterDirectory(offset: 0), hostID: f.hostID).directory)
+        #expect(updatedDirectory.bots.first { $0.id == conversationID }?.isDisabled == true)
+        await #expect(throws: AgentWorkflowError.self) {
+            try await client.request(.runBotNow(id: conversationID, revision: 3, messageID: UUID()), hostID: f.hostID)
+        }
+        try await f.cleanup()
+    }
 }
