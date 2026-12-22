@@ -18,6 +18,11 @@ struct AgentWorkflowEditor: View {
     @State private var scenario: AgentWorkflowScenario?
     @State private var alternatives: [(draft: AgentWorkflowDefinition, scenario: AgentWorkflowScenario?)] = []
     @State private var blank = false
+    @State private var showingAdvancedOptions = false
+    @State private var occupancy: AgentWorkflowOccupancy
+    @State private var refreshingOccupancy = false
+    @State private var occupancyGeneration = 0
+    @State private var occupancyRefreshRequest = 0
     private let expectedRevision: Int?
     private let readInstances: ((Bool) async throws -> [AgentWorkflowInstance])?
     private let readAttachments: (() async throws -> [UUID: AgentWorkflowAttachment])?
@@ -54,7 +59,11 @@ struct AgentWorkflowEditor: View {
         endpoint: AgentWorkflowEndpoint, definition: AgentWorkflowDefinition, isNew: Bool,
         createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?,
         existingConfigurations: [AgentWorkflowDefinitionSummary] = [],
+        initialActiveRuns: [AgentWorkflowRunSummary]? = nil,
         onStart: ((AgentWorkflowDefinitionSummary) -> Void)? = nil,
+        initialScenario: AgentWorkflowScenario? = nil,
+        initialBlank: Bool = false,
+        expandRolesOnOpen: Bool = false,
         initialInstances: [AgentWorkflowInstance]? = nil,
         readInstances: ((Bool) async throws -> [AgentWorkflowInstance])? = nil,
         readAttachments: (() async throws -> [UUID: AgentWorkflowAttachment])? = nil
@@ -67,6 +76,10 @@ struct AgentWorkflowEditor: View {
         self.expectedRevision = isNew ? nil : definition.revision
         self.readInstances = readInstances
         self.readAttachments = readAttachments
+        self._scenario = State(initialValue: initialScenario)
+        self._blank = State(initialValue: initialBlank)
+        self._showingAgents = State(initialValue: expandRolesOnOpen)
+        self._occupancy = State(initialValue: AgentWorkflowOccupancy(runs: initialActiveRuns))
         self._instances = State(initialValue: initialInstances ?? [])
         self._loadedInstances = State(initialValue: initialInstances != nil)
         var editable = definition.resolvingAgents(in: initialInstances ?? [])
@@ -83,14 +96,6 @@ struct AgentWorkflowEditor: View {
             Form {
                 Section("Workflow") {
                     TextField("Workflow name", text: $draft.name)
-                    TextField("Tags (comma separated)", text: Binding(get: { (draft.tags ?? []).joined(separator: ", ") }, set: { text in
-                        let tags = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                        draft.tags = tags.isEmpty ? nil : tags
-                    }))
-                    Toggle("Notify when individual Agents finish", isOn: Binding(
-                        get: { draft.notifyOnAgentCompletion == true },
-                        set: { draft.notifyOnAgentCompletion = $0 ? true : nil }
-                    ))
                     DisclosureGroup(isExpanded: expansion($showingInitialTask)) {
                         if let hint = scenario?.taskHint ?? draft.template?.taskHint, !hint.isEmpty {
                             Text(hint).font(.callout).foregroundStyle(.secondary)
@@ -111,6 +116,21 @@ struct AgentWorkflowEditor: View {
                             Text(inputSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-initial-task-toggle", disabled: importing))
+                    DisclosureGroup(isExpanded: expansion($showingAdvancedOptions)) {
+                        TextField("Tags (comma separated)", text: Binding(get: { (draft.tags ?? []).joined(separator: ", ") }, set: { text in
+                            let tags = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                            draft.tags = tags.isEmpty ? nil : tags
+                        }))
+                        Toggle("Notify when individual Agents finish", isOn: Binding(
+                            get: { draft.notifyOnAgentCompletion == true },
+                            set: { draft.notifyOnAgentCompletion = $0 ? true : nil }
+                        ))
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("More options")
+                            Text(advancedOptionsSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-options-toggle", disabled: importing))
                 }
                 if isNew {
                     Section("Quick start") {
@@ -134,17 +154,27 @@ struct AgentWorkflowEditor: View {
                 }
                 Section {
                     DisclosureGroup(isExpanded: expansion($showingAgents)) {
-                        AgentWorkflowRoles(definition: $draft, instances: instances, editable: true, chooseAgent: { choosingRoleAgent = $0 }, newAgent: createAgent == nil ? nil : { role in
-                            guard createdAgent == nil, !importing else { return }
-                            creatingRoleID = role.id
-                            showingCreation = true
-                        })
+                        AgentWorkflowRoles(
+                            definition: $draft,
+                            instances: instances,
+                            occupancy: occupancy,
+                            checkingOccupancy: refreshingOccupancy,
+                            editable: true,
+                            chooseAgent: { choosingRoleAgent = $0 },
+                            newAgent: createAgent == nil ? nil : { role in
+                                guard createdAgent == nil, !importing else { return }
+                                creatingRoleID = role.id
+                                showingCreation = true
+                            },
+                            onRemoveRole: { roleID in
+                                if creatingRoleID == roleID {
+                                    createdAgent = nil
+                                    creatingRoleID = nil
+                                }
+                            }
+                        )
                         if createdAgent != nil {
-                            Text("Agent created. Complete any setup in its terminal, then refresh Agents.")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Button("Choose another Agent") { createdAgent = nil
-                                creatingRoleID = nil
-                            }.disabled(importing)
+                            awaitingNewAgentNotice
                         }
                         Text("Steps select a role. Each role runs on its assigned Agent and conversation; you can change the Agent before each run.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -160,7 +190,12 @@ struct AgentWorkflowEditor: View {
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-agents-toggle", disabled: importing))
                 }
                 if !draft.nodes.isEmpty {
-                    Section("Workflow map") { AgentWorkflowDiagram(definition: draft) }
+                    Section("Workflow map") {
+                        AgentWorkflowDiagram(definition: draft, selectedStepID: expandedStepID) { stepID in
+                            guard !importing else { return }
+                            expandedStepID = expandedStepID == stepID ? nil : stepID
+                        }
+                    }
                 }
                 Section("Steps") {
                     if draft.nodes.isEmpty {
@@ -395,10 +430,15 @@ struct AgentWorkflowEditor: View {
                 if onStart != nil, !draft.nodes.isEmpty {
                     Section {
                         Button("Save and run…") { save(start: true) }
-                            .disabled(importing || validationIssue != nil || !endpoint.isConnected)
+                            .disabled(saving || importing || createdAgent != nil || validationIssue != nil || !endpoint.isConnected)
                             .accessibilityIdentifier("workflow-save-and-run")
                         Text("Review the task, Host and role assignments before starting the saved revision.")
                             .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if createdAgent != nil, !showingAgents {
+                    Section {
+                        awaitingNewAgentNotice
                     }
                 }
                 if let validationIssue {
@@ -425,7 +465,8 @@ struct AgentWorkflowEditor: View {
                     }.disabled(saving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }.disabled(saving || importing || validationIssue != nil || !endpoint.isConnected)
+                    Button("Save") { save() }
+                        .disabled(saving || importing || createdAgent != nil || validationIssue != nil || !endpoint.isConnected)
                         .accessibilityIdentifier("workflow-editor-save")
                 }
             }
@@ -455,7 +496,12 @@ struct AgentWorkflowEditor: View {
                 } }
             ) { apply($0, $1) }
         }
-        .sheet(isPresented: $showingCreation, onDismiss: { creation = nil }) {
+        .sheet(isPresented: $showingCreation, onDismiss: {
+            creation = nil
+            if createdAgent == nil {
+                creatingRoleID = nil
+            }
+        }) {
             VStack {
                 if let creation {
                     AgentWorkflowNewAgentView(creation: creation, preferredSession: draft.creationSession, workflowName: draft.name) {
@@ -503,10 +549,30 @@ struct AgentWorkflowEditor: View {
             }
         }
         .sheet(item: $choosingRoleAgent) { role in
-            AgentWorkflowAgentPicker(instances: instances, definition: draft, purpose: .role(role.id), refreshing: refreshing, error: agentError, refresh: { await refreshInstances() }) { instance in
+            AgentWorkflowAgentPicker(
+                instances: instances,
+                definition: draft,
+                purpose: .role(role.id),
+                occupancy: occupancy,
+                checkingOccupancy: refreshingOccupancy,
+                refreshing: refreshing,
+                error: agentError,
+                refresh: {
+                    occupancyRefreshRequest += 1
+                    await refreshInstances()
+                }
+            ) { instance in
                 guard !importing else { return }
+                if creatingRoleID == role.id {
+                    createdAgent = nil
+                    creatingRoleID = nil
+                }
                 draft.bind(instance.target, to: role.id)
             }
+        }
+        .task(id: "\(showingAgents || choosingRoleAgent != nil):\(!draft.agents.isEmpty):\(occupancyRefreshRequest)") {
+            guard showingAgents || choosingRoleAgent != nil, !draft.agents.isEmpty else { return }
+            await refreshOccupancy()
         }
         .task {
             if !loadedInstances {
@@ -545,6 +611,17 @@ struct AgentWorkflowEditor: View {
             return "Optional · set the task when starting a run."
         }
         return text.isEmpty ? "Images attached." : text
+    }
+
+    private var advancedOptionsSummary: String {
+        var parts: [String] = []
+        if let tags = draft.tags, !tags.isEmpty {
+            parts.append(tags.joined(separator: ", "))
+        }
+        if draft.notifyOnAgentCompletion == true {
+            parts.append("Per-Agent notifications on")
+        }
+        return parts.isEmpty ? "Tags, per-Agent notifications" : parts.joined(separator: " · ")
     }
 
     private var executionSummary: String {
@@ -665,7 +742,7 @@ struct AgentWorkflowEditor: View {
             draft.migrateToRoles(from: values)
             if let target = createdAgent, let instance = values.first(where: { target.matches($0) }) {
                 draft.creationSession = AgentWorkflowSessionReference(instance.workspacePane)
-                if let creatingRoleID {
+                if let creatingRoleID, draft.agents.contains(where: { $0.id == creatingRoleID }) {
                     draft.bind(instance.target, to: creatingRoleID)
                 }
                 creatingRoleID = nil
@@ -675,6 +752,29 @@ struct AgentWorkflowEditor: View {
         } catch {
             guard !Task.isCancelled else { return }
             agentError = error.localizedDescription
+        }
+    }
+
+    private func refreshOccupancy() async {
+        occupancyGeneration += 1
+        let generation = occupancyGeneration
+        refreshingOccupancy = true
+        defer {
+            if occupancyGeneration == generation {
+                refreshingOccupancy = false
+            }
+        }
+        do {
+            let runs = try await endpoint.runs(hostID: draft.hostID)
+            try Task.checkCancellation()
+            guard occupancyGeneration == generation else { return }
+            occupancy = AgentWorkflowOccupancy(runs: runs)
+        } catch is CancellationError {
+            return
+        } catch {
+            if !Task.isCancelled, occupancyGeneration == generation {
+                occupancy = .unknown
+            }
         }
     }
 
@@ -715,6 +815,10 @@ struct AgentWorkflowEditor: View {
         }
         copy.notifyOnAgentCompletion = draft.notifyOnAgentCompletion
         copy.creationSession = draft.creationSession
+        if let creatingRoleID, !copy.agents.contains(where: { $0.id == creatingRoleID }) {
+            self.creatingRoleID = nil
+            createdAgent = nil
+        }
         draft = copy
         scenario = selection
         expandedStepID = nil
@@ -723,8 +827,22 @@ struct AgentWorkflowEditor: View {
         error = nil
     }
 
+    @ViewBuilder
+    private var awaitingNewAgentNotice: some View {
+        Text("Waiting for the new Agent to appear before saving. Complete any setup in its terminal, refresh Agents, or choose another Agent.")
+            .font(.caption).foregroundStyle(.orange)
+            .accessibilityIdentifier("workflow-editor-awaiting-new-agent")
+        Button("Choose another Agent") {
+            createdAgent = nil
+            creatingRoleID = nil
+        }
+        .buttonStyle(.borderless)
+        .disabled(saving || importing)
+        .accessibilityIdentifier("workflow-editor-cancel-new-agent")
+    }
+
     private func save(start: Bool = false) {
-        guard !saving else { return }
+        guard !saving, !importing, createdAgent == nil else { return }
         saving = true
         Task {
             defer { saving = false }
@@ -885,6 +1003,26 @@ extension AgentWorkflowReadiness {
         case .draft: "The Agent has an unsent draft."
         case .awaitingHuman: "Resolve the Agent’s question or permission request first."
         case .unavailable: "Agent identity or input cannot be verified."
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .ready: "Ready"
+        case .busy: "Busy"
+        case .draft: "Draft"
+        case .awaitingHuman: "Needs reply"
+        case .unavailable: "Unavailable"
+        }
+    }
+
+    var badgeColor: Color {
+        switch self {
+        case .ready: .green
+        case .busy: .blue
+        case .draft: .orange
+        case .awaitingHuman: .orange
+        case .unavailable: .red
         }
     }
 }

@@ -12,6 +12,7 @@ import UniformTypeIdentifiers
         let isEditable: Bool
         let receive: ([AgentWorkflowImageSource]) -> Void
         var pasteError: (String) -> Void = { _ in }
+        var onCompositionChange: (Bool) -> Void = { _ in }
 
         func makeNSView(context: Context) -> NSScrollView {
             let scroll = NSScrollView()
@@ -38,13 +39,14 @@ import UniformTypeIdentifiers
         func updateNSView(_ scroll: NSScrollView, context: Context) {
             guard let view = scroll.documentView as? TextView else { return }
             context.coordinator.parent = self
-            if view.string != text {
+            if view.string != text, !view.hasMarkedText() {
                 view.string = text
             }
             view.isEditable = isEditable
             view.isSelectable = true
             view.receive = receive
             view.pasteError = pasteError
+            view.onCompositionChange = onCompositionChange
             view.setAccessibilityLabel(title)
         }
 
@@ -74,14 +76,45 @@ import UniformTypeIdentifiers
 
             func textDidChange(_ notification: Notification) {
                 guard let view = notification.object as? NSTextView else { return }
+                (view as? TextView)?.notifyCompositionIfNeeded()
                 parent.text = view.string
+            }
+
+            func textDidEndEditing(_ notification: Notification) {
+                guard let view = notification.object as? TextView else { return }
+                view.notifyCompositionIfNeeded()
             }
         }
 
         final class TextView: NSTextView {
             var receive: (([AgentWorkflowImageSource]) -> Void)?
             var pasteError: ((String) -> Void)?
+            var onCompositionChange: ((Bool) -> Void)?
+            private var reportedComposing = false
             @Dependency(ClipboardClient.self) private var clipboard
+
+            func notifyCompositionIfNeeded() {
+                let composing = hasMarkedText()
+                guard composing != reportedComposing else { return }
+                reportedComposing = composing
+                onCompositionChange?(composing)
+            }
+
+            override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+                super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+                notifyCompositionIfNeeded()
+            }
+
+            override func unmarkText() {
+                super.unmarkText()
+                notifyCompositionIfNeeded()
+            }
+
+            override func resignFirstResponder() -> Bool {
+                let accepted = super.resignFirstResponder()
+                notifyCompositionIfNeeded()
+                return accepted
+            }
 
             override func paste(_ sender: Any?) {
                 guard isEditable else { return }

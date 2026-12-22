@@ -4,6 +4,8 @@ import SwiftUI
 struct AgentWorkflowDiagram: View {
     let definition: AgentWorkflowDefinition
     var state: AgentWorkflowRunState?
+    var selectedStepID: UUID?
+    var onSelectStep: ((UUID) -> Void)?
     @ScaledMetric(relativeTo: .subheadline) private var cardWidth = 164.0
     @ScaledMetric(relativeTo: .subheadline) private var cardHeight = 92.0
 
@@ -81,6 +83,7 @@ struct AgentWorkflowDiagram: View {
         let color = roleColor(for: node)
         let current = state?.nodes.first { $0.id == node.id }
         let awaitingReply = current?.invocation?.awaitingStepCompletion == true
+        let isSelected = selectedStepID == node.id
         let statusColor: Color = if awaitingReply {
             .orange
         } else {
@@ -91,7 +94,9 @@ struct AgentWorkflowDiagram: View {
             default: color
             }
         }
-        return HStack(alignment: .top, spacing: 8) {
+        let borderColor: Color = isSelected ? .accentColor : statusColor.opacity(0.38)
+        let borderWidth: CGFloat = isSelected ? 2.5 : (current?.invocation?.status == .running || awaitingReply ? 2 : 1)
+        let content = HStack(alignment: .top, spacing: 8) {
             Text("\(index + 1)")
                 .font(.caption.weight(.semibold)).monospacedDigit()
                 .frame(width: 23, height: 23)
@@ -112,11 +117,21 @@ struct AgentWorkflowDiagram: View {
         }
         .padding(11)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 13))
-        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(statusColor.opacity(0.38), lineWidth: current?.invocation?.status == .running || awaitingReply ? 2 : 1) }
+        .background(color.opacity(isSelected ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 13))
+        .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(borderColor, lineWidth: borderWidth) }
         .opacity(current?.isSkipped == true ? 0.55 : 1)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("workflow-diagram-step-\(node.id)")
+        .contentShape(RoundedRectangle(cornerRadius: 13))
+        return Group {
+            if let onSelectStep {
+                Button { onSelectStep(node.id) } label: { content }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("workflow-diagram-step-\(node.id)")
+            } else {
+                content
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("workflow-diagram-step-\(node.id)")
+            }
+        }
     }
 
     static func statusTitle(_ node: AgentWorkflowRunState.Node, in state: AgentWorkflowRunState) -> String {

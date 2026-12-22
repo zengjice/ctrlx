@@ -152,6 +152,7 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = [image]
                 case let .save(definition, expectedRevision):
                     #expect(expectedRevision == nil && saved == nil)
@@ -205,6 +206,7 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .catalog: response.instances = .init(items: agents, nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
                 case let .save(definition, _):
                     saved = definition
@@ -592,6 +594,7 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
                 case let .save(value, _):
                     try AgentWorkflowWire.validate(value)
@@ -651,6 +654,7 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .save(value, revision):
                     #expect(revision == nil)
                     try AgentWorkflowWire.validate(value)
@@ -736,6 +740,7 @@
                 case .catalog:
                     response.instances = .init(items: catalog, nextOffset: nil)
                     loaded = true
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = [image]
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, sha256)):
                     #expect(mode == "import")
@@ -1024,6 +1029,7 @@
                 case .catalog:
                     refreshCount += 1
                     response.instances = .init(items: available ? [live, unrelated] : [unrelated], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
                 case let .save(value, _):
                     try AgentWorkflowWire.validate(value)
@@ -1199,6 +1205,7 @@
                 var response = AgentWorkflowResponse(hostID: definition.hostID)
                 switch request.operation {
                 case .catalog: response.instances = .init(items: completed ? [instance] : [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
                 case let .save(value, _):
                     saved = value

@@ -64,7 +64,7 @@ public struct AgentWorkflowControlButton: View {
             }
         }
         .disabled(!endpoint.isConnected || !endpoint.isSupported || (navigation == nil && openWorkflows == nil))
-        .help(error ?? run.map { "\($0.summary.name) · \($0.progressDetail)" } ?? "View this Agent's workflows")
+        .help(error ?? run.map { "\($0.summary.name) · \($0.progressDetail)" } ?? "This Agent's workflows")
         .accessibilityLabel("View Workflows")
         .accessibilityValue(!endpoint.isConnected ? "Offline" : error ?? run?.progressTitle ?? "No active workflow")
         .accessibilityIdentifier("workflow-terminal-list")

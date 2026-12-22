@@ -8,14 +8,29 @@ struct AgentWorkflowStartView: View {
     let hostID: UUID
     let definitionID: UUID
     var expectedRevision: Int?
+    var createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
+    var initialActiveRuns: [AgentWorkflowRunSummary]?
+    var initialInputOverride: AgentWorkflowInput?
+    var sourceRunID: UUID?
+    var fromSplitSidebar = false
     let navigation: AgentWorkflowNavigation
     let openAgent: (AgentWorkflowInstance) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var definition: AgentWorkflowDefinition?
     @State private var instances: [AgentWorkflowInstance] = []
+    @State private var occupancy: AgentWorkflowOccupancy
     @State private var refreshingAgents = false
+    @State private var refreshingOccupancy = false
+    @State private var occupancyGeneration = 0
+    @State private var occupancyRefreshRequest = 0
     @State private var agentError: String?
     @State private var choosingRoleAgent: AgentWorkflowParticipant?
+    @State private var creatingRoleID: UUID?
+    @State private var creation: AgentWorkflowAgentCreation?
+    @State private var showingCreation = false
+    @State private var loadingCreation = false
+    @State private var createdAgent: AgentWorkflowCreatedAgent?
+    @State private var creationError: String?
     @State private var input = AgentWorkflowInput()
     @State private var attachments: [UUID: AgentWorkflowAttachment] = [:]
     @State private var importedIDs: Set<UUID> = []
@@ -25,7 +40,39 @@ struct AgentWorkflowStartView: View {
     @State private var expiresAt = Date().addingTimeInterval(86_400)
     @State private var pendingStart: ManageAgentWorkflows.Operation?
     @State private var startRejection: AgentWorkflowStartRejection?
+    @State private var loadRetry = 0
     @State private var error: String?
+
+    init(
+        endpoint: AgentWorkflowEndpoint,
+        hostID: UUID,
+        definitionID: UUID,
+        expectedRevision: Int? = nil,
+        createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)? = nil,
+        initialActiveRuns: [AgentWorkflowRunSummary]? = nil,
+        initialInputOverride: AgentWorkflowInput? = nil,
+        sourceRunID: UUID? = nil,
+        fromSplitSidebar: Bool = false,
+        navigation: AgentWorkflowNavigation,
+        openAgent: @escaping (AgentWorkflowInstance) -> Void
+    ) {
+        self.endpoint = endpoint
+        self.hostID = hostID
+        self.definitionID = definitionID
+        self.expectedRevision = expectedRevision
+        self.createAgent = createAgent
+        self.initialActiveRuns = initialActiveRuns
+        self.initialInputOverride = initialInputOverride
+        self.sourceRunID = sourceRunID
+        self.fromSplitSidebar = fromSplitSidebar
+        self.navigation = navigation
+        self.openAgent = openAgent
+        self._occupancy = State(initialValue: AgentWorkflowOccupancy(runs: initialActiveRuns))
+    }
+
+    private var blocksInitialStartForNewAgent: Bool {
+        pendingStart == nil && createdAgent != nil
+    }
 
     var body: some View {
         NavigationStack {
@@ -33,8 +80,32 @@ struct AgentWorkflowStartView: View {
                 if let definition {
                     if !definition.agents.isEmpty {
                         Section("Roles for this run") {
-                            AgentWorkflowRoles(definition: Binding(get: { self.definition ?? definition }, set: { self.definition = $0 }), instances: instances, chooseAgent: { choosingRoleAgent = $0 })
-                                .disabled(busy || pendingStart != nil)
+                            AgentWorkflowRoles(
+                                definition: Binding(get: { self.definition ?? definition }, set: { self.definition = $0 }),
+                                instances: instances,
+                                occupancy: occupancy,
+                                checkingOccupancy: refreshingOccupancy,
+                                chooseAgent: { choosingRoleAgent = $0 },
+                                newAgent: createAgent == nil ? nil : { role in
+                                    guard createdAgent == nil, !importing else { return }
+                                    creatingRoleID = role.id
+                                    creationError = nil
+                                    showingCreation = true
+                                }
+                            )
+                            .disabled(busy || pendingStart != nil)
+                            if createdAgent != nil {
+                                Text("Waiting for the new Agent to appear before starting. Complete any setup in its terminal, or choose another Agent.")
+                                    .font(.caption).foregroundStyle(.orange)
+                                    .accessibilityIdentifier("workflow-start-awaiting-new-agent")
+                                Button("Choose another Agent") {
+                                    createdAgent = nil
+                                    creatingRoleID = nil
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(busy || importing)
+                                .accessibilityIdentifier("workflow-start-cancel-new-agent")
+                            }
                             Text("Changes apply only to this run. The saved role assignments stay unchanged.")
                                 .font(.caption).foregroundStyle(.secondary)
                             if let agentError {
@@ -123,7 +194,14 @@ struct AgentWorkflowStartView: View {
                     }
                 }
                 if let error {
-                    Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                    Section {
+                        Text(error).foregroundStyle(.red).textSelection(.enabled)
+                        if definition == nil {
+                            Button("Retry") { loadRetry += 1 }
+                                .disabled(!endpoint.isConnected)
+                                .accessibilityIdentifier("workflow-start-retry-load")
+                        }
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -135,7 +213,11 @@ struct AgentWorkflowStartView: View {
                             start(definition)
                         }
                     }
-                    .disabled(definition == nil || busy || importing || !endpoint.isConnected)
+                    #if os(macOS)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .help(pendingStart == nil ? "Start workflow (⌘↩)" : "Retry start (⌘↩)")
+                    #endif
+                    .disabled(definition == nil || busy || importing || !endpoint.isConnected || blocksInitialStartForNewAgent)
                     .accessibilityIdentifier("workflow-start-confirm")
                 }
                 ToolbarItem(placement: .cancellationAction) {
@@ -159,26 +241,108 @@ struct AgentWorkflowStartView: View {
         .interactiveDismissDisabled(busy || importing || !importedIDs.isEmpty || pendingStart != nil)
         .sheet(item: $choosingRoleAgent) { role in
             if let definition {
-                AgentWorkflowAgentPicker(instances: instances, definition: definition, purpose: .role(role.id), refreshing: refreshingAgents, error: agentError, refresh: refreshInstances) { instance in
+                AgentWorkflowAgentPicker(
+                    instances: instances,
+                    definition: definition,
+                    purpose: .role(role.id),
+                    occupancy: occupancy,
+                    checkingOccupancy: refreshingOccupancy,
+                    refreshing: refreshingAgents,
+                    error: agentError,
+                    refresh: {
+                        occupancyRefreshRequest += 1
+                        await refreshInstances()
+                    }
+                ) { instance in
+                    if creatingRoleID == role.id {
+                        createdAgent = nil
+                        creatingRoleID = nil
+                    }
                     self.definition?.bind(instance.target, to: role.id)
                 }
+            }
+        }
+        .sheet(isPresented: $showingCreation, onDismiss: {
+            creation = nil
+            if createdAgent == nil {
+                creatingRoleID = nil
+            }
+        }) {
+            VStack {
+                if let creation {
+                    AgentWorkflowNewAgentView(creation: creation, preferredSession: definition?.creationSession, workflowName: definition?.name ?? "") {
+                        createdAgent = $0
+                        showingCreation = false
+                    }
+                } else if let creationError {
+                    VStack(spacing: 12) {
+                        Text(creationError).textSelection(.enabled)
+                        Button("Close") { showingCreation = false }
+                    }.padding()
+                } else {
+                    ProgressView("Loading Agent launch options…").padding()
+                }
+            }
+            #if os(macOS)
+            .frame(minWidth: 480, idealWidth: 480, minHeight: 600, idealHeight: 620)
+            #endif
+            .task {
+                guard let createAgent, !loadingCreation else { return }
+                loadingCreation = true
+                creationError = nil
+                defer { loadingCreation = false }
+                do {
+                    let options = try await createAgent(hostID)
+                    try Task.checkCancellation()
+                    creation = options
+                } catch {
+                    if !Task.isCancelled {
+                        creationError = error.localizedDescription
+                    }
+                }
+            }
+        }
+        .task(id: createdAgent) {
+            guard createdAgent != nil else { return }
+            for _ in 0..<10 {
+                await refreshInstances()
+                guard createdAgent != nil, !Task.isCancelled else { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }
         .task(id: activeImport?.id) {
             guard let activeImport else { return }
             await activeImport.perform()
         }
-        .task {
+        .task(id: "\(definition?.agents.isEmpty ?? true):\(occupancyRefreshRequest)") {
+            guard definition?.agents.isEmpty == false else { return }
+            await refreshOccupancy()
+        }
+        .task(id: loadRetry) {
+            error = nil
             do {
                 let response = try await endpoint.request(.definition(definitionID), hostID: hostID)
                 guard let value = response.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
                 guard expectedRevision == nil || expectedRevision == value.revision else {
                     throw AgentWorkflowError("The configuration changed. Reopen it to review the latest revision before starting.")
                 }
-                let metadata = try await endpoint.attachments(Array(value.attachmentIDs), hostID: hostID)
+                let effectiveInput: AgentWorkflowInput
+                if let initialInputOverride {
+                    effectiveInput = initialInputOverride
+                } else if let sourceRunID {
+                    let frozen = try await endpoint.request(.runDefinition(sourceRunID), hostID: hostID)
+                    guard let sourceDefinition = frozen.definition else {
+                        throw AgentWorkflowError("The previous run's initial task is unavailable.")
+                    }
+                    effectiveInput = sourceDefinition.initialInput
+                } else {
+                    effectiveInput = value.initialInput
+                }
+                let attachmentIDs = Set(value.nodes.flatMap(\.input.attachmentIDs)).union(effectiveInput.attachmentIDs)
+                let metadata = try await endpoint.attachments(Array(attachmentIDs), hostID: hostID)
                 try Task.checkCancellation()
                 definition = value
-                input = value.initialInput
+                input = effectiveInput
                 attachments = Dictionary(uniqueKeysWithValues: metadata.map { ($0.id, $0) })
                 if !value.agents.isEmpty {
                     await refreshInstances()
@@ -199,6 +363,13 @@ struct AgentWorkflowStartView: View {
             let values = try await endpoint.instances(hostID: hostID)
             try Task.checkCancellation()
             instances = values
+            if let target = createdAgent, let instance = values.first(where: { target.matches($0) }) {
+                if let creatingRoleID {
+                    definition?.bind(instance.target, to: creatingRoleID)
+                }
+                creatingRoleID = nil
+                createdAgent = nil
+            }
             agentError = nil
         } catch {
             if !Task.isCancelled {
@@ -207,8 +378,31 @@ struct AgentWorkflowStartView: View {
         }
     }
 
+    private func refreshOccupancy() async {
+        occupancyGeneration += 1
+        let generation = occupancyGeneration
+        refreshingOccupancy = true
+        defer {
+            if occupancyGeneration == generation {
+                refreshingOccupancy = false
+            }
+        }
+        do {
+            let runs = try await endpoint.runs(hostID: hostID)
+            try Task.checkCancellation()
+            guard occupancyGeneration == generation else { return }
+            occupancy = AgentWorkflowOccupancy(runs: runs)
+        } catch is CancellationError {
+            return
+        } catch {
+            if !Task.isCancelled, occupancyGeneration == generation {
+                occupancy = .unknown
+            }
+        }
+    }
+
     private func start(_ definition: AgentWorkflowDefinition) {
-        guard !busy, !importing else { return }
+        guard !busy, !importing, !blocksInitialStartForNewAgent else { return }
         let attempt = pendingStart ?? .start(
             definitionID: definition.id,
             expectedRevision: definition.revision,
@@ -224,7 +418,14 @@ struct AgentWorkflowStartView: View {
         Task {
             defer { busy = false }
             do {
-                _ = try await navigation.startRun(attempt, endpoint: endpoint, hostID: hostID, configurationID: definition.id)
+                _ = try await navigation.startRun(
+                    attempt,
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    configurationID: definition.id,
+                    sourceRunID: sourceRunID,
+                    fromSplitSidebar: fromSplitSidebar
+                )
                 pendingStart = nil
                 // Run-owned images are retained; remove only discarded draft images.
                 await discard(importedIDs.subtracting(Set(input.attachmentIDs)))

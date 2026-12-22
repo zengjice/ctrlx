@@ -2524,9 +2524,13 @@
                 }
                 .overlay(alignment: .top) {
                     if
-                        let status = pane.workflow, status.canContinueInterruptedStep == true,
+                        let status = pane.workflow, AgentWorkflowContinuationBanner.shouldDisplay(for: status),
                         let host = settings.pairedHosts.first(where: { $0.id == hostId }) {
-                        AgentWorkflowContinuationBanner(status: status, endpoint: .remote(host, manager: connectionManager))
+                        AgentWorkflowContinuationBanner(
+                            status: status,
+                            endpoint: .remote(host, manager: connectionManager),
+                            paneID: pane.workspaceIdentity?.paneID
+                        )
                     }
                 }
             }

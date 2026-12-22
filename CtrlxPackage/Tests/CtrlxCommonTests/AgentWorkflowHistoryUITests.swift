@@ -1329,6 +1329,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [original, replacement], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .start(_, revision, id, expires, _, bindings):
                     #expect(revision == saved.revision)
                     #expect(bindings == [roleID: replacement.target])
@@ -1369,6 +1370,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     if failFirstUpload && !failedOnce {
                         failedOnce = true
@@ -1466,6 +1468,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .run(id):
                     #expect(id == occupied.id)
                     opened = true
@@ -1601,6 +1604,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     uploaded.append(id)
                     remaining.insert(id)

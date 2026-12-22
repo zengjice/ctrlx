@@ -343,9 +343,14 @@
         @State private var workflowDestination: RoomNavigation?
         @State private var orbieChat: OrbieChatNavigation?
         @State private var pendingOrbieChat: OrbieChatNavigation?
+        private enum PendingOrbieWorkflowLaunch {
+            case preferredHost
+            case destination([AgentWorkflowNavigation.Destination])
+        }
+
         @State private var notificationSheetIsDismissing = false
         @State private var orbieSessionDestination: RoomNavigation?
-        @State private var opensWorkflowsAfterOrbie = false
+        @State private var pendingOrbieWorkflowLaunch: PendingOrbieWorkflowLaunch?
 
         @State private var pushService = PushNotificationService.shared
 
@@ -372,7 +377,7 @@
                     onOpenWorkflows: {
                         pushService.pendingWorkflow = nil
                         _ = pushService.consumePendingDeepLink()
-                        workflowNavigation.isPresented = true
+                        openWorkflowsDirectly()
                     },
                     onOpenOrbie: { host in
                         pushService.pendingWorkflow = nil
@@ -385,9 +390,14 @@
                 if let destination = orbieSessionDestination {
                     orbieSessionDestination = nil
                     roomsNavigationPath = NavigationPath([destination])
-                } else if opensWorkflowsAfterOrbie {
-                    opensWorkflowsAfterOrbie = false
-                    workflowNavigation.isPresented = true
+                } else if let launch = pendingOrbieWorkflowLaunch {
+                    pendingOrbieWorkflowLaunch = nil
+                    switch launch {
+                    case .preferredHost:
+                        openWorkflowsDirectly()
+                    case let .destination(path):
+                        workflowNavigation.open(path: path)
+                    }
                 }
                 if pushService.pendingDashboard {
                     openDashboardNotification()
@@ -506,7 +516,9 @@
                     initialConversation: destination.conversationID,
                     expectedHostID: destination.hostID,
                     openSession: { orbieSessionDestination = $0 },
-                    openWorkflows: { opensWorkflowsAfterOrbie = true }
+                    openWorkflows: { path in
+                        pendingOrbieWorkflowLaunch = path.map { .destination($0) } ?? .preferredHost
+                    }
                 )
                 .id(destination.id)
                 .environment(\.agentModelSwitches, agentModelSwitches)
@@ -516,12 +528,19 @@
             }
         }
 
+        private func openWorkflowsDirectly() {
+            let hosts = settings.pairedHosts.map { host in
+                (route: host.id, isConnected: connectionManager.connection(for: host.id)?.isHostConnected == true)
+            }
+            workflowNavigation.openPreferredHost(hosts: hosts)
+        }
+
         private func openWorkflowNotification() {
             guard let pending = pushService.pendingWorkflow else { return }
             notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
             pendingOrbieChat = nil
             orbieSessionDestination = nil
-            opensWorkflowsAfterOrbie = false
+            pendingOrbieWorkflowLaunch = nil
             _ = pushService.consumePendingDeepLink()
             workflowDestination = nil
             dashboardDestination = nil
@@ -553,7 +572,7 @@
             notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
             pendingOrbieChat = nil
             orbieSessionDestination = nil
-            opensWorkflowsAfterOrbie = false
+            pendingOrbieWorkflowLaunch = nil
             _ = pushService.consumePendingDeepLink()
             if orbieChat != nil {
                 orbieChat = nil
@@ -603,7 +622,7 @@
             pendingOrbieChat = nil
             notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
             orbieSessionDestination = nil
-            opensWorkflowsAfterOrbie = false
+            pendingOrbieWorkflowLaunch = nil
             orbieChat = nil
             dashboardDestination = nil
             workflowDestination = nil

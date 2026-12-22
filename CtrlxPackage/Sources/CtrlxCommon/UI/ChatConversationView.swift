@@ -32,6 +32,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openTerminalFileLink) private var openFileLink
     @Environment(\.agentWorkflowNavigation) private var workflowNavigation
+    @Environment(\.openWorkflowsWindow) private var openWorkflowsWindow
     @Environment(\.agentModelSwitches) private var modelSwitches
     #if os(macOS)
         @Environment(\.agentManagementMenu) private var managementMenu
@@ -291,21 +292,48 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         return latest != nil && latest != readingRevision
     }
 
+    @ViewBuilder
+    private func chatWorkflowBanner(state: ChatPageSnapshot, workflowID: UUID) -> some View {
+        let paneStatus = adapter.paneForInstance(state.instance)?.workflow
+        let matched = paneStatus?.runID == workflowID ? paneStatus : nil
+        let attention = matched?.needsAttention == true || matched?.awaitingStepCompletion == true
+        let symbol: Symbols = if matched?.awaitingStepCompletion == true {
+            .bubbleLeftAndExclamationmarkBubbleRight
+        } else if matched?.needsAttention == true {
+            .exclamationmarkTriangle
+        } else {
+            .flowchart
+        }
+        let summary = matched.map { "\($0.name) · \($0.title) · Round \($0.round)" + ($0.nodeName.map { " · \($0)" } ?? "") }
+            ?? "Workflow is using this Agent"
+        HStack(spacing: 8) {
+            Label(summary, symbol: symbol)
+                .font(.caption)
+                .foregroundStyle(attention ? Color.orange : .primary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            if let workflowNavigation, let route = adapter.workflowRoute {
+                Button(attention ? "Review Workflow" : "View Workflow") {
+                    workflowNavigation.open(.init(hostID: state.hostID, runID: workflowID, eventID: UUID()), route: route)
+                    openWorkflowsWindow?()
+                }
+                .font(.caption)
+                .accessibilityIdentifier("chat-open-workflow")
+            }
+            Button("Terminal", action: adapter.openTerminal)
+                .font(.caption)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(attention ? Color.orange.opacity(0.1) : Color.clear)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             topBanner(snapshot)
             if let state = snapshot ?? preview {
                 if verified, let workflow = state.workflowID {
-                    HStack {
-                        Label("Workflow is using this Agent", symbol: .flowchart).font(.caption)
-                        Spacer()
-                        if let workflowNavigation, let route = adapter.workflowRoute {
-                            Button("View Workflow") {
-                                workflowNavigation.open(.init(hostID: state.hostID, runID: workflow, eventID: UUID()), route: route)
-                            }
-                        }
-                        Button("Terminal", action: adapter.openTerminal)
-                    }.padding(8)
+                    chatWorkflowBanner(state: state, workflowID: workflow)
                 }
                 paginationBar(state)
                 if hasEmptyState, state.messages.isEmpty, outgoing == nil, snapshot != nil {

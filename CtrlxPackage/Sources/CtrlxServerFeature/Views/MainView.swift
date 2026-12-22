@@ -601,6 +601,8 @@ public struct MainView: View {
             .environment(\.agentModelSwitches, coordinator.agentModelSwitches)
             .environment(\.agentChatQuickPhrases, settings.quickPhrases)
             .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
+            .environment(\.agentWorkflowNavigation, coordinator.workflowNavigation)
+            .environment(\.openWorkflowsWindow) { openWindow(id: "workflows") }
             .environment(\.terminalViewportInteraction, fitTerminalOnInteraction)
             .environment(\.terminalContentMenu, terminalContentMenuItems)
             .environment(\.agentManagementMenu, agentManagementMenuItems)
@@ -1323,6 +1325,10 @@ public struct MainView: View {
             allowsRoomNavigation: detachedWorkspace == nil && !isPresentingRoomPicker,
             onNewAgentNote: newNote,
             onShowAgentNotes: showNotes,
+            onShowWorkflows: {
+                coordinator.workflowNavigation.openHost(route: selectedRemoteRoom?.hostId ?? "local")
+                openWindow(id: "workflows")
+            },
             reloadsBrowser: menuBrowserIsSelected
         )
     }
@@ -3212,6 +3218,12 @@ public struct MainView: View {
 
     // MARK: - Toolbar
 
+    private var globalWorkflowSummary: WorkflowEntrySummary {
+        let local = windowManager.presentedPaneStates.values.compactMap(\.workflow)
+        let remote = coordinator.remoteRoomStore?.paneStates.values.compactMap(\.workflow) ?? []
+        return WorkflowEntrySummary(statuses: local + remote)
+    }
+
     private var workspaceTitle: String {
         let title = selectedRoomTitle ?? "CtrlX"
         return detachedWorkspace == nil ? title : "\(title) — Workspace"
@@ -3225,12 +3237,11 @@ public struct MainView: View {
                     .accessibilityIdentifier("orbie-open")
             }
             ToolbarItem(id: "ctrlx.toolbar.workflows", placement: .automatic) {
-                Button {
+                WorkflowEntryButton(summary: globalWorkflowSummary) {
                     coordinator.workflowNavigation.openHost(route: selectedRemoteRoom?.hostId ?? "local")
                     openWindow(id: "workflows")
-                } label: { Label("Workflows", symbol: .flowchart) }
-                    .help("Agent Workflows")
-                    .accessibilityIdentifier("workflows-open")
+                }
+                .macShortcutHelp("All Workflows", action: .showWorkflows)
             }
             ToolbarItem(id: "ctrlx.toolbar.dashboard", placement: .automatic) {
                 Button { openWindow(id: "dashboard") } label: {

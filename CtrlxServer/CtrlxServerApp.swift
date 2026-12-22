@@ -482,7 +482,11 @@ struct TmuxPaneMirrorApp: App {
         )
         .restorationBehavior(coordinator.settings.restoresWorkspaceOnLaunch ? .disabled : .automatic)
         .commands {
-            WorkbenchKeyboardCommands(settings: coordinator.settings)
+            WorkbenchKeyboardCommands(settings: coordinator.settings) {
+                NSApp.setActivationPolicy(.regular)
+                openWindow(id: "workflows")
+                MenuBarExtraView.bringAppToFront()
+            }
             IPAInstallerCommands()
             // App menu - custom About window
             CommandGroup(replacing: .appInfo) {
@@ -551,7 +555,7 @@ struct TmuxPaneMirrorApp: App {
         Window("Workflows", id: "workflows") {
             MacWorkflowsView().environment(coordinator)
         }
-        .defaultSize(width: 720, height: 760)
+        .defaultSize(width: 960, height: 720)
         .defaultLaunchBehavior(.suppressed)
 
         // About window - custom CtrlX provenance and build information

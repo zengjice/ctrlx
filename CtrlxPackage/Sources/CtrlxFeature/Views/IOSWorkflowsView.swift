@@ -17,6 +17,7 @@
 
         var body: some View {
             AgentWorkflowsView(endpoints: endpoints, openAgent: openAgent, createAgent: createAgent, close: { dismiss() }, navigation: navigation)
+                .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
                 .preferredColorScheme(settings.appearanceMode.colorScheme)
                 .alert("Could not open Agent", isPresented: Binding(get: { error != nil }, set: {
                     if !$0 {
