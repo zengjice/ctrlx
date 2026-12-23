@@ -1,6 +1,6 @@
 import CtrlxNetworking
-import Foundation
 import CtrlxPluginProtocol
+import Foundation
 import Logging
 
 // MARK: - Protocol
@@ -16,11 +16,31 @@ public protocol SidecarTransportDelegate: AnyObject, Sendable {
 
 // MARK: - Error
 
-public enum TransportError: Error, Equatable {
+public enum TransportError: Error, Equatable, LocalizedError {
     case timeout(String)
     case peerClosed
     case rpc(RPCError)
     case encodeFailed
+
+    public var isTimeout: Bool {
+        if case .timeout = self {
+            return true
+        }
+        return false
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case let .timeout(method):
+            "The Agent plugin helper timed out during \(method)."
+        case .peerClosed:
+            "The Agent plugin helper stopped unexpectedly."
+        case let .rpc(error):
+            error.message
+        case .encodeFailed:
+            "Could not encode request for the Agent plugin helper."
+        }
+    }
 }
 
 // MARK: - Actor
@@ -92,9 +112,15 @@ public actor SidecarTransport {
     public func request(
         _ method: String,
         _ params: JSONValue?,
-        timeout: Duration = .seconds(30)
+        timeout: Duration = .seconds(30),
+        cancelOnTaskCancellation: Bool = false
     ) async throws -> JSONValue {
-        if closed { throw TransportError.peerClosed }
+        if closed {
+            throw TransportError.peerClosed
+        }
+        if cancelOnTaskCancellation {
+            try Task.checkCancellation()
+        }
         counter += 1
         let id = "rpc-\(counter)"
 
@@ -109,24 +135,48 @@ public actor SidecarTransport {
             // CRITICAL: register the slot synchronously inside the continuation callback,
             // then dispatch the write. This ordering ensures no response can slip through
             // before we are listening.
-            let value = try await withCheckedThrowingContinuation {
-                (cont: CheckedContinuation<JSONValue, any Error>) in
-                // M1: Re-check closed synchronously before registering the slot. Because this
-                // body and handlePeerClosed() are both actor-isolated with no await between
-                // entry and the assignment, this closes the race where close() is called
-                // between the entry-level guard and here.
-                if closed { cont.resume(throwing: TransportError.peerClosed)
-                    return
+            let value: JSONValue
+            if cancelOnTaskCancellation {
+                value = try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation {
+                        (cont: CheckedContinuation<JSONValue, any Error>) in
+                        if Task.isCancelled {
+                            cont.resume(throwing: CancellationError())
+                            return
+                        }
+                        if closed {
+                            cont.resume(throwing: TransportError.peerClosed)
+                            return
+                        }
+                        pending[id] = cont
+                        Task { [weak self] in
+                            do { try await self?.send(.request(id: id, method: method, params: params)) } catch { await self?.failPending(id, with: error) }
+                        }
+                    }
+                } onCancel: {
+                    Task { await self.failPending(id, with: CancellationError()) }
                 }
-                // Actor-isolated assignment — we are inside the actor here because
-                // withCheckedThrowingContinuation's body runs synchronously on the caller.
-                pending[id] = cont
-                // Dispatch the write off-actor so a blocked pipe doesn't deadlock us.
-                // I1: Propagate write/encode errors back to the caller immediately rather
-                // than swallowing them with try?, which would leave the caller blocked
-                // until the 30s timeout fires.
-                Task { [weak self] in
-                    do { try await self?.send(.request(id: id, method: method, params: params)) } catch { await self?.failPending(id, with: error) }
+            } else {
+                value = try await withCheckedThrowingContinuation {
+                    (cont: CheckedContinuation<JSONValue, any Error>) in
+                    // M1: Re-check closed synchronously before registering the slot. Because this
+                    // body and handlePeerClosed() are both actor-isolated with no await between
+                    // entry and the assignment, this closes the race where close() is called
+                    // between the entry-level guard and here.
+                    if closed {
+                        cont.resume(throwing: TransportError.peerClosed)
+                        return
+                    }
+                    // Actor-isolated assignment — we are inside the actor here because
+                    // withCheckedThrowingContinuation's body runs synchronously on the caller.
+                    pending[id] = cont
+                    // Dispatch the write off-actor so a blocked pipe doesn't deadlock us.
+                    // I1: Propagate write/encode errors back to the caller immediately rather
+                    // than swallowing them with try?, which would leave the caller blocked
+                    // until the 30s timeout fires.
+                    Task { [weak self] in
+                        do { try await self?.send(.request(id: id, method: method, params: params)) } catch { await self?.failPending(id, with: error) }
+                    }
                 }
             }
             timeoutTask.cancel()
@@ -139,7 +189,9 @@ public actor SidecarTransport {
 
     /// Sends a one-way notification (App→Sidecar).
     public func notify(_ method: String, _ params: JSONValue?) async throws {
-        if closed { throw TransportError.peerClosed }
+        if closed {
+            throw TransportError.peerClosed
+        }
         try await send(.notification(method: method, params: params))
     }
 
@@ -194,6 +246,9 @@ public actor SidecarTransport {
     // MARK: - Write
 
     private func send(_ msg: RPCMessage) async throws {
+        if closed {
+            throw TransportError.peerClosed
+        }
         guard let body = try? JSONEncoder().encode(msg) else {
             throw TransportError.encodeFailed
         }

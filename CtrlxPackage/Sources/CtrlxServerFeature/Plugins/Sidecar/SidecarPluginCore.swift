@@ -1,7 +1,7 @@
 #if os(macOS)
     import CtrlxNetworking
-    import Foundation
     import CtrlxPluginProtocol
+    import Foundation
     import Logging
 
     /// Marshals every `PluginCore` method to a JSON-RPC request over the sidecar
@@ -11,6 +11,7 @@
         private let manifest: PluginManifest
         private let layout: PluginRootLayout
         private let supervisor: SidecarSupervisor
+        private let maintenanceRequestTimeout: Duration
         private let logger = Logger(label: "com.jicezeng.ctrlx.sidecar.core")
 
         /// Retained at `initialize`; NEVER marshaled over the wire.
@@ -21,6 +22,11 @@
         private var lastEnv: PluginEnv?
         private var pendingResponses: Set<String> = []
         private var responseContexts: [String: PluginResponseContext] = [:]
+        private var retiringTransports: [ObjectIdentifier: Task<Void, Never>] = [:]
+        private var recoveryTask: Task<Void, Never>?
+        private var isShuttingDown = false
+        private var inFlightStatusCount = 0
+        private let maintenanceQueue = AgentMaintenanceCoordinator()
 
         // MARK: - Optional-capability callbacks
 
@@ -34,10 +40,16 @@
             onPromptUser = handler
         }
 
-        public init(manifest: PluginManifest, layout: PluginRootLayout, supervisor: SidecarSupervisor) {
+        public init(
+            manifest: PluginManifest,
+            layout: PluginRootLayout,
+            supervisor: SidecarSupervisor,
+            maintenanceRequestTimeout: Duration = .seconds(30)
+        ) {
             self.manifest = manifest
             self.layout = layout
             self.supervisor = supervisor
+            self.maintenanceRequestTimeout = maintenanceRequestTimeout
         }
 
         /// Test seam: inject a ready transport so tests skip the real subprocess spawn.
@@ -49,6 +61,7 @@
         // MARK: - PluginCore
 
         public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
+            isShuttingDown = false
             self.host = host
             lastEnv = env
             // Refresh the cached transport whenever the supervisor restarts the
@@ -89,7 +102,9 @@
             do {
                 let wire = IngressFrameWire(frame)
                 let result = try await transport.request(SidecarRPC.translateEvent, JSONValue(encoding: wire))
-                if case .null = result { return nil }
+                if case .null = result {
+                    return nil
+                }
                 return try result.decode(PluginEvent.self)
             } catch {
                 logger.debug("translate_event failed: \(error)")
@@ -148,39 +163,294 @@
                     SidecarRPC.commandForLaunch,
                     .object(["projectPath": .string(projectPath)])
                 ) else { return nil }
-            if case .null = result { return nil }
+            if case .null = result {
+                return nil
+            }
             return try? result.decode(LaunchCommand.self)
         }
 
         public func install(configRoot: String?) async throws -> InstallResult {
-            let result = try await requireTransport().request(SidecarRPC.install, configRootParams(configRoot))
-            return try result.decode(InstallResult.self)
+            try await maintenanceQueue.withExclusive("sidecar") {
+                try await self.performInstall(configRoot: configRoot)
+            }
         }
 
         public func uninstall(configRoot: String?) async throws {
-            _ = try await requireTransport().request(SidecarRPC.uninstall, configRootParams(configRoot))
+            try await maintenanceQueue.withExclusive("sidecar") {
+                try await self.performUninstall(configRoot: configRoot)
+            }
+        }
+
+        private func performInstall(configRoot: String?) async throws -> InstallResult {
+            try Task.checkCancellation()
+            let transport = try requireTransport()
+            do {
+                let result = try await transport.request(
+                    SidecarRPC.install,
+                    configRootParams(configRoot),
+                    timeout: maintenanceRequestTimeout,
+                    cancelOnTaskCancellation: true
+                )
+                return try result.decode(InstallResult.self)
+            } catch is CancellationError {
+                await retireTransport(transport, reason: "cancelled maintenance request", restartAfterStop: false)
+                throw CancellationError()
+            } catch let error as TransportError where error.isTimeout {
+                await retireTransport(transport, reason: "maintenance request timeout", restartAfterStop: true)
+                throw error
+            }
+        }
+
+        private func performUninstall(configRoot: String?) async throws {
+            try Task.checkCancellation()
+            let transport = try requireTransport()
+            do {
+                _ = try await transport.request(
+                    SidecarRPC.uninstall,
+                    configRootParams(configRoot),
+                    timeout: maintenanceRequestTimeout,
+                    cancelOnTaskCancellation: true
+                )
+            } catch is CancellationError {
+                await retireTransport(transport, reason: "cancelled maintenance request", restartAfterStop: false)
+                throw CancellationError()
+            } catch let error as TransportError where error.isTimeout {
+                await retireTransport(transport, reason: "maintenance request timeout", restartAfterStop: true)
+                throw error
+            }
+        }
+
+        private func retireTransport(_ transport: SidecarTransport, reason: String, restartAfterStop: Bool) async {
+            let key = ObjectIdentifier(transport)
+            if let existing = retiringTransports[key] {
+                await existing.value
+                return
+            }
+            let shouldStopSupervisor = self.transport === transport
+            let completion = AsyncStream<Void>.makeStream()
+            let waitTask = Task<Void, Never> {
+                for await _ in completion.stream { }
+            }
+            retiringTransports[key] = waitTask
+            defer {
+                retiringTransports.removeValue(forKey: key)
+                completion.continuation.finish()
+            }
+            let stopTask = Task<Bool, Never> { [supervisor] in
+                await transport.close()
+                guard shouldStopSupervisor else { return false }
+                return await supervisor.stop()
+            }
+            if shouldStopSupervisor {
+                self.transport = nil
+                logger.warning("Sidecar '\(manifest.id)' stopped after \(reason)")
+            }
+            let stoppedProcess = await stopTask.value
+            guard restartAfterStop, stoppedProcess, !isShuttingDown, !Task.isCancelled else { return }
+            await restartAfterMaintenanceTimeout()
+        }
+
+        private func waitForLifecycleTransitions() async {
+            while true {
+                let retiring = Array(retiringTransports.values)
+                let recovery = recoveryTask
+                guard !retiring.isEmpty || recovery != nil else { return }
+                for task in retiring {
+                    await task.value
+                }
+                if let recovery {
+                    await recovery.value
+                }
+            }
+        }
+
+        private func updateSavedSettings(_ raw: Data) {
+            guard let env = lastEnv else { return }
+            lastEnv = PluginEnv(
+                pluginRoot: env.pluginRoot,
+                stateDir: env.stateDir,
+                appVersion: env.appVersion,
+                settings: raw,
+                marketplaceSource: env.marketplaceSource,
+                otlpReceiverEndpoint: env.otlpReceiverEndpoint
+            )
+        }
+
+        private func restartAfterMaintenanceTimeout() async {
+            guard !isShuttingDown, !Task.isCancelled, transport == nil, let env = lastEnv else { return }
+            if let existing = recoveryTask {
+                await existing.value
+                return
+            }
+            let task = Task {
+                await self.performRestartAfterMaintenanceTimeout(env: env)
+            }
+            recoveryTask = task
+            await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            if recoveryTask == task {
+                recoveryTask = nil
+            }
+        }
+
+        private func performRestartAfterMaintenanceTimeout(env: PluginEnv) async {
+            guard !isShuttingDown, !Task.isCancelled, transport == nil else { return }
+            guard
+                let wire = try? PluginEnvWire(env),
+                let payload = try? JSONValue(encoding: wire) else {
+                logger.warning("Sidecar '\(manifest.id)' could not encode env to restart after maintenance timeout")
+                return
+            }
+            do {
+                let fresh = try await supervisor.startTransport(delegate: self)
+                if isShuttingDown || Task.isCancelled {
+                    await Task { [supervisor] in
+                        await fresh.close()
+                        await supervisor.stop()
+                    }.value
+                    return
+                }
+                _ = try await fresh.request(
+                    SidecarRPC.initialize,
+                    payload,
+                    timeout: .seconds(10),
+                    cancelOnTaskCancellation: true
+                )
+                if isShuttingDown || Task.isCancelled {
+                    await Task { [supervisor] in
+                        await fresh.close()
+                        await supervisor.stop()
+                    }.value
+                    return
+                }
+                transport = fresh
+                logger.info("Sidecar '\(manifest.id)' restarted after maintenance timeout")
+            } catch {
+                logger.warning("Sidecar '\(manifest.id)' failed to restart after maintenance timeout: \(error)")
+                await Task { [supervisor] in
+                    _ = await supervisor.stop()
+                }.value
+                transport = nil
+            }
         }
 
         public func installStatus(configRoot: String?) async -> PluginInstallStatus {
-            guard
-                let result = try? await transport?.request(SidecarRPC.installStatus, configRootParams(configRoot)),
-                let status = try? result.decode(PluginInstallStatus.self)
-            else { return .agentUnavailable }
-            return status
+            guard !Task.isCancelled, !isShuttingDown else { return .agentUnavailable }
+            let statusStream = AsyncStream<PluginInstallStatus>.makeStream()
+            let requestTask = Task<Void, Never> {
+                do {
+                    try await self.maintenanceQueue.withExclusive("sidecar") {
+                        try Task.checkCancellation()
+                        let status = await self.performInFlightInstallStatus(configRoot: configRoot)
+                        statusStream.continuation.yield(status)
+                        statusStream.continuation.finish()
+                    }
+                } catch {
+                    statusStream.continuation.yield(.agentUnavailable)
+                    statusStream.continuation.finish()
+                }
+            }
+            return await withTaskCancellationHandler {
+                for await status in statusStream.stream {
+                    return status
+                }
+                return .agentUnavailable
+            } onCancel: {
+                requestTask.cancel()
+                statusStream.continuation.finish()
+            }
+        }
+
+        private func performInFlightInstallStatus(configRoot: String?) async -> PluginInstallStatus {
+            guard !isShuttingDown, !Task.isCancelled else { return .agentUnavailable }
+            // Once dispatched to the single-threaded sidecar, drain inside an uncancelled
+            // task so caller cancellation returns immediately while maintenanceQueue stays
+            // held until the remote query completes, closes, or times out and recovers.
+            return await Task<PluginInstallStatus, Never> {
+                guard !self.isShuttingDown else { return .agentUnavailable }
+                guard let currentTransport = self.transport else { return .agentUnavailable }
+                self.inFlightStatusCount += 1
+                defer { self.inFlightStatusCount -= 1 }
+                do {
+                    let result = try await currentTransport.request(
+                        SidecarRPC.installStatus,
+                        self.configRootParams(configRoot),
+                        timeout: self.maintenanceRequestTimeout,
+                        cancelOnTaskCancellation: false
+                    )
+                    return (try? result.decode(PluginInstallStatus.self)) ?? .agentUnavailable
+                } catch let error as TransportError where error.isTimeout {
+                    await self.retireTransport(currentTransport, reason: "status request timeout", restartAfterStop: true)
+                    return .agentUnavailable
+                } catch {
+                    return .agentUnavailable
+                }
+            }.value
         }
 
         public func applySettings(_ raw: Data) async -> SettingsResult {
+            do {
+                return try await maintenanceQueue.withExclusive("sidecar") {
+                    await self.performApplySettings(raw)
+                }
+            } catch {
+                return .error(field: "settings", message: "Plugin settings update was cancelled.")
+            }
+        }
+
+        private func performApplySettings(_ raw: Data) async -> SettingsResult {
             let settings = (try? JSONDecoder().decode(JSONValue.self, from: raw)) ?? .object([:])
-            guard
-                let result = try? await transport?.request(SidecarRPC.applySettings, .object(["settings": settings])),
-                let settingsResult = try? result.decode(SettingsResult.self)
-            else { return .applied }
-            return settingsResult
+            let params: JSONValue = .object(["settings": settings])
+
+            for attempt in 0..<2 {
+                await waitForLifecycleTransitions()
+                guard !isShuttingDown else {
+                    return .error(field: "settings", message: "The Agent plugin helper is shutting down; settings could not be applied.")
+                }
+                guard let currentTransport = transport else {
+                    return .error(field: "settings", message: "The Agent plugin helper is unavailable; settings could not be applied.")
+                }
+                do {
+                    let result = try await currentTransport.request(SidecarRPC.applySettings, params)
+                    let settingsResult = (try? result.decode(SettingsResult.self)) ?? .applied
+                    if case .applied = settingsResult {
+                        updateSavedSettings(raw)
+                    }
+                    return settingsResult
+                } catch let TransportError.rpc(rpcError) where rpcError.code == RPCError.methodNotFound(SidecarRPC.applySettings).code {
+                    updateSavedSettings(raw)
+                    return .applied
+                } catch TransportError.peerClosed where attempt == 0 {
+                    await waitForLifecycleTransitions()
+                    if transport != nil, transport !== currentTransport {
+                        continue
+                    }
+                    return .error(field: "settings", message: "The Agent plugin helper restarted unexpectedly; retry saving settings.")
+                } catch {
+                    return .error(field: "settings", message: "Could not apply plugin settings: \(error.localizedDescription)")
+                }
+            }
+            return .error(field: "settings", message: "The Agent plugin helper is unavailable; settings could not be applied.")
         }
 
         public func shutdown() async {
-            _ = try? await transport?.request(SidecarRPC.shutdown, nil, timeout: .seconds(3))
-            await supervisor.stop()
+            isShuttingDown = true
+            recoveryTask?.cancel()
+            if let recovery = recoveryTask {
+                await recovery.value
+            }
+            let retiring = Array(retiringTransports.values)
+            for task in retiring {
+                await task.value
+            }
+            if inFlightStatusCount == 0 {
+                _ = try? await transport?.request(SidecarRPC.shutdown, nil, timeout: .seconds(3))
+            }
+            await transport?.close()
+            _ = await supervisor.stop()
             transport = nil
         }
 

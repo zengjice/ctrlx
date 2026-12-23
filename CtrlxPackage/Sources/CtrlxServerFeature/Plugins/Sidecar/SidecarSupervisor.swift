@@ -1,5 +1,8 @@
-import Foundation
 import CtrlxPluginProtocol
+#if canImport(Darwin)
+    import Darwin
+#endif
+import Foundation
 import Logging
 
 public actor SidecarSupervisor {
@@ -135,12 +138,19 @@ public actor SidecarSupervisor {
         try? stdin.fileHandleForReading.close()
         try? stdout.fileHandleForWriting.close()
         try? stderr.fileHandleForWriting.close()
+        #if canImport(Darwin)
+            _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        #endif
 
         let transport = SidecarTransport(writeHandle: stdin.fileHandleForWriting, delegate: delegate)
         let stdoutBytes = AsyncStream<Data> { continuation in
             stdout.fileHandleForReading.readabilityHandler = { h in
                 let d = h.availableData
-                if d.isEmpty { continuation.finish() } else { continuation.yield(d) }
+                if d.isEmpty {
+                    continuation.finish()
+                } else {
+                    continuation.yield(d)
+                }
             }
             continuation.onTermination = { _ in stdout.fileHandleForReading.readabilityHandler = nil }
         }
@@ -158,7 +168,9 @@ public actor SidecarSupervisor {
         process = nil
 
         // An expected exit (explicit stop() or already disabled) is not a crash.
-        if _state == .stopped || _state == .disabled { return }
+        if _state == .stopped || _state == .disabled {
+            return
+        }
 
         _state = .crashed
         let now = Date()
@@ -191,18 +203,22 @@ public actor SidecarSupervisor {
     }
 
     /// Graceful shutdown: SIGTERM, then SIGKILL after 5 s. Resume via terminationHandler.
-    public func stop() async {
+    /// Returns `true` when an active child process was terminated, `false` when no child was running.
+    @discardableResult
+    public func stop() async -> Bool {
         stopping = true
         defer { stopping = false }
         backoffTask?.cancel()
         _state = .stopped
-        guard let proc = process else { return }
+        guard let proc = process else { return false }
         proc.terminate() // SIGTERM
 
         // SIGKILL safety net after 5 s.
         let killer = Task {
             try? await Task.sleep(for: .seconds(5))
-            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
         }
 
         // Wait for termination using a bounded poll (50 ms intervals).
@@ -223,6 +239,7 @@ public actor SidecarSupervisor {
         // early-return (for _state == .stopped) doesn't leave it open.
         await transport?.close()
         transport = nil
+        return true
     }
 
     /// Re-enable after auto-disable: clear crash history and re-spawn.

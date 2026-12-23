@@ -9,27 +9,207 @@
         @Environment(\.openSettings) private var openSettings
 
         var body: some View {
-            if let installations = coordinator.agentPluginInstallations, let location = installations.updates.first {
-                HStack {
-                    Label("A newer CtrlX plugin is available for \(displayName(location.pluginID)).", symbol: .infoCircle)
-                    Spacer()
-                    Button("Review in Settings…") {
-                        coordinator.agentSettingsSelection = location.pluginID
+            if let installations = coordinator.agentPluginInstallations {
+                AgentPluginUpdateBannerContent(
+                    installations: installations,
+                    displayName: { id in
+                        coordinator.agentPluginList().first { $0.id == id }?.name ?? id
+                    },
+                    openPluginSettings: { pluginID in
+                        coordinator.agentSettingsSelection = pluginID
                         settings.selectedSettingsTab = .agents
                         openSettings()
-                        installations.dismiss(location)
                     }
-                    Button("Dismiss") { installations.dismiss(location) }
+                )
+            }
+        }
+    }
+
+    struct AgentPluginUpdateBannerContent: View {
+        let installations: AgentPluginInstallations
+        let displayName: (String) -> String
+        let openPluginSettings: (String) -> Void
+
+        private var pendingUpdates: [AgentPluginLocation] {
+            installations.updates
+        }
+
+        private var activeUpdates: [AgentPluginActiveUpdate] {
+            installations.activeUpdates
+        }
+
+        private var failedOutcomes: [(location: AgentPluginLocation, message: String)] {
+            installations.bannerOutcomeItems.compactMap { item in
+                guard case let .failed(_, message) = item.outcome else { return nil }
+                return (item.location, message)
+            }
+        }
+
+        private var succeededOutcomes: [(location: AgentPluginLocation, installedVersion: String?)] {
+            installations.bannerOutcomeItems.compactMap { item in
+                guard case let .succeeded(version) = item.outcome else { return nil }
+                return (item.location, version)
+            }
+        }
+
+        private var hasVisibleRows: Bool {
+            !pendingUpdates.isEmpty || !activeUpdates.isEmpty || !failedOutcomes.isEmpty || !succeededOutcomes.isEmpty
+        }
+
+        var body: some View {
+            if hasVisibleRows {
+                VStack(spacing: 0) {
+                    if let location = pendingUpdates.first {
+                        pendingUpdateRow(location, remainingCount: pendingUpdates.count - 1)
+                    }
+                    if !activeUpdates.isEmpty {
+                        if !pendingUpdates.isEmpty {
+                            Divider()
+                        }
+                        activeUpdatesRow
+                    }
+                    ForEach(Array(failedOutcomes.enumerated()), id: \.element.location) { index, item in
+                        if index > 0 || !pendingUpdates.isEmpty || !activeUpdates.isEmpty {
+                            Divider()
+                        }
+                        failedOutcomeRow(location: item.location, message: item.message)
+                    }
+                    if !succeededOutcomes.isEmpty {
+                        if !pendingUpdates.isEmpty || !activeUpdates.isEmpty || !failedOutcomes.isEmpty {
+                            Divider()
+                        }
+                        succeededOutcomeRow
+                    }
                 }
                 .font(.callout)
-                .padding(10)
                 .background(.bar)
                 .accessibilityIdentifier("agentPluginUpdateBanner")
             }
         }
 
-        private func displayName(_ id: String) -> String {
-            coordinator.agentPluginList().first { $0.id == id }?.name ?? id
+        private func pendingUpdateRow(_ location: AgentPluginLocation, remainingCount: Int) -> some View {
+            let state = installations.installation(for: location)
+            let canUpdate = state.bundledVersion != nil && state.status != .agentUnavailable
+            let isChecking = installations.isBusy(location)
+            return HStack(spacing: 8) {
+                Label("A newer CtrlX plugin is available for \(targetLabel(location)).", symbol: .infoCircle)
+                if remainingCount > 0 {
+                    Text("+\(remainingCount) more")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if isChecking {
+                    ProgressView().controlSize(.small)
+                    Text("Checking…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if canUpdate {
+                    Button("Update") {
+                        installations.startUpdate(location, fromBanner: true)
+                    }
+                    .disabled(isChecking)
+                    .accessibilityIdentifier("agentPluginUpdateBannerUpdate")
+                    Button("Settings…") {
+                        openPluginSettings(location.pluginID)
+                    }
+                } else {
+                    Button("Review in Settings…") {
+                        openPluginSettings(location.pluginID)
+                        installations.dismiss(location)
+                    }
+                }
+                Button("Dismiss") {
+                    installations.dismiss(location)
+                }
+                .accessibilityIdentifier("agentPluginUpdateBannerDismiss")
+            }
+            .padding(10)
+        }
+
+        private var activeUpdatesRow: some View {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                if activeUpdates.count == 1, let active = activeUpdates.first {
+                    Text("Updating CtrlX plugin for \(targetLabel(active.location))…")
+                    if let phase = active.phase, !phase.isEmpty, phase != "Updating CtrlX plugin…" {
+                        Text(phase)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    let names = activeUpdates.map { targetLabel($0.location) }.joined(separator: ", ")
+                    Text("Updating \(activeUpdates.count) CtrlX plugins in background: \(names)…")
+                }
+                Spacer()
+                if let first = activeUpdates.first {
+                    Button("Settings…") {
+                        openPluginSettings(first.location.pluginID)
+                    }
+                }
+            }
+            .padding(10)
+            .accessibilityIdentifier("agentPluginUpdateBannerProgress")
+        }
+
+        private func failedOutcomeRow(location: AgentPluginLocation, message: String) -> some View {
+            let state = installations.installation(for: location)
+            let canRetry = !installations.isBusy(location) && state.bundledVersion != nil && state.status != .agentUnavailable
+            return HStack(spacing: 8) {
+                Label("CtrlX plugin update failed for \(targetLabel(location)): \(message)", symbol: .exclamationmarkTriangle)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                Spacer()
+                if canRetry {
+                    Button("Retry") {
+                        installations.startUpdate(location, fromBanner: true)
+                    }
+                    .accessibilityIdentifier("agentPluginUpdateBannerRetry-\(location.pluginID)-\(location.configRoot ?? "default")")
+                }
+                Button("Review in Settings…") {
+                    openPluginSettings(location.pluginID)
+                    installations.dismissBannerOutcome(location)
+                }
+                Button("Dismiss") {
+                    installations.dismissBannerOutcome(location)
+                }
+            }
+            .padding(10)
+            .accessibilityIdentifier("agentPluginUpdateBannerFailure-\(location.pluginID)-\(location.configRoot ?? "default")")
+        }
+
+        private var succeededOutcomeRow: some View {
+            HStack(spacing: 8) {
+                if succeededOutcomes.count == 1, let item = succeededOutcomes.first {
+                    let label = targetLabel(item.location)
+                    if item.location.pluginID == "codex" {
+                        Label("Updated CtrlX plugin for \(label). New sessions trust hooks automatically; run /hooks in existing sessions if prompted.", symbol: .checkmarkCircle)
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("Updated CtrlX plugin for \(label). Restart running sessions to load the updated plugin.", symbol: .checkmarkCircle)
+                            .foregroundStyle(.green)
+                    }
+                } else {
+                    let names = succeededOutcomes.map { targetLabel($0.location) }.joined(separator: ", ")
+                    Label("Updated \(succeededOutcomes.count) CtrlX plugins (\(names)). Restart running sessions to load updated plugins.", symbol: .checkmarkCircle)
+                        .foregroundStyle(.green)
+                }
+                Spacer()
+                Button("Dismiss") {
+                    installations.dismissSucceededBannerOutcomes()
+                }
+                .accessibilityIdentifier("agentPluginUpdateBannerDismissSuccess")
+            }
+            .padding(10)
+            .accessibilityIdentifier("agentPluginUpdateBannerSuccess")
+        }
+
+        private func targetLabel(_ location: AgentPluginLocation) -> String {
+            let name = displayName(location.pluginID)
+            guard !location.isDefaultLocation, let root = location.configRoot else { return name }
+            let shortened = (root as NSString).abbreviatingWithTildeInPath
+            return "\(name) (\(shortened))"
         }
     }
 
@@ -41,23 +221,29 @@
         let onRemove: (() -> Void)?
 
         private var state: AgentPluginInstallation {
-            installations.installations[location] ?? .init()
+            installations.installation(for: location)
         }
 
         var body: some View {
+            let isBusy = installations.isBusy(location)
             VStack(alignment: .leading, spacing: 6) {
                 Text(location.configRoot ?? folderPath).textSelection(.enabled)
                 HStack {
                     statusLabel
                     Spacer()
-                    if state.isBusy {
+                    if isBusy {
                         ProgressView().controlSize(.small)
+                        if let phase = state.phase, !phase.isEmpty {
+                            Text(phase)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    Button("Check") { Task { await installations.refresh(location) } }
-                    Button(installLabel) { Task { await installations.reinstall(location) } }
+                    Button("Check") { installations.startRefresh(location) }
+                    Button(installLabel) { installations.startUpdate(location) }
                         .disabled(state.bundledVersion == nil || state.status == .agentUnavailable)
                     if case .installed = state.status {
-                        Button("Uninstall") { Task { await installations.uninstall(location) } }
+                        Button("Uninstall") { installations.startUninstall(location) }
                     }
                     if let onRemove {
                         Button("Remove Folder") {
@@ -67,7 +253,7 @@
                     }
                 }
                 .controlSize(.small)
-                .disabled(state.isBusy)
+                .disabled(isBusy)
                 if let version = state.bundledVersion {
                     Text("Bundled with this CtrlX: v\(version)\(state.updateAvailable ? " — update available" : "")")
                         .font(.caption).foregroundStyle(state.updateAvailable ? .orange : .secondary)

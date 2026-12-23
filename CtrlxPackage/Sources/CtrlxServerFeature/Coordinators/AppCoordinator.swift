@@ -404,6 +404,7 @@
         let ctrlXAppUpdateReminders = AgentUpdateReminderStore(channel: .app)
         private(set) var agentPluginInstallations: AgentPluginInstallations?
         private(set) var agentCLIInstallations: AgentCLIInstallations?
+        @ObservationIgnored let agentMaintenanceCoordinator = AgentMaintenanceCoordinator()
         var pendingAgentCLILaunch: String?
         @ObservationIgnored private var agentPluginCheckTask: Task<Void, Never>?
 
@@ -804,7 +805,10 @@
             await shutdownStage("workspace-recovery") { await workspaceRecovery?.stop() }
             await shutdownStage("host-dashboard") { await hostDashboard.stop() }
             agentPluginCheckTask?.cancel()
+            agentPluginInstallations?.beginStopping()
+            agentCLIInstallations?.beginStopping()
             await shutdownStage("agent-cli-installations") { await agentCLIInstallations?.stop() }
+            await shutdownStage("agent-plugin-installations") { await agentPluginInstallations?.stop() }
             agentPluginCheckTask = nil
             await shutdownStage("api-socket") { await apiSocketServer.stop() }
             // Simulator commands must not consume the quit deadline before independent cleanup runs.
@@ -1913,17 +1917,32 @@
             // while the core is validating/synchronizing its native configuration.
             pendingPluginSettings[id] = previous ?? Data()
             defer { pendingPluginSettings.removeValue(forKey: id) }
-            if let core = pluginRegistry?.core(id), case let .error(_, message) = await core.applySettings(data) {
-                do {
-                    if let previous {
-                        try previous.write(to: url, options: .atomic)
-                    } else {
-                        try FileManager.default.removeItem(at: url)
+            if let core = pluginRegistry?.core(id) {
+                let result: SettingsResult
+                if let maintenance = core as? any AgentPluginMaintenance, maintenance.serializesConfigRoots {
+                    do {
+                        result = try await agentMaintenanceCoordinator.withExclusive("plugin-serial:\(id)") {
+                            try Task.checkCancellation()
+                            return await core.applySettings(data)
+                        }
+                    } catch {
+                        result = .error(field: "settings", message: "Plugin settings update was cancelled.")
                     }
-                } catch {
-                    return "\(message) The previous plugin settings could not be restored: \(error.localizedDescription)"
+                } else {
+                    result = await core.applySettings(data)
                 }
-                return message
+                if case let .error(_, message) = result {
+                    do {
+                        if let previous {
+                            try previous.write(to: url, options: .atomic)
+                        } else {
+                            try FileManager.default.removeItem(at: url)
+                        }
+                    } catch {
+                        return "\(message) The previous plugin settings could not be restored: \(error.localizedDescription)"
+                    }
+                    return message
+                }
             }
             pendingPluginSettings.removeValue(forKey: id)
             pluginSettingsRevision += 1
@@ -2048,6 +2067,16 @@
                 return e2eInstallStatus[e2eInstallKey(id, configRoot)] ?? .notInstalled
             }
             guard let core = await enabledCore(id) else { return .agentUnavailable }
+            if let maintenance = core as? any AgentPluginMaintenance, maintenance.serializesConfigRoots {
+                do {
+                    return try await agentMaintenanceCoordinator.withExclusive("plugin-serial:\(id)") {
+                        try Task.checkCancellation()
+                        return await core.installStatus(configRoot: configRoot)
+                    }
+                } catch {
+                    return .agentUnavailable
+                }
+            }
             return await core.installStatus(configRoot: configRoot)
         }
 
@@ -2055,6 +2084,7 @@
             guard !isE2ETest, agentCLIInstallations == nil else { return }
             let installations = AgentCLIInstallations(
                 reminders: agentCLIUpdateReminders,
+                coordinator: agentMaintenanceCoordinator,
                 command: { [weak self] agent in
                     let data = self?.pluginSettingsData(id: agent.id) ?? Data()
                     return AgentCLICommandSettings.command(in: data, agent: agent)
@@ -2070,7 +2100,10 @@
 
         private func startAgentPluginVersionCheck() {
             guard !isE2ETest, agentPluginInstallations == nil, let registry = pluginRegistry else { return }
-            let installations = AgentPluginInstallations(reminders: agentPluginUpdateReminders) { [weak self] id in
+            let installations = AgentPluginInstallations(
+                reminders: agentPluginUpdateReminders,
+                coordinator: agentMaintenanceCoordinator
+            ) { [weak self] id in
                 await self?.enabledCore(id) as? any AgentPluginMaintenance
             }
             agentPluginInstallations = installations
@@ -2094,7 +2127,16 @@
             }
             guard let core = await enabledCore(id) else { return "Plugin not available" }
             do {
-                _ = try await core.install(configRoot: configRoot)
+                if let maintenance = core as? any AgentPluginMaintenance, maintenance.serializesConfigRoots {
+                    try await agentMaintenanceCoordinator.withAgentShared(id) { [agentMaintenanceCoordinator] in
+                        try await agentMaintenanceCoordinator.withExclusive("plugin-serial:\(id)") {
+                            try Task.checkCancellation()
+                            _ = try await core.install(configRoot: configRoot)
+                        }
+                    }
+                } else {
+                    _ = try await core.install(configRoot: configRoot)
+                }
                 return nil
             } catch {
                 return String(describing: error)
@@ -2110,7 +2152,16 @@
             }
             guard let core = await enabledCore(id) else { return "Plugin not available" }
             do {
-                try await core.uninstall(configRoot: configRoot)
+                if let maintenance = core as? any AgentPluginMaintenance, maintenance.serializesConfigRoots {
+                    try await agentMaintenanceCoordinator.withAgentShared(id) { [agentMaintenanceCoordinator] in
+                        try await agentMaintenanceCoordinator.withExclusive("plugin-serial:\(id)") {
+                            try Task.checkCancellation()
+                            try await core.uninstall(configRoot: configRoot)
+                        }
+                    }
+                } else {
+                    try await core.uninstall(configRoot: configRoot)
+                }
                 return nil
             } catch {
                 return String(describing: error)

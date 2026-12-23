@@ -17,7 +17,10 @@ enum AgentPluginCLIService {
             return .invalidParams(id: request.id, "Expected a bundled Agent plugin_id and optional absolute config_root.")
         }
         let location = AgentPluginLocation(pluginID: id, configRoot: p["config_root"]?.stringValue)
-        guard installations.installations[location]?.isBusy != true else {
+        guard !installations.isStopping else {
+            return .init(id: request.id, error: .init(code: "shutting_down", message: "CtrlX is shutting down. Retry after restarting CtrlX."))
+        }
+        guard !installations.isBusy(location) else {
             return .init(id: request.id, error: .init(code: "busy", message: "This Agent plugin configuration is being checked or changed. Retry when it finishes."))
         }
         switch request.method {
@@ -25,6 +28,9 @@ enum AgentPluginCLIService {
         case "agentPlugin.reinstall": await installations.reinstall(location)
         case "agentPlugin.uninstall": await installations.uninstall(location)
         default: await installations.refresh(location)
+        }
+        if installations.isStopping || Task.isCancelled {
+            return .init(id: request.id, error: .init(code: "shutting_down", message: "Operation cancelled because CtrlX is shutting down."))
         }
         guard let state = installations.installations[location] else { return .internalError(id: request.id, "Agent plugin status is unavailable.") }
         if request.method != "agentPlugin.status" {

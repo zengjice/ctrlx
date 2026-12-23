@@ -1,7 +1,8 @@
 #if os(macOS)
     import CtrlxNetworking
-    import Foundation
     import CtrlxPluginProtocol
+    import Darwin
+    import Foundation
     import Testing
     @testable import CtrlxServerFeature
 
@@ -103,6 +104,8 @@
         }
 
         init() {
+            _ = fcntl(appToPeer.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            _ = fcntl(peerToApp.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
             self.peerDelegate = PeerDelegate()
             // Peer writes to peerToApp pipe (app reads from it).
             self.peerTransport = SidecarTransport(
@@ -188,7 +191,11 @@
             AsyncStream { continuation in
                 handle.readabilityHandler = { h in
                     let d = h.availableData
-                    if d.isEmpty { continuation.finish() } else { continuation.yield(d) }
+                    if d.isEmpty {
+                        continuation.finish()
+                    } else {
+                        continuation.yield(d)
+                    }
                 }
                 continuation.onTermination = { _ in handle.readabilityHandler = nil }
             }
@@ -208,7 +215,9 @@
 
         func handleInboundRequest(_ method: String, _ params: JSONValue?) async -> Result<JSONValue, RPCError> {
             let h = lock.withLock { _handler }
-            if let h { return await h(method, params) }
+            if let h {
+                return await h(method, params)
+            }
             return .success(.object([:]))
         }
     }
@@ -260,6 +269,122 @@
             #expect(contexts.allSatisfy { $0?.workspaceIdentity == context.workspaceIdentity })
             #expect(await host.sentText.first?.text == "feedback")
             #expect(await host.sentKeys.first?.keys == [.enter])
+            await core.shutdown()
+        }
+
+        @Test("Cancelling deliverResponse caller retains approval context so late keys cannot approve a newer request")
+        func cancelledCallerKeepsApprovalContextForLateKeysAndText() async throws {
+            let mock = MockSidecarProcess()
+            let (started, signalStarted) = AsyncStream<Void>.makeStream()
+            let (resume, signalResume) = AsyncStream<Void>.makeStream()
+            defer {
+                signalStarted.finish()
+                signalResume.finish()
+            }
+            await mock.onRequest { method, _ in
+                guard method == SidecarRPC.deliverResponse else { return .success(.object([:])) }
+                signalStarted.yield()
+                for await _ in resume {
+                    break
+                }
+                do {
+                    try await mock.pushNotification(HostRPC.sendKeys, .object(["sessionID": .string("%7"), "keys": JSONValue(encoding: [PluginTmuxKey.enter])]))
+                    try await mock.pushNotification(HostRPC.sendText, .object(["sessionID": .string("%7"), "text": .string("y")]))
+                } catch { Issue.record("Sidecar notification failed: \(error)") }
+                return .success(.object([:]))
+            }
+            let core = try await mock.makeCore(manifestID: "echo")
+            let host = MockPluginHost()
+            try await core.initialize(mock.env, host: host)
+
+            let workspace = WorkspacePaneIdentity(serverID: "100:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let paneA = PaneState(
+                paneId: "%7",
+                agentSession: .init(
+                    paneId: "%7",
+                    pluginID: "echo",
+                    state: .awaitingPermission(.init(title: "Run A", description: "cmd A"), requestID: "req-A"),
+                    processRuntimeID: "rt-1"
+                ),
+                workspaceIdentity: workspace
+            )
+            let paneB = PaneState(
+                paneId: "%7",
+                agentSession: .init(
+                    paneId: "%7",
+                    pluginID: "echo",
+                    state: .awaitingPermission(.init(title: "Run B", description: "cmd B"), requestID: "req-B"),
+                    processRuntimeID: "rt-1"
+                ),
+                workspaceIdentity: workspace
+            )
+            let contextA = try PluginResponseContext(pluginID: "echo", pane: paneA, requestID: "req-A")
+
+            let pending = Task {
+                await PluginResponseContext.$current.withValue(contextA) {
+                    await core.deliverResponse(sessionID: "%7", requestID: "req-A", .permission(decision: .allow, appliedSuggestionID: nil))
+                }
+            }
+            for await _ in started {
+                break
+            }
+
+            // Simulate Viewer disconnect cancelling the awaiting UI task while sidecar still owns req-A.
+            pending.cancel()
+            try await Task.sleep(for: .milliseconds(30))
+
+            // Same pane must remain locked out until the ordered stream finishes req-A.
+            await core.deliverResponse(sessionID: "%7", requestID: "req-B", .permission(decision: .deny, appliedSuggestionID: nil))
+
+            signalResume.finish()
+            await pending.value
+
+            let capturedContexts = await host.responseContexts
+            #expect(capturedContexts.count == 2)
+            for captured in capturedContexts {
+                let context = try #require(captured)
+                #expect(context.requestID == "req-A")
+                #expect(throws: Error.self) {
+                    _ = try context.validate(pluginID: "echo", paneID: "%7", pane: paneB)
+                }
+            }
+            await core.shutdown()
+        }
+
+        @Test("Maintenance install RPC cancels promptly on task cancellation")
+        func installCancelsPromptlyOnTaskCancellation() async throws {
+            let mock = MockSidecarProcess()
+            let (started, signalStarted) = AsyncStream<Void>.makeStream()
+            let (resume, signalResume) = AsyncStream<Void>.makeStream()
+            defer {
+                signalStarted.finish()
+                signalResume.finish()
+            }
+            await mock.onRequest { method, _ in
+                guard method == SidecarRPC.install else { return .success(.object([:])) }
+                signalStarted.yield()
+                for await _ in resume {
+                    break
+                }
+                return .success(.object(["status": .string("alreadyInstalled")]))
+            }
+            let core = try await mock.makeCore(manifestID: "echo")
+            let host = MockPluginHost()
+            try await core.initialize(mock.env, host: host)
+
+            let installTask = Task {
+                try await core.install(configRoot: "/tmp/cfg")
+            }
+            for await _ in started {
+                break
+            }
+            let startTime = ContinuousClock.now
+            installTask.cancel()
+            do {
+                _ = try await installTask.value
+                Issue.record("Expected install RPC to cancel")
+            } catch is CancellationError { }
+            #expect(startTime.duration(to: .now) < .seconds(5))
             await core.shutdown()
         }
 
@@ -332,15 +457,17 @@
 
         @Test("handleIngress decodes a hand-built PluginEvent JSON only when appActions is present")
         func translateEventRawJSONRequiresAppActions() async throws {
-            // A non-Swift sidecar (e.g. the opencode Python sidecar) hand-builds
-            // the PluginEvent JSON rather than encoding a Swift struct. PluginEvent
-            // .appActions is NON-optional, so the host's synthesized decode requires
-            // the key — omitting it makes the whole event silently drop (the bug
-            // that left opencode panes showing a terminal icon while working).
+            /// A non-Swift sidecar (e.g. the opencode Python sidecar) hand-builds
+            /// the PluginEvent JSON rather than encoding a Swift struct. PluginEvent
+            /// .appActions is NON-optional, so the host's synthesized decode requires
+            /// the key — omitting it makes the whole event silently drop (the bug
+            /// that left opencode panes showing a terminal icon while working).
             func handle(_ rawJSON: String) async throws -> PluginEvent? {
                 let mock = MockSidecarProcess()
                 await mock.onRequest { method, _ in
-                    if method == SidecarRPC.initialize { return .success(.object([:])) }
+                    if method == SidecarRPC.initialize {
+                        return .success(.object([:]))
+                    }
                     let value = (try? JSONDecoder().decode(JSONValue.self, from: Data(rawJSON.utf8))) ?? .null
                     return .success(value)
                 }
@@ -373,7 +500,9 @@
             let rawJSON =
                 #"{"pluginID":"opencode","sessionID":"%4","state":null,"notification":null,"appActions":[{"sessionEnded":{"sessionID":"%4","closePaneEligible":false}}],"tmuxPane":"%4","projectPath":null}"#
             await mock.onRequest { method, _ in
-                if method == SidecarRPC.initialize { return .success(.object([:])) }
+                if method == SidecarRPC.initialize {
+                    return .success(.object([:]))
+                }
                 let value = (try? JSONDecoder().decode(JSONValue.self, from: Data(rawJSON.utf8))) ?? .null
                 return .success(value)
             }
@@ -407,6 +536,32 @@
             try await core.initialize(mock.env, host: host)
             let answer = try await mock.request(HostRPC.agentPanes, nil)
             #expect(answer == .array([.string("%7"), .string("%8")]))
+        }
+
+        @Test("applySettings preserves method_not_found compatibility and surfaces unavailable sidecar failures")
+        func applySettingsMethodNotFoundAndUnavailableBehavior() async throws {
+            let mock = MockSidecarProcess()
+            await mock.onRequest { method, _ in
+                if method == SidecarRPC.applySettings {
+                    return .failure(.methodNotFound(method))
+                }
+                return .success(.object([:]))
+            }
+            let core = try await mock.makeCore(manifestID: "legacy")
+            try await core.initialize(mock.env, host: MockPluginHost())
+
+            let compat = await core.applySettings(Data(#"{"command_path":"/custom/legacy"}"#.utf8))
+            guard case .applied = compat else {
+                Issue.record("Expected method_not_found to preserve .applied compatibility, got \(compat)")
+                return
+            }
+
+            await core.shutdown()
+            let unavailable = await core.applySettings(Data(#"{"command_path":"/custom/after-shutdown"}"#.utf8))
+            guard case .error = unavailable else {
+                Issue.record("Expected applySettings after shutdown to fail instead of claiming .applied")
+                return
+            }
         }
     }
 #endif

@@ -30,28 +30,203 @@
         @Environment(AppCoordinator.self) private var coordinator
         @Environment(AppSettings.self) private var settings
         @Environment(\.openSettings) private var openSettings
+        @Environment(\.openWindow) private var openWindow
 
         var body: some View {
-            if let installations = coordinator.agentCLIInstallations, let update = installations.updates.first {
-                HStack {
-                    Label(
-                        "A newer \(update.agent.name) CLI is available: v\(update.latestVersion) (installed v\(update.installedVersion)).",
-                        symbol: .infoCircle
-                    )
-                    Spacer()
-                    Button("Review in Settings…") {
-                        coordinator.agentSettingsSelection = update.agent.id
+            if let installations = coordinator.agentCLIInstallations {
+                AgentCLIUpdateBannerContent(
+                    installations: installations,
+                    openAgentSettings: { agentID in
+                        coordinator.agentSettingsSelection = agentID
                         settings.selectedSettingsTab = .agents
                         openSettings()
-                        installations.dismiss(update)
+                    },
+                    openSetupDetails: {
+                        installations.dismissStartupPrompt()
+                        openWindow(id: "agent-cli-setup")
                     }
-                    Button("Dismiss") { installations.dismiss(update) }
+                )
+            }
+        }
+    }
+
+    struct AgentCLIUpdateBannerContent: View {
+        let installations: AgentCLIInstallations
+        let openAgentSettings: (String) -> Void
+        let openSetupDetails: () -> Void
+
+        private var pendingUpdates: [AgentCLIUpdate] {
+            installations.updates
+        }
+
+        private var activeUpdates: [AgentCLIActiveUpdate] {
+            installations.activeUpdates
+        }
+
+        private var failedOutcomes: [(agent: InstallableAgentCLI, message: String)] {
+            installations.bannerOutcomeItems.compactMap { item in
+                guard case let .failed(_, message) = item.outcome else { return nil }
+                return (item.agent, message)
+            }
+        }
+
+        private var succeededOutcomes: [(agent: InstallableAgentCLI, installedVersion: String)] {
+            installations.bannerOutcomeItems.compactMap { item in
+                guard case let .succeeded(version) = item.outcome else { return nil }
+                return (item.agent, version)
+            }
+        }
+
+        private var hasVisibleRows: Bool {
+            !pendingUpdates.isEmpty || !activeUpdates.isEmpty || !failedOutcomes.isEmpty || !succeededOutcomes.isEmpty
+        }
+
+        var body: some View {
+            if hasVisibleRows {
+                VStack(spacing: 0) {
+                    if let update = pendingUpdates.first {
+                        pendingUpdateRow(update, remainingCount: pendingUpdates.count - 1)
+                    }
+                    if !activeUpdates.isEmpty {
+                        if !pendingUpdates.isEmpty {
+                            Divider()
+                        }
+                        activeUpdatesRow
+                    }
+                    ForEach(Array(failedOutcomes.enumerated()), id: \.element.agent.id) { index, item in
+                        if index > 0 || !pendingUpdates.isEmpty || !activeUpdates.isEmpty {
+                            Divider()
+                        }
+                        failedOutcomeRow(agent: item.agent, message: item.message)
+                    }
+                    if !succeededOutcomes.isEmpty {
+                        if !pendingUpdates.isEmpty || !activeUpdates.isEmpty || !failedOutcomes.isEmpty {
+                            Divider()
+                        }
+                        succeededOutcomeRow
+                    }
                 }
                 .font(.callout)
-                .padding(10)
                 .background(.bar)
                 .accessibilityIdentifier("agentCLIUpdateBanner")
             }
+        }
+
+        private func pendingUpdateRow(_ update: AgentCLIUpdate, remainingCount: Int) -> some View {
+            let entry = installations.entries[update.agent] ?? .init()
+            let canUpdate = entry.managedInstallation != nil
+            let isChecking = installations.isBusy(update.agent)
+            return HStack(spacing: 8) {
+                Label(
+                    "A newer \(update.agent.cliDisplayName) is available: v\(update.latestVersion) (installed v\(update.installedVersion)).",
+                    symbol: .infoCircle
+                )
+                if remainingCount > 0 {
+                    Text("+\(remainingCount) more")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if isChecking {
+                    ProgressView().controlSize(.small)
+                    Text("Checking…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if canUpdate {
+                    Button("Update") {
+                        installations.startBannerUpdate(update)
+                    }
+                    .disabled(isChecking)
+                    .accessibilityIdentifier("agentCLIUpdateBannerUpdate")
+                    Button("Settings…") {
+                        openAgentSettings(update.agent.id)
+                    }
+                } else {
+                    Button("Review in Settings…") {
+                        openAgentSettings(update.agent.id)
+                        installations.dismiss(update)
+                    }
+                }
+                Button("Dismiss") {
+                    installations.dismiss(update)
+                }
+                .accessibilityIdentifier("agentCLIUpdateBannerDismiss")
+            }
+            .padding(10)
+        }
+
+        private var activeUpdatesRow: some View {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                if activeUpdates.count == 1, let active = activeUpdates.first {
+                    Text("Updating \(active.agent.cliDisplayName)…")
+                    if let phase = active.phase, !phase.isEmpty {
+                        Text(phase)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    let names = activeUpdates.map(\.agent.cliDisplayName).joined(separator: ", ")
+                    Text("Updating \(activeUpdates.count) CLIs in background: \(names)…")
+                }
+                Spacer()
+                Button("Details…") {
+                    openSetupDetails()
+                }
+                Button("Cancel") {
+                    installations.cancelUpdates()
+                }
+                .accessibilityIdentifier("agentCLIUpdateBannerCancel")
+            }
+            .padding(10)
+            .accessibilityIdentifier("agentCLIUpdateBannerProgress")
+        }
+
+        private func failedOutcomeRow(agent: InstallableAgentCLI, message: String) -> some View {
+            let canRetry = installations.entries[agent]?.managedInstallation != nil && !installations.isBusy(agent)
+            return HStack(spacing: 8) {
+                Label("\(agent.cliDisplayName) update failed: \(message)", symbol: .exclamationmarkTriangle)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                Spacer()
+                if canRetry {
+                    Button("Retry") {
+                        installations.retryBannerUpdate(agent)
+                    }
+                    .accessibilityIdentifier("agentCLIUpdateBannerRetry-\(agent.id)")
+                }
+                Button("Review in Settings…") {
+                    openAgentSettings(agent.id)
+                    installations.dismissBannerOutcome(agent)
+                }
+                Button("Dismiss") {
+                    installations.dismissBannerOutcome(agent)
+                }
+            }
+            .padding(10)
+            .accessibilityIdentifier("agentCLIUpdateBannerFailure-\(agent.id)")
+        }
+
+        private var succeededOutcomeRow: some View {
+            HStack(spacing: 8) {
+                if succeededOutcomes.count == 1, let item = succeededOutcomes.first {
+                    let suffix = item.installedVersion.isEmpty ? "" : " to v\(item.installedVersion)"
+                    Label("Updated \(item.agent.cliDisplayName)\(suffix).", symbol: .checkmarkCircle)
+                        .foregroundStyle(.green)
+                } else {
+                    let names = succeededOutcomes.map(\.agent.cliDisplayName).joined(separator: ", ")
+                    Label("Updated \(succeededOutcomes.count) CLIs: \(names).", symbol: .checkmarkCircle)
+                        .foregroundStyle(.green)
+                }
+                Spacer()
+                Button("Dismiss") {
+                    installations.dismissSucceededBannerOutcomes()
+                }
+                .accessibilityIdentifier("agentCLIUpdateBannerDismissSuccess")
+            }
+            .padding(10)
+            .accessibilityIdentifier("agentCLIUpdateBannerSuccess")
         }
     }
 
@@ -62,24 +237,30 @@
         var body: some View {
             if let installations = coordinator.agentCLIInstallations {
                 let entry = installations.entries[agent] ?? .init()
+                let isAgentBusy = installations.isBusy(agent)
                 Group {
                     LabeledContent("Installed", value: installedVersion(entry))
                     LabeledContent("Latest", value: entry.latestVersion ?? "Not checked")
 
                     HStack(spacing: 8) {
                         Button("Check Now") { installations.refresh(agent) }
-                            .disabled(installations.isBusy)
+                            .disabled(isAgentBusy)
                             .accessibilityIdentifier("agentCLICheckUpdate-\(agent.id)")
 
-                        if installations.isBusy {
+                        if isAgentBusy {
                             ProgressView().controlSize(.small)
+                            if let phase = entry.phase, !phase.isEmpty {
+                                Text(phase)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
 
                         Spacer()
 
                         if entry.updateAvailable {
                             Button("Update") { installations.maintain(agent, action: .update) }
-                                .disabled(installations.isBusy || entry.managedInstallation == nil)
+                                .disabled(isAgentBusy || entry.managedInstallation == nil)
                                 .accessibilityIdentifier("agentCLIUpdate-\(agent.id)")
                         } else if entry.latestVersion != nil, entry.installedVersion != nil {
                             Label("Up to date", symbol: .checkmarkCircle)
@@ -178,7 +359,7 @@
                             installations.install(selected)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(installations.isBusy || selected.isDisjoint(with: installations.missing))
+                        .disabled(selected.filter { installations.missing.contains($0) && !installations.isBusy($0) }.isEmpty)
                         .accessibilityIdentifier("agentCLIInstallSelected")
                     }
                 }
@@ -195,6 +376,7 @@
 
         private func agentRow(_ agent: InstallableAgentCLI) -> some View {
             let entry = installations.entries[agent] ?? .init()
+            let isAgentBusy = installations.isBusy(agent)
             return VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     if entry.availability == .missing {
@@ -208,7 +390,7 @@
                                 }
                             }
                         ))
-                        .disabled(installations.isBusy)
+                        .disabled(isAgentBusy)
                     } else {
                         Text(agent.name).font(.headline)
                     }
@@ -220,7 +402,7 @@
                             Text(start, style: .timer).monospacedDigit().font(.caption)
                         }
                     } else {
-                        availability(entry.availability, agent: agent)
+                        availability(entry.availability, agent: agent, isAgentBusy: isAgentBusy)
                     }
                 }
                 if let installation = entry.managedInstallation {
@@ -242,7 +424,7 @@
                         .help("Verify official signatures and clear download quarantine for this installation.")
                         .accessibilityIdentifier("agentCLIRepair-\(agent.id)")
                     }
-                    .disabled(installations.isBusy)
+                    .disabled(isAgentBusy)
                 } else if case .available = entry.availability {
                     Text("Manage updates with this installation’s original installer.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -256,11 +438,11 @@
         }
 
         @ViewBuilder
-        private func availability(_ status: AgentCLIAvailability?, agent: InstallableAgentCLI) -> some View {
+        private func availability(_ status: AgentCLIAvailability?, agent: InstallableAgentCLI, isAgentBusy: Bool) -> some View {
             switch status {
             case let .available(path, version, _):
                 Label(version, symbol: .checkmarkCircle).foregroundStyle(.green).help(path)
-                Button("Open") { launch(agent) }.disabled(installations.isBusy || installations.entries[agent]?.error != nil)
+                Button("Open") { launch(agent) }.disabled(isAgentBusy || installations.entries[agent]?.error != nil)
             case .missing:
                 Text("Not installed").foregroundStyle(.secondary)
             case let .unavailable(message):

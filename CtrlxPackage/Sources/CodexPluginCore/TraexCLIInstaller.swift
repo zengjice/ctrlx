@@ -17,7 +17,8 @@ struct TraexCLIInstaller {
     }
 
     private func run(_ args: [String], configRoot: String?, timeout: TimeInterval = 30) async throws -> String {
-        let result = try await processRunner.run("/usr/bin/env", [command] + args, ["TRAE_HOME": root(configRoot).path], timeout)
+        try Task.checkCancellation()
+        let result = try await processRunner.runCancellable("/usr/bin/env", [command] + args, ["TRAE_HOME": root(configRoot).path], timeout)
         guard result.isSuccess else {
             throw ProcessRunnerError.executionFailed(exitCode: result.exitCode, stderr: result.stderrString)
         }
@@ -62,6 +63,7 @@ struct TraexCLIInstaller {
         let before = try await installedVersions(configRoot: configRoot)
         var changed = false
         for (name, target) in zip(names, targets) {
+            try Task.checkCancellation()
             let refreshSkills = reinstallSkills && name == "ctrlx" && before[name] == target
             if let current = before[name], !(reinstallSkills && name == "ctrlx" && current == target), !AgentPluginResourceClient.updateAvailable(installed: current, bundled: target) {
                 continue
@@ -74,6 +76,7 @@ struct TraexCLIInstaller {
             _ = try await run(["plugin", "install", "\(name)@ctrlx", "--yes"], configRoot: configRoot, timeout: 120)
             changed = true
         }
+        try Task.checkCancellation()
         let after = try await installedVersions(configRoot: configRoot)
         for (name, target) in zip(names, targets) {
             guard let current = after[name], !AgentPluginResourceClient.updateAvailable(installed: current, bundled: target) else {
@@ -86,8 +89,11 @@ struct TraexCLIInstaller {
     func uninstall(configRoot: String?) async throws {
         var failures: [String] = []
         for name in names.reversed() {
+            try Task.checkCancellation()
             do {
                 _ = try await run(["plugin", "uninstall", "\(name)@ctrlx"], configRoot: configRoot)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 failures.append("\(name): \(error.localizedDescription)")
             }

@@ -20,7 +20,8 @@ struct CodexCLIInstaller {
     }
 
     private func run(_ args: [String], configRoot: String?, timeout: TimeInterval = 120) async throws -> ProcessResult {
-        try await processRunner.run("/usr/bin/env", [command] + args, env(for: configRoot), timeout)
+        try Task.checkCancellation()
+        return try await processRunner.runCancellable("/usr/bin/env", [command] + args, env(for: configRoot), timeout)
     }
 
     func install(configRoot: String?) async throws -> InstallResult {
@@ -49,10 +50,12 @@ struct CodexCLIInstaller {
     }
 
     private func synchronize(configRoot: String?, reinstallSkills: Bool = false) async throws -> (PluginInstallStatus, Bool) {
+        try Task.checkCancellation()
         let targets = try await bundledVersions()
         // An already registered marketplace may reject add. Verify its actual
         // source before modifying either cached plugin.
         _ = try? await run(["plugin", "marketplace", "add", marketplaceSource.path], configRoot: configRoot, timeout: 60)
+        try Task.checkCancellation()
         try await verifyMarketplace(configRoot: configRoot)
 
         let before = try await installedComponents(configRoot: configRoot)
@@ -60,6 +63,7 @@ struct CodexCLIInstaller {
         // Update the former monolithic plugin first, removing its hooks before
         // installing the separate bridge. Retry repairs a partial installation.
         for (ref, target) in targets {
+            try Task.checkCancellation()
             let status = before[ref] ?? .notInstalled
             switch status {
             case let .installed(version):
@@ -76,6 +80,7 @@ struct CodexCLIInstaller {
             try await checked(["plugin", "add", ref], configRoot: configRoot)
             changed = true
         }
+        try Task.checkCancellation()
         let after = try await installedComponents(configRoot: configRoot)
         for (ref, target) in targets {
             guard
@@ -93,8 +98,11 @@ struct CodexCLIInstaller {
         // Codex remove is idempotent and needs only the qualified plugin ID.
         var failures: [String] = []
         for ref in [Self.hooksRef, Self.pluginRef] {
+            try Task.checkCancellation()
             do {
                 try await checked(["plugin", "remove", ref], configRoot: configRoot)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 failures.append("\(ref): \(error.localizedDescription)")
             }
