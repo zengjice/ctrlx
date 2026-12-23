@@ -357,4 +357,44 @@ struct OrbieChatClientTests {
         store.setText("", host: "host-a", conversation: botA)
         #expect(!OrbiterBotManager.localDraftBlocksRunNow(drafts: store, host: "host-a", conversationID: botA))
     }
+
+    @Test
+    func chatIdentitySplitsLeadingIconWithoutDuplication() {
+        let explicit = OrbieChatIdentity.splitTitle("📖 Vocabulary", explicitIcon: "📖")
+        #expect(explicit.icon == "📖" && explicit.displayTitle == "Vocabulary")
+
+        let inferred = OrbieChatIdentity.splitTitle("📖 Vocabulary", explicitIcon: nil)
+        #expect(inferred.icon == "📖" && inferred.displayTitle == "Vocabulary")
+
+        let separate = OrbieChatIdentity.splitTitle("Release Watcher", explicitIcon: "🛰")
+        #expect(separate.icon == "🛰" && separate.displayTitle == "Release Watcher")
+
+        let plain = OrbieChatIdentity.splitTitle("Plain Title", explicitIcon: nil)
+        #expect(plain.icon == nil && plain.displayTitle == "Plain Title")
+    }
+
+    @Test
+    func orbiterDirectoryEncodesAvailableEnginesBackwardCompatibly() throws {
+        let engines = [
+            OrbiterEngineOption(id: "codex", name: "Codex", providers: [.init(id: "openai", name: "OpenAI")], defaultProviderID: "openai"),
+        ]
+        let directory = OrbiterDirectory(
+            bots: [],
+            history: [],
+            vocabularyID: nil,
+            timeZoneID: "Asia/Shanghai",
+            engine: "codex",
+            providerID: "openai",
+            nextOffset: nil,
+            availableEngines: engines
+        )
+        let data = try JSONEncoder().encode(directory)
+        let decoded = try JSONDecoder().decode(OrbiterDirectory.self, from: data)
+        #expect(decoded.availableEngines == engines)
+
+        var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "availableEngines")
+        let legacy = try JSONDecoder().decode(OrbiterDirectory.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(legacy.availableEngines == nil)
+    }
 }

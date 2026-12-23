@@ -90,6 +90,13 @@ public protocol AgentModelProviding: PluginCore {
     nonisolated func isModelPicker(lines: [String], models: [AgentModelOption]) -> Bool
     func selectModel(_ selection: AgentModelSelection, models: [AgentModelOption], terminal: AgentModelTerminal) async throws -> AgentModelSelection
 
+    /// Whether this Agent supports applying a validated `AgentModelSelection`
+    /// via launch-time CLI flags without stripping required plugin arguments.
+    nonisolated var supportsLaunchModelSelection: Bool { get }
+
+    /// Returns a copy of `command` configured to launch with `selection`.
+    nonisolated func applyingLaunchModel(_ selection: AgentModelSelection, to command: LaunchCommand) throws -> LaunchCommand
+
     func readNativeModels(
         _ context: AgentSessionControlContext,
         forceRefresh: Bool
@@ -106,6 +113,14 @@ public protocol AgentModelProviding: PluginCore {
 public extension AgentModelProviding {
     nonisolated var modelDiscoveryCommand: String? {
         nil
+    }
+
+    nonisolated var supportsLaunchModelSelection: Bool {
+        false
+    }
+
+    nonisolated func applyingLaunchModel(_: AgentModelSelection, to _: LaunchCommand) throws -> LaunchCommand {
+        throw AgentModelError("This Agent does not support launch-time model selection.")
     }
 
     nonisolated func modelSwitchIssue(lines _: [String], models _: [AgentModelOption]) -> String? {
@@ -141,5 +156,51 @@ public struct AgentModelError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         message
+    }
+}
+
+/// Shared argument-stripping helper for additive launch-time model injection.
+public enum AgentLaunchModelArguments {
+    public static func stripping(
+        valueFlags: Set<String>,
+        configFlags: Set<String> = [],
+        configKeys: Set<String> = [],
+        from arguments: [String]
+    ) -> [String] {
+        var result: [String] = []
+        var index = 0
+        while index < arguments.count {
+            let value = arguments[index]
+            if value == "--" {
+                result.append(contentsOf: arguments[index...])
+                break
+            }
+            if valueFlags.contains(value) {
+                index += min(2, arguments.count - index)
+                continue
+            }
+            if valueFlags.contains(where: { value.hasPrefix($0 + "=") }) {
+                index += 1
+                continue
+            }
+            if !configFlags.isEmpty, !configKeys.isEmpty {
+                if configFlags.contains(value), index + 1 < arguments.count {
+                    let entry = arguments[index + 1]
+                    if configKeys.contains(where: { entry.hasPrefix($0 + "=") }) {
+                        index += 2
+                        continue
+                    }
+                }
+                if
+                    let flag = configFlags.first(where: { value.hasPrefix($0 + "=") }),
+                    configKeys.contains(where: { String(value.dropFirst(flag.count + 1)).hasPrefix($0 + "=") }) {
+                    index += 1
+                    continue
+                }
+            }
+            result.append(value)
+            index += 1
+        }
+        return result
     }
 }

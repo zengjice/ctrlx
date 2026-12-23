@@ -851,7 +851,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         }
     }
 
-    private static func tomlString(_ value: String) -> String {
+    nonisolated static func tomlString(_ value: String) -> String {
         var escaped = ""
         for scalar in value.unicodeScalars {
             switch scalar.value {

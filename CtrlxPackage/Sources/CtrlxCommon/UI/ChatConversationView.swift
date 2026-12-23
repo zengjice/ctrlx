@@ -25,6 +25,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     let externalRefreshRevision: Int
     let hasEmptyState: Bool
     let onLatestPageLoaded: ((UUID) -> Void)?
+    let onOpenWorkflow: (@MainActor (UUID, UUID) -> Void)?
     let topBanner: (ChatPageSnapshot?) -> TopBanner
     let statusCard: (ChatPageSnapshot?) -> StatusCard
     let emptyState: (ChatPageSnapshot) -> EmptyState
@@ -94,6 +95,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         refreshRevision: Int = 0,
         hasEmptyState: Bool = false,
         onLatestPageLoaded: ((UUID) -> Void)? = nil,
+        onOpenWorkflow: (@MainActor (UUID, UUID) -> Void)? = nil,
         clipboard: Dependency<ClipboardClient> = Dependency(ClipboardClient.self),
         @ViewBuilder topBanner: @escaping (ChatPageSnapshot?) -> TopBanner = { _ in EmptyView() },
         @ViewBuilder statusCard: @escaping (ChatPageSnapshot?) -> StatusCard = { _ in EmptyView() },
@@ -113,6 +115,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
         self.externalRefreshRevision = refreshRevision
         self.hasEmptyState = hasEmptyState
         self.onLatestPageLoaded = onLatestPageLoaded
+        self.onOpenWorkflow = onOpenWorkflow
         self._clipboard = clipboard
         self._scrollStore = State(initialValue: ChatScrollStateStore(preferences: drafts.preferences))
         self.topBanner = topBanner
@@ -312,7 +315,13 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 .foregroundStyle(attention ? Color.orange : .primary)
                 .lineLimit(2)
             Spacer(minLength: 4)
-            if let workflowNavigation, let route = adapter.workflowRoute {
+            if let onOpenWorkflow {
+                Button(attention ? "Review Workflow" : "View Workflow") {
+                    onOpenWorkflow(state.hostID, workflowID)
+                }
+                .font(.caption)
+                .accessibilityIdentifier("chat-open-workflow")
+            } else if let workflowNavigation, let route = adapter.workflowRoute {
                 Button(attention ? "Review Workflow" : "View Workflow") {
                     workflowNavigation.open(.init(hostID: state.hostID, runID: workflowID, eventID: UUID()), route: route)
                     openWorkflowsWindow?()
@@ -374,6 +383,22 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 } else {
                     ContentUnavailableView("Chat unavailable", symbol: .textBubbleFill, description: issue)
                 }
+            } else if !isConnected {
+                ContentUnavailableView(
+                    "Host Offline",
+                    symbol: .wifiSlash,
+                    description: "Reconnect to load this conversation. Your draft is kept on this device."
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !isSupported {
+                ContentUnavailableView(
+                    "Update Required",
+                    symbol: .exclamationmarkTriangle,
+                    description: adapter.isRoleSession
+                        ? "Update the Host Mac to use Orbie on this device."
+                        : "Update the Host Mac to use Agent Chat on this device."
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ProgressView(adapter.isRoleSession ? "Loading conversation…" : "Reading native conversation…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -386,7 +411,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             if let issue, snapshot != nil || preview != nil {
                 Text(issue).font(.caption).foregroundStyle(.red).textSelection(.enabled).padding(8)
             }
-            if !isConnected {
+            if !isConnected, snapshot != nil || preview != nil {
                 Text("Host offline · Your draft is kept on this device").font(.caption).padding(8)
             }
             composer
@@ -594,13 +619,22 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             }
         #else
             if verified, pagination.isViewingEarlier {
-                HStack {
+                let pageReady = canPaginate(state)
+                HStack(spacing: 12) {
                     Text(hasNewerMessages(state) ? "New messages available" : "Earlier messages")
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
+                    if canGoNewer(state) {
+                        Button("Newer") { goNewer(state: state) }
+                            .accessibilityIdentifier(adapter.newerAccessibilityID)
+                            .disabled(!pageReady || working || !isConnected)
+                    }
                     Button("Latest") { goLatest() }
                         .accessibilityIdentifier(adapter.latestAccessibilityID)
-                }.padding(8)
+                        .disabled(working || !isConnected)
+                }
+                .font(.caption)
+                .padding(.horizontal, 12).padding(.vertical, 8)
             }
         #endif
     }

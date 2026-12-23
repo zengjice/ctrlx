@@ -668,6 +668,40 @@ struct OrbiePanelTests {
         }
     }
 
+    @Test
+    func panelControllerSwitchesBetweenLocalAndRemoteHostsAndPreservesConversation() {
+        withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[OrbieHotkeyClient.self] = .init(register: { _, _ in .init(cancel: { }) })
+        } operation: {
+            let settings = AppSettings()
+            let controller = OrbiePanelController(settings: settings, enabled: { false })
+            let remoteUUID = UUID()
+            #expect(controller.selectedHostID == OrbiePanelController.localHostID)
+
+            controller.showHost("remote-host-1", conversationID: "bot/watcher", expectedHostUUID: remoteUUID)
+            #expect(controller.selectedHostID == "remote-host-1")
+            #expect(controller.selectedChatID == "bot/watcher")
+            #expect(controller.selectedExpectedHostUUID == remoteUUID)
+
+            // Re-opening the same host without an explicit conversation preserves the active Orbiter.
+            controller.showHost("remote-host-1", conversationID: nil, preserveConversationIfSameHost: true)
+            #expect(controller.selectedHostID == "remote-host-1")
+            #expect(controller.selectedChatID == "bot/watcher")
+
+            // Switching back to local resets selectedChatID and clears expectedHostUUID.
+            controller.showHost(OrbiePanelController.localHostID)
+            #expect(controller.selectedHostID == OrbiePanelController.localHostID)
+            #expect(controller.selectedChatID == nil)
+            #expect(controller.selectedExpectedHostUUID == nil)
+
+            // Disabled Orbiters surface a dedicated status instead of terminal recovery.
+            #expect(OrbiePanelStatus.orbiterDisabled.title == "This Orbiter is disabled")
+            #expect(!OrbiePanelStatus.orbiterDisabled.needsAttention)
+        }
+    }
+
     private func find(_ identifier: String, in node: NSObject) -> NSObject? {
         for name in ["accessibilityIdentifier", "accessibilityLabel", "accessibilityValue"] {
             let selector = NSSelectorFromString(name)

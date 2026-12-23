@@ -58,15 +58,28 @@ extension AppCoordinator {
         openRemoteOrbieChatAction = { openWindow(id: "remote-orbie") }
     }
 
-    func presentOrbiePanel(openWindow: OpenWindowAction, source: TerminalContentMenuTarget? = nil) {
+    func presentOrbiePanel(
+        openWindow: OpenWindowAction,
+        hostID: String = OrbiePanelController.localHostID,
+        conversationID: String? = nil,
+        expectedHostUUID: UUID? = nil,
+        source: TerminalContentMenuTarget? = nil
+    ) {
         configureOrbiePanel(openWindow: openWindow)
         var origin: OrbieService.Origin?
         if
+            hostID == OrbiePanelController.localHostID,
             let source, source.hostID == nil, let agent = agentID(forPane: source.paneID),
             source.workspacePane?.paneID == agent.paneID, windowManager.paneStates[source.paneID]?.agentSession != nil {
             origin = .init(agent: agent, project: source.directory)
         }
-        orbiePanel.show(origin: origin)
+        orbiePanel.showHost(
+            hostID,
+            conversationID: conversationID,
+            expectedHostUUID: expectedHostUUID,
+            origin: origin,
+            preserveConversationIfSameHost: conversationID == nil
+        )
     }
 
     func openOrbiter(_ id: String, openWindow: OpenWindowAction) async throws {

@@ -134,4 +134,20 @@ struct PiSessionsTests {
         let core = PiPluginCore(sidecar: EchoPluginCore())
         #expect(core.modelSelection(lines: footer, models: models) == .init(model: "fixture/second", effort: nil))
     }
+
+    @Test
+    func launchModelArgumentsApplyProviderModelAndThinking() throws {
+        let core = PiPluginCore(sidecar: EchoPluginCore())
+        #expect(core.supportsLaunchModelSelection)
+        let base = LaunchCommand(
+            command: "pi",
+            args: ["--session-dir", "/tmp/pi", "--provider", "old", "--model", "legacy", "--thinking", "low"]
+        )
+        let updated = try core.applyingLaunchModel(.init(model: "anthropic/claude-sonnet-4", effort: "high"), to: base)
+        #expect(updated.args == ["--session-dir", "/tmp/pi", "--provider", "anthropic", "--model", "claude-sonnet-4", "--thinking", "high"])
+
+        #expect(throws: AgentModelError.self) {
+            try core.applyingLaunchModel(.init(model: "local-model", effort: nil), to: base)
+        }
+    }
 }

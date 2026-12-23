@@ -212,7 +212,7 @@ extension OrbieManagementService {
     func delegate(_ p: [String: JSONValue], caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
         let existing = p["id"] != nil
         let common: Set = ["parentMessageID", "requestID", "directory", "text", "notify", "summarize"]
-        try OrbieAPIParameters.only(p, common.union(existing ? ["id", "runtimeID", "conversationID", "sourceMessageID"] : ["title", "pluginID", "providerID"]))
+        try OrbieAPIParameters.only(p, common.union(existing ? ["id", "runtimeID", "conversationID", "sourceMessageID"] : ["title", "pluginID", "providerID", "model", "effort"]))
         let parentID = try OrbieAPIParameters.uuid(p, "parentMessageID")
         let requestID = try OrbieAPIParameters.uuid(p, "requestID")
         let directory = try OrbieAPIParameters.string(p, "directory")
@@ -222,6 +222,9 @@ extension OrbieManagementService {
             text.utf8.count <= 32_000, p["providerID"] == nil || p["providerID"]?.stringValue != nil,
             ["notify", "summarize"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }) else {
             throw AgentWorkflowError("Supply an absolute project directory and a nonblank brief up to 32 KB.")
+        }
+        if !existing {
+            _ = try parseRawLaunchModelSelection(p)
         }
         guard dispatching.insert(requestID).inserted else { throw AgentWorkflowError("This request is being processed. Retry with the same ID.") }
         defer { dispatching.remove(requestID) }
@@ -267,13 +270,19 @@ extension OrbieManagementService {
                 let draft = try OrbiterDraft(id: requestID, title: OrbieAPIParameters.string(p, "title"), goal: text, directory: directory)
                 try draft.validate()
                 let pluginID = try OrbieAPIParameters.string(p, "pluginID")
+                let providerID = p["providerID"]?.stringValue
+                let modelSelection: AgentModelSelection? = if link.launchToken == nil {
+                    try await resolvedLaunchModelSelection(p, pluginID: pluginID, providerID: providerID)
+                } else {
+                    try parseRawLaunchModelSelection(p)
+                }
                 // The parent owns a one-off launch token. Never register a Bot or
                 // repeat a launch whose reply may have been lost.
                 let token = link.launchToken ?? UUID()
                 let pane: WorkspacePaneIdentity
                 do {
                     pane = try await orbiters.projectPane(
-                        token: token, resume: link.launchToken != nil, draft: draft, pluginID: pluginID, providerID: p["providerID"]?.stringValue
+                        token: token, resume: link.launchToken != nil, draft: draft, pluginID: pluginID, providerID: providerID, modelSelection: modelSelection
                     ) {
                         try await store.changeLink(parentID: parentID, messageID: link.messageID) { $0.launchToken = token }
                     }

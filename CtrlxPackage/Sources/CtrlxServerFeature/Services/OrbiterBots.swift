@@ -14,7 +14,7 @@ extension AgentMessage {
 
 extension OrbiterRecord {
     var chatEntry: OrbieChatConversation {
-        .init(id: id, title: OrbieAgentCatalog.bounded(title, bytes: 160), state: bot?.effectiveState)
+        .init(id: id, title: OrbieAgentCatalog.bounded(title, bytes: 160), state: bot?.effectiveState, icon: bot?.icon)
     }
 
     func contextForBot(scheduled: Bool) -> String {
@@ -249,7 +249,7 @@ enum OrbiterResultMarker {
 }
 
 extension OrbiterService {
-    func directory(offset: Int, engine: String, providerID: String?) throws -> OrbiterDirectory {
+    func directory(offset: Int, engine: String, providerID: String?, availableEngines: [OrbiterEngineOption]? = nil) throws -> OrbiterDirectory {
         let history = agents.reversed().filter { $0.bot == nil && $0.vocabularyBotID == nil }
         guard (0...history.count).contains(offset) else { throw AgentWorkflowError("Refresh the Orbiter history.") }
         let page = history.dropFirst(offset).prefix(40)
@@ -260,7 +260,8 @@ extension OrbiterService {
             timeZoneID: TimeZone.current.identifier,
             engine: engine,
             providerID: providerID,
-            nextOffset: offset + page.count < history.count ? offset + page.count : nil
+            nextOffset: offset + page.count < history.count ? offset + page.count : nil,
+            availableEngines: availableEngines
         )
         result.lifecycleVersion = 1
         result.managementVersion = 1

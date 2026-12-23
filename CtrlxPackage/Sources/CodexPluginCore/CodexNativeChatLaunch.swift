@@ -19,10 +19,19 @@ public enum CodexNativeChatLaunch {
         )
     }
 
-    static func executable(_ launch: LaunchCommand) -> String {
+    public static func unwrapped(_ launch: LaunchCommand) -> LaunchCommand {
         guard
             launch.command == "/usr/bin/python3", launch.args.count >= 4,
-            launch.args[0] == "-I", launch.args[1] == launcherPath, launch.args[2] == "launch" else { return launch.command }
-        return launch.args[3]
+            launch.args[0] == "-I", launch.args[1] == launcherPath, launch.args[2] == "launch" else { return launch }
+        return LaunchCommand(
+            command: launch.args[3],
+            args: Array(launch.args.dropFirst(4)),
+            env: launch.env,
+            unsetEnvironment: launch.unsetEnvironment
+        )
+    }
+
+    static func executable(_ launch: LaunchCommand) -> String {
+        unwrapped(launch).command
     }
 }

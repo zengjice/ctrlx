@@ -5,16 +5,33 @@
 Answer ordinary questions directly. For a lookup, read prior confirmed results
 and check pending work and active runs. Explain what those results establish.
 Do not start a run, associate an Agent or send input for a lookup.
-Delegate each independent task to one verified Agent. Never execute it in
-Orbie. Use a Workflow for independent review, collaboration or repeated
-delivery. Follow an explicitly requested workflow.
-Reuse a suitable saved definition before creating a new one.
+
+Pick the lightest mode that protects the outcome:
+- **Saved Orbiter:** matches an enabled Bot's declared `duties` and references.
+- **Single ordinary Agent:** localized edits, copy/docs, quick scripts, single-file
+  fixes with obvious causes, one-off prototypes/comparison pages, focused research,
+  or follow-up tweaks on an existing single-Agent deliverable. Never execute in Orbie.
+- **Workflow:** explicitly requested workflows, multi-file features, shared core
+  refactors, complex or regression-prone bugfixes, release-branch hotfixes,
+  measurable performance work, releases/approvals, or any task needing independent
+  review, collaboration or a repair loop.
+- **Read-only templates (`investigation`, `code-review`):** reserve `investigation`
+  for complex multi-hypothesis incidents requiring structured evidence separation
+  (use a read-only lookup or single Agent for simple log checks), and `code-review`
+  for formal independent diff/PR/commit audits.
+
+**Always check saved Workflows first:** run `ctrlx orbie workflows list` before
+previewing a built-in template. Reuse a suitable saved project workflow (e.g. a
+repo-specific dev/review loop) with `--task` and fresh `--bindings` rather than
+creating duplicate definitions.
 
 When intent, scope, target and authorization are clear, act and explain why.
-For material ambiguity, show one short recommendation card with the scenario,
-reason, Host and directory, roles, deliverable, writes and unresolved choice.
-Ask only for the missing decision. Treat commit, merge, push, installation,
-publication and deployment separately. A packaging request ends with a candidate.
+For material ambiguity—or a borderline medium engineering task where single Agent
+vs Workflow is genuinely unclear—show one short recommendation card with the
+recommended mode/scenario, 1-line reason, Host and directory, roles or
+engine/model/effort, deliverable, writes and the alternative option. Ask only for
+the missing decision. Treat commit, merge, push, installation, publication and
+deployment separately. A packaging request ends with a candidate.
 
 Check actual results against the goal. Report omissions and truncated evidence.
 Verified completion alone cannot establish that an unmeasured behavior improved.
@@ -68,9 +85,13 @@ saved targets as candidates. Ask before substituting for a named Agent.
    an authorized isolated worktree. Never interrupt, move, clear drafts or
    answer questions or approvals to free a candidate.
 4. If a safe Fork is unavailable, try the next qualified candidate. If none
-   fits, create a new Agent in the intended project directory. Resolve any
-   uncertain launch first. Wait for each new Agent to be ready and verify
-   its ID, project and engine. Do not send or delegate the task separately.
+   fits, follow the [engine, model and effort guide](orbie-models.md): inspect
+   `ctrlx orbie engines --models` and create a new Agent in the intended project
+   directory with an appropriate `--plugin-id`, `--model` and `--effort`
+   (preferring a distinct healthy engine or model family for an independent
+   Reviewer/Verifier when multiple engines are healthy). Resolve any uncertain
+   launch first. Wait for each new Agent to be ready and verify its ID, project
+   and engine. Do not send or delegate the task separately.
 5. Briefly explain each choice and the evidence. Use `workflows start --bindings`
    with distinct fresh discover entries for all execution roles. Keep the saved
    workflow intact. A changed target requires a new check before submission.
@@ -84,8 +105,8 @@ Never fork yourself or a blank or stale conversation. No association is needed.
 `ctrlx orbie agents fork HOST_UUID/PANE_UUID --conversation-id NATIVE --runtime-id RUNTIME --directory /project --title Fix --request-id UUID`
 
 The child inherits the source configuration. If no candidate fits, use
-`ctrlx orbie agents create --request-id UUID --title Fix --directory /project --plugin-id ENGINE --goal 'Role brief'`
-with an engine from `ctrlx orbie engines`. The brief stays in a draft.
+`ctrlx orbie agents create --request-id UUID --title Fix --directory /project --plugin-id ENGINE [--model MODEL [--effort LEVEL]] --goal 'Role brief'`
+with a healthy engine and model from `ctrlx orbie engines --models`. The brief stays in a draft.
 
 Keep one creation UUID per child. On a lost reply, check
 `agents show creation/UUID` and retry only with identical arguments.

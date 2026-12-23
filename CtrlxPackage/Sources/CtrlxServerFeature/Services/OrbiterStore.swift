@@ -35,6 +35,8 @@ struct OrbiterCreation: Codable, Equatable, Sendable {
     let directory: String
     let pluginID: String
     let providerID: String?
+    var modelSelection: AgentModelSelection? = nil
+    var requestedModelSelection: AgentModelSelection? = nil
     let forkSource: AgentWorkflowInstance?
     /// Only a targeted Orbie request can copy a working Agent's conversation.
     var orbieForkCaller: AgentID? = nil

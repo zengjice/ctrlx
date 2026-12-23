@@ -1,6 +1,24 @@
 import CtrlxNetworking
 import Foundation
 
+struct OrbieCachedTabModel: Equatable, Sendable {
+    let pluginID: String
+    let runtimeID: String
+    let conversationID: String
+    let selection: AgentModelSelection
+
+    func matching(_ instance: AgentWorkflowInstance) -> AgentModelSelection? {
+        guard
+            !conversationID.isEmpty,
+            pluginID == instance.pluginID,
+            runtimeID == instance.processRuntimeID,
+            conversationID == instance.conversationID else {
+            return nil
+        }
+        return selection
+    }
+}
+
 /// Directory and history only. The caller chooses which tabs matter.
 enum OrbieTabs {
     struct Tab: Encodable {
@@ -16,6 +34,7 @@ enum OrbieTabs {
         let associated: Bool
         let runtimeID: String
         let conversationID: String
+        let modelSelection: AgentModelSelection?
     }
 
     private struct Turn: Encodable {
@@ -42,7 +61,7 @@ enum OrbieTabs {
         "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
     }
 
-    static func list(_ p: [String: JSONValue], caller: AgentWorkflowInstance, instances: [AgentWorkflowInstance], panes: [String: PaneState], index: OrbiterIndex) throws -> [Tab] {
+    static func list(_ p: [String: JSONValue], caller: AgentWorkflowInstance, instances: [AgentWorkflowInstance], panes: [String: PaneState], models: [String: OrbieCachedTabModel] = [:], index: OrbiterIndex) throws -> [Tab] {
         try OrbieAPIParameters.only(p, ["room", "limit", "offset"])
         let room = try p["room"].map { _ in try OrbieAPIParameters.string(p, "room") }
         guard
@@ -60,7 +79,8 @@ enum OrbieTabs {
                 id: id(instance), room: pane.sessionName, windowID: instance.workspacePane.windowID,
                 title: pane.windowName, customDescription: pane.customDescription, directory: instance.workingDirectory,
                 pluginID: instance.pluginID, state: instance.readiness.rawValue, lastActivityAt: pane.lastAgentActivityAt,
-                associated: associated.contains(instance.agentID), runtimeID: instance.processRuntimeID, conversationID: instance.conversationID
+                associated: associated.contains(instance.agentID), runtimeID: instance.processRuntimeID, conversationID: instance.conversationID,
+                modelSelection: models[instance.paneID]?.matching(instance)
             )
         }.sorted { ($0.room, $0.title, $0.id) < ($1.room, $1.title, $1.id) }
     }

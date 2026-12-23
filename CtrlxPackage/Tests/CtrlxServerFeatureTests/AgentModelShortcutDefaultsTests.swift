@@ -194,4 +194,58 @@ struct AgentModelShortcutDefaultsTests {
         }
         #expect(try JSONDecoder().decode(OldResponse.self, from: data).paneId == "%7")
     }
+
+    @Test("Absolute Codex path unwraps native chat launcher for model discovery while preserving interactive launch", arguments: [true, false])
+    func absoluteCodexPathUnwrapsNativeLauncherForModelDiscovery(explicitProvider: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-codex-abs-models-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[LoginShellPath.self] = .testValue
+            $0[AgentCLIClient.self].inspect = { agent, configured in
+                #expect(agent == .codex)
+                #expect(configured == "/custom/bin/codex")
+                return .available(path: "/custom/bin/codex", version: "codex-cli 0.165.0")
+            }
+            $0[ProcessRunner.self].runWithExactEnvironment = { executable, arguments, _, _, _, input in
+                #expect(executable == "/usr/bin/env")
+                #expect(arguments.prefix(5).elementsEqual(["-C", FileManager.default.homeDirectoryForCurrentUser.path, "/custom/bin/codex", "debug", "models"]))
+                #expect(!arguments.contains("/usr/bin/python3"))
+                #expect(arguments.contains(#"model_provider="openai""#))
+                #expect(input == nil)
+                return ProcessResult(exitCode: 0, stdout: Data(#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}"#.utf8), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let settings = try JSONEncoder().encode(CodexSettings(
+                commandPath: "/custom/bin/codex",
+                exportTelemetry: false,
+                defaultProviderID: "openai"
+            ))
+            #expect(await coordinator.setPluginSettings(id: "codex", settings) == nil)
+            let registry = PluginRegistry()
+            await registry.enable("codex", host: MockPluginHost(), env: PluginEnv(
+                pluginRoot: root.appendingPathComponent("plugin"), stateDir: root,
+                appVersion: "test", settings: settings, marketplaceSource: root
+            ))
+            coordinator.pluginRegistry = registry
+
+            // Real interactive launch must still go through the native chat launcher.
+            let selecting = try #require(registry.core("codex") as? any AgentProviderSelecting)
+            let interactive = try #require(try await selecting.commandForLaunch(projectPath: root.path, providerID: explicitProvider ? "openai" : nil))
+            #expect(interactive.command == "/usr/bin/python3")
+            let unwrapped = CodexNativeChatLaunch.unwrapped(interactive)
+            #expect(unwrapped.command == "/custom/bin/codex")
+            #expect(unwrapped.args.contains(#"model_provider="openai""#))
+
+            // Model discovery must inspect the unwrapped Codex binary instead of python3.
+            let provider = explicitProvider ? "openai" : coordinator.agentProviderPresentation(id: "codex").defaultProviderID
+            let options = try await coordinator.agentProviderModels(pluginID: "codex", providerID: provider)
+            #expect(options.map(\.id) == ["gpt-5.4"])
+            await registry.disable("codex")
+        }
+    }
 }

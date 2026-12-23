@@ -7,8 +7,21 @@ import Observation
 @MainActor
 @Observable
 final class OrbiePanelController {
+    static let localHostID = "local"
+
     private(set) var isVisible = false
     private(set) var shortcutIssue: String?
+    var selectedHostID: String = OrbiePanelController.localHostID {
+        didSet {
+            if selectedHostID != oldValue {
+                selectedChatID = nil
+                latestHistoryRequestID = nil
+                pagination = ChatPaginationState()
+            }
+        }
+    }
+
+    var selectedExpectedHostUUID: UUID?
     var selectedChatID: String? {
         didSet {
             if selectedChatID != oldValue {
@@ -23,6 +36,7 @@ final class OrbiePanelController {
     private(set) var navigationID = UUID()
     private(set) var latestHistoryRequestID: UUID?
     @ObservationIgnored private weak var window: NSWindow?
+    @ObservationIgnored private var hasPositionedWindow = false
     @ObservationIgnored private var previousApp: NSRunningApplication?
     @ObservationIgnored private var presentWindow: (() -> Void)?
     @ObservationIgnored private var active = false
@@ -82,12 +96,38 @@ final class OrbiePanelController {
         }
     }
 
+    func showHost(
+        _ hostID: String,
+        conversationID: String? = nil,
+        expectedHostUUID: UUID? = nil,
+        origin: OrbieService.Origin? = nil,
+        preserveConversationIfSameHost: Bool = false
+    ) {
+        let normalizedConversation = conversationID == OrbieChatWire.mainConversation ? nil : conversationID
+        if preserveConversationIfSameHost, selectedHostID == hostID, normalizedConversation == nil {
+            if let expectedHostUUID {
+                selectedExpectedHostUUID = expectedHostUUID
+            }
+            show(origin: hostID == Self.localHostID ? origin : nil)
+            return
+        }
+        selectedHostID = hostID
+        selectedExpectedHostUUID = expectedHostUUID
+        selectedChatID = normalizedConversation
+        pagination.returnToLatest()
+        navigationID = UUID()
+        latestHistoryRequestID = navigationID
+        show(origin: hostID == Self.localHostID ? origin : nil)
+    }
+
     func showConversation(_ id: String?) {
         requestConversation(id)
         show()
     }
 
     func requestConversation(_ id: String?) {
+        selectedHostID = Self.localHostID
+        selectedExpectedHostUUID = nil
         selectedChatID = id
         pagination.returnToLatest()
         navigationID = UUID()
@@ -149,8 +189,12 @@ final class OrbiePanelController {
     }
 
     private func display(_ window: NSWindow) {
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
-            window.setFrame(Self.frame(size: window.frame.size, visibleFrame: screen.visibleFrame), display: true)
+        let intersectsAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
+        if !hasPositionedWindow || !intersectsAnyScreen {
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+                window.setFrame(Self.frame(size: window.frame.size, visibleFrame: screen.visibleFrame), display: true)
+                hasPositionedWindow = true
+            }
         }
         isVisible = true
         NSApp.setActivationPolicy(.regular)

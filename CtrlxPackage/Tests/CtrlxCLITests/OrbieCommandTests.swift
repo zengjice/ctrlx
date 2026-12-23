@@ -217,4 +217,82 @@ struct OrbieCommandTests {
         #expect(params["parentMessageID"] == .string(parent.uuidString))
         #expect(params["summarize"] == .bool(false))
     }
+
+    @Test
+    func enginesCommandParsesModelAndFilterFlags() throws {
+        let basic = try #require(CtrlxCLI.parseAsRoot(["orbie", "engines"]) as? OrbieEnginesCommand)
+        #expect(basic.method == "orbie.engines")
+        #expect(try basic.parameters().isEmpty)
+
+        let full = try #require(CtrlxCLI.parseAsRoot(["orbie", "engines", "--models", "--plugin-id", "codex", "--provider-id", "openai", "--refresh"]) as? OrbieEnginesCommand)
+        #expect(try full.parameters() == [
+            "includeModels": .bool(true),
+            "pluginID": .string("codex"),
+            "providerID": .string("openai"),
+            "refresh": .bool(true),
+        ])
+
+        let providerWithoutPlugin = try OrbieEnginesCommand.parse(["--provider-id", "openai"])
+        #expect(throws: ValidationError.self) { try providerWithoutPlugin.parameters() }
+
+        let targetOverride = try OrbieEnginesCommand.parse(["--pane", "%1"])
+        #expect(throws: ValidationError.self) { try targetOverride.parameters() }
+    }
+
+    @Test
+    func delegateAndCreateAcceptLaunchModelAndEffortOnlyForNewAgents() throws {
+        let request = UUID(), parent = UUID()
+        let delegateArgs = [
+            "orbie", "agents", "delegate",
+            "--request-id", request.uuidString,
+            "--parent-message-id", parent.uuidString,
+            "--directory", "/repo",
+            "--text", "Refactor parser",
+            "--title", "Parser",
+            "--plugin-id", "codex",
+            "--model", "gpt-5.4",
+            "--effort", "high",
+        ]
+        let delegate = try #require(CtrlxCLI.parseAsRoot(delegateArgs) as? OrbieAgentsDelegateCommand)
+        let dp = try delegate.parameters()
+        #expect(dp["model"] == .string("gpt-5.4") && dp["effort"] == .string("high"))
+
+        let effortWithoutModel = try OrbieAgentsDelegateCommand.parse(Array(delegateArgs.dropFirst(3)).filter { $0 != "--model" && $0 != "gpt-5.4" })
+        #expect(throws: ValidationError.self) { try effortWithoutModel.parameters() }
+
+        let existingWithModel = try OrbieAgentsDelegateCommand.parse([
+            "--request-id", request.uuidString,
+            "--parent-message-id", parent.uuidString,
+            "--directory", "/repo",
+            "--text", "Follow up",
+            "--id", "\(UUID())/\(UUID())",
+            "--runtime-id", "rt",
+            "--conversation-id", "native",
+            "--model", "gpt-5.4",
+        ])
+        #expect(throws: ValidationError.self) { try existingWithModel.parameters() }
+
+        let create = try #require(CtrlxCLI.parseAsRoot([
+            "orbie", "agents", "create",
+            "--request-id", request.uuidString,
+            "--title", "Reviewer",
+            "--goal", "Review PR",
+            "--directory", "/repo",
+            "--plugin-id", "claude-code",
+            "--model", "opus",
+            "--effort", "high",
+        ]) as? OrbieAgentsCreateCommand)
+        let cp = try create.parameters()
+        #expect(cp["model"] == .string("opus") && cp["effort"] == .string("high"))
+
+        let createEffortOnly = try OrbieAgentsCreateCommand.parse([
+            "--request-id", request.uuidString,
+            "--title", "Reviewer",
+            "--goal", "Review PR",
+            "--directory", "/repo",
+            "--plugin-id", "claude-code",
+            "--effort", "high",
+        ])
+        #expect(throws: ValidationError.self) { try createEffortOnly.parameters() }
+    }
 }

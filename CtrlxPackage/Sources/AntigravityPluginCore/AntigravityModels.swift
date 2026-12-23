@@ -28,6 +28,34 @@ extension AntigravityPluginCore: AgentModelProviding {
         workflowComposer
     }
 
+    public nonisolated var supportsLaunchModelSelection: Bool {
+        true
+    }
+
+    public nonisolated func applyingLaunchModel(_ selection: AgentModelSelection, to command: LaunchCommand) throws -> LaunchCommand {
+        guard AgentProviderModels.isValidID(selection.model), !selection.model.hasPrefix("-") else {
+            throw AgentModelError("Choose a valid Antigravity model ID.")
+        }
+        if let effort = selection.effort {
+            guard AgentProviderModels.isValidID(effort), !effort.hasPrefix("-") else {
+                throw AgentModelError("Choose a valid Antigravity effort level.")
+            }
+        }
+        var args = AgentLaunchModelArguments.stripping(
+            valueFlags: ["--model", "--effort"],
+            from: command.args
+        )
+        for (flag, value) in Self.nativeModelArguments(for: selection) {
+            args += [flag, value]
+        }
+        return LaunchCommand(
+            command: command.command,
+            args: args,
+            env: command.env,
+            unsetEnvironment: command.unsetEnvironment
+        )
+    }
+
     public nonisolated func modelRuntimeIssue(_ context: AgentModelContext) -> String? {
         context.discoveryVersion.map(supportsWorkflowCLI) == true ? nil : "Model controls require \(Self.supportedCLIVersions). Refresh after updating Antigravity CLI."
     }

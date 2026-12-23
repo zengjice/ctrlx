@@ -84,4 +84,18 @@ struct OpenCodeModelPickerTests {
         #expect(await fixture.entered)
         #expect(await fixture.moved == !targetFirst)
     }
+
+    @Test
+    func launchModelArgumentsApplyModelAndRejectUnsupportedEffort() throws {
+        let core = OpenCodePluginCore(sidecar: EchoPluginCore())
+        #expect(core.supportsLaunchModelSelection)
+        let base = LaunchCommand(command: "opencode", args: ["--model", "old/model", "--port", "0"])
+        let updated = try core.applyingLaunchModel(.init(model: "anthropic/claude-sonnet-4", effort: nil), to: base)
+        #expect(updated.args == ["--port", "0", "--model", "anthropic/claude-sonnet-4"])
+        let withDefaultEffort = try core.applyingLaunchModel(.init(model: "anthropic/claude-sonnet-4", effort: "default"), to: base)
+        #expect(withDefaultEffort.args == ["--port", "0", "--model", "anthropic/claude-sonnet-4"])
+        #expect(throws: AgentModelError.self) {
+            try core.applyingLaunchModel(.init(model: "anthropic/claude-sonnet-4", effort: "high"), to: base)
+        }
+    }
 }

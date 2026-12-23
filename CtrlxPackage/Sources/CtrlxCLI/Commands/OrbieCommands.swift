@@ -201,6 +201,8 @@ struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
     @Option var title: String?
     @Option(name: .customLong("plugin-id")) var pluginID: String?
     @Option(name: .customLong("provider-id")) var providerID: String?
+    @Option(name: .long, help: "Optional model ID for a newly launched ordinary Agent (from orbie engines --models)") var model: String?
+    @Option(name: .long, help: "Optional reasoning effort level for --model") var effort: String?
     @Option var directory: String
     @Option var text: String
     @Flag var notify = false
@@ -214,13 +216,16 @@ struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
         guard directory.hasPrefix("/"), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 32_000 else {
             throw ValidationError("Supply an absolute directory and nonempty brief up to 32 KB.")
         }
+        if effort != nil, model == nil || model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+            throw ValidationError("Specify --model alongside --effort.")
+        }
         var p: [String: JSONValue] = [
             "parentMessageID": .string(parentMessageID.uuidString), "requestID": .string(requestID.uuidString),
             "text": .string(text), "directory": .string(directory), "notify": .bool(notify), "summarize": .bool(summarize),
         ]
-        if let id, validOrbieAgentID(id), id.hasPrefix("bot/"), conversationID == nil, runtimeID == nil, title == nil, pluginID == nil, providerID == nil, sourceMessageID == nil {
+        if let id, validOrbieAgentID(id), id.hasPrefix("bot/"), conversationID == nil, runtimeID == nil, title == nil, pluginID == nil, providerID == nil, model == nil, effort == nil, sourceMessageID == nil {
             p["id"] = .string(id)
-        } else if let id, validOrbieAgentID(id), !id.hasPrefix("creation/"), let conversationID, !conversationID.isEmpty, let runtimeID, !runtimeID.isEmpty, title == nil, pluginID == nil, providerID == nil {
+        } else if let id, validOrbieAgentID(id), !id.hasPrefix("creation/"), let conversationID, !conversationID.isEmpty, let runtimeID, !runtimeID.isEmpty, title == nil, pluginID == nil, providerID == nil, model == nil, effort == nil {
             p["id"] = .string(id)
             p["conversationID"] = .string(conversationID)
             p["runtimeID"] = .string(runtimeID)
@@ -233,8 +238,18 @@ struct OrbieAgentsDelegateCommand: OrbieRPCCommand {
             if let providerID {
                 p["providerID"] = .string(providerID)
             }
+            if let model {
+                let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw ValidationError("Use a nonempty --model ID.") }
+                p["model"] = .string(trimmed)
+            }
+            if let effort {
+                let trimmed = effort.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { throw ValidationError("Use a nonempty --effort level.") }
+                p["effort"] = .string(trimmed)
+            }
         } else {
-            throw ValidationError("Use --id with --conversation-id and --runtime-id, or --title with --plugin-id.")
+            throw ValidationError("Use --id with --conversation-id and --runtime-id, or --title with --plugin-id (and optional --provider-id/--model/--effort).")
         }
         return p
     }
@@ -374,14 +389,38 @@ extension OrbieRPCCommand {
 }
 
 struct OrbieEnginesCommand: OrbieRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "engines", abstract: "List enabled engines and Provider IDs on this Host")
+    static let configuration = CommandConfiguration(commandName: "engines", abstract: "List enabled engines, readiness, account quota summaries, Providers, and optional model/effort catalogs on this Host")
+    @Flag(name: .long, help: "Probe and return available models and supported effort tiers for each matching engine") var models = false
+    @Option(name: .customLong("plugin-id"), help: "Filter to a single engine plugin ID") var pluginID: String?
+    @Option(name: .customLong("provider-id"), help: "Inspect a specific Provider ID (requires --plugin-id)") var providerID: String?
+    @Flag(name: .long, help: "Bypass the Host model catalog cache (implies --models)") var refresh = false
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.engines"
     }
 
     func parameters() throws -> [String: JSONValue] {
-        [:]
+        try validateOrbieTargets(options)
+        if let pluginID, pluginID.isEmpty {
+            throw ValidationError("Use a nonempty --plugin-id.")
+        }
+        if let providerID, providerID.isEmpty || pluginID == nil {
+            throw ValidationError("Specify --plugin-id alongside a nonempty --provider-id.")
+        }
+        var p: [String: JSONValue] = [:]
+        if models || refresh {
+            p["includeModels"] = .bool(true)
+        }
+        if refresh {
+            p["refresh"] = .bool(true)
+        }
+        if let pluginID {
+            p["pluginID"] = .string(pluginID)
+        }
+        if let providerID {
+            p["providerID"] = .string(providerID)
+        }
+        return p
     }
 }
 
@@ -402,6 +441,8 @@ struct OrbieAgentsCreateCommand: OrbieRPCCommand {
     @Option var goal: String
     @Option var pluginID: String
     @Option var providerID: String?
+    @Option(name: .long, help: "Optional model ID for the launched Agent (from orbie engines --models)") var model: String?
+    @Option(name: .long, help: "Optional reasoning effort level for --model") var effort: String?
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.agents.create"
@@ -409,9 +450,22 @@ struct OrbieAgentsCreateCommand: OrbieRPCCommand {
 
     func parameters() throws -> [String: JSONValue] {
         try validateOrbieTargets(options)
+        if effort != nil, model == nil || model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+            throw ValidationError("Specify --model alongside --effort.")
+        }
         var p: [String: JSONValue] = ["requestID": .string(requestID.uuidString), "title": .string(title), "directory": .string(directory), "goal": .string(goal), "pluginID": .string(pluginID)]
         if let providerID {
             p["providerID"] = .string(providerID)
+        }
+        if let model {
+            let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw ValidationError("Use a nonempty --model ID.") }
+            p["model"] = .string(trimmed)
+        }
+        if let effort {
+            let trimmed = effort.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw ValidationError("Use a nonempty --effort level.") }
+            p["effort"] = .string(trimmed)
         }
         return p
     }

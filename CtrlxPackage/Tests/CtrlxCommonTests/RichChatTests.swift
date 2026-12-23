@@ -2641,6 +2641,50 @@
             try await wait(web, "document.body.textContent.includes('LatestRapid 1') && scrollY + innerHeight >= document.documentElement.scrollHeight - 4 && document.getElementById('latest').hidden")
         }
 
+        @Test
+        func delegationReportsRenderStructuredCardsAndDirectActionButtons() async throws {
+            _ = NSApplication.shared
+            let renderer = RichChatRenderer()
+            let id = UUID()
+            let runID = UUID().uuidString
+            var triggered: [(UUID, String)] = []
+            renderer.onAction = { messageID, actionID in
+                triggered.append((messageID, actionID))
+            }
+            renderer.update(
+                messages: [
+                    .init(
+                        id: id,
+                        text: "Refactor and verify the parser",
+                        answer: "Dispatched the development workflow.",
+                        actions: [
+                            .init(id: "copy", title: "Copy Reply"),
+                            .init(id: "workflow-run:\(runID)", title: "Open Feature Workflow"),
+                        ],
+                        delegationReports: ["Feature workflow finished with 2 verified checks."]
+                    ),
+                ],
+                title: "Orbie",
+                dark: false
+            )
+            renderer.start()
+            let web = try #require(renderer.webView), window = mount(web)
+            defer {
+                renderer.stop()
+                window.close()
+            }
+            try await wait(web, "document.querySelector('.delegation-card') != null")
+            #expect(try await bool(web, "document.querySelectorAll('.delegation-card').length === 1"))
+            #expect(try await bool(web, "document.querySelector('.delegation-actions button')?.textContent === 'Open Feature Workflow'"))
+            #expect(try await bool(web, "document.querySelectorAll('.actions > button').length === 1"))
+            _ = try await web.evaluateJavaScript("document.querySelector('.delegation-actions button').click(); true")
+            let deadline = ContinuousClock.now + .seconds(3)
+            while ContinuousClock.now < deadline, triggered.isEmpty {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(triggered.first?.0 == id && triggered.first?.1 == "workflow-run:\(runID)")
+        }
+
         private func smallPNG() throws -> Data {
             let image = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
             let blue = NSColor(deviceRed: 0, green: 0, blue: 1, alpha: 1)

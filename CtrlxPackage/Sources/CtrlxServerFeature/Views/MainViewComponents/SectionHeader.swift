@@ -10,6 +10,9 @@ struct SectionHeader<Trailing: View, Popover: View>: View {
     let popover: Popover
     let hasPopover: Bool
     let newRoomButtonIdentifier: String?
+    var orbieButtonIdentifier: String?
+    var orbieButtonHelp: String?
+    var onOpenOrbie: (() -> Void)?
     var hasManualRoomOrder = false
     var onRestoreAutomaticOrder: (() -> Void)?
     var isExpanded: Bool?
@@ -55,7 +58,7 @@ struct SectionHeader<Trailing: View, Popover: View>: View {
                     .lineLimit(1)
             }
 
-            if hasPopover || onRestoreAutomaticOrder != nil || !(trailing is EmptyView) {
+            if hasPopover || onOpenOrbie != nil || onRestoreAutomaticOrder != nil || !(trailing is EmptyView) {
                 Spacer(minLength: 4)
             }
 
@@ -72,6 +75,17 @@ struct SectionHeader<Trailing: View, Popover: View>: View {
                 .accessibilityLabel("Restore Automatic Order")
                 .accessibilityIdentifier("restore-automatic-session-order")
                 .help(hasManualRoomOrder ? "Restore Automatic Order" : "Already using automatic order")
+            }
+
+            if let onOpenOrbie {
+                Button(action: onOpenOrbie) {
+                    Symbols.sparkles.image
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(orbieButtonHelp ?? "Open Orbie on \(title)")
+                .accessibilityIdentifier(orbieButtonIdentifier ?? "")
+                .help(orbieButtonHelp ?? "Open Orbie on \(title)")
             }
 
             if hasPopover {
@@ -120,6 +134,9 @@ extension SectionHeader where Trailing == EmptyView {
         symbol: Symbols,
         isNewRoomDisabled: Bool = false,
         newRoomButtonIdentifier: String? = nil,
+        orbieButtonIdentifier: String? = nil,
+        orbieButtonHelp: String? = nil,
+        onOpenOrbie: (() -> Void)? = nil,
         hasManualRoomOrder: Bool = false,
         onRestoreAutomaticOrder: (() -> Void)? = nil,
         isExpanded: Bool? = nil,
@@ -135,6 +152,9 @@ extension SectionHeader where Trailing == EmptyView {
         self.popover = popover()
         self.hasPopover = true
         self.newRoomButtonIdentifier = newRoomButtonIdentifier
+        self.orbieButtonIdentifier = orbieButtonIdentifier
+        self.orbieButtonHelp = orbieButtonHelp
+        self.onOpenOrbie = onOpenOrbie
         self.hasManualRoomOrder = hasManualRoomOrder
         self.onRestoreAutomaticOrder = onRestoreAutomaticOrder
         self.isExpanded = isExpanded
@@ -151,6 +171,9 @@ extension SectionHeader {
         symbol: Symbols,
         isNewRoomDisabled: Bool = false,
         newRoomButtonIdentifier: String? = nil,
+        orbieButtonIdentifier: String? = nil,
+        orbieButtonHelp: String? = nil,
+        onOpenOrbie: (() -> Void)? = nil,
         hasManualRoomOrder: Bool = false,
         onRestoreAutomaticOrder: (() -> Void)? = nil,
         isExpanded: Bool? = nil,
@@ -167,6 +190,9 @@ extension SectionHeader {
         self.popover = popover()
         self.hasPopover = true
         self.newRoomButtonIdentifier = newRoomButtonIdentifier
+        self.orbieButtonIdentifier = orbieButtonIdentifier
+        self.orbieButtonHelp = orbieButtonHelp
+        self.onOpenOrbie = onOpenOrbie
         self.hasManualRoomOrder = hasManualRoomOrder
         self.onRestoreAutomaticOrder = onRestoreAutomaticOrder
         self.isExpanded = isExpanded

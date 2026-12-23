@@ -72,11 +72,26 @@ public struct OrbiterBot: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public struct OrbiterEngineOption: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let providers: [AgentProviderOption]
+    public let defaultProviderID: String?
+
+    public init(id: String, name: String, providers: [AgentProviderOption] = [], defaultProviderID: String? = nil) {
+        self.id = id
+        self.name = name
+        self.providers = providers
+        self.defaultProviderID = defaultProviderID
+    }
+}
+
 /// Directory entries stay small. Load a single configuration only when editing.
 public struct OrbiterDirectory: Codable, Equatable, Sendable {
     public var lifecycleVersion: Int?
     public var managementVersion: Int?
     public var archived: [OrbieChatConversation]?
+    public var availableEngines: [OrbiterEngineOption]?
     public let bots: [OrbieChatConversation]
     public let history: [OrbieChatConversation]
     public let vocabularyID: String?
@@ -85,7 +100,7 @@ public struct OrbiterDirectory: Codable, Equatable, Sendable {
     public let providerID: String?
     public let nextOffset: Int?
 
-    public init(bots: [OrbieChatConversation], history: [OrbieChatConversation], vocabularyID: String?, timeZoneID: String, engine: String, providerID: String?, nextOffset: Int?) {
+    public init(bots: [OrbieChatConversation], history: [OrbieChatConversation], vocabularyID: String?, timeZoneID: String, engine: String, providerID: String?, nextOffset: Int?, availableEngines: [OrbiterEngineOption]? = nil) {
         self.bots = bots
         self.history = history
         self.vocabularyID = vocabularyID
@@ -93,6 +108,7 @@ public struct OrbiterDirectory: Codable, Equatable, Sendable {
         self.engine = engine
         self.providerID = providerID
         self.nextOffset = nextOffset
+        self.availableEngines = availableEngines
     }
 }
 

@@ -35,7 +35,8 @@ enum TmuxWindowCreation {
             core: core,
             worktree: request.worktree,
             providerID: provider?.isEmpty == false ? provider : nil,
-            overridingArguments: request.extraArgs
+            overridingArguments: request.extraArgs,
+            modelSelection: request.modelSelection
         )
     }
 

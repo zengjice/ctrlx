@@ -89,10 +89,31 @@ public struct MenuBarExtraView: View {
         }
         Button("Dashboard…", action: showDashboard)
             .accessibilityIdentifier("menubar-dashboard")
-        Button("Orbie…") {
-            coordinator.presentOrbiePanel(openWindow: openWindow)
+        if settings.pairedHosts.isEmpty {
+            Button("Orbie…") {
+                coordinator.presentOrbiePanel(openWindow: openWindow, hostID: OrbiePanelController.localHostID)
+            }
+            .accessibilityIdentifier("menubar-orbie")
+        } else {
+            Menu("Orbie") {
+                Button("This Mac") {
+                    coordinator.presentOrbiePanel(openWindow: openWindow, hostID: OrbiePanelController.localHostID)
+                }
+                Divider()
+                ForEach(settings.pairedHosts) { host in
+                    let online = coordinator.viewerConnectionManager?.connection(for: host.id)?.isHostConnected == true
+                    let name = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
+                    Button(online ? name : "\(name) · Offline") {
+                        coordinator.presentOrbiePanel(
+                            openWindow: openWindow,
+                            hostID: host.id,
+                            expectedHostUUID: coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id]?.scope.hostID
+                        )
+                    }
+                }
+            }
+            .accessibilityIdentifier("menubar-orbie")
         }
-        .accessibilityIdentifier("menubar-orbie")
         Button("Workflows…") {
             NSApp.setActivationPolicy(.regular)
             openWindow(id: "workflows")
@@ -247,6 +268,13 @@ public struct MenuBarExtraView: View {
 
     private func localRoomButton(for session: AgentSession) -> some View {
         Button {
+            if
+                let agentID = coordinator.agentID(forPane: session.paneId),
+                agentID.resolve(in: coordinator.orbieChatTargets, identity: { $0.agentID }).value != nil {
+                coordinator.configureOrbiePanel(openWindow: openWindow)
+                coordinator.openAgentNotification(agentID, pairID: nil)
+                return
+            }
             coordinator.pendingMenuBarSelection = .local(paneId: session.paneId)
             NSApp.setActivationPolicy(.regular)
             openWindow(id: "panes")
@@ -265,6 +293,17 @@ public struct MenuBarExtraView: View {
 
     private func remoteRoomButton(for session: AgentSession, host: PairedHost) -> some View {
         Button {
+            if
+                let catalog = coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id],
+                let pane = coordinator.remoteRoomStore?.paneState(for: session.paneId, hostId: host.id),
+                let paneID = pane.workspaceIdentity?.paneID {
+                let agentID = AgentID(hostID: catalog.scope.hostID, paneID: paneID)
+                if catalog.orbieConversation(agentID: agentID, pairID: host.id) != nil {
+                    coordinator.configureOrbiePanel(openWindow: openWindow)
+                    coordinator.openAgentNotification(agentID, pairID: host.id)
+                    return
+                }
+            }
             coordinator.pendingMenuBarSelection = .remote(
                 hostId: host.id,
                 hostName: host.displayName,

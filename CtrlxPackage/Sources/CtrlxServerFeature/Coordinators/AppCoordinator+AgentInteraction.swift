@@ -136,15 +136,11 @@ extension AppCoordinator {
         setupOrbie(hostID: hostID, paths: paths, interaction: messages)
         setupOrbiters(hostID: hostID, paths: paths, interaction: messages)
         guard let orbiters else { throw AgentWorkflowError("Orbiters could not start.") }
-        let management = OrbieManagementService(orbiters: orbiters, interaction: messages, workflows: { [weak self] in self?.agentWorkflowService }, engines: { [weak self] in
-            .array(self?.workflowAgentLaunchOptions().map { agent in
-                .object([
-                    "id": .string(agent.id),
-                    "name": .string(agent.name),
-                    "defaultProviderID": agent.defaultProviderID.map(JSONValue.string) ?? .null,
-                    "providers": .array(agent.providers.map { .object(["id": .string($0.id), "name": .string($0.name)]) }),
-                ])
-            } ?? [])
+        let management = OrbieManagementService(orbiters: orbiters, interaction: messages, workflows: { [weak self] in self?.agentWorkflowService }, engines: { [weak self] query in
+            await self?.orbieEnginesPayload(query) ?? .array([])
+        }, validateLaunchModel: { [weak self] pluginID, providerID, selection in
+            guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+            return try await validateOrbieLaunchModel(pluginID: pluginID, providerID: providerID, selection: selection)
         }, open: { [weak self] id in
             guard let self else { throw CancellationError() }
             let pane = try await resolveOrbiterPane(id)
@@ -159,6 +155,26 @@ extension AppCoordinator {
             return try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
         }, tabPanes: { [weak self] in
             await self?.windowManager.paneStates ?? [:]
+        }, tabModels: { [weak self] in
+            await MainActor.run {
+                guard let catalogs = self?.agentModelCatalogs else { return [:] }
+                var result: [String: OrbieCachedTabModel] = [:]
+                for (paneID, cache) in catalogs {
+                    guard
+                        let pluginID = cache.pluginID,
+                        let conversationID = cache.conversationID, !conversationID.isEmpty,
+                        let selection = cache.selection else {
+                        continue
+                    }
+                    result[paneID] = OrbieCachedTabModel(
+                        pluginID: pluginID,
+                        runtimeID: cache.runtimeID,
+                        conversationID: conversationID,
+                        selection: selection
+                    )
+                }
+                return result
+            }
         }, tabHistory: { [weak self] instance, before in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await agentChatMessages(instance, request: .init(before: before), appendPendingReceipts: false)

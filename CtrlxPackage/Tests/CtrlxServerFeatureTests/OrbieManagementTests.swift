@@ -1,6 +1,9 @@
+import CodexPluginCore
 import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -16,7 +19,11 @@ struct OrbieManagementTests {
         let workflow: AgentWorkflowService
         let query: OrbieQueryService
         let peer: PluginIngressPeer
-        init(nativeChat: Bool = false) async throws {
+        init(
+            nativeChat: Bool = false,
+            engines: @escaping (OrbieEnginesQuery) async throws -> JSONValue = { _ in .array([]) },
+            validateLaunchModel: @escaping (String, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, selection in selection }
+        ) async throws {
             let f = try await AgentInteractionTestSupport(nativeChat: nativeChat)
             self.f = f
             let main = await f.orbie()
@@ -32,7 +39,14 @@ struct OrbieManagementTests {
             self.workflowStore = store
             let service = AgentWorkflowService(store: store, scan: { _ in await f.observations }, schedule: { _ in })
             self.workflow = service
-            let management = OrbieManagementService(orbiters: orbiters, interaction: f.interaction, workflows: { service }, vocabulary: .fileBacked(url: f.root.appendingPathComponent("vocabulary.json")))
+            let management = OrbieManagementService(
+                orbiters: orbiters,
+                interaction: f.interaction,
+                workflows: { service },
+                vocabulary: .fileBacked(url: f.root.appendingPathComponent("vocabulary.json")),
+                engines: engines,
+                validateLaunchModel: validateLaunchModel
+            )
             self.query = OrbieQueryService(orbie: .init(paths: f.paths, hostID: f.hostID), orbiters: .init(paths: f.paths, hostID: f.hostID), interaction: f.interaction, workflows: { try await service.snapshot() }, inspect: { $0 }, manage: { request, caller in
                 try await management.handle(request, caller: caller)
             })
@@ -842,5 +856,438 @@ struct OrbieManagementTests {
         #expect(archive.definitions.first?.initialInput.text == "Template" && archive.definitions.first?.agentTargets == nil)
         #expect(try await manager.handle(.init(id: "retry", method: "orbie.workflows.start", params: params), caller: caller)["run"] != nil)
         try await x.f.cleanup()
+    }
+
+    @Test
+    func enginesQueryForwardsOptionsAndReturnsModelLaunchVersion() async throws {
+        var received: [OrbieEnginesQuery] = []
+        let x = try await Fixture(engines: { query in
+            received.append(query)
+            return .array([.object(["id": .string(query.pluginID ?? "codex"), "supportsModelSelection": .bool(true)])])
+        })
+        let basic = await x.call("engines")
+        #expect(basic.ok)
+        #expect(basic.result?["modelLaunchVersion"] == .int(1))
+        #expect(received.last == OrbieEnginesQuery())
+
+        let filtered = await x.call("engines", [
+            "includeModels": .bool(true),
+            "pluginID": .string("claude-code"),
+            "providerID": .string("anthropic"),
+            "refresh": .bool(true),
+        ])
+        #expect(filtered.ok)
+        #expect(received.last == OrbieEnginesQuery(includeModels: true, pluginID: "claude-code", providerID: "anthropic", refresh: true))
+
+        let badProvider = await x.call("engines", ["providerID": .string("anthropic")])
+        #expect(!badProvider.ok)
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func resolveCatalogModelHandlesExactAntigravityVariantsAndConflicts() throws {
+        let models = [
+            AgentModelOption(id: "gemini-4-neon-low", name: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high"),
+            AgentModelOption(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium"),
+        ]
+        let exact = try #require(AppCoordinator.resolveCatalogModel(.init(model: "gpt-5.4", effort: "high"), in: models, pluginID: "codex"))
+        #expect(exact.option.id == "gpt-5.4" && exact.resolvedEffort == "high")
+
+        let agyVariant = try #require(AppCoordinator.resolveCatalogModel(.init(model: "gemini-4-neon-xhigh", effort: nil), in: models, pluginID: "antigravity"))
+        #expect(agyVariant.option.id == "gemini-4-neon-low" && agyVariant.resolvedEffort == "xhigh")
+
+        let agyMatching = try #require(AppCoordinator.resolveCatalogModel(.init(model: "gemini-4-neon-xhigh", effort: "xhigh"), in: models, pluginID: "antigravity"))
+        #expect(agyMatching.option.id == "gemini-4-neon-low" && agyMatching.resolvedEffort == "xhigh")
+
+        #expect(AppCoordinator.resolveCatalogModel(.init(model: "gemini-4-neon-xhigh", effort: "low"), in: models, pluginID: "antigravity") == nil)
+        #expect(AppCoordinator.resolveCatalogModel(.init(model: "unknown-model", effort: nil), in: models, pluginID: "codex") == nil)
+    }
+
+    @Test
+    func orbieAccountMatchingScopesToBuiltInDefaultPrimaryPoolAndNeverBlocksCustomProviders() {
+        let depletedPrimary = DashboardAccount(
+            id: "/Users/me/.codex:codex",
+            pluginID: "codex",
+            providerName: "Codex",
+            label: "me@example.com",
+            configurationLabel: "Default",
+            identity: .init(providerID: "openai", accountID: "u1", workspaceID: "w1", poolID: "codex"),
+            authentication: .signedIn,
+            availability: .available,
+            limitReached: true
+        )
+        let healthySecondary = DashboardAccount(
+            id: "/Users/me/.codex:codex_spark",
+            pluginID: "codex",
+            providerName: "Codex",
+            label: "me@example.com",
+            configurationLabel: "Default",
+            identity: .init(providerID: "openai", accountID: "u1", workspaceID: "w1", poolID: "codex_spark"),
+            authentication: .signedIn,
+            availability: .available,
+            limitReached: false
+        )
+        let workConfig = DashboardAccount(
+            id: "/Users/me/.codex-work:codex",
+            pluginID: "codex",
+            providerName: "Codex",
+            label: "work@example.com",
+            configurationLabel: "Work",
+            identity: .init(providerID: "openai", accountID: "u2", workspaceID: "w2", poolID: "codex"),
+            authentication: .signedIn,
+            availability: .available,
+            limitReached: false
+        )
+        let claudeDefault = DashboardAccount(
+            id: "/Users/me/.claude",
+            pluginID: "claude-code",
+            providerName: "Claude Code",
+            label: "me@example.com",
+            configurationLabel: "Default",
+            identity: .init(providerID: "anthropic", accountID: "c1", workspaceID: "o1", poolID: "claude-code"),
+            authentication: .signedIn,
+            availability: .available,
+            limitReached: true
+        )
+
+        // Independent custom API Providers must never inherit depleted built-in subscription quotas.
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "codex", effectiveProviderID: "openrouter", in: [depletedPrimary]) == nil)
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "claude-code", effectiveProviderID: "bedrock", in: [claudeDefault]) == nil)
+
+        // Built-in default/explicit Providers still report their genuine primary default pool.
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "codex", effectiveProviderID: nil, in: [healthySecondary, workConfig, depletedPrimary])?.id == depletedPrimary.id)
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "codex", effectiveProviderID: "openai", in: [depletedPrimary])?.id == depletedPrimary.id)
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "codex", effectiveProviderID: "openai", in: [healthySecondary, depletedPrimary])?.limitReached == true)
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "claude-code", effectiveProviderID: "anthropic", in: [claudeDefault])?.limitReached == true)
+
+        // A lone secondary Codex pool (with or without verified identity) must never masquerade as the primary subscription pool.
+        let depletedSecondary = DashboardAccount(
+            id: "/Users/me/.codex:codex_spark",
+            pluginID: "codex",
+            providerName: "Codex",
+            label: "me@example.com",
+            configurationLabel: "Default",
+            identity: .init(providerID: "openai", accountID: "u1", workspaceID: "w1", poolID: "codex_spark"),
+            authentication: .signedIn,
+            availability: .available,
+            limitReached: true
+        )
+        let unverifiedSecondary = DashboardAccount(
+            id: "/Users/me/.codex:codex_spark",
+            pluginID: "codex",
+            providerName: "Codex",
+            label: "Default",
+            configurationLabel: "Default",
+            identity: nil,
+            authentication: .signedIn,
+            availability: .available,
+            limitReached: true
+        )
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "codex", effectiveProviderID: "openai", in: [depletedSecondary]) == nil)
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "codex", effectiveProviderID: nil, in: [unverifiedSecondary]) == nil)
+
+        // Lone or multiple non-Default configuration roots must not represent the Default built-in Provider.
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "codex", effectiveProviderID: "openai", in: [workConfig]) == nil)
+        #expect(AppCoordinator.matchingOrbieAccount(pluginID: "codex", effectiveProviderID: "openai", in: [workConfig, DashboardAccount(id: "/other:codex", pluginID: "codex", providerName: "Codex", label: "x", configurationLabel: "Other")]) == nil)
+    }
+
+    @Test
+    func orbieAccountSummaryMirrorsDashboardFreshnessAndCompleteness() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let identity = DashboardAccountIdentity(providerID: "openai", accountID: "u1", workspaceID: "w1", poolID: "codex")
+
+        func makeHost(
+            account: DashboardAccount,
+            observedAge: TimeInterval = 30,
+            receivedAge: TimeInterval = 10,
+            error: String? = nil
+        ) -> DashboardHost {
+            let generated = now.addingTimeInterval(-receivedAge)
+            var acct = account
+            acct.quotaObservedAt = generated.addingTimeInterval(-max(0, observedAge - receivedAge))
+            let snapshot = DashboardSnapshot(
+                hostID: UUID(),
+                generatedAt: generated,
+                timeZoneIdentifier: "UTC",
+                accounts: [acct]
+            )
+            return DashboardHost(
+                id: "local",
+                name: "This Mac",
+                isLocal: true,
+                isConnected: true,
+                isSupported: true,
+                snapshot: snapshot,
+                requestedAt: generated.addingTimeInterval(-1),
+                receivedAt: generated,
+                error: error
+            )
+        }
+
+        func encode(_ host: DashboardHost) throws -> [String: JSONValue] {
+            let account = try #require(host.snapshot?.accounts.first)
+            guard case let .object(dict) = AppCoordinator.encodeOrbieAccountSummary(account, on: host, at: now) else {
+                throw AgentWorkflowError("Expected account JSON object")
+            }
+            return dict
+        }
+
+        // 1. Current primary pool with 80% remaining -> reports 80% and limitReached: false.
+        let healthy = makeHost(account: DashboardAccount(
+            id: "/Users/me/.codex:codex", pluginID: "codex", providerName: "Codex",
+            label: "me@example.com", configurationLabel: "Default", identity: identity,
+            authentication: .signedIn, availability: .available,
+            windows: [
+                .init(id: "primary", title: "5 hours", usedPercent: 20, durationMinutes: 300, resetsAt: now.addingTimeInterval(3_600)),
+                .init(id: "secondary", title: "7 days", usedPercent: 10, durationMinutes: 10_080, resetsAt: now.addingTimeInterval(86_400)),
+            ],
+            limitReached: false
+        ))
+        let healthyJSON = try encode(healthy)
+        #expect(healthyJSON["lowestRemainingPercent"] == .int(80))
+        #expect(healthyJSON["limitReached"] == .bool(false))
+        #expect(healthyJSON["lowestWindow"] == .string("5 hours"))
+
+        // 2. Current primary pool truly depleted -> reports 0% and limitReached: true.
+        let depleted = makeHost(account: DashboardAccount(
+            id: "/Users/me/.codex:codex", pluginID: "codex", providerName: "Codex",
+            label: "me@example.com", configurationLabel: "Default", identity: identity,
+            authentication: .signedIn, availability: .available,
+            windows: [
+                .init(id: "primary", title: "5 hours", usedPercent: 100, durationMinutes: 300, resetsAt: now.addingTimeInterval(3_600)),
+            ],
+            limitReached: true
+        ))
+        let depletedJSON = try encode(depleted)
+        #expect(depletedJSON["lowestRemainingPercent"] == .int(0))
+        #expect(depletedJSON["limitReached"] == .bool(true))
+
+        // 3. Stale 10-minute reading -> omits quota percentages and limitReached.
+        let stale = makeHost(account: DashboardAccount(
+            id: "/Users/me/.codex:codex", pluginID: "codex", providerName: "Codex",
+            label: "me@example.com", configurationLabel: "Default", identity: identity,
+            authentication: .signedIn, availability: .available,
+            windows: [
+                .init(id: "primary", title: "5 hours", usedPercent: 20, durationMinutes: 300, resetsAt: now.addingTimeInterval(3_600)),
+            ],
+            limitReached: false
+        ), observedAge: 600)
+        let staleJSON = try encode(stale)
+        #expect(staleJSON["lowestRemainingPercent"] == nil && staleJSON["limitReached"] == nil && staleJSON["lowestWindow"] == nil && staleJSON["resetsAt"] == nil)
+
+        // 4. Short window already reset while weekly window is 80% remaining and stale limitReached is true -> omits quota fields.
+        let shortReset = makeHost(account: DashboardAccount(
+            id: "/Users/me/.codex:codex", pluginID: "codex", providerName: "Codex",
+            label: "me@example.com", configurationLabel: "Default", identity: identity,
+            authentication: .signedIn, availability: .available,
+            windows: [
+                .init(id: "primary", title: "5 hours", usedPercent: 100, durationMinutes: 300, resetsAt: now.addingTimeInterval(-60)),
+                .init(id: "secondary", title: "7 days", usedPercent: 20, durationMinutes: 10_080, resetsAt: now.addingTimeInterval(86_400)),
+            ],
+            limitReached: true
+        ))
+        let shortResetJSON = try encode(shortReset)
+        #expect(shortResetJSON["lowestRemainingPercent"] == nil && shortResetJSON["limitReached"] == nil && shortResetJSON["lowestWindow"] == nil)
+
+        // 5. Only window has reset -> omits stale limitReached: true.
+        let onlyReset = makeHost(account: DashboardAccount(
+            id: "/Users/me/.codex:codex", pluginID: "codex", providerName: "Codex",
+            label: "me@example.com", configurationLabel: "Default", identity: identity,
+            authentication: .signedIn, availability: .available,
+            windows: [
+                .init(id: "primary", title: "5 hours", usedPercent: 100, durationMinutes: 300, resetsAt: now.addingTimeInterval(-30)),
+            ],
+            limitReached: true
+        ))
+        let onlyResetJSON = try encode(onlyReset)
+        #expect(onlyResetJSON["lowestRemainingPercent"] == nil && onlyResetJSON["limitReached"] == nil)
+
+        // 6. Window reset AND refresh failed -> keeps availability="failed" & detail, omits stale limitReached and percentages.
+        let failed = makeHost(account: DashboardAccount(
+            id: "/Users/me/.codex:codex", pluginID: "codex", providerName: "Codex",
+            label: "me@example.com", configurationLabel: "Default", identity: identity,
+            authentication: .unknown, availability: .failed,
+            detail: "Codex quota refresh timed out. Showing the last observation.",
+            windows: [
+                .init(id: "primary", title: "5 hours", usedPercent: 100, durationMinutes: 300, resetsAt: now.addingTimeInterval(-30)),
+            ],
+            limitReached: true
+        ))
+        let failedJSON = try encode(failed)
+        #expect(failedJSON["availability"] == .string("failed"))
+        #expect(failedJSON["detail"] == .string("Codex quota refresh timed out. Showing the last observation."))
+        #expect(failedJSON["lowestRemainingPercent"] == nil && failedJSON["limitReached"] == nil && failedJSON["lowestWindow"] == nil)
+    }
+
+    @Test
+    func agentsCreateRetryWithModelIsIdempotentEvenWhenCatalogBecomesUnavailable() async throws {
+        var catalogAvailable = true
+        var validationCalls = 0
+        let x = try await Fixture(validateLaunchModel: { pluginID, _, selection in
+            validationCalls += 1
+            guard catalogAvailable else {
+                throw AgentModelError("Model catalog unavailable")
+            }
+            if pluginID == "antigravity", selection.model == "gemini-4-neon-xhigh", selection.effort == nil {
+                return AgentModelSelection(model: "gemini-4-neon-low", effort: "xhigh")
+            }
+            throw AgentModelError("Unsupported model")
+        })
+
+        let requestID = UUID()
+        let params: [String: JSONValue] = [
+            "requestID": .string(requestID.uuidString),
+            "title": .string("Reviewer"),
+            "goal": .string("Review changes"),
+            "directory": .string(x.f.root.path),
+            "pluginID": .string("antigravity"),
+            "model": .string("gemini-4-neon-xhigh"),
+        ]
+        let first = await x.call("agents.create", params)
+        #expect(first.ok, "\(first.error?.message ?? "")")
+        let createdID = try #require(first.result?["id"]?.stringValue)
+        #expect(validationCalls == 1 && x.f.launches.count == 2)
+        #expect(x.f.launchedModels[requestID] == .init(model: "gemini-4-neon-low", effort: "xhigh"))
+
+        // Catalog becomes unavailable; exact retry must return the existing ID without re-probing or relaunching.
+        catalogAvailable = false
+        let retry = await x.call("agents.create", params)
+        #expect(retry.ok, "\(retry.error?.message ?? "")")
+        #expect(retry.result?["id"] == .string(createdID))
+        #expect(validationCalls == 1 && x.f.launches.count == 2)
+
+        // Mutating model or effort under the same requestID must still be rejected.
+        var mutatedModel = params
+        mutatedModel["model"] = .string("gemini-4-neon-low")
+        #expect(await !x.call("agents.create", mutatedModel).ok)
+        var mutatedEffort = params
+        mutatedEffort["effort"] = .string("low")
+        #expect(await !x.call("agents.create", mutatedEffort).ok)
+
+        // A brand-new requestID while catalog is unavailable must still fail closed before launching.
+        var fresh = params
+        fresh["requestID"] = .string(UUID().uuidString)
+        #expect(await !x.call("agents.create", fresh).ok)
+        #expect(x.f.launches.count == 2)
+
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func warmCachedModelsNeverBorrowsOtherProviderLivePaneCatalog() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-orbie-warm-cache-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+            // Live pane for Provider A has an exclusive model catalog.
+            coordinator.agentModelCatalogs["%1"] = AgentModelRuntimeCache(
+                runtimeID: "501:10:100:0",
+                models: [.init(id: "provider-a-only", name: "Provider A Only", efforts: [], defaultEffort: nil)],
+                pluginID: "codex",
+                conversationID: "conv-a"
+            )
+
+            // Cold query for default Provider B must NOT borrow Provider A's pane catalog.
+            #expect(coordinator.warmCachedModels(pluginID: "codex", providerID: "provider-b", now: now) == nil)
+            #expect(coordinator.warmCachedModels(pluginID: "codex", providerID: nil, now: now) == nil)
+
+            // Valid cache for Provider B returns B's models only for B, within TTL and current settings revision.
+            let bModels = [AgentModelOption(id: "provider-b-only", name: "Provider B Only", efforts: [], defaultEffort: nil)]
+            coordinator.orbieModelCatalogCache["codex|provider-b"] = OrbieModelCatalogCacheEntry(
+                settingsRevision: coordinator.pluginSettingsRevision,
+                fetchedAt: now,
+                models: bModels
+            )
+            #expect(coordinator.warmCachedModels(pluginID: "codex", providerID: "provider-b", now: now.addingTimeInterval(60)) == bModels)
+            #expect(coordinator.warmCachedModels(pluginID: "codex", providerID: "provider-c", now: now.addingTimeInterval(60)) == nil)
+            #expect(coordinator.warmCachedModels(pluginID: "codex", providerID: "provider-b", now: now.addingTimeInterval(301)) == nil)
+
+            // Saving plugin settings bumps pluginSettingsRevision and invalidates the cached entry.
+            #expect(await coordinator.setPluginSettings(id: "codex", Data("{}".utf8)) == nil)
+            #expect(coordinator.warmCachedModels(pluginID: "codex", providerID: "provider-b", now: now.addingTimeInterval(10)) == nil)
+        }
+    }
+
+    @Test
+    func staleInFlightModelProbeCannotOverwriteNewerRevisionCacheOrApproveRemovedModel() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-orbie-stale-probe-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            await registry.enable("codex", host: MockPluginHost(), env: PluginEnv(
+                pluginRoot: root.appendingPathComponent("plugin"), stateDir: root,
+                appVersion: "test", settings: Data("{}".utf8), marketplaceSource: root
+            ))
+            coordinator.pluginRegistry = registry
+            defer { Task { await registry.disable("codex") } }
+
+            // 1. Stale probe returning after settings revision bump must NOT overwrite newer cache.
+            var staleContinuation: CheckedContinuation<[AgentModelOption], any Error>?
+            var staleStarted = false
+            let staleTask = Task { @MainActor in
+                try await coordinator.cachedOrbieProviderModels(pluginID: "codex", providerID: "openai", refresh: true) { _, _ in
+                    staleStarted = true
+                    return try await withCheckedThrowingContinuation { continuation in
+                        staleContinuation = continuation
+                    }
+                }
+            }
+            while !staleStarted {
+                await Task.yield()
+            }
+            #expect(await coordinator.setPluginSettings(id: "codex", Data("{}".utf8)) == nil)
+            let freshModels = [AgentModelOption(id: "new-model", name: "New Model", efforts: ["high"], defaultEffort: "high")]
+            let rev2 = coordinator.pluginSettingsRevision
+            coordinator.orbieModelCatalogCache["codex|openai"] = OrbieModelCatalogCacheEntry(
+                settingsRevision: rev2,
+                fetchedAt: Date(),
+                models: freshModels
+            )
+            staleContinuation?.resume(returning: [.init(id: "removed-model", name: "Removed Model", efforts: [], defaultEffort: nil)])
+            await #expect(throws: AgentModelError.self) { _ = try await staleTask.value }
+            #expect(coordinator.orbieModelCatalogCache["codex|openai"]?.models == freshModels)
+            #expect(coordinator.orbieModelCatalogCache["codex|openai"]?.settingsRevision == rev2)
+
+            // 2. validateOrbieLaunchModel must re-resolve against the newer revision and reject removed models.
+            coordinator.orbieModelCatalogCache.removeAll()
+            var callCount = 0
+            await #expect(throws: AgentModelError.self) {
+                _ = try await coordinator.validateOrbieLaunchModel(
+                    pluginID: "codex",
+                    providerID: "openai",
+                    selection: .init(model: "removed-model", effort: nil)
+                ) { _, _ in
+                    callCount += 1
+                    if callCount == 1 {
+                        _ = await coordinator.setPluginSettings(id: "codex", Data("{}".utf8))
+                        return [.init(id: "removed-model", name: "Removed Model", efforts: [], defaultEffort: nil)]
+                    }
+                    return freshModels
+                }
+            }
+            #expect(callCount >= 2)
+            #expect(coordinator.orbieModelCatalogCache["codex|openai"]?.models == freshModels)
+
+            // Valid model under the new revision succeeds normally.
+            let approved = try await coordinator.validateOrbieLaunchModel(
+                pluginID: "codex",
+                providerID: "openai",
+                selection: .init(model: "new-model", effort: "high")
+            ) { _, _ in freshModels }
+            #expect(approved == .init(model: "new-model", effort: "high"))
+        }
     }
 }

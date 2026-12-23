@@ -207,4 +207,39 @@ struct CodexModelControlsTests {
             try await CodexPluginCore().selectModel(.init(model: modelID, effort: "high"), models: models, terminal: terminal)
         }
     }
+
+    @Test
+    func launchModelArgumentsInjectModelAndEffortAndPreserveRuntimeFlags() throws {
+        let core = CodexPluginCore()
+        #expect(core.supportsLaunchModelSelection)
+        let base = LaunchCommand(
+            command: "codex",
+            args: [
+                "--dangerously-bypass-hook-trust",
+                "--no-daemon",
+                "-c", "otel.log_user_prompt=false",
+                "-c", "model_provider=\"custom\"",
+                "-m", "old-model",
+                "-c", "model=\"legacy\"",
+                "-c", "model_reasoning_effort=\"low\"",
+            ],
+            env: ["CODEX_HOME": "/tmp/codex"]
+        )
+        let updated = try core.applyingLaunchModel(.init(model: "gpt-5.4", effort: "high"), to: base)
+        #expect(updated.command == "codex")
+        #expect(updated.env == base.env)
+        #expect(updated.args.contains("--dangerously-bypass-hook-trust"))
+        #expect(updated.args.contains("--no-daemon"))
+        #expect(updated.args.contains("otel.log_user_prompt=false"))
+        #expect(updated.args.contains("model_provider=\"custom\""))
+        #expect(!updated.args.contains("old-model"))
+        #expect(!updated.args.contains("model=\"legacy\""))
+        #expect(!updated.args.contains("model_reasoning_effort=\"low\""))
+        #expect(updated.args.contains("model=\"gpt-5.4\""))
+        #expect(updated.args.contains("model_reasoning_effort=\"high\""))
+
+        let modelOnly = try core.applyingLaunchModel(.init(model: "gpt-5.4", effort: nil), to: base)
+        #expect(modelOnly.args.contains("model=\"gpt-5.4\""))
+        #expect(!modelOnly.args.contains { $0.hasPrefix("model_reasoning_effort=") })
+    }
 }

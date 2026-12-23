@@ -13,6 +13,37 @@ extension CodexPluginCore: AgentModelProviding {
         workflowComposer
     }
 
+    public nonisolated var supportsLaunchModelSelection: Bool {
+        true
+    }
+
+    public nonisolated func applyingLaunchModel(_ selection: AgentModelSelection, to command: LaunchCommand) throws -> LaunchCommand {
+        guard AgentProviderModels.isValidID(selection.model), !selection.model.hasPrefix("-") else {
+            throw AgentModelError("Choose a valid \(distribution.displayName) model ID.")
+        }
+        if let effort = selection.effort {
+            guard Self.safeModelArgument(effort), !effort.hasPrefix("-") else {
+                throw AgentModelError("Choose a valid \(distribution.displayName) reasoning effort.")
+            }
+        }
+        var args = AgentLaunchModelArguments.stripping(
+            valueFlags: ["--model", "-m"],
+            configFlags: ["-c", "--config"],
+            configKeys: ["model", "model_reasoning_effort"],
+            from: command.args
+        )
+        args += ["-c", "model=\(Self.tomlString(selection.model))"]
+        if let effort = selection.effort {
+            args += ["-c", "model_reasoning_effort=\(Self.tomlString(effort))"]
+        }
+        return LaunchCommand(
+            command: command.command,
+            args: args,
+            env: command.env,
+            unsetEnvironment: command.unsetEnvironment
+        )
+    }
+
     public nonisolated func modelRuntimeIssue(_ context: AgentModelContext) -> String? {
         guard let version = context.discoveryVersion, !version.isEmpty else {
             return "The model discovery CLI version could not be read. Use /model in this terminal."

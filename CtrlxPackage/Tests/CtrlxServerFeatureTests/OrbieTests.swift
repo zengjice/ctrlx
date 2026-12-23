@@ -152,4 +152,13 @@ struct OrbieTests {
         #expect(service.draft == "existing\n\nselected reply" && f.writes.isEmpty)
         try await f.cleanup()
     }
+
+    @Test
+    func roleRevisionThreeIncludesPolicyGuidanceAndRetainsV2ForAutoMigration() {
+        #expect(OrbieStore.roleRevision == 3)
+        #expect(OrbieStore.instructions.contains("orbie engines --models"))
+        #expect(OrbieStore.instructions.contains("--model"))
+        #expect(OrbieStore.instructions.contains("--effort"))
+        #expect(OrbieStore.previousInstructions.contains(Data(OrbieStore.botDelegationInstructions.utf8)))
+    }
 }

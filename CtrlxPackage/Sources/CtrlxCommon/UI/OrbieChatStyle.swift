@@ -8,23 +8,59 @@ public struct OrbieChatIdentity: View {
     let title: String
     let subtitle: String?
     let isOrbiter: Bool
+    let icon: String?
+    let compact: Bool
 
-    public init(title: String, subtitle: String? = nil, isOrbiter: Bool = false) {
+    public init(title: String, subtitle: String? = nil, isOrbiter: Bool = false, icon: String? = nil, compact: Bool = false) {
         self.title = title
         self.subtitle = subtitle
         self.isOrbiter = isOrbiter
+        self.icon = icon
+        self.compact = compact
+    }
+
+    /// Splits a leading Bot icon prefix (e.g. `"📖 Vocabulary"`) so the icon renders
+    /// cleanly inside the avatar circle without duplicating next to a branch symbol.
+    public static func splitTitle(_ title: String, explicitIcon: String? = nil) -> (icon: String?, displayTitle: String) {
+        if let explicitIcon, !explicitIcon.isEmpty {
+            let prefix = explicitIcon + " "
+            if title.hasPrefix(prefix), title.count > prefix.count {
+                return (explicitIcon, String(title.dropFirst(prefix.count)))
+            }
+            return (explicitIcon, title)
+        }
+        guard
+            let first = title.first,
+            let spaceIndex = title.index(title.startIndex, offsetBy: 1, limitedBy: title.endIndex),
+            spaceIndex < title.endIndex,
+            title[spaceIndex] == " ",
+            first.unicodeScalars.contains(where: { !$0.isASCII }) else {
+            return (nil, title)
+        }
+        let rest = String(title[title.index(after: spaceIndex)...]).trimmingCharacters(in: .whitespaces)
+        guard !rest.isEmpty else { return (nil, title) }
+        return (String(first), rest)
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
-            (isOrbiter ? Symbols.arrowTriangleBranch : Symbols.sparkles).image
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(OrbieChatStyle.accent)
-                .frame(width: 34, height: 34)
-                .background(OrbieChatStyle.accent.opacity(0.13), in: Circle())
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline).lineLimit(1)
+        let resolved = isOrbiter ? Self.splitTitle(title, explicitIcon: icon) : (icon: nil as String?, displayTitle: title)
+        let avatarSize: CGFloat = compact ? 26 : 34
+        HStack(spacing: compact ? 8 : 10) {
+            Group {
+                if let glyph = resolved.icon {
+                    Text(glyph)
+                        .font(.system(size: compact ? 13 : 16))
+                } else {
+                    (isOrbiter ? Symbols.arrowTriangleBranch : Symbols.sparkles).image
+                        .font(.system(size: compact ? 13 : 16, weight: .medium))
+                        .foregroundStyle(OrbieChatStyle.accent)
+                }
+            }
+            .frame(width: avatarSize, height: avatarSize)
+            .background(OrbieChatStyle.accent.opacity(0.13), in: Circle())
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: compact ? 1 : 2) {
+                Text(resolved.displayTitle).font(compact ? .subheadline.weight(.semibold) : .headline).lineLimit(1)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }

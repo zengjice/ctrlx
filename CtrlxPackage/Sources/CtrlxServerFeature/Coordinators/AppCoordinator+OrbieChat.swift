@@ -403,7 +403,15 @@ extension AppCoordinator {
         case let .orbiterDirectory(offset):
             guard let activeOrbiters else { throw AgentWorkflowError("Orbiters are unavailable.") }
             try await activeOrbiters.loadIndex()
-            response.directory = try activeOrbiters.directory(offset: offset, engine: orbie?.record?.creation?.pluginID ?? "codex", providerID: orbie?.record?.creation?.providerID)
+            let availableEngines = workflowAgentLaunchOptions()
+                .filter { OrbieChatWire.engineIDs.contains($0.id) }
+                .map { OrbiterEngineOption(id: $0.id, name: $0.name, providers: $0.providers, defaultProviderID: $0.defaultProviderID) }
+            response.directory = try activeOrbiters.directory(
+                offset: offset,
+                engine: orbie?.record?.creation?.pluginID ?? "codex",
+                providerID: orbie?.record?.creation?.providerID,
+                availableEngines: availableEngines.isEmpty ? nil : availableEngines
+            )
         case let .orbiterSettings(id):
             guard let record = activeOrbiters?.record(forChatID: id), let bot = record.bot, bot.effectiveState != .deleted else { throw AgentWorkflowError("This Orbiter is no longer available.") }
             response.bot = bot

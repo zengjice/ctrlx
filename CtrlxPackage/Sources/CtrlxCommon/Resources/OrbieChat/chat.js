@@ -1329,9 +1329,19 @@
             row.body.replaceChildren(node('p', 'issue', model.answer ? 'Preparing reply…' : ''));
           }
         }
+        const delegationActions = (model.delegationReports?.length ? (model.actions || []).filter(a => a.id.startsWith('workflow-run:') || a.id.startsWith('executor:') || a.id.startsWith('orbiter:')) : []);
+        const prevDelegationActions = (previous?.delegationReports?.length ? (previous?.actions || []).filter(a => a.id.startsWith('workflow-run:') || a.id.startsWith('executor:') || a.id.startsWith('orbiter:')) : []);
         row.delegations.hidden = !model.delegationReports?.length;
-        if (JSON.stringify(previous?.delegationReports) !== JSON.stringify(model.delegationReports)) {
-          row.delegations.replaceChildren(...(model.delegationReports || []).map(text => node("div", "reply automatic-recovery", text)));
+        if (JSON.stringify(previous?.delegationReports) !== JSON.stringify(model.delegationReports) || JSON.stringify(prevDelegationActions) !== JSON.stringify(delegationActions)) {
+          const cards = (model.delegationReports || []).map(text => node("div", "delegation-card", text));
+          if (delegationActions.length) {
+            const bar = node("div", "delegation-actions");
+            for (const action of delegationActions) {
+              bar.append(button(action.title, () => send({ kind: 'action', messageID: model.id, target: action.id })));
+            }
+            cards.push(bar);
+          }
+          row.delegations.replaceChildren(...cards);
         }
         row.recovery.hidden = !model.recovery;
         if (model.recovery && JSON.stringify(previous?.recovery) !== JSON.stringify(model.recovery)) {

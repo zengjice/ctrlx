@@ -13,6 +13,31 @@ extension OpenCodePluginCore: AgentModelProviding {
         workflowComposer
     }
 
+    public nonisolated var supportsLaunchModelSelection: Bool {
+        true
+    }
+
+    public nonisolated func applyingLaunchModel(_ selection: AgentModelSelection, to command: LaunchCommand) throws -> LaunchCommand {
+        let parts = selection.model.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2, AgentProviderModels.isValidID(selection.model), !selection.model.hasPrefix("-") else {
+            throw AgentModelError("Choose a valid OpenCode model ID (provider/model).")
+        }
+        if let effort = selection.effort, effort != "default" {
+            throw AgentModelError("OpenCode launch does not support specifying a non-default variant; omit effort or switch variants after launch.")
+        }
+        var args = AgentLaunchModelArguments.stripping(
+            valueFlags: ["--model", "-m"],
+            from: command.args
+        )
+        args += ["--model", selection.model]
+        return LaunchCommand(
+            command: command.command,
+            args: args,
+            env: command.env,
+            unsetEnvironment: command.unsetEnvironment
+        )
+    }
+
     public nonisolated func modelRuntimeIssue(_ context: AgentModelContext) -> String? {
         guard context.discoveryVersion.map(supportsWorkflowCLI) == true else { return "Model controls require OpenCode 1.18.x." }
         return context.invocation.arguments.contains("--mini") ? "Use full-screen OpenCode for model controls." : nil

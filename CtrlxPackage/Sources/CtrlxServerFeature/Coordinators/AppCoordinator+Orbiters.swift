@@ -48,7 +48,7 @@ extension AppCoordinator {
                 guard let placement = orbieSessionPlacement else { throw AgentWorkflowError("The Orbie room is unavailable.") }
                 let pane = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
                     let creation = try await workflowAgentCreation(hostID: hostID, creationID: task.id, firstWindowName: task.title, sessionOptions: placement.sessionOptions)
-                    return try await creation.launch(session, .init(sessionName: session?.name ?? "Orbie", workingDirectory: task.directory, pluginID: task.pluginID, providerID: task.providerID))
+                    return try await creation.launch(session, .init(sessionName: session?.name ?? "Orbie", workingDirectory: task.directory, pluginID: task.pluginID, providerID: task.providerID, modelSelection: task.modelSelection))
                 }
                 await refreshOrbieSessionPlacement(additional: [.init(hostID: hostID, paneID: pane.paneID)])
                 return pane
