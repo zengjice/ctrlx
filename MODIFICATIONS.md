@@ -7,6 +7,19 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.52 — Multi-host Orbie and Workflow approvals
+
+- Open Orbie for local and paired Hosts in one Mac panel. Choose a model and
+  reasoning effort when launching supported Agents, and inspect engine
+  readiness and available subscription quotas.
+- Resume Workflows automatically after Agent approval closes. Built-in
+  review templates keep findings tied to stable IDs and ask the user to
+  resolve disputes that persist across review rounds.
+- Reduce Mac main-thread work from menu bar updates, toolbar layout, and
+  Room and Dashboard changes.
+- Restore the correct Agent executable after an in-place update and disable
+  Antigravity's feedback survey by default when launching a session.
+
 ## 3.1.51 — Expanded CLI and Workflow controls
 
 - Use the CtrlX CLI for Agents, Workflows, Orbiters, files, and Room notes.
