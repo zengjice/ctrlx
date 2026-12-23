@@ -302,7 +302,8 @@ struct AgentWorkflowRunView: View {
                             .accessibilityIdentifier("workflow-approval-notice")
                         if let instance = approvalInstance(in: state) {
                             Button("Open Agent tab") { openAgent(instance) }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
                                 .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                         }
                     }
@@ -333,17 +334,19 @@ struct AgentWorkflowRunView: View {
                             HStack(spacing: 12) {
                                 if let instance = node.instance {
                                     Button("Open Agent tab") { openAgent(instance) }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
                                         .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                                 }
                                 if let invocation = node.invocation {
                                     Button("Remind to complete step") {
                                         change(.remindStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
                                     }
+                                    .buttonStyle(.bordered)
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-remind-step-\(invocation.id)")
                                 }
                             }
-                            .buttonStyle(.borderless)
                         }
                     }
                 }
@@ -484,6 +487,8 @@ struct AgentWorkflowRunView: View {
             }
             if let instance = node.instance {
                 Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
+            } else if let autoCreate = node.autoCreateSummary {
+                Label(autoCreate, symbol: .sparkles).font(.caption).foregroundStyle(.blue)
             } else if node.kind == .approval, let id = node.invocation?.id, let approval = state.approvals?[id] {
                 if let decision = approval.approved, let date = approval.decidedAt {
                     Text("\(decision ? "Approved once" : "Rejected") · \(approval.decidedBy ?? "Operator") · \(date.formatted()) · \(approval.target.displayName)")

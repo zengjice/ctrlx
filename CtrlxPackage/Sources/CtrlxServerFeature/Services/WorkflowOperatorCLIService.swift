@@ -32,6 +32,7 @@
         nonisolated static let methods: [String] = [
             "workflow.templates",
             "workflow.template",
+            "workflow.launch_catalog",
             "workflow.list",
             "workflow.show",
             "workflow.runs",
@@ -184,6 +185,22 @@
                     requiresArtifacts: requiresArtifacts
                 )
                 return try ["definition": JSONValue(encoding: definition)]
+
+            case "workflow.launch_catalog":
+                let pluginID = p["plugin_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let providerID = p["provider_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let refresh = p["refresh"]?.boolValue ?? false
+                if let pluginID, pluginID.isEmpty {
+                    throw APIError.invalidParams("plugin_id must be nonempty.")
+                }
+                if let providerID, providerID.isEmpty || pluginID == nil {
+                    throw APIError.invalidParams("Specify plugin_id alongside a nonempty provider_id.")
+                }
+                let response = try await perform(
+                    .init(.launchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh)),
+                    "CLI"
+                )
+                return try encodeResponse(response)
 
             case "workflow.list":
                 let offset = p["offset"]?.intValue ?? 0
@@ -438,11 +455,32 @@
                         guard let roleUUID = UUID(uuidString: k) else {
                             throw APIError.invalidParams("Invalid role UUID '\(k)' in role_bindings.")
                         }
+                        guard map[roleUUID] == nil else {
+                            throw APIError.invalidParams("Duplicate role UUID '\(roleUUID.uuidString)' in role_bindings.")
+                        }
                         map[roleUUID] = v
                     }
                     roleBindings = map
                 } else {
                     roleBindings = nil
+                }
+                let roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]?
+                if let rawLaunchSpecs = p["role_launch_specs"] {
+                    let decoded = try rawLaunchSpecs.decode([String: AgentWorkflowAgentLaunchSpec].self)
+                    var map: [UUID: AgentWorkflowAgentLaunchSpec] = [:]
+                    for (k, v) in decoded {
+                        guard let roleUUID = UUID(uuidString: k) else {
+                            throw APIError.invalidParams("Invalid role UUID '\(k)' in role_launch_specs.")
+                        }
+                        guard map[roleUUID] == nil else {
+                            throw APIError.invalidParams("Duplicate role UUID '\(roleUUID.uuidString)' in role_launch_specs.")
+                        }
+                        try v.validate()
+                        map[roleUUID] = v
+                    }
+                    roleLaunchSpecs = map
+                } else {
+                    roleLaunchSpecs = nil
                 }
                 let hostID = try await expectedMutationHostID()
                 let response = try await perform(
@@ -453,6 +491,7 @@
                         authorizationExpiresAt: expiresAt,
                         initialInput: initialInput,
                         roleBindings: roleBindings,
+                        roleLaunchSpecs: roleLaunchSpecs,
                         notifyOnAgentCompletion: notifyOnCompletion,
                         additionalAttachmentIDs: additionalAttachmentIDs
                     ), expectedHostID: hostID),

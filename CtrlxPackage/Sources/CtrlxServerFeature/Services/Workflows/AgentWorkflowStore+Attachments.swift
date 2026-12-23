@@ -125,11 +125,27 @@ extension AgentWorkflowStore {
         return files.filter { seen.insert($0.attachment.id).inserted }
     }
 
-    func validateStartAttachments(_ definition: AgentWorkflowDefinition, instances: [AgentWorkflowInstance]) throws {
+    func validateStartAttachments(
+        _ definition: AgentWorkflowDefinition,
+        instances: [AgentWorkflowInstance],
+        autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:]
+    ) throws {
         for node in definition.nodes {
-            guard let instance = definition.instance(for: node.agentInstanceID, in: instances) else { continue }
             let ids = node.input.attachmentIDs + (definition.initialTask(for: node) == .textAndAttachments ? definition.initialInput.attachmentIDs : [])
-            _ = try attachmentFiles(Array(Set(ids)), instance: instance)
+            guard !ids.isEmpty else { continue }
+            if let instance = definition.instance(for: node.agentInstanceID, in: instances) {
+                _ = try attachmentFiles(Array(Set(ids)), instance: instance)
+            } else if let roleID = node.agentInstanceID, let capabilities = autoCreateCapabilities[roleID] {
+                let roleName = definition.agents.first { $0.id == roleID }?.name ?? "Auto-created Agent"
+                for attachment in try attachmentMetadata(Array(Set(ids))) {
+                    guard Self.fileExtension(for: attachment.mediaType) != nil else {
+                        throw AgentWorkflowError("Convert \(attachment.name) before starting.")
+                    }
+                    guard capabilities.mediaTypes.contains(attachment.mediaType) else {
+                        throw AgentWorkflowError("\(roleName) cannot read \(attachment.name) in its current format. Convert it before starting.")
+                    }
+                }
+            }
         }
     }
 

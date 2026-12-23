@@ -265,4 +265,94 @@ struct AgentWorkflowPromptTests {
         #expect(preview.text.contains("Host artifact verification is enabled."))
         #expect(preview.text.contains("\"rollback\""))
     }
+
+    @Test
+    func workingDirectoryIsInjectedIntoEveryAgentStepWithoutAlteringInitialTaskOrApprovedActions() {
+        let devRole = UUID(), reviewerRole = UUID()
+        let develop = AgentWorkflowNode(name: "Develop", agentInstanceID: devRole, input: .init(text: "Implement feature"), initialTask: .textAndAttachments)
+        let repair = AgentWorkflowNode(name: "Repair", agentInstanceID: devRole, input: .init(text: "Fix findings"), initialTask: .omit)
+        let review = AgentWorkflowNode(name: "Review", agentInstanceID: reviewerRole, input: .init(text: "Inspect diff"), initialTask: .omit)
+        var definition = AgentWorkflowDefinition(
+            name: "Worktree check",
+            hostID: UUID(),
+            nodes: [develop, review, repair],
+            edges: [
+                .init(source: develop.id, target: review.id),
+                .init(source: review.id, target: repair.id),
+            ],
+            entryNodeID: develop.id,
+            initialInput: .init(text: "Add workspace emphasis"),
+            loop: .init(finalNodeID: repair.id, maximumRounds: 3, entryNodeID: review.id)
+        )
+        definition.participants = [
+            .init(agentInstanceID: devRole, name: "Developer"),
+            .init(agentInstanceID: reviewerRole, name: "Reviewer"),
+        ]
+        definition.usesRoles = true
+        definition.setLaunchSpec(
+            .init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/reviewer-wt"),
+            for: reviewerRole
+        )
+
+        // Entry step keeps exact "Initial task:\n" header AND includes Working directory right above invocation footer.
+        let entryComposed = AgentWorkflowPrompt.compose(
+            definition: definition,
+            node: develop,
+            answers: [],
+            invocationReference: "inv-entry",
+            workingDirectory: "/work/dev-wt"
+        )
+        #expect(entryComposed.text.contains("Initial task:\nAdd workspace emphasis"))
+        #expect(entryComposed.text.contains("""
+        Working directory (work within this workspace unless explicitly instructed otherwise): /work/dev-wt
+        [CtrlX workflow invocation: inv-entry]
+        """))
+
+        // Step with initialTask == .omit still includes Working directory on later rounds.
+        let repairComposed = AgentWorkflowPrompt.compose(
+            definition: definition,
+            node: repair,
+            answers: [.init(role: "Review", round: 2, text: "Fix P2")],
+            invocationReference: "inv-repair",
+            round: 2,
+            workingDirectory: "/work/dev-wt"
+        )
+        #expect(!repairComposed.text.contains("Initial task:"))
+        #expect(repairComposed.text.contains("Working directory (work within this workspace unless explicitly instructed otherwise): /work/dev-wt"))
+
+        // Nil workingDirectory preserves legacy output without an empty Working directory line.
+        let withoutDir = AgentWorkflowPrompt.compose(
+            definition: definition,
+            node: repair,
+            answers: [],
+            invocationReference: "inv-nil",
+            workingDirectory: nil
+        )
+        #expect(!withoutDir.text.contains("Working directory"))
+
+        // Preview reflects explicit auto-create working directory or falls back to placeholder.
+        let reviewerPreview = AgentWorkflowPrompt.preview(definition: definition, node: review, round: 1)
+        #expect(reviewerPreview.text.contains("Working directory (work within this workspace unless explicitly instructed otherwise): /work/reviewer-wt"))
+        let devPreview = AgentWorkflowPrompt.preview(definition: definition, node: develop, round: 1)
+        #expect(devPreview.text.contains("Working directory (work within this workspace unless explicitly instructed otherwise): <Agent's working directory>"))
+
+        // Approved action exact text must remain byte-for-byte identical whether or not workingDirectory is supplied.
+        let approvedText = "Action: Publish\nPublish once."
+        let approvedWithDir = AgentWorkflowPrompt.compose(
+            definition: definition,
+            node: develop,
+            answers: [.init(role: "", round: 1, text: approvedText, kind: .approval)],
+            invocationReference: "inv-approved",
+            workingDirectory: "/work/dev-wt"
+        )
+        let approvedWithoutDir = AgentWorkflowPrompt.compose(
+            definition: definition,
+            node: develop,
+            answers: [.init(role: "", round: 1, text: approvedText, kind: .approval)],
+            invocationReference: "inv-approved",
+            workingDirectory: nil
+        )
+        #expect(approvedWithDir == approvedWithoutDir)
+        #expect(!approvedWithDir.text.contains("Working directory"))
+    }
 }

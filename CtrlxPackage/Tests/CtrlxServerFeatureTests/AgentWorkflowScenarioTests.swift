@@ -293,8 +293,17 @@ struct AgentWorkflowScenarioTests {
         let notice = try #require(afterStop.notifications?[run.id])
         #expect(notice.awaitingStepReply == true && notice.title == "Waiting for reply · Bugfix")
         #expect(notice.body.contains("Need repro steps"))
-        let status = AgentWorkflowPaneStatus(run: pausedRun, hostID: hostID, needsAttention: true, paneID: dev.workspacePane.paneID)
-        #expect(status.awaitingStepCompletion == true && status.title == "Waiting for reply")
+        #expect(notice.agentID == dev.agentID && notice.paneID == dev.paneID && notice.eventType == "agent.question")
+        #expect(afterStop.attentionRunIDs.contains(run.id))
+        #expect(!afterStop.runLevelAttentionRunIDs.contains(run.id))
+        let presentations = AgentWorkflowPaneStatus.presentations(
+            runs: afterStop.runs, hostID: hostID, attentionRunIDs: afterStop.runLevelAttentionRunIDs
+        )
+        let status = try #require(presentations[dev.workspacePane])
+        #expect(status.awaitingStepCompletion == true && status.needsAttention && status.title == "Waiting for reply")
+        let reviewer = try #require(run.instances.last)
+        let siblingStatus = try #require(presentations[reviewer.workspacePane])
+        #expect(siblingStatus.awaitingStepCompletion == nil && !siblingStatus.needsAttention && siblingStatus.title == "Running")
         let report = OrbieWorkflowReport(run: pausedRun)
         #expect(report.attention && report.text.contains("[Reproduce] stopped and is waiting"))
 
@@ -318,6 +327,85 @@ struct AgentWorkflowScenarioTests {
             try execution.requestStepCompletion(invocationID: callID, instance: dev, turnID: "turn-2", now: now)
         }
         #expect(try await store.snapshot().runs.first?.invocations.first?.stepTurn?.completionRequested == true)
+    }
+
+    @Test("R2: Closing the awaiting pane restores a workflow entry on the remaining sibling until recovered")
+    func closedAwaitingPaneRestoresRunLevelAttentionOnRemainingSibling() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostID, notificationHostName: "Mac")
+        let obs = observations(directory: dir.path)
+        let agents = try await store.reconcile(obs)
+        var draft = try AgentWorkflowScenario.bugfix.definition(hostID: hostID)
+        for (role, agent) in zip(draft.agents, agents) {
+            draft.bind(agent.target, to: role.id)
+        }
+        let saved = try await store.saveDefinition(draft, expectedRevision: nil)
+        let run = try await store.start(
+            definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(),
+            now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Fix bug")
+        )
+        let dev = try #require(run.instances.first)
+        let reviewer = try #require(run.instances.last)
+        let started = try await store.update(runID: run.id) { execution in
+            let call = try execution.prepareInvocation(nodeID: saved.nodes[0].id, now: now)
+            try execution.beginWriting(invocationID: call.id, instance: dev, now: now)
+            try execution.didWrite(invocationID: call.id)
+            try execution.accept(invocationID: call.id, instance: dev, nativeTurnID: "turn-1", transcriptPath: "/mock/t.jsonl")
+        }
+        let call = try #require(started.invocations.last)
+        _ = try await store.recordCompletionEvidence(.init(
+            runID: run.id, invocation: call, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "turn-1", transcriptPath: "/mock/t.jsonl", text: "Need repro steps.")
+        ))
+
+        let afterStop = try await store.snapshot()
+        #expect(!afterStop.runLevelAttentionRunIDs.contains(run.id))
+        #expect(afterStop.runLevelAttentionRunIDs(livePaneIDs: [reviewer.workspacePane.paneID]).contains(run.id))
+        #expect(!afterStop.runLevelAttentionRunIDs(livePaneIDs: [dev.workspacePane.paneID, reviewer.workspacePane.paneID]).contains(run.id))
+
+        // Closing the waiting Developer pane marks it unavailable while the run stays running.
+        _ = try await store.reconcile([obs[1]])
+        let afterClose = try await store.snapshot()
+        #expect(afterClose.runs.first?.status == .running)
+        #expect(afterClose.runLevelAttentionRunIDs.contains(run.id))
+        let closedPresentations = AgentWorkflowPaneStatus.presentations(
+            runs: afterClose.runs, hostID: hostID, attentionRunIDs: afterClose.runLevelAttentionRunIDs
+        )
+        let remainingStatus = try #require(closedPresentations[reviewer.workspacePane])
+        #expect(remainingStatus.awaitingStepCompletion == nil && remainingStatus.needsAttention)
+        var remainingPane = PaneState(
+            paneId: reviewer.paneID, sessionName: "ctrlx", windowIndex: 1, windowName: "review",
+            agentSession: .init(paneId: reviewer.paneID, state: .idle), workspaceIdentity: reviewer.workspacePane
+        )
+        remainingPane.workflow = remainingStatus
+        #expect(remainingPane.showsWorkflowAttention && !remainingPane.isAwaitingWorkflowStepReply)
+        let closedItems = PendingAttentionItem.items(pairID: "local", hostName: "This Mac", panes: [remainingPane]) { _ in reviewer.agentID }
+        #expect(closedItems.count == 1 && closedItems.first?.status == .workflow && closedItems.first?.workflow?.runID == run.id)
+        #expect(WorkflowEntrySummary(statuses: [remainingStatus]).attentionCount == 1)
+
+        // Restoring the Developer pane switches back to a single direct reply entry and quiets the idle Reviewer.
+        _ = try await store.reconcile(obs)
+        let afterRestore = try await store.snapshot()
+        #expect(!afterRestore.runLevelAttentionRunIDs.contains(run.id))
+        let restoredPresentations = AgentWorkflowPaneStatus.presentations(
+            runs: afterRestore.runs, hostID: hostID, attentionRunIDs: afterRestore.runLevelAttentionRunIDs
+        )
+        let restoredDevStatus = try #require(restoredPresentations[dev.workspacePane])
+        let restoredReviewStatus = try #require(restoredPresentations[reviewer.workspacePane])
+        #expect(restoredDevStatus.awaitingStepCompletion == true && restoredDevStatus.needsAttention)
+        #expect(restoredReviewStatus.awaitingStepCompletion == nil && !restoredReviewStatus.needsAttention)
+        var restoredDevPane = PaneState(
+            paneId: dev.paneID, sessionName: "ctrlx", windowIndex: 0, windowName: "dev",
+            agentSession: .init(paneId: dev.paneID, state: .idle), workspaceIdentity: dev.workspacePane
+        )
+        restoredDevPane.workflow = restoredDevStatus
+        remainingPane.workflow = restoredReviewStatus
+        let restoredItems = PendingAttentionItem.items(pairID: "local", hostName: "This Mac", panes: [restoredDevPane, remainingPane]) { pane in
+            pane.paneId == dev.paneID ? dev.agentID : reviewer.agentID
+        }
+        #expect(restoredItems.count == 1 && restoredItems.first?.status == .reply && restoredItems.first?.workflow == nil && restoredItems.first?.agentID == dev.agentID)
     }
 
     @Test

@@ -180,6 +180,57 @@ public struct AgentWorkflowFinishRequest: Codable, Equatable, Sendable {
     }
 }
 
+/// Durable tracking for a role configured to launch an Agent on demand during a run.
+/// Keeping `creationID` and `paneID` across Host restarts ensures retries adopt the
+/// original tab instead of creating duplicate Agents.
+public struct AgentWorkflowProvisionedRole: Codable, Equatable, Sendable {
+    public enum Status: String, Codable, Sendable {
+        case launching
+        case bound
+    }
+
+    public let roleID: UUID
+    public let creationID: UUID
+    public let pluginID: String
+    public var workingDirectory: String
+    public var paneID: String?
+    public var serverID: String?
+    public var status: Status
+    public let startedAt: Date
+    public var boundAgentID: AgentID?
+    /// Process runtime identity bound when auto-creation succeeded; guards first-step
+    /// model-switch bypass against an Agent restarted inside the same tmux pane.
+    public var boundProcessRuntimeID: String?
+    /// Confirmed model/effort supplied at launch time for this freshly spawned Agent.
+    public var launchedModelSelection: AgentModelSelection?
+
+    public init(
+        roleID: UUID,
+        creationID: UUID,
+        pluginID: String,
+        workingDirectory: String,
+        paneID: String? = nil,
+        serverID: String? = nil,
+        status: Status = .launching,
+        startedAt: Date,
+        boundAgentID: AgentID? = nil,
+        boundProcessRuntimeID: String? = nil,
+        launchedModelSelection: AgentModelSelection? = nil
+    ) {
+        self.roleID = roleID
+        self.creationID = creationID
+        self.pluginID = pluginID
+        self.workingDirectory = workingDirectory
+        self.paneID = paneID
+        self.serverID = serverID
+        self.status = status
+        self.startedAt = startedAt
+        self.boundAgentID = boundAgentID
+        self.boundProcessRuntimeID = boundProcessRuntimeID
+        self.launchedModelSelection = launchedModelSelection
+    }
+}
+
 /// Authoritative Host snapshot shared with Mac and iOS. A paused run keeps its
 /// instance reservations; ending releases them without terminating the Agents.
 public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
@@ -200,6 +251,8 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     public var invocations: [AgentWorkflowInvocation]
     public var finishRequest: AgentWorkflowFinishRequest?
     public var loopExitRequest: AgentWorkflowFinishRequest?
+    /// Tracks lazily provisioned auto-create roles by role UUID.
+    public var provisionedRoles: [UUID: AgentWorkflowProvisionedRole]?
 
     public var hasExitedLoop: Bool {
         guard let request = loopExitRequest else { return false }

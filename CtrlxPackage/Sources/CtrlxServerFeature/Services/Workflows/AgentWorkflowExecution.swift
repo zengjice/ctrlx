@@ -18,10 +18,13 @@ struct AgentWorkflowExecution: Sendable {
         definition.rememberTargets(from: instances)
         try definition.validate()
         guard authorizationExpiresAt > now else { throw AgentWorkflowError("The workflow authorization has expired.") }
+        let requiredRoleIDs = definition.agentInstanceIDs
+        let autoCreateRoleIDs = Set(requiredRoleIDs.filter { definition.agentLaunchSpecs?[$0] != nil })
+        let boundRoleIDs = requiredRoleIDs.subtracting(autoCreateRoleIDs)
         guard
-            instances.count == definition.agentInstanceIDs.count,
+            instances.count == boundRoleIDs.count,
             Set(instances.map(\.agentID)).count == instances.count,
-            definition.agentInstanceIDs.allSatisfy({ definition.instance(for: $0, in: instances) != nil }) else {
+            boundRoleIDs.allSatisfy({ definition.instance(for: $0, in: instances) != nil }) else {
             throw AgentWorkflowStartRejection("A participating Agent is no longer available. Edit the workflow and select a live Agent.")
         }
         for instance in instances {
@@ -63,11 +66,12 @@ struct AgentWorkflowExecution: Sendable {
             run.invocations[index].instance = run.instances.first { $0.id == run.invocations[index].delivery.toAgentID }
         }
         try run.definition.validate()
+        let boundRoles = run.definition.agentInstanceIDs.filter { run.definition.agentLaunchSpecs?[$0] == nil }
         guard
             run.round > 0, run.roundLimit >= run.round,
             Set(run.instances.map(\.agentID)).count == run.instances.count,
-            run.definition.agentInstanceIDs.allSatisfy({ run.definition.instance(for: $0, in: run.instances) != nil }),
-            run.instances.count == run.definition.agentInstanceIDs.count,
+            boundRoles.allSatisfy({ run.definition.instance(for: $0, in: run.instances) != nil }),
+            run.instances.count == boundRoles.count,
             Set(run.invocations.map(\.id)).count == run.invocations.count else {
             throw AgentWorkflowError("The saved workflow has inconsistent instance or invocation records.")
         }
@@ -221,30 +225,22 @@ struct AgentWorkflowExecution: Sendable {
         } else {
             upstream = run.definition.upstream(of: nodeID).compactMap { invocation(nodeID: $0.id, round: run.round) }
         }
-        var answers: [AgentWorkflowPrompt.Answer] = []
         var sources: [AgentWorkflowSource] = []
         for source in upstream {
             guard let result = source.result, let sourceNode = run.definition.nodes.first(where: { $0.id == source.nodeID }) else {
                 throw AgentWorkflowError("An upstream result is missing.")
             }
-            let includesResult = source.round < run.round
-                ? run.definition.loop?.includesResult == true
-                : run.definition.edges.contains { $0.source == sourceNode.id && $0.target == nodeID && $0.includesResult }
-            if includesResult {
-                answers.append(.init(role: sourceNode.name, round: source.round, text: result.text, attachmentIDs: result.attachmentIDs, kind: sourceNode.kind))
-            }
             sources.append(.init(nodeID: sourceNode.id, agentInstanceID: source.delivery.toAgentID, resultID: result.id))
         }
-        // Public correlation marker, not a credential. The adapter verifies the
-        // submitted prompt and native conversation before trusting an event.
-        let artifactProducerID = node.kind == .approval ? run.definition.approvalAction(for: node.id)?.id : node.id
-        let publisherDirectory: String? = artifactProducerID
-            .flatMap { run.definition.approvalRequiringArtifacts(fedBy: $0) }
-            .flatMap { run.definition.approvalAction(for: $0.id) }
-            .flatMap { run.definition.instance(for: $0.agentInstanceID, in: run.instances)?.workingDirectory }
-        let input = AgentWorkflowPrompt.compose(
-            definition: run.definition, node: node, answers: answers, invocationReference: invocationID.uuidString,
-            round: run.round, publisherWorkingDirectory: publisherDirectory
+        let workingDirectory: String? = node.kind == .agent
+            ? run.definition.instance(for: node.agentInstanceID, in: run.instances)?.workingDirectory
+            : nil
+        let input = try composeInput(
+            node: node,
+            invocationID: invocationID,
+            round: run.round,
+            sources: sources,
+            workingDirectory: workingDirectory
         )
         guard input.attachmentIDs.count <= AgentWorkflowWire.maximumAttachments else {
             throw AgentWorkflowError("The combined input exceeds 32 attachments. Nothing was sent.")
@@ -353,6 +349,13 @@ struct AgentWorkflowExecution: Sendable {
             }) else { throw AgentWorkflowError("Another step is still using this Agent. Resolve it before sending more input.") }
         if run.definition.requiresApproval(run.invocations[index].nodeID) {
             try run.validateApprovedAction(run.invocations[index], instance: instance, now: now)
+        } else if
+            let node = run.definition.nodes.first(where: { $0.id == run.invocations[index].nodeID }),
+            node.kind == .agent {
+            if let preparedDir = run.invocations[index].instance?.workingDirectory, preparedDir != instance.workingDirectory {
+                throw AgentWorkflowError("\(instance.displayName)'s working directory changed before submission. Pause and continue to refresh its task input.")
+            }
+            try validateCurrentPublisherDirectory(for: run.invocations[index], workingDirectory: instance.workingDirectory)
         }
         run.invocations[index].status = .writing
         run.invocations[index].hasAskedQuestion = nil
@@ -804,6 +807,9 @@ struct AgentWorkflowExecution: Sendable {
         var replacements: [AgentWorkflowInstance] = []
         var waiting: [String] = []
         for id in run.definition.agentInstanceIDs {
+            if run.definition.agentLaunchSpecs?[id] != nil, run.definition.instance(for: id, in: run.instances) == nil {
+                continue
+            }
             guard var live = run.definition.instance(for: id, in: instances) ?? run.definition.instance(for: id, in: run.instances) else {
                 throw AgentWorkflowError("The workflow has no saved Agent tab.")
             }
@@ -845,17 +851,287 @@ struct AgentWorkflowExecution: Sendable {
             guard
                 let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
                 let live = run.definition.instance(for: node.agentInstanceID, in: run.instances) else { continue }
-            if let bound = run.instance(for: invocation), bound.matchesBinding(live), bound.paneID == live.paneID {
+            let previous = run.instance(for: invocation)
+            let instanceUnchanged = previous.map {
+                $0.matchesBinding(live) && $0.paneID == live.paneID && $0.workingDirectory == live.workingDirectory
+            } == true
+            let canRefreshInput = node.kind == .agent && !run.definition.requiresApproval(node.id)
+            let hasPublisherDependency = canRefreshInput && publisherWorkingDirectory(for: node) != nil
+            if instanceUnchanged, !hasPublisherDependency {
                 continue
             }
-            run.invocations[index].instance = live
+            if canRefreshInput, previous?.workingDirectory != live.workingDirectory || hasPublisherDependency {
+                let refreshed = try composeInput(
+                    node: node,
+                    invocationID: invocation.id,
+                    round: invocation.round,
+                    sources: invocation.delivery.sources,
+                    workingDirectory: live.workingDirectory
+                )
+                if refreshed != invocation.delivery.input {
+                    guard refreshed.attachmentIDs.count <= AgentWorkflowWire.maximumAttachments else {
+                        throw AgentWorkflowError("The combined input exceeds 32 attachments. Nothing was sent.")
+                    }
+                    guard let capabilities = live.capabilities else {
+                        throw AgentWorkflowError("The Agent's input capabilities are unavailable.")
+                    }
+                    guard refreshed.text.utf8.count <= capabilities.maximumInputBytes else {
+                        throw AgentWorkflowError("The complete input exceeds \(node.name)'s input limit. Nothing was sent.")
+                    }
+                    run.invocations[index].delivery = AgentWorkflowDelivery(
+                        runID: invocation.delivery.runID,
+                        round: invocation.delivery.round,
+                        invocationID: invocation.delivery.invocationID,
+                        toAgentID: live.id,
+                        sources: invocation.delivery.sources,
+                        input: refreshed
+                    )
+                    run.invocations[index].instance = live
+                    updated = true
+                    continue
+                }
+                if instanceUnchanged {
+                    continue
+                }
+            }
             run.invocations[index].delivery.toAgentID = live.id
+            run.invocations[index].instance = live
             updated = true
         }
         if updated {
             changed()
         }
         return issue
+    }
+
+    func hasPublisherDirectoryDependency(for nodeID: UUID) -> Bool {
+        guard
+            !run.definition.requiresApproval(nodeID),
+            let node = run.definition.nodes.first(where: { $0.id == nodeID }),
+            node.kind == .agent else { return false }
+        return publisherWorkingDirectory(for: node) != nil
+    }
+
+    func validateCurrentPublisherDirectory(
+        for invocation: AgentWorkflowInvocation,
+        workingDirectory: String? = nil
+    ) throws {
+        guard
+            !run.definition.requiresApproval(invocation.nodeID),
+            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
+            node.kind == .agent,
+            publisherWorkingDirectory(for: node) != nil else { return }
+        let effectiveWorkingDirectory = workingDirectory
+            ?? invocation.instance?.workingDirectory
+            ?? run.definition.instance(for: node.agentInstanceID, in: run.instances)?.workingDirectory
+        let expected = try composeInput(
+            node: node,
+            invocationID: invocation.id,
+            round: invocation.round,
+            sources: invocation.delivery.sources,
+            workingDirectory: effectiveWorkingDirectory
+        )
+        if expected != invocation.delivery.input {
+            throw AgentWorkflowError("The publisher's working directory changed before submission. Pause and continue to refresh \(node.name)'s task input.")
+        }
+    }
+
+    private func publisherWorkingDirectory(for node: AgentWorkflowNode) -> String? {
+        let artifactProducerID = node.kind == .approval ? run.definition.approvalAction(for: node.id)?.id : node.id
+        return artifactProducerID
+            .flatMap { run.definition.approvalRequiringArtifacts(fedBy: $0) }
+            .flatMap { run.definition.approvalAction(for: $0.id) }
+            .flatMap { run.definition.resolvedWorkingDirectory(for: $0.agentInstanceID, in: run.instances) }
+    }
+
+    private func composeInput(
+        node: AgentWorkflowNode,
+        invocationID: UUID,
+        round: Int,
+        sources: [AgentWorkflowSource],
+        workingDirectory: String?
+    ) throws -> AgentWorkflowInput {
+        var answers: [AgentWorkflowPrompt.Answer] = []
+        for source in sources {
+            guard
+                let upstreamCall = run.invocations.first(where: { $0.nodeID == source.nodeID && $0.result?.id == source.resultID }),
+                let result = upstreamCall.result,
+                let sourceNode = run.definition.nodes.first(where: { $0.id == source.nodeID }) else {
+                throw AgentWorkflowError("An upstream result is missing.")
+            }
+            let includesResult = upstreamCall.round < round
+                ? run.definition.loop?.includesResult == true
+                : run.definition.edges.contains { $0.source == sourceNode.id && $0.target == node.id && $0.includesResult }
+            if includesResult {
+                answers.append(.init(role: sourceNode.name, round: upstreamCall.round, text: result.text, attachmentIDs: result.attachmentIDs, kind: sourceNode.kind))
+            }
+        }
+        // Public correlation marker, not a credential. The adapter verifies the
+        // submitted prompt and native conversation before trusting an event.
+        return AgentWorkflowPrompt.compose(
+            definition: run.definition,
+            node: node,
+            answers: answers,
+            invocationReference: invocationID.uuidString,
+            round: round,
+            workingDirectory: workingDirectory,
+            publisherWorkingDirectory: publisherWorkingDirectory(for: node)
+        )
+    }
+
+    func unprovisionedRoleID(for nodeID: UUID) -> UUID? {
+        guard let node = run.definition.nodes.first(where: { $0.id == nodeID }) else { return nil }
+        let directRoleID: UUID? = switch node.kind {
+        case .agent: node.agentInstanceID
+        case .approval: run.definition.approvalAction(for: node.id)?.agentInstanceID
+        case .content: nil
+        }
+        if
+            let directRoleID,
+            run.definition.instance(for: directRoleID, in: run.instances) == nil,
+            run.definition.agentLaunchSpecs?[directRoleID] != nil {
+            return directRoleID
+        }
+        // When a ready step feeds an artifact-verified approval gate, provision that gate's
+        // publisher role beforehand so both the prompt's publisher directory and pre-success
+        // candidate verification operate on the real spawned publisher instance.
+        let artifactProducerID = node.kind == .approval ? run.definition.approvalAction(for: node.id)?.id : node.id
+        if
+            let artifactProducerID,
+            let artifactGate = run.definition.approvalRequiringArtifacts(fedBy: artifactProducerID),
+            let publisherRoleID = run.definition.approvalAction(for: artifactGate.id)?.agentInstanceID,
+            run.definition.instance(for: publisherRoleID, in: run.instances) == nil,
+            run.definition.agentLaunchSpecs?[publisherRoleID] != nil {
+            return publisherRoleID
+        }
+        return nil
+    }
+
+    /// Resolves the initial model/effort to pass when launching an auto-created role:
+    /// prefers the explicit modelSelection of the first ready step targeting that role so
+    /// fresh Agents without a native conversation yet launch directly on the right model.
+    func initialLaunchModelSelection(for roleID: UUID) -> AgentModelSelection? {
+        let fallback = run.definition.agentLaunchSpecs?[roleID]?.modelSelection
+        for nodeID in readyNodeIDs {
+            guard let node = run.definition.nodes.first(where: { $0.id == nodeID }) else { continue }
+            if node.kind == .agent, node.agentInstanceID == roleID {
+                return node.modelSelection ?? fallback
+            }
+            if node.kind == .approval, let action = run.definition.approvalAction(for: node.id), action.agentInstanceID == roleID {
+                return action.modelSelection ?? fallback
+            }
+            let producerID = node.kind == .approval ? run.definition.approvalAction(for: node.id)?.id : node.id
+            if
+                let producerID,
+                let gate = run.definition.approvalRequiringArtifacts(fedBy: producerID),
+                let action = run.definition.approvalAction(for: gate.id),
+                action.agentInstanceID == roleID {
+                return action.modelSelection ?? fallback
+            }
+        }
+        return fallback
+    }
+
+    @discardableResult
+    mutating func beginProvisioningRole(
+        roleID: UUID, creationID: UUID, pluginID: String, workingDirectory: String, now: Date
+    ) throws -> AgentWorkflowProvisionedRole {
+        try requireScheduling(now: now)
+        guard run.definition.agentLaunchSpecs?[roleID] != nil, run.definition.instance(for: roleID, in: run.instances) == nil else {
+            throw AgentWorkflowError("This role is not awaiting auto-creation.")
+        }
+        if let existing = run.provisionedRoles?[roleID] {
+            return existing
+        }
+        let record = AgentWorkflowProvisionedRole(
+            roleID: roleID,
+            creationID: creationID,
+            pluginID: pluginID,
+            workingDirectory: workingDirectory,
+            status: .launching,
+            startedAt: now
+        )
+        var provisioned = run.provisionedRoles ?? [:]
+        provisioned[roleID] = record
+        run.provisionedRoles = provisioned
+        let roleName = run.definition.agents.first { $0.id == roleID }?.name ?? "Role"
+        run.issue = "Launching \(roleName) (\(pluginID))…"
+        changed()
+        return record
+    }
+
+    mutating func recordProvisionedRolePane(
+        roleID: UUID,
+        paneID: String,
+        serverID: String,
+        workingDirectory: String? = nil
+    ) throws {
+        guard var record = run.provisionedRoles?[roleID] else {
+            throw AgentWorkflowError("This role has no active launch record.")
+        }
+        record.paneID = paneID
+        record.serverID = serverID
+        if let workingDirectory, !workingDirectory.isEmpty {
+            record.workingDirectory = workingDirectory
+        }
+        run.provisionedRoles?[roleID] = record
+        changed()
+    }
+
+    mutating func bindProvisionedRole(
+        roleID: UUID,
+        instance: AgentWorkflowInstance,
+        launchedModelSelection: AgentModelSelection? = nil
+    ) throws {
+        guard run.status == .running else {
+            throw AgentWorkflowError("Only a running workflow can bind an auto-created Agent.")
+        }
+        if let existing = run.definition.instance(for: roleID, in: run.instances), existing.agentID == instance.agentID {
+            return
+        }
+        guard run.definition.agentLaunchSpecs?[roleID] != nil else {
+            throw AgentWorkflowError("This role is not configured for runtime auto-creation.")
+        }
+        guard
+            instance.hostID == run.definition.hostID,
+            !run.instances.contains(where: { $0.agentID == instance.agentID }),
+            instance.processID > 1, !instance.processRuntimeID.isEmpty,
+            !instance.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: instance.pluginID) else {
+            throw AgentWorkflowError("\(instance.displayName): The auto-created Agent's identity could not be verified.")
+        }
+        if let issue = instance.capabilityIssue {
+            throw AgentWorkflowError("\(instance.displayName): \(issue)")
+        }
+        guard let capabilities = instance.capabilities, capabilities.maximumInputBytes > 0 else {
+            throw AgentWorkflowError("\(instance.displayName): Workflow support could not be confirmed for the auto-created Agent.")
+        }
+        guard instance.readiness == .ready else {
+            throw AgentWorkflowError("\(instance.displayName): The auto-created Agent is not ready yet.")
+        }
+        run.instances.append(instance)
+        var targets = run.definition.agentTargets ?? [:]
+        targets[roleID] = instance.target
+        run.definition.agentTargets = targets
+        run.definition.agentLaunchSpecs?[roleID] = nil
+        if run.definition.agentLaunchSpecs?.isEmpty == true {
+            run.definition.agentLaunchSpecs = nil
+        }
+        if var record = run.provisionedRoles?[roleID] {
+            record.paneID = instance.paneID
+            record.serverID = instance.workspacePane.serverID
+            record.workingDirectory = instance.workingDirectory
+            record.status = .bound
+            record.boundAgentID = instance.agentID
+            record.boundProcessRuntimeID = instance.processRuntimeID
+            // Always overwrite with the process-verified launch model (clearing any
+            // stale value if a replacement process could not be verified).
+            record.launchedModelSelection = launchedModelSelection
+            run.provisionedRoles?[roleID] = record
+        }
+        if run.issue?.hasPrefix("Launching ") == true {
+            run.issue = nil
+        }
+        changed()
     }
 
     mutating func renewAuthorization(until expiresAt: Date, now: Date) throws {

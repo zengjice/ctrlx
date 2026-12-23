@@ -65,6 +65,264 @@ struct MenuBarStatusLabelTests {
         }
     }
 
+    @Test("Awaiting workflow step reply counts only the waiting Agent pane and marks questions")
+    func awaitingWorkflowReplyCountsWaitingAgentPane() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self] = .previewValue
+            $0[LoginItemService.self] = .previewValue
+            $0[DockIconService.self].setBadgeCount = { _ in }
+        } operation: {
+            let fixture = Fixture()
+            let hostID = UUID()
+            let devIdentity = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let reviewIdentity = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let dev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 1, processRuntimeID: "r1",
+                workspacePane: devIdentity, paneID: "%1", conversationID: "c1", displayName: "Dev",
+                workingDirectory: "/work", capabilities: nil, readiness: .ready
+            )
+            let review = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 2, processRuntimeID: "r2",
+                workspacePane: reviewIdentity, paneID: "%2", conversationID: "c2", displayName: "Review",
+                workingDirectory: "/work", capabilities: nil, readiness: .ready
+            )
+            let node = AgentWorkflowNode(name: "Initial development", agentInstanceID: dev.id, completion: .explicit)
+            var run = AgentWorkflowRun(
+                definition: .init(name: "Dev", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+                instances: [dev, review], createdAt: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600)
+            )
+            let callID = UUID()
+            var call = AgentWorkflowInvocation(
+                id: callID, nodeID: node.id, round: 1,
+                delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: dev.id, sources: [], input: .init()),
+                createdAt: .now
+            )
+            call.instance = dev
+            call.status = .running
+            call.nativeTurnID = "t1"
+            var turn = AgentWorkflowStepTurn(id: "t1", transcriptPath: "/mock", prompt: "Fix")
+            turn.stopped = true
+            call.stepTurn = turn
+            run.invocations = [call]
+
+            let statuses = AgentWorkflowPaneStatus.presentations(runs: [run], hostID: hostID, attentionRunIDs: [])
+            let devPane = PaneState(paneId: "%1", sessionName: "work", agentSession: .init(paneId: "%1", state: .idle), workspaceIdentity: devIdentity)
+            let reviewPane = PaneState(paneId: "%2", sessionName: "work", agentSession: .init(paneId: "%2", state: .idle), workspaceIdentity: reviewIdentity)
+            fixture.manager.setPaneStatesForPreview([devPane, reviewPane])
+            #expect(fixture.manager.applyWorkflowPresentation(statuses))
+            #expect(fixture.manager.pendingAttentionSummary == PendingAttentionSummary(count: 1, hasQuestions: true))
+            let items = PendingAttentionItem.items(
+                pairID: "local", hostName: "This Mac",
+                panes: Array(fixture.manager.presentedPaneStates.values)
+            ) { pane in
+                pane.workspaceIdentity.map { AgentID(hostID: hostID, paneID: $0.paneID) }
+            }
+            #expect(items.count == 1)
+            #expect(items.first?.id.paneId == "%1")
+            #expect(items.first?.status == .reply)
+            #expect(items.first?.workflow == nil)
+            #expect(PendingAttentionItem.directTarget(in: items, connectedHostIDs: ["local"])?.agentID == dev.agentID)
+        }
+    }
+
+    @Test("R1: Local presented pane state carries awaiting workflow banner and tab question attention")
+    func localPresentedPaneStateCarriesWorkflowBannerAndTabAttention() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self] = .previewValue
+            $0[LoginItemService.self] = .previewValue
+            $0[DockIconService.self].setBadgeCount = { _ in }
+        } operation: {
+            let fixture = Fixture()
+            let hostID = UUID()
+            let sessionID = UUID()
+            let windowID = UUID()
+            let devIdentity = WorkspacePaneIdentity(serverID: "server", sessionID: sessionID, windowID: windowID, paneID: UUID())
+            let splitIdentity = WorkspacePaneIdentity(serverID: "server", sessionID: sessionID, windowID: windowID, paneID: UUID())
+            let dev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 1, processRuntimeID: "r1",
+                workspacePane: devIdentity, paneID: "%1", conversationID: "c1", displayName: "Dev",
+                workingDirectory: "/work", capabilities: nil, readiness: .ready
+            )
+            let node = AgentWorkflowNode(name: "Initial development", agentInstanceID: dev.id, completion: .explicit)
+            var run = AgentWorkflowRun(
+                definition: .init(name: "Dev", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+                instances: [dev], createdAt: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600)
+            )
+            let callID = UUID()
+            var call = AgentWorkflowInvocation(
+                id: callID, nodeID: node.id, round: 1,
+                delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: dev.id, sources: [], input: .init()),
+                createdAt: .now
+            )
+            call.instance = dev
+            call.status = .running
+            call.nativeTurnID = "t1"
+            var turn = AgentWorkflowStepTurn(id: "t1", transcriptPath: "/mock", prompt: "Fix")
+            turn.stopped = true
+            call.stepTurn = turn
+            run.invocations = [call]
+
+            var devPane = PaneState(paneId: "%1", sessionName: "work", windowIndex: 0, paneIndex: 0, agentSession: .init(paneId: "%1", state: .doneWorking(summary: "Question")), workspaceIdentity: devIdentity)
+            let splitPane = PaneState(paneId: "%2", sessionName: "work", windowIndex: 0, paneIndex: 1, agentSession: .init(paneId: "%2", state: .idle), workspaceIdentity: splitIdentity)
+            fixture.manager.setPaneStatesForPreview([devPane, splitPane])
+            let statuses = AgentWorkflowPaneStatus.presentations(runs: [run], hostID: hostID, attentionRunIDs: [])
+            #expect(fixture.manager.applyWorkflowPresentation(statuses))
+
+            // Raw paneStates omits workflow, while presentedPaneState attaches it for local banners and tab badges.
+            #expect(fixture.manager.paneStates["%1"]?.workflow == nil)
+            let presentedBeforeRead = try #require(fixture.manager.presentedPaneState(for: "%1"))
+            let bannerStatus = try #require(presentedBeforeRead.workflow)
+            #expect(bannerStatus.awaitingStepCompletion == true && AgentWorkflowContinuationBanner.shouldDisplay(for: bannerStatus))
+            let presentedSplit = [devPane, splitPane].map(fixture.manager.presentedPaneState)
+            #expect(AgentAttention(panes: presentedSplit) == .question)
+
+            // After the user views the tab (doneWorking -> idle), local banner and tab question badge stay visible.
+            devPane.agentSession?.markHandled()
+            fixture.manager.setPaneStatesForPreview([devPane, splitPane])
+            let presentedAfterRead = try #require(fixture.manager.presentedPaneState(for: "%1"))
+            #expect(presentedAfterRead.agentSession?.state == .idle)
+            #expect(presentedAfterRead.workflow.map(AgentWorkflowContinuationBanner.shouldDisplay(for:)) == true)
+            let presentedSplitAfterRead = try [presentedAfterRead, #require(fixture.manager.presentedPaneState(for: "%2"))]
+            #expect(AgentAttention(panes: presentedSplitAfterRead) == .question)
+
+            // Next turn clears awaitingStepCompletion and removes both banner and tab question badge.
+            call.stepTurn?.stopped = false
+            run.invocations = [call]
+            let resumed = AgentWorkflowPaneStatus.presentations(runs: [run], hostID: hostID, attentionRunIDs: [])
+            #expect(fixture.manager.applyWorkflowPresentation(resumed))
+            let presentedAfterReply = try #require(fixture.manager.presentedPaneState(for: "%1"))
+            #expect(presentedAfterReply.workflow.map(AgentWorkflowContinuationBanner.shouldDisplay(for:)) == false)
+            #expect(AgentAttention(panes: [presentedAfterReply]) == nil)
+        }
+    }
+
+    @Test("R3: Status bar menu lists awaiting workflow pane even after its Agent process exits", arguments: [false, true])
+    func statusBarMenuListsAwaitingWorkflowPaneAfterAgentExit(hasIdleSiblingAgent: Bool) async throws {
+        let hostID = UUID()
+        let sessionID = UUID()
+        let devIdentity = WorkspacePaneIdentity(serverID: "1:1", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+        let siblingIdentity = WorkspacePaneIdentity(serverID: "1:1", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+        let sep = String(PaneInfo.fieldSeparator)
+        let devRow = ["%1", "work", "0", "0", "zsh", "/repo", "80", "24", "1", "", "", "workflow dev", "1", "", "", "", "@1", "1:1", sessionID.uuidString, devIdentity.windowID.uuidString, devIdentity.paneID.uuidString, "$1", "", ""].joined(separator: sep)
+        let siblingRow = ["%2", "work", "1", "0", "zsh", "/repo", "80", "24", "0", "", "", "workflow review", "0", "", "", "", "@2", "1:1", sessionID.uuidString, siblingIdentity.windowID.uuidString, siblingIdentity.paneID.uuidString, "$1", "", ""].joined(separator: sep)
+        let tmuxOutput = hasIdleSiblingAgent ? "\(devRow)\n\(siblingRow)" : devRow
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                .init(exitCode: 0, stdout: Data((arguments.contains("list-panes") ? tmuxOutput : "").utf8), stderr: Data())
+            }
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DockIconService.self].setBadgeCount = { _ in }
+            $0[DashboardNotificationClient.self].notify = { _ in }
+        } operation: {
+            _ = NSApplication.shared
+            let coordinator = AppCoordinator()
+            let controller = MacStatusBarController(coordinator: coordinator, ipaFiles: IPAFileIntegration())
+            defer { controller.stop() }
+            await coordinator.tmuxService.refreshPanes()
+
+            let dev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 1, processRuntimeID: "r1",
+                workspacePane: devIdentity, paneID: "%1", conversationID: "c1", displayName: "Dev",
+                workingDirectory: "/work", capabilities: nil, readiness: .ready
+            )
+            let node = AgentWorkflowNode(name: "Initial development", agentInstanceID: dev.id, completion: .explicit)
+            var run = AgentWorkflowRun(
+                definition: .init(name: "ctrlx workflow dev", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+                instances: [dev], createdAt: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600)
+            )
+            let callID = UUID()
+            var call = AgentWorkflowInvocation(
+                id: callID, nodeID: node.id, round: 1,
+                delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: dev.id, sources: [], input: .init()),
+                createdAt: .now
+            )
+            call.instance = dev
+            call.status = .running
+            call.nativeTurnID = "t1"
+            var turn = AgentWorkflowStepTurn(id: "t1", transcriptPath: "/mock", prompt: "Fix")
+            turn.stopped = true
+            call.stepTurn = turn
+            run.invocations = [call]
+
+            var panes = [
+                PaneState(paneId: "%1", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", windowName: "workflow dev", agentSession: .init(paneId: "%1", state: .idle), workspaceIdentity: devIdentity),
+            ]
+            if hasIdleSiblingAgent {
+                panes.append(PaneState(paneId: "%2", sessionName: "work", windowIndex: 1, tmuxWindowId: "@2", windowName: "workflow review", agentSession: .init(paneId: "%2", state: .idle), workspaceIdentity: siblingIdentity))
+            }
+            coordinator.windowManager.setPaneStatesForPreview(panes)
+            let statuses = AgentWorkflowPaneStatus.presentations(runs: [run], hostID: hostID, attentionRunIDs: [])
+            #expect(coordinator.windowManager.applyWorkflowPresentation(statuses))
+
+            func waitingItems(in menu: NSMenu) -> [NSMenuItem] {
+                var items: [NSMenuItem] = []
+                for item in menu.items.dropFirst() {
+                    if item.isSeparatorItem {
+                        break
+                    }
+                    items.append(item)
+                }
+                return items
+            }
+
+            let menu = NSMenu()
+            controller.menuNeedsUpdate(menu)
+            #expect(coordinator.windowManager.pendingSessionCount == 1)
+            #expect(waitingItems(in: menu).count == 1)
+
+            // Agent process exits while the tmux pane and awaiting workflow status remain.
+            #expect(coordinator.windowManager.endAgentSession(forPane: "%1"))
+            #expect(coordinator.windowManager.pendingSessionCount == 1)
+            controller.menuNeedsUpdate(menu)
+            let exitedRows = waitingItems(in: menu)
+            #expect(exitedRows.count == 1)
+            let row = try #require(exitedRows.first)
+            #expect(row.isEnabled && row.title.contains("work"))
+            if let action = row.action, let target = row.target {
+                _ = target.perform(action, with: row)
+            }
+            #expect(coordinator.pendingMenuBarSelection == .local(paneId: "%1"))
+
+            // Restoring the Agent session keeps badge and menu row count aligned at 1.
+            coordinator.windowManager.setPaneStatesForPreview(panes)
+            controller.menuNeedsUpdate(menu)
+            #expect(coordinator.windowManager.pendingSessionCount == 1)
+            #expect(waitingItems(in: menu).count == 1)
+
+            // Remote Host parity: exited Agent pane awaiting workflow step reply still renders a menu row.
+            _ = coordinator.windowManager.applyWorkflowPresentation([:])
+            let remoteStore = RoomStore()
+            let remoteHost = PairedHost(id: "office", hostName: "Office", username: "dev", partnerPublicKey: "", partnerPublicKeyId: "")
+            coordinator.settings.addHostPairing(remoteHost)
+            coordinator.remoteRoomStore = remoteStore
+            var remoteDev = PaneState(paneId: "%1", sessionName: "remote-work", windowIndex: 0, tmuxWindowId: "@1", windowName: "workflow dev", agentSession: nil, workspaceIdentity: devIdentity)
+            remoteDev.workflow = statuses[devIdentity]
+            var remotePanes: [String: PaneState] = ["%1": remoteDev]
+            if hasIdleSiblingAgent {
+                remotePanes["%2"] = PaneState(paneId: "%2", sessionName: "remote-work", windowIndex: 1, tmuxWindowId: "@2", windowName: "workflow review", agentSession: .init(paneId: "%2", state: .idle), workspaceIdentity: siblingIdentity)
+            }
+            remoteStore.handleStateUpdate(.init(pairId: remoteHost.id, paneStates: remotePanes))
+            controller.menuNeedsUpdate(menu)
+            let remoteRows = waitingItems(in: menu)
+            #expect(remoteStore.pendingAttentionSummary(for: [remoteHost.id]) == PendingAttentionSummary(count: 1, hasQuestions: true))
+            #expect(remoteRows.count == 1)
+            let remoteRow = try #require(remoteRows.first)
+            #expect(remoteRow.title.contains("remote-work"))
+            if let action = remoteRow.action, let target = remoteRow.target {
+                _ = target.perform(action, with: remoteRow)
+            }
+            #expect(coordinator.pendingMenuBarSelection == .remote(hostId: remoteHost.id, hostName: remoteHost.displayName, paneId: "%1"))
+        }
+    }
+
     @Test("Attention, manual overrides and quotas update without rebuilding the parent", arguments: [false, true])
     func liveStatus(hasRemoteStore: Bool) async throws {
         let badges = LockIsolated<[Int]>([])

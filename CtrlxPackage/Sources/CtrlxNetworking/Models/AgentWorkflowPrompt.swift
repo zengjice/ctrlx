@@ -28,7 +28,7 @@ public enum AgentWorkflowPrompt {
     public static func compose(
         definition: AgentWorkflowDefinition, node: AgentWorkflowNode,
         answers: [Answer], invocationReference: String,
-        round: Int = 1, publisherWorkingDirectory: String? = nil
+        round: Int = 1, workingDirectory: String? = nil, publisherWorkingDirectory: String? = nil
     ) -> AgentWorkflowInput {
         if node.kind != .agent {
             var input = contentOutput(definition: definition, node: node, answers: answers, round: round)
@@ -63,7 +63,11 @@ public enum AgentWorkflowPrompt {
             sections.append("\(answer.kind == .content ? "Content" : "Answer") from \(answer.role) (round \(answer.round)):\n\(answer.text)")
             attachments += answer.attachmentIDs
         }
-        var context = artifactManifestContext(
+        var context: [String] = []
+        if let workingDirectory, !workingDirectory.isEmpty {
+            context.append("Working directory (work within this workspace unless explicitly instructed otherwise): \(workingDirectory)")
+        }
+        context += artifactManifestContext(
             definition: definition,
             producer: node,
             publisherWorkingDirectory: publisherWorkingDirectory
@@ -159,12 +163,17 @@ public enum AgentWorkflowPrompt {
         let publisherDirectory = artifactProducerID.flatMap { definition.approvalRequiringArtifacts(fedBy: $0) } != nil
             ? "<publisher Agent's working directory>"
             : nil
+        let previewDirectory: String? = if node.kind == .agent, node.approvalID == nil {
+            definition.resolvedWorkingDirectory(for: node.agentInstanceID, in: []) ?? "<Agent's working directory>"
+        } else {
+            nil
+        }
         return compose(
             definition: definition, node: node,
             answers: sources.map {
                 .init(role: $0.name, round: sourceRound, text: placeholder, kind: $0.kind)
             }, invocationReference: "<assigned when this task is created>",
-            round: round, publisherWorkingDirectory: publisherDirectory
+            round: round, workingDirectory: previewDirectory, publisherWorkingDirectory: publisherDirectory
         )
     }
 

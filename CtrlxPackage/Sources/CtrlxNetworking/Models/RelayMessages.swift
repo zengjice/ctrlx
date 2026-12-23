@@ -696,9 +696,24 @@ public struct PaneState: Codable, Sendable, Identifiable {
     /// Active cross-Agent handoff delivery status for this pane, if any.
     public var handoff: AgentHandoffPaneStatus?
 
-    /// A real question/approval can represent its run; unread completion cannot.
+    /// Whether this pane is running an explicit-completion workflow step that stopped
+    /// without completing and is waiting for the user's reply in its Agent tab.
+    public var isAwaitingWorkflowStepReply: Bool {
+        workflow?.status == .running && workflow?.awaitingStepCompletion == true
+    }
+
+    /// Whether this pane itself needs direct human action in its Agent tab
+    /// (open question/approval form, async question, or an awaiting workflow step reply),
+    /// rather than workflow-level run detail.
+    public var needsDirectAgentAttention: Bool {
+        (displayedState == .waiting && agentSession?.needsHumanResponse == true)
+            || isAwaitingWorkflowStepReply
+    }
+
+    /// A real question/approval or awaiting workflow step reply opens the Agent tab directly;
+    /// unread completion cannot hide run-level workflow attention.
     public var showsWorkflowAttention: Bool {
-        workflow?.needsAttention == true && !(displayedState == .waiting && agentSession?.needsHumanResponse == true)
+        workflow?.needsAttention == true && !needsDirectAgentAttention
     }
 
     /// Latest Host task-event time used for session ordering, persisted by pane

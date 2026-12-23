@@ -47,6 +47,7 @@ struct AgentWorkflowEditor: View {
     @State private var showingAgentPicker = false
     @State private var choosingRoleForStep: UUID?
     @State private var choosingRoleAgent: AgentWorkflowParticipant?
+    @State private var autoCreatingRole: AgentWorkflowParticipant?
     @State private var creatingRoleID: UUID?
     @State private var addingAfterLoopFrom: UUID?
     @State private var showingInitialTask = false
@@ -161,6 +162,10 @@ struct AgentWorkflowEditor: View {
                             checkingOccupancy: refreshingOccupancy,
                             editable: true,
                             chooseAgent: { choosingRoleAgent = $0 },
+                            configureAutoCreate: { role in
+                                guard !importing else { return }
+                                autoCreatingRole = role
+                            },
                             newAgent: createAgent == nil ? nil : { role in
                                 guard createdAgent == nil, !importing else { return }
                                 creatingRoleID = role.id
@@ -183,8 +188,11 @@ struct AgentWorkflowEditor: View {
                             Text("Roles")
                             Text(draft.agents.isEmpty ? "Add roles, then assign their Agents." : draft.agents.map(\.name).joined(separator: ", "))
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            if loadedInstances, !refreshing, draft.agents.contains(where: { draft.instance(for: $0.id, in: instances) == nil }) {
-                                Text("Some roles have no available Agent. Assign one here or before starting.").font(.caption).foregroundStyle(.orange)
+                            if
+                                loadedInstances, !refreshing, draft.agents.contains(where: {
+                                    draft.instance(for: $0.id, in: instances) == nil && draft.launchSpec(for: $0.id) == nil
+                                }) {
+                                Text("Some roles have no available Agent. Assign one, configure auto-create, or choose before starting.").font(.caption).foregroundStyle(.orange)
                             }
                         }
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-agents-toggle", disabled: importing))
@@ -301,6 +309,11 @@ struct AgentWorkflowEditor: View {
                                 if let instance = draft.instance(for: node.agentInstanceID, in: instances) {
                                     Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
                                     Text(instance.workingDirectory).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                } else if let spec = draft.launchSpec(for: node.agentInstanceID) {
+                                    Label("Auto-create · \(spec.summaryText)", symbol: .sparkles).font(.caption).foregroundStyle(.blue)
+                                    if let dir = spec.workingDirectory, !dir.isEmpty {
+                                        Text(dir).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                    }
                                 }
                                 if !draft.requiresApproval(node.id) {
                                     let approvalIssue = draft.approvalInsertionIssue(before: node.id)
@@ -312,8 +325,14 @@ struct AgentWorkflowEditor: View {
                                         Text(approvalIssue).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
-                                AgentWorkflowModelSettings(endpoint: endpoint, hostID: draft.hostID, instance: draft.instance(for: node.agentInstanceID, in: instances), selection: $node.modelSelection)
-                                    .accessibilityIdentifier("workflow-model-\(node.id)")
+                                AgentWorkflowModelSettings(
+                                    endpoint: endpoint,
+                                    hostID: draft.hostID,
+                                    instance: draft.instance(for: node.agentInstanceID, in: instances),
+                                    launchSpec: draft.launchSpec(for: node.agentInstanceID),
+                                    selection: $node.modelSelection
+                                )
+                                .accessibilityIdentifier("workflow-model-\(node.id)")
                                 Picker("Complete step", selection: $node.completion) {
                                     ForEach(AgentWorkflowNode.Completion.allCases, id: \.self) { Text($0.title).tag($0) }
                                 }
@@ -548,6 +567,21 @@ struct AgentWorkflowEditor: View {
                 }
             }
         }
+        .sheet(item: $autoCreatingRole) { role in
+            AgentWorkflowAutoCreateRoleView(
+                endpoint: endpoint,
+                hostID: draft.hostID,
+                role: role,
+                initial: draft.launchSpec(for: role.id)
+            ) { spec in
+                guard !importing else { return }
+                if creatingRoleID == role.id {
+                    createdAgent = nil
+                    creatingRoleID = nil
+                }
+                draft.setLaunchSpec(spec, for: role.id)
+            }
+        }
         .sheet(item: $choosingRoleAgent) { role in
             AgentWorkflowAgentPicker(
                 instances: instances,
@@ -645,6 +679,9 @@ struct AgentWorkflowEditor: View {
             if let selection = node.modelSelection {
                 Text(selection.model + (selection.effort.map { " · \($0)" } ?? ""))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            } else if let spec = draft.launchSpec(for: node.agentInstanceID) {
+                Text("Auto-create · \(spec.summaryText)")
+                    .font(.caption).foregroundStyle(.blue).lineLimit(1)
             }
         }
         .padding(.vertical, 4)
@@ -797,6 +834,19 @@ struct AgentWorkflowEditor: View {
             for role in copy.agents {
                 if let matched = targetsByName[role.name.lowercased()] {
                     copy.bind(matched, to: role.id)
+                }
+            }
+        }
+        if !restoring, let previousSpecs = draft.agentLaunchSpecs, !previousSpecs.isEmpty {
+            let specsByName: [String: AgentWorkflowAgentLaunchSpec] = Dictionary(
+                draft.agents.compactMap { role in
+                    previousSpecs[role.id].map { (role.name.lowercased(), $0) }
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for role in copy.agents where copy.agentTargets?[role.id] == nil {
+                if let matched = specsByName[role.name.lowercased()] {
+                    copy.setLaunchSpec(matched, for: role.id)
                 }
             }
         }

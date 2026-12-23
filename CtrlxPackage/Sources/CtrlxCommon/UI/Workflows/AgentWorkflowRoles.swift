@@ -39,12 +39,14 @@ struct AgentWorkflowRoles: View {
     var checkingOccupancy = false
     var editable = false
     let chooseAgent: (AgentWorkflowParticipant) -> Void
+    var configureAutoCreate: ((AgentWorkflowParticipant) -> Void)?
     var newAgent: ((AgentWorkflowParticipant) -> Void)?
     var onRemoveRole: ((UUID) -> Void)?
 
     var body: some View {
         ForEach(definition.agents) { role in
             let instance = definition.instance(for: role.id, in: instances)
+            let launchSpec = definition.launchSpec(for: role.id)
             let occupied = instance.flatMap { occupancy.occupyingRun(for: $0) }
             VStack(alignment: .leading, spacing: 8) {
                 if editable {
@@ -77,6 +79,19 @@ struct AgentWorkflowRoles: View {
                     } else if instance.readiness != .ready {
                         Text(instance.readiness.title).font(.caption).foregroundStyle(.orange)
                     }
+                } else if let launchSpec {
+                    HStack(spacing: 6) {
+                        Label("Auto-create", symbol: .sparkles)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .foregroundStyle(.blue)
+                            .background(Color.blue.opacity(0.14), in: .capsule)
+                            .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                        Text(launchSpec.summaryText)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(launchDestinationSummary(launchSpec))
+                        .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text(definition.agentTargets?[role.id] == nil ? "No Agent assigned" : "Agent unavailable")
                         .font(.caption)
@@ -84,14 +99,22 @@ struct AgentWorkflowRoles: View {
                 }
                 Button(definition.agentTargets?[role.id] == nil ? "Add existing Agent" : "Change Agent…") { chooseAgent(role) }
                     .accessibilityIdentifier("workflow-role-agent-\(role.id)")
+                if let configureAutoCreate {
+                    Button(launchSpec == nil ? "Auto-create…" : "Edit auto-create…") { configureAutoCreate(role) }
+                        .accessibilityIdentifier("workflow-role-autocreate-\(role.id)")
+                }
                 if let newAgent {
                     Button("New Agent…") { newAgent(role) }
                         .accessibilityIdentifier("workflow-role-new-agent-\(role.id)")
                 }
                 if editable {
                     Button("Remove role", role: .destructive) {
-                        definition.participants?.removeAll { $0.id == role.id }
+                        definition.setLaunchSpec(nil, for: role.id)
                         definition.agentTargets?[role.id] = nil
+                        if definition.agentTargets?.isEmpty == true {
+                            definition.agentTargets = nil
+                        }
+                        definition.participants?.removeAll { $0.id == role.id }
                         onRemoveRole?(role.id)
                     }
                     .disabled(definition.nodes.contains { $0.agentInstanceID == role.id })
@@ -103,6 +126,23 @@ struct AgentWorkflowRoles: View {
             Button { definition.addRole() } label: { Label("Add role", symbol: .plus) }
                 .buttonStyle(.borderless)
                 .accessibilityIdentifier("workflow-add-role")
+        }
+    }
+
+    private func launchDestinationSummary(_ spec: AgentWorkflowAgentLaunchSpec) -> String {
+        let dir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirSuffix = (dir?.isEmpty == false) ? " · \(dir!)" : ""
+        switch spec.destination {
+        case .followBoundRole:
+            return dirSuffix.isEmpty
+                ? "Creates on demand · same Room & directory as bound role"
+                : "Creates on demand · same Room\(dirSuffix)"
+        case .existingRoom:
+            return "Creates on demand · existing Room\(dirSuffix)"
+        case .newRoom:
+            let room = spec.roomName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let roomLabel = (room?.isEmpty == false) ? "new Room “\(room!)”" : "new Room"
+            return "Creates on demand · \(roomLabel)\(dirSuffix)"
         }
     }
 

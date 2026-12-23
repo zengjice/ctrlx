@@ -62,4 +62,54 @@ struct RoomStatusPresentationTests {
             #expect(overridden == RoomStatusPresentation(cliState: cliState))
         }
     }
+
+    @Test("Awaiting workflow step reply reports question attention even after viewing")
+    func awaitingWorkflowStepReplyAttention() {
+        let hostID = UUID()
+        let devPaneID = UUID()
+        let siblingPaneID = UUID()
+        let devInstance = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 1, processRuntimeID: "r1",
+            workspacePane: .init(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: devPaneID),
+            paneID: "%1", conversationID: "c1", displayName: "Dev", workingDirectory: "/work",
+            capabilities: nil, readiness: .ready
+        )
+        let siblingInstance = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 2, processRuntimeID: "r2",
+            workspacePane: .init(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: siblingPaneID),
+            paneID: "%2", conversationID: "c2", displayName: "Review", workingDirectory: "/work",
+            capabilities: nil, readiness: .ready
+        )
+        let node = AgentWorkflowNode(name: "Develop", agentInstanceID: devInstance.id, completion: .explicit)
+        var run = AgentWorkflowRun(
+            definition: .init(name: "Dev", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+            instances: [devInstance, siblingInstance], createdAt: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600)
+        )
+        let callID = UUID()
+        var call = AgentWorkflowInvocation(
+            id: callID, nodeID: node.id, round: 1,
+            delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: devInstance.id, sources: [], input: .init()),
+            createdAt: .now
+        )
+        call.instance = devInstance
+        call.status = .running
+        call.nativeTurnID = "t1"
+        var turn = AgentWorkflowStepTurn(id: "t1", transcriptPath: "/mock", prompt: "Fix")
+        turn.stopped = true
+        call.stepTurn = turn
+        run.invocations = [call]
+
+        let statuses = AgentWorkflowPaneStatus.presentations(runs: [run], hostID: hostID, attentionRunIDs: [])
+        var devPane = PaneState(paneId: "%1", agentSession: .init(paneId: "%1", state: .idle), workspaceIdentity: devInstance.workspacePane)
+        devPane.workflow = statuses[devInstance.workspacePane]
+        var siblingPane = PaneState(paneId: "%2", agentSession: .init(paneId: "%2", state: .idle), workspaceIdentity: siblingInstance.workspacePane)
+        siblingPane.workflow = statuses[siblingInstance.workspacePane]
+
+        #expect(AgentAttention(pane: devPane) == .question)
+        #expect(AgentAttention(panes: [siblingPane, devPane]) == .question)
+        #expect(AgentAttention(pane: siblingPane) == nil)
+
+        devPane.agentSession?.state = .awaitingPermission(.init(title: "Bash", description: "Run"), requestID: "req")
+        #expect(AgentAttention(pane: devPane) == .other)
+    }
 }

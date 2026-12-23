@@ -373,6 +373,7 @@ struct AgentWorkflowNotificationTests {
             let afterReply = try await f.store.snapshot()
             #expect(afterReply.notification(for: active.id)?.approvalRequestID == "req-a")
             #expect(afterReply.attentionRunIDs.contains(active.id))
+            #expect(afterReply.runLevelAttentionRunIDs.contains(active.id))
 
             // Manual pause stays silent even with an open approval, retains the record, and clearing removes it.
             _ = try await f.store.update(runID: active.id) { $0.pause(reason: "Operator pause", operatorInitiated: true) }
@@ -389,6 +390,7 @@ struct AgentWorkflowNotificationTests {
             #expect(afterClearA.notification(for: active.id)?.awaitingStepReply == true)
             #expect(afterClearA.notification(for: active.id)?.invocationID == callB.id)
             #expect(afterClearA.attentionRunIDs.contains(active.id))
+            #expect(!afterClearA.runLevelAttentionRunIDs.contains(active.id))
             try await delivery.flush()
             #expect(sentIDs.value.count == 2)
         }

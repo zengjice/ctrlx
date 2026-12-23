@@ -284,7 +284,7 @@ extension AppCoordinator {
         return .array(entries)
     }
 
-    private func inspectOrbieEngineReadiness(pluginID: String) async -> (autoRun: Bool, cliAvailable: Bool, cliVersion: String?, launchIssue: String?) {
+    func inspectOrbieEngineReadiness(pluginID: String) async -> (autoRun: Bool, cliAvailable: Bool, cliVersion: String?, launchIssue: String?) {
         let data = pluginSettingsData(id: pluginID)
         let autoRun: Bool
         let configuredCommand: String

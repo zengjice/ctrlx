@@ -21,15 +21,44 @@ struct AgentWorkflowTransport: Sendable {
     var discard: @Sendable (UUID) async -> Void = { _ in }
 }
 
+/// Outcome returned when a lazily auto-created workflow role becomes ready to bind.
+/// `launchedModelSelection` is populated only when verified directly against the
+/// live OS process (`CTRLX_WORKFLOW_LAUNCH_ID` / `CTRLX_WORKFLOW_LAUNCH_MODEL`).
+struct AgentWorkflowProvisionedResult: Sendable, Equatable {
+    let instance: AgentWorkflowInstance
+    let launchedModelSelection: AgentModelSelection?
+
+    init(instance: AgentWorkflowInstance, launchedModelSelection: AgentModelSelection? = nil) {
+        self.instance = instance
+        self.launchedModelSelection = launchedModelSelection
+    }
+}
+
 actor AgentWorkflowRunner {
+    /// Provisions a lazily created workflow role on demand.
+    /// - `verifyBeforeLaunch()` revalidates that the run is still running, unpaused, non-expired,
+    ///   and retains the same controlRevision right before creating a new tmux tab/Room.
+    /// - `onPaneCreated(paneID, serverID, workingDirectory)` persists the newly launched pane
+    ///   before waiting for readiness so crashes/Continue adopt it without duplicating tabs.
+    typealias RoleProvisioner = @Sendable (
+        _ run: AgentWorkflowRun,
+        _ roleID: UUID,
+        _ spec: AgentWorkflowAgentLaunchSpec,
+        _ record: AgentWorkflowProvisionedRole,
+        _ verifyBeforeLaunch: @escaping @Sendable () async throws -> Void,
+        _ onPaneCreated: @escaping @Sendable (String, String, String?) async throws -> Void
+    ) async throws -> AgentWorkflowProvisionedResult
+
     private let store: AgentWorkflowStore
     private let transport: AgentWorkflowTransport
+    private let provisionRole: RoleProvisioner
     private let now: @Sendable () -> Date
     private let acceptanceTimeout: Duration
     private let clock: AnyClock<Duration>
     private let onFailure: @Sendable (String) -> Void
     private var pumps: [UUID: Task<Void, Never>] = [:]
     private var deliveries: [UUID: Task<Void, Never>] = [:]
+    private var provisioning: [String: Task<Void, Never>] = [:]
     private var acknowledgements: [UUID: Task<Void, Never>] = [:]
     private var requestedPumps: Set<UUID> = []
     private var halted = false
@@ -37,6 +66,9 @@ actor AgentWorkflowRunner {
     init(
         store: AgentWorkflowStore,
         transport: AgentWorkflowTransport,
+        provisionRole: @escaping RoleProvisioner = { _, _, _, _, _, _ in
+            throw AgentWorkflowError("Runtime Agent auto-creation is unavailable on this Host.")
+        },
         // Native context compaction can precede the submission receipt.
         acceptanceTimeout: Duration = .seconds(5 * 60),
         clock: AnyClock<Duration> = AnyClock(ContinuousClock()),
@@ -45,6 +77,7 @@ actor AgentWorkflowRunner {
     ) {
         self.store = store
         self.transport = transport
+        self.provisionRole = provisionRole
         self.acceptanceTimeout = acceptanceTimeout
         self.clock = clock
         self.now = now
@@ -117,7 +150,7 @@ actor AgentWorkflowRunner {
     /// Only queued work is cancelled. Already-written inputs remain recorded
     /// and are reconciled, never automatically replayed, after Host restart.
     func shutdown() async {
-        let tasks = Array(pumps.values) + Array(deliveries.values) + Array(acknowledgements.values)
+        let tasks = Array(pumps.values) + Array(deliveries.values) + Array(provisioning.values) + Array(acknowledgements.values)
         cancelScheduling()
         for task in tasks {
             await task.value
@@ -133,6 +166,9 @@ actor AgentWorkflowRunner {
         for task in deliveries.values {
             task.cancel()
         }
+        for task in provisioning.values {
+            task.cancel()
+        }
         for task in acknowledgements.values {
             task.cancel()
         }
@@ -144,21 +180,55 @@ actor AgentWorkflowRunner {
             do {
                 guard let current = try await store.snapshot().runs.first(where: { $0.id == runID }), current.status == .running else { continue }
                 let timestamp = now()
-                let prepared: AgentWorkflowRun
-                do {
-                    prepared = try await store.update(runID: runID) { execution in
-                        for nodeID in execution.readyNodeIDs {
-                            _ = try execution.prepareInvocation(nodeID: nodeID, now: timestamp)
-                        }
-                    }
-                } catch let error as AgentWorkflowError {
-                    try await pause(runID: runID, reason: error.localizedDescription)
+                let controlRevision = current.controlRevision ?? 0
+                guard current.authorizationExpiresAt > timestamp else {
+                    try await pauseIfActive(runID: runID, expectedControlRevision: controlRevision, reason: "Workflow authorization expired. No further tasks will be sent.")
                     continue
+                }
+                let initialExecution = try AgentWorkflowExecution(validating: current)
+                var rolesToProvision: [UUID] = []
+                var readyToPrepare: [UUID] = []
+                for nodeID in initialExecution.readyNodeIDs {
+                    if let roleID = initialExecution.unprovisionedRoleID(for: nodeID) {
+                        if !rolesToProvision.contains(roleID) {
+                            rolesToProvision.append(roleID)
+                        }
+                    } else {
+                        readyToPrepare.append(nodeID)
+                    }
+                }
+                for roleID in rolesToProvision {
+                    let key = "\(runID.uuidString):\(roleID.uuidString)"
+                    guard provisioning[key] == nil else { continue }
+                    provisioning[key] = Task { await self.provision(runID: runID, roleID: roleID) }
+                }
+                let nodesToPrepare = readyToPrepare
+                let prepared: AgentWorkflowRun
+                if nodesToPrepare.isEmpty {
+                    prepared = current
+                } else {
+                    do {
+                        prepared = try await store.update(runID: runID) { execution in
+                            for nodeID in nodesToPrepare where execution.readyNodeIDs.contains(nodeID) && execution.unprovisionedRoleID(for: nodeID) == nil {
+                                _ = try execution.prepareInvocation(nodeID: nodeID, now: timestamp)
+                            }
+                        }
+                    } catch let error as AgentWorkflowError {
+                        try await pauseIfActive(runID: runID, expectedControlRevision: controlRevision, reason: error.localizedDescription)
+                        continue
+                    }
                 }
                 guard !halted, !Task.isCancelled else { return }
                 // Content outputs are committed with their invocation. Pump
                 // newly ready downstream nodes only after that durable commit.
-                if try !AgentWorkflowExecution(validating: prepared).readyNodeIDs.isEmpty {
+                let nextExecution = try AgentWorkflowExecution(validating: prepared)
+                if nextExecution.readyNodeIDs.contains(where: { nextExecution.unprovisionedRoleID(for: $0) == nil }) {
+                    requestedPumps.insert(runID)
+                } else if
+                    nextExecution.readyNodeIDs.contains(where: {
+                        guard let roleID = nextExecution.unprovisionedRoleID(for: $0) else { return false }
+                        return provisioning["\(runID.uuidString):\(roleID.uuidString)"] == nil
+                    }) {
                     requestedPumps.insert(runID)
                 }
                 for invocation in prepared.invocations where invocation.status == .pending {
@@ -171,6 +241,115 @@ actor AgentWorkflowRunner {
             } catch {
                 haltAfterStorageFailure(error)
             }
+        }
+    }
+
+    private func provision(runID: UUID, roleID: UUID) async {
+        let key = "\(runID.uuidString):\(roleID.uuidString)"
+        defer {
+            provisioning.removeValue(forKey: key)
+            // Resume can arrive while an older provisioning task is unwinding.
+            // Recheck after releasing the slot so a superseded run is never stranded.
+            if !halted, !Task.isCancelled {
+                schedule(runID: runID)
+            }
+        }
+        do {
+            guard
+                !halted, !Task.isCancelled,
+                let current = try await store.snapshot().runs.first(where: { $0.id == runID }),
+                current.status == .running,
+                current.definition.instance(for: roleID, in: current.instances) == nil,
+                let spec = current.definition.agentLaunchSpecs?[roleID] else { return }
+            let timestamp = now()
+            let initialControlRevision = current.controlRevision ?? 0
+            guard current.authorizationExpiresAt > timestamp else {
+                try await pauseIfActive(runID: runID, expectedControlRevision: initialControlRevision, reason: "Workflow authorization expired. No further tasks will be sent.")
+                return
+            }
+            let initialExecution = try AgentWorkflowExecution(validating: current)
+            var mutableSpec = spec
+            if let initialModel = initialExecution.initialLaunchModelSelection(for: roleID) {
+                mutableSpec.modelSelection = initialModel
+            }
+            let effectiveSpec = mutableSpec
+            let resolvedDir = current.definition.resolvedWorkingDirectory(for: roleID, in: current.instances) ?? spec.workingDirectory ?? ""
+            let updatedRun: AgentWorkflowRun
+            do {
+                updatedRun = try await store.update(runID: runID) { execution in
+                    _ = try execution.beginProvisioningRole(
+                        roleID: roleID,
+                        creationID: UUID(),
+                        pluginID: effectiveSpec.pluginID,
+                        workingDirectory: resolvedDir,
+                        now: timestamp
+                    )
+                }
+            } catch let error as AgentWorkflowError {
+                try await pauseIfActive(runID: runID, expectedControlRevision: initialControlRevision, reason: error.localizedDescription)
+                return
+            }
+            guard let record = updatedRun.provisionedRoles?[roleID] else { return }
+            let expectedControlRevision = updatedRun.controlRevision ?? 0
+            let creationID = record.creationID
+            try Task.checkCancellation()
+            let provisioned: AgentWorkflowProvisionedResult
+            do {
+                provisioned = try await provisionRole(
+                    updatedRun,
+                    roleID,
+                    effectiveSpec,
+                    record,
+                    { [store, now] in
+                        let latest = try await store.snapshot().runs.first(where: { $0.id == runID })
+                        guard
+                            let latest,
+                            latest.status == .running,
+                            (latest.controlRevision ?? 0) == expectedControlRevision,
+                            latest.authorizationExpiresAt > now(),
+                            latest.provisionedRoles?[roleID]?.creationID == creationID else {
+                            throw CancellationError()
+                        }
+                    },
+                    { [store] paneID, serverID, directory in
+                        let recorded = try await store.recordProvisionedRolePaneIfActive(
+                            runID: runID,
+                            roleID: roleID,
+                            expectedCreationID: creationID,
+                            paneID: paneID,
+                            serverID: serverID,
+                            workingDirectory: directory
+                        )
+                        guard recorded else { throw CancellationError() }
+                    }
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                if !halted, !Task.isCancelled {
+                    try await pauseIfActive(runID: runID, expectedControlRevision: expectedControlRevision, reason: error.localizedDescription)
+                }
+                return
+            }
+            guard !halted, !Task.isCancelled else { return }
+            let bound: AgentWorkflowRun?
+            do {
+                bound = try await store.bindProvisionedRoleIfRunning(
+                    runID: runID,
+                    roleID: roleID,
+                    expectedCreationID: creationID,
+                    instance: provisioned.instance,
+                    launchedModelSelection: provisioned.launchedModelSelection
+                )
+            } catch let error as AgentWorkflowError {
+                try await pauseIfActive(runID: runID, expectedControlRevision: expectedControlRevision, reason: error.localizedDescription)
+                return
+            }
+            guard bound != nil else { return }
+        } catch is CancellationError {
+            return
+        } catch {
+            haltAfterStorageFailure(error)
         }
     }
 
@@ -287,6 +466,10 @@ actor AgentWorkflowRunner {
 
     private func pause(runID: UUID, reason: String) async throws {
         try await store.update(runID: runID) { $0.pause(reason: reason) }
+    }
+
+    private func pauseIfActive(runID: UUID, expectedControlRevision: Int, reason: String) async throws {
+        _ = try await store.pauseIfRunning(runID: runID, expectedControlRevision: expectedControlRevision, reason: reason)
     }
 
     private func haltAfterStorageFailure(_ error: any Error) {

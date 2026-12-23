@@ -135,12 +135,15 @@ public extension Collection where Element == PaneState {
             if pane.showsWorkflowAttention {
                 return false
             }
+            if pane.isAwaitingWorkflowStepReply {
+                return true
+            }
             if pane.agentSession != nil {
                 return pane.displayedState == .waiting
             }
             return terminalPaneIDs.contains(pane.paneId)
         }
-        var representedRuns = Set(pending.filter { $0.agentSession?.needsHumanResponse == true }.compactMap { $0.workflow?.runID })
+        var representedRuns = Set(pending.filter(\.needsDirectAgentAttention).compactMap { $0.workflow?.runID })
         for pane in sorted(by: { $0.paneId < $1.paneId }) {
             guard
                 let workflow = pane.workflow, pane.showsWorkflowAttention,
@@ -164,7 +167,7 @@ public extension Collection where Element == PaneState {
             if case .awaitingReplies = pane.agentSession?.state {
                 return true
             }
-            return false
+            return pane.isAwaitingWorkflowStepReply && pane.agentSession?.needsHumanResponse != true
         }
         return PendingAttentionSummary(count: pending.count, hasQuestions: hasQuestions)
     }

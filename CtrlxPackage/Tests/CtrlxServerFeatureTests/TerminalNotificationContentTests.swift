@@ -38,6 +38,65 @@ struct TerminalNotificationContentTests {
         #expect(!NotificationDelivery.isWorkflow(userInfo: content.userInfo))
     }
 
+    @Test
+    func awaitingWorkflowStepReplyNotificationRoutesDirectlyToAgentTab() {
+        let hostID = UUID()
+        let instance = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 42, processRuntimeID: "runtime-42",
+            workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%7", conversationID: "conv-1", displayName: "Developer",
+            workingDirectory: "/work", capabilities: nil, readiness: .ready
+        )
+        let node = AgentWorkflowNode(name: "Initial development", agentInstanceID: instance.id, completion: .explicit)
+        var run = AgentWorkflowRun(
+            definition: .init(name: "Bugfix", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+            instances: [instance], createdAt: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600)
+        )
+        let callID = UUID()
+        var call = AgentWorkflowInvocation(
+            id: callID, nodeID: node.id, round: 1,
+            delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: instance.id, sources: [], input: .init()),
+            createdAt: .now
+        )
+        call.instance = instance
+        call.status = .running
+        call.nativeTurnID = "t1"
+        var turn = AgentWorkflowStepTurn(id: "t1", transcriptPath: "/mock/t.jsonl", prompt: "Fix")
+        turn.stopped = true
+        call.stepTurn = turn
+        run.invocations = [call]
+
+        let event = AgentWorkflowNotification(
+            run: run, hostID: hostID, kind: .attention, hostName: "Office Mac",
+            invocationID: callID, awaitingStepReply: true, detail: "Which approach should we take?"
+        )
+        let presentation = AgentNotificationPresentation(
+            title: event.title, subtitle: event.subtitle, body: event.body, paneState: nil,
+            agentID: event.agentID, eventType: event.eventType, workflow: event.target
+        )
+        let content = TerminalNotificationService.content(paneId: "system", notification: presentation, hostId: nil)
+        #expect(content.title == "Waiting for reply · Bugfix")
+        #expect(content.threadIdentifier == NotificationDelivery.threadIdentifier(event.target))
+        #expect(AgentID(notificationUserInfo: content.userInfo) == instance.agentID)
+        #expect(!NotificationDelivery.isWorkflow(userInfo: content.userInfo))
+
+        // R4: When peer negotiation strips agentID, Viewer notification routes cleanly to the Workflow run.
+        let negotiated = NotificationContent(
+            title: event.title, subtitle: event.subtitle, body: event.body,
+            eventType: event.eventType, pairId: "office", paneId: event.paneID,
+            agentID: event.agentID, workflow: event.target
+        ).forPeer(supportsStableAgentNotifications: false)
+        let viewerPresentation = AgentNotificationPresentation(
+            title: negotiated.title, subtitle: negotiated.subtitle, body: negotiated.body,
+            paneState: nil, agentID: negotiated.agentID, eventType: negotiated.eventType, workflow: negotiated.workflow
+        )
+        let viewerContent = TerminalNotificationService.content(paneId: negotiated.paneId ?? "system", notification: viewerPresentation, hostId: negotiated.pairId)
+        #expect(NotificationDelivery.isWorkflow(userInfo: viewerContent.userInfo))
+        #expect(AgentWorkflowNotificationTarget(userInfo: viewerContent.userInfo) == event.target)
+        #expect(AgentID(notificationUserInfo: viewerContent.userInfo) == nil)
+        #expect(viewerContent.threadIdentifier == NotificationDelivery.threadIdentifier(event.target))
+    }
+
     @Test(arguments: [nil, "host-a"] as [String?], ["Session Idle", "Permission: Bash", "Codex wants answers"])
     func nativeContentPreservesContextStatusAndRouting(hostID: String?, title: String) {
         let presentation = AgentNotificationPresentation(

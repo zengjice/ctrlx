@@ -124,8 +124,8 @@ final class AgentInputWriter {
                     reinspect = self.inspect
                     live = try await self.inspect(instance)
                 }
-                guard live.matchesBinding(instance), live.paneID == claim.paneID, live.capabilityIssue == nil, live.readiness == .ready else {
-                    throw AgentWorkflowError("The Agent changed or its input is no longer empty. Nothing was sent.")
+                guard live.matchesBinding(instance), live.paneID == claim.paneID, live.workingDirectory == instance.workingDirectory, live.capabilityIssue == nil, live.readiness == .ready else {
+                    throw AgentWorkflowError("The Agent changed, its directory changed, or its input is no longer empty. Nothing was sent.")
                 }
                 let authorization = try await authorize()
                 guard authorization.approval?.matches(live) != false else {
@@ -156,8 +156,8 @@ final class AgentInputWriter {
                 if configure != nil || authorization.validateBeforeSubmit != nil {
                     try await authorization.validateBeforeSubmit?()
                     let current = try await self.inspect(instance)
-                    guard authorization.approval?.matches(current) != false, current.matchesBinding(instance), current.paneID == claim.paneID, current.capabilityIssue == nil, current.readiness == .ready else {
-                        throw AgentWorkflowError("The Agent changed or its input is no longer empty. Nothing was sent.")
+                    guard authorization.approval?.matches(current) != false, current.matchesBinding(instance), current.paneID == claim.paneID, current.workingDirectory == instance.workingDirectory, current.capabilityIssue == nil, current.readiness == .ready else {
+                        throw AgentWorkflowError("The Agent changed, its directory changed, or its input is no longer empty. Nothing was sent.")
                     }
                 }
                 try Task.checkCancellation()

@@ -27,10 +27,28 @@ public enum AgentAttention: Equatable, Sendable {
         }
     }
 
+    public init?(pane: PaneState) {
+        if let session = pane.agentSession, let attention = Self(session: session) {
+            if attention == .question || session.needsHumanResponse {
+                self = attention
+                return
+            }
+            if pane.isAwaitingWorkflowStepReply {
+                self = .question
+                return
+            }
+            self = attention
+        } else if pane.isAwaitingWorkflowStepReply {
+            self = .question
+        } else {
+            return nil
+        }
+    }
+
     public init?(panes: some Sequence<PaneState>) {
         var hasAttention = false
         for pane in panes {
-            guard let session = pane.agentSession, let attention = Self(session: session) else { continue }
+            guard let attention = Self(pane: pane) else { continue }
             if attention == .question {
                 self = .question
                 return

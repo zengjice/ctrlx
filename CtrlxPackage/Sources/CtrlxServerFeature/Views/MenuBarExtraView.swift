@@ -226,22 +226,28 @@ public struct MenuBarExtraView: View {
         }
     }
 
-    /// One row per Agent, or one terminal-only row for the session.
+    /// One row per Agent (or awaiting workflow pane), or one terminal-only row for the session.
     @ViewBuilder
     private func localRoomRows(for session: LocalRoom, waitingOnly: Bool = false) -> some View {
         let states = windowManager.presentedPaneStates
         let panes = session.windows.flatMap(\.panes).compactMap { states[$0.paneId] }
-        let agents = panes.compactMap(\.agentSession)
+        let hasAgents = panes.contains { $0.agentSession != nil }
         let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
-        let visible = eligible.compactMap(\.agentSession).filter { !waitingOnly || localDisplayedState(for: $0) == .waiting }
-        if agents.isEmpty {
-            if let terminal = eligible.terminalOnlyRooms().first, !waitingOnly || terminal.displayedState == .waiting {
-                localTerminalRoomButton(for: terminal)
+        let visible = eligible.filter { pane in
+            if let agent = pane.agentSession {
+                return !waitingOnly || pane.isAwaitingWorkflowStepReply || localDisplayedState(for: agent) == .waiting
             }
-        } else {
-            ForEach(visible, id: \.paneId) { agent in
-                localRoomButton(for: agent)
-            }
+            return pane.isAwaitingWorkflowStepReply
+        }
+        let visiblePaneIDs = Set(visible.map(\.paneId))
+        ForEach(visible, id: \.paneId) { pane in
+            localRoomButton(for: pane)
+        }
+        if
+            !hasAgents, let terminal = eligible.terminalOnlyRooms().first,
+            !visiblePaneIDs.contains(terminal.representativePaneId),
+            !waitingOnly || terminal.displayedState == .waiting {
+            localTerminalRoomButton(for: terminal)
         }
     }
 
@@ -250,32 +256,38 @@ public struct MenuBarExtraView: View {
     @ViewBuilder
     private func remoteRoomRows(for session: RemoteRoom, host: PairedHost, waitingOnly: Bool = false) -> some View {
         let panes = session.windows.flatMap(\.panes)
-        let agents = panes.compactMap(\.agentSession)
+        let hasAgents = panes.contains { $0.agentSession != nil }
         let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
-        let visible = eligible.compactMap(\.agentSession).filter { !waitingOnly || remoteDisplayedState(for: $0, host: host) == .waiting }
-        if agents.isEmpty {
-            if let terminal = eligible.terminalOnlyRooms().first, !waitingOnly || terminal.displayedState == .waiting {
-                remoteTerminalRoomButton(for: terminal, host: host)
+        let visible = eligible.filter { pane in
+            if let agent = pane.agentSession {
+                return !waitingOnly || pane.isAwaitingWorkflowStepReply || remoteDisplayedState(for: agent, host: host) == .waiting
             }
-        } else {
-            ForEach(visible, id: \.paneId) { agent in
-                remoteRoomButton(for: agent, host: host)
-            }
+            return pane.isAwaitingWorkflowStepReply
+        }
+        let visiblePaneIDs = Set(visible.map(\.paneId))
+        ForEach(visible, id: \.paneId) { pane in
+            remoteRoomButton(for: pane, host: host)
+        }
+        if
+            !hasAgents, let terminal = eligible.terminalOnlyRooms().first,
+            !visiblePaneIDs.contains(terminal.representativePaneId),
+            !waitingOnly || terminal.displayedState == .waiting {
+            remoteTerminalRoomButton(for: terminal, host: host)
         }
     }
 
     // MARK: - Session Buttons
 
-    private func localRoomButton(for session: AgentSession) -> some View {
+    private func localRoomButton(for pane: PaneState) -> some View {
         Button {
             if
-                let agentID = coordinator.agentID(forPane: session.paneId),
+                let agentID = coordinator.agentID(forPane: pane.paneId),
                 agentID.resolve(in: coordinator.orbieChatTargets, identity: { $0.agentID }).value != nil {
                 coordinator.configureOrbiePanel(openWindow: openWindow)
                 coordinator.openAgentNotification(agentID, pairID: nil)
                 return
             }
-            coordinator.pendingMenuBarSelection = .local(paneId: session.paneId)
+            coordinator.pendingMenuBarSelection = .local(paneId: pane.paneId)
             NSApp.setActivationPolicy(.regular)
             openWindow(id: "panes")
             Self.bringAppToFront()
@@ -283,20 +295,27 @@ public struct MenuBarExtraView: View {
             // An agent row always owns an agent session, so displayedState is
             // non-nil; fall back to idle (moon) defensively rather than the
             // terminal glyph.
+            let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply {
+                .waiting
+            } else if let session = pane.agentSession {
+                localDisplayedState(for: session) ?? .idle
+            } else {
+                pane.displayedState ?? .idle
+            }
             rowLabel(
-                title: localTitle(for: session),
-                displayedState: localDisplayedState(for: session) ?? .idle,
-                isQuestion: AgentAttention(session: session) == .question
+                title: localRowTitle(for: pane),
+                displayedState: displayedState,
+                isQuestion: AgentAttention(pane: pane) == .question
             )
         }
     }
 
-    private func remoteRoomButton(for session: AgentSession, host: PairedHost) -> some View {
+    private func remoteRoomButton(for pane: PaneState, host: PairedHost) -> some View {
         Button {
             if
                 let catalog = coordinator.remoteRoomStore?.workspaceCatalogsByHost[host.id],
-                let pane = coordinator.remoteRoomStore?.paneState(for: session.paneId, hostId: host.id),
-                let paneID = pane.workspaceIdentity?.paneID {
+                let livePane = coordinator.remoteRoomStore?.paneState(for: pane.paneId, hostId: host.id),
+                let paneID = livePane.workspaceIdentity?.paneID {
                 let agentID = AgentID(hostID: catalog.scope.hostID, paneID: paneID)
                 if catalog.orbieConversation(agentID: agentID, pairID: host.id) != nil {
                     coordinator.configureOrbiePanel(openWindow: openWindow)
@@ -307,18 +326,52 @@ public struct MenuBarExtraView: View {
             coordinator.pendingMenuBarSelection = .remote(
                 hostId: host.id,
                 hostName: host.displayName,
-                paneId: session.paneId
+                paneId: pane.paneId
             )
             NSApp.setActivationPolicy(.regular)
             openWindow(id: "panes")
             Self.bringAppToFront()
         } label: {
+            let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply {
+                .waiting
+            } else if let session = pane.agentSession {
+                remoteDisplayedState(for: session, host: host) ?? .idle
+            } else {
+                pane.displayedState ?? .idle
+            }
             rowLabel(
-                title: "\(remoteTitle(for: session, host: host)) · \(host.displayName(showUsername: settings.hasDuplicateHostName(for: host)))",
-                displayedState: remoteDisplayedState(for: session, host: host) ?? .idle,
-                isQuestion: AgentAttention(session: session) == .question
+                title: "\(remoteRowTitle(for: pane, host: host)) · \(host.displayName(showUsername: settings.hasDuplicateHostName(for: host)))",
+                displayedState: displayedState,
+                isQuestion: AgentAttention(pane: pane) == .question
             )
         }
+    }
+
+    private func localRowTitle(for pane: PaneState) -> String {
+        if let agent = pane.agentSession {
+            return localTitle(for: agent)
+        }
+        return Self.workflowPaneRowTitle(for: pane)
+    }
+
+    private func remoteRowTitle(for pane: PaneState, host: PairedHost) -> String {
+        if let agent = pane.agentSession {
+            return remoteTitle(for: agent, host: host)
+        }
+        return Self.workflowPaneRowTitle(for: pane)
+    }
+
+    private static func workflowPaneRowTitle(for pane: PaneState) -> String {
+        let detail = [pane.customDescription, pane.windowName, pane.workflow?.name]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        if pane.sessionName.isEmpty {
+            return detail ?? pane.paneId
+        }
+        if let detail, detail != pane.sessionName {
+            return "\(pane.sessionName) — \(detail)"
+        }
+        return pane.sessionName
     }
 
     private func localTerminalRoomButton(for session: TerminalOnlyRoom) -> some View {

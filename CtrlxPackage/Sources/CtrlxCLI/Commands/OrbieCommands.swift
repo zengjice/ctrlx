@@ -727,6 +727,7 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Option(help: "Initial task text for this run only") var task: String?
     @Option(help: "UTF-8 initial task file, at most 128 KiB") var taskFile: String?
     @Option(help: "JSON object mapping role UUIDs to complete agents discover entries or Host/window/pane targets, at most 64 KiB") var bindings: String?
+    @Option(name: .customLong("launch-specs"), help: "JSON object mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs, at most 64 KiB") var launchSpecs: String?
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.workflows.start"
@@ -759,6 +760,7 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
             guard text.utf8.count <= 128 * 1_024 else { throw ValidationError("The initial task exceeds 128 KiB.") }
             p["initialInput"] = .object(["text": .string(text), "attachmentIDs": .array([])])
         }
+        var boundRoleIDs = Set<UUID>()
         if let bindings {
             let value = try JSONDecoder().decode(JSONValue.self, from: readWorkflowCLIFile(bindings, maximumBytes: 64 * 1_024))
             guard case let .object(roles) = value, !roles.isEmpty else { throw ValidationError("Expected a nonempty role-to-target JSON object.") }
@@ -779,7 +781,28 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
                     fields.values.allSatisfy({ $0.stringValue.flatMap(UUID.init(uuidString:)) != nil }) else { throw ValidationError("Each role UUID needs a target containing hostID, windowID and paneID UUIDs.") }
             }
             guard selections == 0 || selections == roles.count else { throw ValidationError("Do not mix discover entries and targets.") }
+            boundRoleIDs = ids
             p["roleBindings"] = value
+        }
+        if let launchSpecs {
+            let value = try JSONDecoder().decode(JSONValue.self, from: readWorkflowCLIFile(launchSpecs, maximumBytes: 64 * 1_024))
+            guard case let .object(roles) = value, !roles.isEmpty else { throw ValidationError("Expected a nonempty role-to-launch-spec JSON object.") }
+            var ids = Set<UUID>()
+            for (key, entry) in roles {
+                guard let roleID = UUID(uuidString: key), ids.insert(roleID).inserted else {
+                    throw ValidationError("Each launch-spec entry needs a distinct role UUID key.")
+                }
+                guard !boundRoleIDs.contains(roleID) else {
+                    throw ValidationError("Role \(roleID.uuidString) cannot appear in both --bindings and --launch-specs.")
+                }
+                guard
+                    case let .object(spec) = entry,
+                    let pluginID = spec["pluginID"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !pluginID.isEmpty else {
+                    throw ValidationError("Each launch-spec entry must be an object with a nonempty pluginID.")
+                }
+            }
+            p["roleLaunchSpecs"] = value
         }
         return p
     }

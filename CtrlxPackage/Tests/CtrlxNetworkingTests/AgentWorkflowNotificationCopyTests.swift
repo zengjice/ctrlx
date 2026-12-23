@@ -104,6 +104,11 @@ struct AgentWorkflowNotificationCopyTests {
         let event = AgentWorkflowNotification(run: run, hostID: run.definition.hostID, kind: .attention, hostName: "Office Mac", invocationID: callID, awaitingStepReply: true, detail: "Which option do you prefer?")
         #expect(event.title == "Waiting for reply · Bugfix")
         #expect(event.body == "Which option do you prefer?")
+        #expect(event.agentID == run.instances[0].agentID && event.paneID == run.instances[0].paneID)
+        #expect(event.eventType == "agent.question")
+        var legacyAwaiting = event
+        legacyAwaiting.agentID = nil
+        #expect(legacyAwaiting.eventType == NotificationDelivery.workflowAttentionEventType)
         let status = AgentWorkflowPaneStatus(run: run, hostID: run.definition.hostID, paneID: run.instances[0].workspacePane.paneID)
         #expect(status.awaitingStepCompletion == true && status.needsAttention && status.title == "Waiting for reply")
         var approvalRun = self.run(names: ["Repair"])

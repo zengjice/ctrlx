@@ -90,6 +90,9 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
         if approvalRequestID != nil {
             return "agent.approval"
         }
+        if awaitingStepReply == true, agentID != nil {
+            return "agent.question"
+        }
         return kind == .completed ? NotificationDelivery.workflowCompletionEventType : NotificationDelivery.workflowAttentionEventType
     }
 
@@ -117,6 +120,10 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
         let call = calls.first { $0.id == invocationID } ?? (awaitingStepReply ? run.awaitingStepCompletionCalls.last : nil) ?? calls.last { $0.status == .failed } ?? calls.last { $0.status == .uncertain } ?? calls.last { $0.status == .running || $0.status == .awaitingAcceptance || $0.status == .writing }
         self.invocationID = call?.id
         self.stepTurnID = awaitingStepReply ? call?.stepTurn?.id : nil
+        if awaitingStepReply, let instance = call.flatMap({ run.instance(for: $0) }) {
+            self.agentID = instance.agentID
+            self.paneID = instance.paneID
+        }
         self.nodeName = call.flatMap { call in run.definition.nodes.first { $0.id == call.nodeID }?.name }
         self.subtitle = Self.subtitle(run: run, kind: kind, hostName: hostName, call: call, awaitingStepReply: awaitingStepReply)
         if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

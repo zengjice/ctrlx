@@ -33,6 +33,32 @@ struct RoomLaunchPreparation: Sendable {
 
     static let launchPayloadOption = "@ctrlx-launch"
 
+    static func supportsPayloadShell(_ shell: String) -> Bool {
+        ["zsh", "bash", "sh", "dash", "ksh"].contains((shell as NSString).lastPathComponent)
+    }
+
+    /// Merges extra per-launch environment variables into the prepared Agent command.
+    /// Because `agentLaunch` executes env-bearing commands inside a subshell, these
+    /// variables stay scoped strictly to the launched OS process and are never
+    /// inherited by the parent login shell or subsequent manual restarts in the pane.
+    func addingLaunchEnvironment(_ extra: [String: String]) -> Self {
+        guard !extra.isEmpty, let launch else { return self }
+        var env = launch.env
+        for (key, value) in extra {
+            env[key] = value
+        }
+        return Self(
+            workingDirectory: workingDirectory,
+            launch: LaunchCommand(
+                command: launch.command,
+                args: launch.args,
+                env: env,
+                unsetEnvironment: launch.unsetEnvironment
+            ),
+            createdWorktreeDirectory: createdWorktreeDirectory
+        )
+    }
+
     /// Environment-bearing launches use a per-pane payload. The typed command is
     /// a fixed-size entry point, so shell startup cannot truncate it at the
     /// terminal's canonical-input limit. The payload is cleared before the Agent

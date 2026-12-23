@@ -91,11 +91,16 @@ public struct NotificationContent: Codable, Sendable, Equatable {
     /// Both APNs and the live Viewer alert use this negotiated target.
     public func forPeer(supportsStableAgentNotifications supported: Bool) -> Self {
         let target = supported ? agentID : nil
+        let resolvedEventType = if target == nil, workflow != nil, eventType == "agent.question" {
+            NotificationDelivery.workflowAttentionEventType
+        } else {
+            eventType
+        }
         return Self(
             title: title,
             subtitle: subtitle,
             body: body,
-            eventType: eventType,
+            eventType: resolvedEventType,
             pairId: pairId,
             paneId: target == nil ? nil : paneId,
             agentID: target,

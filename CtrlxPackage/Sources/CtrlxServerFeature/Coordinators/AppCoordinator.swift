@@ -97,7 +97,7 @@
         public private(set) var viewerConnectionManager: ViewerConnectionManager?
 
         /// Session store for remote host sessions (viewer mode)
-        public private(set) var remoteRoomStore: RoomStore?
+        public internal(set) var remoteRoomStore: RoomStore?
 
         /// Error message if service setup failed (e.g., E2EE initialization)
         public private(set) var setupError: String?
@@ -5376,6 +5376,7 @@
             // badge down with it. Decrease-only and deduplicated by the
             // shared high-water mark, so quiet refreshes are free.
             windowManager.onPaneStatesPruned = { [weak self] in
+                await self?.refreshWorkflowPresentation()
                 await self?.broadcastBadgeDecreaseIfNeeded()
             }
 

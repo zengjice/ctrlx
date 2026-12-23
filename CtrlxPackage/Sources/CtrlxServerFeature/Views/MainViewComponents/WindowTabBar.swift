@@ -117,6 +117,7 @@ struct WindowTabBar: View {
     /// Keep source labels for children whose terminal is in another workbench.
     private var groupPanes: [PaneState] {
         sessionTabs.localTabPanes(sessionName: session.sessionName, windows: session.windows, paneStates: windowManager.paneStates)
+            .map(windowManager.presentedPaneState)
     }
 
     private func computeEffectiveTabOrder(panes: [PaneState]) -> [TabDragPayload] {
@@ -466,7 +467,7 @@ struct WindowTabBar: View {
             ? selectedRight == payload
             : window.id == selectedWindow?.id && !isAnyFileViewActive
         let isHovered = hoveredWindowId == window.id
-        let panes = window.panes.compactMap { windowManager.paneStates[$0.paneId] }
+        let panes = window.panes.compactMap { windowManager.presentedPaneState(for: $0.paneId) }
         let hasClaude = panes.contains { $0.agentSession != nil }
         let attention = AgentAttention(panes: panes)
         let progress = panes.effectiveProgress

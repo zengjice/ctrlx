@@ -15,6 +15,7 @@ struct WorkflowCommand: ParsableCommand {
             // Tier 0 operator read & Tier 3A/3B operator management commands
             WorkflowTemplatesCommand.self,
             WorkflowTemplateCommand.self,
+            WorkflowLaunchCatalogCommand.self,
             WorkflowListCommand.self,
             WorkflowShowCommand.self,
             WorkflowRunsCommand.self,
@@ -242,6 +243,42 @@ struct WorkflowTemplateCommand: ParsableCommand {
         } else {
             printResponse(response, json: options.json)
         }
+    }
+}
+
+struct WorkflowLaunchCatalogCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "launch-catalog",
+        abstract: "Inspect workflow-capable engines, rooms, and launch models for auto-created roles"
+    )
+    @Option(name: .customLong("plugin-id"), help: "Inspect launch models for a specific engine plugin ID") var pluginID: String?
+    @Option(name: .customLong("provider-id"), help: "Inspect a specific provider ID (requires --plugin-id)") var providerID: String?
+    @Flag(name: .long, help: "Bypass the Host model catalog cache") var refresh = false
+    @OptionGroup var options: GlobalOptions
+
+    func parameters() throws -> [String: JSONValue] {
+        if let pluginID, pluginID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ValidationError("--plugin-id must be nonempty.")
+        }
+        if let providerID, providerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pluginID == nil {
+            throw ValidationError("Specify --plugin-id alongside a nonempty --provider-id.")
+        }
+        var params: [String: JSONValue] = [:]
+        if let pluginID {
+            params["plugin_id"] = .string(pluginID)
+        }
+        if let providerID {
+            params["provider_id"] = .string(providerID)
+        }
+        if refresh {
+            params["refresh"] = .bool(true)
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.launch_catalog", params: parameters(), options: options, timeoutSeconds: 30)
+        printResponse(response, json: options.json)
     }
 }
 
@@ -497,6 +534,7 @@ struct WorkflowStartCommand: ParsableCommand {
     @Option(name: .customLong("task-file"), help: "UTF-8 file containing initial task text") var taskFile: String?
     @Option(name: .customLong("attachment"), parsing: .singleValue, help: "Uploaded attachment UUID from `workflow attachment upload` (repeatable)") var attachments: [String] = []
     @Option(name: .long, help: "JSON file mapping role UUIDs to AgentWorkflowTarget objects") var bindings: String?
+    @Option(name: .customLong("launch-specs"), help: "JSON file mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs") var launchSpecs: String?
     @Flag(name: .long, help: "Enable completion notifications for this workflow run") var notify = false
     @OptionGroup var options: GlobalOptions
 
@@ -531,6 +569,10 @@ struct WorkflowStartCommand: ParsableCommand {
         if let bindings {
             let data = try Data(contentsOf: URL(fileURLWithPath: localCLIPath(bindings)))
             params["role_bindings"] = try JSONDecoder().decode(JSONValue.self, from: data)
+        }
+        if let launchSpecs {
+            let data = try Data(contentsOf: URL(fileURLWithPath: localCLIPath(launchSpecs)))
+            params["role_launch_specs"] = try JSONDecoder().decode(JSONValue.self, from: data)
         }
         if notify {
             params["notify"] = .bool(true)

@@ -43,6 +43,26 @@ struct NotificationNavigationWaitingTests {
             #expect(!service.pendingDashboard)
             #expect(service.pendingDeepLink?.hostId == "home")
         }
+
+        @Test("Awaiting workflow step reply push routes straight to its Agent tab")
+        func awaitingWorkflowReplyPushOpensAgentTab() {
+            let service = PushNotificationService()
+            let hostID = UUID()
+            let agent = AgentID(hostID: hostID, paneID: UUID())
+            let target = AgentWorkflowNotificationTarget(hostID: hostID, runID: UUID(), eventID: UUID())
+            var userInfo: [AnyHashable: Any] = ["eventType": "agent.question", "pairId": "office", "paneId": "%2"]
+            for (key, value) in target.userInfo {
+                userInfo[key] = value
+            }
+            for (key, value) in agent.notificationUserInfo {
+                userInfo[key] = value
+            }
+            service.handleNotificationTap(userInfo: userInfo)
+            #expect(service.pendingWorkflow == nil)
+            #expect(service.pendingDeepLink?.agentID == agent)
+            #expect(service.pendingDeepLink?.paneId == "%2")
+            #expect(service.pendingDeepLink?.hostId == "office")
+        }
     #endif
 
     private func catalog(_ id: AgentID, paneID: String = "%1") throws -> ViewerWorkspaceCatalog {

@@ -166,7 +166,7 @@ final class AgentWorkflowTerminalTransport {
                 throw AgentWorkflowError("The Agent restarted before configuring its model.")
             }
             guard let conversationID = snapshot.conversationID, !conversationID.isEmpty else {
-                throw AgentWorkflowError("The active Agent conversation could not be verified before configuring its model.")
+                throw AgentWorkflowError("The active Agent conversation could not be verified before configuring its model. Send an initial message or set the model in the Agent tab, then click Continue.")
             }
             modelTarget = PreparedModelTarget(
                 runtimeID: snapshot.runtimeID,

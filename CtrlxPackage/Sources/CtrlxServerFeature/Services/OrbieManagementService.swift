@@ -244,7 +244,7 @@ final class OrbieManagementService {
             let saved = try await service.save(definition, expectedRevision: p["revision"]?.intValue)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
-        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "parentMessageID", "summarize", "notify"] : ["id", "revision", "requestID", "expiresAt"])
+        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify"] : ["id", "revision", "requestID", "expiresAt"])
         let id = try OrbieAPIParameters.uuid(p, "id")
         guard let revision = p["revision"]?.intValue, revision >= 1 else { throw AgentWorkflowError("Use the latest revision from workflows show or run.") }
         let run: AgentWorkflowRun
@@ -254,6 +254,7 @@ final class OrbieManagementService {
             guard let expires = p["expiresAt"]?.stringValue.flatMap({ ISO8601DateFormatter().date(from: $0) }) else { throw AgentWorkflowError("Provide an explicit ISO-8601 authorization expiry.") }
             let input = try p["initialInput"].map { try JSONDecoder().decode(AgentWorkflowInput.self, from: JSONEncoder().encode($0)) }
             let (bindings, expected) = try await resolveRoleBindings(p["roleBindings"], caller: caller.agentID, requestID: requestID, service: service)
+            let launchSpecs = try resolveRoleLaunchSpecs(p["roleLaunchSpecs"])
             let parentID = try p["parentMessageID"].map { _ in try OrbieAPIParameters.uuid(p, "parentMessageID") }
             let link: OrbieDelegation?
             if let parentID {
@@ -261,7 +262,7 @@ final class OrbieManagementService {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = .sortedKeys
                 let parent = try await interaction.store.message(parentID)
-                let existing = try await service.snapshot().existingStart(requestID, definitionID: id, revision: revision, initialInput: input, roleBindings: bindings, expectedInstances: expected)
+                let existing = try await service.snapshot().existingStart(requestID, definitionID: id, revision: revision, initialInput: input, roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected)
                 if existing != nil, parent?.delegations?.contains(where: { $0.requestID == requestID && $0.workflowDefinitionID == id }) != true {
                     throw AgentWorkflowError("This run belongs to an earlier request. Inspect it instead of starting it again.")
                 }
@@ -275,7 +276,7 @@ final class OrbieManagementService {
             do {
                 run = try await service.start(
                     definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires,
-                    initialInput: input, roleBindings: bindings, expectedInstances: expected, retain: parentID != nil
+                    initialInput: input, roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected, retain: parentID != nil
                 )
                 if let parentID, let link {
                     try await interaction.store.changeLink(parentID: parentID, messageID: link.messageID) { $0.issue = nil }
@@ -337,5 +338,23 @@ final class OrbieManagementService {
             expected[role] = candidate
         }
         return (targets, expected)
+    }
+
+    private func resolveRoleLaunchSpecs(_ value: JSONValue?) throws -> [UUID: AgentWorkflowAgentLaunchSpec]? {
+        guard let value else { return nil }
+        guard case let .object(roles) = value, !roles.isEmpty else {
+            throw AgentWorkflowError("Expected a nonempty role-to-launch-spec object.")
+        }
+        var specs: [UUID: AgentWorkflowAgentLaunchSpec] = [:]
+        for (key, entry) in roles {
+            guard let role = UUID(uuidString: key), specs[role] == nil else {
+                throw AgentWorkflowError("Choose distinct role UUIDs for roleLaunchSpecs.")
+            }
+            let data = try JSONEncoder().encode(entry)
+            let spec = try JSONDecoder().decode(AgentWorkflowAgentLaunchSpec.self, from: data)
+            try spec.validate()
+            specs[role] = spec
+        }
+        return specs
     }
 }

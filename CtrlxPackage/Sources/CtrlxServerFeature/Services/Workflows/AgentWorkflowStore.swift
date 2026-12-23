@@ -190,7 +190,7 @@ extension PluginWorkflowEvent {
 }
 
 struct AgentWorkflowArchive: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 16
+    static let currentSchemaVersion = 17
     var schemaVersion = Self.currentSchemaVersion
     let hostID: UUID
     var definitions: [AgentWorkflowDefinition] = []
@@ -202,6 +202,9 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     /// Discovery uses the interaction catalog's instance IDs. Run instances
     /// use workflow IDs and may be rebound when an Agent resumes.
     var startSelections: [UUID: [UUID: AgentWorkflowInstance]]?
+    /// Per-run auto-create launch overrides supplied at start time, preserved for idempotent start retries
+    /// even after a lazily provisioned role clears its entry from `run.definition.agentLaunchSpecs`.
+    var startLaunchSpecs: [UUID: [UUID: AgentWorkflowAgentLaunchSpec]]?
     /// Exact caller-supplied attachment IDs merged onto a definition's preset input at start
     /// time (when `initialInput == nil`), preserved so retries stay idempotent even after the
     /// saved definition is edited or deleted while conflicting retries are still rejected (R69).
@@ -287,6 +290,32 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         })
     }
 
+    /// Runs that need run-level workflow attention across their panes (paused/failed runs,
+    /// open approval alerts, or awaiting-reply runs whose waiting panes are unavailable/closed).
+    /// When at least one waiting pane is live and available, per-pane `awaitingStepCompletion`
+    /// represents the run so idle sibling panes stay quiet.
+    var runLevelAttentionRunIDs: Set<UUID> {
+        runLevelAttentionRunIDs(livePaneIDs: nil)
+    }
+
+    func runLevelAttentionRunIDs(livePaneIDs: Set<UUID>?) -> Set<UUID> {
+        Set(runs.compactMap { run in
+            guard let notice = notification(for: run.id), notice.needsAttention else { return nil }
+            if run.status == .running, notice.awaitingStepReply == true, notice.approvalRequestID == nil {
+                let hasRepresentableAwaitingPane = run.awaitingStepCompletionCalls.contains { call in
+                    guard let bound = run.instance(for: call) else { return false }
+                    let current = run.instances.first { $0.id == bound.id || $0.agentID == bound.agentID } ?? bound
+                    guard current.readiness != .unavailable else { return false }
+                    return livePaneIDs?.contains(current.workspacePane.paneID) ?? true
+                }
+                if hasRepresentableAwaitingPane {
+                    return nil
+                }
+            }
+            return run.id
+        })
+    }
+
     var deliverableNotifications: [AgentWorkflowNotification] {
         let primary = notifications?.values.filter { $0.viewedAt == nil } ?? []
         let approvals = runs.flatMap { activeApprovalNotifications(for: $0) }.filter { $0.viewedAt == nil }
@@ -324,11 +353,13 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
 
     func existingStart(
         _ requestID: UUID, definitionID: UUID, revision: Int, initialInput: AgentWorkflowInput?,
-        roleBindings: [UUID: AgentWorkflowTarget]?, expectedInstances: [UUID: AgentWorkflowInstance]?,
+        roleBindings: [UUID: AgentWorkflowTarget]?, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
+        expectedInstances: [UUID: AgentWorkflowInstance]?,
         notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
     ) throws -> AgentWorkflowRun? {
         guard let run = runs.first(where: { $0.id == requestID }) else { return nil }
         let normalizedAdditional = AgentWorkflowStore.normalizedAttachmentIDs(additionalAttachmentIDs)
+        let normalizedSpecs = roleLaunchSpecs?.isEmpty == true ? nil : roleLaunchSpecs
         guard
             run.definition.id == definitionID, run.definition.revision == revision,
             initialInput == nil
@@ -336,6 +367,7 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             : normalizedAdditional == nil && initialInput == run.definition.initialInput,
             notifyOnAgentCompletion == nil || run.definition.notifyOnAgentCompletion == notifyOnAgentCompletion,
             Self.sameStartSelection(startSelections?[requestID], expectedInstances),
+            startLaunchSpecs?[requestID] == normalizedSpecs,
             roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key]?.agentID == $0.value.agentID }) ?? true else {
             throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
         }
@@ -1152,13 +1184,22 @@ actor AgentWorkflowStore {
     }
 
     @discardableResult
-    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil) throws -> AgentWorkflowRun {
+    func start(
+        definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date,
+        initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil,
+        roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
+        expectedInstances: [UUID: AgentWorkflowInstance]? = nil,
+        autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:],
+        retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
+    ) throws -> AgentWorkflowRun {
         var updated = try load()
         let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
+        let normalizedLaunchSpecs = roleLaunchSpecs?.isEmpty == true ? nil : roleLaunchSpecs
         if
             let existing = try updated.existingStart(
                 requestID, definitionID: definitionID, revision: expectedRevision,
-                initialInput: initialInput, roleBindings: roleBindings, expectedInstances: expectedInstances,
+                initialInput: initialInput, roleBindings: roleBindings, roleLaunchSpecs: normalizedLaunchSpecs,
+                expectedInstances: expectedInstances,
                 notifyOnAgentCompletion: notifyOnAgentCompletion,
                 additionalAttachmentIDs: normalizedAdditional
             ) {
@@ -1182,14 +1223,21 @@ actor AgentWorkflowStore {
         if let notifyOnAgentCompletion {
             definition.notifyOnAgentCompletion = notifyOnAgentCompletion
         }
-        definition = try definition.applyingRoleBindings(roleBindings)
+        definition = try definition.applyingRoleOverrides(bindings: roleBindings, launchSpecs: normalizedLaunchSpecs)
+        if let normalizedLaunchSpecs {
+            if updated.startLaunchSpecs == nil {
+                updated.startLaunchSpecs = [:]
+            }
+            updated.startLaunchSpecs?[requestID] = normalizedLaunchSpecs
+        }
         try AgentWorkflowWire.validate(definition)
         try validateAttachments(definition.attachmentIDs, in: updated)
         definition = definition.resolvingAgents(in: updated.instances)
         let instanceIDs = definition.agentInstanceIDs
+        let boundRoleIDs = Set(instanceIDs.filter { definition.agentLaunchSpecs?[$0] == nil })
         let conflicts = updated.runs.compactMap { run -> AgentWorkflowStartRejection.Conflict? in
             guard !run.status.isTerminal else { return nil }
-            let conflictingIDs = Set(instanceIDs.compactMap { definition.instance(for: $0, in: run.instances)?.id })
+            let conflictingIDs = Set(boundRoleIDs.compactMap { definition.instance(for: $0, in: run.instances)?.id })
             let agents = run.instances.filter { conflictingIDs.contains($0.id) }
             guard !agents.isEmpty else { return nil }
             return .init(run: .init(run, includingAgents: false, includingInitialTask: false), agentNames: agents.map(\.displayName))
@@ -1198,11 +1246,11 @@ actor AgentWorkflowStore {
             throw AgentWorkflowStartRejection("These Agents already belong to an unfinished workflow.", conflicts: conflicts)
         }
         let instances = definition.agents.compactMap { participant in
-            instanceIDs.contains(participant.id) ? definition.instance(for: participant.id, in: updated.instances) : nil
+            boundRoleIDs.contains(participant.id) ? definition.instance(for: participant.id, in: updated.instances) : nil
         }
         if let expectedInstances {
             guard
-                Set(expectedInstances.keys) == instanceIDs,
+                Set(expectedInstances.keys) == boundRoleIDs,
                 expectedInstances.allSatisfy({ role, expected in
                     guard let live = definition.instance(for: role, in: instances) else { return false }
                     return expected.agentID == live.agentID && expected.matchesBinding(live) && expected.workingDirectory == live.workingDirectory
@@ -1223,13 +1271,117 @@ actor AgentWorkflowStore {
         )
         // Check Agent support after readiness so a missing capability is not
         // misreported as an unsupported image. No run has been committed yet.
-        try validateStartAttachments(definition, instances: instances)
+        try validateStartAttachments(definition, instances: instances, autoCreateCapabilities: autoCreateCapabilities)
         updated.runs.append(execution.run)
         if retain {
             updated.retainedRunIDs = (updated.retainedRunIDs ?? []) + [requestID]
         }
         try commit(updated)
         return execution.run
+    }
+
+    @discardableResult
+    func bindProvisionedRole(
+        runID: UUID,
+        roleID: UUID,
+        instance: AgentWorkflowInstance,
+        launchedModelSelection: AgentModelSelection? = nil
+    ) throws -> AgentWorkflowRun {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        let reservedByOther = updated.runs.contains { other in
+            other.id != runID && !other.status.isTerminal && other.instances.contains { $0.agentID == instance.agentID }
+        }
+        guard !reservedByOther else {
+            throw AgentWorkflowError("\(instance.displayName) is already reserved by another unfinished workflow.")
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        try execution.bindProvisionedRole(roleID: roleID, instance: instance, launchedModelSelection: launchedModelSelection)
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return execution.run
+    }
+
+    /// Binds a provisioned role only if the run still exists, is running, and owns `expectedCreationID`.
+    /// Returns `nil` when the run was deleted, ended, paused, or superseded while provisioning.
+    @discardableResult
+    func bindProvisionedRoleIfRunning(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID,
+        instance: AgentWorkflowInstance,
+        launchedModelSelection: AgentModelSelection? = nil
+    ) throws -> AgentWorkflowRun? {
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            updated.runs[index].status == .running,
+            updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID else {
+            return nil
+        }
+        let reservedByOther = updated.runs.contains { other in
+            other.id != runID && !other.status.isTerminal && other.instances.contains { $0.agentID == instance.agentID }
+        }
+        guard !reservedByOther else {
+            throw AgentWorkflowError("\(instance.displayName) is already reserved by another unfinished workflow.")
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        try execution.bindProvisionedRole(roleID: roleID, instance: instance, launchedModelSelection: launchedModelSelection)
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return execution.run
+    }
+
+    /// Persists pane metadata for an in-flight provisioning record while the run still exists
+    /// and is non-terminal (including if paused after pane creation so Continue can adopt it).
+    /// Returns `false` if the run was deleted, ended, or no longer owns `expectedCreationID`.
+    @discardableResult
+    func recordProvisionedRolePaneIfActive(
+        runID: UUID,
+        roleID: UUID,
+        expectedCreationID: UUID,
+        paneID: String,
+        serverID: String,
+        workingDirectory: String?
+    ) throws -> Bool {
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            !updated.runs[index].status.isTerminal,
+            updated.runs[index].provisionedRoles?[roleID]?.creationID == expectedCreationID else {
+            return false
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        try execution.recordProvisionedRolePane(
+            roleID: roleID,
+            paneID: paneID,
+            serverID: serverID,
+            workingDirectory: workingDirectory
+        )
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return true
+    }
+
+    /// Pauses a run only if it still exists, is currently running, and still matches
+    /// `expectedControlRevision` (treating an unset initial `controlRevision` as `0`).
+    /// Safely ignores deleted, terminal, already-paused, or superseded runs.
+    @discardableResult
+    func pauseIfRunning(runID: UUID, expectedControlRevision: Int, reason: String) throws -> Bool {
+        var updated = try load()
+        guard
+            let index = updated.runs.firstIndex(where: { $0.id == runID }),
+            updated.runs[index].status == .running,
+            (updated.runs[index].controlRevision ?? 0) == expectedControlRevision else {
+            return false
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        execution.pause(reason: reason)
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return true
     }
 
     @discardableResult
@@ -1280,6 +1432,16 @@ actor AgentWorkflowStore {
             }
             try run.validateApprovedAction(stored, instance: live, now: Date())
             validateBeforeSubmit = { try await run.verifyCandidate(for: request) }
+        } else {
+            let execution = try AgentWorkflowExecution(validating: run)
+            try execution.validateCurrentPublisherDirectory(for: stored)
+            if execution.hasPublisherDirectoryDependency(for: stored.nodeID) {
+                let runID = run.id
+                let invocationID = stored.id
+                validateBeforeSubmit = { [self] in
+                    try await self.verifyPublisherDirectoryBeforeSubmit(runID: runID, invocationID: invocationID)
+                }
+            }
         }
         let authorization = AgentWorkflowWriteAuthorization(
             expiresAt: run.authorizationExpiresAt, numberOfWrites: numberOfWrites,
@@ -1289,6 +1451,17 @@ actor AgentWorkflowStore {
         return authorization
     }
 
+    private func verifyPublisherDirectoryBeforeSubmit(runID: UUID, invocationID: UUID) throws {
+        let archive = try load()
+        guard
+            let run = archive.runs.first(where: { $0.id == runID }),
+            run.status == .running,
+            let stored = run.invocations.first(where: { $0.id == invocationID && $0.status == .writing }) else {
+            throw AgentWorkflowError("The workflow is no longer authorized to submit this input.")
+        }
+        try AgentWorkflowExecution(validating: run).validateCurrentPublisherDirectory(for: stored)
+    }
+
     func modelSelection(for invocation: AgentWorkflowInvocation) throws -> AgentModelSelection? {
         guard
             let run = try load().runs.first(where: { $0.id == invocation.delivery.runID }),
@@ -1296,7 +1469,33 @@ actor AgentWorkflowStore {
             let node = run.definition.nodes.first(where: { $0.id == stored.nodeID }) else {
             throw AgentWorkflowError("The workflow step no longer exists.")
         }
-        return node.modelSelection
+        guard let requested = node.modelSelection else { return nil }
+        // Skip the redundant runtime /model switch only when this is the very first
+        // delivery to the exact freshly auto-created Agent process (matching both pane
+        // and processRuntimeID, still without an established conversation) confirmed to
+        // have launched with the exact requested model and effort.
+        if
+            let roleID = node.agentInstanceID,
+            let provisioned = run.provisionedRoles?[roleID],
+            provisioned.status == .bound,
+            provisioned.launchedModelSelection == requested,
+            let boundAgentID = provisioned.boundAgentID,
+            let boundProcessRuntimeID = provisioned.boundProcessRuntimeID,
+            !boundProcessRuntimeID.isEmpty,
+            let target = run.instance(for: stored),
+            target.agentID == boundAgentID,
+            target.processRuntimeID == boundProcessRuntimeID,
+            target.conversationID.isEmpty {
+            let hasPriorDelivery = run.invocations.contains { other in
+                other.id != stored.id
+                    && run.instance(for: other)?.agentID == boundAgentID
+                    && other.status != .pending
+            }
+            if !hasPriorDelivery {
+                return nil
+            }
+        }
+        return requested
     }
 
     func authorizeContinuation(_ invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) throws -> AgentWorkflowWriteAuthorization? {
@@ -1403,6 +1602,7 @@ actor AgentWorkflowStore {
         guard updated.runs[index].status.isTerminal else { throw AgentWorkflowError("End the workflow before deleting its history.") }
         let removed = updated.runs.remove(at: index)
         updated.startSelections?[id] = nil
+        updated.startLaunchSpecs?[id] = nil
         updated.startAppendedAttachmentIDs?[id] = nil
         try commit(updated)
         cleanUnreferencedAttachments(removed.attachmentIDs)
@@ -1840,8 +2040,19 @@ actor AgentWorkflowStore {
         for observer in observers.values {
             observer.yield(())
         }
-        let writable = Set(updated.runs.filter { $0.status == .running }.flatMap {
-            $0.invocations.filter { $0.status == .writing }.map(\.id)
+        let writable = Set(updated.runs.filter { $0.status == .running }.flatMap { run in
+            let execution = try? AgentWorkflowExecution(validating: run)
+            return run.invocations.compactMap { invocation -> UUID? in
+                guard invocation.status == .writing else { return nil }
+                if let execution, execution.hasPublisherDirectoryDependency(for: invocation.nodeID) {
+                    do {
+                        try execution.validateCurrentPublisherDirectory(for: invocation)
+                    } catch {
+                        return nil
+                    }
+                }
+                return invocation.id
+            }
         })
         for (id, authorization) in writeAuthorizations where !writable.contains(id) {
             authorization.revoke()

@@ -72,4 +72,32 @@ struct WorkflowCommandTests {
         let command = try WorkflowFinishCommand.parse(["--invocation", UUID().uuidString, "--reason", reason])
         #expect(throws: (any Error).self) { try command.parameters() }
     }
+
+    @Test
+    func launchCatalogAndStartLaunchSpecsParseCorrectly() throws {
+        let catalog = try #require(
+            CtrlxCLI.parseAsRoot(["workflow", "launch-catalog", "--plugin-id", "codex", "--provider-id", "openai", "--refresh"]) as? WorkflowLaunchCatalogCommand
+        )
+        #expect(try catalog.parameters() == [
+            "plugin_id": .string("codex"),
+            "provider_id": .string("openai"),
+            "refresh": .bool(true),
+        ])
+        let invalidCatalog = try WorkflowLaunchCatalogCommand.parse(["--provider-id", "openai"])
+        #expect(throws: ValidationError.self) { try invalidCatalog.parameters() }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let roleID = UUID()
+        let specsFile = dir.appendingPathComponent("launch-specs.json")
+        try Data(#"{"\#(roleID.uuidString)":{"pluginID":"codex","destination":"followBoundRole"}}"#.utf8).write(to: specsFile)
+        let start = try WorkflowStartCommand.parse([
+            UUID().uuidString, "--revision", "1", "--expires-at", "2026-12-31T00:00:00Z", "--launch-specs", specsFile.path,
+        ])
+        let params = try start.parameters()
+        #expect(params["role_launch_specs"] == .object([
+            roleID.uuidString: .object(["pluginID": .string("codex"), "destination": .string("followBoundRole")]),
+        ]))
+    }
 }
