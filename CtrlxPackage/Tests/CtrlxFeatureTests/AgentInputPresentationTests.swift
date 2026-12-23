@@ -1,5 +1,6 @@
 import CtrlxCommon
 import CtrlxNetworking
+import Foundation
 import Testing
 @testable import CtrlxFeature
 
@@ -111,5 +112,55 @@ struct AgentInputPresentationTests {
             quickInputEnabled: true,
             keyboardActive: false
         ))
+    }
+
+    @Test("Paused workflow attention banner yields to an open blocking form and reappears after dismissal")
+    @MainActor
+    func workflowBannerCoordinationWithBlockingForm() {
+        let hostID = UUID()
+        let pane = WorkspacePaneIdentity(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let agent = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "antigravity", processID: 1, processRuntimeID: "rt",
+            workspacePane: pane, paneID: "%1", conversationID: "conv", displayName: "Orbie dev",
+            workingDirectory: "/work", capabilities: .init(maximumInputBytes: 10_000), readiness: .ready
+        )
+        let node = AgentWorkflowNode(name: "Develop", agentInstanceID: agent.id, completion: .explicit)
+        let definition = AgentWorkflowDefinition(name: "ctrlx orbie dev", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+
+        var pausedRun = AgentWorkflowRun(definition: definition, instances: [agent], createdAt: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+        pausedRun.status = .paused
+        let pausedAttention = AgentWorkflowPaneStatus(run: pausedRun, hostID: hostID, needsAttention: true, paneID: pane.paneID)
+        #expect(!AgentInputPresentation.showsWorkflowBanner(for: pausedAttention, showingBlockingResponseForm: true))
+        #expect(AgentInputPresentation.showsWorkflowBanner(for: pausedAttention, showingBlockingResponseForm: false))
+
+        var runningRun = AgentWorkflowRun(definition: definition, instances: [agent], createdAt: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+        let runningQuiet = AgentWorkflowPaneStatus(run: runningRun, hostID: hostID, needsAttention: false, paneID: pane.paneID)
+        #expect(!AgentInputPresentation.showsWorkflowBanner(for: runningQuiet, showingBlockingResponseForm: false))
+
+        let callID = UUID()
+        var call = AgentWorkflowInvocation(id: callID, nodeID: node.id, round: 1, delivery: .init(runID: runningRun.id, round: 1, invocationID: callID, toAgentID: agent.id, sources: [], input: .init(text: "Task")), createdAt: .now)
+        call.instance = agent
+        call.status = .running
+        var turn = AgentWorkflowStepTurn(id: "turn", transcriptPath: "/tmp/t", prompt: "Task")
+        turn.stopped = true
+        call.stepTurn = turn
+        runningRun.invocations = [call]
+        let awaitingCompletion = AgentWorkflowPaneStatus(run: runningRun, hostID: hostID, needsAttention: false, paneID: pane.paneID)
+        #expect(AgentInputPresentation.showsWorkflowBanner(for: awaitingCompletion, showingBlockingResponseForm: true))
+
+        var interruptedRun = pausedRun
+        call.interruptedTurnID = "turn"
+        interruptedRun.invocations = [call]
+        let interrupted = AgentWorkflowPaneStatus(run: interruptedRun, hostID: hostID, needsAttention: true, paneID: pane.paneID)
+        #expect(AgentInputPresentation.showsWorkflowBanner(for: interrupted, showingBlockingResponseForm: true))
+    }
+
+    @Test("Question response form omits blank headers, normalizes non-empty ones, and caps saved Other preview lines")
+    @MainActor
+    func questionHeaderNormalization() {
+        #expect(AskUserQuestionResponseView.normalizedHeader("") == nil)
+        #expect(AskUserQuestionResponseView.normalizedHeader("   \n\t ") == nil)
+        #expect(AskUserQuestionResponseView.normalizedHeader(" Streaming ") == "STREAMING")
+        #expect((1...4).contains(AskUserQuestionResponseView.otherPreviewLineLimit))
     }
 }
