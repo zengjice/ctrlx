@@ -475,31 +475,42 @@
             waitingOnly: Bool
         ) {
             let panes = session.windows.flatMap(\.panes).compactMap { presentedStates[$0.paneId] }
-            let agents = panes.compactMap(\.agentSession)
+            let hasAgents = panes.contains { $0.agentSession != nil }
             let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
-            let visible = eligible.compactMap(\.agentSession).filter {
-                !waitingOnly || localDisplayedState(for: $0) == .waiting
+            let visible = eligible.filter { pane in
+                if let agent = pane.agentSession {
+                    return !waitingOnly || pane.isAwaitingWorkflowStepReply || localDisplayedState(for: agent) == .waiting
+                }
+                return pane.isAwaitingWorkflowStepReply
             }
-            if agents.isEmpty {
-                if let terminal = eligible.terminalOnlyRooms().first, !waitingOnly || terminal.displayedState == .waiting {
-                    menu.addItem(makeRowItem(
-                        title: terminal.displayTitle(homeDirectory: nil),
-                        displayedState: terminal.displayedState,
-                        isQuestion: false
-                    ) { [weak self] in
-                        self?.selectLocalPane(terminal.representativePaneId)
-                    })
+            let visiblePaneIDs = Set(visible.map(\.paneId))
+            for pane in visible {
+                let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply {
+                    .waiting
+                } else if let agent = pane.agentSession {
+                    localDisplayedState(for: agent) ?? .idle
+                } else {
+                    pane.displayedState ?? .idle
                 }
-            } else {
-                for agent in visible {
-                    menu.addItem(makeRowItem(
-                        title: localTitle(for: agent),
-                        displayedState: localDisplayedState(for: agent) ?? .idle,
-                        isQuestion: AgentAttention(session: agent) == .question
-                    ) { [weak self] in
-                        self?.selectLocalPane(agent.paneId)
-                    })
-                }
+                menu.addItem(makeRowItem(
+                    title: localRowTitle(for: pane),
+                    displayedState: displayedState,
+                    isQuestion: AgentAttention(pane: pane) == .question
+                ) { [weak self] in
+                    self?.selectLocalPane(pane.paneId)
+                })
+            }
+            if
+                !hasAgents, let terminal = eligible.terminalOnlyRooms().first,
+                !visiblePaneIDs.contains(terminal.representativePaneId),
+                !waitingOnly || terminal.displayedState == .waiting {
+                menu.addItem(makeRowItem(
+                    title: terminal.displayTitle(homeDirectory: nil),
+                    displayedState: terminal.displayedState,
+                    isQuestion: false
+                ) { [weak self] in
+                    self?.selectLocalPane(terminal.representativePaneId)
+                })
             }
         }
 
@@ -510,34 +521,72 @@
             waitingOnly: Bool
         ) {
             let panes = session.windows.flatMap(\.panes)
-            let agents = panes.compactMap(\.agentSession)
+            let hasAgents = panes.contains { $0.agentSession != nil }
             let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
-            let visible = eligible.compactMap(\.agentSession).filter {
-                !waitingOnly || remoteDisplayedState(for: $0, host: host) == .waiting
+            let visible = eligible.filter { pane in
+                if let agent = pane.agentSession {
+                    return !waitingOnly || pane.isAwaitingWorkflowStepReply || remoteDisplayedState(for: agent, host: host) == .waiting
+                }
+                return pane.isAwaitingWorkflowStepReply
             }
+            let visiblePaneIDs = Set(visible.map(\.paneId))
             let hostSuffix = host.displayName(showUsername: coordinator.settings.hasDuplicateHostName(for: host))
-            if agents.isEmpty {
-                if let terminal = eligible.terminalOnlyRooms().first, !waitingOnly || terminal.displayedState == .waiting {
-                    let homeDirectory = coordinator.remoteRoomStore?.homeDirectoryByHost[host.id]
-                    menu.addItem(makeRowItem(
-                        title: "\(terminal.displayTitle(homeDirectory: homeDirectory)) · \(hostSuffix)",
-                        displayedState: terminal.displayedState,
-                        isQuestion: false
-                    ) { [weak self] in
-                        self?.selectRemotePane(terminal.representativePaneId, host: host)
-                    })
+            for pane in visible {
+                let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply {
+                    .waiting
+                } else if let agent = pane.agentSession {
+                    remoteDisplayedState(for: agent, host: host) ?? .idle
+                } else {
+                    pane.displayedState ?? .idle
                 }
-            } else {
-                for agent in visible {
-                    menu.addItem(makeRowItem(
-                        title: "\(remoteTitle(for: agent, host: host)) · \(hostSuffix)",
-                        displayedState: remoteDisplayedState(for: agent, host: host) ?? .idle,
-                        isQuestion: AgentAttention(session: agent) == .question
-                    ) { [weak self] in
-                        self?.selectRemotePane(agent.paneId, host: host)
-                    })
-                }
+                menu.addItem(makeRowItem(
+                    title: "\(remoteRowTitle(for: pane, host: host)) · \(hostSuffix)",
+                    displayedState: displayedState,
+                    isQuestion: AgentAttention(pane: pane) == .question
+                ) { [weak self] in
+                    self?.selectRemotePane(pane.paneId, host: host)
+                })
             }
+            if
+                !hasAgents, let terminal = eligible.terminalOnlyRooms().first,
+                !visiblePaneIDs.contains(terminal.representativePaneId),
+                !waitingOnly || terminal.displayedState == .waiting {
+                let homeDirectory = coordinator.remoteRoomStore?.homeDirectoryByHost[host.id]
+                menu.addItem(makeRowItem(
+                    title: "\(terminal.displayTitle(homeDirectory: homeDirectory)) · \(hostSuffix)",
+                    displayedState: terminal.displayedState,
+                    isQuestion: false
+                ) { [weak self] in
+                    self?.selectRemotePane(terminal.representativePaneId, host: host)
+                })
+            }
+        }
+
+        private func localRowTitle(for pane: PaneState) -> String {
+            if let agent = pane.agentSession {
+                return localTitle(for: agent)
+            }
+            return Self.workflowPaneRowTitle(for: pane)
+        }
+
+        private func remoteRowTitle(for pane: PaneState, host: PairedHost) -> String {
+            if let agent = pane.agentSession {
+                return remoteTitle(for: agent, host: host)
+            }
+            return Self.workflowPaneRowTitle(for: pane)
+        }
+
+        private static func workflowPaneRowTitle(for pane: PaneState) -> String {
+            let detail = [pane.customDescription, pane.windowName, pane.workflow?.name]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+            if pane.sessionName.isEmpty {
+                return detail ?? pane.paneId
+            }
+            if let detail, detail != pane.sessionName {
+                return "\(pane.sessionName) — \(detail)"
+            }
+            return pane.sessionName
         }
 
         private func localTitle(for session: AgentSession) -> String {

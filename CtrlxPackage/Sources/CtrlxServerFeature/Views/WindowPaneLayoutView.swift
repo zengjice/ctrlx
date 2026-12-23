@@ -44,7 +44,7 @@ struct WindowPaneLayoutView: View {
         } else {
             VStack(spacing: 1) {
                 ForEach(window.panes) { pane in
-                    if let paneState = windowManager.paneStates[pane.paneId] {
+                    if let paneState = windowManager.presentedPaneState(for: pane.paneId) {
                         PaneTileView(
                             paneState: paneState,
                             paneInfo: pane,
@@ -80,7 +80,7 @@ struct WindowPaneLayoutView: View {
 
         return ProportionalTileLayout(rects: validPanes.map(\.rect)) {
             ForEach(validPanes) { pane in
-                if let paneState = windowManager.paneStates[pane.paneInfo.paneId] {
+                if let paneState = windowManager.presentedPaneState(for: pane.paneInfo.paneId) {
                     PaneTileView(
                         paneState: paneState,
                         paneInfo: pane.paneInfo,
@@ -247,7 +247,7 @@ struct WindowPaneLayoutView: View {
                 .local(paneID: instance.paneID, tmux: coordinator.tmuxService, windows: windowManager, expectedWorkspacePane: instance.workspacePane)
             })
             .overlay(alignment: .top) {
-                if let status = paneState.workflow, AgentWorkflowContinuationBanner.shouldDisplay(for: status) {
+                if let status = paneState.workflow ?? windowManager.workflowStatus(for: paneState), AgentWorkflowContinuationBanner.shouldDisplay(for: status) {
                     AgentWorkflowContinuationBanner(
                         status: status,
                         endpoint: coordinator.localWorkflowEndpoint(),

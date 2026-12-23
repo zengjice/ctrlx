@@ -84,13 +84,19 @@ final public class MirrorWindowManager {
         return handoffPresentation.first { $0.key.isSamePane(as: identity) }?.value
     }
 
+    func presentedPaneState(_ pane: PaneState) -> PaneState {
+        var pane = pane
+        pane.workflow = workflowStatus(for: pane)
+        pane.handoff = handoffStatus(for: pane)
+        return pane
+    }
+
+    func presentedPaneState(for paneId: String) -> PaneState? {
+        paneStates[paneId].map(presentedPaneState)
+    }
+
     var presentedPaneStates: [String: PaneState] {
-        paneStates.mapValues { pane in
-            var pane = pane
-            pane.workflow = workflowStatus(for: pane)
-            pane.handoff = handoffStatus(for: pane)
-            return pane
-        }
+        paneStates.mapValues(presentedPaneState)
     }
 
     /// Sidebar-scoped snapshot of pane states that tracks only sidebar-relevant revisions,

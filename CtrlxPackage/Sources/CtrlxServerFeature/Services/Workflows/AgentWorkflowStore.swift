@@ -290,6 +290,32 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         })
     }
 
+    /// Runs that need run-level workflow attention across their panes (paused/failed runs,
+    /// open approval alerts, or awaiting-reply runs whose waiting panes are unavailable/closed).
+    /// When at least one waiting pane is live and available, per-pane `awaitingStepCompletion`
+    /// represents the run so idle sibling panes stay quiet.
+    var runLevelAttentionRunIDs: Set<UUID> {
+        runLevelAttentionRunIDs(livePaneIDs: nil)
+    }
+
+    func runLevelAttentionRunIDs(livePaneIDs: Set<UUID>?) -> Set<UUID> {
+        Set(runs.compactMap { run in
+            guard let notice = notification(for: run.id), notice.needsAttention else { return nil }
+            if run.status == .running, notice.awaitingStepReply == true, notice.approvalRequestID == nil {
+                let hasRepresentableAwaitingPane = run.awaitingStepCompletionCalls.contains { call in
+                    guard let bound = run.instance(for: call) else { return false }
+                    let current = run.instances.first { $0.id == bound.id || $0.agentID == bound.agentID } ?? bound
+                    guard current.readiness != .unavailable else { return false }
+                    return livePaneIDs?.contains(current.workspacePane.paneID) ?? true
+                }
+                if hasRepresentableAwaitingPane {
+                    return nil
+                }
+            }
+            return run.id
+        })
+    }
+
     var deliverableNotifications: [AgentWorkflowNotification] {
         let primary = notifications?.values.filter { $0.viewedAt == nil } ?? []
         let approvals = runs.flatMap { activeApprovalNotifications(for: $0) }.filter { $0.viewedAt == nil }

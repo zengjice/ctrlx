@@ -559,10 +559,23 @@ extension AppCoordinator {
         ["local"] + settings.pairedViewers.flatMap { ["push:\($0.id)", "live:\($0.id)"] }
     }
 
+    func refreshWorkflowPresentation() async {
+        guard let store = agentWorkflowStore else { return }
+        do {
+            let archive = try await store.snapshot()
+            await publishWorkflowPresentation(archive)
+        } catch {
+            workflowLogger.error("Could not refresh workflow presentation: \(error)")
+        }
+    }
+
     private func publishWorkflowPresentation(_ archive: AgentWorkflowArchive) async {
+        let livePaneIDs: Set<UUID>? = windowManager.paneStates.isEmpty
+            ? nil
+            : Set(windowManager.paneStates.values.compactMap { $0.workspaceIdentity?.paneID })
         let statuses = AgentWorkflowPaneStatus.presentations(
             runs: archive.runs, hostID: archive.hostID,
-            attentionRunIDs: archive.attentionRunIDs
+            attentionRunIDs: archive.runLevelAttentionRunIDs(livePaneIDs: livePaneIDs)
         )
         if windowManager.applyWorkflowPresentation(statuses) {
             await connectedViewerManager?.pushSessionStateToAll()

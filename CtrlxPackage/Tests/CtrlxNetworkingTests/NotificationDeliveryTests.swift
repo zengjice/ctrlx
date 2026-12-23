@@ -98,6 +98,62 @@ struct NotificationDeliveryTests {
         #expect(AgentWorkflowNotificationTarget(userInfo: ["workflowRunID": UUID().uuidString]) == nil)
     }
 
+    @Test("R4: Awaiting workflow reply downgrades to workflow attention when stable Agent identity is stripped")
+    func awaitingWorkflowReplyCapabilityNegotiationFallback() throws {
+        let hostID = UUID()
+        let agent = AgentID(hostID: hostID, paneID: UUID())
+        let target = AgentWorkflowNotificationTarget(hostID: hostID, runID: UUID(), eventID: UUID())
+        let content = NotificationContent(
+            title: "Waiting for reply · Bugfix",
+            subtitle: "Office Mac · Initial development · Developer",
+            body: "Which option do you prefer?",
+            eventType: "agent.question",
+            pairId: "office",
+            paneId: "%2",
+            agentID: agent,
+            workflow: target
+        )
+
+        // Supported peer keeps stable Agent identity and agent.question routing.
+        let supported = try JSONDecoder().decode(
+            NotificationContent.self,
+            from: JSONEncoder().encode(content.forPeer(supportsStableAgentNotifications: true))
+        )
+        #expect(supported.agentID == agent && supported.paneId == "%2" && supported.workflow == target)
+        #expect(supported.eventType == "agent.question")
+        #expect(try !NotificationDelivery.isWorkflow(userInfo: userInfo(for: supported)))
+
+        // Unsupported peer strips Agent identity and falls back to workflow.attention while keeping run grouping.
+        let unsupported = try JSONDecoder().decode(
+            NotificationContent.self,
+            from: JSONEncoder().encode(content.forPeer(supportsStableAgentNotifications: false))
+        )
+        #expect(unsupported.agentID == nil && unsupported.paneId == nil && unsupported.workflow == target)
+        #expect(unsupported.eventType == NotificationDelivery.workflowAttentionEventType)
+        let unsupportedInfo = try userInfo(for: unsupported)
+        #expect(NotificationDelivery.isWorkflow(userInfo: unsupportedInfo))
+        #expect(NotificationDelivery.shouldPresentInForeground(isRemote: true, userInfo: unsupportedInfo))
+        let unsupportedWorkflow = try #require(unsupported.workflow)
+        #expect(NotificationDelivery.threadIdentifier(target) == NotificationDelivery.threadIdentifier(unsupportedWorkflow))
+
+        // Re-advertising capability restores direct Agent routing on subsequent sends.
+        let restored = content.forPeer(supportsStableAgentNotifications: true)
+        #expect(restored.agentID == agent && restored.paneId == "%2" && restored.eventType == "agent.question")
+
+        // Ordinary non-workflow questions and approvals preserve their event types when stripped.
+        let ordinaryQuestion = NotificationContent(
+            title: "Question", body: "Which path?", eventType: "agent.question",
+            pairId: "office", paneId: "%2", agentID: agent
+        ).forPeer(supportsStableAgentNotifications: false)
+        #expect(ordinaryQuestion.agentID == nil && ordinaryQuestion.paneId == nil && ordinaryQuestion.eventType == "agent.question")
+
+        let approval = NotificationContent(
+            title: "Needs approval · Bugfix", body: "Allow Bash?", eventType: "agent.approval",
+            pairId: "office", paneId: "%2", agentID: agent, workflow: target
+        ).forPeer(supportsStableAgentNotifications: false)
+        #expect(approval.agentID == nil && approval.paneId == nil && approval.eventType == "agent.approval")
+    }
+
     @Test("Local question follow-ups and delivery failures remain visible")
     func localNotifications() {
         #expect(NotificationDelivery.shouldPresentInForeground(isRemote: false, userInfo: [:]))

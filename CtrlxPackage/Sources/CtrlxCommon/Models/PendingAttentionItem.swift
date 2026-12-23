@@ -66,10 +66,21 @@ public struct PendingAttentionItem: Identifiable {
             }
             let tabName = splitPaneNumbers[pane.paneId].map { "\(tab) · Pane \($0)" } ?? tab
             let runAttention = pane.showsWorkflowAttention ? pane.workflow : nil
+            let status: Status = if runAttention != nil {
+                .workflow
+            } else if pane.agentSession?.hasPendingQuestions == true {
+                .reply
+            } else if let agentState = pane.agentSession?.state, agentState.openForm != nil {
+                Status(agentState)
+            } else if pane.isAwaitingWorkflowStepReply {
+                .reply
+            } else {
+                Status(pane.agentSession?.state)
+            }
             return Self(
                 id: PaneKey(pairId: pairID, paneId: pane.paneId), agentID: agentID(pane), hostName: hostName,
                 sessionName: pane.sessionName, tabName: runAttention.map { "\($0.name) · \($0.nodeName ?? $0.title)" } ?? tabName,
-                status: runAttention != nil ? .workflow : (pane.agentSession?.hasPendingQuestions == true ? .reply : Status(pane.agentSession?.state)),
+                status: status,
                 workflow: runAttention.map { .init(hostID: $0.hostID, runID: $0.runID, eventID: $0.runID) }
             )
         }

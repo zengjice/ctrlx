@@ -89,6 +89,123 @@ struct IOSDashboardStatusTests {
         #expect([a].pendingAttentionPanes.count == 1 && !a.showsWorkflowAttention)
     }
 
+    @Test("Awaiting workflow step reply routes directly to the Agent tab across states and older Hosts", arguments: [false, true], [false, true])
+    func awaitingWorkflowStepReplyRoutesToAgentTab(agentIsIdle: Bool, legacySiblingAttention: Bool) throws {
+        let host = pairedHost("office")
+        let hostID = UUID()
+        let sessionID = UUID()
+        let reviewerPaneUUID = UUID()
+        let developerPaneUUID = UUID()
+        let reviewerIdentity = WorkspacePaneIdentity(serverID: "server", sessionID: sessionID, windowID: UUID(), paneID: reviewerPaneUUID)
+        let developerIdentity = WorkspacePaneIdentity(serverID: "server", sessionID: sessionID, windowID: UUID(), paneID: developerPaneUUID)
+        let reviewerInstance = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 11, processRuntimeID: "runtime-11",
+            workspacePane: reviewerIdentity, paneID: "%1", conversationID: "c1", displayName: "Reviewer",
+            workingDirectory: "/work", capabilities: nil, readiness: .ready
+        )
+        let developerInstance = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 12, processRuntimeID: "runtime-12",
+            workspacePane: developerIdentity, paneID: "%2", conversationID: "c2", displayName: "Developer",
+            workingDirectory: "/work", capabilities: nil, readiness: .ready
+        )
+        let devNode = AgentWorkflowNode(name: "Initial development", agentInstanceID: developerInstance.id, completion: .explicit)
+        let reviewNode = AgentWorkflowNode(name: "Review", agentInstanceID: reviewerInstance.id)
+        let definition = AgentWorkflowDefinition(
+            name: "ctrlx workflow dev", hostID: hostID, nodes: [devNode, reviewNode],
+            edges: [.init(source: devNode.id, target: reviewNode.id)], entryNodeID: devNode.id
+        )
+        var run = AgentWorkflowRun(
+            definition: definition, instances: [reviewerInstance, developerInstance],
+            createdAt: now, authorizationExpiresAt: now.addingTimeInterval(3_600)
+        )
+        let callID = UUID()
+        var call = AgentWorkflowInvocation(
+            id: callID, nodeID: devNode.id, round: 1,
+            delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: developerInstance.id, sources: [], input: .init()),
+            createdAt: now
+        )
+        call.instance = developerInstance
+        call.status = .running
+        call.nativeTurnID = "turn-1"
+        var turn = AgentWorkflowStepTurn(id: "turn-1", transcriptPath: "/mock/t.jsonl", prompt: "Develop")
+        turn.stopped = true
+        call.stepTurn = turn
+        run.invocations = [call]
+
+        let presentations = AgentWorkflowPaneStatus.presentations(
+            runs: [run], hostID: hostID,
+            attentionRunIDs: legacySiblingAttention ? [run.id] : []
+        )
+        var reviewerPane = PaneState(
+            paneId: "%1", sessionName: "ctrlx", windowIndex: 0, tmuxWindowId: "@1", windowName: "workflow review",
+            agentSession: .init(paneId: "%1", state: .idle), workspaceIdentity: reviewerIdentity
+        )
+        reviewerPane.workflow = presentations[reviewerIdentity]
+        var developerPane = PaneState(
+            paneId: "%2", sessionName: "ctrlx", windowIndex: 1, tmuxWindowId: "@2", windowName: "workflow dev",
+            agentSession: .init(paneId: "%2", state: agentIsIdle ? .idle : .doneWorking(summary: "Which option?")),
+            workspaceIdentity: developerIdentity
+        )
+        developerPane.workflow = presentations[developerIdentity]
+
+        #expect(developerPane.isAwaitingWorkflowStepReply && !developerPane.showsWorkflowAttention)
+        #expect(!reviewerPane.isAwaitingWorkflowStepReply)
+        #expect([reviewerPane, developerPane].pendingAttentionPanes.map(\.paneId) == ["%2"])
+        #expect([reviewerPane, developerPane].pendingAttentionSummary == PendingAttentionSummary(count: 1, hasQuestions: true))
+
+        let paneStates: [PaneKey: PaneState] = [
+            .init(pairId: host.id, paneId: "%1"): reviewerPane,
+            .init(pairId: host.id, paneId: "%2"): developerPane,
+        ]
+        let catalog = try #require(ViewerWorkspaceCatalog(state: .init(
+            pairId: host.id, paneStates: ["%1": reviewerPane, "%2": developerPane],
+            workspaceIdentity: .init(hostID: hostID, serverID: "server")
+        )))
+        let items = IOSPendingAttention.items(hosts: [host], paneStates: paneStates, catalogs: [host.id: catalog])
+        #expect(items.count == 1)
+        let direct = try #require(IOSPendingAttention.directTarget(in: items, connectedHostIDs: [host.id]))
+        #expect(direct.id.paneId == "%2")
+        #expect(direct.agentID == developerInstance.agentID)
+        #expect(direct.workflow == nil)
+        #expect(direct.status == .reply)
+        #expect(direct.tabName == "workflow dev")
+
+        let dashboardStatus = status(paired: [host.id], connected: [host.id], panes: paneStates)
+        #expect(dashboardStatus.pendingCount == 1)
+        #expect(dashboardStatus.attentionSymbol == .questionmarkCircle)
+
+        // Two parallel awaiting steps in the same run both surface as direct Agent reply items.
+        var secondCall = AgentWorkflowInvocation(
+            id: UUID(), nodeID: reviewNode.id, round: 1,
+            delivery: .init(runID: run.id, round: 1, invocationID: UUID(), toAgentID: reviewerInstance.id, sources: [], input: .init()),
+            createdAt: now
+        )
+        secondCall.instance = reviewerInstance
+        secondCall.status = .running
+        secondCall.nativeTurnID = "turn-2"
+        var secondTurn = AgentWorkflowStepTurn(id: "turn-2", transcriptPath: "/mock/t2.jsonl", prompt: "Review")
+        secondTurn.stopped = true
+        secondCall.stepTurn = secondTurn
+        run.invocations.append(secondCall)
+        let parallelPresentations = AgentWorkflowPaneStatus.presentations(runs: [run], hostID: hostID, attentionRunIDs: [])
+        reviewerPane.workflow = parallelPresentations[reviewerIdentity]
+        developerPane.workflow = parallelPresentations[developerIdentity]
+        let parallelItems = IOSPendingAttention.items(
+            hosts: [host],
+            paneStates: [.init(pairId: host.id, paneId: "%1"): reviewerPane, .init(pairId: host.id, paneId: "%2"): developerPane],
+            catalogs: [host.id: catalog]
+        )
+        #expect(parallelItems.map(\.id.paneId) == ["%1", "%2"])
+        #expect(parallelItems.allSatisfy { $0.status == .reply && $0.workflow == nil && $0.agentID != nil })
+        #expect(IOSPendingAttention.directTarget(in: parallelItems, connectedHostIDs: [host.id]) == nil)
+
+        // Open approval form preserves approval semantics rather than mislabeling as a question.
+        developerPane.agentSession?.state = .awaitingPermission(.init(title: "Bash", description: "Run tests"), requestID: "perm")
+        #expect([developerPane].pendingAttentionSummary == PendingAttentionSummary(count: 1, hasQuestions: false))
+        let approvalItems = PendingAttentionItem.items(pairID: "local", hostName: "This Mac", panes: [developerPane]) { _ in developerInstance.agentID }
+        #expect(approvalItems.first?.status == .approval && approvalItems.first?.workflow == nil)
+    }
+
     @Test("Mac local and remote attention share filtering without colliding pane routes")
     func macAttentionUsesSameRules() {
         let host = pairedHost("office"), agentID = AgentID(hostID: UUID(), paneID: UUID())
