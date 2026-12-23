@@ -247,7 +247,19 @@ final class OrbiterService {
     }
 
     @discardableResult
-    func create(pluginID: String, providerID: String?, fork: Bool = false, requestedSource: AgentWorkflowInstance? = nil, configuration: OrbiterDraft? = nil, reuseCreation: Bool = false, vocabularyTask: VocabularyOrbiterTask? = nil, delegatedMessageID: UUID? = nil) async throws -> String {
+    func create(
+        pluginID: String,
+        providerID: String?,
+        modelSelection: AgentModelSelection? = nil,
+        requestedModelSelection: AgentModelSelection? = nil,
+        resolveModelSelection: (@MainActor () async throws -> AgentModelSelection?)? = nil,
+        fork: Bool = false,
+        requestedSource: AgentWorkflowInstance? = nil,
+        configuration: OrbiterDraft? = nil,
+        reuseCreation: Bool = false,
+        vocabularyTask: VocabularyOrbiterTask? = nil,
+        delegatedMessageID: UUID? = nil
+    ) async throws -> String {
         try await begin()
         defer { finishOperation() }
         var draft = configuration ?? self.draft
@@ -260,10 +272,13 @@ final class OrbiterService {
         try draft.validate()
         guard enabled(), index != nil else { throw AgentWorkflowError("Enable Orbie before creating an Orbiter.") }
         let text = [draft.goal, draft.source, draft.materials].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let effectiveRequestedModel = requestedModelSelection ?? modelSelection
         if let existing = agents.first(where: { $0.creation?.id == draft.id }) {
+            let existingRequestedModel = existing.creation?.requestedModelSelection ?? existing.creation?.modelSelection
             guard
                 reuseCreation, let creation = existing.creation, creation.forkSource == nil,
                 creation.pluginID == pluginID, creation.providerID == providerID,
+                existingRequestedModel == effectiveRequestedModel,
                 creation.title == draft.title, creation.directory == draft.directory,
                 creation.initialInput == text, creation.vocabularyTask == vocabularyTask, creation.delegatedMessageID == delegatedMessageID, !fork else {
                 throw AgentWorkflowError("This creation ID is already recorded. Check the existing Orbiter before retrying.")
@@ -292,7 +307,24 @@ final class OrbiterService {
         guard source == nil || (source?.pluginID == pluginID && source?.readiness == .ready && UUID(uuidString: source?.conversationID ?? "") != nil) else {
             throw AgentWorkflowError("Fork requires a ready, verified conversation with the same engine. Choose New Conversation to use another engine.")
         }
-        let creation = OrbiterCreation(id: draft.id, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: source, initialInput: text, vocabularyTask: vocabularyTask, delegatedMessageID: delegatedMessageID)
+        let resolvedModelSelection: AgentModelSelection? = if let resolveModelSelection {
+            try await resolveModelSelection()
+        } else {
+            modelSelection
+        }
+        let creation = OrbiterCreation(
+            id: draft.id,
+            title: draft.title,
+            directory: draft.directory,
+            pluginID: pluginID,
+            providerID: providerID,
+            modelSelection: resolvedModelSelection,
+            requestedModelSelection: effectiveRequestedModel,
+            forkSource: source,
+            initialInput: text,
+            vocabularyTask: vocabularyTask,
+            delegatedMessageID: delegatedMessageID
+        )
         return try await launchOrbiter(creation, resetDraft: configuration == nil)
     }
 
@@ -435,7 +467,7 @@ final class OrbiterService {
         try await send(id, text: effectiveLocalDraft(for: id), messageID: task?.messageID ?? UUID(), consumesDraft: true)
     }
 
-    func projectPane(token: UUID, resume: Bool, draft: OrbiterDraft, pluginID: String, providerID: String?, reserveLaunch: () async throws -> Void) async throws -> WorkspacePaneIdentity {
+    func projectPane(token: UUID, resume: Bool, draft: OrbiterDraft, pluginID: String, providerID: String?, modelSelection: AgentModelSelection? = nil, reserveLaunch: () async throws -> Void) async throws -> WorkspacePaneIdentity {
         try await begin()
         defer { finishOperation() }
         guard enabled() else { throw AgentWorkflowError("Enable Orbie before delegation.") }
@@ -447,7 +479,7 @@ final class OrbiterService {
         }
         // A rejected operation has not reached launch and may safely reuse its request ID.
         try await reserveLaunch()
-        return try await launch(.init(id: token, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, forkSource: nil))
+        return try await launch(.init(id: token, title: draft.title, directory: draft.directory, pluginID: pluginID, providerID: providerID, modelSelection: modelSelection, forkSource: nil))
     }
 
     /// Serialize with association and restoration so a project tab cannot

@@ -98,7 +98,8 @@ struct RoomLaunchPreparation: Sendable {
         core: (any PluginCore)?,
         worktree: ForkAgentSession.Worktree? = nil,
         providerID: String? = nil,
-        overridingArguments: [String]? = nil
+        overridingArguments: [String]? = nil,
+        modelSelection: AgentModelSelection? = nil
     ) async throws -> Self {
         let requireAgentLaunch = requireAgentLaunch || worktree != nil
         guard let path else {
@@ -114,7 +115,8 @@ struct RoomLaunchPreparation: Sendable {
             core: core,
             projectPath: directory,
             providerID: providerID,
-            overridingArguments: overridingArguments
+            overridingArguments: overridingArguments,
+            modelSelection: modelSelection
         )
         if requireAgentLaunch && launch == nil {
             throw LaunchError.autoRunDisabled(pluginID)
@@ -126,7 +128,8 @@ struct RoomLaunchPreparation: Sendable {
             core: core,
             projectPath: destination,
             providerID: providerID,
-            overridingArguments: overridingArguments
+            overridingArguments: overridingArguments,
+            modelSelection: modelSelection
         )
         let prepared = Self(
             workingDirectory: destination,
@@ -143,7 +146,8 @@ struct RoomLaunchPreparation: Sendable {
         core: (any PluginCore)?,
         projectPath: String,
         providerID: String?,
-        overridingArguments: [String]? = nil
+        overridingArguments: [String]? = nil,
+        modelSelection: AgentModelSelection? = nil
     ) async throws -> LaunchCommand? {
         guard let core else {
             guard providerID == nil else {
@@ -152,26 +156,38 @@ struct RoomLaunchPreparation: Sendable {
             return nil
         }
         let overrides = (overridingArguments?.isEmpty == false) ? overridingArguments : nil
+        let resolved: LaunchCommand?
         if let selecting = core as? any AgentProviderSelecting {
-            return try await selecting.commandForLaunch(
+            resolved = try await selecting.commandForLaunch(
                 projectPath: projectPath,
                 providerID: providerID,
                 overridingArguments: overrides
             )
+        } else {
+            guard providerID == nil else {
+                throw AgentProviderError("Update this Host before choosing an Agent Provider.")
+            }
+            if let base = await core.commandForLaunch(projectPath: projectPath) {
+                if let overrides {
+                    resolved = LaunchCommand(
+                        command: base.command,
+                        args: overrides,
+                        env: base.env,
+                        unsetEnvironment: base.unsetEnvironment
+                    )
+                } else {
+                    resolved = base
+                }
+            } else {
+                resolved = nil
+            }
         }
-        guard providerID == nil else {
-            throw AgentProviderError("Update this Host before choosing an Agent Provider.")
+        guard let command = resolved else { return nil }
+        guard let modelSelection else { return command }
+        guard let modelProvider = core as? any AgentModelProviding, modelProvider.supportsLaunchModelSelection else {
+            throw AgentModelError("This Agent does not support launch-time model selection.")
         }
-        guard let base = await core.commandForLaunch(projectPath: projectPath) else {
-            return nil
-        }
-        guard let overrides else { return base }
-        return LaunchCommand(
-            command: base.command,
-            args: overrides,
-            env: base.env,
-            unsetEnvironment: base.unsetEnvironment
-        )
+        return try modelProvider.applyingLaunchModel(modelSelection, to: command)
     }
 
     static func inspectWorktree(path: String) async throws -> AgentForkWorktree {

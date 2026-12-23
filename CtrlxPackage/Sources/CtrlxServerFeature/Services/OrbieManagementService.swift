@@ -10,7 +10,8 @@ final class OrbieManagementService {
     let orbiters: OrbiterService
     let interaction: AgentMessageService
     private let workflows: () -> AgentWorkflowService?
-    private let engines: () throws -> JSONValue
+    private let engines: (OrbieEnginesQuery) async throws -> JSONValue
+    let validateLaunchModel: (String, String?, AgentModelSelection) async throws -> AgentModelSelection
     private let open: (String) async throws -> Void
     private let vocabulary: PersonalVocabularyClient
 
@@ -19,7 +20,8 @@ final class OrbieManagementService {
         interaction: AgentMessageService,
         workflows: @escaping () -> AgentWorkflowService?,
         vocabulary: PersonalVocabularyClient = .liveValue,
-        engines: @escaping () throws -> JSONValue = { .array([]) },
+        engines: @escaping (OrbieEnginesQuery) async throws -> JSONValue = { _ in .array([]) },
+        validateLaunchModel: @escaping (String, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, selection in selection },
         open: @escaping (String) async throws -> Void = { _ in throw AgentWorkflowError("Open is unavailable.") }
     ) {
         self.orbiters = orbiters
@@ -27,6 +29,7 @@ final class OrbieManagementService {
         self.workflows = workflows
         self.vocabulary = vocabulary
         self.engines = engines
+        self.validateLaunchModel = validateLaunchModel
         self.open = open
     }
 
@@ -75,13 +78,48 @@ final class OrbieManagementService {
             }
             return try ["snapshot": OrbieAPIParameters.encode(VoiceInputVocabulary.snapshot(context: context, personal: await vocabulary.read()))]
         case "orbie.engines":
-            try OrbieAPIParameters.only(p, [])
-            return try ["engines": engines(), "hostID": .string(caller.hostID.uuidString), "botVersion": .int(1), "workflowResultVersion": .int(1)]
+            try OrbieAPIParameters.only(p, ["includeModels", "pluginID", "providerID", "refresh"])
+            guard
+                ["includeModels", "refresh"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }),
+                ["pluginID", "providerID"].allSatisfy({ p[$0] == nil || p[$0]?.stringValue != nil }) else {
+                throw AgentWorkflowError("Expected optional boolean includeModels/refresh and string pluginID/providerID.")
+            }
+            let pluginID = p["pluginID"]?.stringValue
+            let providerID = p["providerID"]?.stringValue
+            if let pluginID, pluginID.isEmpty {
+                throw AgentWorkflowError("Expected a nonempty pluginID.")
+            }
+            if let providerID, providerID.isEmpty || pluginID == nil {
+                throw AgentWorkflowError("Specify pluginID alongside a nonempty providerID.")
+            }
+            let refresh = p["refresh"]?.boolValue ?? false
+            let includeModels = (p["includeModels"]?.boolValue ?? false) || refresh
+            let query = OrbieEnginesQuery(includeModels: includeModels, pluginID: pluginID, providerID: providerID, refresh: refresh)
+            return try await [
+                "engines": engines(query),
+                "hostID": .string(caller.hostID.uuidString),
+                "botVersion": .int(1),
+                "workflowResultVersion": .int(1),
+                "modelLaunchVersion": .int(1),
+            ]
         case "orbie.agents.create":
-            try OrbieAPIParameters.only(p, ["requestID", "title", "directory", "goal", "pluginID", "providerID"])
+            try OrbieAPIParameters.only(p, ["requestID", "title", "directory", "goal", "pluginID", "providerID", "model", "effort"])
             guard p["providerID"] == nil || p["providerID"]?.stringValue != nil else { throw AgentWorkflowError("Expected a Provider ID string.") }
+            let pluginID = try OrbieAPIParameters.string(p, "pluginID")
+            let providerID = p["providerID"]?.stringValue
+            let rawModelSelection = try parseRawLaunchModelSelection(p)
             let draft = try OrbiterDraft(id: OrbieAPIParameters.uuid(p, "requestID"), title: OrbieAPIParameters.string(p, "title"), goal: OrbieAPIParameters.string(p, "goal"), directory: OrbieAPIParameters.string(p, "directory"))
-            let id = try await orbiters.create(pluginID: OrbieAPIParameters.string(p, "pluginID"), providerID: p["providerID"]?.stringValue, configuration: draft, reuseCreation: true)
+            let id = try await orbiters.create(
+                pluginID: pluginID,
+                providerID: providerID,
+                requestedModelSelection: rawModelSelection,
+                resolveModelSelection: {
+                    guard let rawModelSelection else { return nil }
+                    return try await self.validateLaunchModel(pluginID, providerID, rawModelSelection)
+                },
+                configuration: draft,
+                reuseCreation: true
+            )
             return ["id": .string(id), "requestID": .string(draft.id.uuidString), "sent": .bool(false)]
         case "orbie.agents.fork":
             try OrbieAPIParameters.only(p, ["requestID", "title", "directory", "id", "conversationID", "runtimeID"])
@@ -146,6 +184,27 @@ final class OrbieManagementService {
         default:
             return try await controlWorkflow(request, caller: caller)
         }
+    }
+
+    func resolvedLaunchModelSelection(_ p: [String: JSONValue], pluginID: String, providerID: String?) async throws -> AgentModelSelection? {
+        guard let raw = try parseRawLaunchModelSelection(p) else { return nil }
+        return try await validateLaunchModel(pluginID, providerID, raw)
+    }
+
+    func parseRawLaunchModelSelection(_ p: [String: JSONValue]) throws -> AgentModelSelection? {
+        guard p["model"] == nil || p["model"]?.stringValue != nil, p["effort"] == nil || p["effort"]?.stringValue != nil else {
+            throw AgentWorkflowError("Expected string values for model and effort.")
+        }
+        let model = p["model"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort = p["effort"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if effort != nil, model == nil || model?.isEmpty == true {
+            throw AgentWorkflowError("Specify model alongside effort.")
+        }
+        guard let model else { return nil }
+        guard !model.isEmpty, effort == nil || effort?.isEmpty == false else {
+            throw AgentWorkflowError("Use nonempty model and effort values.")
+        }
+        return AgentModelSelection(model: model, effort: effort)
     }
 
     func expected(_ p: [String: JSONValue], _ instance: AgentWorkflowInstance, allowsEmptyConversation: Bool = false) throws {

@@ -17,6 +17,7 @@ struct RemoteHostSidebarSection: View {
     var isExpanded = true
     var summary: CrossHostHostSummary = .init(host: .local)
     var onToggleExpanded: (() -> Void)?
+    var onOpenOrbie: (() -> Void)?
     let onHeaderFrameChange: (CGRect?) -> Void
     let onHostDragChanged: (CGPoint) -> Void
     let onHostDragEnded: (CGPoint) -> Void
@@ -122,6 +123,9 @@ struct RemoteHostSidebarSection: View {
             symbol: .laptopcomputer,
             isNewRoomDisabled: connection?.isHostConnected != true,
             newRoomButtonIdentifier: "new-session-remote-\(host.id)",
+            orbieButtonIdentifier: "host-orbie-\(host.id)",
+            orbieButtonHelp: "Open Orbie on \(host.displayName)",
+            onOpenOrbie: onOpenOrbie,
             hasManualRoomOrder: !settings.remoteSessionOrder(for: host.id).isEmpty,
             onRestoreAutomaticOrder: { settings.setRemoteSessionOrder([], for: host.id) },
             isExpanded: onToggleExpanded == nil ? nil : isExpanded,
@@ -197,6 +201,12 @@ struct RemoteHostSidebarSection: View {
         .listRowSeparator(.hidden)
         .accessibilityAddTraits(.isHeader)
         .contextMenu {
+            if let onOpenOrbie {
+                Button { onOpenOrbie() } label: {
+                    Label("Open Orbie on \(host.displayName)", symbol: .sparkles)
+                }
+                Divider()
+            }
             Button("Restore Automatic Order") { settings.setRemoteSessionOrder([], for: host.id) }
                 .disabled(settings.remoteSessionOrder(for: host.id).isEmpty)
         }

@@ -13,6 +13,39 @@ extension PiPluginCore: AgentModelProviding {
         workflowComposer
     }
 
+    public nonisolated var supportsLaunchModelSelection: Bool {
+        true
+    }
+
+    public nonisolated func applyingLaunchModel(_ selection: AgentModelSelection, to command: LaunchCommand) throws -> LaunchCommand {
+        let parts = selection.model.split(separator: "/", maxSplits: 1)
+        guard
+            parts.count == 2,
+            AgentProviderModels.isValidID(String(parts[0])), !parts[0].hasPrefix("-"),
+            AgentProviderModels.isValidID(String(parts[1])), !parts[1].hasPrefix("-") else {
+            throw AgentModelError("Choose a valid pi model ID (provider/model).")
+        }
+        if let effort = selection.effort {
+            guard ["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(effort) else {
+                throw AgentModelError("Choose a valid pi thinking effort level.")
+            }
+        }
+        var args = AgentLaunchModelArguments.stripping(
+            valueFlags: ["--provider", "--model", "--thinking"],
+            from: command.args
+        )
+        args += ["--provider", String(parts[0]), "--model", String(parts[1])]
+        if let effort = selection.effort {
+            args += ["--thinking", effort]
+        }
+        return LaunchCommand(
+            command: command.command,
+            args: args,
+            env: command.env,
+            unsetEnvironment: command.unsetEnvironment
+        )
+    }
+
     public nonisolated func modelRuntimeIssue(_ context: AgentModelContext) -> String? {
         guard let version = context.discoveryVersion, supportsWorkflowCLI(version) else { return "Pi model controls require pi 1.7.x. Update pi, then refresh its models." }
         return nil

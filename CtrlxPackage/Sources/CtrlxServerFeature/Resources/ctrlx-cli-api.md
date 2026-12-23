@@ -1021,19 +1021,19 @@ Vocabulary changes require a verified built-in Orbiter result. The direct
 
 | Commands under `ctrlx orbie` | Wire methods | Parameters |
 | --- | --- | --- |
-| `tabs list` | `orbie.tabs.list` | optional exact `room` name, `limit` (default 12, max 50), `offset`. Returns one entry per local Agent pane, including unassociated tabs, excluding Orbie. Follow `nextOffset` |
+| `tabs list` | `orbie.tabs.list` | optional exact `room` name, `limit` (default 12, max 50), `offset`. Returns one entry per local Agent pane (including cached `modelSelection` when observed), including unassociated tabs, excluding Orbie. Follow `nextOffset` |
 | `tabs content ID` | `orbie.tabs.content` | listed `id`, `conversationID`, `runtimeID`, optional exclusive `before` UUID, `limit` (default 6, max 12). Returns public turns in chronological order, latest page first. Follow `olderPageBeforeID` and check `syncing`, `issue` and per-turn `truncated` |
 | `agents pending` | `orbie.agents.pending` | optional `limit` (default 8, max 12) and `offset`. Returns unfinished `delegations` newest parent first with `parentMessageID`, `messageID`, Agent `id` (null before binding), `summary` and page-level `nextOffset`. Verify outcomes with receipts or history |
-| `agents delegate` | `orbie.agents.delegate` | current accepted `parentMessageID`, stable `requestID`, `directory`, `text`, optional `notify` (default false), `summarize` (default true, CLI `--no-summarize` to opt out). Supply either `id`, `conversationID`, `runtimeID` and optional `sourceMessageID` or `title`, `pluginID` and optional `providerID` |
-| `engines` | `orbie.engines` | none; returns Host ID, engines and Provider IDs |
+| `agents delegate` | `orbie.agents.delegate` | current accepted `parentMessageID`, stable `requestID`, `directory`, `text`, optional `notify` (default false), `summarize` (default true, CLI `--no-summarize` to opt out). Supply either `id`, `conversationID`, `runtimeID` and optional `sourceMessageID`, or `title`, `pluginID`, optional `providerID` and optional `model`/`effort` (validated against the Host catalog; `effort` requires `model`) |
+| `engines` | `orbie.engines` | optional `includeModels` (`--models`), `pluginID`, `providerID` (requires `pluginID`), `refresh` (`--refresh`, implies `includeModels`); returns Host ID, `botVersion`, `workflowResultVersion`, `modelLaunchVersion`, and per-engine readiness (`autoRun`, `cliAvailable`, `cliVersion`, `launchIssue`, `supportsModelSelection`), `account` quota summary, Providers (with custom defaults) and `models`/`efforts` |
 | `vocabulary preset` | `orbie.vocabulary.preset` | none; bundled Vocabulary Orbiter instructions and input example |
 | `vocabulary collect --file JSON` | `orbie.vocabulary.collect` | `requestID`, `messageID`, `pluginID`, optional `providerID`, structured `input` |
 | `vocabulary apply-result` | `orbie.vocabulary.applyResult` | preset Orbiter `id`, original `messageID`; requires verified success |
 | `vocabulary show` | `orbie.vocabulary.show` | none; returns validated personal words and provenance |
 | `vocabulary snapshot` | `orbie.vocabulary.snapshot` | optional absolute project `directory`; next-recording terms and alias hints |
-| `agents list/discover` | `orbie.agents.list/discover` | `query`, `limit`, `offset`, `since` only for list. Discover includes ordinary local Agents, terminal `state`, optional `availability` issue (pending message or workflow), `project`, live identity and `target` |
+| `agents list/discover` | `orbie.agents.list/discover` | `query`, `limit`, `offset`, `since` only for list. Discover includes ordinary local Agents, terminal `state`, optional `availability` issue (pending message or workflow), cached `modelSelection`, `project`, live identity and `target` |
 | `agents show` | `orbie.agents.show` | `id` |
-| `agents create` | `orbie.agents.create` | `requestID`, `title`, `directory`, `goal`, `pluginID`, optional `providerID` |
+| `agents create` | `orbie.agents.create` | `requestID`, `title`, `directory`, `goal`, `pluginID`, optional `providerID`, optional validated `model`/`effort` (`effort` requires `model`) |
 | `agents fork ID` | `orbie.agents.fork` | Stable `requestID`, `title`, `directory` matching `project` and source `id`, `runtimeID`, `conversationID` from discover. Creates a separate Orbiter in that directory with inherited configuration. Returns `id`, `requestID` and `sent: false` |
 | `agents associate` | `orbie.agents.associate` | `id`, `conversationID`, `runtimeID` |
 | `agents send` | `orbie.agents.send` | `id`, `conversationID`, `runtimeID`, `messageID`, `text` |

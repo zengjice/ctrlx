@@ -41,6 +41,7 @@
 
         let detachedWindows = DetachedTerminalWindows()
         let workflowNavigation = AgentWorkflowNavigation()
+        @ObservationIgnored var orbieModelCatalogCache: [String: OrbieModelCatalogCacheEntry] = [:]
         @ObservationIgnored lazy var orbiePanel = OrbiePanelController(settings: settings) { [weak self] in self?.orbie?.record?.enabled == true }
         var showsOrbitersRequested = false
         var remoteOrbieChat: OrbieChatNavigation?
@@ -1949,6 +1950,13 @@
             case CodexPluginCore.pluginID:
                 let settings = CodexSettings.decode(from: pluginSettingsData(id: id))
                 return (settings.providerOptions, settings.resolvedDefaultProviderID)
+            case "traex":
+                let settings = CodexDistribution.traex.settings(from: pluginSettingsData(id: id))
+                let options = settings.providerOptions.filter { $0.id != CodexSettings.builtInProviderID }
+                let defaultID = settings.resolvedDefaultProviderID.flatMap { value in
+                    options.contains { $0.id == value } ? value : nil
+                }
+                return (options, defaultID)
             case ClaudeCodePluginCore.pluginID:
                 let settings = ClaudeCodeSettings.decode(from: pluginSettingsData(id: id))
                 return (settings.providerOptions, settings.resolvedDefaultProviderID)
@@ -5498,9 +5506,11 @@
             detachedWindows.mainTabs.pendingPaneSelection = nil
             if let pairID {
                 remoteOrbieChat = .init(pairID: pairID, conversationID: conversation, hostID: hostID)
-                NSApp.setActivationPolicy(.regular)
-                openRemoteOrbieChatAction?()
-                NSApp.activate()
+                orbiePanel.showHost(
+                    pairID,
+                    conversationID: conversation == OrbieChatWire.mainConversation ? nil : conversation,
+                    expectedHostUUID: hostID
+                )
             } else {
                 orbiePanel.showConversation(conversation == OrbieChatWire.mainConversation ? nil : conversation)
             }

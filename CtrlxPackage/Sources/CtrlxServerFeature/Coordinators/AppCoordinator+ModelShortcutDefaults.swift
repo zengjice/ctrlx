@@ -40,7 +40,6 @@ extension AppCoordinator {
     func agentProviderModels(pluginID: String, providerID: String?) async throws -> [AgentModelOption] {
         let agent = InstallableAgentCLI(rawValue: pluginID)
         guard
-            agent != nil || pluginID == "traex",
             let core = pluginRegistry?.core(pluginID),
             let models = core as? any AgentModelProviding else {
             throw AgentModelError("Model shortcuts are not available for this Agent.")
@@ -53,12 +52,20 @@ extension AppCoordinator {
                 let command = try await selecting.commandForLaunch(projectPath: directory, providerID: providerID) else {
                 throw AgentModelError("The Provider could not be loaded. Check its launch settings.")
             }
-            launch = command
+            launch = CodexNativeChatLaunch.unwrapped(command)
         } else {
             // This row means the CLI configuration, independently of the chosen launch default.
             let data = pluginSettingsData(id: pluginID)
-            let command = agent.map { AgentCLICommandSettings.command(in: data, agent: $0) }
-                ?? CodexDistribution.traex.settings(from: data).commandPath
+            let command: String = if let agent {
+                AgentCLICommandSettings.command(in: data, agent: agent)
+            } else if pluginID == "traex" {
+                CodexDistribution.traex.settings(from: data).commandPath
+            } else {
+                {
+                    let configured = SidecarPluginSettings.decode(from: data).commandPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return configured.isEmpty ? (models.modelDiscoveryCommand ?? pluginID) : configured
+                }()
+            }
             launch = LaunchCommand(command: command)
         }
         let path: String

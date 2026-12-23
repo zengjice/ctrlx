@@ -367,5 +367,100 @@
                 try await TmuxWindowCreation.prepare(.init(sessionName: "existing", pluginID: "codex"), core: nil)
             }
         }
+
+        @Test("Launch model selection applies through AgentModelProviding and fails closed when unsupported")
+        func launchModelSelection() async throws {
+            actor ModelAwareCore: PluginCore, AgentModelProviding {
+                nonisolated var supportsLaunchModelSelection: Bool {
+                    true
+                }
+
+                nonisolated var modelComposer: AgentWorkflowComposer {
+                    .init(prompt: "> ")
+                }
+
+                func commandForLaunch(projectPath _: String) async -> LaunchCommand? {
+                    LaunchCommand(command: "codex", args: ["--no-daemon"])
+                }
+
+                nonisolated func applyingLaunchModel(_ selection: AgentModelSelection, to command: LaunchCommand) throws -> LaunchCommand {
+                    var args = command.args
+                    args.append(contentsOf: ["-c", "model=\"\(selection.model)\""])
+                    if let effort = selection.effort {
+                        args.append(contentsOf: ["-c", "model_reasoning_effort=\"\(effort)\""])
+                    }
+                    return LaunchCommand(
+                        command: command.command,
+                        args: args,
+                        env: command.env,
+                        unsetEnvironment: command.unsetEnvironment
+                    )
+                }
+
+                nonisolated func modelRuntimeIssue(_: AgentModelContext) -> String? {
+                    nil
+                }
+
+                func modelOptions(_: AgentModelContext) async throws -> [AgentModelOption] {
+                    []
+                }
+
+                nonisolated func modelSelection(lines _: [String], models _: [AgentModelOption]) -> AgentModelSelection? {
+                    nil
+                }
+
+                nonisolated func modelSwitchIssue(lines _: [String], models _: [AgentModelOption]) -> String? {
+                    nil
+                }
+
+                func selectModel(_ selection: AgentModelSelection, models _: [AgentModelOption], terminal _: AgentModelTerminal) async throws -> AgentModelSelection {
+                    selection
+                }
+
+                func initialize(_: PluginEnv, host _: any PluginHost) async throws { }
+                func handleIngress(_: IngressFrame) async -> PluginEvent? {
+                    nil
+                }
+
+                func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) async { }
+                func refreshProjects() async { }
+                func install(configRoot _: String?) async throws -> InstallResult {
+                    .alreadyInstalled
+                }
+
+                func uninstall(configRoot _: String?) async throws { }
+                func installStatus(configRoot _: String?) async -> PluginInstallStatus {
+                    .installed(version: "1")
+                }
+
+                func applySettings(_: Data) async -> SettingsResult {
+                    .applied
+                }
+
+                func shutdown() async { }
+            }
+
+            let selection = AgentModelSelection(model: "gpt-5.4", effort: "high")
+            let prepared = try await withDependencies {
+                $0[RoomDirectoryClient.self].resolve = { $0 }
+            } operation: {
+                try await TmuxWindowCreation.prepare(
+                    .init(sessionName: "existing", workingDirectory: "/repo", pluginID: "codex", modelSelection: selection),
+                    core: ModelAwareCore()
+                )
+            }
+            #expect(prepared.launch?.args == ["--no-daemon", "-c", "model=\"gpt-5.4\"", "-c", "model_reasoning_effort=\"high\""])
+
+            await withDependencies {
+                $0[RoomDirectoryClient.self].resolve = { $0 }
+            } operation: {
+                await #expect(throws: AgentModelError.self) {
+                    try await TmuxWindowCreation.prepare(
+                        .init(sessionName: "existing", workingDirectory: "/repo", pluginID: "codex", modelSelection: selection),
+                        core: SessionLaunchTestCore(launch: .init(command: "codex"))
+                    )
+                }
+            }
+        }
     }
 #endif

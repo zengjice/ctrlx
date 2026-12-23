@@ -52,6 +52,7 @@ final class AgentInteractionTestSupport {
     var observations: [AgentWorkflowObservation] = []
     var writes: [String] = []
     var launches: [UUID: WorkspacePaneIdentity] = [:]
+    var launchedModels: [UUID: AgentModelSelection] = [:]
     var lostCreateReply = false
     var rejectLaunch = false
     var newConversationHasIdentity = true
@@ -205,7 +206,10 @@ final class AgentInteractionTestSupport {
             guard let source else { throw AgentWorkflowError("Orbie is unavailable") }
             return source
         }, launch: { [self] creation in
-            try create(creation.id, pluginID: creation.pluginID, title: creation.title, directory: creation.directory)
+            if let modelSelection = creation.modelSelection {
+                launchedModels[creation.id] = modelSelection
+            }
+            return try create(creation.id, pluginID: creation.pluginID, title: creation.title, directory: creation.directory)
         }, locateCreation: { [self] in launches[$0] })
         await service.refresh()
         return service

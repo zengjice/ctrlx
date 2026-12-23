@@ -146,6 +146,22 @@ struct AntigravityModelTests {
         #expect(await commands.reads == 2)
     }
 
+    @Test("Launch model arguments resolve grouped variants and preserve runtime flags")
+    func launchModelArguments() throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        #expect(core.supportsLaunchModelSelection)
+        let base = LaunchCommand(
+            command: "agy",
+            args: ["--no-server", "--settings", "/tmp/settings.json", "--model", "gemini-4-carbon-low", "--effort", "low"]
+        )
+        let grouped = try core.applyingLaunchModel(.init(model: "gemini-4-neon-low", effort: "xhigh"), to: base)
+        #expect(grouped.args == ["--no-server", "--settings", "/tmp/settings.json", "--model", "gemini-4-neon-xhigh"])
+        #expect(!grouped.args.contains("--effort"))
+
+        let standalone = try core.applyingLaunchModel(.init(model: "gemini-pro-orchestrator-neon", effort: nil), to: base)
+        #expect(standalone.args == ["--no-server", "--settings", "/tmp/settings.json", "--model", "gemini-pro-orchestrator-neon"])
+    }
+
     private actor Commands {
         var values: [String] = []
         var reads = 0

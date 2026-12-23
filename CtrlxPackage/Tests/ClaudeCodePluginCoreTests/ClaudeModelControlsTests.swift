@@ -105,4 +105,27 @@ struct ClaudeModelControlsTests {
     func changingMenuWithoutSessionOnlyActionIsUnsupported() {
         #expect(ClaudeModelMenu(lines: ["Select model", "❯ 1. Default (recommended) ✔  Default", "Enter to confirm"], models: models) == nil)
     }
+
+    @Test
+    func launchModelArgumentsInjectModelEffortAndGuardFixedEnv() throws {
+        let core = ClaudeCodePluginCore()
+        #expect(core.supportsLaunchModelSelection)
+        let base = LaunchCommand(
+            command: "claude",
+            args: ["--setting-sources", "project", "--model", "haiku", "--effort=low"],
+            env: ["ANTHROPIC_MODEL": "haiku", "CLAUDE_CODE_EFFORT_LEVEL": "auto", "ANTHROPIC_API_KEY": "secret"]
+        )
+        let updated = try core.applyingLaunchModel(.init(model: "sonnet", effort: "high"), to: base)
+        #expect(updated.args == ["--setting-sources", "project", "--model", "sonnet", "--effort", "high"])
+        #expect(updated.env["ANTHROPIC_MODEL"] == nil)
+        #expect(updated.env["ANTHROPIC_API_KEY"] == "secret")
+        #expect(updated.unsetEnvironment.contains("ANTHROPIC_MODEL"))
+
+        let fixed = LaunchCommand(command: "claude", env: ["CLAUDE_CODE_EFFORT_LEVEL": "low"])
+        #expect(throws: AgentModelError.self) {
+            try core.applyingLaunchModel(.init(model: "sonnet", effort: "high"), to: fixed)
+        }
+        let matchingFixed = try core.applyingLaunchModel(.init(model: "sonnet", effort: "low"), to: fixed)
+        #expect(matchingFixed.args == ["--model", "sonnet", "--effort", "low"])
+    }
 }

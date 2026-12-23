@@ -6,6 +6,7 @@ public struct OrbiterManagerRoute: Identifiable {
         case directory
         case create
         case reply(String, UUID)
+        case settings(String)
     }
 
     public let id = UUID()
@@ -24,6 +25,7 @@ public struct OrbiterBotManager: View {
     private let endpoint: OrbieChatEndpoint
     private let drafts: OrbieChatDrafts?
     private let draftHost: String?
+    private let currentConversationID: String?
     private let select: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var directory: OrbiterDirectory?
@@ -47,6 +49,7 @@ public struct OrbiterBotManager: View {
         endpoint: OrbieChatEndpoint,
         drafts: OrbieChatDrafts? = nil,
         draftHost: String? = nil,
+        currentConversationID: String? = nil,
         select: @escaping (String) -> Void
     ) {
         self.route = route
@@ -54,6 +57,7 @@ public struct OrbiterBotManager: View {
         self.endpoint = endpoint
         self.drafts = drafts
         self.draftHost = draftHost
+        self.currentConversationID = currentConversationID
         self.select = select
     }
 
@@ -75,8 +79,9 @@ public struct OrbiterBotManager: View {
                 if let directory {
                     if let bot = Binding($selected) {
                         let supportsManagement = (directory.managementVersion ?? 0) >= 1
+                        let hasUnsaved = savedBot != nil && savedBot != bot.wrappedValue
                         if directory.lifecycleVersion == 1, let current = selected, current.revision > 0 {
-                            lifecycle(current)
+                            lifecycle(current, hasUnsavedChanges: hasUnsaved)
                         }
                         if let current = selected, current.revision > 0, let baseline, !baseline.isEmpty {
                             baselineSection(baseline, canClear: supportsManagement && current.effectiveState != .deleted && baselineMessageID != nil)
@@ -84,10 +89,11 @@ public struct OrbiterBotManager: View {
                         BotEditor(
                             bot: bot,
                             zone: directory.timeZoneID,
+                            availableEngines: directory.availableEngines ?? [],
                             nextRun: savedSchedule == bot.wrappedValue.schedule ? nextRun : nil,
                             report: $report,
                             canRunNow: supportsManagement && bot.wrappedValue.revision > 0 && bot.wrappedValue.kind != .vocabulary && bot.wrappedValue.effectiveState == .active,
-                            hasUnsavedChanges: savedBot != nil && savedBot != bot.wrappedValue,
+                            hasUnsavedChanges: hasUnsaved,
                             hasLocalDraft: hasLocalDraft(for: bot.wrappedValue.conversationID),
                             runNow: runNow
                         )
@@ -123,9 +129,14 @@ public struct OrbiterBotManager: View {
                             perform {
                                 let response = try await endpoint.request(.saveBot(bot), hostID: hostID)
                                 guard let id = response.createdConversationID else { throw AgentWorkflowError("The Host did not confirm this change.") }
-                                open(id)
+                                if bot.effectiveState == .archived {
+                                    resetEditorSelection()
+                                    try await fetch(0)
+                                } else {
+                                    open(id)
+                                }
                             }
-                        }.disabled(working || bot.name.isEmpty || bot.instructions.isEmpty)
+                        }.disabled(working || bot.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bot.instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
@@ -147,20 +158,27 @@ public struct OrbiterBotManager: View {
         #endif
     }
 
-    private func lifecycle(_ bot: OrbiterBot) -> some View {
+    private func lifecycle(_ bot: OrbiterBot, hasUnsavedChanges: Bool) -> some View {
         Section("Availability") {
             Text(bot.effectiveState.rawValue.capitalized)
             if bot.effectiveState != .active {
                 Button("Enable Orbiter") { changeState(.active) }
+                    .disabled(hasUnsavedChanges)
             }
             if bot.effectiveState == .active {
                 Button("Disable Orbiter") { changeState(.disabled) }
+                    .disabled(hasUnsavedChanges)
             }
             if bot.effectiveState != .archived {
                 Button("Archive Orbiter") { changeState(.archived) }
+                    .disabled(hasUnsavedChanges)
             }
             Button("Delete Orbiter…", role: .destructive) { pendingState = .deleted }
-            Text("Archive hides this assistant from chat. Disable pauses new tasks and its schedule. Existing tabs and results are kept.").font(.caption).foregroundStyle(.secondary)
+                .disabled(hasUnsavedChanges)
+            Text(hasUnsavedChanges
+                ? "Save or discard your edits before changing availability."
+                : "Archive hides this assistant from chat. Disable pauses new tasks and its schedule. Existing tabs and results are kept.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -218,12 +236,22 @@ public struct OrbiterBotManager: View {
 
     private func changeState(_ state: OrbiterBot.State) {
         guard let bot = selected else { return }
+        let targetID = bot.conversationID
         perform {
-            _ = try await endpoint.request(.changeBotState(id: bot.conversationID, revision: bot.revision, state: state), hostID: hostID)
+            _ = try await endpoint.request(.changeBotState(id: targetID, revision: bot.revision, state: state), hostID: hostID)
             pendingState = nil
+            let shouldResetSelection = (state == .archived || state == .deleted)
+                && (currentConversationID == nil || currentConversationID == targetID)
+            if case .settings = route.page {
+                if shouldResetSelection {
+                    select(OrbieChatWire.mainConversation)
+                }
+                dismiss()
+                return
+            }
             resetEditorSelection()
             try await fetch(0)
-            if state == .archived || state == .deleted {
+            if shouldResetSelection {
                 select(OrbieChatWire.mainConversation)
             }
         }
@@ -292,7 +320,7 @@ public struct OrbiterBotManager: View {
                 Text("Open a previous conversation to continue it or save a verified reply as an Orbiter. Its original tab stays in place.").font(.caption).foregroundStyle(.secondary)
                 ForEach(history) { item in Button(item.title) { open(item.id) } }
                 if let offset = directory.nextOffset {
-                    Button("Earlier Agents") { perform { try await fetch(offset) } }
+                    Button("Load More Earlier Agents") { perform { try await fetch(offset) } }
                 }
             }
         }
@@ -364,6 +392,10 @@ public struct OrbiterBotManager: View {
                 let response = try await endpoint.request(.orbiterDraft(conversationID: id, messageID: messageID), hostID: hostID)
                 selected = response.bot
                 report = response.report
+            case let .settings(id):
+                resetEditorSelection()
+                let response = try await endpoint.request(.orbiterSettings(id: id), hostID: hostID)
+                applyLoadedSettings(response)
             }
         } catch { issue = error.localizedDescription }
     }
@@ -381,8 +413,11 @@ public struct OrbiterBotManager: View {
 
 @MainActor
 private struct BotEditor: View {
+    private static let iconPresets = ["✦", "📖", "🔍", "📊", "🛠", "📝", "🔔", "🧭"]
+
     @Binding var bot: OrbiterBot
     let zone: String
+    let availableEngines: [OrbiterEngineOption]
     let nextRun: Date?
     @Binding var report: String?
     let canRunNow: Bool
@@ -395,6 +430,7 @@ private struct BotEditor: View {
     init(
         bot: Binding<OrbiterBot>,
         zone: String,
+        availableEngines: [OrbiterEngineOption] = [],
         nextRun: Date?,
         report: Binding<String?>,
         canRunNow: Bool,
@@ -404,6 +440,7 @@ private struct BotEditor: View {
     ) {
         self._bot = bot
         self.zone = zone
+        self.availableEngines = availableEngines
         self.nextRun = nextRun
         self._report = report
         self.canRunNow = canRunNow
@@ -412,6 +449,31 @@ private struct BotEditor: View {
         self.runNow = runNow
         let value = bot.wrappedValue
         _referencesExpanded = State(initialValue: report.wrappedValue != nil || !value.memory.isEmpty || !value.materials.isEmpty)
+    }
+
+    private var engineChoices: [OrbiterEngineOption] {
+        var options = availableEngines
+        if options.isEmpty {
+            options = OrbieChatWire.engineIDs.sorted().map { OrbiterEngineOption(id: $0, name: Self.fallbackEngineName($0)) }
+        }
+        if !options.contains(where: { $0.id == bot.engine }) {
+            options.append(OrbiterEngineOption(id: bot.engine, name: Self.fallbackEngineName(bot.engine)))
+        }
+        return options
+    }
+
+    private var selectedEngineOption: OrbiterEngineOption? {
+        engineChoices.first { $0.id == bot.engine }
+    }
+
+    private static func fallbackEngineName(_ id: String) -> String {
+        switch id {
+        case "codex": "Codex"
+        case "claude-code": "Claude Code"
+        case "antigravity": "Antigravity"
+        case "traex": "Traex"
+        default: id
+        }
     }
 
     var body: some View {
@@ -489,18 +551,40 @@ private struct BotEditor: View {
         }
         Section {
             DisclosureGroup(isExpanded: $executionExpanded) {
-                TextField("Icon", text: $bot.icon)
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Icon", text: $bot.icon)
+                    HStack(spacing: 6) {
+                        ForEach(Self.iconPresets, id: \.self) { glyph in
+                            Button(glyph) { bot.icon = glyph }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(bot.icon == glyph ? OrbieChatStyle.accent : nil)
+                        }
+                    }
+                    Text("Use a single emoji or symbol without spaces.").font(.caption2).foregroundStyle(.secondary)
+                }
                 TextField("Working directory (default private)", text: $bot.directory)
                 Picker("Engine", selection: $bot.engine) {
-                    ForEach(OrbieChatWire.engineIDs.sorted(), id: \.self) { engine in Text(engine).tag(engine) }
+                    ForEach(engineChoices) { option in
+                        Text(option.name).tag(option.id)
+                    }
                 }.onChange(of: bot.engine) { bot.providerID = nil }
-                TextField("Provider ID (optional)", text: Binding(get: { bot.providerID ?? "" }, set: { bot.providerID = $0.isEmpty ? nil : $0 }))
+                if let providers = selectedEngineOption?.providers, !providers.isEmpty {
+                    Picker("Provider", selection: Binding(get: { bot.providerID ?? "" }, set: { bot.providerID = $0.isEmpty ? nil : $0 })) {
+                        Text("Host Default").tag("")
+                        ForEach(providers) { provider in
+                            Text(provider.name).tag(provider.id)
+                        }
+                    }
+                } else {
+                    TextField("Provider ID (optional)", text: Binding(get: { bot.providerID ?? "" }, set: { bot.providerID = $0.isEmpty ? nil : $0 }))
+                }
                 Text("Changing the engine or workspace starts a fresh Agent on next use. Your messages and the old tab are kept.").font(.caption).foregroundStyle(.secondary)
             } label: {
                 HStack {
                     Text("Advanced execution")
                     Spacer()
-                    Text("\(bot.icon) · \(bot.engine)").font(.caption).foregroundStyle(.secondary)
+                    Text("\(bot.icon) · \(selectedEngineOption?.name ?? bot.engine)").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }

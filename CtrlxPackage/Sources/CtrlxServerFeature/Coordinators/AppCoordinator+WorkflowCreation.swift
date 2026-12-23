@@ -57,7 +57,7 @@ extension AppCoordinator {
             } else {
                 let prepared = try await RoomLaunchPreparation.prepare(
                     path: request.workingDirectory, pluginID: pluginID, requireAgentLaunch: true,
-                    core: core, providerID: request.providerID
+                    core: core, providerID: request.providerID, modelSelection: request.modelSelection
                 )
                 let launch = try tmuxService.agentLaunch(prepared)
                 let created = try await tmuxService.createSession(

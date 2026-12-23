@@ -21,6 +21,7 @@ actor OrbieQueryService {
     private let interaction: AgentMessageService
     private let workflows: @Sendable () async throws -> AgentWorkflowArchive?
     private let tabPanes: @Sendable () async -> [String: PaneState]
+    private let tabModels: @Sendable () async -> [String: OrbieCachedTabModel]
     private let tabHistory: @Sendable (AgentWorkflowInstance, UUID?) async throws -> ChatIndexPage
     private let inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     private let manage: @Sendable (JSONRPCRequest, AgentWorkflowInstance) async throws -> [String: JSONValue]
@@ -30,6 +31,7 @@ actor OrbieQueryService {
         workflows: @escaping @Sendable () async throws -> AgentWorkflowArchive?,
         inspect: @escaping @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance,
         tabPanes: @escaping @Sendable () async -> [String: PaneState] = { [:] },
+        tabModels: @escaping @Sendable () async -> [String: OrbieCachedTabModel] = { [:] },
         tabHistory: @escaping @Sendable (AgentWorkflowInstance, UUID?) async throws -> ChatIndexPage = { _, _ in
             throw AgentWorkflowError("Native Agent history is unavailable.")
         },
@@ -43,6 +45,7 @@ actor OrbieQueryService {
         self.workflows = workflows
         self.inspect = inspect
         self.tabPanes = tabPanes
+        self.tabModels = tabModels
         self.tabHistory = tabHistory
         self.manage = manage
     }
@@ -116,7 +119,7 @@ actor OrbieQueryService {
             return try ["definition": OrbieAPIParameters.encode(definition)]
         }
         if method == "orbie.tabs.list" {
-            let tabs = try OrbieTabs.list(p, caller: caller, instances: instances, panes: await tabPanes(), index: index)
+            let tabs = try OrbieTabs.list(p, caller: caller, instances: instances, panes: await tabPanes(), models: await tabModels(), index: index)
             return try page(tabs.map(OrbieAPIParameters.encode), key: "tabs", offset: p["offset"]?.intValue ?? 0, limit: p["limit"]?.intValue ?? 12)
         }
         if method == "orbie.tabs.content" {
@@ -166,9 +169,10 @@ actor OrbieQueryService {
             if method == "orbie.agents.discover" {
                 let inactive = Set(index.agents.filter { $0.bot != nil && $0.bot?.effectiveState != .active }.compactMap(\.agentID))
                 let found = instances.filter { $0.agentID != caller.agentID && !inactive.contains($0.agentID) && (query.isEmpty || "\($0.displayName) \($0.workingDirectory)".localizedStandardContains(query)) }.sorted { $0.agentID.paneID.uuidString < $1.agentID.paneID.uuidString }
+                let cachedModels = await tabModels()
                 var results: [JSONValue] = []
                 for instance in found.dropFirst(offset).prefix(limit) {
-                    var candidate = OrbieDiscoveredAgent(instance: instance, associated: index.agents.contains { $0.agentID == instance.agentID })
+                    var candidate = OrbieDiscoveredAgent(instance: instance, associated: index.agents.contains { $0.agentID == instance.agentID }, modelSelection: cachedModels[instance.paneID]?.matching(instance))
                     candidate.availability = try await interaction.availability(instance.agentID)
                     try results.append(OrbieAPIParameters.encode(candidate))
                 }
@@ -391,6 +395,7 @@ struct OrbieDiscoveredAgent: Codable {
     let runtimeID: String
     let state: String
     var availability: String?
+    var modelSelection: AgentModelSelection?
     let associated: Bool
     let instanceID: UUID
     let target: AgentWorkflowTarget
@@ -401,7 +406,7 @@ struct OrbieDiscoveredAgent: Codable {
             && project == instance.workingDirectory && id == "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
     }
 
-    init(instance: AgentWorkflowInstance, associated: Bool) {
+    init(instance: AgentWorkflowInstance, associated: Bool, modelSelection: AgentModelSelection? = nil) {
         self.id = "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
         self.title = instance.displayName
         self.project = instance.workingDirectory
@@ -409,6 +414,7 @@ struct OrbieDiscoveredAgent: Codable {
         self.conversationID = instance.conversationID
         self.runtimeID = instance.processRuntimeID
         self.state = instance.readiness.rawValue
+        self.modelSelection = modelSelection
         self.associated = associated
         self.instanceID = instance.id
         self.target = instance.target

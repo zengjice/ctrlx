@@ -169,15 +169,17 @@ public struct OrbieChatConversation: Codable, Equatable, Identifiable, Sendable 
     public let id: String
     public let title: String
     public var state: OrbiterBot.State?
+    public var icon: String?
 
     public var isDisabled: Bool {
         state == .disabled
     }
 
-    public init(id: String, title: String, state: OrbiterBot.State? = nil) {
+    public init(id: String, title: String, state: OrbiterBot.State? = nil, icon: String? = nil) {
         self.id = id
         self.title = title
         self.state = state
+        self.icon = icon
     }
 }
 

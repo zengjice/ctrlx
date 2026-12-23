@@ -1177,6 +1177,8 @@ public struct CreateTmuxWindow: CommandSpec, Equatable {
     public let worktree: ForkAgentSession.Worktree?
     /// Optional extra CLI arguments forwarded to the launched Agent (requires `supportsExtendedRemoteLaunch`).
     public let extraArgs: [String]?
+    /// Optional validated model & effort applied additively at launch time.
+    public let modelSelection: AgentModelSelection?
 
     public init(
         sessionName: String,
@@ -1186,7 +1188,8 @@ public struct CreateTmuxWindow: CommandSpec, Equatable {
         resourceSessionID: UUID? = nil,
         windowName: String? = nil,
         worktree: ForkAgentSession.Worktree? = nil,
-        extraArgs: [String]? = nil
+        extraArgs: [String]? = nil,
+        modelSelection: AgentModelSelection? = nil
     ) {
         self.sessionName = sessionName
         self.workingDirectory = workingDirectory
@@ -1196,6 +1199,7 @@ public struct CreateTmuxWindow: CommandSpec, Equatable {
         self.windowName = windowName
         self.worktree = worktree
         self.extraArgs = extraArgs
+        self.modelSelection = modelSelection
     }
 
     public func inResourceSession(_ id: UUID?) -> Self {
@@ -1207,7 +1211,8 @@ public struct CreateTmuxWindow: CommandSpec, Equatable {
             resourceSessionID: id,
             windowName: windowName,
             worktree: worktree,
-            extraArgs: extraArgs
+            extraArgs: extraArgs,
+            modelSelection: modelSelection
         )
     }
 

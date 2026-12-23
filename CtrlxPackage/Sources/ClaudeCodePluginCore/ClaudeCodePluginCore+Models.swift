@@ -13,6 +13,44 @@ extension ClaudeCodePluginCore: AgentModelProviding {
         workflowComposer
     }
 
+    public nonisolated var supportsLaunchModelSelection: Bool {
+        true
+    }
+
+    public nonisolated func applyingLaunchModel(_ selection: AgentModelSelection, to command: LaunchCommand) throws -> LaunchCommand {
+        guard AgentProviderModels.isValidID(selection.model), !selection.model.hasPrefix("-") else {
+            throw AgentModelError("Choose a valid Claude Code model ID.")
+        }
+        if let effort = selection.effort {
+            guard AgentProviderModels.isValidID(effort), !effort.hasPrefix("-") else {
+                throw AgentModelError("Choose a valid Claude Code effort level.")
+            }
+            if let fixed = command.env["CLAUDE_CODE_EFFORT_LEVEL"], !fixed.isEmpty, fixed.lowercased() != "auto", fixed.lowercased() != effort.lowercased() {
+                throw AgentModelError("CLAUDE_CODE_EFFORT_LEVEL fixes this session's effort. Update the Provider settings or omit effort.")
+            }
+        }
+        var args = AgentLaunchModelArguments.stripping(
+            valueFlags: ["--model", "--effort"],
+            from: command.args
+        )
+        args += ["--model", selection.model]
+        if let effort = selection.effort {
+            args += ["--effort", effort]
+        }
+        var env = command.env
+        env.removeValue(forKey: "ANTHROPIC_MODEL")
+        var unset = command.unsetEnvironment
+        if !unset.contains("ANTHROPIC_MODEL") {
+            unset.append("ANTHROPIC_MODEL")
+        }
+        return LaunchCommand(
+            command: command.command,
+            args: args,
+            env: env,
+            unsetEnvironment: unset
+        )
+    }
+
     public nonisolated func modelRuntimeIssue(_ context: AgentModelContext) -> String? {
         guard let version = context.discoveryVersion, version.hasSuffix(" (Claude Code)") else {
             return "The model discovery CLI could not be identified as Claude Code. Use /model in this terminal."

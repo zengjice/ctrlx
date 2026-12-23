@@ -33,6 +33,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
     let onConversationRedirect: (@MainActor (String) -> Void)?
     let onLatestPageLoaded: ((UUID) -> Void)?
     let onRoleAction: (@MainActor (UUID, String, OrbieChatSnapshot) -> Void)?
+    let onOpenWorkflow: (@MainActor (UUID, UUID) -> Void)?
     let onDismiss: () -> Void
     let statusCard: (OrbieChatSnapshot?) -> StatusCard
     let emptyState: (OrbieChatSnapshot) -> EmptyState
@@ -71,6 +72,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
         onConversationRedirect: (@MainActor (String) -> Void)? = nil,
         onLatestPageLoaded: ((UUID) -> Void)? = nil,
         onRoleAction: (@MainActor (UUID, String, OrbieChatSnapshot) -> Void)? = nil,
+        onOpenWorkflow: (@MainActor (UUID, UUID) -> Void)? = nil,
         onDismiss: @escaping () -> Void = { },
         @ViewBuilder statusCard: @escaping (OrbieChatSnapshot?) -> StatusCard = { _ in EmptyView() },
         @ViewBuilder emptyState: @escaping (OrbieChatSnapshot) -> EmptyState = { _ in EmptyView() }
@@ -103,6 +105,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
         self.onConversationRedirect = onConversationRedirect
         self.onLatestPageLoaded = onLatestPageLoaded
         self.onRoleAction = onRoleAction
+        self.onOpenWorkflow = onOpenWorkflow
         self.onDismiss = onDismiss
         self.statusCard = statusCard
         self.emptyState = emptyState
@@ -186,6 +189,7 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
             refreshRevision: refreshRevision,
             hasEmptyState: hasEmptyState,
             onLatestPageLoaded: onLatestPageLoaded,
+            onOpenWorkflow: onOpenWorkflow,
             clipboard: _clipboard,
             topBanner: { state in sourceBanner(state) },
             statusCard: { state in statusCard(state?.orbieSnapshot) },
@@ -215,9 +219,6 @@ public struct OrbieChatShell<StatusCard: View, EmptyState: View>: View {
                 .frame(maxWidth: 220)
                 .accessibilityIdentifier("orbie-history-source")
                 Spacer()
-                if state.source == .saved, paginationBinding.wrappedValue.source == nil {
-                    Text("Saved Records").font(.caption2).foregroundStyle(.secondary)
-                }
             }
             .padding(.horizontal, 16).padding(.vertical, 6)
         } else if negotiation.supports(.readOnlyHistory), let state, state.isArchived, !state.messages.isEmpty {

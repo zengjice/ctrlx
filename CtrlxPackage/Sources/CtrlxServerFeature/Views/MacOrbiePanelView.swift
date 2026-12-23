@@ -18,7 +18,6 @@ public struct MacOrbiePanelView: View {
     @State private var originalRequestID: UUID?
     @State private var refreshRevision = 0
     @State private var showsSwitcher = false
-    @State private var stopMessage: AgentMessage?
     @State private var orbitersSheet: OrbiterManagerRoute?
     @State private var retryingStartup = false
     @State private var showsSidebar = true
@@ -28,6 +27,42 @@ public struct MacOrbiePanelView: View {
     @State private var filePresenter = MacOrbieFilePresenter()
 
     public init() { }
+
+    private var selectedHostID: String {
+        coordinator.orbiePanel.selectedHostID
+    }
+
+    private var hostItems: [OrbieChatSidebar.HostItem] {
+        let local = OrbieChatSidebar.HostItem(
+            id: OrbiePanelController.localHostID,
+            title: "This Mac",
+            statusColor: .green,
+            isLocal: true
+        )
+        let remote = coordinator.settings.pairedHosts.map { host in
+            OrbieChatSidebar.HostItem(
+                id: host.id,
+                title: host.displayName(showUsername: coordinator.settings.hasDuplicateHostName(for: host)),
+                statusColor: hostStatusColor(for: host),
+                isLocal: false
+            )
+        }
+        return [local] + remote
+    }
+
+    private func hostStatusColor(for host: PairedHost) -> Color {
+        guard let connection = coordinator.viewerConnectionManager?.connection(for: host.id) else { return .gray }
+        if connection.hostSubscriptionInactive || connection.versionMismatch != nil {
+            return .orange
+        }
+        if connection.isHostConnected {
+            return .green
+        }
+        if connection.isRelayConnected {
+            return .yellow
+        }
+        return .red
+    }
 
     private var record: OrbiterRecord? {
         selectedID.flatMap { coordinator.orbiters?.record(forChatID: $0) }
@@ -57,11 +92,12 @@ public struct MacOrbiePanelView: View {
     }
 
     private var conversations: [OrbieChatSidebar.Item] {
-        [.init(id: "orbie", title: "Orbie")] + (coordinator.orbiters?.contacts ?? []).map {
+        [.init(id: OrbieChatWire.mainConversation, title: "Orbie")] + (coordinator.orbiters?.contacts ?? []).map {
             .init(
                 id: $0.id,
                 title: $0.title,
                 detail: $0.bot?.kind == .vocabulary ? "Built-in · Vocabulary" : $0.directory,
+                icon: $0.bot?.icon,
                 isDisabled: $0.bot?.effectiveState == .disabled
             )
         }
@@ -157,23 +193,71 @@ public struct MacOrbiePanelView: View {
         return "\(conversationID)|\(enabled)|\(creationID?.uuidString ?? "")|\(botRevision)|\(restoring)|\(tabClosed)|\(hasPending)|\(availability ?? "")"
     }
 
-    private var olderCursor: UUID? {
-        if latestSnapshot?.historySource == .native {
-            return latestSnapshot?.chat?.olderPageBeforeID
-        }
-        return latestSnapshot?.olderPageEndID
-    }
-
-    private var canPaginateLatest: Bool {
-        guard let latestSnapshot, latestSnapshot.conversationID == conversationID else { return false }
-        return coordinator.orbiePanel.pagination.canPaginate(snapshotSource: latestSnapshot.historySource ?? .saved, conversationID: conversationID)
+    private var hasInlineForm: Bool {
+        latestSnapshot?.chat?.form != nil || latestSnapshot?.chat?.questionForms?.isEmpty == false
     }
 
     public var body: some View {
+        Group {
+            if selectedHostID != OrbiePanelController.localHostID {
+                if
+                    let host = coordinator.settings.pairedHosts.first(where: { $0.id == selectedHostID }),
+                    let manager = coordinator.viewerConnectionManager {
+                    RemoteOrbieConversation(
+                        host: host,
+                        target: .init(
+                            pairID: host.id,
+                            conversationID: coordinator.orbiePanel.selectedChatID ?? OrbieChatWire.mainConversation,
+                            hostID: coordinator.orbiePanel.selectedExpectedHostUUID
+                        ),
+                        manager: manager,
+                        endpoint: .remote(host, manager: manager),
+                        hosts: hostItems,
+                        selectHost: selectHost,
+                        externalIsVisible: coordinator.orbiePanel.isVisible,
+                        onDismiss: { coordinator.orbiePanel.dismiss(restoreFocus: true) }
+                    )
+                    .id("\(host.id):\(coordinator.orbiePanel.navigationID)")
+                } else {
+                    unpairedHostView
+                }
+            } else {
+                localBody
+            }
+        }
+        .frame(minWidth: 520, minHeight: 480)
+        .tint(OrbieChatStyle.accent)
+        .background(.background)
+        .background(OrbiePanelWindowAttachment(controller: coordinator.orbiePanel))
+    }
+
+    private var unpairedHostView: some View {
+        ContentUnavailableView {
+            Label("Host Unavailable", symbol: .exclamationmarkTriangle)
+        } description: {
+            Text("This remote Host is no longer paired.")
+        } actions: {
+            Button("Switch to This Mac") {
+                selectHost(OrbiePanelController.localHostID)
+            }
+        }
+        .onExitCommand { coordinator.orbiePanel.dismiss(restoreFocus: true) }
+    }
+
+    private var localBody: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
                 if showsSidebar, geometry.size.width >= 840 {
-                    OrbieChatSidebar(items: conversations, selection: selectedID ?? "orbie", select: { selectAgent($0 == "orbie" ? nil : $0) }, create: { showOrbiters(.create) }, manage: { showOrbiters() })
+                    OrbieChatSidebar(
+                        items: conversations,
+                        selection: selectedID ?? OrbieChatWire.mainConversation,
+                        select: { selectAgent($0 == OrbieChatWire.mainConversation ? nil : $0) },
+                        hosts: hostItems,
+                        selectedHostID: OrbiePanelController.localHostID,
+                        selectHost: selectHost,
+                        create: coordinator.orbie?.record?.enabled == true ? { showOrbiters(.create) } : nil,
+                        manage: coordinator.orbie?.record != nil ? { showOrbiters() } : nil
+                    )
                 }
                 VStack(spacing: 0) {
                     header(sidebarAvailable: geometry.size.width >= 840)
@@ -234,6 +318,11 @@ public struct MacOrbiePanelView: View {
                                 coordinator.orbiePanel.completeLatestHistoryRequest(requestID)
                             },
                             onRoleAction: handleRoleAction,
+                            onOpenWorkflow: { hostID, runID in
+                                coordinator.orbiePanel.dismiss(restoreFocus: false)
+                                coordinator.workflowNavigation.path = [.host("local"), .run(route: "local", hostID: hostID, id: runID)]
+                                openWindow(id: "workflows")
+                            },
                             onDismiss: dismissOrCloseMenu,
                             statusCard: { _ in statusAndNotices },
                             emptyState: { _ in
@@ -255,16 +344,19 @@ public struct MacOrbiePanelView: View {
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("orbie-panel-conversation")
                     } else {
-                        Spacer(minLength: 0)
-                        statusAndNotices
+                        VStack(spacing: 12) {
+                            statusAndNotices
+                            if selectedID != nil, record == nil {
+                                Button("Back to Orbie") { selectAgent(nil) }
+                                    .controlSize(.small)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, 12)
                     }
                 }
             }
         }
-        .frame(minWidth: 520, minHeight: 480)
-        .tint(OrbieChatStyle.accent)
-        .background(.background)
-        .background(OrbiePanelWindowAttachment(controller: coordinator.orbiePanel))
         .environment(\.agentModelSwitches, coordinator.agentModelSwitches)
         .environment(\.agentChatQuickPhrases, coordinator.settings.quickPhrases)
         .environment(\.agentChatVoiceCorrection, coordinator.settings.voiceCorrection)
@@ -276,7 +368,6 @@ public struct MacOrbiePanelView: View {
             notice = nil
             showsSwitcher = false
             orbitersSheet = nil
-            stopMessage = nil
         }
         .onChange(of: coordinator.orbiePanel.isVisible) { _, visible in
             if !visible {
@@ -330,38 +421,20 @@ public struct MacOrbiePanelView: View {
                     hostID: hostID,
                     endpoint: coordinator.localBotEndpoint,
                     drafts: coordinator.localOrbieDrafts,
-                    draftHost: "local"
+                    draftHost: "local",
+                    currentConversationID: conversationID
                 ) { id in
                     selectAgent(id == OrbieChatWire.mainConversation ? nil : id)
                     refreshRevision += 1
                 }
             }
         }
-        .confirmationDialog("Stop waiting for this reply?", isPresented: Binding(get: { stopMessage != nil }, set: {
-            if !$0 {
-                stopMessage = nil
-            }
-        })) {
-            if let message = stopMessage {
-                Button("Stop Waiting", role: .destructive) {
-                    let isOrbie = selectedID == nil
-                    perform {
-                        if isOrbie {
-                            await coordinator.orbie?.endMessage(message)
-                        } else {
-                            try await coordinator.orbiters?.stopWaiting(message)
-                        }
-                        refreshRevision += 1
-                    }
-                    stopMessage = nil
-                }
-            }
-        } message: { Text("Work already in progress can continue and sent messages stay in the conversation. Wait for the terminal to become idle before sending again.") }
     }
 
     @ViewBuilder
     private var statusAndNotices: some View {
-        if status != .ready, status != .working, status != .confirming, status != .verifying {
+        let hidesPromptStatus = status == .awaitingHuman && hasInlineForm
+        if status != .ready, status != .working, status != .confirming, status != .verifying, !hidesPromptStatus {
             statusCard.padding(.horizontal, 20).padding(.vertical, 10)
         }
         if let notice {
@@ -387,12 +460,23 @@ public struct MacOrbiePanelView: View {
                 showsSwitcher.toggle()
             } label: {
                 HStack(spacing: 6) {
-                    OrbieChatIdentity(title: title, subtitle: status.title, isOrbiter: selectedID != nil)
+                    OrbieChatIdentity(
+                        title: title,
+                        subtitle: hostItems.count > 1 ? "This Mac · \(status.title)" : status.title,
+                        isOrbiter: selectedID != nil,
+                        icon: record?.bot?.icon
+                    )
                     Symbols.chevronDown.image.font(.caption2).foregroundStyle(.secondary)
                 }
             }.buttonStyle(.plain).help("Switch Orbie or Orbiter").accessibilityIdentifier("orbie-panel-switcher")
                 .popover(isPresented: $showsSwitcher, arrowEdge: .bottom) { switcher }
             Spacer(minLength: 0)
+            if let record, record.bot != nil {
+                Button { showOrbiters(.settings(record.id)) } label: { Label("Orbiter Settings…", symbol: .gearshape) }
+                    .help("Orbiter Settings…")
+                    .disabled(operationBusy)
+                    .accessibilityIdentifier("orbie-panel-bot-settings")
+            }
             Button { openTerminal() } label: { Label(openTabTitle, symbol: .terminal) }
                 .help(canOpenTerminal ? openTabTitle : "The terminal is unavailable. Use the recovery controls below.")
                 .disabled(!canOpenTerminal).accessibilityIdentifier("orbie-panel-terminal")
@@ -415,7 +499,11 @@ public struct MacOrbiePanelView: View {
                 Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
             HStack {
-                if canRestore {
+                if status == .orbiterDisabled, let record {
+                    Button("Orbiter Settings…") { showOrbiters(.settings(record.id)) }
+                        .disabled(operationBusy)
+                        .accessibilityIdentifier("orbie-panel-enable-orbiter")
+                } else if canRestore {
                     AgentRoleResumeButton(tabClosed: tabClosed) {
                         let id = selectedID
                         perform {
@@ -452,20 +540,49 @@ public struct MacOrbiePanelView: View {
 
     private var switcher: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if hostItems.count > 1 {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Hosts")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(hostItems) { host in
+                        let isSelected = host.id == selectedHostID
+                        Button { selectHost(host.id) } label: {
+                            HStack(spacing: 7) {
+                                Circle().fill(host.statusColor).frame(width: 7, height: 7)
+                                Text(host.title).font(.caption.weight(isSelected ? .semibold : .regular)).lineLimit(1)
+                                Spacer()
+                                if isSelected {
+                                    Symbols.checkmark.image.font(.caption2.weight(.semibold)).foregroundStyle(OrbieChatStyle.accent)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(isSelected ? OrbieChatStyle.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("orbie-panel-host-\(host.id)")
+                    }
+                }
+                Divider()
+            }
             TextField("Find a conversation or project", text: $query).textFieldStyle(.roundedBorder).accessibilityIdentifier("orbie-panel-search")
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     if query.isEmpty || "Orbie".localizedStandardContains(query) {
-                        agentChoice(id: nil, title: "Orbie", subtitle: nil)
+                        agentChoice(id: nil, title: "Orbie", subtitle: nil, icon: nil)
                     }
                     if let service = coordinator.orbiters {
                         let entries = OrbieAgentCatalog.search(OrbieAgentCatalog.summaries(agents: service.contacts, messages: service.messages, instances: service.instances), query: query, limit: service.contacts.count)
                         ForEach(entries) { entry in
+                            let bot = service.record(forChatID: entry.id)?.bot
                             agentChoice(
                                 id: entry.id,
                                 title: entry.title,
                                 subtitle: entry.project,
-                                isDisabled: service.record(forChatID: entry.id)?.bot?.effectiveState == .disabled
+                                icon: bot?.icon,
+                                isDisabled: bot?.effectiveState == .disabled
                             )
                         }
                         if entries.isEmpty {
@@ -476,15 +593,27 @@ public struct MacOrbiePanelView: View {
             }.frame(maxHeight: 250)
             Divider()
             Button("Create Orbiter…") { showOrbiters(.create) }
+                .disabled(coordinator.orbie?.record?.enabled != true)
             Button("Manage Orbiters…") { showOrbiters() }
+                .disabled(coordinator.orbie?.record == nil)
         }.padding(12).frame(width: 320)
     }
 
-    private func agentChoice(id: String?, title: String, subtitle: String?, isDisabled: Bool = false) -> some View {
-        Button { selectAgent(id) } label: {
+    private func agentChoice(id: String?, title: String, subtitle: String?, icon: String?, isDisabled: Bool = false) -> some View {
+        let resolved = id == nil ? (icon: nil as String?, displayTitle: title) : OrbieChatIdentity.splitTitle(title, explicitIcon: icon)
+        return Button { selectAgent(id) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Label(title, symbol: id == nil ? .sparkles : .arrowTriangleBranch)
+                    Group {
+                        if let glyph = resolved.icon {
+                            Text(glyph).font(.subheadline).opacity(isDisabled ? 0.55 : 1)
+                        } else {
+                            (id == nil ? Symbols.sparkles : Symbols.arrowTriangleBranch).image
+                                .foregroundStyle(isDisabled ? AnyShapeStyle(.secondary) : AnyShapeStyle(OrbieChatStyle.accent))
+                        }
+                    }
+                    .frame(width: 16)
+                    Text(resolved.displayTitle)
                         .foregroundStyle(isDisabled ? .secondary : .primary)
                         .lineLimit(1)
                     if isDisabled {
@@ -511,37 +640,19 @@ public struct MacOrbiePanelView: View {
 
     @ViewBuilder
     private var actions: some View {
+        if let record, record.bot != nil {
+            Button("Orbiter Settings…") { showOrbiters(.settings(record.id)) }.disabled(operationBusy)
+            Divider()
+        }
         Button("Original Replies") { originalRequestID = UUID() }
         Button(openTabTitle, action: openTerminal).disabled(!canOpenTerminal)
-        Button("Manage Orbiters…") { showOrbiters() }
         Divider()
         Button("Create Orbiter…") { showOrbiters(.create) }
-        Divider()
-        if let older = olderCursor {
-            Button("Earlier Messages") {
-                guard canPaginateLatest else { return }
-                coordinator.orbiePanel.pagination.loadEarlier(cursor: older)
-            }.disabled(!canPaginateLatest || operationBusy)
-        }
-        if coordinator.orbiePanel.pagination.canGoNewer || coordinator.orbiePanel.pagination.isViewingEarlier {
-            Button("Newer Messages") {
-                guard canPaginateLatest else { return }
-                coordinator.orbiePanel.pagination.loadNewer(
-                    savedNewerCursor: latestSnapshot?.newerPageStartID,
-                    isLegacyV1: latestSnapshot?.sharedChatVersion != AgentChatWire.version,
-                    scrollToBottomOnLatest: true
-                )
-            }.disabled(!canPaginateLatest || operationBusy)
-        }
-        Button("Latest Messages") {
-            coordinator.orbiePanel.pagination.returnToLatest(scrollToBottom: true)
-            refreshRevision += 1
-        }.disabled(operationBusy)
+            .disabled(coordinator.orbie?.record?.enabled != true)
+        Button("Manage Orbiters…") { showOrbiters() }
+            .disabled(coordinator.orbie?.record == nil)
         Divider()
         Button("Refresh") { Task { await recheck() } }.disabled(operationBusy)
-        if let pending {
-            Button("Stop Waiting…") { stopMessage = pending }.disabled(operationBusy)
-        }
         if selectedID == nil, let orbie = coordinator.orbie {
             Toggle("Enabled on this Mac", isOn: Binding(get: { orbie.record?.enabled == true }, set: { value in
                 perform {
@@ -592,10 +703,12 @@ public struct MacOrbiePanelView: View {
             }
         default:
             if let target = OrbieChatEndpoint.delegatedAgent(action, hostID: state.hostID) {
+                coordinator.orbiePanel.dismiss(restoreFocus: false)
                 coordinator.revealAgentTab(target, pairID: nil)
             } else if action.hasPrefix("orbiter:") {
                 selectAgent(String(action.dropFirst("orbiter:".count)))
             } else if action.hasPrefix("workflow-run:"), let runID = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
+                coordinator.orbiePanel.dismiss(restoreFocus: false)
                 coordinator.workflowNavigation.path = [.host("local"), .run(route: "local", hostID: state.hostID, id: runID)]
                 openWindow(id: "workflows")
             } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
@@ -604,6 +717,14 @@ public struct MacOrbiePanelView: View {
                 }
             }
         }
+    }
+
+    private func selectHost(_ hostID: String) {
+        guard hostID != coordinator.orbiePanel.selectedHostID else { return }
+        showsSwitcher = false
+        query = ""
+        notice = nil
+        coordinator.orbiePanel.showHost(hostID, preserveConversationIfSameHost: false)
     }
 
     private func selectAgent(_ id: String?) {

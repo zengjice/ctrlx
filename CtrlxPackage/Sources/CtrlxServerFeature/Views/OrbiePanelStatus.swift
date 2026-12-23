@@ -6,6 +6,7 @@ enum OrbiePanelStatus: Equatable {
     case startupFailed(String)
     case setup
     case disabled
+    case orbiterDisabled
     case ready
     case working
     case confirming
@@ -23,6 +24,7 @@ enum OrbiePanelStatus: Equatable {
         case .startupFailed: "Orbie could not start"
         case .setup: "Create Orbie on this Mac"
         case .disabled: "Orbie is disabled on this Mac"
+        case .orbiterDisabled: "This Orbiter is disabled"
         case .ready: "Ready to continue"
         case .working: "Working on your message…"
         case .confirming: "Confirming message delivery…"
@@ -47,6 +49,7 @@ enum OrbiePanelStatus: Equatable {
         case .restoring: "This panel will reconnect automatically. No duplicate tab will be created."
         case .setup: "Choose the engine and Provider for Orbie."
         case .disabled: "Orbie’s tab, messages and draft are kept."
+        case .orbiterDisabled: "Enable this Orbiter in Settings to send messages or resume its schedule."
         default: nil
         }
     }
@@ -119,6 +122,9 @@ extension OrbieService {
 
 extension OrbiterService {
     func panelStatus(_ record: OrbiterRecord) -> OrbiePanelStatus {
+        if record.bot?.effectiveState == .disabled {
+            return .orbiterDisabled
+        }
         if canStartBot(record), enabled() {
             return .ready
         }

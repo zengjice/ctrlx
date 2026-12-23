@@ -810,4 +810,52 @@ struct OrbieDelegationTests {
         #expect(try await store.messages([id]).first?.delegationReports.first?.attention == true)
         try await x.f.cleanup()
     }
+
+    @Test
+    func delegationPlumbsValidatedLaunchModelAndRejectsInvalidOrChangedRetries() async throws {
+        var validated: [(String, String?, AgentModelSelection)] = []
+        let x = try await Fixture(validateLaunchModel: { pluginID, providerID, selection in
+            validated.append((pluginID, providerID, selection))
+            guard selection.model == "gpt-5.4" else {
+                throw AgentWorkflowError("Model '\(selection.model)' is unavailable for \(pluginID).")
+            }
+            return AgentModelSelection(model: selection.model, effort: selection.effort ?? "medium")
+        })
+        let parent = try await start(x)
+
+        // Invalid model fails closed before spawning any pane.
+        var bad = request(x, parent, title: "Bad Model")
+        bad["model"] = .string("nonexistent-model")
+        let failed = await x.call("agents.delegate", bad)
+        #expect(!failed.ok && x.f.launches.count == 1)
+
+        // Effort without model is rejected before validation or launch.
+        var effortOnly = request(x, parent, title: "Effort Only")
+        effortOnly["effort"] = .string("high")
+        #expect(await !x.call("agents.delegate", effortOnly).ok && x.f.launches.count == 1)
+
+        // Valid model + effort is validated, normalized, and plumbed into OrbiterCreation.
+        var good = request(x, parent, title: "Deep Task")
+        good["model"] = .string("gpt-5.4")
+        good["effort"] = .string("high")
+        let child = try await delegate(x, good)
+        #expect(validated.last?.0 == "codex" && validated.last?.2 == .init(model: "gpt-5.4", effort: "high"))
+        #expect(x.f.launchedModels.values.contains(.init(model: "gpt-5.4", effort: "high")))
+
+        // Idempotent retry with identical model + effort returns the same message.
+        #expect(try await delegate(x, good).id == child.id)
+
+        // Retrying the same requestID with a different effort fails fingerprint check.
+        var mutatedEffort = good
+        mutatedEffort["effort"] = .string("low")
+        #expect(await !x.call("agents.delegate", mutatedEffort).ok)
+
+        // Existing agent target rejects launch-time model override.
+        var existing = try await projectRequest(x, parent)
+        existing["model"] = .string("gpt-5.4")
+        #expect(await !x.call("agents.delegate", existing).ok)
+
+        try await finish(x, parent)
+        try await x.f.cleanup()
+    }
 }

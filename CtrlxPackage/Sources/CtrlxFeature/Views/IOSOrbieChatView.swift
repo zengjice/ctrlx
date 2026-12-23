@@ -65,6 +65,10 @@
             endpoint.isReady && endpoint.isSupported && !working && snapshot?.isBusy != true
         }
 
+        private var activeConversationEntry: OrbieChatConversation? {
+            snapshot?.conversations.first(where: { $0.id == conversation })
+        }
+
         var body: some View {
             NavigationStack {
                 OrbieChatShell(
@@ -105,12 +109,16 @@
                         }
                     },
                     onRoleAction: handleRoleAction,
+                    onOpenWorkflow: { hostID, runID in
+                        openWorkflows([.host(host.id), .run(route: host.id, hostID: hostID, id: runID)])
+                        dismiss()
+                    },
                     statusCard: { state in statusBar(state) },
                     emptyState: { state in
                         ContentUnavailableView(
                             state.hasCreation || state.botRevision != nil ? "Start a conversation" : "Set up Orbie",
-                            systemImage: Symbols.sparkles.rawValue,
-                            description: Text(state.availability ?? "Send a message to your Agent on this Host.")
+                            symbol: .sparkles,
+                            description: state.availability ?? "Send a message to your Agent on this Host."
                         )
                     }
                 )
@@ -126,9 +134,10 @@
                         Menu {
                             ForEach(snapshot?.conversations ?? [.init(id: OrbieChatWire.mainConversation, title: "Orbie")]) { item in
                                 Button { select(item.id) } label: {
-                                    Text(item.title)
-                                    if item.isDisabled {
-                                        Text("Disabled")
+                                    if item.id == conversation {
+                                        Label(item.isDisabled ? "\(item.title) (Disabled)" : item.title, symbol: .checkmark)
+                                    } else {
+                                        Text(item.isDisabled ? "\(item.title) (Disabled)" : item.title)
                                     }
                                 }
                             }
@@ -136,7 +145,13 @@
                             botActions
                         } label: {
                             HStack(spacing: 4) {
-                                OrbieChatIdentity(title: snapshot?.title ?? "Orbie", subtitle: host.displayName, isOrbiter: conversation != OrbieChatWire.mainConversation)
+                                OrbieChatIdentity(
+                                    title: snapshot?.title ?? "Orbie",
+                                    subtitle: host.displayName,
+                                    isOrbiter: conversation != OrbieChatWire.mainConversation,
+                                    icon: activeConversationEntry?.icon,
+                                    compact: true
+                                )
                                 Symbols.chevronDown.image.font(.caption2).foregroundStyle(.secondary)
                             }
                         }
@@ -193,7 +208,14 @@
                 }
                 .sheet(item: $botRoute, onDismiss: { refreshRevision += 1 }) { route in
                     if let snapshot {
-                        OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint, drafts: drafts, draftHost: host.id) { id in
+                        OrbiterBotManager(
+                            route: route,
+                            hostID: snapshot.hostID,
+                            endpoint: endpoint,
+                            drafts: drafts,
+                            draftHost: host.id,
+                            currentConversationID: conversation
+                        ) { id in
                             select(id)
                             refreshRevision += 1
                         }
@@ -213,16 +235,37 @@
         }
 
         private func needsStatus(_ state: OrbieChatSnapshot?) -> Bool {
-            (endpoint.isConnected && !endpoint.isSupported) || error != nil || state?.issue != nil
+            let isOrbieDisabled = conversation == OrbieChatWire.mainConversation && state?.enabled == false
+            let isDisabledOrbiter = state?.botRevision != nil && activeConversationEntry?.isDisabled == true
+            return (endpoint.isConnected && !endpoint.isSupported) || error != nil || state?.issue != nil
+                || isOrbieDisabled || isDisabledOrbiter
                 || state?.canRestore == true || (state?.hasCreation == false && state?.botRevision == nil)
         }
 
         @ViewBuilder
         private func statusBar(_ state: OrbieChatSnapshot?) -> some View {
             if needsStatus(state) {
+                let isOrbieDisabled = conversation == OrbieChatWire.mainConversation && state?.enabled == false
+                let isDisabledOrbiter = state?.botRevision != nil && activeConversationEntry?.isDisabled == true
                 VStack(alignment: .leading, spacing: 6) {
                     if endpoint.isConnected, !endpoint.isSupported {
                         Label("Update the Host Mac to use Orbie on iPhone.", symbol: .exclamationmarkTriangle).foregroundStyle(.secondary)
+                    } else if isDisabledOrbiter {
+                        HStack {
+                            Label("This Orbiter is disabled", symbol: .sparkles).lineLimit(2)
+                            Spacer()
+                            Button("Orbiter Settings…") { botRoute = .init(.settings(conversation)) }.disabled(!canOperate)
+                        }
+                        Text("Enable this Orbiter in Settings to send messages or resume its schedule.")
+                            .foregroundStyle(.secondary).lineLimit(3)
+                    } else if isOrbieDisabled {
+                        HStack {
+                            Label("Orbie is disabled on \(host.displayName)", symbol: .sparkles).lineLimit(2)
+                            Spacer()
+                            Button("Enable Orbie") { run(.setEnabled(true)) }.disabled(!canOperate)
+                        }
+                        Text("Orbie’s tab, messages and draft are kept.")
+                            .foregroundStyle(.secondary).lineLimit(3)
                     } else if let state, state.canRestore || !state.hasCreation {
                         HStack {
                             Label(state.status, symbol: .sparkles).lineLimit(2)
@@ -255,6 +298,9 @@
             Menu {
                 Button { refreshRevision += 1 } label: { Label("Refresh", symbol: .arrowClockwise) }
                 Button { openAgent() } label: { Label("Open Agent Tab", symbol: .terminal) }.disabled(snapshot?.instance == nil || working)
+                if snapshot?.botRevision != nil {
+                    Button { botRoute = .init(.settings(conversation)) } label: { Label("Orbiter Settings…", symbol: .gearshape) }.disabled(!canOperate)
+                }
                 botActions
                 if conversation == OrbieChatWire.mainConversation, let snapshot {
                     Toggle("Enabled on Host", isOn: Binding(get: { snapshot.enabled }, set: { run(.setEnabled($0)) })).disabled(!canOperate)
@@ -351,7 +397,7 @@
                 initialDirectory: captured.directory,
                 agents: engines,
                 directorySource: .remote(hostID: host.id, connection: connection, supportsBrowsing: false),
-                unavailableReason: nil,
+                unavailableReason: engines.isEmpty ? "No supported engines are available on \(host.displayName). Check Settings → Agents." : nil,
                 allowsDirectorySelection: false
             ) { request in
                 guard let plugin = request.pluginID else { throw AgentWorkflowError("Choose an engine for Orbie.") }
@@ -371,7 +417,7 @@
             if snapshot?.botVersion == 1 {
                 Button("Create Orbiter…") { botRoute = .init(.create) }.disabled(!canOperate || snapshot?.enabled != true)
                 Button("Manage Orbiters…") { botRoute = .init(.directory) }.disabled(!canOperate)
-            } else {
+            } else if snapshot != nil {
                 Text("Update the Host Mac to manage Orbiters.")
             }
         }

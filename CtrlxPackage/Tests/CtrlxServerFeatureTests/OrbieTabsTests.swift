@@ -200,8 +200,9 @@ struct OrbieTabsTests {
         #expect(role.contains("built-in Vocabulary") && role.contains("Workflow for independent review"))
         #expect(role.contains("orbie agents delegate") && role.contains("Only a human may approve"))
         #expect(role.contains("Verify receipts") && !role.contains("Delegate only on explicit request"))
+        #expect(OrbieStore.previousInstructions.contains { String(decoding: $0, as: UTF8.self).contains("Orbiter when no worker fits.") })
         let previous = try #require(OrbieStore.previousInstructions.last)
-        #expect(String(decoding: previous, as: UTF8.self).contains("Orbiter when no worker fits."))
+        #expect(String(decoding: previous, as: UTF8.self).contains("Never create or enable a Bot."))
         #expect(role.contains("new ordinary Agent") && role.contains("Never create or enable a Bot"))
         #expect(role.contains(OrbiterSuggestion.format))
         try previous.write(to: agent)
@@ -232,5 +233,77 @@ struct OrbieTabsTests {
         #expect(try Data(contentsOf: original) == Data(compact.utf8))
         #expect(x.f.launches.count == 1 && x.f.writes.isEmpty)
         try await x.f.cleanup()
+    }
+
+    @Test
+    func cachedTabModelRequiresExactPluginRuntimeAndConversationMatchInDiscoverAndTabsList() async throws {
+        let x = try await OrbieManagementTests.Fixture()
+        let f = x.f
+        let identity = try f.create(UUID(), pluginID: "codex", title: "worker", directory: f.root.path)
+        let live = try await f.catalog.snapshot(refresh: true)
+        let worker = try #require(live.first { $0.workspacePane == identity })
+        let panes = Dictionary(uniqueKeysWithValues: live.map { tab in
+            (tab.paneID, PaneState(
+                paneId: tab.paneID,
+                sessionName: "Work",
+                windowName: "worker",
+                workspaceIdentity: tab.workspacePane
+            ))
+        })
+        let cached = [
+            worker.paneID: OrbieCachedTabModel(
+                pluginID: worker.pluginID,
+                runtimeID: worker.processRuntimeID,
+                conversationID: worker.conversationID,
+                selection: .init(model: "gpt-5.4", effort: "high")
+            ),
+        ]
+        let query = OrbieQueryService(
+            orbie: .init(paths: f.paths, hostID: f.hostID),
+            orbiters: .init(paths: f.paths, hostID: f.hostID),
+            interaction: f.interaction,
+            workflows: { nil },
+            inspect: { $0 },
+            tabPanes: { panes },
+            tabModels: { cached }
+        )
+
+        func readModels() async throws -> (discover: JSONValue?, tabs: JSONValue?) {
+            let discovered = await query.handle(.init(id: "d", method: "orbie.agents.discover", params: ["query": .string("worker")]), peer: x.peer)
+            let listed = await query.handle(.init(id: "t", method: "orbie.tabs.list", params: ["room": .string("Work")]), peer: x.peer)
+            guard
+                case let .array(agents)? = discovered.result?["agents"], case let .object(agent)? = agents.first,
+                case let .array(tabs)? = listed.result?["tabs"], case let .object(tab)? = tabs.first else {
+                throw AgentWorkflowError("Missing discover or tab entry")
+            }
+            return (agent["modelSelection"], tab["modelSelection"])
+        }
+
+        // Exact plugin + runtime + conversation match surfaces cached modelSelection in both endpoints.
+        let initial = try await readModels()
+        #expect(initial.discover == .object(["model": .string("gpt-5.4"), "effort": .string("high")]))
+        #expect(initial.tabs == .object(["model": .string("gpt-5.4"), "effort": .string("high")]))
+
+        // Switching native conversation in the same pane/process must omit the stale modelSelection.
+        let index = try #require(f.observations.firstIndex { $0.workspacePane == identity })
+        let originalConversation = f.observations[index].conversationID
+        f.observations[index].conversationID = UUID().uuidString
+        let afterConversationSwitch = try await readModels()
+        #expect(afterConversationSwitch.discover == nil && afterConversationSwitch.tabs == nil)
+
+        // Restarting the process in the same pane (runtimeID change) must also omit stale modelSelection.
+        f.observations[index].conversationID = originalConversation
+        let originalRuntime = f.observations[index].processRuntimeID
+        f.observations[index].processRuntimeID = "501:999:200:0"
+        let afterRestart = try await readModels()
+        #expect(afterRestart.discover == nil && afterRestart.tabs == nil)
+
+        // Changing the plugin in the same pane must also omit stale modelSelection.
+        f.observations[index].processRuntimeID = originalRuntime
+        f.observations[index].pluginID = "claude-code"
+        let afterPluginChange = try await readModels()
+        #expect(afterPluginChange.discover == nil && afterPluginChange.tabs == nil)
+
+        try await f.cleanup()
     }
 }

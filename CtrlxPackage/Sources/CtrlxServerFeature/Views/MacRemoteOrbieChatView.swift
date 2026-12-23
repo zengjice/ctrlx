@@ -1,3 +1,4 @@
+import AppKit
 import CtrlxCommon
 import CtrlxNetworking
 import SwiftUI
@@ -5,6 +6,7 @@ import SwiftUI
 @MainActor
 public struct MacRemoteOrbieChatView: View {
     @Environment(AppCoordinator.self) private var coordinator
+    @State private var isWindowVisible = true
 
     public init() { }
 
@@ -14,12 +16,101 @@ public struct MacRemoteOrbieChatView: View {
                 let target = coordinator.remoteOrbieChat,
                 let host = coordinator.settings.pairedHosts.first(where: { $0.id == target.pairID }),
                 let manager = coordinator.viewerConnectionManager {
-                RemoteOrbieConversation(host: host, target: target, manager: manager, endpoint: .remote(host, manager: manager)).id(target.id)
+                RemoteOrbieConversation(
+                    host: host,
+                    target: target,
+                    manager: manager,
+                    endpoint: .remote(host, manager: manager),
+                    externalIsVisible: isWindowVisible
+                )
+                .id(target.id)
             } else {
-                Text("This notification’s Host is no longer paired.").foregroundStyle(.secondary).padding()
+                ContentUnavailableView(
+                    "No Paired Host Selected",
+                    symbol: .sparkles,
+                    description: "Select a paired Host to open Remote Orbie."
+                )
             }
         }
         .frame(minWidth: 560, minHeight: 480)
+        .background(RemoteWindowVisibilityObserver(isVisible: $isWindowVisible))
+    }
+}
+
+private struct RemoteWindowVisibilityObserver: NSViewRepresentable {
+    @Binding var isVisible: Bool
+
+    func makeNSView(context: Context) -> Anchor {
+        Anchor(onChange: { visible in
+            if isVisible != visible {
+                isVisible = visible
+            }
+        })
+    }
+
+    func updateNSView(_ view: Anchor, context: Context) {
+        view.onChange = { visible in
+            if isVisible != visible {
+                isVisible = visible
+            }
+        }
+    }
+
+    static func dismantleNSView(_ view: Anchor, coordinator: ()) {
+        NotificationCenter.default.removeObserver(view)
+    }
+
+    final class Anchor: NSView {
+        var onChange: @MainActor (Bool) -> Void
+
+        init(onChange: @escaping @MainActor (Bool) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) {
+            nil
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard let window else {
+                onChange(false)
+                return
+            }
+            updateVisibility(for: window)
+            let names: [Notification.Name] = [
+                NSWindow.didBecomeKeyNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.willCloseNotification,
+            ]
+            for name in names {
+                NotificationCenter.default.addObserver(self, selector: #selector(windowStateChanged), name: name, object: window)
+            }
+        }
+
+        @objc
+        private func windowStateChanged(_ notification: Notification) {
+            guard let window else {
+                onChange(false)
+                return
+            }
+            if notification.name == NSWindow.willCloseNotification {
+                onChange(false)
+            } else {
+                updateVisibility(for: window)
+            }
+        }
+
+        private func updateVisibility(for window: NSWindow) {
+            onChange(window.isVisible && !window.isMiniaturized)
+        }
     }
 }
 
@@ -30,6 +121,10 @@ struct RemoteOrbieConversation: View {
     let manager: ViewerConnectionManager
     let endpoint: OrbieChatEndpoint
     private let fileAccess: @MainActor (OrbieChatFileSource) throws -> FileAccess
+    private let hosts: [OrbieChatSidebar.HostItem]
+    private let selectHost: ((String) -> Void)?
+    private let externalIsVisible: Bool
+    private let onDismiss: (() -> Void)?
     @Environment(AppCoordinator.self) private var coordinator
     @Environment(\.openWindow) private var openWindow
     @State private var drafts = OrbieChatDrafts()
@@ -40,6 +135,9 @@ struct RemoteOrbieConversation: View {
     @State private var working = false
     @State private var issue: String?
     @State private var botRoute: OrbiterManagerRoute?
+    @State private var creation: NewAgentTabConfiguration?
+    @State private var confirmsReset = false
+    @State private var confirmsClear = false
     @State private var originalRequestID: UUID?
     @State private var operation: Task<Void, Never>?
     @State private var fileTask: Task<Void, Never>?
@@ -72,12 +170,20 @@ struct RemoteOrbieConversation: View {
         target: OrbieChatNavigation,
         manager: ViewerConnectionManager,
         endpoint: OrbieChatEndpoint,
-        fileAccess: (@MainActor (OrbieChatFileSource) throws -> FileAccess)? = nil
+        fileAccess: (@MainActor (OrbieChatFileSource) throws -> FileAccess)? = nil,
+        hosts: [OrbieChatSidebar.HostItem] = [],
+        selectHost: ((String) -> Void)? = nil,
+        externalIsVisible: Bool = true,
+        onDismiss: (() -> Void)? = nil
     ) {
         self.host = host
         self.target = target
         self.manager = manager
         self.endpoint = endpoint
+        self.hosts = hosts
+        self.selectHost = selectHost
+        self.externalIsVisible = externalIsVisible
+        self.onDismiss = onDismiss
         self.fileAccess = fileAccess ?? { file in
             guard let connection = manager.connection(for: host.id), connection.isHostConnected else { throw AgentWorkflowError("The source Agent is unavailable.") }
             let binding = connection.relayClient.workspaceInputState.binding(paneID: file.instance.paneID)
@@ -101,22 +207,14 @@ struct RemoteOrbieConversation: View {
         endpoint.isReady && endpoint.isSupported && !working && snapshot?.isBusy == false
     }
 
+    private var activeConversationEntry: OrbieChatConversation? {
+        snapshot?.conversations.first(where: { $0.id == conversation })
+    }
+
     private var conversations: [OrbieChatSidebar.Item] {
         (snapshot?.conversations ?? [.init(id: conversation, title: "Orbie")]).map {
-            .init(id: $0.id, title: $0.title, isDisabled: $0.isDisabled)
+            .init(id: $0.id, title: $0.title, icon: $0.icon, isDisabled: $0.isDisabled)
         }
-    }
-
-    private var olderCursor: UUID? {
-        if snapshot?.historySource == .native {
-            return snapshot?.chat?.olderPageBeforeID
-        }
-        return snapshot?.olderPageEndID
-    }
-
-    private var canPaginateSnapshot: Bool {
-        guard endpoint.isReady, let snapshot, snapshot.conversationID == conversation else { return false }
-        return pagination.canPaginate(snapshotSource: snapshot.historySource ?? .saved, conversationID: conversation)
     }
 
     private var showBots: ((OrbiterManagerRoute.Page) -> Void)? {
@@ -128,7 +226,16 @@ struct RemoteOrbieConversation: View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
                 if showsSidebar, geometry.size.width >= 840 {
-                    OrbieChatSidebar(items: conversations, selection: conversation, select: select, create: showBots.map { show in { show(.create) } }, manage: showBots.map { show in { show(.directory) } })
+                    OrbieChatSidebar(
+                        items: conversations,
+                        selection: conversation,
+                        select: select,
+                        hosts: hosts,
+                        selectedHostID: host.id,
+                        selectHost: selectHost,
+                        create: showBots != nil && snapshot?.enabled == true ? { botRoute = .init(.create) } : nil,
+                        manage: showBots.map { show in { show(.directory) } }
+                    )
                 }
                 content(sidebarAvailable: geometry.size.width >= 840)
             }
@@ -140,13 +247,28 @@ struct RemoteOrbieConversation: View {
         .environment(\.agentChatVoiceCorrection, coordinator.settings.voiceCorrection)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("remote-orbie-chat")
+        .onExitCommand { onDismiss?() }
         .onDisappear {
             operation?.cancel()
             fileTask?.cancel()
         }
+        .sheet(item: $creation) {
+            NewAgentTabPanel(
+                configuration: $0,
+                destinationDescription: "Choose the engine and Provider on \(host.displayName).",
+                title: "Create Orbie"
+            )
+        }
         .sheet(item: $botRoute, onDismiss: { refreshRevision += 1 }) { route in
             if let snapshot {
-                OrbiterBotManager(route: route, hostID: snapshot.hostID, endpoint: endpoint, drafts: drafts, draftHost: host.id) { id in
+                OrbiterBotManager(
+                    route: route,
+                    hostID: snapshot.hostID,
+                    endpoint: endpoint,
+                    drafts: drafts,
+                    draftHost: host.id,
+                    currentConversationID: conversation
+                ) { id in
                     select(id)
                     refreshRevision += 1
                 }
@@ -187,6 +309,16 @@ struct RemoteOrbieConversation: View {
                 }
             }.frame(minWidth: 420, minHeight: 260)
         }
+        .confirmationDialog("Set up Orbie again?", isPresented: $confirmsReset) {
+            Button("Set Up Again", role: .destructive) { run(.reset) }
+        } message: {
+            Text("The existing Agent tab, messages and files will be kept on \(host.displayName).")
+        }
+        .confirmationDialog("Clear the unstarted request?", isPresented: $confirmsClear) {
+            Button("Keep Draft and Clear Request") { run(.clearUnstarted) }
+        } message: {
+            Text("Only a request that has not started can be cleared. Your draft is kept.")
+        }
     }
 
     private func content(sidebarAvailable: Bool) -> some View {
@@ -196,44 +328,62 @@ struct RemoteOrbieConversation: View {
                     Button { showsSidebar.toggle() } label: { Label("Toggle conversations", symbol: .sidebarLeft) }
                         .labelStyle(.iconOnly).buttonStyle(.borderless)
                 }
-                OrbieChatPicker(items: conversations, selection: conversation, title: snapshot?.title ?? "Orbie", subtitle: host.displayName, select: select, showBots: showBots)
-                    .frame(maxWidth: 320, alignment: .leading)
+                OrbieChatPicker(
+                    items: conversations,
+                    selection: conversation,
+                    title: snapshot?.title ?? "Orbie",
+                    subtitle: host.displayName,
+                    icon: activeConversationEntry?.icon,
+                    select: select,
+                    hosts: hosts,
+                    selectedHostID: host.id,
+                    selectHost: selectHost,
+                    showBots: showBots
+                )
+                .frame(maxWidth: 320, alignment: .leading)
                 Spacer()
-                Button {
-                    if let instance = snapshot?.instance {
-                        coordinator.revealAgentTab(instance.agentID, pairID: host.id)
-                    }
-                } label: { Label("Open Agent Tab", symbol: .terminal) }
+                if snapshot?.botRevision != nil {
+                    Button { botRoute = .init(.settings(conversation)) } label: { Label("Orbiter Settings…", symbol: .gearshape) }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
+                        .help("Orbiter Settings…")
+                        .disabled(!canOperate)
+                        .accessibilityIdentifier("remote-orbie-bot-settings")
+                }
+                Button { openAgentTab() } label: { Label("Open Agent Tab", symbol: .terminal) }
                     .labelStyle(.iconOnly).buttonStyle(.borderless).help("Open Agent Tab").disabled(snapshot?.instance == nil)
                 Menu {
+                    if snapshot?.botRevision != nil {
+                        Button("Orbiter Settings…") { botRoute = .init(.settings(conversation)) }.disabled(!canOperate)
+                        Divider()
+                    }
                     if snapshot?.botVersion == 1 {
                         Button("Create Orbiter…") { botRoute = .init(.create) }.disabled(!canOperate || snapshot?.enabled != true)
                         Button("Manage Orbiters…") { botRoute = .init(.directory) }.disabled(!canOperate)
-                    } else {
+                    } else if snapshot != nil {
                         Text("Update the Host Mac to manage Orbiters.")
                     }
+                    Divider()
                     Button("Original Replies") { originalRequestID = UUID() }
                     Button("Refresh") { refreshRevision += 1 }.disabled(!endpoint.isConnected || working)
-                    Button("Earlier Messages") {
-                        guard canPaginateSnapshot, let older = olderCursor else { return }
-                        pagination.loadEarlier(cursor: older)
-                    }.disabled(!canPaginateSnapshot || olderCursor == nil || working)
-                    if pagination.isViewingEarlier {
-                        Button("Latest Messages") {
-                            pagination.returnToLatest(scrollToBottom: true)
-                            refreshRevision += 1
+                    if conversation == OrbieChatWire.mainConversation, let snapshot {
+                        Divider()
+                        Toggle("Enabled on Host", isOn: Binding(get: { snapshot.enabled }, set: { run(.setEnabled($0)) })).disabled(!canOperate)
+                        if snapshot.hasCreation {
+                            Button("Set Up Again…") { confirmsReset = true }.disabled(!canOperate)
                         }
-                        Button("Newer Messages") {
-                            guard canPaginateSnapshot else { return }
-                            pagination.loadNewer(
-                                savedNewerCursor: snapshot?.newerPageStartID,
-                                isLegacyV1: snapshot?.sharedChatVersion != AgentChatWire.version,
-                                scrollToBottomOnLatest: true
-                            )
-                        }.disabled(!canPaginateSnapshot || !(pagination.canGoNewer || snapshot?.newerPageStartID != nil) || working)
+                        if snapshot.hasUnstartedRequest {
+                            Button("Clear Unstarted Request…") { confirmsClear = true }.disabled(!canOperate)
+                        }
+                    }
+                    if let onDismiss {
+                        Divider()
+                        Button("Close", action: onDismiss).keyboardShortcut(.cancelAction)
                     }
                 } label: { Label("Conversation options", symbol: .ellipsis) }
                     .labelStyle(.iconOnly).menuStyle(.borderlessButton).fixedSize()
+                    .macKeyboardShortcut(.orbieActions, settings: coordinator.settings.keyboardShortcuts)
+                    .help(coordinator.settings.keyboardShortcuts.help("Conversation options", for: .orbieActions))
+                    .accessibilityIdentifier("remote-orbie-actions")
             }.padding(.horizontal, 20).padding(.vertical, 12)
             OrbieChatShell(
                 endpoint: endpoint,
@@ -243,13 +393,15 @@ struct RemoteOrbieConversation: View {
                 drafts: drafts,
                 modelSwitchHostID: host.id,
                 pagination: $pagination,
-                isVisible: true,
+                isVisible: externalIsVisible,
                 isActive: true,
                 autoFocus: true,
+                focusEnabled: botRoute == nil && creation == nil && artifact == nil && files == nil && attachmentList == nil,
                 draftAccessibilityID: "remote-orbie-draft",
                 sendAccessibilityID: "remote-orbie-send",
                 originalRequestID: originalRequestID,
                 refreshRevision: refreshRevision,
+                hasEmptyState: true,
                 paneForInstance: { instance in
                     instance.flatMap { coordinator.remoteRoomStore?.paneState(for: $0.paneID, hostId: host.id) }
                 },
@@ -257,11 +409,7 @@ struct RemoteOrbieConversation: View {
                     guard let connection = manager.connection(for: host.id) else { return }
                     coordinator.remoteRoomStore?.acknowledgeChatReply(completion, connection: connection)
                 },
-                openTerminal: {
-                    if let instance = snapshot?.instance {
-                        coordinator.revealAgentTab(instance.agentID, pairID: host.id)
-                    }
-                },
+                openTerminal: { openAgentTab() },
                 openFileReference: { id, path, _, negotiation in
                     openFile(id, path: path, negotiated: negotiation.isNegotiated)
                 },
@@ -277,19 +425,116 @@ struct RemoteOrbieConversation: View {
                     }
                 },
                 onRoleAction: handleRoleAction,
-                statusCard: { state in
-                    VStack(alignment: .leading, spacing: 6) {
-                        if state?.canRestore == true {
-                            Button("Restore") { run(.restore(conversationID: conversation)) }.disabled(!canOperate).padding(6)
-                        }
-                        if let issue = issue ?? state?.issue {
-                            Text(issue).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.bottom, 6)
-                        }
-                    }
+                onOpenWorkflow: { hostID, runID in
+                    onDismiss?()
+                    coordinator.workflowNavigation.path = [.host(host.id), .run(route: host.id, hostID: hostID, id: runID)]
+                    openWindow(id: "workflows")
+                },
+                onDismiss: { onDismiss?() },
+                statusCard: { state in remoteStatusCard(state) },
+                emptyState: { state in
+                    ContentUnavailableView(
+                        state.hasCreation || state.botRevision != nil ? "Start a conversation" : "Set up Orbie",
+                        symbol: .sparkles,
+                        description: state.availability ?? "Send a message to your Agent on \(host.displayName)."
+                    )
                 }
             )
             .id(conversation)
+        }
+    }
+
+    @ViewBuilder
+    private func remoteStatusCard(_ state: OrbieChatSnapshot?) -> some View {
+        let isDisabledOrbiter = state?.botRevision != nil && activeConversationEntry?.isDisabled == true
+        let isOrbieDisabled = conversation == OrbieChatWire.mainConversation && state?.enabled == false
+        let needsSetup = conversation == OrbieChatWire.mainConversation && state?.enabled == true && state?.hasCreation == false
+        let canRestore = state?.canRestore == true
+        let issueText = issue ?? state?.issue
+        let hasInlineForm = state?.chat?.form != nil || state?.chat?.questionForms?.isEmpty == false
+
+        if isDisabledOrbiter || isOrbieDisabled || needsSetup || canRestore || (issueText != nil && !hasInlineForm) {
+            VStack(alignment: .leading, spacing: 8) {
+                if isDisabledOrbiter {
+                    Label("This Orbiter is disabled", symbol: .sparkles)
+                        .font(.subheadline.weight(.medium))
+                    Text("Enable this Orbiter in Settings to send messages or resume its schedule.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Orbiter Settings…") { botRoute = .init(.settings(conversation)) }
+                        .disabled(!canOperate)
+                        .controlSize(.small)
+                } else if isOrbieDisabled {
+                    Label("Orbie is disabled on \(host.displayName)", symbol: .sparkles)
+                        .font(.subheadline.weight(.medium))
+                    Text("Orbie’s tab, messages and draft are kept.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Enable Orbie") { run(.setEnabled(true)) }
+                        .disabled(!canOperate)
+                        .controlSize(.small)
+                } else if needsSetup, let state {
+                    Label("Create Orbie on \(host.displayName)", symbol: .sparkles)
+                        .font(.subheadline.weight(.medium))
+                    Text("Choose the engine and Provider for Orbie.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Set Up Orbie…") { prepareCreation(state) }
+                        .disabled(!canOperate)
+                        .controlSize(.small)
+                } else if canRestore, let state {
+                    HStack(spacing: 8) {
+                        Label(state.status, symbol: .sparkles)
+                            .font(.subheadline.weight(.medium))
+                        Spacer(minLength: 0)
+                        Button(state.tabClosed ? "Restore" : "Resume") { run(.restore(conversationID: conversation)) }
+                            .disabled(!canOperate)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("Restore")
+                    }
+                    if let reason = state.availability {
+                        Text(reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
+                if let issueText {
+                    Text(issueText)
+                        .font(.caption)
+                        .foregroundStyle(issue != nil ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 20)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func openAgentTab() {
+        guard let instance = snapshot?.instance else { return }
+        onDismiss?()
+        coordinator.revealAgentTab(instance.agentID, pairID: host.id)
+    }
+
+    private func prepareCreation(_ captured: OrbieChatSnapshot) {
+        let engines = (coordinator.remoteRoomStore?.launchAgents(for: host.id) ?? []).filter { OrbieChatWire.engineIDs.contains($0.id) }
+        creation = NewAgentTabConfiguration(
+            id: .init(hostID: host.id, sessionName: "Orbie"),
+            initialDirectory: captured.directory,
+            agents: engines,
+            directorySource: .remote(hostID: host.id, connection: manager.connection(for: host.id), supportsBrowsing: false),
+            unavailableReason: engines.isEmpty ? "No supported engines are available on \(host.displayName). Check Settings → Agents." : nil,
+            allowsDirectorySelection: false
+        ) { request in
+            guard let plugin = request.pluginID else { throw AgentWorkflowError("Choose an engine for Orbie.") }
+            if conversation == OrbieChatWire.mainConversation {
+                pagination.invalidateRequests()
+            }
+            _ = try await endpoint.request(.create(pluginID: plugin, providerID: request.providerID), hostID: captured.hostID)
+            creation = nil
+            if conversation == OrbieChatWire.mainConversation {
+                pagination.returnToLatest()
+                refreshRevision += 1
+            }
         }
     }
 
@@ -364,13 +609,16 @@ struct RemoteOrbieConversation: View {
             }
         default:
             if let target = OrbieChatEndpoint.delegatedAgent(action, hostID: captured.hostID) {
+                onDismiss?()
                 coordinator.revealAgentTab(target, pairID: host.id)
             } else if action.hasPrefix("orbiter:") {
                 select(String(action.dropFirst("orbiter:".count)))
             } else if action.hasPrefix("workflow-run:"), let runID = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
+                onDismiss?()
                 coordinator.workflowNavigation.path = [.host(host.id), .run(route: host.id, hostID: captured.hostID, id: runID)]
                 openWindow(id: "workflows")
             } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
+                onDismiss?()
                 coordinator.workflowNavigation.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: workflowID)]
                 openWindow(id: "workflows")
             }

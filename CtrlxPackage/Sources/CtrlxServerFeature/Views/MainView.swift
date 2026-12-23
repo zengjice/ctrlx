@@ -1743,6 +1743,9 @@ public struct MainView: View {
                 title: "Local",
                 symbol: .house,
                 newRoomButtonIdentifier: "new-session-local",
+                orbieButtonIdentifier: "host-orbie-local",
+                orbieButtonHelp: "Open Orbie on this Mac",
+                onOpenOrbie: { coordinator.presentOrbiePanel(openWindow: openWindow, hostID: OrbiePanelController.localHostID, source: terminalSplitTarget) },
                 hasManualRoomOrder: !settings.localSessionOrder.isEmpty,
                 onRestoreAutomaticOrder: { settings.setLocalSessionOrder([]) },
                 isExpanded: isExpanded,
@@ -1753,6 +1756,12 @@ public struct MainView: View {
                 localNewRoomPopover
             }
             .contextMenu {
+                Button {
+                    coordinator.presentOrbiePanel(openWindow: openWindow, hostID: OrbiePanelController.localHostID, source: terminalSplitTarget)
+                } label: {
+                    Label("Open Orbie on this Mac", symbol: .sparkles)
+                }
+                Divider()
                 Button("Restore Automatic Order") { settings.setLocalSessionOrder([]) }
                     .disabled(settings.localSessionOrder.isEmpty)
             }
@@ -1844,6 +1853,13 @@ public struct MainView: View {
                     isExpanded: settings.isSidebarHostExpanded(host.id),
                     summary: layout.summary(for: .remote(hostID: host.id)),
                     onToggleExpanded: { settings.toggleSidebarHostExpanded(host.id) },
+                    onOpenOrbie: {
+                        coordinator.presentOrbiePanel(
+                            openWindow: openWindow,
+                            hostID: host.id,
+                            expectedHostUUID: roomStore.workspaceCatalogsByHost[host.id]?.scope.hostID
+                        )
+                    },
                     onHeaderFrameChange: { frame in
                         if let frame {
                             remoteHostHeaderFrames[host.id] = frame
@@ -3232,8 +3248,22 @@ public struct MainView: View {
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         if detachedWorkspace == nil {
             ToolbarItem(id: "ctrlx.toolbar.orbie", placement: .automatic) {
-                Button { coordinator.presentOrbiePanel(openWindow: openWindow, source: terminalSplitTarget) } label: { Label("Orbie", symbol: .sparkles) }
-                    .help("Open Orbie on this Mac")
+                Button {
+                    if let remote = selectedRemoteRoom {
+                        coordinator.presentOrbiePanel(
+                            openWindow: openWindow,
+                            hostID: remote.hostId,
+                            expectedHostUUID: coordinator.remoteRoomStore?.workspaceCatalogsByHost[remote.hostId]?.scope.hostID
+                        )
+                    } else {
+                        coordinator.presentOrbiePanel(
+                            openWindow: openWindow,
+                            hostID: OrbiePanelController.localHostID,
+                            source: terminalSplitTarget
+                        )
+                    }
+                } label: { Label("Orbie", symbol: .sparkles) }
+                    .help(selectedRemoteRoom.map { "Open Orbie on \($0.hostName)" } ?? "Open Orbie on this Mac")
                     .accessibilityIdentifier("orbie-open")
             }
             ToolbarItem(id: "ctrlx.toolbar.workflows", placement: .automatic) {
