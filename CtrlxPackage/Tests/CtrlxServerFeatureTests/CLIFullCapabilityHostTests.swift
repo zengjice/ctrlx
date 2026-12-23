@@ -4537,7 +4537,7 @@ struct CLIFullCapabilityHostTests {
                     var received = try JSONDecoder().decode(ManageAgentWorkflows.self, from: encoded)
                     if
                         simulateBaselineV13Decoder,
-                        case let .start(defID, rev, reqID, exp, input, bindings, _, _) = received.operation {
+                        case let .start(defID, rev, reqID, exp, input, bindings, _, _, _) = received.operation {
                         // Baseline v13 decoder has no `notifyOnAgentCompletion` or `additionalAttachmentIDs`.
                         received = ManageAgentWorkflows(
                             .start(

@@ -93,8 +93,13 @@ saved targets as candidates. Ask before substituting for a named Agent.
    launch first. Wait for each new Agent to be ready and verify its ID, project
    and engine. Do not send or delegate the task separately.
 5. Briefly explain each choice and the evidence. Use `workflows start --bindings`
-   with distinct fresh discover entries for all execution roles. Keep the saved
-   workflow intact. A changed target requires a new check before submission.
+   with distinct fresh discover entries for bound execution roles. For roles
+   that should be spawned lazily on demand with a specific engine, provider,
+   model/effort and room/directory (instead of pre-creating a live tab ahead of
+   time), either save `agentLaunchSpecs` on the definition or pass
+   `--launch-specs FILE` on `workflows start` (role keys must be disjoint from
+   `--bindings`). Keep the saved workflow intact. A changed target requires a
+   new check before submission.
 
 ## Targeted Fork
 

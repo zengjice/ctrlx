@@ -25,6 +25,7 @@ struct AgentWorkflowStartView: View {
     @State private var occupancyRefreshRequest = 0
     @State private var agentError: String?
     @State private var choosingRoleAgent: AgentWorkflowParticipant?
+    @State private var autoCreatingRole: AgentWorkflowParticipant?
     @State private var creatingRoleID: UUID?
     @State private var creation: AgentWorkflowAgentCreation?
     @State private var showingCreation = false
@@ -86,6 +87,10 @@ struct AgentWorkflowStartView: View {
                                 occupancy: occupancy,
                                 checkingOccupancy: refreshingOccupancy,
                                 chooseAgent: { choosingRoleAgent = $0 },
+                                configureAutoCreate: { role in
+                                    guard !busy, !importing, pendingStart == nil else { return }
+                                    autoCreatingRole = role
+                                },
                                 newAgent: createAgent == nil ? nil : { role in
                                     guard createdAgent == nil, !importing else { return }
                                     creatingRoleID = role.id
@@ -154,6 +159,10 @@ struct AgentWorkflowStartView: View {
                         ForEach(definition.agents) { role in
                             if let agent = definition.instance(for: role.id, in: instances) {
                                 LabeledContent(role.name, value: agent.workingDirectory).textSelection(.enabled)
+                            } else if let spec = definition.launchSpec(for: role.id) {
+                                let dir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let value = (dir?.isEmpty == false) ? "\(spec.summaryText) · \(dir!)" : spec.summaryText
+                                LabeledContent(role.name, value: "Auto-create · \(value)").textSelection(.enabled)
                             }
                         }
                         DisclosureGroup("Run options") {
@@ -239,6 +248,23 @@ struct AgentWorkflowStartView: View {
         .frame(minWidth: 480, idealWidth: 600, minHeight: 400, idealHeight: 560)
         #endif
         .interactiveDismissDisabled(busy || importing || !importedIDs.isEmpty || pendingStart != nil)
+        .sheet(item: $autoCreatingRole) { role in
+            if let definition {
+                AgentWorkflowAutoCreateRoleView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    role: role,
+                    initial: definition.launchSpec(for: role.id),
+                    allowsRemoval: false
+                ) { spec in
+                    if creatingRoleID == role.id {
+                        createdAgent = nil
+                        creatingRoleID = nil
+                    }
+                    self.definition?.setLaunchSpec(spec, for: role.id)
+                }
+            }
+        }
         .sheet(item: $choosingRoleAgent) { role in
             if let definition {
                 AgentWorkflowAgentPicker(
@@ -409,7 +435,8 @@ struct AgentWorkflowStartView: View {
             requestID: UUID(),
             authorizationExpiresAt: expiresAt,
             initialInput: input,
-            roleBindings: definition.agentTargets
+            roleBindings: definition.agentTargets,
+            roleLaunchSpecs: definition.agentLaunchSpecs
         )
         pendingStart = attempt
         startRejection = nil

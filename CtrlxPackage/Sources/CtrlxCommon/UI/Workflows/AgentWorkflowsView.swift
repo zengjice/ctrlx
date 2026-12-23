@@ -887,13 +887,23 @@ struct AgentWorkflowConfigurationView: View {
                 Section("Roles") {
                     ForEach(definition.agents) { participant in
                         let instance = definition.instance(for: participant.id, in: instances ?? [])
+                        let launchSpec = definition.launchSpec(for: participant.id)
                         VStack(alignment: .leading) {
                             Text(participant.name).font(.headline)
-                            Text(instance?.displayName ?? missingAgentLabel).font(.caption).foregroundStyle(.secondary)
                             if let instance {
+                                Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
                                 Text(instance.workingDirectory).font(.caption).foregroundStyle(.secondary)
+                            } else if let launchSpec {
+                                Text("Auto-create · \(launchSpec.summaryText)").font(.caption).foregroundStyle(.secondary)
+                                let dir = launchSpec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                Text((dir?.isEmpty == false) ? dir! : launchSpec.destination.title)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text(missingAgentLabel).font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("workflow-configuration-role-\(participant.id)")
                     }
                     if let agentError {
                         Text(agentError).font(.caption).foregroundStyle(.red)
@@ -1004,6 +1014,12 @@ struct AgentWorkflowConfigurationView: View {
                     Text(role.name).font(.caption).foregroundStyle(.secondary)
                 }
                 Text("\(instance.displayName) · \(instance.readiness.title)")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if let launchSpec = definition.launchSpec(for: node.agentInstanceID) {
+                if let role = definition.agents.first(where: { $0.id == node.agentInstanceID }) {
+                    Text(role.name).font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Auto-create · \(launchSpec.summaryText)")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text(missingAgentLabel).font(.caption).foregroundStyle(.secondary)

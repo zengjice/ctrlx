@@ -119,6 +119,24 @@ struct OrbieCommandTests {
         #expect(throws: ValidationError.self) { try command.parameters() }
         let invalid = try OrbieWorkflowsStartCommand.parse(args + ["--task", "inline", "--task-file", task.path])
         #expect(throws: ValidationError.self) { try invalid.parameters() }
+
+        let otherRole = UUID()
+        let launchFile = directory.appendingPathComponent("launch.json")
+        try JSONEncoder().encode([
+            otherRole.uuidString: ["pluginID": "codex", "destination": "followBoundRole"],
+        ]).write(to: launchFile)
+        try JSONEncoder().encode([role.uuidString: ["hostID": host.uuidString, "windowID": window.uuidString, "paneID": pane.uuidString]]).write(to: binding)
+        let combined = try OrbieWorkflowsStartCommand.parse(args + ["--bindings", binding.path, "--launch-specs", launchFile.path])
+        let combinedParams = try combined.parameters()
+        #expect(combinedParams["roleLaunchSpecs"] == .object([
+            otherRole.uuidString: .object(["pluginID": .string("codex"), "destination": .string("followBoundRole")]),
+        ]))
+
+        // Overlapping role UUID between --bindings and --launch-specs is rejected client-side.
+        try JSONEncoder().encode([
+            role.uuidString: ["pluginID": "codex", "destination": "followBoundRole"],
+        ]).write(to: launchFile)
+        #expect(throws: ValidationError.self) { try combined.parameters() }
     }
 
     @Test

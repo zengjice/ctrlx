@@ -57,12 +57,16 @@ enum WorkspaceTerminalInputGuard {
         return arguments(target: target, condition: condition, commands: commands)
     }
 
-    static func arguments(created: TmuxCreatedPane, commands: [[String]]) throws -> [String] {
+    static func arguments(created: TmuxCreatedPane, extraCondition: String? = nil, commands: [[String]]) throws -> [String] {
         let serverParts = created.serverID.split(separator: ":", omittingEmptySubsequences: false)
         guard serverParts.count == 2, serverParts.allSatisfy({ UInt64($0) != nil }) else {
             throw TmuxError.commandFailed(message: "Invalid created terminal identity.")
         }
-        return arguments(target: created.paneID, condition: "#{==:#{pid}:#{start_time},\(created.serverID)}", commands: commands)
+        var condition = "#{==:#{pid}:#{start_time},\(created.serverID)}"
+        if let extraCondition {
+            condition = "#{&&:\(condition),\(extraCondition)}"
+        }
+        return arguments(target: created.paneID, condition: condition, commands: commands)
     }
 
     static func arguments(target: String, condition: String, commands: [[String]]) -> [String] {
@@ -78,8 +82,18 @@ enum WorkspaceTerminalInputGuard {
 }
 
 extension TmuxService {
-    func runCreatedPaneCommand(_ commands: [[String]], created: TmuxCreatedPane) async throws {
-        let result = try await runTmuxCommand(WorkspaceTerminalInputGuard.arguments(created: created, commands: commands))
+    func runCreatedPaneCommand(
+        _ commands: [[String]],
+        created: TmuxCreatedPane,
+        extraCondition: String? = nil,
+        allowCancelled: Bool = false,
+        onBeforeSpawn: (@Sendable () -> Void)? = nil
+    ) async throws {
+        let result = try await runTmuxCommand(
+            WorkspaceTerminalInputGuard.arguments(created: created, extraCondition: extraCondition, commands: commands),
+            allowCancelled: allowCancelled,
+            onBeforeSpawn: onBeforeSpawn
+        )
         guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
         try WorkspaceTerminalInputGuard.validate(output: result.stdoutString)
     }

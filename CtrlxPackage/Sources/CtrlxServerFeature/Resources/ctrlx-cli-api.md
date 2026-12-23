@@ -1205,13 +1205,28 @@ cannot approve it. Query the original run after a lost reply. A failed protected
 action requires checking the actual outcome before planning a new run.
 
 Verified Orbie may extend `orbie workflows start` with `--task TEXT` or
-`--task-file FILE`, and `--bindings FILE`. Initial task text is bounded to 128 KiB;
-bindings JSON to 64 KiB. These add `initialInput` and `roleBindings` to
+`--task-file FILE`, `--bindings FILE`, and `--launch-specs FILE`. Initial task
+text is bounded to 128 KiB; bindings and launch-spec JSON to 64 KiB each. These
+add `initialInput`, `roleBindings`, and `roleLaunchSpecs` to
 `orbie.workflows.start`; all existing revision, request-ID, expiry and peer checks
 remain. Overrides affect the run snapshot only. A changed override with a reused
-request ID is rejected. Initial text overrides have no attachments; otherwise
+request ID is rejected. A role cannot appear in both `roleBindings` and
+`roleLaunchSpecs`. Initial text overrides have no attachments; otherwise
 the saved initial input is retained. Stored attachment IDs remain managed by
 existing Workflow validation.
+
+Roles may alternatively be preconfigured for on-demand runtime creation via
+`agentLaunchSpecs` on `AgentWorkflowDefinition` (saved via `workflow save` /
+`orbie workflows save`) or per-run `--launch-specs` overrides on `workflow start`
+/ `orbie workflows start`. Each `AgentWorkflowAgentLaunchSpec` specifies
+`pluginID`, optional `providerID`, optional `modelSelection` (`model` and
+`effort`), `destination` (`followBoundRole`, `existingRoom`, or `newRoom`), and
+optional `session`, `workingDirectory`, and `roomName`. Start performs static
+preflight validation (plugin/CLI readiness, model/effort, destination
+resolvability, and attachment capabilities); actual Agent tabs are created
+lazily on first step reach with durable creation IDs and remain open after the
+run ends. Step prompts also include the bound Agent's working directory right
+above the invocation footer so Agents stay anchored to their workspace.
 
 For a verified local source, including one still working, use
 `ctrlx orbie agents fork ID --conversation-id NATIVE --runtime-id RUNTIME --directory /project --title Fix --request-id UUID`.
@@ -1350,7 +1365,7 @@ than client-supplied flags or environment variables:
 
 ### Operator Workflows, Orbiters, Files, Resources & Host Operations
 
-- **Operator Workflows (`workflow.*`)**: `workflow templates|template`, `workflow list [--query Q] [--tag TAG] [--limit N] [--offset N]`, `workflow show`, `workflow runs [workflow_id] [--limit N]`, `workflow run`, `workflow invocations`, `workflow text`, `workflow approvals [run_id]` (with target Agent, action node, verification status, and proposal excerpt), `workflow background-result`, `workflow validate|save|delete`, `workflow start ... [--attachment UUID...] [--notify]`, `workflow pause|resume|renew|remind|end|delete-run|accept-background`, `workflow approve|reject <run_id> --approval-id <uuid> [--revision N] [--note TEXT]`, `workflow attachment upload|discard`.
+- **Operator Workflows (`workflow.*`)**: `workflow templates|template`, `workflow launch-catalog [--plugin-id ID] [--provider-id ID] [--refresh]`, `workflow list [--query Q] [--tag TAG] [--limit N] [--offset N]`, `workflow show`, `workflow runs [workflow_id] [--limit N]`, `workflow run`, `workflow invocations`, `workflow text`, `workflow approvals [run_id]` (with target Agent, action node, verification status, and proposal excerpt), `workflow background-result`, `workflow validate|save|delete`, `workflow start ... [--bindings FILE] [--launch-specs FILE] [--attachment UUID...] [--notify]`, `workflow pause|resume|renew|remind|end|delete-run|accept-background`, `workflow approve|reject <run_id> --approval-id <uuid> [--revision N] [--note TEXT]`, `workflow attachment upload|discard`.
 - **Operator Orbiters (`orbiter.*`)**: `orbiter list|directory [--offset N]`, `orbiter show <id>` (prints reusable `bot/<uuid>` + `revision`), `orbiter settings [<id>]`, `orbiter history <id> [--limit N] [--ending-at UUID]`, `orbiter draft <id> [--message-id UUID]`, `orbiter prepare <id> --revision N`, `orbiter save --file <json>`, `orbiter enable|disable|delete <id> --revision N`, `orbiter run-now <id> --revision N [--message-id UUID]`, `orbiter clear-baseline <id> --revision N --expected-baseline UUID`, `orbiter send <id> (--text STR | <text>) [--message-id UUID]`, `orbiter restore|open <id>`, `orbiter dismiss-suggestion <id> --message-id UUID`, and `orbiter main status|enable|disable|create|reset|clear-unstarted`.
 - **Host Files & Resource Tabs (`files.*`, `resources.*`)**: `files tabs|open [path]|close|list|info|repo-info <rel-path> [--project-dir DIR | --pane %id]|read|download|save-markdown|upload <file> --to <dir-or-path> [--idle-timeout S]|search (<query> --path <dir> | <dir> <query>)`; `resources list|agents --room UUID|open <files|browser|simulator> --room UUID [--location LOC]|send-path --room UUID --tab UUID --path PATH --agent ID|authorize|revoke|return-control --room UUID --kind KIND --tab UUID [--agent ID]|close-room --room UUID`.
 - **Room / Window / Pane / Input / Notes Extensions**: `set-pinned on|off`, `rename-room`, `set-env`, `tab-layout [move|move-to-end|group|ungroup|move-group|--file JSON]`, `workbench [set-split --room NAME --left ID --right ID [--ratio 0.5] | clear --room NAME]`, `new-room --plugin/--provider/--worktree/--expected-head/--allow-uncommitted/--emoji/--pinned/--require-agent`, `new-window --plugin/--provider/--resource-session`, `move-tab`, `reorder-windows`, `split-pane --size-fraction`, `set-layout`, `resize-pane`, `pane-processes [--pane %id | --window ID]`, `start-project --room/--provider/--worktree/--expected-head/--allow-uncommitted/--name`, `paste [--text STR | <text> | --file PATH | --stdin]`, `send-raw --hex`, `drop-files`, `notes patch <id> --revision UUID --file <patch_json>`, `notes thumbnail <id> [--index N | --image-id <64-hex>] [--output FILE]`.

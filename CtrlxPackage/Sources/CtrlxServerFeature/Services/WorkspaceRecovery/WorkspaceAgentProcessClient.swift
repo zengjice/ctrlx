@@ -13,12 +13,19 @@ struct WorkspaceAgentProcessClient: Sendable {
     var modelContext: @Sendable (_ processID: String, _ runtimeID: String, _ directory: String, _ discoveryCommand: String?) async throws -> AgentModelContext = { _, _, _, _ in
         throw AgentModelError("The Agent's model discovery environment is unavailable.")
     }
+
+    var environment: @Sendable (_ processID: String, _ runtimeID: String) async -> [String: String]? = { _, _ in nil }
 }
 
 extension WorkspaceAgentProcessClient: DependencyKey {
     static let liveValue: Self = {
         let reader = WorkspaceAgentProcessReader()
-        return Self(invocation: { try await reader.invocation(processID: $0, runtimeID: $1) }, version: { await reader.version($0) }, modelContext: { try await reader.modelContext(processID: $0, runtimeID: $1, directory: $2, discoveryCommand: $3) })
+        return Self(
+            invocation: { try await reader.invocation(processID: $0, runtimeID: $1) },
+            version: { await reader.version($0) },
+            modelContext: { try await reader.modelContext(processID: $0, runtimeID: $1, directory: $2, discoveryCommand: $3) },
+            environment: { await reader.environment(processID: $0, runtimeID: $1) }
+        )
     }()
 }
 
@@ -76,6 +83,13 @@ private actor WorkspaceAgentProcessReader {
         try Task.checkCancellation()
         try verifyProcess(processID, runtimeID)
         return AgentModelContext(invocation: invocation(startup, version: nil), environment: startup.parsed.environment, directory: directory, discoveryExecutable: executable, discoveryVersion: cliVersion)
+    }
+
+    func environment(processID: String, runtimeID: String) -> [String: String]? {
+        guard let startup = try? readStartup(processID: processID, runtimeID: runtimeID) else {
+            return nil
+        }
+        return startup.parsed.environment
     }
 
     private struct Startup {

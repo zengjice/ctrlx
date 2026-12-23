@@ -117,7 +117,22 @@ extension AppCoordinator {
                 },
                 onFailure: { workflowLogger.error("\($0)") }
             )
-            let runner = AgentWorkflowRunner(store: store, transport: delivery.transport, onFailure: { workflowLogger.error("\($0)") })
+            let runner = AgentWorkflowRunner(
+                store: store,
+                transport: delivery.transport,
+                provisionRole: { [weak self] run, roleID, spec, record, verifyBeforeLaunch, onPaneCreated in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    return try await provisionWorkflowRole(
+                        run: run,
+                        roleID: roleID,
+                        spec: spec,
+                        record: record,
+                        verifyBeforeLaunch: verifyBeforeLaunch,
+                        onPaneCreated: onPaneCreated
+                    )
+                },
+                onFailure: { workflowLogger.error("\($0)") }
+            )
             agentWorkflowRunner = runner
             let recoveryTranscripts = CodexProcessSessionReader()
             let recovery = AgentWorkflowResultRecovery(store: store, inspect: { [weak self] instance in
@@ -167,6 +182,12 @@ extension AppCoordinator {
                 let snapshot = try await handleAgentModels(.init(workspacePane: instance.workspacePane, refresh: refresh), paneID: instance.paneID)
                 guard snapshot.runtimeID == instance.processRuntimeID else { throw AgentWorkflowError("The Agent restarted. Refresh the Agent list.") }
                 return snapshot
+            }, launchCatalog: { [weak self] pluginID, providerID, refresh in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await workflowLaunchCatalog(pluginID: pluginID, providerID: providerID, refresh: refresh)
+            }, validateAutoCreateRoles: { [weak self] definition, instances in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await validateWorkflowAutoCreateRoles(definition, instances: instances)
             }, automaticResume: automaticResume, retryConfiguration: { [settings = self.settings] in
                 await MainActor.run { settings.workflowRetryConfiguration }
             }, skipRetryFeedback: { [weak self] instance, claim, authorize in

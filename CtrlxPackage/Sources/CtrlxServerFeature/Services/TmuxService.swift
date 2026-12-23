@@ -3269,7 +3269,8 @@ final public class TmuxService {
         expectedSourcePaneID: String? = nil,
         expectedSourceIdentity: WorkspacePaneIdentity? = nil,
         resourceSessionID: UUID? = nil,
-        creationID: UUID? = nil
+        creationID: UUID? = nil,
+        beforeCreate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> String {
         let identity = expectedWorkspacePane ?? panes.first { $0.sessionName == sessionName }?.workspaceIdentity
         if let resourceSessionID {
@@ -3288,7 +3289,9 @@ final public class TmuxService {
                     extraEnvironment: extraEnvironment,
                     launchPayload: launchPayload,
                     firstWindowName: windowName ?? "terminal 1",
-                    resourceSessionID: resource.id
+                    resourceSessionID: resource.id,
+                    creationID: creationID,
+                    beforeCreate: beforeCreate
                 )
                 return created.paneId
             }
@@ -3344,6 +3347,7 @@ final public class TmuxService {
             commands = try [WorkspaceTerminalInputGuard.arguments(target: expectedSourcePaneID, identity: identity, commands: commands)]
         }
         let arguments = try WorkspaceTerminalInputGuard.batch(commands, target: Self.sessionTarget(sessionName), identity: identity, scope: .session)
+        try await beforeCreate?()
         let created = try await runPaneCreation(arguments, guardedFork: creationID != nil && expectedSourcePaneID != nil)
         let paneId = created.paneID
 
@@ -3361,11 +3365,30 @@ final public class TmuxService {
 
         // Launch only in the newly returned pane, using the same login-shell,
         // telemetry and editor-override path as project/session creation.
+        let didAttemptLaunch = OSAllocatedUnfairLock(initialState: false)
+        let launchAttempted = { didAttemptLaunch.withLock { $0 } }
         do {
+            try await beforeCreate?()
             try await setLaunchPayload(launchPayload, paneID: created.paneID)
-            try await runInitialCommand(runCommand, in: created)
+            try await runInitialCommand(
+                runCommand,
+                in: created,
+                beforeLaunch: beforeCreate,
+                onBeforeSendKeys: { didAttemptLaunch.withLock { $0 = true } }
+            )
+        } catch is CancellationError where !launchAttempted() && beforeCreate != nil && creationID != nil {
+            if let creationID {
+                await retireUnlaunchedPane(created, creationID: creationID)
+            }
+            throw CancellationError()
         } catch {
-            await clearLaunchPayload(paneID: created.paneID)
+            if !launchAttempted() {
+                if beforeCreate != nil, let creationID {
+                    await retireUnlaunchedPane(created, creationID: creationID)
+                    throw TmuxError.commandFailed(message: "Agent launch failed before starting: \(error.localizedDescription)")
+                }
+                await clearLaunchPayload(paneID: created.paneID)
+            }
             throw TmuxError.commandFailed(message: "Window created (\(paneId)), but agent launch failed: \(error.localizedDescription). Check that tab before retrying.")
         }
 
@@ -4204,7 +4227,8 @@ final public class TmuxService {
         sessionOptions: [String: String] = [:],
         expectedSourcePaneID: String? = nil,
         expectedSourceIdentity: WorkspacePaneIdentity? = nil,
-        reuseIfExists: Bool = false
+        reuseIfExists: Bool = false,
+        beforeCreate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> CreatedRoom {
         // Get existing session names
         let existingNames = await getExistingSessionNames()
@@ -4305,6 +4329,7 @@ final public class TmuxService {
         }
         let created: TmuxCreatedPane
         do {
+            try await beforeCreate?()
             created = try await runPaneCreation(arguments, guardedFork: creationID != nil && expectedSourcePaneID != nil)
         } catch {
             if
@@ -4332,19 +4357,38 @@ final public class TmuxService {
 
         let paneId = created.paneID
 
+        let didAttemptLaunch = OSAllocatedUnfairLock(initialState: false)
+        let launchAttempted = { didAttemptLaunch.withLock { $0 } }
         do {
             if let resourceSessionID, !resourceRooms.contains(where: { $0.id == resourceSessionID }) {
                 throw TmuxError.commandFailed(message: "The resource session closed while opening the terminal.")
             }
+            try await beforeCreate?()
             try await setLaunchPayload(launchPayload, paneID: created.paneID)
-            try await runInitialCommand(runCommand, in: created)
+            try await runInitialCommand(
+                runCommand,
+                in: created,
+                beforeLaunch: beforeCreate,
+                onBeforeSendKeys: { didAttemptLaunch.withLock { $0 = true } }
+            )
             await refreshPanes()
             try await runCreatedPaneCommand([["display-message", "-p", "-t", paneId, "#{pane_id}"]], created: created)
             if let resourceSessionID, !resourceRooms.contains(where: { $0.id == resourceSessionID }) {
                 throw TmuxError.commandFailed(message: "The resource session closed while opening the terminal.")
             }
+        } catch is CancellationError where !launchAttempted() && beforeCreate != nil && creationID != nil {
+            if let creationID {
+                await retireUnlaunchedPane(created, creationID: creationID)
+            }
+            throw CancellationError()
         } catch {
-            await clearLaunchPayload(paneID: created.paneID)
+            if !launchAttempted() {
+                if beforeCreate != nil, let creationID {
+                    await retireUnlaunchedPane(created, creationID: creationID)
+                    throw error
+                }
+                await clearLaunchPayload(paneID: created.paneID)
+            }
             if let resourceSessionID, !resourceRooms.contains(where: { $0.id == resourceSessionID }) {
                 do { try await runCreatedPaneCommand([["kill-window", "-t", paneId]], created: created) }
                 catch { logger.warning("Could not retire the terminal created for a closed resource session: \(error)") }
@@ -4371,7 +4415,12 @@ final public class TmuxService {
 
     /// Both new sessions and agent windows must retain plugin arguments/env,
     /// shell aliases and the explicit VISUAL override without duplicating it.
-    private func runInitialCommand(_ runCommand: String?, in created: TmuxCreatedPane) async throws {
+    private func runInitialCommand(
+        _ runCommand: String?,
+        in created: TmuxCreatedPane,
+        beforeLaunch: (@Sendable () async throws -> Void)? = nil,
+        onBeforeSendKeys: (@Sendable () -> Void)? = nil
+    ) async throws {
         let paneId = created.paneID
         if let runCommand, !runCommand.isEmpty {
             var promptScope: (workspace: WorkspacePaneIdentity, directory: String, claim: AgentWorkflowInputGate.Claim)?
@@ -4384,6 +4433,7 @@ final public class TmuxService {
                     logger.notice("Could not watch startup prompts for the new terminal: \(error.localizedDescription)")
                 }
             }
+            try await beforeLaunch?()
             // App-launched agents are typed into a login shell that has already
             // sourced the user's rc files — so when the override is active we
             // chain `export VISUAL=…` onto the same line (issue #591 §5) rather
@@ -4392,9 +4442,11 @@ final public class TmuxService {
             // chained form runs the command through the shell, so aliases /
             // functions for the agent still resolve.
             let line = overrideCommandPrefix().map { "\($0); \(runCommand)" } ?? runCommand
-            try await runCreatedPaneCommand([[
-                "send-keys", "-t", paneId, line, "Enter",
-            ]], created: created)
+            try await runCreatedPaneCommand(
+                [["send-keys", "-t", paneId, line, "Enter"]],
+                created: created,
+                onBeforeSpawn: onBeforeSendKeys
+            )
             if let promptScope {
                 onAgentPromptLaunch?(promptScope.workspace, promptScope.directory, promptScope.claim, nil, nil)
             }
@@ -4614,9 +4666,13 @@ final public class TmuxService {
 
     nonisolated func runTmuxCommand(
         _ arguments: [String],
-        launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil
+        launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil,
+        allowCancelled: Bool = false,
+        onBeforeSpawn: (@Sendable () -> Void)? = nil
     ) async throws -> ProcessResult {
-        try Task.checkCancellation()
+        if !allowCancelled {
+            try Task.checkCancellation()
+        }
         let configuration = commandConfiguration.withLock { $0 }
         var args = arguments
 
@@ -4625,6 +4681,7 @@ final public class TmuxService {
             args = ["-S", socket] + args
         }
 
+        onBeforeSpawn?()
         if let launch {
             return try await processRunner.runWithLaunch(
                 executable: configuration.path, arguments: args, environment: ["TMUX": "", "TMUX_PANE": ""], timeout: nil, launch: launch
@@ -4671,7 +4728,29 @@ final public class TmuxService {
     private func clearLaunchPayload(paneID: String) async {
         _ = try? await runTmuxCommand([
             "set-option", "-pu", "-t", paneID, RoomLaunchPreparation.launchPayloadOption,
-        ])
+        ], allowCancelled: true)
+    }
+
+    /// Safely retires a newly created workflow pane before any Agent command has been
+    /// dispatched. Uses pane-level `kill-pane` guarded by both tmux server identity and
+    /// `@ctrlx-creation-id` so sibling panes split into the same window are never closed,
+    /// and executes with `allowCancelled: true` so Host shutdown cancellation still cleans up.
+    private func retireUnlaunchedPane(_ created: TmuxCreatedPane, creationID: UUID) async {
+        let paneId = created.paneID
+        let creationCondition = "#{==:#{@ctrlx-creation-id},\(creationID.uuidString)}"
+        do {
+            try await runCreatedPaneCommand(
+                [
+                    ["set-option", "-pu", "-t", paneId, RoomLaunchPreparation.launchPayloadOption],
+                    ["kill-pane", "-t", paneId],
+                ],
+                created: created,
+                extraCondition: creationCondition,
+                allowCancelled: true
+            )
+        } catch {
+            logger.warning("Could not retire unlaunched workflow pane \(paneId): \(error)")
+        }
     }
 }
 

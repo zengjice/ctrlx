@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AgentWorkflowWire {
-    public static let version = 13
+    public static let version = 14
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -52,12 +52,13 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
     public enum Operation: Codable, Equatable, Sendable {
         case catalog(offset: Int)
         case models(instanceID: UUID, refresh: Bool)
+        case launchCatalog(pluginID: String?, providerID: String?, refresh: Bool)
         case terminal(WorkspacePaneIdentity)
         case definitions(offset: Int)
         case definition(UUID)
         case save(AgentWorkflowDefinition, expectedRevision: Int?)
         case deleteDefinition(UUID, expectedRevision: Int)
-        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil)
+        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil)
         case runs(offset: Int)
         case run(UUID)
         case acknowledgeNotification(runID: UUID, eventID: UUID)
@@ -209,7 +210,14 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.pendingApprovalID = run.pendingApproval?.id
         self.blockedApprovedAction = run.hasBlockedApprovedAction ? true : nil
         self.awaitingStepCompletion = run.hasAwaitingStepCompletion ? true : nil
-        self.agentNames = run.instances.map(\.displayName)
+        let pendingAutoCreateNames = run.definition.agents.compactMap { role -> String? in
+            guard
+                run.definition.agentInstanceIDs.contains(role.id),
+                run.definition.instance(for: role.id, in: run.instances) == nil,
+                let spec = run.definition.agentLaunchSpecs?[role.id] else { return nil }
+            return "\(role.name) (\(spec.pluginID))"
+        }
+        self.agentNames = run.instances.map(\.displayName) + pendingAutoCreateNames
         self.agentIDs = includingAgents ? run.instances.map(\.agentID) : nil
         self.initialTaskPreview = includingInitialTask ? NotificationContent.truncatedContext(run.definition.initialInput.text, maximumUTF8Bytes: 4 * 1_024) : nil
         self.createdAt = run.createdAt
@@ -257,6 +265,7 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
         public let waitsForLoopExit: Bool?
         public let participantName: String?
         public let modelSelection: AgentModelSelection?
+        public let autoCreateSummary: String?
     }
 
     public let summary: AgentWorkflowRunSummary
@@ -281,14 +290,24 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
             let current = bound.flatMap { $0.agentID.resolve(in: currentInstances, identity: \.agentID).value }
             let invocation = run.invocations.last { $0.nodeID == node.id && $0.round == run.round }
             let waitsForExit = !run.status.isTerminal && !run.hasExitedLoop && afterLoop.contains(node.id)
+            let autoCreateSummary: String? = if current == nil, bound == nil, let roleID = node.agentInstanceID, let spec = run.definition.agentLaunchSpecs?[roleID] {
+                if run.provisionedRoles?[roleID]?.status == .launching {
+                    "Launching \(spec.summaryText)…"
+                } else {
+                    "Auto-create · \(spec.summaryText)"
+                }
+            } else {
+                nil
+            }
             return Node(
                 id: node.id, kind: node.kind, name: node.name, instance: current ?? bound,
                 upstreamIDs: node.id == run.definition.entryNodeID(round: run.round) ? [] : run.definition.upstream(of: node.id).map(\.id),
                 invocation: invocation.map(AgentWorkflowInvocationSummary.init),
                 isSkipped: !active.contains(node.id) && invocation == nil && !afterLoop.contains(node.id),
                 waitsForLoopExit: waitsForExit ? true : nil,
-                participantName: (current ?? bound)?.displayName,
-                modelSelection: node.modelSelection
+                participantName: (current ?? bound)?.displayName ?? node.agentInstanceID.flatMap { id in run.definition.agents.first { $0.id == id }?.name },
+                modelSelection: node.modelSelection,
+                autoCreateSummary: autoCreateSummary
             )
         }
     }
@@ -366,9 +385,81 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     public var attachmentChunk: AgentWorkflowAttachmentChunk?
     public var uploadedOffset: Int?
     public var modelSnapshot: AgentModelSnapshot?
+    public var launchCatalog: AgentWorkflowLaunchCatalog?
 
     public init(hostID: UUID) {
         self.hostID = hostID
+    }
+}
+
+/// Host launch metadata used by Mac/iOS editors and start sheets to preconfigure
+/// runtime auto-created workflow roles without requiring a live Agent tab.
+public struct AgentWorkflowLaunchCatalog: Codable, Equatable, Sendable {
+    public struct Engine: Codable, Equatable, Identifiable, Sendable {
+        public struct Provider: Codable, Equatable, Identifiable, Sendable {
+            public let id: String
+            public let name: String
+
+            public init(id: String, name: String) {
+                self.id = id
+                self.name = name
+            }
+        }
+
+        public let id: String
+        public let name: String
+        public let providers: [Provider]
+        public let defaultProviderID: String?
+        public let supportsLaunchModelSelection: Bool
+        public let unavailableReason: String?
+
+        public init(
+            id: String,
+            name: String,
+            providers: [Provider] = [],
+            defaultProviderID: String? = nil,
+            supportsLaunchModelSelection: Bool = false,
+            unavailableReason: String? = nil
+        ) {
+            self.id = id
+            self.name = name
+            self.providers = providers
+            self.defaultProviderID = defaultProviderID
+            self.supportsLaunchModelSelection = supportsLaunchModelSelection
+            self.unavailableReason = unavailableReason
+        }
+    }
+
+    public struct Session: Codable, Equatable, Identifiable, Sendable {
+        public let name: String
+        public let identity: WorkspacePaneIdentity
+        public let directory: String
+        public var id: UUID {
+            identity.sessionID
+        }
+
+        public init(name: String, identity: WorkspacePaneIdentity, directory: String) {
+            self.name = name
+            self.identity = identity
+            self.directory = directory
+        }
+    }
+
+    public let engines: [Engine]
+    public let sessions: [Session]
+    public let models: [AgentModelOption]?
+    public let modelsUnavailableReason: String?
+
+    public init(
+        engines: [Engine],
+        sessions: [Session],
+        models: [AgentModelOption]? = nil,
+        modelsUnavailableReason: String? = nil
+    ) {
+        self.engines = engines
+        self.sessions = sessions
+        self.models = models
+        self.modelsUnavailableReason = modelsUnavailableReason
     }
 }
 

@@ -155,4 +155,183 @@ struct AgentWorkflowWireTests {
         #expect(try encoder.encode(envelope).count < RelayPayloadLimits.maxWebSocketFrameBytes)
         #expect(try ChaChaPoly.open(sealed, using: key) == inner)
     }
+
+    @Test
+    func autoCreateLaunchSpecsValidateAndRoundTripAcrossWireV14() throws {
+        let hostID = UUID(), devRole = UUID(), revRole = UUID()
+        let pane = WorkspacePaneIdentity(serverID: "srv-1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let sessionRef = AgentWorkflowSessionReference(pane)
+        let devNode = AgentWorkflowNode(name: "Develop", agentInstanceID: devRole)
+        let revNode = AgentWorkflowNode(name: "Review", agentInstanceID: revRole)
+        var definition = AgentWorkflowDefinition(
+            name: "Auto-create review",
+            hostID: hostID,
+            nodes: [devNode, revNode],
+            edges: [.init(source: devNode.id, target: revNode.id)],
+            entryNodeID: devNode.id
+        )
+        definition.participants = [
+            .init(agentInstanceID: devRole, name: "Developer"),
+            .init(agentInstanceID: revRole, name: "Reviewer"),
+        ]
+        definition.usesRoles = true
+        let devTarget = AgentWorkflowTarget(hostID: hostID, windowID: pane.windowID, paneID: pane.paneID)
+        definition.bind(devTarget, to: devRole)
+
+        let spec = AgentWorkflowAgentLaunchSpec(
+            pluginID: "codex",
+            providerID: "openai",
+            modelSelection: .init(model: "gpt-5.4", effort: "high"),
+            destination: .followBoundRole
+        )
+        definition.setLaunchSpec(spec, for: revRole)
+        try definition.validate()
+        #expect(definition.launchSpec(for: revRole) == spec)
+        #expect(spec.summaryText == "codex · openai · gpt-5.4 (high)")
+
+        // Binding a live target clears launchSpec; setting launchSpec clears agentTarget.
+        definition.bind(devTarget, to: revRole)
+        #expect(definition.launchSpec(for: revRole) == nil && definition.agentLaunchSpecs == nil)
+        definition.setLaunchSpec(spec, for: revRole)
+        #expect(definition.agentTargets?[revRole] == nil && definition.launchSpec(for: revRole) == spec)
+
+        // Direct mutation breaking mutual exclusivity fails validation.
+        var invalidMutual = definition
+        invalidMutual.agentTargets?[revRole] = devTarget
+        #expect(throws: AgentWorkflowError.self) { try invalidMutual.validate() }
+
+        // Destination-specific validation.
+        #expect(throws: AgentWorkflowError.self) {
+            try AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .existingRoom, session: nil).validate()
+        }
+        #expect(throws: AgentWorkflowError.self) {
+            try AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "   ").validate()
+        }
+        try AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .existingRoom, session: sessionRef).validate()
+        try AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/repo", roomName: "Review").validate()
+
+        // Wire v14 start command with roleLaunchSpecs and launchCatalog response round-trip.
+        let startCmd = ManageAgentWorkflows(
+            .start(
+                definitionID: definition.id,
+                expectedRevision: 1,
+                requestID: UUID(),
+                authorizationExpiresAt: .init(timeIntervalSince1970: 2_000_000_000),
+                roleLaunchSpecs: [revRole: spec]
+            ),
+            expectedHostID: hostID
+        )
+        #expect(startCmd.version == 14)
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(startCmd)) == startCmd)
+
+        let catalogCmd = ManageAgentWorkflows(.launchCatalog(pluginID: "codex", providerID: "openai", refresh: true), expectedHostID: hostID)
+        #expect(!catalogCmd.operation.isMutation)
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(catalogCmd)) == catalogCmd)
+
+        var catalogResp = AgentWorkflowResponse(hostID: hostID)
+        catalogResp.launchCatalog = .init(
+            engines: [.init(id: "codex", name: "Codex", providers: [.init(id: "openai", name: "OpenAI")], defaultProviderID: "openai", supportsLaunchModelSelection: true)],
+            sessions: [.init(name: "Main", identity: pane, directory: "/work/repo")],
+            models: [.init(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "high"], defaultEffort: "high")]
+        )
+        #expect(try JSONDecoder().decode(AgentWorkflowResponse.self, from: JSONEncoder().encode(catalogResp)) == catalogResp)
+
+        // Run summary & state surface auto-create roles clearly before provisioning.
+        let devInstance = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 100, processRuntimeID: "rt-1",
+            workspacePane: pane, paneID: "%1", conversationID: "conv-1", displayName: "Dev Tab",
+            workingDirectory: "/work/repo", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        var run = AgentWorkflowRun(definition: definition, instances: [devInstance], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+        let summary = AgentWorkflowRunSummary(run)
+        #expect(summary.agentNames == ["Dev Tab", "Reviewer (codex)"])
+        let stateBefore = AgentWorkflowRunState(run, currentInstances: [devInstance])
+        #expect(stateBefore.nodes.first(where: { $0.id == revNode.id })?.autoCreateSummary == "Auto-create · codex · openai · gpt-5.4 (high)")
+        run.provisionedRoles = [
+            revRole: .init(roleID: revRole, creationID: UUID(), pluginID: "codex", workingDirectory: "/work/repo", status: .launching, startedAt: Date()),
+        ]
+        let stateLaunching = AgentWorkflowRunState(run, currentInstances: [devInstance])
+        #expect(stateLaunching.nodes.first(where: { $0.id == revNode.id })?.autoCreateSummary == "Launching codex · openai · gpt-5.4 (high)…")
+    }
+
+    @Test
+    func followDestinationSourceIgnoresUnusedRolesAndRoleOverridesSupportSwapsAndRemoval() throws {
+        let hostID = UUID(), roleA = UUID(), roleB = UUID(), unusedRole = UUID()
+        let paneA = WorkspacePaneIdentity(serverID: "srv-1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let paneB = WorkspacePaneIdentity(serverID: "srv-1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let sessionB = AgentWorkflowSessionReference(paneB)
+        let nodeA = AgentWorkflowNode(name: "Step A", agentInstanceID: roleA)
+        let nodeB = AgentWorkflowNode(name: "Step B", agentInstanceID: roleB)
+        var definition = AgentWorkflowDefinition(
+            name: "Follow & Swap",
+            hostID: hostID,
+            nodes: [nodeA, nodeB],
+            edges: [.init(source: nodeA.id, target: nodeB.id)],
+            entryNodeID: nodeA.id,
+            participants: [
+                .init(agentInstanceID: roleA, name: "Role A"),
+                .init(agentInstanceID: roleB, name: "Role B"),
+                .init(agentInstanceID: unusedRole, name: "Unused Role"),
+            ]
+        )
+        definition.usesRoles = true
+        definition.setLaunchSpec(.init(pluginID: "codex", destination: .followBoundRole), for: roleA)
+        definition.setLaunchSpec(.init(pluginID: "codex", destination: .existingRoom, session: sessionB), for: roleB)
+        definition.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/unused"), for: unusedRole)
+        try definition.validate()
+
+        // R5: Unused role's directory must NEVER be picked; active roleB's existingRoom is selected deterministically.
+        #expect(definition.resolvedWorkingDirectory(for: roleA, in: []) == nil)
+        #expect(definition.followDestinationSource(for: roleA, in: []) == .existingRoom(session: sessionB, workingDirectory: nil))
+
+        // When roleB has a bound instance, followDestinationSource prefers it deterministically over launch specs.
+        let instanceB = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 12, processRuntimeID: "rt-b",
+            workspacePane: paneB, paneID: "%2", conversationID: "conv-b", displayName: "B",
+            workingDirectory: "/work/b", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        var boundDef = definition
+        boundDef.bind(instanceB.target, to: roleB)
+        #expect(boundDef.followDestinationSource(for: roleA, in: [instanceB]) == .boundInstance(instanceB))
+        #expect(boundDef.resolvedWorkingDirectory(for: roleA, in: [instanceB]) == "/work/b")
+
+        // R9: Swapping A=targetX / B=auto <-> A=auto / B=targetX succeeds in both directions.
+        let targetX = AgentWorkflowTarget(hostID: hostID, windowID: paneA.windowID, paneID: paneA.paneID)
+        var saved = definition
+        saved.bind(targetX, to: roleA)
+        saved.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/b"), for: roleB)
+        try saved.validate()
+
+        let swapped = try saved.applyingRoleOverrides(
+            bindings: [roleB: targetX],
+            launchSpecs: [roleA: .init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/a")]
+        )
+        #expect(swapped.agentTargets?[roleB] == targetX && swapped.agentTargets?[roleA] == nil)
+        #expect(swapped.launchSpec(for: roleA)?.workingDirectory == "/work/a" && swapped.launchSpec(for: roleB) == nil)
+
+        let swappedBack = try swapped.applyingRoleOverrides(
+            bindings: [roleA: targetX],
+            launchSpecs: [roleB: .init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work/b")]
+        )
+        #expect(swappedBack.agentTargets?[roleA] == targetX && swappedBack.launchSpec(for: roleB)?.workingDirectory == "/work/b")
+
+        // Overlapping keys and genuinely duplicate final live bindings are still rejected.
+        #expect(throws: AgentWorkflowError.self) {
+            _ = try saved.applyingRoleOverrides(
+                bindings: [roleA: targetX],
+                launchSpecs: [roleA: .init(pluginID: "codex", destination: .followBoundRole)]
+            )
+        }
+        #expect(throws: AgentWorkflowError.self) {
+            _ = try saved.applyingRoleOverrides(bindings: [roleB: targetX], launchSpecs: nil)
+        }
+
+        // R10: Removing an auto-create role (even if participants array was mutated first) clears its spec cleanly.
+        var removable = definition
+        removable.participants?.removeAll { $0.id == unusedRole }
+        removable.setLaunchSpec(nil, for: unusedRole)
+        try removable.validate()
+        #expect(removable.agentLaunchSpecs?[unusedRole] == nil)
+        #expect(removable.agentLaunchSpecs?[roleA] != nil && removable.agentLaunchSpecs?[roleB] != nil)
+    }
 }

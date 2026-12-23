@@ -484,6 +484,8 @@ struct AgentWorkflowRunView: View {
             }
             if let instance = node.instance {
                 Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
+            } else if let autoCreate = node.autoCreateSummary {
+                Label(autoCreate, symbol: .sparkles).font(.caption).foregroundStyle(.blue)
             } else if node.kind == .approval, let id = node.invocation?.id, let approval = state.approvals?[id] {
                 if let decision = approval.approved, let date = approval.decidedAt {
                     Text("\(decision ? "Approved once" : "Rejected") · \(approval.decidedBy ?? "Operator") · \(date.formatted()) · \(approval.target.displayName)")

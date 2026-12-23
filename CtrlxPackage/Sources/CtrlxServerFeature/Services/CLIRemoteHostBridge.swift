@@ -99,6 +99,7 @@
             case resourcesCloseRoom = "resources.close_room"
             case workflowTemplates = "workflow.templates"
             case workflowTemplate = "workflow.template"
+            case workflowLaunchCatalog = "workflow.launch_catalog"
             case workflowList = "workflow.list"
             case workflowShow = "workflow.show"
             case workflowRuns = "workflow.runs"
@@ -171,6 +172,7 @@
                      .resourcesAgents,
                      .workflowTemplates,
                      .workflowTemplate,
+                     .workflowLaunchCatalog,
                      .workflowList,
                      .workflowShow,
                      .workflowRuns,
@@ -277,6 +279,7 @@
                     return state.independentResources != nil || state.supportsResourceAuthorization == true
                 case .workflowTemplates,
                      .workflowTemplate,
+                     .workflowLaunchCatalog,
                      .workflowList,
                      .workflowShow,
                      .workflowRuns,
@@ -1906,6 +1909,7 @@
 
             case .workflowTemplates,
                  .workflowTemplate,
+                 .workflowLaunchCatalog,
                  .workflowList,
                  .workflowShow,
                  .workflowRuns,

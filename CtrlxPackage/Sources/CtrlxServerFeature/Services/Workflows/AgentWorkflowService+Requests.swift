@@ -23,6 +23,8 @@ extension AgentWorkflowService {
                 throw AgentWorkflowError("This Agent is no longer available. Refresh the Agent list.")
             }
             response.modelSnapshot = try await models(instance, refresh)
+        case let .launchCatalog(pluginID, providerID, refresh):
+            response.launchCatalog = try await launchCatalog(pluginID, providerID, refresh)
         case let .terminal(pane):
             let matches = archive.runs.reversed().filter { run in
                 run.instances.contains { $0.workspacePane.isSamePane(as: pane) }
@@ -44,10 +46,10 @@ extension AgentWorkflowService {
             response.definition = try await save(definition, expectedRevision: expectedRevision)
         case let .deleteDefinition(id, expectedRevision):
             try await deleteDefinition(id: id, expectedRevision: expectedRevision)
-        case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, notifyOnAgentCompletion, additionalAttachmentIDs):
+        case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion, additionalAttachmentIDs):
             let run: AgentWorkflowRun
             do {
-                run = try await start(definitionID: definitionID, expectedRevision: expectedRevision, requestID: requestID, authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput, roleBindings: roleBindings, notifyOnAgentCompletion: notifyOnAgentCompletion, additionalAttachmentIDs: additionalAttachmentIDs)
+                run = try await start(definitionID: definitionID, expectedRevision: expectedRevision, requestID: requestID, authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput, roleBindings: roleBindings, roleLaunchSpecs: roleLaunchSpecs, notifyOnAgentCompletion: notifyOnAgentCompletion, additionalAttachmentIDs: additionalAttachmentIDs)
             } catch let rejection as AgentWorkflowStartRejection {
                 response.startRejection = rejection
                 break

@@ -109,8 +109,11 @@ struct AgentWorkflowDiagram: View {
                     Text(Self.statusTitle(current, in: state))
                         .font(.caption2).foregroundStyle(statusColor).lineLimit(2)
                 } else {
-                    Label(cardSubtitle(for: node), symbol: node.kind.stepSymbol)
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    Label(
+                        cardSubtitle(for: node),
+                        symbol: definition.launchSpec(for: node.agentInstanceID) != nil ? .sparkles : node.kind.stepSymbol
+                    )
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
@@ -141,8 +144,16 @@ struct AgentWorkflowDiagram: View {
         if node.isSkipped {
             return state.hasExitedLoop == true ? "Skipped" : "First round only"
         }
-        return node.invocation.map { $0.awaitingStepCompletion ? "Waiting for Agent completion" : $0.status.title }
-            ?? (state.summary.status.isTerminal ? "Not run" : "Waiting")
+        if let invocation = node.invocation {
+            return invocation.awaitingStepCompletion ? "Waiting for Agent completion" : invocation.status.title
+        }
+        if state.summary.status.isTerminal {
+            return "Not run"
+        }
+        if let autoCreate = node.autoCreateSummary {
+            return autoCreate.hasPrefix("Launching") ? autoCreate : "Auto-create · Waiting"
+        }
+        return "Waiting"
     }
 
     private func draw(_ edge: AgentWorkflowDiagramLayout.Connection, in layout: AgentWorkflowDiagramLayout, context: inout GraphicsContext) {

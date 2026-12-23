@@ -218,6 +218,103 @@ public struct AgentWorkflowTemplateSource: Codable, Equatable, Sendable {
     }
 }
 
+/// Preconfigured runtime launch parameters for a workflow Role that spawns a
+/// fresh Agent tab on demand when first reached during a run.
+public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
+    public enum Destination: String, Codable, CaseIterable, Sendable {
+        case followBoundRole
+        case existingRoom
+        case newRoom
+
+        public var title: String {
+            switch self {
+            case .followBoundRole: "Same room & directory as bound role"
+            case .existingRoom: "Specific existing room"
+            case .newRoom: "New room"
+            }
+        }
+    }
+
+    public var pluginID: String
+    public var providerID: String?
+    public var modelSelection: AgentModelSelection?
+    public var destination: Destination
+    /// Target existing Room when `destination == .existingRoom`.
+    public var session: AgentWorkflowSessionReference?
+    /// Explicit working directory (required for `.newRoom`, optional override otherwise).
+    public var workingDirectory: String?
+    /// Optional custom room name when `destination == .newRoom` (defaults to workflow name).
+    public var roomName: String?
+
+    public init(
+        pluginID: String,
+        providerID: String? = nil,
+        modelSelection: AgentModelSelection? = nil,
+        destination: Destination = .followBoundRole,
+        session: AgentWorkflowSessionReference? = nil,
+        workingDirectory: String? = nil,
+        roomName: String? = nil
+    ) {
+        self.pluginID = pluginID
+        self.providerID = providerID
+        self.modelSelection = modelSelection
+        self.destination = destination
+        self.session = session
+        self.workingDirectory = workingDirectory
+        self.roomName = roomName
+    }
+
+    public var summaryText: String {
+        var parts = [pluginID]
+        if let providerID, !providerID.isEmpty {
+            parts.append(providerID)
+        }
+        if let selection = modelSelection {
+            parts.append(selection.model + (selection.effort.map { " (\($0))" } ?? ""))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public func validate() throws {
+        func checkBounded(_ value: String, maxBytes: Int, message: String) throws {
+            guard
+                !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                value.utf8.count <= maxBytes,
+                !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                throw AgentWorkflowError(message)
+            }
+        }
+        try checkBounded(pluginID, maxBytes: 64, message: "Choose a valid Agent plugin for auto-created roles.")
+        if let providerID {
+            try checkBounded(providerID, maxBytes: 128, message: "Use a valid provider identifier up to 128 bytes.")
+        }
+        if let selection = modelSelection {
+            try checkBounded(selection.model, maxBytes: 256, message: "Use a nonempty model identifier up to 256 bytes.")
+            if let effort = selection.effort {
+                try checkBounded(effort, maxBytes: 256, message: "Use a nonempty effort identifier up to 256 bytes.")
+            }
+        }
+        if let workingDirectory {
+            try checkBounded(workingDirectory, maxBytes: 4_096, message: "Use a valid working directory up to 4096 bytes.")
+        }
+        if let roomName {
+            try checkBounded(roomName, maxBytes: 128, message: "Use a valid room name up to 128 bytes.")
+        }
+        switch destination {
+        case .followBoundRole:
+            break
+        case .existingRoom:
+            guard session != nil else {
+                throw AgentWorkflowError("Choose an existing room for this auto-created role.")
+            }
+        case .newRoom:
+            guard let workingDirectory, !workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw AgentWorkflowError("Specify a working directory when creating a new room for a role.")
+            }
+        }
+    }
+}
+
 /// A run keeps a value copy; later template edits never change an in-flight task.
 public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
@@ -235,6 +332,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     /// Participant IDs identify roles; agentTargets supplies their optional runtime binding.
     public var usesRoles: Bool?
     public var agentTargets: [UUID: AgentWorkflowTarget]?
+    /// Optional runtime auto-creation launch specs per role (mutually exclusive with `agentTargets`).
+    public var agentLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]?
     public var tags: [String]?
     /// Absent or false sends only the workflow's completion notification.
     public var notifyOnAgentCompletion: Bool?
@@ -337,19 +436,157 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         }
         agentTargets = agentTargets ?? [:]
         agentTargets?[roleID] = target
+        if target != nil {
+            agentLaunchSpecs?[roleID] = nil
+            if agentLaunchSpecs?.isEmpty == true {
+                agentLaunchSpecs = nil
+            }
+        }
     }
 
-    public func applyingRoleBindings(_ bindings: [UUID: AgentWorkflowTarget]?) throws -> Self {
-        guard let bindings else { return self }
-        guard Set(bindings.keys).isSubset(of: Set(agents.map(\.id))), bindings.values.allSatisfy({ $0.hostID == hostID }) else {
-            throw AgentWorkflowError("Choose Agents on this Host for the workflow's roles.")
+    public func launchSpec(for roleID: UUID?) -> AgentWorkflowAgentLaunchSpec? {
+        guard let roleID, agentTargets?[roleID] == nil else { return nil }
+        return agentLaunchSpecs?[roleID]
+    }
+
+    public mutating func setLaunchSpec(_ spec: AgentWorkflowAgentLaunchSpec?, for roleID: UUID) {
+        guard let spec else {
+            agentLaunchSpecs?[roleID] = nil
+            if agentLaunchSpecs?.isEmpty == true {
+                agentLaunchSpecs = nil
+            }
+            return
+        }
+        guard agents.contains(where: { $0.id == roleID }) else { return }
+        let previousPlugin = agentLaunchSpecs?[roleID]?.pluginID
+        if (previousPlugin != nil && previousPlugin != spec.pluginID) || agentTargets?[roleID] != nil {
+            for index in nodes.indices where nodes[index].agentInstanceID == roleID {
+                nodes[index].modelSelection = nil
+            }
+        }
+        agentTargets?[roleID] = nil
+        if agentTargets?.isEmpty == true {
+            agentTargets = nil
+        }
+        agentLaunchSpecs = agentLaunchSpecs ?? [:]
+        agentLaunchSpecs?[roleID] = spec
+    }
+
+    public func applyingRoleOverrides(
+        bindings: [UUID: AgentWorkflowTarget]?,
+        launchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]?
+    ) throws -> Self {
+        let normalizedBindings = bindings?.isEmpty == true ? nil : bindings
+        let normalizedSpecs = launchSpecs?.isEmpty == true ? nil : launchSpecs
+        guard normalizedBindings != nil || normalizedSpecs != nil else { return self }
+        if let normalizedBindings, let normalizedSpecs, !Set(normalizedBindings.keys).isDisjoint(with: Set(normalizedSpecs.keys)) {
+            throw AgentWorkflowError("A workflow role cannot have both a live Agent binding and an auto-create launch configuration.")
+        }
+        let validRoleIDs = Set(agents.map(\.id))
+        if let normalizedBindings {
+            guard Set(normalizedBindings.keys).isSubset(of: validRoleIDs), normalizedBindings.values.allSatisfy({ $0.hostID == hostID }) else {
+                throw AgentWorkflowError("Choose Agents on this Host for the workflow's roles.")
+            }
+        }
+        if let normalizedSpecs {
+            guard Set(normalizedSpecs.keys).isSubset(of: validRoleIDs) else {
+                throw AgentWorkflowError("Choose valid roles in this workflow for auto-created Agent overrides.")
+            }
+            for spec in normalizedSpecs.values {
+                try spec.validate()
+            }
         }
         var copy = self
-        for (role, target) in bindings {
-            copy.bind(target, to: role)
+        // Apply launchSpecs first so roles moving off live Agents release their old
+        // targets before other roles bind to those same targets in one swap.
+        if let normalizedSpecs {
+            for (role, spec) in normalizedSpecs {
+                copy.setLaunchSpec(spec, for: role)
+            }
+        }
+        if let normalizedBindings {
+            for (role, target) in normalizedBindings {
+                copy.bind(target, to: role)
+            }
         }
         try copy.validate()
         return copy
+    }
+
+    public func applyingRoleBindings(_ bindings: [UUID: AgentWorkflowTarget]?) throws -> Self {
+        try applyingRoleOverrides(bindings: bindings, launchSpecs: nil)
+    }
+
+    public func applyingRoleLaunchSpecs(_ overrides: [UUID: AgentWorkflowAgentLaunchSpec]?) throws -> Self {
+        try applyingRoleOverrides(bindings: nil, launchSpecs: overrides)
+    }
+
+    /// Deterministic source used by a `.followBoundRole` auto-create role.
+    public enum FollowDestinationSource: Equatable, Sendable {
+        case boundInstance(AgentWorkflowInstance)
+        case existingRoom(session: AgentWorkflowSessionReference, workingDirectory: String?)
+        case explicitDirectory(String)
+    }
+
+    /// Resolves the deterministic room/directory source for a `.followBoundRole` role,
+    /// inspecting only other active roles referenced by workflow nodes (`agentInstanceIDs`)
+    /// in `agents` order.
+    public func followDestinationSource(
+        for roleID: UUID,
+        in instances: [AgentWorkflowInstance]
+    ) -> FollowDestinationSource? {
+        let usedRoleIDs = agentInstanceIDs
+        let candidates = agents.filter { $0.id != roleID && usedRoleIDs.contains($0.id) }
+        for candidate in candidates {
+            if let bound = instance(for: candidate.id, in: instances) {
+                return .boundInstance(bound)
+            }
+        }
+        for candidate in candidates {
+            guard let otherSpec = agentLaunchSpecs?[candidate.id] else { continue }
+            let rawDir = otherSpec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nonEmptyDir = (rawDir?.isEmpty == false) ? rawDir : nil
+            switch otherSpec.destination {
+            case .existingRoom:
+                if let session = otherSpec.session {
+                    return .existingRoom(session: session, workingDirectory: nonEmptyDir)
+                }
+            case .newRoom:
+                if let nonEmptyDir {
+                    return .explicitDirectory(nonEmptyDir)
+                }
+            case .followBoundRole:
+                if let nonEmptyDir {
+                    return .explicitDirectory(nonEmptyDir)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Best-effort resolved working directory for a role from bound instances or explicit launch specs.
+    public func resolvedWorkingDirectory(for roleID: UUID?, in instances: [AgentWorkflowInstance]) -> String? {
+        guard let roleID else { return nil }
+        if let bound = instance(for: roleID, in: instances) {
+            return bound.workingDirectory
+        }
+        guard let spec = agentLaunchSpecs?[roleID] else { return nil }
+        if let explicit = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        if spec.destination == .followBoundRole {
+            switch followDestinationSource(for: roleID, in: instances) {
+            case let .boundInstance(bound):
+                return bound.workingDirectory
+            case let .existingRoom(_, dir):
+                return dir
+            case let .explicitDirectory(dir):
+                return dir
+            case nil:
+                return nil
+            }
+        }
+        return nil
     }
 
     public var usesSteps: Bool {
@@ -406,6 +643,18 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
             targets.values.allSatisfy({ $0.hostID == hostID }),
             Set(targets.values.map(\.agentID)).count == targets.count else {
             throw AgentWorkflowError("Choose distinct Agent tabs on this Host.")
+        }
+        if let launchSpecs = agentLaunchSpecs {
+            let roleIDs = Set(agents.map(\.id))
+            guard Set(launchSpecs.keys).isSubset(of: roleIDs) else {
+                throw AgentWorkflowError("Auto-create settings must belong to defined roles in this workflow.")
+            }
+            for (roleID, spec) in launchSpecs {
+                guard targets[roleID] == nil else {
+                    throw AgentWorkflowError("A role cannot both bind an existing Agent and auto-create a new Agent.")
+                }
+                try spec.validate()
+            }
         }
         guard revision > 0, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AgentWorkflowError("A workflow needs a name and a positive revision.")

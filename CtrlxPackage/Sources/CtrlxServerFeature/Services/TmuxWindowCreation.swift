@@ -47,7 +47,9 @@ enum TmuxWindowCreation {
         tmux: TmuxService,
         expectedWorkspacePane: WorkspacePaneIdentity? = nil,
         windowName: String? = nil,
-        creationID: UUID? = nil
+        creationID: UUID? = nil,
+        extraLaunchEnvironment: [String: String] = [:],
+        beforeCreate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> String {
         let identity = expectedWorkspacePane ?? tmux.panes.first { $0.sessionName == request.sessionName }?.workspaceIdentity
         // Validate the destination Room (and bound workspace identity when present)
@@ -62,7 +64,9 @@ enum TmuxWindowCreation {
                 }
             }
         }
-        let prepared = try await prepare(request, core: core)
+        try await beforeCreate?()
+        let prepared = try await prepare(request, core: core).addingLaunchEnvironment(extraLaunchEnvironment)
+        try await beforeCreate?()
         let explicitName = windowName ?? request.windowName
         let defaultName = request.worktree?.name ?? prepared.launch.map { URL(fileURLWithPath: $0.command).lastPathComponent }
         do {
@@ -75,8 +79,11 @@ enum TmuxWindowCreation {
                 launchPayload: agentLaunch?.payload,
                 expectedWorkspacePane: identity,
                 resourceSessionID: request.resourceSessionID,
-                creationID: creationID
+                creationID: creationID,
+                beforeCreate: beforeCreate
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             if prepared.createdWorktreeDirectory != nil {
                 throw APIError.notFound(prepared.failureDescription(error))

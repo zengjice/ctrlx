@@ -20,6 +20,8 @@ actor AgentWorkflowService {
     private let onFailure: @Sendable (String) -> Void
     private let automaticResume: AgentWorkflowAutoResume?
     let models: @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
+    let launchCatalog: @Sendable (String?, String?, Bool) async throws -> AgentWorkflowLaunchCatalog
+    private let validateAutoCreateRoles: @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities]
     private var refreshing: Task<[AgentWorkflowInstance], Error>?
     private var monitoring: Task<Void, Never>?
     private var idleSince: [UUID: Date] = [:]
@@ -38,6 +40,10 @@ actor AgentWorkflowService {
         recoverResults: @escaping @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun = { $0 },
         backgroundRecovery: AgentWorkflowResultRecovery? = nil,
         models: @escaping @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot = { _, _ in throw AgentWorkflowError("This Agent does not support model selection.") },
+        launchCatalog: @escaping @Sendable (String?, String?, Bool) async throws -> AgentWorkflowLaunchCatalog = { _, _, _ in
+            AgentWorkflowLaunchCatalog(engines: [], sessions: [])
+        },
+        validateAutoCreateRoles: @escaping @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities] = { _, _ in [:] },
         now: @escaping @Sendable () -> Date = { Date() },
         automaticResume: AgentWorkflowAutoResume? = nil,
         retryConfiguration: @escaping @Sendable () async -> AgentWorkflowRetryConfiguration = { .init() },
@@ -55,6 +61,8 @@ actor AgentWorkflowService {
         self.recoverResults = recoverResults
         self.backgroundRecovery = backgroundRecovery
         self.models = models
+        self.launchCatalog = launchCatalog
+        self.validateAutoCreateRoles = validateAutoCreateRoles
         self.now = now
         self.automaticResume = automaticResume
         self.retryConfiguration = retryConfiguration
@@ -94,7 +102,7 @@ actor AgentWorkflowService {
             try await store.update(runID: run.id) { $0.pause(reason: "Workflow authorization expired. No further tasks will be sent.") }
         }
         let instances: [AgentWorkflowInstance]
-        do { instances = monitored.contains(where: { !$0.instances.isEmpty }) ? try await refreshInstancesCatalog() : [] }
+        do { instances = monitored.contains(where: { !$0.instances.isEmpty || $0.provisionedRoles?.isEmpty == false }) ? try await refreshInstancesCatalog() : [] }
         catch {
             idleSince.removeAll()
             throw error
@@ -291,13 +299,20 @@ actor AgentWorkflowService {
         try await store.deleteDefinition(id: id, expectedRevision: expectedRevision)
     }
 
-    func start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil) async throws -> AgentWorkflowRun {
+    func start(
+        definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date,
+        initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil,
+        roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
+        expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false,
+        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
+    ) async throws -> AgentWorkflowRun {
         // A retry after a lost reply must return the original run even when the
         // Agent is now busy, the template changed, or a new scan is unavailable.
         if
             let existing = try await store.snapshot().existingStart(
                 requestID, definitionID: definitionID, revision: expectedRevision,
-                initialInput: initialInput, roleBindings: roleBindings, expectedInstances: expectedInstances,
+                initialInput: initialInput, roleBindings: roleBindings, roleLaunchSpecs: roleLaunchSpecs,
+                expectedInstances: expectedInstances,
                 notifyOnAgentCompletion: notifyOnAgentCompletion,
                 additionalAttachmentIDs: additionalAttachmentIDs
             ) {
@@ -307,12 +322,16 @@ actor AgentWorkflowService {
             _ = try await refreshInstancesCatalog()
         }
         let snapshot = try await store.snapshot()
+        var autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:]
         if let saved = snapshot.definitions.first(where: { $0.id == definitionID }) {
-            let definition = try saved.applyingRoleBindings(roleBindings)
+            let definition = try saved.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
             for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
                 if let instance = definition.instance(for: participant.id, in: snapshot.instances) {
                     try await checkInputOwner(instance.agentID)
                 }
+            }
+            if definition.agentLaunchSpecs?.isEmpty == false {
+                autoCreateCapabilities = try await validateAutoCreateRoles(definition, snapshot.instances)
             }
         }
         let attachments = try await store.definitionAttachments(
@@ -325,8 +344,9 @@ actor AgentWorkflowService {
         let run = try await store.start(
             definitionID: definitionID, expectedRevision: expectedRevision,
             requestID: requestID, now: now(), authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput,
-            roleBindings: roleBindings,
-            expectedInstances: expectedInstances, retain: retain,
+            roleBindings: roleBindings, roleLaunchSpecs: roleLaunchSpecs,
+            expectedInstances: expectedInstances, autoCreateCapabilities: autoCreateCapabilities,
+            retain: retain,
             notifyOnAgentCompletion: notifyOnAgentCompletion,
             additionalAttachmentIDs: additionalAttachmentIDs
         )
@@ -419,7 +439,7 @@ actor AgentWorkflowService {
         guard original.authorizationExpiresAt > now() else {
             throw AgentWorkflowError("This workflow authorization has expired. Open the run and renew authorization before continuing.")
         }
-        if !original.instances.isEmpty {
+        if !original.instances.isEmpty || original.provisionedRoles?.isEmpty == false {
             try await refreshInstancesCatalog()
         }
         let recovered = try await recoverResults(original)
