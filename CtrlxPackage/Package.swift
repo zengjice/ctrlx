@@ -49,17 +49,41 @@ func macOnlyTargetDependencies(for target: String) -> [Target.Dependency] {
              "OpenCodePluginCore":
             return [.swiftTerm]
         case "CtrlxServerFeature":
-            return [.target(name: "CtrlxBrowserBridge", condition: .when(platforms: [.macOS])), .target(name: "CtrlxSimulatorBridge", condition: .when(platforms: [.macOS])), .target(name: "CtrlxSimulatorProtocol", condition: .when(platforms: [.macOS])), .swiftTerm, .textual, .projectNavigator, .files, .gitWorkbench, .gitWorkbenchGitKit, .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS]))]
+            return [
+                .target(name: "CtrlxBrowserBridge", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxSimulatorBridge", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxSimulatorProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+                .swiftTerm, .textual, .projectNavigator, .files, .gitWorkbench, .gitWorkbenchGitKit,
+                .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS])),
+            ]
         case "CtrlxServerFeatureTests":
-            return [.swiftTerm, .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS]))]
+            return [
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+                .swiftTerm,
+                .product(name: "ZIPFoundation", package: "ZIPFoundation", condition: .when(platforms: [.macOS])),
+            ]
         case "CtrlxExternalServerTests":
             return [.swiftTerm, "CtrlxCommon", "CtrlxServerFeature", .dependenciesTestSupport]
         case "CtrlxE2E":
             return [.argumentParser]
         case "CtrlxCLI":
-            return [.argumentParser, .yams, .dependencies, .dependenciesMacros, "CtrlxSimulatorProtocol"]
+            return [.argumentParser, .yams, .dependencies, .dependenciesMacros, "CtrlxSimulatorProtocol", "CtrlxVaultProtocol", "CtrlxVaultCore"]
         case "CodexPluginCore":
-            return [.target(name: "CtrlxSimulatorProtocol", condition: .when(platforms: [.macOS]))]
+            return [
+                .target(name: "CtrlxSimulatorProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+            ]
+        case "ClaudeCodePluginCore",
+             "CodexPluginCoreTests",
+             "ClaudeCodePluginCoreTests":
+            return [
+                .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
+                .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
+            ]
         default:
             return []
         }
@@ -373,7 +397,7 @@ var targets: [Target] = [
             .ctrlxEncryption,
             .dependencies,
             .dependenciesMacros,
-        ]
+        ] + macOnlyTargetDependencies(for: "ClaudeCodePluginCore")
     ),
     .target(
         name: "CodexPluginCore",
@@ -562,7 +586,7 @@ var targets: [Target] = [
             .ctrlxPluginProtocol,
             .ctrlxEncryption,
             .dependenciesTestSupport,
-        ]
+        ] + macOnlyTargetDependencies(for: "ClaudeCodePluginCoreTests")
     ),
     .testTarget(
         name: "StopFinalityDatasetTests",
@@ -587,7 +611,7 @@ var targets: [Target] = [
             .ctrlxPluginProtocol,
             .ctrlxEncryption,
             .dependenciesTestSupport,
-        ]
+        ] + macOnlyTargetDependencies(for: "CodexPluginCoreTests")
     ),
     .testTarget(name: "OpenCodePluginCoreTests", dependencies: [.openCodePluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
     .testTarget(name: "AntigravityPluginCoreTests", dependencies: ["CSQLite", .antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .ctrlxEncryption, .dependenciesTestSupport]),
@@ -662,12 +686,31 @@ var targets: [Target] = [
 
 #if os(macOS)
     products.append(.executable(name: "CtrlxSimulatorHost", targets: ["CtrlxSimulatorHost"]))
+    products.append(.executable(name: "CtrlxVault", targets: ["CtrlxVault"]))
     targets.append(.target(name: "CtrlxBrowserBridge"))
     targets.append(.target(name: "CtrlxSimulatorProtocol"))
     targets.append(.target(name: "CtrlxSimulatorBridge", exclude: ["ThirdParty"], linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Foundation"), .linkedFramework("IOSurface"), .linkedFramework("Metal"), .linkedFramework("CoreGraphics"), .linkedFramework("Accelerate"), .linkedFramework("ImageIO")]))
     targets.append(.executableTarget(name: "CtrlxSimulatorHost", dependencies: ["CtrlxSimulatorBridge"]))
+    targets.append(.target(name: "CtrlxVaultProtocol"))
+    targets.append(.target(
+        name: "CtrlxVaultCore",
+        dependencies: ["CtrlxVaultProtocol", .dependencies, .dependenciesMacros],
+        linkerSettings: [
+            .linkedFramework("Security"),
+            .linkedFramework("LocalAuthentication"),
+            .linkedFramework("Network"),
+        ]
+    ))
+    targets.append(.executableTarget(
+        name: "CtrlxVault",
+        dependencies: ["CtrlxVaultProtocol", "CtrlxVaultCore"]
+    ))
+    targets.append(.testTarget(
+        name: "CtrlxVaultCoreTests",
+        dependencies: ["CtrlxVaultProtocol", "CtrlxVaultCore", .dependenciesTestSupport]
+    ))
     targets.append(.testTarget(name: "CtrlxSimulatorTests", dependencies: ["CtrlxSimulatorProtocol"]))
-    targets.append(.testTarget(name: "CtrlxCLITests", dependencies: ["CtrlxCLI", .dependenciesTestSupport]))
+    targets.append(.testTarget(name: "CtrlxCLITests", dependencies: ["CtrlxCLI", "CtrlxVaultProtocol", "CtrlxVaultCore", .dependenciesTestSupport]))
 #endif
 
 let package = Package(

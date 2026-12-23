@@ -9,7 +9,11 @@
         public init() { }
 
         public var body: some View {
-            DashboardView(store: coordinator.dashboardStore, endpoints: coordinator.dashboardEndpoints, sessions: { host in
+            DashboardView(
+                store: coordinator.dashboardStore,
+                endpoints: coordinator.dashboardEndpoints,
+                forceEndpoints: { coordinator.dashboardEndpoints(forceRefresh: true) },
+                sessions: { host in
                 if host == "local" {
                     return Set(coordinator.tmuxService.windows.map(\.sessionName)).sorted().map { .init(id: $0, title: $0) }
                 }

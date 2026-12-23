@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct NewAgentTabTests {
-    @Test("Agent cards select the configured default while explicit choices are preserved", arguments: ["codex", "claude-code"])
+    @Test("Untouched Agent cards submit nil so Host resolves project bindings while explicit choices are preserved", arguments: ["codex", "claude-code"])
     func initialProvider(pluginID: String) throws {
         let providerID = pluginID == "codex" ? "openai" : "anthropic"
         let agent = RoomLaunchAgent(
@@ -14,10 +14,11 @@ struct NewAgentTabTests {
             defaultProviderID: "custom"
         )
         let config = configuration(agents: [agent])
-        #expect(agent.initialProviderID == "custom")
+        #expect(agent.initialProviderID == nil)
+        #expect(agent.defaultProvider?.id == "custom")
         #expect(agent.orderedProviders.map(\.id) == ["custom", providerID])
-        #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: agent.initialProviderID).providerID == "custom")
-        #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: nil).providerID == "custom")
+        #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: agent.initialProviderID).providerID == nil)
+        #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: nil).providerID == nil)
         #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: providerID).providerID == providerID)
         #expect(try config.request(pluginID: agent.id, directory: "/repo", providerID: "custom").providerID == "custom")
     }
@@ -33,16 +34,18 @@ struct NewAgentTabTests {
         #expect(agent.orderedProviders.count == providers.count)
         #expect(agent.providers == providers)
         #expect(agent.providerID(for: "ark") == "ark")
+        #expect(agent.providerID(for: nil) == nil)
     }
 
-    @Test("Missing or stale default metadata preserves official-login and CLI choices", arguments: ["codex", "claude-code"], [nil, "removed"] as [String?])
+    @Test("Missing or stale default metadata preserves nil auto selection and explicit choices", arguments: ["codex", "claude-code"], [nil, "removed"] as [String?])
     func providerFallback(pluginID: String, defaultID: String?) {
         let official = pluginID == "codex" ? "openai" : "anthropic"
         let agent = RoomLaunchAgent(id: pluginID, name: pluginID, providers: [.init(id: "custom", name: "Custom"), .init(id: official, name: "Official")], defaultProviderID: defaultID)
         #expect(agent.defaultProvider == nil)
         #expect(agent.orderedProviders == agent.providers)
-        #expect(agent.initialProviderID == official)
+        #expect(agent.initialProviderID == nil)
         #expect(agent.providerID(for: nil) == nil)
+        #expect(agent.providerID(for: official) == official)
     }
 
     private func configuration(host: String? = nil, agents: [RoomLaunchAgent], reason: String? = nil) -> NewAgentTabConfiguration {

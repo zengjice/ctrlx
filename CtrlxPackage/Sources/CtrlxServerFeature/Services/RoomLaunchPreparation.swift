@@ -1,6 +1,9 @@
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 import Dependencies
 import Foundation
 
@@ -30,6 +33,41 @@ struct RoomLaunchPreparation: Sendable {
         self.createdWorktreeDirectory = nil
         self.environmentToUnset = Self.unique(fork.command.unsetEnvironment + fork.unsetEnvironment)
     }
+
+    #if os(macOS)
+        var vaultProxyLaunchInfo: VaultLaunchSpec.ProxyLaunchInfo? {
+            guard let launch else { return nil }
+            return VaultLaunchSpec.parseProxyLaunchInfo(command: launch.command, arguments: launch.args)
+        }
+
+        func withVaultStatusFile(_ statusFilePath: String) -> Self {
+            guard let launch, vaultProxyLaunchInfo != nil else { return self }
+            let updatedLaunch = LaunchCommand(
+                command: launch.command,
+                args: VaultLaunchSpec.insertingProxyStatusFile(statusFilePath, into: launch.args),
+                env: launch.env,
+                unsetEnvironment: launch.unsetEnvironment
+            )
+            return Self(
+                workingDirectory: workingDirectory,
+                launch: updatedLaunch,
+                createdWorktreeDirectory: createdWorktreeDirectory,
+                environmentToUnset: environmentToUnset
+            )
+        }
+
+        private init(
+            workingDirectory: String?,
+            launch: LaunchCommand?,
+            createdWorktreeDirectory: String?,
+            environmentToUnset: [String]
+        ) {
+            self.workingDirectory = workingDirectory
+            self.launch = launch
+            self.createdWorktreeDirectory = createdWorktreeDirectory
+            self.environmentToUnset = environmentToUnset
+        }
+    #endif
 
     static let launchPayloadOption = "@ctrlx-launch"
 
@@ -223,8 +261,52 @@ struct RoomLaunchPreparation: Sendable {
         return try await worktrees.inspect(directory)
     }
 
+    /// Preserves structured `VaultError` codes (`vault_cancelled`,
+    /// `vault_touch_id_required`, etc.) when a launch fails after creating a
+    /// worktree (`R07a`), while still appending the retained worktree location
+    /// to the error message.
+    func worktreeAwareError(_ error: Error) -> Error {
+        #if os(macOS)
+            if let vaultError = error as? VaultError {
+                guard createdWorktreeDirectory != nil else { return vaultError }
+                return WorktreeVaultLaunchError(
+                    vaultError: vaultError,
+                    descriptionText: failureDescription(vaultError)
+                )
+            }
+        #endif
+        if createdWorktreeDirectory != nil {
+            return APIError.notFound(failureDescription(error))
+        }
+        return error
+    }
+
     func failureDescription(_ error: any Error) -> String {
         error.localizedDescription + (createdWorktreeDirectory.map { "\nThe new worktree is kept at \($0). Check it before retrying." } ?? "")
+    }
+
+    /// Formats a remote launch error for `CommandResponseMessage.failure` so
+    /// `CLIRemoteHostBridge` preserves BOTH structured `[vault_*]` error codes
+    /// AND any retained worktree path (`R07a`) across both new-Room and
+    /// existing-Room (`--room`) launches.
+    static func remoteFailureMessage(
+        for error: any Error,
+        worktreeDescription: ((any Error) -> String)? = nil
+    ) -> String {
+        #if os(macOS)
+            if let wrapped = error as? WorktreeVaultLaunchError {
+                return "[\(wrapped.vaultError.errorCode)] \(wrapped.descriptionText)"
+            }
+            if let vaultError = error as? VaultError {
+                let detail = worktreeDescription?(vaultError) ?? vaultError.localizedDescription
+                return "[\(vaultError.errorCode)] \(detail)"
+            }
+        #endif
+        return worktreeDescription?(error) ?? error.localizedDescription
+    }
+
+    func remoteFailureMessage(for error: any Error) -> String {
+        Self.remoteFailureMessage(for: error) { failureDescription($0) }
     }
 
     enum LaunchError: Error, LocalizedError {
@@ -245,3 +327,17 @@ struct RoomLaunchPreparation: Sendable {
         }
     }
 }
+
+#if os(macOS)
+    /// Carries an underlying `VaultError` (preserving its exact JSON-RPC error
+    /// code in `APIRequestRouter`) together with a worktree-retained message
+    /// when Vault preflight or authorization fails after worktree creation (`R07a`).
+    struct WorktreeVaultLaunchError: Error, LocalizedError, Sendable {
+        let vaultError: VaultError
+        let descriptionText: String
+
+        var errorDescription: String? {
+            descriptionText
+        }
+    }
+#endif

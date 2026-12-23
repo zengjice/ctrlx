@@ -14,6 +14,7 @@ public struct DashboardRoomLink: Identifiable {
 @MainActor
 public struct DashboardView: View {
     private let endpoints: @MainActor () -> [DashboardEndpoint]
+    private let forceEndpoints: (@MainActor () -> [DashboardEndpoint])?
     private let sessions: @MainActor (String) -> [DashboardRoomLink]
     private let openSession: @MainActor (String, String) -> Void
     private let close: (@MainActor () -> Void)?
@@ -24,12 +25,14 @@ public struct DashboardView: View {
     public init(
         store: DashboardStore,
         endpoints: @escaping @MainActor () -> [DashboardEndpoint],
+        forceEndpoints: (@MainActor () -> [DashboardEndpoint])? = nil,
         sessions: @escaping @MainActor (String) -> [DashboardRoomLink] = { _ in [] },
         openSession: @escaping @MainActor (String, String) -> Void = { _, _ in },
         close: (@MainActor () -> Void)? = nil
     ) {
         self.store = store
         self.endpoints = endpoints
+        self.forceEndpoints = forceEndpoints
         self.sessions = sessions
         self.openSession = openSession
         self.close = close
@@ -108,7 +111,12 @@ public struct DashboardView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        Task { await store.refresh(endpoints()) }
+                        Task {
+                            await store.refreshForced(
+                                requiresFresh: forceEndpoints != nil,
+                                endpoints: forceEndpoints ?? endpoints
+                            )
+                        }
                     } label: { Label("Refresh", symbol: .arrowClockwise) }
                         .disabled(store.isRefreshing)
                         .accessibilityIdentifier("dashboard-refresh")
@@ -119,7 +127,12 @@ public struct DashboardView: View {
                     ProgressView()
                 }
             }
-            .refreshable { await store.refresh(endpoints()) }
+            .refreshable {
+                await store.refreshForced(
+                    requiresFresh: forceEndpoints != nil,
+                    endpoints: forceEndpoints ?? endpoints
+                )
+            }
         }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }

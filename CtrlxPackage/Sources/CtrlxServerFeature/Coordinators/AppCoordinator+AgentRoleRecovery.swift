@@ -480,14 +480,32 @@ extension AppCoordinator {
         title: String?
     ) async throws -> WorkspacePaneIdentity {
         let launch: RoomLaunchPreparation.AgentLaunch
+        #if os(macOS)
+            let vaultLaunch: TmuxService.PreparedVaultLaunch
+        #endif
         do {
             guard let provider = pluginRegistry?.core(descriptor.pluginID) as? any AgentSessionResuming else { throw AgentWorkflowError("The Agent plugin is unavailable.") }
             let command = try await provider.commandForResume(descriptor)
             let preparation = RoomLaunchPreparation(workingDirectory: descriptor.projectPath, fork: command)
-            guard let prepared = try tmuxService.agentLaunch(preparation) else { throw AgentWorkflowError("The Agent did not provide a resume command.") }
-            launch = prepared
+            #if os(macOS)
+                let preparedVault = try await tmuxService.prepareVaultLaunch(preparation)
+                guard let prepared = preparedVault.agentLaunch else {
+                    preparedVault.cleanup()
+                    throw AgentWorkflowError("The Agent did not provide a resume command.")
+                }
+                vaultLaunch = preparedVault
+                launch = prepared
+            #else
+                guard let prepared = try tmuxService.agentLaunch(preparation) else { throw AgentWorkflowError("The Agent did not provide a resume command.") }
+                launch = prepared
+            #endif
         } catch { throw AgentRoleRecovery.NotLaunched(reason: error.localizedDescription) }
-        guard let placement = orbieSessionPlacement else { throw AgentRoleRecovery.NotLaunched(reason: "The Orbie room is unavailable.") }
+        guard let placement = orbieSessionPlacement else {
+            #if os(macOS)
+                vaultLaunch.cleanup()
+            #endif
+            throw AgentRoleRecovery.NotLaunched(reason: "The Orbie room is unavailable.")
+        }
         let windowTitle = AgentRoleRecovery.normalizedRoleTitle(title) ?? "Resume"
         let identity: WorkspacePaneIdentity
         do {
@@ -507,8 +525,19 @@ extension AppCoordinator {
                 )
                 return .init(paneID: created.paneId, scope: .init(hostID: hostID, serverID: created.serverID), pluginID: descriptor.pluginID)
             }
+            #if os(macOS)
+                try await vaultLaunch.awaitReady()
+            #endif
         } catch let error as OrbieSessionPlacement.NotStarted {
+            #if os(macOS)
+                vaultLaunch.cleanup()
+            #endif
             throw AgentRoleRecovery.NotLaunched(reason: error.reason)
+        } catch {
+            #if os(macOS)
+                vaultLaunch.cleanup()
+            #endif
+            throw error
         }
         await refreshOrbieSessionPlacement(additional: [.init(hostID: hostID, paneID: identity.paneID)])
         let panes = await tmuxService.refreshAfterTabMove()

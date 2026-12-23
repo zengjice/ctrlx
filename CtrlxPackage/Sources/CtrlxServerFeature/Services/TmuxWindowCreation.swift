@@ -1,5 +1,10 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
+#endif
+import Dependencies
 import Foundation
 
 /// One Host-side entry point for local UI and Viewer requests. Plugin commands
@@ -51,6 +56,29 @@ enum TmuxWindowCreation {
         extraLaunchEnvironment: [String: String] = [:],
         beforeCreate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> String {
+        try await createWithResolvedProvider(
+            request,
+            core: core,
+            tmux: tmux,
+            expectedWorkspacePane: expectedWorkspacePane,
+            windowName: windowName,
+            creationID: creationID,
+            extraLaunchEnvironment: extraLaunchEnvironment,
+            beforeCreate: beforeCreate
+        ).paneID
+    }
+
+    @MainActor
+    static func createWithResolvedProvider(
+        _ request: CreateTmuxWindow,
+        core: (any PluginCore)?,
+        tmux: TmuxService,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        windowName: String? = nil,
+        creationID: UUID? = nil,
+        extraLaunchEnvironment: [String: String] = [:],
+        beforeCreate: (@Sendable () async throws -> Void)? = nil
+    ) async throws -> (paneID: String, resolvedProviderID: String?) {
         let identity = expectedWorkspacePane ?? tmux.panes.first { $0.sessionName == request.sessionName }?.workspaceIdentity
         // Validate the destination Room (and bound workspace identity when present)
         // against live tmux BEFORE preparing any Git worktree so missing or replaced
@@ -67,13 +95,26 @@ enum TmuxWindowCreation {
         try await beforeCreate?()
         let prepared = try await prepare(request, core: core).addingLaunchEnvironment(extraLaunchEnvironment)
         try await beforeCreate?()
+        let resolvedProviderID = prepared.launch?.env[AgentProviderEnvironment.markerKey] ?? request.providerID
+        #if os(macOS)
+            let vaultLaunch: TmuxService.PreparedVaultLaunch
+            do {
+                vaultLaunch = try await tmux.prepareVaultLaunch(prepared)
+            } catch {
+                throw prepared.worktreeAwareError(error)
+            }
+            let effectivePrepared = vaultLaunch.preparation
+            let agentLaunch = vaultLaunch.agentLaunch
+        #else
+            let effectivePrepared = prepared
+            let agentLaunch = try tmux.agentLaunch(effectivePrepared)
+        #endif
         let explicitName = windowName ?? request.windowName
-        let defaultName = request.worktree?.name ?? prepared.launch.map { URL(fileURLWithPath: $0.command).lastPathComponent }
+        let defaultName = request.worktree?.name ?? effectivePrepared.launch.map { URL(fileURLWithPath: $0.command).lastPathComponent }
         do {
-            let agentLaunch = try tmux.agentLaunch(prepared)
-            return try await tmux.newWindow(
+            let paneID = try await tmux.newWindow(
                 sessionName: request.sessionName,
-                workingDirectory: prepared.workingDirectory,
+                workingDirectory: effectivePrepared.workingDirectory,
                 windowName: explicitName ?? defaultName,
                 runCommand: agentLaunch?.command,
                 launchPayload: agentLaunch?.payload,
@@ -82,13 +123,20 @@ enum TmuxWindowCreation {
                 creationID: creationID,
                 beforeCreate: beforeCreate
             )
+            #if os(macOS)
+                try await vaultLaunch.awaitReady()
+            #endif
+            return (paneID, resolvedProviderID)
         } catch is CancellationError {
+            #if os(macOS)
+                vaultLaunch.cleanup()
+            #endif
             throw CancellationError()
         } catch {
-            if prepared.createdWorktreeDirectory != nil {
-                throw APIError.notFound(prepared.failureDescription(error))
-            }
-            throw error
+            #if os(macOS)
+                vaultLaunch.cleanup()
+            #endif
+            throw effectivePrepared.worktreeAwareError(error)
         }
     }
 }

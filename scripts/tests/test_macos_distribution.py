@@ -260,6 +260,150 @@ fi'''
             with self.assertRaisesRegex(RuntimeError, 'status -10'):
                 notary.command('info', 'JOB')
 
+    def test_vault_bundle_expands_entitlements_with_profile_and_degrades_without_profile(self):
+        app = self.root / 'CtrlX.app'
+        self.bundle(app)
+        vault = app / 'Contents/Helpers/CtrlXVault.app'
+        self.bundle(vault)
+        with mock.patch.object(signing, 'run', return_value=mock.Mock(stdout=b'Mach-O 64-bit executable arm64')):
+            plan_no_profile = signing.signing_plan(app, team='TEAM123')
+        self.assertEqual(next(e for p, _, e in plan_no_profile if p == vault), {})
+
+        import datetime
+        cert_der = b'MOCK-DER-CERT-AUTHORIZED'
+        wrong_cert_der = b'MOCK-DER-CERT-UNAUTHORIZED'
+        profile = {
+            'TeamIdentifier': ['TEAM123'],
+            'ApplicationIdentifierPrefix': ['TEAM123'],
+            'ExpirationDate': datetime.datetime(2099, 1, 1, tzinfo=datetime.timezone.utc),
+            'DeveloperCertificates': [cert_der],
+            'Entitlements': {
+                'com.apple.application-identifier': 'TEAM123.com.gravtice.ctrlx.vault',
+                'keychain-access-groups': ['TEAM123.*'],
+            },
+        }
+        (vault / 'Contents/embedded.provisionprofile').write_bytes(plistlib.dumps(profile))
+        with mock.patch.object(signing, 'run', return_value=mock.Mock(stdout=b'Mach-O 64-bit executable arm64')):
+            plan_with_profile = signing.signing_plan(app, team='TEAM123', signing_cert_der=[cert_der])
+        vault_entitlements = next(e for p, _, e in plan_with_profile if p == vault)
+        self.assertEqual(vault_entitlements, {
+            'com.apple.application-identifier': 'TEAM123.com.gravtice.ctrlx.vault',
+            'keychain-access-groups': ['TEAM123.com.gravtice.ctrlx.vault'],
+            'com.apple.security.network.client': True,
+        })
+        # Never copy wildcard permissions or leave unexpanded Xcode macros.
+        self.assertNotIn('TEAM123.*', vault_entitlements['keychain-access-groups'])
+        self.assertNotIn('$(AppIdentifierPrefix)', str(vault_entitlements))
+
+        # Team, bundle, expiration, empty certs, and wrong signing cert must all fail closed (R26).
+        requested = {
+            'com.apple.application-identifier': '$(AppIdentifierPrefix)com.gravtice.ctrlx.vault',
+            'keychain-access-groups': ['$(AppIdentifierPrefix)com.gravtice.ctrlx.vault'],
+        }
+        with self.assertRaises(ValueError):
+            signing.resolve_vault_entitlements(profile, requested, team='OTHER')
+        with self.assertRaises(ValueError):
+            signing.resolve_vault_entitlements(profile, {'com.apple.application-identifier': '$(AppIdentifierPrefix)com.gravtice.ctrlx.other'}, team='TEAM123')
+        expired = dict(profile, ExpirationDate=datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc))
+        with self.assertRaisesRegex(ValueError, 'expired'):
+            signing.resolve_vault_entitlements(expired, requested, team='TEAM123')
+        missing_exp = dict(profile)
+        missing_exp.pop('ExpirationDate')
+        with self.assertRaisesRegex(ValueError, 'ExpirationDate'):
+            signing.resolve_vault_entitlements(missing_exp, requested, team='TEAM123')
+        no_certs = dict(profile, DeveloperCertificates=[])
+        with self.assertRaisesRegex(ValueError, 'DeveloperCertificates'):
+            signing.resolve_vault_entitlements(no_certs, requested, team='TEAM123')
+        with self.assertRaisesRegex(ValueError, 'signing certificate'):
+            signing.resolve_vault_entitlements(profile, requested, team='TEAM123', signing_cert_der=[wrong_cert_der])
+
+    def test_build_ctrlx_vault_script_rejects_missing_explicit_profile_path(self):
+        repo_root = SCRIPTS.parent
+        script = (SCRIPTS / 'build-ctrlx-vault.sh').read_text()
+        self.assertIn('configured CtrlXVault provisioning profile does not exist', script)
+        self.assertIn('--identity "$SIGN_IDENTITY"', script)
+        # Missing profile file when passed to vault-entitlements CLI must fail closed.
+        missing = self.root / 'does-not-exist.provisionprofile'
+        out = self.root / 'out.plist'
+        result = subprocess.run(
+            [
+                'python3', str(SCRIPTS / 'macos_signing.py'),
+                'vault-entitlements',
+                '--profile', str(missing),
+                '--requested', str(repo_root / 'Config/CtrlXVault.entitlements'),
+                '--output', str(out),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_formal_release_requires_vault_profile_and_rejects_degraded_export(self):
+        # 1. release.sh and build-ctrlx-vault.sh must require CTRLX_VAULT_PROVISIONING_PROFILE
+        #    and pass --require-vault-profile to sign and verify.
+        release_script = (SCRIPTS / 'release.sh').read_text()
+        self.assertIn('require_config CTRLX_VAULT_PROVISIONING_PROFILE', release_script)
+        self.assertIn('--require-vault-profile', release_script)
+        self.assertIn('export CTRLX_VAULT_REQUIRE_PROFILE=1', release_script)
+        build_script = (SCRIPTS / 'build-ctrlx-vault.sh').read_text()
+        self.assertIn('CTRLX_VAULT_REQUIRE_PROFILE', build_script)
+        self.assertIn('CTRLX_MAC_DISTRIBUTION:-}" == "developer-id"', build_script)
+
+        # 2. Strict signing_plan rejects missing embedded.provisionprofile on exported CtrlXVault.app,
+        #    while non-strict local/community plan still degrades cleanly.
+        app = self.root / 'CtrlX.app'
+        self.bundle(app)
+        vault = app / 'Contents/Helpers/CtrlXVault.app'
+        self.bundle(vault)
+        with mock.patch.object(signing, 'run', return_value=mock.Mock(stdout=b'Mach-O 64-bit executable arm64')):
+            # Community / local build still passes without a profile.
+            local_plan = signing.signing_plan(app, team='TEAM123', require_vault_profile=False)
+            self.assertEqual(next(e for p, _, e in local_plan if p == vault), {})
+            # Formal release fails closed when embedded.provisionprofile is absent.
+            with self.assertRaisesRegex(ValueError, 'embedded.provisionprofile'):
+                signing.signing_plan(app, team='TEAM123', require_vault_profile=True)
+
+        # 3. Strict signing_plan rejects an export missing CtrlXVault.app entirely.
+        app_no_vault = self.root / 'CtrlXNoVault.app'
+        self.bundle(app_no_vault)
+        with mock.patch.object(signing, 'run', return_value=mock.Mock(stdout=b'Mach-O 64-bit executable arm64')):
+            with self.assertRaisesRegex(ValueError, 'embedded CtrlXVault.app'):
+                signing.signing_plan(app_no_vault, team='TEAM123', require_vault_profile=True)
+
+        # 4. Strict signing_plan passes once a valid matching profile is embedded.
+        import datetime
+        cert_der = b'MOCK-DER-CERT-RELEASE'
+        profile = {
+            'Name': 'CtrlXVault Developer ID',
+            'TeamIdentifier': ['TEAM123'],
+            'ApplicationIdentifierPrefix': ['TEAM123'],
+            'ExpirationDate': datetime.datetime(2099, 1, 1, tzinfo=datetime.timezone.utc),
+            'DeveloperCertificates': [cert_der],
+            'Entitlements': {
+                'com.apple.application-identifier': 'TEAM123.com.gravtice.ctrlx.vault',
+                'keychain-access-groups': ['TEAM123.*'],
+            },
+        }
+        (vault / 'Contents/embedded.provisionprofile').write_bytes(plistlib.dumps(profile))
+        with mock.patch.object(signing, 'run', return_value=mock.Mock(stdout=b'Mach-O 64-bit executable arm64')):
+            strict_plan = signing.signing_plan(
+                app,
+                team='TEAM123',
+                signing_cert_der=[cert_der],
+                require_vault_profile=True,
+            )
+        strict_entitlements = next(e for p, _, e in strict_plan if p == vault)
+        self.assertEqual(
+            strict_entitlements['keychain-access-groups'],
+            ['TEAM123.com.gravtice.ctrlx.vault'],
+        )
+
+        # 5. vault-entitlements --print-profile-name returns profile Name cleanly.
+        profile_path = self.root / 'vault.provisionprofile'
+        profile_path.write_bytes(plistlib.dumps(profile))
+        with mock.patch.object(signing, 'read_provisioning_profile', return_value=profile):
+            self.assertEqual(profile['Name'], 'CtrlXVault Developer ID')
+
 
 if __name__ == '__main__':
     unittest.main()

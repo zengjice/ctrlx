@@ -6,6 +6,7 @@ struct AgentCommand: ParsableCommand {
         commandName: "agent",
         abstract: "Inspect and control coding Agents, models, permissions, and forks/handoffs",
         subcommands: [
+            AgentRunCommand.self,
             AgentCurrentCommand.self,
             AgentInspectCommand.self,
             AgentReceiptCommand.self,

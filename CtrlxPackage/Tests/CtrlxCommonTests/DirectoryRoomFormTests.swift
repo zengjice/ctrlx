@@ -8,7 +8,7 @@
     @MainActor
     @Suite(.serialized)
     struct DirectoryRoomFormTests {
-        @Test("Directory launches select the Host default even when Agent or Provider metadata arrives late", arguments: ["codex", "claude-code"], ["immediate", "agents-late", "providers-late"])
+        @Test("Untouched directory launches omit explicit providerID so Host resolves project bindings before global defaults", arguments: ["codex", "claude-code"], ["immediate", "agents-late", "providers-late"])
         func defaultProvider(pluginID: String, metadata: String) async throws {
             let providerID = pluginID == "codex" ? "openai" : "anthropic"
             let agent = RoomLaunchAgent(
@@ -28,7 +28,7 @@
             try await fixture.submit()
             let request = try #require(fixture.state.requests.first)
             #expect(request.project?.pluginID == pluginID)
-            #expect(request.providerID == "custom")
+            #expect(request.providerID == nil)
         }
 
         @Observable @MainActor

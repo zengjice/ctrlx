@@ -25,5 +25,7 @@ disabled, including when the App is launched from a custom directory.
 If `ctrlx` is not found, run
 `"/Applications/CtrlX.app/Contents/MacOS/CtrlXCLI" --help` and use that quoted
 absolute executable path for the same commands. For a differently located App,
-use its `Contents/MacOS/CtrlXCLI`. `browser` and `ios` are subcommands of this
-executable, not separate CLI installations.
+use its `Contents/MacOS/CtrlXCLI`. `browser`, `ios`, `account`, `vault`, and
+`agent run` are subcommands of this executable, not separate CLI installations.
+`account`, `vault`, and `agent run` execute locally offline without requiring
+the CtrlX GUI Host socket and reject `--host`.

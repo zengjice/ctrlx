@@ -106,7 +106,8 @@ struct RoomLaunchAgentTests {
             .init(id: "codex", name: "Codex", providers: providers, defaultProviderID: "custom"),
         ])
         #expect(store.launchAgents(for: "office").first?.orderedProviders.map(\.id) == ["custom", "openai"])
-        #expect(store.launchAgents(for: "office").first?.initialProviderID == "custom")
+        #expect(store.launchAgents(for: "office").first?.defaultProvider?.id == "custom")
+        #expect(store.launchAgents(for: "office").first?.initialProviderID == nil)
 
         store.handlePluginPresentations(.init(pairId: "legacy", presentations: [presentation("codex", name: "Codex")]))
         #expect(store.launchAgents(for: "legacy").first?.providers.isEmpty == true)

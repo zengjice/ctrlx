@@ -3,6 +3,10 @@ import CodexPluginCore
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
+#endif
 import Dependencies
 import Foundation
 
@@ -14,20 +18,72 @@ extension AppCoordinator {
         return value
     }
 
-    func newAgentModelShortcuts(pluginID: String, providerID: String?) -> AgentModelShortcuts {
+    func newAgentModelShortcuts(
+        pluginID: String,
+        providerID: String?,
+        workingDirectory: String? = nil,
+        prepared: RoomLaunchPreparation? = nil
+    ) -> AgentModelShortcuts {
+        let effectiveProviderID = resolvedLaunchProviderIDForShortcuts(
+            pluginID: pluginID,
+            requestedProviderID: providerID,
+            workingDirectory: workingDirectory,
+            prepared: prepared
+        )
         let data = pluginSettingsData(id: pluginID)
         switch pluginID {
         case CodexPluginCore.pluginID:
-            return CodexSettings.decode(from: data).modelShortcuts(forProviderID: providerID)
+            return CodexSettings.decode(from: data).modelShortcuts(forProviderID: effectiveProviderID)
         case "traex":
             let settings = CodexSettings.decode(from: data)
-            return settings.modelShortcutDefaults[(providerID ?? settings.resolvedDefaultProviderID) ?? ""] ?? .init()
+            return settings.modelShortcutDefaults[(effectiveProviderID ?? settings.resolvedDefaultProviderID) ?? ""] ?? .init()
         case ClaudeCodePluginCore.pluginID:
-            let settings = ClaudeCodeSettings.decode(from: data)
-            return settings.modelShortcutDefaults[(providerID ?? settings.resolvedDefaultProviderID) ?? ""] ?? .init()
+            return ClaudeCodeSettings.decode(from: data).modelShortcuts(forProviderID: effectiveProviderID)
         default:
             return .init()
         }
+    }
+
+    private func resolvedLaunchProviderIDForShortcuts(
+        pluginID: String,
+        requestedProviderID: String?,
+        workingDirectory: String?,
+        prepared: RoomLaunchPreparation?
+    ) -> String? {
+        if let launched = prepared?.launch?.env[AgentProviderEnvironment.markerKey], !launched.isEmpty {
+            return launched
+        }
+        // Preserve Fork's explicit empty-string sentinel (`providerID == ""`).
+        if let requestedProviderID {
+            return requestedProviderID
+        }
+        #if os(macOS)
+            if ManagedAccountPlugin(rawValue: pluginID) != nil {
+                @Dependency(AccountRegistryClient.self) var registry
+                let cwd = (workingDirectory?.isEmpty == false) ? workingDirectory : nil
+                let resolved = try? registry.resolveLaunchTarget(pluginID, nil, cwd)
+                if let resolved, resolved.matchedProjectBinding {
+                    return resolved.providerID
+                }
+                let data = pluginSettingsData(id: pluginID)
+                let settingsDefault: String? = switch pluginID {
+                case CodexPluginCore.pluginID:
+                    CodexSettings.decode(from: data).defaultProviderID
+                case ClaudeCodePluginCore.pluginID:
+                    ClaudeCodeSettings.decode(from: data).defaultProviderID
+                default:
+                    nil
+                }
+                if let settingsDefault,
+                   !ManagedSubscriptionProviderID.isOfficialSubscription(settingsDefault, pluginID: pluginID) {
+                    return settingsDefault
+                }
+                if let resolved {
+                    return resolved.providerID
+                }
+            }
+        #endif
+        return nil
     }
 
     func forkAgentModelShortcuts(pluginID: String, providerID: String?) -> AgentModelShortcuts {
@@ -45,6 +101,16 @@ extension AppCoordinator {
             throw AgentModelError("Model shortcuts are not available for this Agent.")
         }
         let directory = FileManager.default.homeDirectoryForCurrentUser.path
+        // Custom API Providers use their configured model list directly so opening
+        // Settings → Model Shortcuts never invokes CtrlXVault or prompts Touch ID.
+        if let providerID {
+            if let codex = core as? CodexPluginCore, let custom = await codex.customProviderModelOptions(providerID: providerID) {
+                return custom
+            }
+            if let claude = core as? ClaudeCodePluginCore, let custom = await claude.customProviderModelOptions(providerID: providerID) {
+                return custom
+            }
+        }
         let launch: LaunchCommand
         if let providerID {
             guard

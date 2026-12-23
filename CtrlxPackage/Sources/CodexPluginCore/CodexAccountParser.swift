@@ -17,6 +17,64 @@ enum CodexAccountParser {
         let userID: String
     }
 
+    /// Lightweight non-secret identity extracted directly from `app-server`
+    /// responses so `keyring` credential mode (where `auth.json` is absent)
+    /// still detects account switches instead of comparing `nil == nil`.
+    struct LiveIdentity: Equatable, Sendable {
+        let accountType: String?
+        let email: String?
+        let accountID: String?
+    }
+
+    static func liveIdentity(reply: CodexAccountReply) -> LiveIdentity? {
+        let account = try? JSONDecoder().decode(AccountResponse.self, from: reply.account).account
+        let limitsAccountID = reply.limits.flatMap { try? JSONDecoder().decode(Limits.self, from: $0).accountId }
+        guard account != nil || limitsAccountID != nil else { return nil }
+        return LiveIdentity(accountType: account?.type, email: account?.email, accountID: limitsAccountID)
+    }
+
+    static func accountSnapshotIdentity(from accountData: Data) -> LiveIdentity? {
+        guard let decoded = try? JSONDecoder().decode(AccountResponse.self, from: accountData) else {
+            return nil
+        }
+        return LiveIdentity(
+            accountType: decoded.account?.type,
+            email: decoded.account?.email,
+            accountID: nil
+        )
+    }
+
+    /// Returns `false` when the reply's pre- and post-limits account snapshots
+    /// disagree (e.g. keyring account switched mid-refresh), when keyring mode
+    /// returns rate limits without a successful post-limits confirmation, or
+    /// when `auth.json` disagrees with `limits.accountId`.
+    static func isReplyIdentityConsistent(reply: CodexAccountReply, fileIdentity: AuthIdentity?) -> Bool {
+        if fileIdentity == nil, reply.limits != nil {
+            guard
+                let confirmed = reply.confirmedAccount,
+                let before = accountSnapshotIdentity(from: reply.account),
+                let after = accountSnapshotIdentity(from: confirmed),
+                before == after else {
+                return false
+            }
+        } else if let confirmed = reply.confirmedAccount {
+            guard
+                let before = accountSnapshotIdentity(from: reply.account),
+                let after = accountSnapshotIdentity(from: confirmed),
+                before == after else {
+                return false
+            }
+        }
+        if let fileIdentity,
+           let limitsData = reply.limits,
+           let limitsAccountID = (try? JSONDecoder().decode(Limits.self, from: limitsData))?.accountId,
+           !limitsAccountID.isEmpty,
+           limitsAccountID != fileIdentity.accountID {
+            return false
+        }
+        return true
+    }
+
     static func identity(auth: Data?) -> AuthIdentity? {
         guard
             let auth,
@@ -61,6 +119,7 @@ enum CodexAccountParser {
             base.detail = "Waiting for quota information from Codex."
             return [base]
         }
+        let resetCreditsCount = result.rateLimitResetCredits?.availableCount
         return buckets.keys.sorted().compactMap { key in
             guard let bucket = buckets[key] else { return nil }
             var account = base
@@ -81,7 +140,14 @@ enum CodexAccountParser {
             }
             account.availability = account.windows.isEmpty ? .waiting : .available
             account.detail = bucket.limitName ?? (key == "codex" ? nil : key)
-            account.credits = bucket.credits.map { .init(balance: $0.balance, unlimited: $0.unlimited ?? false) }
+            if bucket.credits != nil || resetCreditsCount != nil {
+                account.credits = DashboardCredits(
+                    balance: bucket.credits?.balance,
+                    unlimited: bucket.credits?.unlimited ?? false,
+                    resetCredits: nil,
+                    resetCreditsAvailableCount: resetCreditsCount
+                )
+            }
             account.limitReached = bucket.rateLimitReachedType.map { !$0.isEmpty }
             if account.credits != nil {
                 account.availability = .available
@@ -105,6 +171,11 @@ enum CodexAccountParser {
         let accountId: String?
         let rateLimits: Bucket?
         let rateLimitsByLimitId: [String: Bucket]?
+        let rateLimitResetCredits: ResetCreditsSummary?
+    }
+
+    private struct ResetCreditsSummary: Decodable {
+        let availableCount: Int
     }
 
     private struct Bucket: Decodable {

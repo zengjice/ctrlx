@@ -20,7 +20,9 @@ public extension APIPaneInfo {
         yoloMode: Bool?,
         permissionMode: String?,
         hasOpenForm: Bool?,
-        progress: TerminalProgressState?
+        progress: TerminalProgressState?,
+        providerID: String? = nil,
+        accountAlias: String? = nil
     ) {
         let encodedProgress: JSONValue? = if let progress, progress != .removed {
             Self.encodeProgress(progress)
@@ -44,7 +46,9 @@ public extension APIPaneInfo {
             yoloMode: yoloMode,
             permissionMode: permissionMode,
             hasOpenForm: hasOpenForm,
-            progress: encodedProgress
+            progress: encodedProgress,
+            providerID: providerID,
+            accountAlias: accountAlias
         )
     }
 

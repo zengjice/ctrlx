@@ -90,7 +90,7 @@
                 #expect(after.env == before.env)
                 #expect(after.env[AgentProviderEnvironment.markerKey] == providerID)
                 #expect(after.env[pluginID != "claude-code" ? "OPENAI_API_KEY" : "ANTHROPIC_AUTH_TOKEN"] == "fixture-key")
-                #expect(await core.providerOptions().contains(AgentProviderOption(id: providerID, name: edited.name)))
+                #expect(await core.providerOptions().contains { $0.id == providerID && $0.name == edited.name })
                 if pluginID != "claude-code" {
                     #expect(after.args.contains(#"model_reasoning_effort="xhigh""#))
                 } else {
@@ -154,7 +154,10 @@
             let sheet = withDependencies {
                 $0[SecretsService.self] = .inMemory()
             } operation: {
-                AgentProviderEditorSheet(presentation: presentation, onSave: { _ in Issue.record("Rendering must not save") })
+                AgentProviderEditorSheet(presentation: presentation, onSave: { _ in
+                    Issue.record("Rendering must not save")
+                    return nil
+                })
             }
             let view = NSHostingView(rootView: sheet.environment(\.colorScheme, .light))
             let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 520, height: 560), styleMask: [.borderless], backing: .buffered, defer: false)

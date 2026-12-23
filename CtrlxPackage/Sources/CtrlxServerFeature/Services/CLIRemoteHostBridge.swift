@@ -2268,7 +2268,8 @@
             switch result {
             case let .success(response):
                 guard response.success else {
-                    throw BridgeError(code: "remote_command_failed", message: response.error ?? "Remote Host rejected the command.")
+                    let raw = response.error ?? "Remote Host rejected the command."
+                    throw Self.remoteRejectionError(raw)
                 }
                 return response
             case let .failure(error):
@@ -2278,10 +2279,19 @@
                 if
                     let relayError = error as? ViewerRelayClientError,
                     case let .commandFailed(message) = relayError {
-                    throw BridgeError(code: "remote_command_failed", message: message)
+                    throw Self.remoteRejectionError(message)
                 }
                 throw BridgeError(code: "remote_transport_error", message: error.localizedDescription)
             }
+        }
+
+        nonisolated private static func remoteRejectionError(_ message: String) -> BridgeError {
+            if message.hasPrefix("[vault_"), let close = message.firstIndex(of: "]") {
+                let code = String(message[message.index(after: message.startIndex)..<close])
+                let detail = String(message[message.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+                return BridgeError(code: code, message: detail.isEmpty ? message : detail)
+            }
+            return BridgeError(code: "remote_command_failed", message: message)
         }
 
         private static func sendRawCommand(

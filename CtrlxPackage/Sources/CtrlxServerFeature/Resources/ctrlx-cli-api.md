@@ -1356,7 +1356,7 @@ than client-supplied flags or environment variables:
 ### Agent Session Control Plane Commands
 
 - `rename-window <window> <name> [--sync-agent] [--expected-conversation ID] [--expected-runtime ID]` (`window.set_name`) — Stage A tmux tab rename always succeeds independently; Stage B optionally syncs the active verified Agent title and returns structured `agent_sync`.
-- `agent inspect [--pane %id]` (`agent.inspect`) — Returns full control target, native/effective conversation ID, workflow occupancy (`workflow`), model shortcuts (`model_shortcuts`), YOLO/permission mode, open form, handoff, and recovery status.
+- `agent inspect [--pane %id]` (`agent.inspect`) — Returns full control target, native/effective conversation ID, non-secret `provider_id` and `account_alias`, workflow occupancy (`workflow`), model shortcuts (`model_shortcuts`), YOLO/permission mode, open form, handoff, and recovery status.
 - `agent sync-title <window_id> <title> --conversation ID --runtime ID [--plugin ID]` (`agent.title.sync`) — Retries Agent session title synchronization only without touching the tmux window name.
 - `agent model list|set|shortcuts` (`agent.model.list`, `agent.model.set`, `agent.model.shortcuts`) — Inspects/updates per-pane model & effort; `set` requires `--expected-conversation` to prevent cross-session miswrites; `shortcuts` accepts `show|hide [--model ID] [--effort LEVEL]` or `--hide-model/--hide-effort`.
 - `agent yolo [status|on|off]` (`agent.yolo.get`, `agent.yolo.set`) — Inspects or toggles YOLO mode (`on` is Tier 3B).
@@ -1401,7 +1401,24 @@ local Mac App's authenticated E2EE `ViewerConnection` (`CLIRemoteHostBridge`):
   verbatim without local `~` or CWD expansion.
 - Strictly local commands (`ping`, `wait-ready`, `identify`,
   `current-room`, `set-env`, `set-layout`, `set-progress`, `doctor`, `cache`, `relay`,
-  `plugin`, `agent-plugin`, `agent current/receipt/fork`, `context`, `apply`, `edit`,
+  `plugin`, `agent-plugin`, `agent current/receipt/fork/run`, `account`, `vault`, `context`, `apply`, `edit`,
   `notify`, `find-emoji`, `hosts list/workspace/reconnect`, `app update`, `pairing`,
   `license`, `feishu`, `events`, `wait`, `stream`, `orbie`, Tier 1 `workflow status/attachments/complete-step/exit-loop/finish`)
   reject `--host` client-side before opening a socket connection.
+
+### Local Offline Account & Vault Commands (`account`, `vault`, `agent run`)
+
+These commands operate directly on the local Mac without requiring the CtrlX GUI Host
+socket and always reject `--host <pairID>`. All `--json` outputs and errors follow the
+standard `{"id","ok",...}` envelope (`--` separates passthrough args for `agent run`):
+
+- `ctrlx account add <codex|claude-code> <alias>` — Allocates an isolated directory (`~/.ctrlx/a/cN` or `kN`), runs native CLI login with scrubbed API environment variables, detects duplicate official accounts, and registers the alias in `~/.ctrlx/vault/accounts.json` (`0600`).
+- `ctrlx account ls [--plugin <codex|claude-code>] [--refresh] [--json]` — Lists default and managed subscription accounts with unified Provider IDs (`openai:c1`, `anthropic:k1`) and active directory resolution.
+- `ctrlx account use <codex|claude-code> <alias|id|provider_id|default> [--here]` — Sets the global default subscription account or binds it to the current working directory.
+- `ctrlx account rm <codex|claude-code> <alias|id|provider_id> [--purge-dir]` — Removes an account entry while preserving files on disk; `--purge-dir` requires an interactive TTY confirmation matching the alias.
+- `ctrlx vault status [--json]` — Reports `CtrlXVault.app` Data Protection Keychain capability (or graceful degradation on unsigned/community builds without a provisioning profile).
+- `ctrlx vault set --plugin <codex|claude-code> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token>` — Stores an origin-bound API key in `CtrlXVault.app` via Touch ID (secret read from TTY/stdin, never argv; never provides `get`/`export`).
+- `ctrlx vault ls [--plugin <codex|claude-code>] [--json]` — Lists non-secret Vault provider bindings from `~/.ctrlx/vault/providers.json`.
+- `ctrlx vault rm --plugin <codex|claude-code> --provider <id>` — Deletes a Vault key after Touch ID verification.
+- `ctrlx vault migrate [--plugin <codex|claude-code>] [--delete-legacy]` — Interactively migrates legacy `login.keychain-db` custom Provider keys into `CtrlXVault`.
+- `ctrlx agent run <codex|claude-code> [-a <alias>] [--provider <id>] [-- <extra-args...>]` — Launches Codex or Claude Code locally with the selected subscription account or Tier-3 `CtrlXVault` loopback placeholder proxy, preserving `native_chat.py` inside CtrlX panes.

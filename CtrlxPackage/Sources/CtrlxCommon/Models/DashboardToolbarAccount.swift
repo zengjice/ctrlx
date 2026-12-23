@@ -20,6 +20,14 @@ public struct DashboardToolbarAccount: Identifiable, Sendable {
         "\(account.providerName) · \(account.label)"
     }
 
+    /// Returns this group's local-Host `DashboardAccount`, or `nil` when the
+    /// account only exists on remote Hosts. Local actions (Set Default, New
+    /// Session) must strictly use this local account instead of `account`
+    /// (which may come from a remote Host with an identically named local path).
+    public var localAccount: DashboardAccount? {
+        group.sources.first(where: { $0.host.isLocal })?.account
+    }
+
     public init?(group: DashboardAccountGroup, at now: Date) {
         guard
             let selection = group.selection, selection.source.account.availability != .unsupported,

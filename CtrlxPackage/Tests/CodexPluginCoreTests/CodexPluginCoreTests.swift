@@ -243,10 +243,11 @@ struct CodexPluginCoreTests {
             try await core.initialize(environment, host: MockPluginHost())
 
             let custom = try #require(try await core.commandForLaunch(projectPath: "/repo", providerID: nil))
-            #expect(custom.env == [
-                "CUSTOM_API_KEY": "fixture-key",
-                AgentProviderEnvironment.markerKey: profile.id,
-            ])
+            #expect(custom.env["CUSTOM_API_KEY"] == "fixture-key")
+            #expect(custom.env[AgentProviderEnvironment.markerKey] == profile.id)
+            #if os(macOS)
+                #expect(custom.env["CODEX_HOME"]?.isEmpty == false)
+            #endif
             #expect(custom.args.contains(#"model_provider="custom""#))
             #expect(custom.args.contains(#"model_reasoning_effort="high""#))
             #expect(custom.args.contains(catalogArgument(environment: environment, providerID: profile.id)))
