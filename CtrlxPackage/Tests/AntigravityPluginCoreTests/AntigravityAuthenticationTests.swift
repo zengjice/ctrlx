@@ -86,6 +86,7 @@ struct AntigravityAuthenticationTests {
             #expect(command.args.contains("plan"))
             let settings = try #require(command.args.first { $0.hasPrefix("{") })
             #expect(AntigravityPluginCore.safeInlineSettings(settings)?["agentViewOnStart"] as? Bool == (version == "1.6.0" ? false : nil))
+            #expect(AntigravityPluginCore.safeInlineSettings(settings)?["showFeedbackSurvey"] as? Bool == false)
         }
     }
 
@@ -103,7 +104,7 @@ struct AntigravityAuthenticationTests {
             let launch = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: "adc"))
             #expect(launch.env["AGY_ADC_AUTH"] == "true")
             #expect(launch.unsetEnvironment.contains("GEMINI_API_KEY"))
-            #expect(launch.args.contains(#"{"altScreenMode":"always","modelProvider":""}"#))
+            #expect(launch.args.contains(#"{"altScreenMode":"always","modelProvider":"","showFeedbackSurvey":false}"#))
             let source = AgentResumeInvocation(executable: "/fixture/agy", arguments: launch.args, configurationRoots: ["GOOGLE_APPLICATION_CREDENTIALS": "/private/adc.json", "XDG_CONFIG_HOME": "/private/config"], providerID: "adc", version: "1.5.27", processVersion: "1.5.27")
             let id = "11111111-1111-4111-8111-111111111111"
             let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: source)
@@ -243,7 +244,7 @@ struct AntigravityAuthenticationTests {
             #expect(launch.env["GEMINI_API_KEY"] == "fixture-private-key")
             #expect(launch.env[AgentProviderEnvironment.markerKey] == "gemini")
             #expect(!launch.args.joined().contains("fixture-private-key"))
-            #expect(launch.args.contains(#"{"altScreenMode":"always","modelProvider":"gemini"}"#))
+            #expect(launch.args.contains(#"{"altScreenMode":"always","modelProvider":"gemini","showFeedbackSurvey":false}"#))
             #expect(launch.args.suffix(2) == ["--mode", "plan"])
             let native = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: "cli"))
             #expect(native.env["GEMINI_API_KEY"] == nil)
@@ -272,7 +273,7 @@ struct AntigravityAuthenticationTests {
             try await secrets.storeSecret("rotated-key", AntigravityAuthentication.geminiKeychainAccount)
             let resumed = try await core.commandForResume(descriptor)
             #expect(resumed.command.env["GEMINI_API_KEY"] == "rotated-key")
-            #expect(resumed.command.args.contains(#"{"altScreenMode":"always","modelProvider":"gemini"}"#))
+            #expect(resumed.command.args.contains(#"{"altScreenMode":"always","modelProvider":"gemini","showFeedbackSurvey":false}"#))
             try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
             await #expect(throws: AgentProviderError.self) { try await core.commandForResume(descriptor) }
         }

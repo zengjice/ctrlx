@@ -8,7 +8,7 @@ import Foundation
 /// Installation, supervision, state and telemetry keep their existing owner.
 public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProviding, AgentPromptProviding, AgentSessionRenaming, PluginDeferredIngress, PluginAutomaticPermissionDelivery {
     public static let pluginID = "antigravity"
-    public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always"}"#]
+    public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always","showFeedbackSurvey":false}"#]
     static let supportedCLIVersions = "agy 1.5.x or 1.6.x"
     public nonisolated let sidecar: any PluginCore
     let chatHistory = AntigravityContextExporter.ChatHistory()

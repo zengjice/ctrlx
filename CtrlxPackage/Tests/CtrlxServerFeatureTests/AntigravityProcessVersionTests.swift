@@ -179,7 +179,7 @@ struct AntigravityProcessVersionTests {
                         let saved = try JSONDecoder().decode(AgentResumeDescriptor.self, from: JSONEncoder().encode(descriptor))
                         let launch = try await core.commandForExitAndResume(saved)
                         #expect(launch.resume.command.args.contains("--no-server"))
-                        #expect(launch.resume.command.args.contains(#"{"agentViewOnStart":false,"altScreenMode":"always"}"#))
+                        #expect(launch.resume.command.args.contains(#"{"agentViewOnStart":false,"altScreenMode":"always","showFeedbackSurvey":false}"#))
                         #expect(launch.resume.command.args.suffix(2) == ["--conversation", id])
                         #expect(launch.resume.command.args.contains("gemini-4-neon-high"))
                         #expect(launch.resume.command.args.contains("plan"))

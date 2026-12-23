@@ -464,7 +464,7 @@ class AntigravityTests(unittest.TestCase):
     def test_launch_uses_process_local_fullscreen_settings(self):
         with patch.object(self.sidecar.shutil, 'which', return_value=None), patch.object(Path, 'home', return_value=Path('/missing-home')):
             self.sidecar.handle_command_for_launch(1, {})
-        self.assertEqual(self.results[-1], dict(command='agy', args=['--settings', '{"altScreenMode":"always"}'], env={}))
+        self.assertEqual(self.results[-1], dict(command='agy', args=['--settings', '{"altScreenMode":"always","showFeedbackSurvey":false}'], env={}))
         self.sidecar.SETTINGS['command_path']='/custom/agy'
         self.sidecar.handle_command_for_launch(1, {})
         self.assertEqual(self.results[-1]['command'], '/custom/agy')

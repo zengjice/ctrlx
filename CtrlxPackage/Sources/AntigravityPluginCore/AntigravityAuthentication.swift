@@ -77,6 +77,7 @@ extension AntigravityPluginCore: AgentProviderSelecting {
             settings.removeValue(forKey: "modelProvider")
         }
         settings["altScreenMode"] = settings["altScreenMode"] ?? "always"
+        settings["showFeedbackSurvey"] = settings["showFeedbackSurvey"] ?? false
         let data = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
         return .init(
             command: launch.command,
@@ -89,12 +90,16 @@ extension AntigravityPluginCore: AgentProviderSelecting {
     static func safeInlineSettings(_ value: String) -> [String: Any]? {
         guard
             let values = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
-            !values.isEmpty, Set(values.keys).isSubset(of: ["altScreenMode", "modelProvider", "agentViewOnStart"]),
+            !values.isEmpty, Set(values.keys).isSubset(of: ["altScreenMode", "modelProvider", "agentViewOnStart", "showFeedbackSurvey"]),
             values["altScreenMode"].map({ ["always", "default", "never"].contains($0 as? String ?? "") }) ?? true,
             values["modelProvider"].map({ ($0 as? String).map(["", "gemini"].contains) ?? false }) ?? true,
             values["agentViewOnStart"].map({ value in
                 guard let boolean = value as? NSNumber else { return false }
                 return CFGetTypeID(boolean) == CFBooleanGetTypeID() && !boolean.boolValue
+            }) ?? true,
+            values["showFeedbackSurvey"].map({ value in
+                guard let boolean = value as? NSNumber else { return false }
+                return CFGetTypeID(boolean) == CFBooleanGetTypeID()
             }) ?? true else { return nil }
         return values
     }

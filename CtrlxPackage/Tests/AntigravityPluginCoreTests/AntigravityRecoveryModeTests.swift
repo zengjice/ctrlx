@@ -65,6 +65,7 @@ struct AntigravityRecoveryModeTests {
     @Test(arguments: [
         [], ["--no-server"], ["--settings", #"{"agentViewOnStart":false}"#],
         standalone + ["--settings", #"{"altScreenMode":"never"}"#],
+        standalone + ["--settings", #"{"showFeedbackSurvey":false}"#],
         ["--no-server", "--settings", #"{"agentViewOnStart":0}"#],
     ])
     func unverified16ModeCannotCaptureOrConsumeARecovery(arguments: [String]) async throws {
@@ -81,7 +82,11 @@ struct AntigravityRecoveryModeTests {
         }
     }
 
-    @Test(arguments: [standalone, ["--no-server", "--settings", #"{"altScreenMode":"never"}"#, "--settings", #"{"agentViewOnStart":false}"#]])
+    @Test(arguments: [
+        standalone,
+        ["--no-server", "--settings", #"{"altScreenMode":"never"}"#, "--settings", #"{"agentViewOnStart":false}"#],
+        ["--no-server", "--settings", #"{"agentViewOnStart":false,"altScreenMode":"always","showFeedbackSurvey":false}"#],
+    ])
     func explicitStandaloneModeSurvives16PatchesAndDowngrade(arguments: [String]) async throws {
         let core = AntigravityPluginCore(sidecar: EchoPluginCore()), id = UUID().uuidString
         let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: .init(executable: "/fixture/agy", arguments: arguments, version: "1.6.0"))
@@ -93,6 +98,9 @@ struct AntigravityRecoveryModeTests {
             } operation: {
                 let launch = try await core.commandForExitAndResume(descriptor)
                 #expect(launch.resume.command.args.suffix(2) == ["--conversation", id])
+                let settings = try #require(launch.resume.command.args.first { $0.hasPrefix("{") })
+                #expect(AntigravityPluginCore.safeInlineSettings(settings)?["showFeedbackSurvey"] as? Bool == false)
+                #expect(AntigravityPluginCore.safeInlineSettings(settings)?["agentViewOnStart"] as? Bool == (current.hasPrefix("1.6.") ? false : nil))
             }
         }
     }

@@ -144,7 +144,9 @@ struct TerminalAgentShellIntegrationTests {
         #expect(!result.stdoutString.contains("<--dangerously-bypass-hook-trust>"))
     }
 
-    @Test("Manual agy interactive launches use a process-local full-screen buffer", arguments: [
+    private let antigravityDefaults = ["--settings", #"{"altScreenMode":"always","showFeedbackSurvey":false}"#]
+
+    @Test("Manual agy interactive launches use process-local full-screen and no-survey settings", arguments: [
         "", "-c", "--continue", "--conversation exact-session", "-r exact-session",
         "--model models --effort high", "--prompt-interactive 'models'", "-- 'models'",
         "--new-project --sandbox",
@@ -152,10 +154,10 @@ struct TerminalAgentShellIntegrationTests {
     func antigravityInteractive(arguments: String) async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
-        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: "__ctrlx_install_agy; agy \(arguments)")
+        let result = try await fixture.run(defaults: [], antigravityDefaults: antigravityDefaults, command: "__ctrlx_install_agy; agy \(arguments)")
         #expect(result.isSuccess)
         #expect(result.stdoutString.components(separatedBy: "<--settings>").count == 2)
-        #expect(result.stdoutString.contains(#"<{"altScreenMode":"always"}>"#))
+        #expect(result.stdoutString.contains(#"<{"altScreenMode":"always","showFeedbackSurvey":false}>"#))
     }
 
     @Test("agy maintenance and print commands pass through unchanged", arguments: [
@@ -169,9 +171,10 @@ struct TerminalAgentShellIntegrationTests {
     func antigravityMaintenance(arguments: String) async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
-        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: "__ctrlx_install_agy; agy \(arguments)")
+        let result = try await fixture.run(defaults: [], antigravityDefaults: antigravityDefaults, command: "__ctrlx_install_agy; agy \(arguments)")
         #expect(result.isSuccess)
         #expect(!result.stdoutString.contains("altScreenMode"))
+        #expect(!result.stdoutString.contains("showFeedbackSurvey"))
     }
 
     @Test("agy respects explicit inline or file settings without adding a second override", arguments: [
@@ -183,7 +186,7 @@ struct TerminalAgentShellIntegrationTests {
     func antigravityExplicitSettings(arguments: String) async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
-        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: "__ctrlx_install_agy; agy \(arguments)")
+        let result = try await fixture.run(defaults: [], antigravityDefaults: antigravityDefaults, command: "__ctrlx_install_agy; agy \(arguments)")
         #expect(result.isSuccess)
         #expect(result.stdoutString.components(separatedBy: "--settings").count == 2)
     }
@@ -195,17 +198,18 @@ struct TerminalAgentShellIntegrationTests {
     func antigravityUserOverride(rc: String) async throws {
         let fixture = try Fixture(extraRC: rc)
         defer { fixture.cleanup() }
-        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: "__ctrlx_install_agy; agy")
+        let result = try await fixture.run(defaults: [], antigravityDefaults: antigravityDefaults, command: "__ctrlx_install_agy; agy")
         #expect(result.isSuccess)
         #expect(result.stdoutString.contains("USER_AGY"))
         #expect(!result.stdoutString.contains("altScreenMode"))
+        #expect(!result.stdoutString.contains("showFeedbackSurvey"))
     }
 
     @Test("agy keeps argv, exit status and the user's rc; command bypass stays native")
     func antigravityShellBehavior() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
-        let result = try await fixture.run(defaults: [], antigravityDefaults: ["--settings", #"{"altScreenMode":"always"}"#], command: #"""
+        let result = try await fixture.run(defaults: [], antigravityDefaults: antigravityDefaults, command: #"""
         __ctrlx_install_agy
         CODEX_FIXTURE_EXIT=37 agy --conversation 'session with spaces' -- 'literal $(touch SHOULD_NOT_EXIST)'
         print -r -- "EXIT=$?;RC=$RC_ORDER;HOOKS=${precmd_functions[*]}"
@@ -669,7 +673,7 @@ struct TerminalAgentShellIntegrationTests {
     @MainActor
     func antigravityTmuxWiring() async throws {
         let prepared = LockIsolated<[[String]]>([])
-        let defaults = ["--settings", #"{"altScreenMode":"always"}"#]
+        let defaults = antigravityDefaults
         try await withDependencies {
             $0[TerminalAgentShellFiles.self].prepare = { codex, traex, agy in
                 #expect(codex.isEmpty && traex.isEmpty)

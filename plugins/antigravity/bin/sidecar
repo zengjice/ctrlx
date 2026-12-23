@@ -406,7 +406,7 @@ def handle_apply_settings(req_id, params):
 
 
 def handle_command_for_launch(req_id, params):
-    args = ['--settings', '{"altScreenMode":"always"}']
+    args = ['--settings', '{"altScreenMode":"always","showFeedbackSurvey":false}']
     if SETTINGS.get('native_mode') in ('auto','accept-edits','plan'):
         args += ['--mode', SETTINGS['native_mode']]
     if SETTINGS.get('native_agent'):

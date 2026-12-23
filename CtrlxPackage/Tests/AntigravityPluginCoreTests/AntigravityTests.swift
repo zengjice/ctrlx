@@ -230,14 +230,46 @@ struct AntigravityTests {
     @Test("Recovery keeps display-only settings without persisting arbitrary configuration")
     func resumeDisplaySettings() throws {
         let defaults = AntigravityPluginCore.terminalLaunchArguments
+        #expect(defaults == ["--settings", #"{"altScreenMode":"always","showFeedbackSurvey":false}"#])
         #expect(try AntigravityPluginCore.capture(defaults + ["--continue"]) == defaults)
         let inline = ["--settings", #"{"altScreenMode":"never"}"#]
         #expect(try AntigravityPluginCore.capture(inline) == inline)
         #expect(try AntigravityPluginCore.capture(["--settings", #"{"altScreenMode":"always","agentViewOnStart":false}"#]).count == 2)
+        #expect(try AntigravityPluginCore.capture(["--settings", #"{"altScreenMode":"always","agentViewOnStart":false,"showFeedbackSurvey":false}"#]).count == 2)
+        #expect(try AntigravityPluginCore.capture(["--settings", #"{"altScreenMode":"never","showFeedbackSurvey":true}"#]) == ["--settings", #"{"altScreenMode":"never","showFeedbackSurvey":true}"#])
         #expect(try AntigravityPluginCore.capture([#"--settings={"altScreenMode":"default"}"#]) == ["--settings", #"{"altScreenMode":"default"}"#])
-        for value in ["/private/settings.json", #"{"altScreenMode":"always","apiKey":"secret"}"#, #"{"altScreenMode":"unknown"}"#, #"{"agentViewOnStart":true}"#, #"{"agentViewOnStart":"false"}"#] {
+        for value in [
+            "/private/settings.json",
+            #"{"altScreenMode":"always","apiKey":"secret"}"#,
+            #"{"altScreenMode":"unknown"}"#,
+            #"{"agentViewOnStart":true}"#,
+            #"{"agentViewOnStart":"false"}"#,
+            #"{"showFeedbackSurvey":0}"#,
+            #"{"showFeedbackSurvey":"false"}"#,
+        ] {
             #expect(throws: AgentResumeConfigurationError.self) {
                 try AntigravityPluginCore.capture(["--settings", value])
+            }
+        }
+    }
+
+    @Test("Resume defaults showFeedbackSurvey to false for legacy sources while preserving explicit overrides")
+    func resumeFeedbackSurveyDefaultAndOverride() async throws {
+        let id = "11111111-1111-4111-8111-111111111111"
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        for (sourceArgs, expectedSettings) in [
+            (["--settings", #"{"altScreenMode":"never"}"#], #"{"altScreenMode":"never","showFeedbackSurvey":false}"#),
+            (["--settings", #"{"altScreenMode":"never","showFeedbackSurvey":true}"#], #"{"altScreenMode":"never","showFeedbackSurvey":true}"#),
+            (["--settings", #"{"showFeedbackSurvey":true}"#], #"{"altScreenMode":"always","showFeedbackSurvey":true}"#),
+        ] {
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: sourceArgs, version: "1.5.32", processVersion: "1.5.32")
+            let descriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: invocation)
+            try await withDependencies {
+                $0[AntigravitySessionClient.self].verify = { _, actual in #expect(actual == id) }
+                $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data("1.5.32\n".utf8), stderr: Data()) }
+            } operation: {
+                let launch = try await core.commandForResume(descriptor)
+                #expect(launch.command.args == ["--settings", expectedSettings, "--conversation", id])
             }
         }
     }

@@ -217,10 +217,11 @@ Diagnose a missing Working update using PreInvocation.
 
 ### Terminal display and manual launch
 
-CtrlX New Agent and Resume pass `--settings '{"altScreenMode":"always"}'` so each
-interactive session opens a fresh full-screen buffer and restores the shell on
-exit. This is a process-local override; CtrlX does not edit the native settings
-file or clear terminal history. See the native
+CtrlX New Agent, Resume and Fork pass `--settings '{"altScreenMode":"always","showFeedbackSurvey":false}'`
+so each interactive session opens a fresh full-screen buffer, suppresses the
+periodic CLI feedback survey prompt, and restores the shell on exit. This is a
+process-local override; CtrlX does not edit the native settings file or clear
+terminal history. See the native
 [rendering modes](https://antigravity.google/docs/settings?tab=cli#visual-rendering-modes).
 
 With the Antigravity plugin enabled, newly created **zsh** terminals also install
