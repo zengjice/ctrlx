@@ -85,6 +85,11 @@ struct RelaySpeedTestController: RouteCollection {
                     await session.receive(frame)
                 }
             }
+            if let access, let principal {
+                // Flush outside the potentially cancelled worker task after all
+                // in-flight probe accounting has completed.
+                await Task { await access.flush(account: principal.accountID) }.value
+            }
         }
         let deadline = Task {
             do { try await Task.sleep(for: .seconds(90)) } catch { return }
@@ -149,6 +154,9 @@ private actor RelaySpeedTestSession {
                     try Task.checkCancellation()
                     try await account(data.count)
                     try await socket.send(raw: data, opcode: .binary)
+                }
+                if let access, let principal {
+                    await access.flush(account: principal.accountID)
                 }
                 try await socket.send(RelaySpeedTestControl.finished.rawValue)
                 queue.finish()

@@ -307,14 +307,159 @@ extension EnvSerializedSuites {
             }
         }
 
-        private func registerBinary(_ host: WebSocket, _ viewer: WebSocket, pairID: String, viewerVersion: Int? = RelayTransportFrame.version) async throws {
+        @Test("Registration advertises rate-adapted transport config and enforces peer chunk ceiling")
+        func adaptiveTransportNegotiation() async throws {
+            try await withRelay { app, port in
+                let service = try #require(app.relayAccess)
+                let slowKey = try await service.createAccount(name: "slow", monthlyBytes: 10_000_000, rateLimitBitsPerSecond: 2_500_000)
+                let fastKey = try await service.createAccount(name: "fast", monthlyBytes: 10_000_000, rateLimitBitsPerSecond: 100_000_000)
+                let (slowPair, slowHostKey, slowViewerKey) = try await makePair(service: service, key: slowKey.key, code: "CFG001")
+                let (fastPair, fastHostKey, fastViewerKey) = try await makePair(service: service, key: fastKey.key, code: "CFG002")
+                await app.pairingService.installPair(slowPair)
+                await app.pairingService.installPair(fastPair)
+
+                let slowHostFrames = WireFrames(), slowViewerFrames = WireFrames()
+                let slowHost = try await connect(port: port, pairID: slowPair.id, role: "host", device: "host", token: slowHostKey, frames: slowHostFrames)
+                let slowViewer = try await connect(port: port, pairID: slowPair.id, role: "viewer", device: "viewer", token: slowViewerKey, frames: slowViewerFrames)
+                defer {
+                    slowHost.close(promise: nil)
+                    slowViewer.close(promise: nil)
+                }
+                try await registerBinary(slowHost, slowViewer, pairID: slowPair.id)
+                try #require(await wait { slowHostFrames.hostRegistered() != nil && slowViewerFrames.viewerRegistered() != nil })
+                #expect(slowHostFrames.hostRegistered()?.relayTransportConfig == .legacyDefault)
+                #expect(slowViewerFrames.viewerRegistered()?.relayTransportConfig == .legacyDefault)
+
+                let fastHostFrames = WireFrames(), fastViewerFrames = WireFrames()
+                let fastHost = try await connect(port: port, pairID: fastPair.id, role: "host", device: "host", token: fastHostKey, frames: fastHostFrames)
+                let fastViewer = try await connect(port: port, pairID: fastPair.id, role: "viewer", device: "viewer", token: fastViewerKey, frames: fastViewerFrames)
+                defer {
+                    fastHost.close(promise: nil)
+                    fastViewer.close(promise: nil)
+                }
+                try await registerBinary(fastHost, fastViewer, pairID: fastPair.id)
+                try #require(await wait { fastHostFrames.hostRegistered() != nil && fastViewerFrames.viewerRegistered() != nil })
+                let expectedFast = RelayTransportConfig.recommended(rateLimitBitsPerSecond: 100_000_000)
+                #expect(fastHostFrames.hostRegistered()?.relayTransportConfig == expectedFast)
+                #expect(fastViewerFrames.viewerRegistered()?.relayTransportConfig == expectedFast)
+
+                // Both peers advertise 64 KiB support -> Relay forwards 64 KiB chunks end-to-end and bills accurately.
+                let body = try RelayTransportFrame.envelope(.init(ciphertext: Data(repeating: 9, count: 120_000), senderKeyId: "host-id"))
+                let frame = RelayTransportFrame(id: UUID(), offset: 0, total: body.count, bytes: body.prefix(65_536))
+                let wire = try frame.encode()
+                try await fastHost.send(raw: wire, opcode: .binary)
+                try #require(await wait { fastViewerFrames.binary.count == 1 && fastHostFrames.binary.count == 1 })
+                #expect(fastViewerFrames.binary == [wire])
+                #expect(try RelayTransportFrame(decoding: fastHostFrames.binary[0], maxChunkBytes: 65_536).isAcknowledgement)
+                #expect(try await service.status(token: fastKey.key).usedBytes == Int64(wire.count + RelayTransportFrame.headerBytes))
+
+                // If Viewer is legacy (omits maxRelayTransportChunkBytes), Relay rejects 64 KiB chunks from Host.
+                let (mixedPair, mixedHostKey, mixedViewerKey) = try await makePair(service: service, key: fastKey.key, code: "CFG003")
+                await app.pairingService.installPair(mixedPair)
+                let mixedHostFrames = WireFrames(), mixedViewerFrames = WireFrames()
+                let mixedHost = try await connect(port: port, pairID: mixedPair.id, role: "host", device: "host", token: mixedHostKey, frames: mixedHostFrames)
+                let mixedViewer = try await connect(port: port, pairID: mixedPair.id, role: "viewer", device: "viewer", token: mixedViewerKey, frames: mixedViewerFrames)
+                defer {
+                    mixedHost.close(promise: nil)
+                    mixedViewer.close(promise: nil)
+                }
+                try await registerBinary(mixedHost, mixedViewer, pairID: mixedPair.id, viewerMaxChunkBytes: nil)
+                try #require(await wait { mixedViewerFrames.viewerRegistered() != nil && mixedHostFrames.hostRegistered() != nil })
+                try await mixedHost.send(raw: wire, opcode: .binary)
+                try #require(await wait { mixedHost.isClosed })
+                #expect(mixedViewerFrames.binary.isEmpty)
+            }
+        }
+
+        @Test("Live account rate changes push transport config updates only to adaptive peers without reconnect (F8)")
+        func liveAccountRateChangesPushTransportConfig() async throws {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-live-rate-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try await withRelay(env: ["DATA_DIRECTORY": directory.path]) { app, port in
+                let service = try #require(app.relayAccess)
+                let admin = try await RelayAccessService.open(directory: directory)
+                defer { Task { try? await admin.shutdown() } }
+
+                let key = try await service.createAccount(name: "dynamic", monthlyBytes: 20_000_000, rateLimitBitsPerSecond: 2_500_000)
+                let (adaptivePair, adaptiveHostKey, adaptiveViewerKey) = try await makePair(service: service, key: key.key, code: "DYN001")
+                let (legacyPair, legacyHostKey, legacyViewerKey) = try await makePair(service: service, key: key.key, code: "DYN002")
+                await app.pairingService.installPair(adaptivePair)
+                await app.pairingService.installPair(legacyPair)
+
+                let adaptiveHostFrames = WireFrames(), adaptiveViewerFrames = WireFrames()
+                let legacyHostFrames = WireFrames(), legacyViewerFrames = WireFrames()
+                let adaptiveHost = try await connect(port: port, pairID: adaptivePair.id, role: "host", device: "host", token: adaptiveHostKey, frames: adaptiveHostFrames)
+                let adaptiveViewer = try await connect(port: port, pairID: adaptivePair.id, role: "viewer", device: "viewer", token: adaptiveViewerKey, frames: adaptiveViewerFrames)
+                let legacyHost = try await connect(port: port, pairID: legacyPair.id, role: "host", device: "host", token: legacyHostKey, frames: legacyHostFrames)
+                let legacyViewer = try await connect(port: port, pairID: legacyPair.id, role: "viewer", device: "viewer", token: legacyViewerKey, frames: legacyViewerFrames)
+                defer {
+                    adaptiveHost.close(promise: nil)
+                    adaptiveViewer.close(promise: nil)
+                    legacyHost.close(promise: nil)
+                    legacyViewer.close(promise: nil)
+                }
+
+                try await registerBinary(adaptiveHost, adaptiveViewer, pairID: adaptivePair.id)
+                try await registerBinary(legacyHost, legacyViewer, pairID: legacyPair.id, hostMaxChunkBytes: nil, viewerMaxChunkBytes: nil)
+                try #require(await wait {
+                    adaptiveHostFrames.hostRegistered() != nil
+                        && adaptiveViewerFrames.viewerRegistered() != nil
+                        && legacyHostFrames.hostRegistered() != nil
+                        && legacyViewerFrames.viewerRegistered() != nil
+                })
+                #expect(adaptiveHostFrames.hostRegistered()?.relayTransportConfig == .legacyDefault)
+                #expect(adaptiveViewerFrames.viewerRegistered()?.relayTransportConfig == .legacyDefault)
+
+                // Same-tier rate change (2.5 -> 1.0 Mbps, both .legacyDefault) must not emit duplicate config pushes.
+                try await service.setAccount(account: "dynamic", rateLimitBitsPerSecond: 1_000_000)
+                try await Task.sleep(for: .milliseconds(50))
+                #expect(adaptiveHostFrames.transportConfigUpdates().isEmpty)
+                #expect(adaptiveViewerFrames.transportConfigUpdates().isEmpty)
+
+                // Out-of-process upgrade to 100 Mbps pushes expanded config once TTL expires and a frame/ping arrives.
+                try await admin.setAccount(account: "dynamic", rateLimitBitsPerSecond: 100_000_000)
+                try await Task.sleep(for: .milliseconds(1_050))
+                try await adaptiveViewer.send(#"{"type":"ping"}"#)
+                let expectedFast = RelayTransportConfig.recommended(rateLimitBitsPerSecond: 100_000_000)
+                try #require(await wait {
+                    adaptiveHostFrames.transportConfigUpdates().last == expectedFast
+                        && adaptiveViewerFrames.transportConfigUpdates().last == expectedFast
+                })
+                // Legacy peers never receive the new control message.
+                #expect(legacyHostFrames.transportConfigUpdates().isEmpty)
+                #expect(legacyViewerFrames.transportConfigUpdates().isEmpty)
+
+                // Downgrade to 0.5 Mbps pushes .legacyDefault back to both adaptive peers immediately.
+                try await service.setAccount(account: "dynamic", rateLimitBitsPerSecond: 500_000)
+                try #require(await wait {
+                    adaptiveHostFrames.transportConfigUpdates().count == 2
+                        && adaptiveViewerFrames.transportConfigUpdates().count == 2
+                })
+                #expect(adaptiveHostFrames.transportConfigUpdates().last == .legacyDefault)
+                #expect(adaptiveViewerFrames.transportConfigUpdates().last == .legacyDefault)
+                #expect(legacyHostFrames.transportConfigUpdates().isEmpty)
+                #expect(legacyViewerFrames.transportConfigUpdates().isEmpty)
+
+                try await admin.shutdown()
+            }
+        }
+
+        private func registerBinary(
+            _ host: WebSocket,
+            _ viewer: WebSocket,
+            pairID: String,
+            viewerVersion: Int? = RelayTransportFrame.version,
+            hostMaxChunkBytes: Int? = RelayTransportConfig.maximumChunkBytes,
+            viewerMaxChunkBytes: Int? = RelayTransportConfig.maximumChunkBytes
+        ) async throws {
             try await host.send(raw: RelayPayloadLimits.encodeFrame(.registerHost(.init(
                 pairId: pairID,
                 deviceId: "host",
                 deviceName: "Host",
                 publicKey: "host-key",
                 publicKeyId: "host-id",
-                username: "tester"
+                username: "tester",
+                maxRelayTransportChunkBytes: hostMaxChunkBytes
             ))), opcode: .binary)
             try await viewer.send(raw: RelayPayloadLimits.encodeFrame(.registerViewer(.init(
                 pairId: pairID,
@@ -322,7 +467,8 @@ extension EnvSerializedSuites {
                 deviceName: "Viewer",
                 publicKey: "viewer-key",
                 publicKeyId: "viewer-id",
-                relayTransportVersion: viewerVersion
+                relayTransportVersion: viewerVersion,
+                maxRelayTransportChunkBytes: viewerMaxChunkBytes
             ))), opcode: .binary)
         }
 
@@ -827,6 +973,45 @@ final private class WireFrames: Sendable {
 
     var pongCount: Int {
         storage.withLock { $0.filter { $0.contains("\"type\":\"pong\"") }.count }
+    }
+
+    func hostRegistered() -> HostRegisteredMessage? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return storage.withLock { texts in
+            texts.compactMap {
+                guard
+                    let message = try? decoder.decode(WebSocketMessage.self, from: Data($0.utf8)),
+                    case let .hostRegistered(response) = message else { return nil }
+                return response
+            }.first
+        }
+    }
+
+    func viewerRegistered() -> ViewerRegisteredMessage? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return storage.withLock { texts in
+            texts.compactMap {
+                guard
+                    let message = try? decoder.decode(WebSocketMessage.self, from: Data($0.utf8)),
+                    case let .viewerRegistered(response) = message else { return nil }
+                return response
+            }.first
+        }
+    }
+
+    func transportConfigUpdates() -> [RelayTransportConfig] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return storage.withLock { texts in
+            texts.compactMap {
+                guard
+                    let message = try? decoder.decode(WebSocketMessage.self, from: Data($0.utf8)),
+                    case let .relayTransportConfig(config) = message else { return nil }
+                return config
+            }
+        }
     }
 
     func failures() -> [RelayAccessFailure] {

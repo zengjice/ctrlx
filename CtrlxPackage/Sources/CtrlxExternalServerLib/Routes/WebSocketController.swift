@@ -26,6 +26,7 @@ struct WebSocketController: RouteCollection {
         // has been cleared during server shutdown.
         let connectionHub = req.application.connectionHub
         let relayService = req.application.relayService
+        let relayAccess = req.application.relayAccess
 
         // Use WebSocketKit's SYNCHRONOUS callbacks on the event loop. Its async
         // overload starts an independent Task per frame and can reorder traffic.
@@ -50,9 +51,14 @@ struct WebSocketController: RouteCollection {
         // One worker owns validation, ordered forwarding, and final cleanup for
         // this socket. There are no per-frame Tasks or parallel replay paths.
         let worker = Task {
-            await handleConnection(req: req, ws: ws, inbound: inbound, heartbeats: heartbeats)
+            let connectedAccountID = await handleConnection(req: req, ws: ws, inbound: inbound, heartbeats: heartbeats)
             inbound.finish()
             heartbeats.finish()
+            if let relayAccess, let connectedAccountID {
+                // Flush outside the cancelled worker task so disconnect durability
+                // completes even when ws.onClose cancels `worker`.
+                await Task { await relayAccess.flush(account: connectedAccountID) }.value
+            }
             if
                 let pairId = req.query[String.self, at: "pairId"],
                 let type = req.query[String.self, at: "deviceType"],
@@ -75,8 +81,8 @@ struct WebSocketController: RouteCollection {
         }
     }
 
-    private func handleConnection(req: Request, ws: WebSocket, inbound: RelayInboundQueue, heartbeats: RelayInboundQueue) async {
-        guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return }
+    private func handleConnection(req: Request, ws: WebSocket, inbound: RelayInboundQueue, heartbeats: RelayInboundQueue) async -> String? {
+        guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return nil }
         // Extract query parameters
         guard
             let pairId = req.query[String.self, at: "pairId"],
@@ -86,7 +92,7 @@ struct WebSocketController: RouteCollection {
         else {
             req.logger.warning("WebSocket connection rejected: missing parameters")
             try? await ws.close(code: .policyViolation)
-            return
+            return nil
         }
 
         // Optional server-side minimum-client-version gate (issue #659). The client
@@ -109,7 +115,7 @@ struct WebSocketController: RouteCollection {
                     try? await ws.send(raw: data, opcode: .text)
                 }
                 try? await ws.close(code: .policyViolation)
-                return
+                return nil
             }
         }
 
@@ -124,10 +130,10 @@ struct WebSocketController: RouteCollection {
         if await connectionHub.isBlocked(deviceType: deviceType) {
             req.logger.info("WebSocket connection rejected: \(deviceType) is blocked")
             try? await ws.close(code: .goingAway)
-            return
+            return nil
         }
 
-        guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return }
+        guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return nil }
 
         let access = req.application.relayAccess
         let principal: RelayPrincipal?
@@ -147,9 +153,9 @@ struct WebSocketController: RouteCollection {
                 }
             }
         } catch is CancellationError {
-            return
+            return nil
         } catch {
-            guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return }
+            guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return nil }
             let failure = relayAccessFailure(error, using: access)
             let message = WebSocketMessage.error(ErrorMessage(
                 code: failure.code.rawValue,
@@ -163,7 +169,7 @@ struct WebSocketController: RouteCollection {
                 try? await ws.send(raw: data, opcode: .text)
             }
             try? await ws.close(code: .policyViolation)
-            return
+            return nil
         }
 
         // Validate before replacing any existing connection.
@@ -180,9 +186,9 @@ struct WebSocketController: RouteCollection {
                 try? await ws.send(raw: data, opcode: .text)
             }
             try? await ws.close(code: .policyViolation)
-            return
+            return nil
         }
-        guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return }
+        guard !Task.isCancelled, !inbound.isFinished, !ws.isClosed else { return nil }
 
         if let principal {
             let budget = req.application.relayAccessLimits.ingressBudget
@@ -190,7 +196,7 @@ struct WebSocketController: RouteCollection {
                 inbound.configureAccountBudget(budget, account: principal.accountID),
                 heartbeats.configureAccountBudget(budget, account: principal.accountID) else {
                 try? await ws.close(code: .policyViolation)
-                return
+                return principal.accountID
             }
         }
 
@@ -243,7 +249,7 @@ struct WebSocketController: RouteCollection {
                 await connectionHub.send(.hostSubscriptionInactive, to: pairId, deviceType: .viewer)
                 try? await ws.close(code: .policyViolation)
                 // Gate is left closed: any frames buffered during the check are dropped.
-                return
+                return principal?.accountID
             }
         }
 
@@ -287,6 +293,7 @@ struct WebSocketController: RouteCollection {
         }
         heartbeats.finish()
         await heartbeatWorker
+        return principal?.accountID
     }
 }
 
@@ -317,13 +324,19 @@ private func handleIncomingMessage(
         await metrics.observe(.socketQueue, since: frame.receivedAt)
         let data = frame.data
         if RelayTransportFrame.recognizes(data) {
-            let chunk = try RelayTransportFrame(decoding: data)
             let target: DeviceType = deviceType == .host ? .viewer : .host
             guard
-                !chunk.isAcknowledgement, frame.kind == .binary,
-                await connectionHub.supportsTransport(pairId: pairId, deviceType: deviceType),
+                frame.kind == .binary,
+                let sourceConnection = await connectionHub.getConnection(pairId: pairId, deviceType: deviceType),
+                sourceConnection.relayTransportVersion == RelayTransportFrame.version,
                 let destination = await connectionHub.getConnection(pairId: pairId, deviceType: target),
                 destination.relayTransportVersion == RelayTransportFrame.version else {
+                try await ws.close(code: .policyViolation)
+                return
+            }
+            let acceptedChunkBytes = min(sourceConnection.maxTransportChunkBytes, destination.maxTransportChunkBytes)
+            let chunk = try RelayTransportFrame(decoding: data, maxChunkBytes: acceptedChunkBytes)
+            guard !chunk.isAcknowledgement else {
                 try await ws.close(code: .policyViolation)
                 return
             }

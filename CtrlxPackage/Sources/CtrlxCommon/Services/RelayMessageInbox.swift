@@ -7,9 +7,14 @@ import Foundation
 final public class RelayMessageInbox {
     private var pending: [(Int, @MainActor () async -> Void)] = []
     private var bytes = 0
+    private var maximumBytes = 4 * RelayTransportFrame.maximumMessageBytes
     private var worker: Task<Void, Never>?
     private var epoch = UUID()
     public init() { }
+
+    public func setMaximumBytes(_ limit: Int) {
+        maximumBytes = max(4 * RelayTransportFrame.maximumMessageBytes, limit)
+    }
 
     public func enqueue(
         _ message: WebSocketMessage,
@@ -20,7 +25,7 @@ final public class RelayMessageInbox {
     }
 
     public func enqueue(bytes count: Int, handle: @escaping @MainActor () async -> Void) -> Bool {
-        guard pending.count < 1_024, bytes + count <= 4 * RelayTransportFrame.maximumMessageBytes else { return false }
+        guard pending.count < 1_024, bytes + count <= maximumBytes else { return false }
         bytes += count
         pending.append((count, handle))
         guard worker == nil else { return true }
@@ -46,5 +51,6 @@ final public class RelayMessageInbox {
         worker = nil
         pending.removeAll()
         bytes = 0
+        maximumBytes = 4 * RelayTransportFrame.maximumMessageBytes
     }
 }

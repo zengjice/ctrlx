@@ -185,15 +185,29 @@ overhead and do not equal the cloud provider's network bill.
 Each account also has a shared bandwidth limit, default **2.5 Mbps** (decimal
 2,500,000 bits/s, or 312,500 bytes/s). All pairings, both forwarding directions
 and APNs bodies share it; opening more connections does not multiply the limit.
-Traffic waits asynchronously before forwarding, without accumulating an idle
-burst, yielding the account turn every at most 50 ms of bandwidth prepayment.
+Traffic waits asynchronously using a bounded per-account token bucket (starting
+empty, burst capped at `min(64 KiB, 50 ms × rate)`), yielding the account turn
+every at most 50 ms so small requests do not stall behind large transfers while
+high-rate streams avoid micro-sleep throughput loss. Account rate and status
+snapshots are cached for 1 second (shared with the rate limiter's refresh
+deadline, invalidated immediately on in-process updates).
 Messages retain each ordered stream's order. This shapes application payloads,
 not TCP/TLS overhead or a strict instantaneous network-interface rate. Legacy
-WebSocket envelopes remain whole (up to 1 MiB). When the Relay and both peers
-advertise transport v2, each encrypted message instead uses 16 KiB chunks and
-at most four unacknowledged chunks per sender. Account-wide queued/active work
-is limited to 8 MiB / 4,096 frames across connections. These changes need no new
-operator setting; see [the transport contract](streaming-architecture.md#shared-relay-transport-version-2).
+WebSocket envelopes remain whole (up to 1 MiB). When the Relay and both peers advertise transport v2:
+
+- Legacy Relays (without `relayTransportConfig`), `<= 2.5 Mbps` accounts, and
+  legacy v2 senders use 16 KiB chunks with at most **4 × 16 KiB (64 KiB)**
+  unacknowledged per sender.
+- Against a high-rate or open new Relay, a new sender talking to a legacy v2
+  receiver (which omits `maxRelayTransportChunkBytes` in `peerHello`) stays on
+  16 KiB chunks and negotiates up to **16 × 16 KiB (256 KiB)** in flight.
+- When Relay, Host, and Viewer all support adaptive v2 transport, higher
+  account rates and open mode negotiate up to **32 × 64 KiB (2 MiB)**—strictly
+  below the 8 MiB account ingress budget—keeping four credits reserved for
+  interactive, terminal and audio traffic; connected adaptive peers also receive
+  live window updates when the account's rate tier changes. Account-wide queued/active work is limited to 8 MiB / 4,096 frames
+across connections. These changes need no new operator setting; see
+[the transport contract](streaming-architecture.md#shared-relay-transport-version-2).
 Heartbeats use a separate bounded lane so a bulk transfer cannot block liveness.
 The existing bounded inbound queues still disconnect an overflowing producer
 instead of dropping terminal bytes or growing memory without limit. Open mode
@@ -232,13 +246,39 @@ On upgrade, existing accounts receive the 2.5 Mbps default without changing
 credentials, pairing or usage. The database migrates to schema 2; rolling back
 to a schema-1 Relay requires restoring its pre-upgrade database backup.
 
-The Relay commits each debit before forwarding. A disconnect afterward may
-leave admitted bytes charged without delivery. An insufficient allowance
-rejects the whole next message, preserves the actual remainder and closes the
-affected stream. Clients retain their pairing and show the restriction. Active
-clients check for recovery every 30 seconds and on foreground entry; users can
-also choose Check and Reconnect. Recovery requests fresh snapshots and never
-replays uncertain write operations. Local Host tasks continue.
+The Relay enforces monthly quotas in real time in memory (summing persisted,
+in-flight committing, and pending bytes so an account never exceeds its
+remaining allowance) and batches debits to SQLite via a single additive
+`UPDATE usage SET used_bytes=used_bytes+?` transaction (preserving WAL and
+`synchronous=FULL` concurrency safety with `relay-admin`). Under normal I/O, a
+flush is initiated once pending bytes reach **1 MiB** or **500 ms** have elapsed
+since the first buffered byte, as well as when remaining quota reaches **0**, on
+in-process status queries, on administrative quota/account mutations, on socket
+disconnect (including speed-test connections), and on graceful shutdown. If a
+synchronous flush rolls back, only previously committed traffic stays pending
+while the rejected frame is not billed; a known write failure blocks subsequent
+traffic with `.unavailable` (never `.quotaExceeded`) until SQLite writes succeed
+again, and failed flushes retry automatically with bounded backoff (`500 ms`–`5 s`).
+
+**Crash and out-of-process read boundaries:** `synchronous=FULL` protects every
+committed SQLite transaction, but **1 MiB** and **500 ms** are normal
+flush-initiation triggers rather than a hard upper bound on uncommitted traffic.
+While one batch is waiting to commit (for example under an external SQLite write
+lock or slow disk I/O), concurrent admissions can buffer an additional in-memory
+batch within the remaining quota, and failed flushes keep previously admitted
+bytes pending across retry backoff. A sudden process crash (`SIGKILL`) or power
+loss can therefore lose any admitted bytes that are still committing, buffered
+in memory, or awaiting retry. Likewise, an out-of-process
+`relay-admin usage show` only reads committed SQLite transactions and cannot
+force a running Relay to flush its in-memory ledger, so its figure can lag
+behind live traffic until pending flushes commit. A disconnect after
+admission may still leave admitted bytes charged without peer delivery. An
+insufficient allowance rejects the whole next message, preserves the actual
+remainder and closes the affected stream. Clients retain their pairing and show
+the restriction. Active clients check for recovery every 30 seconds and on
+foreground entry; users can also choose Check and Reconnect. Recovery requests
+fresh snapshots and never replays uncertain write operations. Local Host tasks
+continue.
 
 The authoritative store is `DATA_DIRECTORY/relay-access.sqlite` with SQLite
 WAL and FULL synchronization. Back up the stopped isolated instance's complete

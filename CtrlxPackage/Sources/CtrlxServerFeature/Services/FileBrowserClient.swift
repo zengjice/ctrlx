@@ -8,6 +8,7 @@ import Foundation
 @DependencyClient
 struct FileBrowserClient: Sendable {
     var request: @Sendable (FileBrowserOperation) async throws -> FileBrowserResponse
+    var download: @Sendable (_ path: String, _ offset: Int, _ revision: String, _ maxChunkBytes: Int?) async throws -> FileBrowserResponse
     var repositoryFile: @Sendable (_ path: String, _ projectDirectory: String) async throws -> FileBrowserEntry
     var localFileURL: @Sendable (FileBrowserEntry) async throws -> URL
     var localPreview: @Sendable (FileBrowserEntry) async throws -> Data
@@ -20,6 +21,12 @@ extension FileBrowserClient: DependencyKey {
                 return try await HostFileUploads.local.request(operation)
             }
             return try await HostFileBrowser.shared.request($0)
+        },
+        download: {
+            try await HostFileBrowser.shared.request(
+                .download(path: $0, offset: $1, revision: $2),
+                maxDownloadChunkBytes: $3
+            )
         },
         repositoryFile: { try await HostFileBrowser.shared.repositoryFile(path: $0, projectDirectory: $1) },
         localFileURL: { try await HostFileBrowser.shared.localFileURL($0) },
@@ -45,6 +52,12 @@ extension FileBrowserSource {
         }, localPreview: { info in
             @Dependency(FileBrowserClient.self) var client
             return try await client.localPreview(info)
+        }, downloadChunkBytes: FileBrowserLimits.largeDownloadChunkBytes, downloadChunk: { path, offset, revision, maxBytes in
+            try Task.checkCancellation()
+            @Dependency(FileBrowserClient.self) var client
+            let response = try await client.download(path, offset, revision, maxBytes)
+            onUserInteraction?(.download(path: path, offset: offset, revision: revision))
+            return response
         }) { operation in
             @Dependency(FileBrowserClient.self) var client
 
@@ -132,7 +145,7 @@ actor HostFileBrowser {
     private var previews: [(info: FileBrowserEntry, data: Data)] = []
     private var directoryPageSnapshot: (path: String, hidden: Bool, revision: String, entries: [FileBrowserEntry])?
 
-    func request(_ request: FileBrowserOperation) async throws -> FileBrowserResponse {
+    func request(_ request: FileBrowserOperation, maxDownloadChunkBytes: Int? = nil) async throws -> FileBrowserResponse {
         try Task.checkCancellation()
         switch request {
         case .tabs:
@@ -153,7 +166,13 @@ actor HostFileBrowser {
             return .chunk(.init(path: path, revision: revision, offset: offset, data: data))
         case let .download(path, offset, revision):
             let path = try resolve(path)
-            let data = try read(path: path, offset: offset, revision: revision, download: true)
+            let data = try read(
+                path: path,
+                offset: offset,
+                revision: revision,
+                download: true,
+                maxChunkBytes: maxDownloadChunkBytes
+            )
             return .chunk(.init(path: path, revision: revision, offset: offset, data: data))
         case let .saveMarkdown(path, revision, data):
             let saved = try saveMarkdown(path: resolve(path), revision: revision, data: data)
@@ -441,7 +460,14 @@ actor HostFileBrowser {
         return entries
     }
 
-    private func read(path: String, offset: Int, revision expected: String, download: Bool = false, wholeFile: Bool = false) throws -> Data {
+    private func read(
+        path: String,
+        offset: Int,
+        revision expected: String,
+        download: Bool = false,
+        maxChunkBytes: Int? = nil,
+        wholeFile: Bool = false
+    ) throws -> Data {
         guard offset >= 0 else { throw FileBrowserError.message("Invalid file offset.") }
         // O_NONBLOCK + fstat avoids hanging on a FIFO or a replaced special file.
         let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
@@ -459,7 +485,15 @@ actor HostFileBrowser {
             download || kind != .unsupported, offset <= before.st_size else {
             throw FileBrowserError.message("This file is too large or its format cannot be previewed.")
         }
-        var data = Data(count: min(wholeFile ? limit : FileBrowserLimits.chunkBytes, Int(before.st_size) - offset))
+        let requestedChunkBytes: Int
+        if wholeFile {
+            requestedChunkBytes = limit
+        } else if download, let maxChunkBytes {
+            requestedChunkBytes = min(max(FileBrowserLimits.chunkBytes, maxChunkBytes), FileBrowserLimits.largeDownloadChunkBytes)
+        } else {
+            requestedChunkBytes = FileBrowserLimits.chunkBytes
+        }
+        var data = Data(count: min(requestedChunkBytes, Int(before.st_size) - offset))
         var count = 0
         while count < data.count {
             try Task.checkCancellation()
@@ -470,7 +504,7 @@ actor HostFileBrowser {
             guard received >= 0 else { throw posixError(path) }
             guard received > 0 else { throw FileBrowserError.message("File changed. Refresh its preview.") }
             count += received
-            if !wholeFile {
+            if !wholeFile, !download {
                 break
             }
         }

@@ -1726,7 +1726,7 @@ public extension CommandType {
 public struct CommandMessage: Codable, Sendable, Identifiable {
     public let id: UUID
     public let paneId: String
-    public let command: CommandType
+    public private(set) var command: CommandType
     public let timestamp: Date
     public let knownResponseID: String?
     public let readLifetimeMilliseconds: Int?
@@ -1752,6 +1752,12 @@ public struct CommandMessage: Codable, Sendable, Identifiable {
         self.knownResponseID = knownResponseID
         self.readLifetimeMilliseconds = readLifetimeMilliseconds
         self.expectedWorkspacePane = expectedWorkspacePane
+    }
+
+    public func withCommand(_ command: CommandType) -> CommandMessage {
+        var copy = self
+        copy.command = command
+        return copy
     }
 }
 
@@ -1805,7 +1811,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     public let createdDirectory: String?
     public let forkPreparation: AgentForkPreparation?
     public let sessionWorktree: AgentForkWorktree?
-    public let fileBrowser: FileBrowserResponse?
+    public private(set) var fileBrowser: FileBrowserResponse?
     public let browser: RemoteBrowserResponse?
     public let simulator: RemoteSimulatorResponse?
     public let simulatorControl: RemoteSimulatorControlResponse?
@@ -1932,5 +1938,11 @@ public struct CommandResponseMessage: Codable, Sendable {
 
     public static func failure(for commandId: UUID, error: String) -> CommandResponseMessage {
         CommandResponseMessage(commandId: commandId, success: false, error: error)
+    }
+
+    public func withFileBrowser(_ fileBrowser: FileBrowserResponse?) -> CommandResponseMessage {
+        var copy = self
+        copy.fileBrowser = fileBrowser
+        return copy
     }
 }

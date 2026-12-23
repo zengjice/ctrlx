@@ -81,6 +81,10 @@ public enum WebSocketMessage: Codable, Sendable {
     case peerHello(PeerHelloMessage)
     case quickPhraseSync(QuickPhraseSyncMessage)
 
+    /// Server notifies connected v2 peers when an account's rate tier changes
+    /// so active transport windows and download policies adapt without reconnecting.
+    case relayTransportConfig(RelayTransportConfig)
+
     /// Ping to keep connection alive
     case ping
 
@@ -228,6 +232,7 @@ public extension WebSocketMessage {
         case unpaired
         case peerHello
         case quickPhraseSync
+        case relayTransportConfig
         case ping
         case pong
         case error
@@ -297,6 +302,8 @@ public extension WebSocketMessage {
             self = .peerHello(payload)
         case .quickPhraseSync:
             self = try .quickPhraseSync(container.decode(QuickPhraseSyncMessage.self, forKey: .payload))
+        case .relayTransportConfig:
+            self = try .relayTransportConfig(container.decode(RelayTransportConfig.self, forKey: .payload))
         case .ping:
             self = .ping
         case .pong:
@@ -384,6 +391,9 @@ public extension WebSocketMessage {
         case let .quickPhraseSync(payload):
             try container.encode(MessageType.quickPhraseSync, forKey: .type)
             try container.encode(payload, forKey: .payload)
+        case let .relayTransportConfig(payload):
+            try container.encode(MessageType.relayTransportConfig, forKey: .type)
+            try container.encode(payload, forKey: .payload)
         case .ping:
             try container.encode(MessageType.ping, forKey: .type)
         case .pong:
@@ -435,6 +445,7 @@ public extension WebSocketMessage {
         case .unpaired: MessageType.unpaired.rawValue
         case .peerHello: MessageType.peerHello.rawValue
         case .quickPhraseSync: MessageType.quickPhraseSync.rawValue
+        case .relayTransportConfig: MessageType.relayTransportConfig.rawValue
         case .ping: MessageType.ping.rawValue
         case .pong: MessageType.pong.rawValue
         case .error: MessageType.error.rawValue
@@ -444,6 +455,83 @@ public extension WebSocketMessage {
         case .agentResponseSubmission: MessageType.agentResponseSubmission.rawValue
         case .pluginPresentations: MessageType.pluginPresentations.rawValue
         case .agentNotification: MessageType.agentNotification.rawValue
+        }
+    }
+}
+
+// MARK: - Binary Attachment Framing (CXP3)
+
+public extension WebSocketMessage {
+    /// Detaches raw binary file transfer bytes from eligible messages so they can
+    /// ride alongside JSON metadata in a `CXP3` plaintext envelope without Base64
+    /// inflation. Returns `nil` for messages without a detachable binary payload.
+    func detachingBinaryAttachment() -> (message: WebSocketMessage, attachment: Data)? {
+        switch self {
+        case let .commandResponse(response):
+            guard case let .chunk(chunk) = response.fileBrowser, !chunk.data.isEmpty else {
+                return nil
+            }
+            let stripped = FileBrowserChunk(
+                path: chunk.path,
+                revision: chunk.revision,
+                offset: chunk.offset,
+                data: Data()
+            )
+            return (.commandResponse(response.withFileBrowser(.chunk(stripped))), chunk.data)
+
+        case let .command(command):
+            guard
+                case let .browseFiles(spec) = command.command,
+                case let .upload(.append(id, offset, data)) = spec.operation,
+                !data.isEmpty
+            else {
+                return nil
+            }
+            let strippedSpec = BrowseFiles(
+                .upload(.append(id: id, offset: offset, data: Data())),
+                resourceSessionID: spec.resourceSessionID,
+                maxChunkBytes: spec.maxChunkBytes
+            )
+            return (.command(command.withCommand(.browseFiles(strippedSpec))), data)
+
+        default:
+            return nil
+        }
+    }
+
+    /// Reattaches raw binary payload decoded from a `CXP3` envelope. Fails if the
+    /// message is not an eligible placeholder with an empty data field.
+    func attachingBinaryAttachment(_ attachment: Data) throws -> WebSocketMessage {
+        switch self {
+        case let .commandResponse(response):
+            guard case let .chunk(chunk) = response.fileBrowser, chunk.data.isEmpty else {
+                throw RelayTransportError.invalidFrame
+            }
+            let restored = FileBrowserChunk(
+                path: chunk.path,
+                revision: chunk.revision,
+                offset: chunk.offset,
+                data: attachment
+            )
+            return .commandResponse(response.withFileBrowser(.chunk(restored)))
+
+        case let .command(command):
+            guard
+                case let .browseFiles(spec) = command.command,
+                case let .upload(.append(id, offset, data)) = spec.operation,
+                data.isEmpty
+            else {
+                throw RelayTransportError.invalidFrame
+            }
+            let restoredSpec = BrowseFiles(
+                .upload(.append(id: id, offset: offset, data: attachment)),
+                resourceSessionID: spec.resourceSessionID,
+                maxChunkBytes: spec.maxChunkBytes
+            )
+            return .command(command.withCommand(.browseFiles(restoredSpec)))
+
+        default:
+            throw RelayTransportError.invalidFrame
         }
     }
 }
@@ -504,12 +592,16 @@ public extension WebSocketMessage {
 
             // Decrypt the payload
             let plaintext = try await e2eeService.decrypt(encryptedMessage.payload)
-            let decryptedData = try RelayPlaintextCodec.decode(plaintext)
+            let envelope = try RelayPlaintextCodec.decodeEnvelope(plaintext)
 
             // Decode the inner message
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(WebSocketMessage.self, from: decryptedData)
+            let message = try decoder.decode(WebSocketMessage.self, from: envelope.json)
+            if let attachment = envelope.attachment {
+                return try message.attachingBinaryAttachment(attachment)
+            }
+            return message
         }
     #endif
 }

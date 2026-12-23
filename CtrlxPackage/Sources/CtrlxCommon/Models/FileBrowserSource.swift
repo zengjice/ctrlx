@@ -23,6 +23,16 @@ public struct FileBrowserSource {
     public let localFileURL: (@MainActor (FileBrowserEntry) async throws -> URL)?
     /// In-process Host preview read; remote sources keep the bounded wire chunks.
     public let localPreview: (@MainActor (FileBrowserEntry) async throws -> Data)?
+    /// Negotiated per-chunk download size (adapted to Host + Relay transport capability).
+    public let downloadChunkBytes: Int
+    /// Maximum concurrent download chunks allowed for this source (adapted to transport capability).
+    public let downloadWindowChunks: Int
+    /// Initial in-flight download chunks before measured throughput confirms higher concurrency is safe.
+    public let initialDownloadWindowChunks: Int
+    /// Optional live policy resolver consulted when starting and replenishing a download (adapts to in-session Relay rate updates).
+    public let downloadPolicy: (@MainActor () -> DownloadWindowPolicy)?
+    /// Optional sized download entrypoint carrying the negotiated `maxChunkBytes` hint.
+    public let downloadChunk: (@MainActor (_ path: String, _ offset: Int, _ revision: String, _ maxBytes: Int) async throws -> FileBrowserResponse)?
     public let request: @MainActor (FileBrowserOperation) async throws -> FileBrowserResponse
 
     public init(
@@ -37,6 +47,11 @@ public struct FileBrowserSource {
         createDirectory: (@MainActor (CreateRoomDirectory) async throws -> String)? = nil,
         localFileURL: (@MainActor (FileBrowserEntry) async throws -> URL)? = nil,
         localPreview: (@MainActor (FileBrowserEntry) async throws -> Data)? = nil,
+        downloadChunkBytes: Int = FileBrowserLimits.chunkBytes,
+        downloadWindowChunks: Int = FileBrowserLimits.downloadWindowChunks,
+        initialDownloadWindowChunks: Int? = nil,
+        downloadPolicy: (@MainActor () -> DownloadWindowPolicy)? = nil,
+        downloadChunk: (@MainActor (_ path: String, _ offset: Int, _ revision: String, _ maxBytes: Int) async throws -> FileBrowserResponse)? = nil,
         request: @escaping @MainActor (FileBrowserOperation) async throws -> FileBrowserResponse
     ) {
         self.id = id
@@ -50,7 +65,49 @@ public struct FileBrowserSource {
         self.createDirectory = createDirectory
         self.localFileURL = localFileURL
         self.localPreview = localPreview
+        self.downloadChunkBytes = max(FileBrowserLimits.chunkBytes, min(downloadChunkBytes, FileBrowserLimits.largeDownloadChunkBytes))
+        let clampedWindow = max(1, min(downloadWindowChunks, FileBrowserLimits.downloadWindowChunks))
+        self.downloadWindowChunks = clampedWindow
+        self.initialDownloadWindowChunks = max(1, min(initialDownloadWindowChunks ?? clampedWindow, clampedWindow))
+        self.downloadPolicy = downloadPolicy
+        self.downloadChunk = downloadChunk
         self.request = request
+    }
+
+    /// Selects a safe per-chunk size and pipeline depth from the negotiated
+    /// transport window and Host capability so low-rate accounts (e.g. 0.5 Mbps)
+    /// never queue more bytes than can complete inside the 30s chunk timeout,
+    /// while high-rate links scale up to 4 × 512 KiB.
+    public struct DownloadWindowPolicy: Sendable, Equatable {
+        public let chunkBytes: Int
+        public let initialWindowChunks: Int
+        public let maximumWindowChunks: Int
+    }
+
+    public nonisolated static func downloadWindowPolicy(
+        transport: RelayTransportConfig,
+        hostChunkBytes: Int
+    ) -> DownloadWindowPolicy {
+        let hostCap = max(FileBrowserLimits.chunkBytes, min(hostChunkBytes, FileBrowserLimits.largeDownloadChunkBytes))
+        guard transport.isExpanded else {
+            // <= 2.5 Mbps or legacy Relay (64 KiB transport window): 2 × 128 KiB
+            // saturates 2.5 Mbps up to ~800 ms RTT and finishes in ~4.2 s at 0.5 Mbps.
+            return .init(chunkBytes: FileBrowserLimits.chunkBytes, initialWindowChunks: 2, maximumWindowChunks: 2)
+        }
+        if transport.windowBytes >= 1_048_576 {
+            // High-rate / open Relay: start with 2 chunks (1 MiB, < 17 s even on a
+            // 0.5 Mbps WAN) and ramp to 4 × 512 KiB once measured rate confirms margin.
+            return .init(
+                chunkBytes: hostCap,
+                initialWindowChunks: 2,
+                maximumWindowChunks: FileBrowserLimits.downloadWindowChunks
+            )
+        }
+        return .init(
+            chunkBytes: min(hostCap, 256 * 1_024),
+            initialWindowChunks: 2,
+            maximumWindowChunks: 3
+        )
     }
 
     /// Callers check the same revision again after reading, either by absolute
@@ -123,10 +180,54 @@ public struct FileBrowserSource {
         let markdownEditingReason = reason ?? (connection?.relayClient.hostSupportsMarkdownEditing == true ? nil : "Update the Host Mac to edit Markdown files.")
         let creationReason = reason ?? (connection?.relayClient.hostSupportsDirectoryCreation == true ? nil : "Update the Host Mac to create folders.")
         let epoch = connection?.relayClient.fileTransferEpoch
+        let policy = Self.downloadWindowPolicy(
+            transport: connection?.relayClient.negotiatedTransportConfig ?? .legacyDefault,
+            hostChunkBytes: connection?.relayClient.hostFileDownloadChunkBytes ?? FileBrowserLimits.chunkBytes
+        )
         let inputBinding: ViewerWorkspaceInputBinding? = if let paneID, !paneID.isEmpty {
             connection?.relayClient.workspaceInputState.binding(paneID: paneID) ?? .unavailable
         } else {
             nil
+        }
+        @MainActor
+        func sendBrowse(
+            _ operation: FileBrowserOperation,
+            maxChunkBytes: Int? = nil,
+            timeout: TimeInterval? = nil
+        ) async throws -> FileBrowserResponse {
+            if let reason {
+                throw FileBrowserError.message(reason)
+            }
+            guard let connection, connection.isHostConnected else { throw FileBrowserError.message("Host is offline.") }
+            if case .upload = operation {
+                if let uploadReason {
+                    throw FileBrowserError.message(uploadReason)
+                }
+                guard connection.relayClient.fileTransferEpoch == epoch else { throw FileBrowserError.message("Upload connection changed. Choose the files again.") }
+            }
+            guard connection.relayClient.fileTransferEpoch == epoch else { throw FileBrowserError.message("Host connection changed. Try again.") }
+            try Task.checkCancellation()
+            let binding = operation.usesSourcePane ? inputBinding : nil
+            let effectiveTimeout: TimeInterval = if let timeout {
+                timeout
+            } else if case .download = operation {
+                FileBrowserLimits.downloadChunkTimeout
+            } else {
+                10
+            }
+            let response = try await connection.relayClient.sendCommand(
+                BrowseFiles(operation, resourceSessionID: resourceSessionID, maxChunkBytes: maxChunkBytes),
+                paneId: paneID ?? "",
+                timeout: effectiveTimeout,
+                inputBinding: binding
+            ).get()
+            try Task.checkCancellation()
+            guard connection.relayClient.fileTransferEpoch == epoch else { throw FileBrowserError.message("Host connection changed. Try again.") }
+            if let binding, let paneID {
+                _ = try binding.expectedPane(current: connection.relayClient.workspaceInputState.binding(paneID: paneID))
+            }
+            guard let files = response.fileBrowser else { throw FileBrowserError.message("The Host returned no file data.") }
+            return files
         }
         return Self(
             id: hostID,
@@ -148,34 +249,26 @@ public struct FileBrowserSource {
                 let response = try await connection.sendCommand(request, paneId: "", timeout: 10).get()
                 guard let directory = response.createdDirectory else { throw FileBrowserError.message("Missing created directory. Refresh before retrying.") }
                 return directory
+            },
+            downloadChunkBytes: policy.chunkBytes,
+            downloadWindowChunks: policy.maximumWindowChunks,
+            initialDownloadWindowChunks: policy.initialWindowChunks,
+            downloadPolicy: { [weak connection] in
+                Self.downloadWindowPolicy(
+                    transport: connection?.relayClient.negotiatedTransportConfig ?? .legacyDefault,
+                    hostChunkBytes: connection?.relayClient.hostFileDownloadChunkBytes ?? FileBrowserLimits.chunkBytes
+                )
+            },
+            downloadChunk: { path, offset, revision, maxBytes in
+                let hint = maxBytes > FileBrowserLimits.chunkBytes ? maxBytes : nil
+                return try await sendBrowse(
+                    .download(path: path, offset: offset, revision: revision),
+                    maxChunkBytes: hint,
+                    timeout: FileBrowserLimits.downloadChunkTimeout
+                )
             }
         ) { operation in
-            if let reason {
-                throw FileBrowserError.message(reason)
-            }
-            guard let connection, connection.isHostConnected else { throw FileBrowserError.message("Host is offline.") }
-            if case .upload = operation {
-                if let uploadReason {
-                    throw FileBrowserError.message(uploadReason)
-                }
-                guard connection.relayClient.fileTransferEpoch == epoch else { throw FileBrowserError.message("Upload connection changed. Choose the files again.") }
-            }
-            guard connection.relayClient.fileTransferEpoch == epoch else { throw FileBrowserError.message("Host connection changed. Try again.") }
-            try Task.checkCancellation()
-            let binding = operation.usesSourcePane ? inputBinding : nil
-            let response = try await connection.relayClient.sendCommand(
-                BrowseFiles(operation, resourceSessionID: resourceSessionID),
-                paneId: paneID ?? "",
-                timeout: 10,
-                inputBinding: binding
-            ).get()
-            try Task.checkCancellation()
-            guard connection.relayClient.fileTransferEpoch == epoch else { throw FileBrowserError.message("Host connection changed. Try again.") }
-            if let binding, let paneID {
-                _ = try binding.expectedPane(current: connection.relayClient.workspaceInputState.binding(paneID: paneID))
-            }
-            guard let files = response.fileBrowser else { throw FileBrowserError.message("The Host returned no file data.") }
-            return files
+            try await sendBrowse(operation)
         }
     }
 }

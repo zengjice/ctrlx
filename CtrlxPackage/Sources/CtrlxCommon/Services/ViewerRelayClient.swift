@@ -133,6 +133,8 @@ final public class ViewerRelayClient {
     public private(set) var fileTabs: [HostFileTab] = []
     public private(set) var hostSupportsRepositoryFileLinks = false
     public private(set) var hostSupportsFileDownloads = false
+    public private(set) var hostFileDownloadChunkBytes = FileBrowserLimits.chunkBytes
+    public private(set) var negotiatedTransportConfig: RelayTransportConfig = .legacyDefault
     public private(set) var hostSupportsFileUploads = false
     public private(set) var hostSupportsMarkdownEditing = false
     public private(set) var hostConnectionEpoch = UUID() {
@@ -283,6 +285,9 @@ final public class ViewerRelayClient {
     private var relaySupportsTransport = false
     private var peerSupportsTransport = false
     private var localTransportHelloSent = false
+    private var relayTransportConfig: RelayTransportConfig?
+    private var peerMaxTransportChunkBytes: Int?
+    private var peerSupportsBinaryAttachments = false
     private var peerConnection: ViewerConnectedMessage?
 
     private var receiveTask: Task<Void, Never>?
@@ -1575,7 +1580,7 @@ final public class ViewerRelayClient {
 
         do {
             if RelayTransportFrame.recognizes(data) {
-                let frame = try RelayTransportFrame(decoding: data)
+                let frame = try RelayTransportFrame(decoding: data, maxChunkBytes: RelayTransportConfig.maximumChunkBytes)
                 if frame.isAcknowledgement {
                     _ = try await peerTransport.receive(data)
                 } else {
@@ -1651,6 +1656,9 @@ final public class ViewerRelayClient {
         switch decryptedMessage {
         case let .viewerRegistered(response):
             relaySupportsTransport = response.relayTransportVersion == RelayTransportFrame.version
+            relayTransportConfig = response.relayTransportConfig
+            await applyNegotiatedTransportConfig()
+            guard connectionGeneration.isCurrent(generation), webSocketTask === task else { return }
             if response.success {
                 logger.info("Successfully registered with relay server as viewer")
 
@@ -1746,6 +1754,15 @@ final public class ViewerRelayClient {
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
             hostSupportsFileDownloads = sessionState.supportsFileDownloads == true
+            hostFileDownloadChunkBytes = max(
+                FileBrowserLimits.chunkBytes,
+                min(sessionState.fileDownloadChunkBytes ?? FileBrowserLimits.chunkBytes, FileBrowserLimits.largeDownloadChunkBytes)
+            )
+            if let concurrency = sessionState.fileRequestConcurrencyLimit, concurrency >= FileBrowserLimits.expandedConcurrentRequests {
+                fileRequests.configure(limit: FileBrowserLimits.expandedConcurrentRequests, reservedInteractiveSlots: 2)
+            } else {
+                fileRequests.configure(limit: FileBrowserLimits.maximumConcurrentRequests, reservedInteractiveSlots: 1)
+            }
             hostSupportsFileUploads = sessionState.supportsFileUploads == true
             hostSupportsMarkdownEditing = sessionState.supportsMarkdownEditing == true
             hostSupportsWorkspaceClipboard = sessionState.supportsWorkspaceClipboard == true
@@ -1924,8 +1941,12 @@ final public class ViewerRelayClient {
             startHandshakeRecovery()
             if case .encrypted = message {
                 peerSupportsTransport = peerHello.relayTransportVersion == RelayTransportFrame.version
+                peerMaxTransportChunkBytes = peerHello.maxRelayTransportChunkBytes
+                peerSupportsBinaryAttachments = peerHello.supportsBinaryAttachments == true
                 quickPhraseSync?.receiveHello(peerHello.quickPhraseSync)
             }
+            await applyNegotiatedTransportConfig()
+            guard connectionGeneration.isCurrent(generation), webSocketTask === task else { return }
             await requestSessionState()
 
         case let .quickPhraseSync(payload):
@@ -1993,6 +2014,11 @@ final public class ViewerRelayClient {
 
         case .pong:
             break
+
+        case let .relayTransportConfig(config):
+            guard relaySupportsTransport, connectionGeneration.isCurrent(generation), webSocketTask === task else { return }
+            relayTransportConfig = config
+            await applyNegotiatedTransportConfig()
 
         case let .pushTokenRegistered(response):
             if response.success {
@@ -2397,6 +2423,7 @@ final public class ViewerRelayClient {
         localTransportHelloSent = false
         messageInbox.reset()
         relaySupportsTransport = false
+        relayTransportConfig = nil
         viewerRegistrationConfirmed = false
         resetFileUploads()
         resetBrowserState()
@@ -2478,9 +2505,25 @@ final public class ViewerRelayClient {
             hostConnectionEpoch = UUID()
         }
         peerSupportsTransport = false
+        peerMaxTransportChunkBytes = nil
+        peerSupportsBinaryAttachments = false
+        hostFileDownloadChunkBytes = FileBrowserLimits.chunkBytes
+        negotiatedTransportConfig = .legacyDefault
+        fileRequests.configure(limit: FileBrowserLimits.maximumConcurrentRequests, reservedInteractiveSlots: 1)
         hostSupportsFileUploads = false
         hostSupportsMarkdownEditing = false
         hostSupportsPaneFiles = false
+    }
+
+    private func applyNegotiatedTransportConfig() async {
+        let negotiated = RelayTransportConfig.negotiate(
+            relay: relaySupportsTransport ? relayTransportConfig : nil,
+            peerMaxChunkBytes: peerSupportsTransport ? peerMaxTransportChunkBytes : nil
+        )
+        negotiatedTransportConfig = negotiated
+        let binaryAttachments = relaySupportsTransport && peerSupportsTransport && peerSupportsBinaryAttachments
+        await peerTransport.configure(negotiated, binaryAttachments: binaryAttachments)
+        messageInbox.setMaximumBytes((negotiated.isExpanded ? 8 : 4) * RelayTransportFrame.maximumMessageBytes)
     }
 
     private func resetBrowserState() {

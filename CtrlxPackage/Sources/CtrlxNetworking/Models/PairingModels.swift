@@ -152,6 +152,7 @@ public struct ErrorInfo: Codable, Sendable, Equatable {
 /// Message sent by host to register with the relay server
 public struct RegisterHostMessage: Codable, Sendable {
     public let relayTransportVersion: Int?
+    public let maxRelayTransportChunkBytes: Int?
     public let pairId: String
     public let deviceId: String
     public let deviceName: String
@@ -169,9 +170,11 @@ public struct RegisterHostMessage: Codable, Sendable {
         publicKey: String,
         publicKeyId: String,
         username: String,
-        relayTransportVersion: Int? = RelayTransportFrame.version
+        relayTransportVersion: Int? = RelayTransportFrame.version,
+        maxRelayTransportChunkBytes: Int? = RelayTransportConfig.maximumChunkBytes
     ) {
         self.relayTransportVersion = relayTransportVersion
+        self.maxRelayTransportChunkBytes = maxRelayTransportChunkBytes
         self.pairId = pairId
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -184,6 +187,7 @@ public struct RegisterHostMessage: Codable, Sendable {
 /// Message sent by viewer (iOS or macOS viewer) to register with the relay server
 public struct RegisterViewerMessage: Codable, Sendable {
     public let relayTransportVersion: Int?
+    public let maxRelayTransportChunkBytes: Int?
     public let pairId: String
     public let deviceId: String
     public let deviceName: String
@@ -198,9 +202,11 @@ public struct RegisterViewerMessage: Codable, Sendable {
         deviceName: String,
         publicKey: String,
         publicKeyId: String,
-        relayTransportVersion: Int? = RelayTransportFrame.version
+        relayTransportVersion: Int? = RelayTransportFrame.version,
+        maxRelayTransportChunkBytes: Int? = RelayTransportConfig.maximumChunkBytes
     ) {
         self.relayTransportVersion = relayTransportVersion
+        self.maxRelayTransportChunkBytes = maxRelayTransportChunkBytes
         self.pairId = pairId
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -212,6 +218,7 @@ public struct RegisterViewerMessage: Codable, Sendable {
 /// Response confirming host registration
 public struct HostRegisteredMessage: Codable, Sendable {
     public let relayTransportVersion: Int?
+    public let relayTransportConfig: RelayTransportConfig?
     public let success: Bool
     /// Name of paired viewer device (nil if viewer not connected yet)
     public let viewerDeviceName: String?
@@ -227,9 +234,11 @@ public struct HostRegisteredMessage: Codable, Sendable {
         viewerPublicKey: String? = nil,
         viewerPublicKeyId: String? = nil,
         error: String? = nil,
-        relayTransportVersion: Int? = nil
+        relayTransportVersion: Int? = nil,
+        relayTransportConfig: RelayTransportConfig? = nil
     ) {
         self.relayTransportVersion = relayTransportVersion
+        self.relayTransportConfig = relayTransportConfig
         self.success = success
         self.viewerDeviceName = viewerDeviceName
         self.viewerPublicKey = viewerPublicKey
@@ -241,6 +250,7 @@ public struct HostRegisteredMessage: Codable, Sendable {
 /// Response confirming viewer registration
 public struct ViewerRegisteredMessage: Codable, Sendable {
     public let relayTransportVersion: Int?
+    public let relayTransportConfig: RelayTransportConfig?
     public let success: Bool
     /// Name of paired host device (nil if host not connected yet)
     public let hostDeviceName: String?
@@ -259,9 +269,11 @@ public struct ViewerRegisteredMessage: Codable, Sendable {
         hostPublicKeyId: String? = nil,
         hostUsername: String? = nil,
         error: String? = nil,
-        relayTransportVersion: Int? = nil
+        relayTransportVersion: Int? = nil,
+        relayTransportConfig: RelayTransportConfig? = nil
     ) {
         self.relayTransportVersion = relayTransportVersion
+        self.relayTransportConfig = relayTransportConfig
         self.success = success
         self.hostDeviceName = hostDeviceName
         self.hostPublicKey = hostPublicKey

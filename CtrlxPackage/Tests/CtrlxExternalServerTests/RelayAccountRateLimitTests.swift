@@ -155,4 +155,71 @@ struct RelayAccountRateLimitTests {
         large.cancel()
         await #expect(throws: CancellationError.self) { try await large.value }
     }
+
+    @Test("High-rate token bucket avoids per-chunk lookup storms and absorbs sleep overshoot")
+    func highRateTokenBucketThroughput() async throws {
+        let limiter = RelayAccountRateLimiter()
+        let lookups = Mutex<Int>(0)
+        let start = ContinuousClock.now
+        // 16 × 64 KiB = 1 MiB at 100 Mbps (12.5 MB/s ≈ 84 ms theoretical).
+        for _ in 0..<16 {
+            let sample = RelayAccountRateLimiter.RateSample(bitsPerSecond: 100_000_000, expiresAt: ContinuousClock.now + .seconds(1))
+            try await limiter.wait(account: "fast", bytes: 65_536, initialRate: sample) {
+                lookups.withLock { $0 += 1 }
+                return RelayAccountRateLimiter.RateSample(bitsPerSecond: 100_000_000, expiresAt: ContinuousClock.now + .seconds(1))
+            }
+        }
+        let elapsed = start.duration(to: .now)
+        #expect(elapsed >= .milliseconds(70))
+        #expect(elapsed < .milliseconds(500))
+        #expect(lookups.withLock { $0 } == 0)
+
+        // Invalidation forces an immediate rate refresh on the next call.
+        await limiter.invalidate(account: "fast")
+        let fresh = RelayAccountRateLimiter.RateSample(bitsPerSecond: 100_000_000, expiresAt: ContinuousClock.now + .seconds(1))
+        try await limiter.wait(account: "fast", bytes: 65_536, initialRate: fresh) {
+            lookups.withLock { $0 += 1 }
+            return RelayAccountRateLimiter.RateSample(bitsPerSecond: 100_000_000, expiresAt: ContinuousClock.now + .seconds(1))
+        }
+        #expect(lookups.withLock { $0 } == 0) // Fresh call sees the current generation.
+    }
+
+    @Test("Out-of-process rate upgrade refreshes within a single 1s TTL even with interleaved heartbeats (F9)")
+    func singleTTLRefreshWithInterleavedHeartbeat() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-relay-ttl-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let relay = try await RelayAccessService.open(directory: directory)
+        let admin = try await RelayAccessService.open(directory: directory)
+        defer {
+            Task {
+                try? await relay.shutdown()
+                try? await admin.shutdown()
+            }
+        }
+        let key = try await relay.createAccount(name: "ttl-test", monthlyBytes: 10_000_000, rateLimitBitsPerSecond: 500_000)
+        let principal = try await relay.authenticate(key.key)
+
+        // Warm cache at 0.5 Mbps (t = 0).
+        _ = try await relay.admit(principal, bytes: 0)
+        try await Task.sleep(for: .milliseconds(650))
+
+        // Start a 250,000 B frame (4 seconds at 0.5 Mbps, ~20 ms at 100 Mbps).
+        let paced = Task {
+            try await relay.pace(principal, bytes: 250_000)
+        }
+        // Interleave a zero-byte heartbeat admission, then upgrade out-of-process 60 ms later.
+        try await Task.sleep(for: .milliseconds(450))
+        _ = try await relay.admit(principal, bytes: 0)
+        try await Task.sleep(for: .milliseconds(60))
+
+        let upgradedAt = ContinuousClock.now
+        try await admin.setAccount(account: "ttl-test", rateLimitBitsPerSecond: 100_000_000)
+        try await paced.value
+        let elapsed = upgradedAt.duration(to: .now)
+        // Must refresh within one 1 s cache TTL + 50 ms yield slice (never stacked ~1.5 s).
+        #expect(elapsed < .milliseconds(1_150))
+
+        try await admin.shutdown()
+        try await relay.shutdown()
+    }
 }

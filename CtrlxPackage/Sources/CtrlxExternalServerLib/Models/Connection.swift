@@ -1,3 +1,4 @@
+import CtrlxNetworking
 import Foundation
 import Vapor
 
@@ -18,6 +19,9 @@ struct Connection: Sendable {
     let webSocket: WebSocket
 
     var relayTransportVersion: Int? = nil
+    var maxTransportChunkBytes: Int = RelayTransportFrame.chunkBytes
+    var advertisedAdaptiveTransport = false
+    var lastSentTransportConfig: RelayTransportConfig? = nil
     var principal: RelayPrincipal? = nil
 
     /// Stop and discard the old inbound FIFO when a reconnect replaces it.

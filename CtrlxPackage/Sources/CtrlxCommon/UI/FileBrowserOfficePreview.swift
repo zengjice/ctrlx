@@ -27,8 +27,14 @@
                 } else if shouldLoad {
                     if transfer.totalBytes > 0 {
                         ProgressView(value: Double(transfer.receivedBytes), total: Double(transfer.totalBytes))
-                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(transfer.receivedBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(transfer.totalBytes), countStyle: .file))")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text(FileBrowserTransfer.progressText(
+                            receivedBytes: transfer.receivedBytes,
+                            totalBytes: transfer.totalBytes,
+                            bytesPerSecond: transfer.bytesPerSecond
+                        ))
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                     } else {
                         ProgressView("Loading Preview")
                     }

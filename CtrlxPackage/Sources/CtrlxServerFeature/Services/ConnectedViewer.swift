@@ -151,6 +151,9 @@ final public class ConnectedViewer: Identifiable {
     private var relaySupportsTransport = false
     private var peerSupportsTransport = false
     private var localTransportHelloSent = false
+    private var relayTransportConfig: RelayTransportConfig?
+    private var peerMaxTransportChunkBytes: Int?
+    private var peerSupportsBinaryAttachments = false
     private var peerConnection: ViewerConnectedMessage?
     private var statePush: Task<Void, Never>?
     private var statePushRequested = false
@@ -185,7 +188,7 @@ final public class ConnectedViewer: Identifiable {
     /// Serial chain for input commands (keystrokes, raw input, clipboard paste).
     /// Each new command awaits the previous one to preserve WebSocket ordering.
     private var pendingInputCommand: Task<Void, Never>?
-    @ObservationIgnored private let fileRequests = FileBrowserCommandQueue()
+    @ObservationIgnored private let fileRequests = FileBrowserCommandQueue(limit: FileBrowserLimits.expandedConcurrentRequests)
     @ObservationIgnored private var fileUploads = HostFileUploads()
     @ObservationIgnored private let browserRequests = FileBrowserCommandQueue(limit: 4)
 
@@ -935,7 +938,7 @@ final public class ConnectedViewer: Identifiable {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if RelayTransportFrame.recognizes(data) {
-                let frame = try RelayTransportFrame(decoding: data)
+                let frame = try RelayTransportFrame(decoding: data, maxChunkBytes: RelayTransportConfig.maximumChunkBytes)
                 if frame.isAcknowledgement {
                     _ = try await peerTransport.receive(data)
                 } else {
@@ -1002,6 +1005,9 @@ final public class ConnectedViewer: Identifiable {
         switch decryptedMessage {
         case let .hostRegistered(response):
             relaySupportsTransport = response.relayTransportVersion == RelayTransportFrame.version
+            relayTransportConfig = response.relayTransportConfig
+            await applyNegotiatedTransportConfig()
+            guard connectionGeneration.isCurrent(generation) else { return }
             registrationRetryTask?.cancel()
             registrationRetryTask = nil
 
@@ -1246,10 +1252,14 @@ final public class ConnectedViewer: Identifiable {
                 startHandshakeRecovery()
                 if case .encrypted = message, connectionGeneration.isCurrent(generation) {
                     peerSupportsTransport = peerHello.relayTransportVersion == RelayTransportFrame.version
+                    peerMaxTransportChunkBytes = peerHello.maxRelayTransportChunkBytes
+                    peerSupportsBinaryAttachments = peerHello.supportsBinaryAttachments == true
                     supportsStableAgentNotifications = peerHello.supportsStableAgentNotifications == true
                     onStableAgentNotificationsReceived?(supportsStableAgentNotifications, partnerPublicKey, partnerPublicKeyId)
                     quickPhraseSync?.receiveHello(peerHello.quickPhraseSync)
                 }
+                await applyNegotiatedTransportConfig()
+                guard connectionGeneration.isCurrent(generation) else { return }
                 // Push the current plugin presentations now that the viewer is
                 // ready to receive (the session-state push is still pull-based).
                 await updateTerminalConnectionCapabilities()
@@ -1282,6 +1292,11 @@ final public class ConnectedViewer: Identifiable {
 
         case .pong:
             break
+
+        case let .relayTransportConfig(config):
+            guard relaySupportsTransport, connectionGeneration.isCurrent(generation) else { return }
+            relayTransportConfig = config
+            await applyNegotiatedTransportConfig()
 
         case let .error(errorMessage):
             if let failure = errorMessage.relayAccess {
@@ -1665,6 +1680,7 @@ final public class ConnectedViewer: Identifiable {
         isViewerConnected = false
         messageInbox.reset()
         relaySupportsTransport = false
+        relayTransportConfig = nil
         awaitingPong = false
         invalidateConnectionWork()
         connectedViewerDeviceName = nil
@@ -1712,6 +1728,8 @@ final public class ConnectedViewer: Identifiable {
         statePushRequested = false
         localTransportHelloSent = false
         peerSupportsTransport = false
+        peerMaxTransportChunkBytes = nil
+        peerSupportsBinaryAttachments = false
         fileRequests.cancelAll()
         let oldUploads = fileUploads
         fileUploads = HostFileUploads()
@@ -1734,6 +1752,16 @@ final public class ConnectedViewer: Identifiable {
         let milliseconds = components.seconds * 1_000
             + components.attoseconds / 1_000_000_000_000_000
         return max(0, Int(milliseconds))
+    }
+
+    private func applyNegotiatedTransportConfig() async {
+        let negotiated = RelayTransportConfig.negotiate(
+            relay: relaySupportsTransport ? relayTransportConfig : nil,
+            peerMaxChunkBytes: peerSupportsTransport ? peerMaxTransportChunkBytes : nil
+        )
+        let binaryAttachments = relaySupportsTransport && peerSupportsTransport && peerSupportsBinaryAttachments
+        await peerTransport.configure(negotiated, binaryAttachments: binaryAttachments)
+        messageInbox.setMaximumBytes((negotiated.isExpanded ? 8 : 4) * RelayTransportFrame.maximumMessageBytes)
     }
 
     private func updateState(_ newState: ConnectionState) async {

@@ -13,11 +13,23 @@ public struct PeerHelloMessage: Codable, Sendable {
     public let minRequiredPartnerVersion: String
 
     public let relayTransportVersion: Int?
+    public let maxRelayTransportChunkBytes: Int?
+    public let supportsBinaryAttachments: Bool?
     public let quickPhraseSync: QuickPhraseSyncOffer?
     public let supportsStableAgentNotifications: Bool?
 
-    public init(appVersion: String, minRequiredPartnerVersion: String, quickPhraseSync: QuickPhraseSyncOffer? = nil, supportsStableAgentNotifications: Bool? = true, relayTransportVersion: Int? = RelayTransportFrame.version) {
+    public init(
+        appVersion: String,
+        minRequiredPartnerVersion: String,
+        quickPhraseSync: QuickPhraseSyncOffer? = nil,
+        supportsStableAgentNotifications: Bool? = true,
+        relayTransportVersion: Int? = RelayTransportFrame.version,
+        maxRelayTransportChunkBytes: Int? = RelayTransportConfig.maximumChunkBytes,
+        supportsBinaryAttachments: Bool? = true
+    ) {
         self.relayTransportVersion = relayTransportVersion
+        self.maxRelayTransportChunkBytes = maxRelayTransportChunkBytes
+        self.supportsBinaryAttachments = supportsBinaryAttachments
         self.appVersion = appVersion
         self.minRequiredPartnerVersion = minRequiredPartnerVersion
         self.quickPhraseSync = quickPhraseSync
@@ -87,6 +99,8 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsPaneFiles: Bool?
     private let legacyFileTabs: [HostFileTab]?
     public let supportsFileDownloads: Bool?
+    public let fileDownloadChunkBytes: Int?
+    public let fileRequestConcurrencyLimit: Int?
     public let supportsFileUploads: Bool?
     public let supportsMarkdownEditing: Bool?
     public let supportsRepositoryFileLinks: Bool?
@@ -206,6 +220,8 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsPaneFiles
         case legacyFileTabs = "fileTabs"
         case supportsFileDownloads
+        case fileDownloadChunkBytes
+        case fileRequestConcurrencyLimit
         case supportsFileUploads
         case supportsMarkdownEditing
         case supportsRepositoryFileLinks
@@ -285,6 +301,8 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsPaneSplitSizing: Bool? = nil,
         supportsFileBrowsing: Bool? = nil,
         supportsFileDownloads: Bool? = nil,
+        fileDownloadChunkBytes: Int? = nil,
+        fileRequestConcurrencyLimit: Int? = nil,
         supportsFileUploads: Bool? = nil,
         supportsMarkdownEditing: Bool? = nil,
         supportsRepositoryFileLinks: Bool? = nil,
@@ -376,6 +394,8 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsPaneFiles = supportsPaneFiles
         self.legacyFileTabs = fileTabs
         self.supportsFileDownloads = supportsFileDownloads
+        self.fileDownloadChunkBytes = fileDownloadChunkBytes
+        self.fileRequestConcurrencyLimit = fileRequestConcurrencyLimit
         self.supportsFileUploads = supportsFileUploads
         self.supportsMarkdownEditing = supportsMarkdownEditing
         self.supportsRepositoryFileLinks = supportsRepositoryFileLinks
@@ -461,6 +481,8 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsPaneSplitSizing: supportsPaneSplitSizing,
             supportsFileBrowsing: supportsFileBrowsing,
             supportsFileDownloads: supportsFileDownloads,
+            fileDownloadChunkBytes: fileDownloadChunkBytes,
+            fileRequestConcurrencyLimit: fileRequestConcurrencyLimit,
             supportsFileUploads: supportsFileUploads,
             supportsMarkdownEditing: supportsMarkdownEditing,
             supportsRepositoryFileLinks: supportsRepositoryFileLinks,

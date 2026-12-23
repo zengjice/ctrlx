@@ -912,13 +912,27 @@ remain runtime acceptance checks, not assertions about the download cache size.
 
 ## Transport and bounds
 
-Explicit remote downloads use at most two 128 KiB read requests in flight. Results
-are validated and appended in offset order; a legacy Host's short read cancels and
-joins speculation before resuming at the returned offset. Cancellation/failure
-joins pending reads before discarding the partial local copy. Existing path,
-revision, offset, size and final validation remain in place. Upload commands retain
-their per-upload order; negotiated Relay v2 fragments both directions into bounded
-16 KiB transport chunks so file traffic can share the connection with interaction.
+Explicit remote downloads negotiate chunk size (`fileDownloadChunkBytes`, up to
+512 KiB; older Hosts fall back to 128 KiB) and Host file-queue concurrency
+(`fileRequestConcurrencyLimit`, expanded to 6 slots with 2 reserved for
+interactive browsing/Notes/Chat so up to 4 background download requests run
+concurrently; older Hosts stay at 4 slots / 1 reserved). `FileBrowserTransfer`
+adapts its per-chunk size and pipeline depth dynamically from the connection's
+negotiated Relay transport window and observed link rate: `<= 2.5 Mbps` and
+legacy Relay connections use `2 × 128 KiB` (completing safely inside the 30 s
+per-chunk download timeout even at 0.5 Mbps), while high-rate links start at
+`2 × 512 KiB` and ramp to `4 × 512 KiB` (2 MiB) once measured throughput
+confirms margin. Each validated chunk replenishes the network window before
+handing off to a 1-deep ordered async disk write, and download progress shows
+real-time throughput (`MB/s`). A legacy Host's short read cancels and joins
+speculation before resuming at the returned offset. Cancellation/failure joins
+pending reads and writes before discarding the partial local copy. Existing
+path, revision, offset, size and final validation remain in place. Upload
+commands retain their per-upload order; negotiated `CXP3` framing carries
+download chunks and upload appends without inner Base64 expansion, and Relay v2
+fragments both directions into bounded 16–64 KiB transport chunks while keeping
+Files directory/info metadata scheduled ahead of bulk file chunks and below
+keyboard/terminal/audio traffic.
 See [shared Relay transport](streaming-architecture.md#shared-relay-transport-version-2).
 
 
@@ -937,9 +951,11 @@ text does not need a protocol update. No Office-specific wire enum is added.
 
 `FileBrowserSource` hides local/remote transport. The dependency-injected
 `FileBrowserClient` runs filesystem work on the independent `HostFileBrowser`
-actor. Each connection allows up to four pending file operations, dispatched
-outside its sequential receive loop so a slow file request does not block keys.
-Disconnect cancels pending work and prevents old-connection replies.
+actor. Each connection allows up to 6 pending file operations on current Hosts
+(4 on older Hosts), dispatched outside its sequential receive loop so a slow
+file request does not block keys; Viewer queues treat `.download` as background
+so interactive browsing, Notes and Chat retain reserved slots. Disconnect
+cancels pending work and prevents old-connection replies.
 
 - Directory pages: at most 200 entries / 128 KiB; directories above 50,000 entries
   require opening a subfolder directly. Listings use `getattrlistbulk` types and
@@ -975,10 +991,12 @@ Disconnect cancels pending work and prevents old-connection replies.
   these are file-loading timings, not image decoding, visible frame latency or
   browser/simulator FPS measurements. Native browser and simulator rendering
   paths are unchanged by this optimization.
-- Explicit downloads: regular files up to 1 GiB, the same 128 KiB encrypted
-  chunks and revision checks, written one chunk at a time off the UI actor.
-  This does not relax the inline-preview or search bounds. Even empty files
-  require a validated Host read, rejecting FIFOs/devices without blocking.
+- Explicit downloads: regular files up to 1 GiB, using negotiated 128–512 KiB
+  encrypted chunks (via `CXP3` binary framing when both peers support it) with a
+  30 s per-chunk timeout, revision checks, and ordered off-MainActor writes.
+  This does not relax the inline-preview (128 KiB chunks) or search bounds. Even
+  empty files require a validated Host read, rejecting FIFOs/devices without
+  blocking.
 - Automatic Office previews use that download path with a stricter 32 MiB
   client-side limit; local Host Office previews use the file directly.
 - Search: at most 20,000 entries, 200 matches, approximately 16 MiB read and a

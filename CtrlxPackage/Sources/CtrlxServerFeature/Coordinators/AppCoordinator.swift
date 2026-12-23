@@ -4670,7 +4670,15 @@
                             return CommandResponseMessage(commandId: command.id, success: true, fileBrowser: response)
                         }
                         let source = FileBrowserSource.local(paneID: command.paneId, tmux: tmux, windows: winManager, expectedWorkspacePane: command.expectedWorkspacePane)
-                        let response = try await source.request(spec.operation)
+                        let response: FileBrowserResponse
+                        if
+                            case let .download(path, offset, revision) = spec.operation,
+                            let maxChunkBytes = spec.maxChunkBytes,
+                            let downloadChunk = source.downloadChunk {
+                            response = try await downloadChunk(path, offset, revision, maxChunkBytes)
+                        } else {
+                            response = try await source.request(spec.operation)
+                        }
                         if Self.isFileBrowserUserInteraction(spec.operation) {
                             self?.recordFileBrowserUserInteraction(
                                 paneID: command.paneId,
@@ -5243,6 +5251,8 @@
                     supportsPaneSplitSizing: true,
                     supportsFileBrowsing: true,
                     supportsFileDownloads: true,
+                    fileDownloadChunkBytes: FileBrowserLimits.largeDownloadChunkBytes,
+                    fileRequestConcurrencyLimit: FileBrowserLimits.expandedConcurrentRequests,
                     supportsFileUploads: true,
                     supportsMarkdownEditing: true,
                     supportsRepositoryFileLinks: true,

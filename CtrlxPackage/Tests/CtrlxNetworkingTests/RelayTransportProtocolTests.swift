@@ -131,4 +131,89 @@ struct RelayTransportProtocolTests {
         #expect(try sender.encodeSnapshot(updated) == updated)
         _ = try lost.decode(updated)
     }
+
+    @Test
+    func adaptiveTransportConfigRecommendedAndNegotiatedTiers() throws {
+        #expect(RelayTransportConfig.recommended(rateLimitBitsPerSecond: 2_500_000) == .legacyDefault)
+        #expect(RelayTransportConfig.legacyDefault.bulkInFlightChunks == 4)
+
+        let fast = RelayTransportConfig.recommended(rateLimitBitsPerSecond: 100_000_000)
+        #expect(fast.chunkBytes == 65_536)
+        #expect(fast.maximumInFlightChunks == 32)
+        #expect(fast.windowBytes == 2 * 1_024 * 1_024)
+        #expect(fast.bulkInFlightChunks == 28)
+        #expect(fast.isExpanded)
+
+        #expect(RelayTransportConfig.recommended(rateLimitBitsPerSecond: nil) == fast)
+        #expect(RelayTransportConfig.negotiate(relay: nil, peerMaxChunkBytes: 65_536) == .legacyDefault)
+        let legacyPeer = RelayTransportConfig.negotiate(relay: fast, peerMaxChunkBytes: nil)
+        #expect(legacyPeer.chunkBytes == RelayTransportFrame.chunkBytes)
+        #expect(legacyPeer.maximumInFlightChunks == 16)
+        #expect(RelayTransportConfig.negotiate(relay: fast, peerMaxChunkBytes: 65_536) == fast)
+
+        // Expanded reassembly accepts up to 8 MiB across concurrent messages; default stays 4 MiB.
+        var expanded = RelayTransportReassembly()
+        expanded.configure(for: fast)
+        for _ in 0..<6 {
+            _ = try expanded.append(.init(id: UUID(), offset: 0, total: 1_048_576, bytes: Data(count: 65_536)))
+        }
+        // Decoding a 64 KiB frame succeeds when explicitly allowed, and rejects under default 16 KiB cap.
+        let largeWire = try RelayTransportFrame(id: UUID(), offset: 0, total: 65_536, bytes: Data(count: 65_536)).encode()
+        #expect(throws: RelayTransportError.self) { try RelayTransportFrame(decoding: largeWire) }
+        #expect(try RelayTransportFrame(decoding: largeWire, maxChunkBytes: 65_536).bytes.count == 65_536)
+    }
+
+    @Test
+    func binaryAttachmentFramingCXP3RoundTripSavingsAndValidation() throws {
+        let raw = Data((0..<(512 * 1_024)).map { UInt8($0 & 0xFF) })
+        let downloadMsg = WebSocketMessage.commandResponse(.init(
+            commandId: UUID(),
+            success: true,
+            fileBrowser: .chunk(.init(path: "/Host/app.dmg", revision: "rev-1", offset: 512 * 1_024, data: raw))
+        ))
+        let jsonBaseline = try RelayPayloadLimits.encodeFrame(downloadMsg)
+        let detached = try #require(downloadMsg.detachingBinaryAttachment())
+        let metaJSON = try RelayPayloadLimits.encodeFrame(detached.message)
+        let cxp3 = try RelayPlaintextCodec.encode(metaJSON, attachment: detached.attachment, compress: false)
+        // Binary attachment avoids +33.3% Base64 expansion (~25% wire reduction).
+        #expect(cxp3.count < jsonBaseline.count * 76 / 100)
+        #expect(throws: RelayTransportError.self) { try RelayPlaintextCodec.decode(cxp3) }
+
+        let decodedEnvelope = try RelayPlaintextCodec.decodeEnvelope(cxp3)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let stripped = try decoder.decode(WebSocketMessage.self, from: decodedEnvelope.json)
+        let restored = try stripped.attachingBinaryAttachment(#require(decodedEnvelope.attachment))
+        guard case let .commandResponse(resp) = restored, case let .chunk(chunk) = resp.fileBrowser else {
+            Issue.record("Expected restored FileBrowserChunk")
+            return
+        }
+        #expect(chunk.path == "/Host/app.dmg" && chunk.offset == 512 * 1_024 && chunk.data == raw)
+
+        // Upload append round-trip.
+        let uploadID = UUID()
+        let uploadMsg = WebSocketMessage.command(.init(
+            paneId: "",
+            command: .browseFiles(.init(.upload(.append(id: uploadID, offset: 0, data: raw))))
+        ))
+        let detachedUpload = try #require(uploadMsg.detachingBinaryAttachment())
+        let uploadCXP3 = try RelayPlaintextCodec.encode(RelayPayloadLimits.encodeFrame(detachedUpload.message), attachment: detachedUpload.attachment)
+        let uploadEnv = try RelayPlaintextCodec.decodeEnvelope(uploadCXP3)
+        let restoredUpload = try decoder.decode(WebSocketMessage.self, from: uploadEnv.json)
+            .attachingBinaryAttachment(#require(uploadEnv.attachment))
+        guard
+            case let .command(cmd) = restoredUpload,
+            case let .browseFiles(spec) = cmd.command,
+            case let .upload(.append(restoredID, restoredOffset, restoredData)) = spec.operation else {
+            Issue.record("Expected restored upload append")
+            return
+        }
+        #expect(restoredID == uploadID && restoredOffset == 0 && restoredData == raw)
+
+        // Malformed CXP3 frames and invalid attachment targets are rejected.
+        #expect(throws: RelayTransportError.self) { try RelayPlaintextCodec.decodeEnvelope(Data([0x43, 0x58, 0x50, 0x33, 0])) }
+        #expect(throws: RelayTransportError.self) { try RelayPlaintextCodec.decodeEnvelope(cxp3 + Data([0])) }
+        #expect(throws: RelayTransportError.self) { try downloadMsg.attachingBinaryAttachment(raw) }
+        #expect(throws: RelayTransportError.self) { try WebSocketMessage.ping.attachingBinaryAttachment(raw) }
+    }
 }
