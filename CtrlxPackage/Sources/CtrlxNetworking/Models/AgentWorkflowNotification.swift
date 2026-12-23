@@ -56,7 +56,7 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
     public let resultSummary: String?
     public var attentionDetail: String?
     public let round: Int
-    public let issue: String?
+    public var issue: String?
     public let createdAt: Date
     public var viewedAt: Date?
     public var nodeName: String?

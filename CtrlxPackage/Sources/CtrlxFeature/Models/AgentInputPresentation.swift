@@ -1,4 +1,5 @@
 import CtrlxCommon
+import CtrlxNetworking
 
 enum AgentInputPresentation {
     static func defersHomeGesture(
@@ -17,5 +18,17 @@ enum AgentInputPresentation {
         keyboardActive: Bool
     ) -> Bool {
         isBlocking || (quickInputEnabled && !keyboardActive)
+    }
+
+    @MainActor
+    static func showsWorkflowBanner(
+        for status: AgentWorkflowPaneStatus,
+        showingBlockingResponseForm: Bool
+    ) -> Bool {
+        guard AgentWorkflowContinuationBanner.shouldDisplay(for: status) else { return false }
+        if showingBlockingResponseForm, status.canContinueInterruptedStep != true, status.status == .paused, status.needsAttention {
+            return false
+        }
+        return true
     }
 }

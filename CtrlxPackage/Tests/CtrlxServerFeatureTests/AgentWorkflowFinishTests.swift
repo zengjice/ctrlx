@@ -1,7 +1,10 @@
 import CodexPluginCore
 import ConcurrencyExtras
+import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -357,6 +360,1025 @@ struct AgentWorkflowFinishTests {
         #expect(try await !f.store.pauseForApproval(context: context, requestID: "old", body: "Allow?", action: nil))
         #expect(try await f.store.snapshot().runs.first?.issue == "Operator pause")
         #expect(try await f.store.snapshot().notifications?[f.run.id] == nil)
+    }
+
+    @Test("Resolving an Agent approval resumes the run and clears the approval alert")
+    func approvalResolutionResumesRunAndClearsAlert() async throws {
+        let f = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let context = try #require(await f.store.notificationContext(agentID: f.instance.agentID, runtimeID: f.instance.processRuntimeID, conversationID: f.instance.conversationID))
+        let action = NotificationActionContext(sessionId: f.instance.paneID, pluginId: f.instance.pluginID, requestId: "approve-1", form: .permission(.init(alwaysSuggestionID: nil)))
+        #expect(try await f.store.pauseForApproval(context: context, requestID: "approve-1", body: "Run command?", action: action))
+        #expect(try await f.store.snapshot().runs.first?.status == .paused)
+        #expect(try await f.store.snapshot().notifications?[f.run.id]?.needsAttention == true)
+
+        // Same open approval or mismatched runtime/conversation must not resume the run.
+        let stillOpen = try await f.store.resolveApproval(
+            agentID: f.instance.agentID,
+            runtimeID: f.instance.processRuntimeID,
+            conversationID: f.instance.conversationID,
+            openApprovalRequestID: "approve-1"
+        )
+        #expect(!stillOpen.modified && stillOpen.resumedRunIDs.isEmpty)
+        let wrongRuntime = try await f.store.resolveApproval(
+            agentID: f.instance.agentID,
+            runtimeID: "other-runtime",
+            conversationID: f.instance.conversationID,
+            openApprovalRequestID: nil
+        )
+        #expect(!wrongRuntime.modified && wrongRuntime.resumedRunIDs.isEmpty)
+        let wrongConversation = try await f.store.resolveApproval(
+            agentID: f.instance.agentID,
+            runtimeID: f.instance.processRuntimeID,
+            conversationID: "other-conversation",
+            openApprovalRequestID: nil
+        )
+        #expect(!wrongConversation.modified && wrongConversation.resumedRunIDs.isEmpty)
+        #expect(try await f.store.snapshot().runs.first?.status == .paused)
+
+        // Once the Agent leaves awaitingPermission (e.g. .working or .awaitingReplies), the run resumes cleanly.
+        let resolved = try await f.store.resolveApproval(
+            agentID: f.instance.agentID,
+            runtimeID: f.instance.processRuntimeID,
+            conversationID: f.instance.conversationID,
+            openApprovalRequestID: nil
+        )
+        #expect(resolved == .init(modified: true, resumedRunIDs: [f.run.id]))
+        let archive = try await f.store.snapshot()
+        let run = try #require(archive.runs.first)
+        #expect(run.status == .running)
+        #expect(run.issue == nil)
+        #expect(archive.notifications?[f.run.id] == nil)
+        let attentionRunIDs = Set(archive.notifications?.values.filter(\.needsAttention).map(\.target.runID) ?? [])
+        let status = AgentWorkflowPaneStatus(run: run, hostID: f.instance.hostID, needsAttention: attentionRunIDs.contains(run.id), paneID: f.instance.workspacePane.paneID)
+        #expect(status.status == .running && !status.needsAttention)
+    }
+
+    @Test("Resolving an approval settles a step that already succeeded while paused")
+    func approvalResolutionSettlesCompletedStep() async throws {
+        let f = try await fixture(completion: .replyEnded)
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let context = try #require(await f.store.notificationContext(agentID: f.instance.agentID, runtimeID: f.instance.processRuntimeID, conversationID: f.instance.conversationID))
+        #expect(try await f.store.pauseForApproval(context: context, requestID: "approve-finish", body: "Run command?", action: nil))
+        _ = try await f.store.update(runID: f.run.id) { execution in
+            _ = try execution.succeed(.init(invocationID: f.invocation.id, nativeTurnID: "turn-1", text: "Done", completedAt: .now), instance: f.instance, now: .now)
+        }
+        #expect(try await f.store.snapshot().runs.first?.status == .paused)
+        let resolved = try await f.store.resolveApproval(
+            agentID: f.instance.agentID,
+            runtimeID: f.instance.processRuntimeID,
+            conversationID: f.instance.conversationID,
+            openApprovalRequestID: nil
+        )
+        #expect(resolved.modified && resolved.resumedRunIDs.isEmpty)
+        let archive = try await f.store.snapshot()
+        #expect(archive.runs.first?.status == .completed)
+        #expect(archive.notifications?[f.run.id]?.kind == .completed)
+    }
+
+    @Test("Non-approval pauses, restarts, and expired runs are never clobbered or auto-resumed")
+    func approvalResolutionPreservesNonApprovalPauses() async throws {
+        // 1. Pre-existing manual pause is never overwritten by a later approval.
+        let manual = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: manual.directory) }
+        _ = try await manual.store.update(runID: manual.run.id) { $0.pause(reason: "Paused by operator", operatorInitiated: true) }
+        let manualContext = try #require(await manual.store.notificationContext(agentID: manual.instance.agentID, runtimeID: manual.instance.processRuntimeID, conversationID: manual.instance.conversationID))
+        #expect(try await !manual.store.pauseForApproval(context: manualContext, requestID: "late-approval", body: "Allow?", action: nil))
+        #expect(try await manual.store.snapshot().runs.first?.issue == "Paused by operator")
+
+        // 2. Host restart after approval pause blocks automatic resume.
+        let restarted = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: restarted.directory) }
+        let restartContext = try #require(await restarted.store.notificationContext(agentID: restarted.instance.agentID, runtimeID: restarted.instance.processRuntimeID, conversationID: restarted.instance.conversationID))
+        #expect(try await restarted.store.pauseForApproval(context: restartContext, requestID: "pre-restart", body: "Allow?", action: nil))
+        let reopened = AgentWorkflowStore(fileURL: await restarted.store.fileURL, hostID: restarted.instance.hostID)
+        let afterRestart = try await reopened.resolveApproval(
+            agentID: restarted.instance.agentID,
+            runtimeID: restarted.instance.processRuntimeID,
+            conversationID: restarted.instance.conversationID,
+            openApprovalRequestID: nil
+        )
+        #expect(!afterRestart.modified && afterRestart.resumedRunIDs.isEmpty)
+        #expect(try await reopened.snapshot().runs.first?.status == .paused)
+
+        // 3. Operator pause after approval pause blocks automatic resume.
+        let superseded = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: superseded.directory) }
+        let supersededContext = try #require(await superseded.store.notificationContext(agentID: superseded.instance.agentID, runtimeID: superseded.instance.processRuntimeID, conversationID: superseded.instance.conversationID))
+        #expect(try await superseded.store.pauseForApproval(context: supersededContext, requestID: "req-1", body: "Allow?", action: nil))
+        _ = try await superseded.store.update(runID: superseded.run.id) { $0.pause(reason: "Manual hold", operatorInitiated: true) }
+        let afterManual = try await superseded.store.resolveApproval(
+            agentID: superseded.instance.agentID,
+            runtimeID: superseded.instance.processRuntimeID,
+            conversationID: superseded.instance.conversationID,
+            openApprovalRequestID: nil
+        )
+        #expect(!afterManual.modified && afterManual.resumedRunIDs.isEmpty)
+        #expect(try await superseded.store.snapshot().runs.first?.status == .paused)
+
+        // 4. Expired authorization blocks automatic resume.
+        let expired = try await fixture(completion: .explicit)
+        defer { try? FileManager.default.removeItem(at: expired.directory) }
+        let expiredContext = try #require(await expired.store.notificationContext(agentID: expired.instance.agentID, runtimeID: expired.instance.processRuntimeID, conversationID: expired.instance.conversationID))
+        #expect(try await expired.store.pauseForApproval(context: expiredContext, requestID: "req-exp", body: "Allow?", action: nil))
+        let atExpiry = try await expired.store.resolveApproval(
+            agentID: expired.instance.agentID,
+            runtimeID: expired.instance.processRuntimeID,
+            conversationID: expired.instance.conversationID,
+            openApprovalRequestID: nil,
+            now: expired.run.authorizationExpiresAt
+        )
+        #expect(!atExpiry.modified && atExpiry.resumedRunIDs.isEmpty)
+        #expect(try await expired.store.snapshot().runs.first?.status == .paused)
+    }
+
+    @Test("Parallel approvals transfer ownership, issue, and notification copy until every branch resolves", arguments: ["resolveBFirst", "resolveAFirst", "fallbackDetail"])
+    func approvalResolutionTransfersOwnershipAcrossParallelApprovals(scenario: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-parallel-approvals-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID, notificationHostName: "Mac Host")
+        let observations = (0..<2).map { index in
+            AgentWorkflowObservation(
+                pluginID: "antigravity", processID: Int32(200 + index), processRuntimeID: "rt-\(index)",
+                workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%\(index + 1)", conversationID: "conv-\(index)", displayName: "Agent \(index)", workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+        }
+        let instances = try await store.reconcile(observations)
+        let entry = AgentWorkflowNode(name: "Start", content: .init(text: "Start"))
+        let a = AgentWorkflowNode(name: "Branch A", agentInstanceID: instances[0].id)
+        let b = AgentWorkflowNode(name: "Branch B", agentInstanceID: instances[1].id)
+        let definition = try await store.saveDefinition(.init(
+            name: "Parallel approvals",
+            hostID: hostID,
+            nodes: [entry, a, b],
+            edges: [.init(source: entry.id, target: a.id), .init(source: entry.id, target: b.id)],
+            entryNodeID: entry.id
+        ), expectedRevision: nil)
+        let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+        _ = try await store.update(runID: started.id) { execution in
+            _ = try execution.prepareInvocation(nodeID: entry.id, now: .now)
+            for (node, instance) in zip([a, b], instances) {
+                let call = try execution.prepareInvocation(nodeID: node.id, now: .now)
+                try execution.beginWriting(invocationID: call.id, instance: instance, now: .now)
+                try execution.accept(invocationID: call.id, instance: instance, nativeTurnID: node.name)
+            }
+        }
+        let contextA = try #require(await store.notificationContext(agentID: instances[0].agentID, runtimeID: instances[0].processRuntimeID, conversationID: instances[0].conversationID))
+        let contextB = try #require(await store.notificationContext(agentID: instances[1].agentID, runtimeID: instances[1].processRuntimeID, conversationID: instances[1].conversationID))
+        #expect(try await store.pauseForApproval(context: contextA, requestID: "req-a", body: "Allow A?", action: nil))
+        #expect(try await store.pauseForApproval(context: contextB, requestID: "req-b", body: "Allow B?", action: nil))
+        let noticeBefore = try #require(await store.snapshot().notifications?[started.id])
+        #expect(noticeBefore.approvalRequestID == "req-b")
+
+        if scenario == "resolveAFirst" {
+            let openB = AgentWorkflowStore.OpenApproval(
+                agentID: instances[1].agentID,
+                runtimeID: instances[1].processRuntimeID,
+                conversationID: instances[1].conversationID,
+                paneID: instances[1].paneID,
+                requestID: "req-b",
+                detail: "Allow B?"
+            )
+            let afterA = try await store.resolveApproval(
+                agentID: instances[0].agentID,
+                runtimeID: instances[0].processRuntimeID,
+                conversationID: instances[0].conversationID,
+                openApprovalRequestID: nil,
+                closingRequestIDs: ["req-a"],
+                openApprovals: [openB]
+            )
+            #expect(!afterA.modified && afterA.resumedRunIDs.isEmpty)
+            let midArchive = try await store.snapshot()
+            #expect(midArchive.runs.first?.status == .paused)
+            #expect(midArchive.runs.first?.issue == "Branch B: approval required. Allow B?")
+            #expect(midArchive.notifications?[started.id]?.approvalRequestID == "req-b")
+            #expect(midArchive.notifications?[started.id]?.body == "Allow B?")
+
+            let afterB = try await store.resolveApproval(
+                agentID: instances[1].agentID,
+                runtimeID: instances[1].processRuntimeID,
+                conversationID: instances[1].conversationID,
+                openApprovalRequestID: nil,
+                closingRequestIDs: ["req-b"],
+                openApprovals: []
+            )
+            #expect(afterB == .init(modified: true, resumedRunIDs: [started.id]))
+            let finalArchive = try await store.snapshot()
+            #expect(finalArchive.runs.first?.status == .running)
+            #expect(finalArchive.notifications?[started.id] == nil)
+            return
+        }
+
+        // Simulate partial delivery before transfer: "local" delivered, "phone" still pending.
+        let now = LockIsolated(Date())
+        let phoneOnline = LockIsolated(false)
+        let delivered = LockIsolated<[(destination: String, subtitle: String?, body: String, requestID: String?)]>([])
+        let delivery = AgentWorkflowNotificationDelivery(
+            store: store,
+            destinations: { ["local", "phone"] },
+            send: { event, destination in
+                if destination == "phone", !phoneOnline.value {
+                    throw AgentWorkflowError("Offline")
+                }
+                delivered.withValue {
+                    $0.append((destination, event.subtitle, event.body, event.approvalRequestID))
+                }
+            },
+            now: { now.value }
+        )
+        try await delivery.flush()
+        #expect(delivered.value.map(\.destination) == ["local"])
+
+        let detailA: String? = scenario == "fallbackDetail" ? nil : "Run command: echo A"
+        let openA = AgentWorkflowStore.OpenApproval(
+            agentID: instances[0].agentID,
+            runtimeID: instances[0].processRuntimeID,
+            conversationID: instances[0].conversationID,
+            paneID: instances[0].paneID,
+            requestID: "req-a",
+            detail: detailA
+        )
+        let afterB = try await store.resolveApproval(
+            agentID: instances[1].agentID,
+            runtimeID: instances[1].processRuntimeID,
+            conversationID: instances[1].conversationID,
+            openApprovalRequestID: nil,
+            closingRequestIDs: ["req-b"],
+            openApprovals: [openA]
+        )
+        #expect(afterB.modified && afterB.resumedRunIDs.isEmpty)
+        let afterBArchive = try await store.snapshot()
+        let expectedIssue = scenario == "fallbackDetail"
+            ? "Branch A: approval required."
+            : "Branch A: approval required. Run command: echo A"
+        let expectedBody = scenario == "fallbackDetail"
+            ? "Approval required for Branch A."
+            : "Run command: echo A"
+        #expect(afterBArchive.runs.first?.status == .paused)
+        #expect(afterBArchive.runs.first?.issue == expectedIssue)
+        let reassigned = try #require(afterBArchive.notifications?[started.id])
+        #expect(reassigned.id == noticeBefore.id)
+        #expect(reassigned.approvalRequestID == "req-a")
+        #expect(reassigned.agentID == instances[0].agentID)
+        #expect(reassigned.paneID == instances[0].paneID)
+        #expect(reassigned.nodeName == "Branch A")
+        #expect(reassigned.issue == expectedIssue)
+        #expect(reassigned.subtitle == "Mac Host · Branch A · Agent 0")
+        #expect(reassigned.body == expectedBody)
+
+        // Pending destinations receive A's updated copy without re-sending to already-submitted destinations.
+        phoneOnline.setValue(true)
+        now.withValue { $0 = $0.addingTimeInterval(60) }
+        try await delivery.flush()
+        try #require(delivered.value.count == 2)
+        #expect(delivered.value[1].destination == "phone")
+        #expect(delivered.value[1].subtitle == "Mac Host · Branch A · Agent 0")
+        #expect(delivered.value[1].body == expectedBody)
+        #expect(delivered.value[1].requestID == "req-a")
+
+        // Resolving A with no remaining open approvals resumes the run and clears the alert.
+        let afterA = try await store.resolveApproval(
+            agentID: instances[0].agentID,
+            runtimeID: instances[0].processRuntimeID,
+            conversationID: instances[0].conversationID,
+            openApprovalRequestID: nil,
+            closingRequestIDs: ["req-a"],
+            openApprovals: []
+        )
+        #expect(afterA == .init(modified: true, resumedRunIDs: [started.id]))
+        let finalArchive = try await store.snapshot()
+        #expect(finalArchive.runs.first?.status == .running)
+        #expect(finalArchive.notifications?[started.id] == nil)
+    }
+
+    @Test("Stale state callbacks never clear a live permission or plan approval, while genuine resolution resumes once", arguments: ["permission", "plan"])
+    @MainActor
+    func staleStateCallbackCannotResolveNewerApproval(kind: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-stale-approval-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID)
+        let observations = (0..<2).map { index in
+            AgentWorkflowObservation(
+                pluginID: "antigravity", processID: Int32(300 + index), processRuntimeID: "rt-\(index)",
+                workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%\(index + 1)", conversationID: "conv-\(index)", displayName: "Agent \(index)", workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+        }
+        let instances = try await store.reconcile(observations)
+        let entry = AgentWorkflowNode(name: "Start", content: .init(text: "Start"))
+        let branchA = AgentWorkflowNode(name: "Branch A", agentInstanceID: instances[0].id, completion: .explicit)
+        let branchB = AgentWorkflowNode(name: "Branch B", agentInstanceID: instances[1].id)
+        let definition = try await store.saveDefinition(.init(
+            name: "Approval guard",
+            hostID: hostID,
+            nodes: [entry, branchA, branchB],
+            edges: [.init(source: entry.id, target: branchA.id), .init(source: entry.id, target: branchB.id)],
+            entryNodeID: entry.id
+        ), expectedRevision: nil)
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+        let preparedRun = try await store.update(runID: run.id) { execution in
+            _ = try execution.prepareInvocation(nodeID: entry.id, now: .now)
+            let callA = try execution.prepareInvocation(nodeID: branchA.id, now: .now)
+            try execution.beginWriting(invocationID: callA.id, instance: instances[0], now: .now)
+            try execution.accept(invocationID: callA.id, instance: instances[0], nativeTurnID: "turn-a")
+            _ = try execution.prepareInvocation(nodeID: branchB.id, now: .now)
+        }
+        let callBID = try #require(preparedRun.invocations.first(where: { $0.nodeID == branchB.id })?.id)
+
+        let inspectCount = LockIsolated(0)
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: .init(
+                inspect: { instance in
+                    inspectCount.withValue { $0 += 1 }
+                    return instance
+                },
+                prepare: { _, _ in },
+                write: { _, _ in
+                    // Deliberately delay the first write so any premature revision
+                    // snapshot before `didWrite` fails deterministically.
+                    try await Task.sleep(for: .milliseconds(30))
+                }
+            ),
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DeviceNameClient.self].current = { "Mac Host" }
+        } operation: {
+            let coordinator = AppCoordinator()
+            let recovery = WorkspaceRecoveryController(
+                store: .inMemory(),
+                tmux: WorkspaceTmuxClient(
+                    capture: { .init(serverID: instances[0].workspacePane.serverID, sessions: []) },
+                    restore: { _ in .init(state: .init(serverID: instances[0].workspacePane.serverID, sessions: []), failures: [], createdPaneIDs: []) }
+                ),
+                system: .init(bootID: { "test-boot" }, directoryExists: { _ in true }, pathExists: { _ in true }),
+                mode: { .layoutAndAgents },
+                captureExtras: { $0 },
+                present: { _, _ in },
+                resumeAgents: { source, _, _, _ in (source, []) },
+                resolveHostID: { _ in hostID }
+            )
+            await recovery.start(periodic: false)
+            coordinator.workspaceRecovery = recovery
+            coordinator.agentWorkflowStore = store
+            coordinator.agentWorkflowRunner = runner
+
+            let approvalState: AgentState = kind == "plan"
+                ? .awaitingPlanApproval(.init(title: "Approve Plan", plan: "Step 1"), requestID: "req-a")
+                : .awaitingPermission(.init(title: "Run command", description: "git status"), requestID: "req-a")
+            let pane = PaneState(
+                paneId: instances[0].paneID,
+                sessionName: "work",
+                windowName: "Orbie dev",
+                agentSession: .init(
+                    paneId: instances[0].paneID,
+                    pluginID: instances[0].pluginID,
+                    state: approvalState,
+                    processRuntimeID: instances[0].processRuntimeID
+                ),
+                claudeSessionID: instances[0].conversationID,
+                workspaceIdentity: instances[0].workspacePane
+            )
+            coordinator.windowManager.setPaneStatesForPreview([pane])
+            #expect(coordinator.agentID(forPane: instances[0].paneID) == instances[0].agentID)
+
+            // Pause through the real notification entry while req-a is open on the pane.
+            await coordinator.handlePluginNotification(
+                .init(title: "Approval", body: "Approve action?", kind: .approval),
+                paneId: instances[0].paneID,
+                pluginID: instances[0].pluginID,
+                formState: approvalState
+            )
+            #expect(try await store.snapshot().runs.first?.status == .paused)
+            #expect(try await store.snapshot().notifications?[run.id]?.approvalRequestID == "req-a")
+
+            // 1. A delayed callback closing an older request (or even naming req-a while req-a is still live on the pane) must not resume or schedule Branch B.
+            let identity = AppCoordinator.WorkflowApprovalIdentity(agentID: instances[0].agentID, runtimeID: instances[0].processRuntimeID, conversationID: instances[0].conversationID)
+            await coordinator.resolveWorkflowApprovalIfNeeded(paneID: instances[0].paneID, closingRequestIDs: ["req-old"], identity: identity)
+            await coordinator.resolveWorkflowApprovalIfNeeded(paneID: instances[0].paneID, closingRequestIDs: ["req-a"], identity: identity)
+            let openReqA = AgentWorkflowStore.OpenApproval(
+                agentID: instances[0].agentID,
+                runtimeID: instances[0].processRuntimeID,
+                conversationID: instances[0].conversationID,
+                paneID: instances[0].paneID,
+                requestID: "req-a",
+                detail: "Approve action?"
+            )
+            let storeBlockedByOpen = try await store.resolveApproval(
+                agentID: instances[0].agentID,
+                runtimeID: instances[0].processRuntimeID,
+                conversationID: instances[0].conversationID,
+                openApprovalRequestID: nil,
+                closingRequestIDs: nil,
+                openApprovals: [openReqA]
+            )
+            #expect(!storeBlockedByOpen.modified && storeBlockedByOpen.resumedRunIDs.isEmpty)
+            let storeBlockedByClosingID = try await store.resolveApproval(
+                agentID: instances[0].agentID,
+                runtimeID: instances[0].processRuntimeID,
+                conversationID: instances[0].conversationID,
+                openApprovalRequestID: nil,
+                closingRequestIDs: ["req-old"],
+                openApprovals: []
+            )
+            #expect(!storeBlockedByClosingID.modified && storeBlockedByClosingID.resumedRunIDs.isEmpty)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(try await store.snapshot().runs.first?.status == .paused)
+            #expect(try await store.snapshot().notifications?[run.id]?.approvalRequestID == "req-a")
+            #expect(inspectCount.value == 0)
+
+            // 2. When the live pane genuinely leaves approval into a question (.awaitingReplies), handlePluginState resumes once, clears the alert, and dispatches Branch B.
+            let question = AskUserQuestionRequest(questions: [.init(id: "q0", question: "Next step?", header: "", options: [.init(id: "q0-o0", label: "Proceed", description: "")], multiSelect: false)])
+            await coordinator.handlePluginState(
+                pluginID: instances[0].pluginID,
+                sessionID: instances[0].conversationID,
+                state: .awaitingReplies(question, requestID: "q-1"),
+                tmuxPane: instances[0].paneID,
+                projectPath: nil,
+                permissionMode: nil
+            )
+            var resumedArchive = try await store.snapshot()
+            for _ in 0..<200 {
+                if resumedArchive.runs.first?.invocations.first(where: { $0.id == callBID })?.status == .awaitingAcceptance {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+                resumedArchive = try await store.snapshot()
+            }
+            #expect(resumedArchive.runs.first?.invocations.first(where: { $0.id == callBID })?.status == .awaitingAcceptance)
+            #expect(resumedArchive.runs.first?.status == .running)
+            #expect(resumedArchive.notifications?[run.id] == nil)
+            let livePane = try #require(coordinator.windowManager.paneStates[instances[0].paneID])
+            let workflowStatus = try #require(coordinator.windowManager.workflowStatus(for: livePane))
+            #expect(workflowStatus.status == .running && !workflowStatus.needsAttention)
+            #expect(inspectCount.value == 1)
+
+            // 3. A subsequent .working transition does not re-modify or re-dispatch.
+            let revisionAfterResume = resumedArchive.runs.first?.revision
+            await coordinator.handlePluginState(
+                pluginID: instances[0].pluginID,
+                sessionID: instances[0].conversationID,
+                state: .working,
+                tmuxPane: instances[0].paneID,
+                projectPath: nil,
+                permissionMode: nil
+            )
+            #expect(try await store.snapshot().runs.first?.revision == revisionAfterResume)
+            #expect(inspectCount.value == 1)
+
+            // 4. A late approval notification for an already-closed request must not re-pause the run.
+            await coordinator.handlePluginNotification(
+                .init(title: "Approval", body: "Late alert", kind: .approval),
+                paneId: instances[0].paneID,
+                pluginID: instances[0].pluginID,
+                formState: approvalState
+            )
+            #expect(try await store.snapshot().runs.first?.status == .running)
+            #expect(try await store.snapshot().notifications?[run.id] == nil)
+        }
+        await runner.shutdown()
+    }
+
+    @Test(
+        "Direct same-pane approval replacement clears superseded pause when final approval closes, including late notifications and parallel branches",
+        arguments: ["aThenBLateNotification", "bReplacesANotificationFirst", "bReplacesALateNotification", "bReplacesAWithParallelApproval"]
+    )
+    @MainActor
+    func samePaneApprovalReplacementClearsSupersededPause(scenario: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-replaced-approval-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID, notificationHostName: "Mac Host")
+        let observations = (0..<2).map { index in
+            AgentWorkflowObservation(
+                pluginID: "antigravity", processID: Int32(400 + index), processRuntimeID: "rt-\(index)",
+                workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%\(index + 1)", conversationID: "conv-\(index)", displayName: "Agent \(index)", workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+        }
+        let instances = try await store.reconcile(observations)
+        let entry = AgentWorkflowNode(name: "Start", content: .init(text: "Start"))
+        let branchA = AgentWorkflowNode(name: "Branch A", agentInstanceID: instances[0].id, completion: .explicit)
+        let branchB = AgentWorkflowNode(name: "Branch B", agentInstanceID: instances[1].id)
+        let definition = try await store.saveDefinition(.init(
+            name: "Replaced approval",
+            hostID: hostID,
+            nodes: [entry, branchA, branchB],
+            edges: [.init(source: entry.id, target: branchA.id), .init(source: entry.id, target: branchB.id)],
+            entryNodeID: entry.id
+        ), expectedRevision: nil)
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+        let parallelApproval = scenario == "bReplacesAWithParallelApproval"
+        _ = try await store.update(runID: run.id) { execution in
+            _ = try execution.prepareInvocation(nodeID: entry.id, now: .now)
+            let callA = try execution.prepareInvocation(nodeID: branchA.id, now: .now)
+            try execution.beginWriting(invocationID: callA.id, instance: instances[0], now: .now)
+            try execution.accept(invocationID: callA.id, instance: instances[0], nativeTurnID: "turn-a")
+            let callB = try execution.prepareInvocation(nodeID: branchB.id, now: .now)
+            if parallelApproval {
+                try execution.beginWriting(invocationID: callB.id, instance: instances[1], now: .now)
+                try execution.accept(invocationID: callB.id, instance: instances[1], nativeTurnID: "turn-b")
+            }
+        }
+
+        let inspectCount = LockIsolated(0)
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: .init(
+                inspect: { instance in
+                    inspectCount.withValue { $0 += 1 }
+                    return instance
+                },
+                prepare: { _, _ in },
+                write: { _, _ in }
+            ),
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DeviceNameClient.self].current = { "Mac Host" }
+        } operation: {
+            let coordinator = AppCoordinator()
+            let recovery = WorkspaceRecoveryController(
+                store: .inMemory(),
+                tmux: WorkspaceTmuxClient(
+                    capture: { .init(serverID: instances[0].workspacePane.serverID, sessions: []) },
+                    restore: { _ in .init(state: .init(serverID: instances[0].workspacePane.serverID, sessions: []), failures: [], createdPaneIDs: []) }
+                ),
+                system: .init(bootID: { "test-boot" }, directoryExists: { _ in true }, pathExists: { _ in true }),
+                mode: { .layoutAndAgents },
+                captureExtras: { $0 },
+                present: { _, _ in },
+                resumeAgents: { source, _, _, _ in (source, []) },
+                resolveHostID: { _ in hostID }
+            )
+            await recovery.start(periodic: false)
+            coordinator.workspaceRecovery = recovery
+            coordinator.agentWorkflowStore = store
+            coordinator.agentWorkflowRunner = runner
+
+            let paneA = PaneState(
+                paneId: instances[0].paneID,
+                sessionName: "work",
+                windowName: "Orbie dev",
+                agentSession: .init(
+                    paneId: instances[0].paneID,
+                    pluginID: instances[0].pluginID,
+                    state: .working,
+                    processRuntimeID: instances[0].processRuntimeID
+                ),
+                claudeSessionID: instances[0].conversationID,
+                workspaceIdentity: instances[0].workspacePane
+            )
+            let branchBApproval = AgentState.awaitingPermission(.init(title: "Run command", description: "Allow B?"), requestID: "req-branch-b")
+            let paneB = PaneState(
+                paneId: instances[1].paneID,
+                sessionName: "work",
+                windowName: "Reviewer",
+                agentSession: .init(
+                    paneId: instances[1].paneID,
+                    pluginID: instances[1].pluginID,
+                    state: parallelApproval ? branchBApproval : .working,
+                    processRuntimeID: instances[1].processRuntimeID
+                ),
+                claudeSessionID: instances[1].conversationID,
+                workspaceIdentity: instances[1].workspacePane
+            )
+            coordinator.windowManager.setPaneStatesForPreview([paneA, paneB])
+
+            let reqA = AgentState.awaitingPermission(.init(title: "Run command", description: "Allow A1?"), requestID: "conv:step-0:A")
+            let reqB = AgentState.awaitingPermission(.init(title: "Run command", description: "Allow A2?"), requestID: "conv:step-0:B")
+
+            // Step 1: Approval A opens and pauses the run.
+            await coordinator.handlePluginState(
+                pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                state: reqA, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+            )
+            await coordinator.handlePluginNotification(
+                .init(title: "Antigravity", body: "Allow A1?", kind: .approval),
+                paneId: instances[0].paneID, pluginID: instances[0].pluginID, formState: reqA
+            )
+            #expect(try await store.snapshot().runs.first?.status == .paused)
+            #expect(try await store.snapshot().notifications?[run.id]?.approvalRequestID == "conv:step-0:A")
+
+            if scenario == "aThenBLateNotification" {
+                // Control: A closes normally first, then B opens and closes before B's notification arrives.
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: .working, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                for _ in 0..<100 where inspectCount.value == 0 {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(try await store.snapshot().runs.first?.status == .running)
+                #expect(inspectCount.value == 1)
+
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: reqB, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: .working, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                await coordinator.handlePluginNotification(
+                    .init(title: "Antigravity", body: "Allow A2?", kind: .approval),
+                    paneId: instances[0].paneID, pluginID: instances[0].pluginID, formState: reqB
+                )
+            } else {
+                // Direct replacement: B replaces A without an intermediate PostToolUse for A.
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: reqB, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                if scenario == "bReplacesANotificationFirst" {
+                    await coordinator.handlePluginNotification(
+                        .init(title: "Antigravity", body: "Allow A2?", kind: .approval),
+                        paneId: instances[0].paneID, pluginID: instances[0].pluginID, formState: reqB
+                    )
+                    #expect(try await store.snapshot().notifications?[run.id]?.approvalRequestID == "conv:step-0:B")
+                }
+                // While B is open, the workflow remains paused and never schedules Branch B.
+                try await Task.sleep(for: .milliseconds(30))
+                #expect(try await store.snapshot().runs.first?.status == .paused)
+                #expect(inspectCount.value == 0)
+
+                // B finishes and switches pane back to .working.
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: .working, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                if scenario != "bReplacesANotificationFirst" {
+                    // Delayed notification for B arrives after B has already closed.
+                    await coordinator.handlePluginNotification(
+                        .init(title: "Antigravity", body: "Allow A2?", kind: .approval),
+                        paneId: instances[0].paneID, pluginID: instances[0].pluginID, formState: reqB
+                    )
+                }
+            }
+
+            if parallelApproval {
+                // Branch B still has an open approval, so the run stays paused and transfers ownership to Branch B.
+                let midArchive = try await store.snapshot()
+                #expect(midArchive.runs.first?.status == .paused)
+                #expect(midArchive.runs.first?.issue == "Branch B: approval required. Run command: Allow B?")
+                let transferred = try #require(midArchive.notifications?[run.id])
+                #expect(transferred.approvalRequestID == "req-branch-b")
+                #expect(transferred.agentID == instances[1].agentID)
+                #expect(transferred.subtitle == "Mac Host · Branch B · Agent 1")
+                #expect(transferred.body == "Run command: Allow B?")
+
+                // Closing Branch B's approval finally resumes the run once and clears the alert.
+                await coordinator.handlePluginState(
+                    pluginID: instances[1].pluginID, sessionID: instances[1].conversationID,
+                    state: .working, tmuxPane: instances[1].paneID, projectPath: nil, permissionMode: nil
+                )
+            } else if scenario != "aThenBLateNotification" {
+                for _ in 0..<100 where inspectCount.value == 0 {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(inspectCount.value == 1)
+            }
+
+            // Follow-up question and working state must not re-pause or resurrect the old approval alert.
+            let question = AskUserQuestionRequest(questions: [.init(id: "q0", question: "Choose plan", header: "", options: [.init(id: "q0-o0", label: "Plan 1", description: "")], multiSelect: false)])
+            await coordinator.handlePluginState(
+                pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                state: .awaitingReplies(question, requestID: "conv:step-0:Q"), tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+            )
+            await coordinator.handlePluginState(
+                pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                state: .working, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+            )
+
+            let finalArchive = try await store.snapshot()
+            #expect(finalArchive.runs.first?.status == .running)
+            #expect(finalArchive.notifications?[run.id] == nil)
+            let livePane = try #require(coordinator.windowManager.paneStates[instances[0].paneID])
+            let workflowStatus = try #require(coordinator.windowManager.workflowStatus(for: livePane))
+            #expect(workflowStatus.status == .running && !workflowStatus.needsAttention)
+            if !parallelApproval {
+                #expect(inspectCount.value == 1)
+            }
+            #expect(coordinator.pendingClosedWorkflowApprovalsByPane[instances[0].paneID] == nil)
+        }
+        await runner.shutdown()
+    }
+
+    @Test(
+        "Interleaved approval close callbacks preserve unreconciled IDs across B open/close, parallel branches, and session switches",
+        arguments: [
+            "beforeBOpensLateBNotification",
+            "duringBOpenEarlyBNotification",
+            "afterBClosesLateBNotification",
+            "duringBOpenLateBNotification",
+            "duringBOpenLateBNotificationParallel",
+            "sessionSwitchDoesNotCarryOverClosedApproval",
+        ]
+    )
+    @MainActor
+    func interleavedApprovalCallbacksClearOrPreservePause(scenario: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-interleaved-approval-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID, notificationHostName: "Mac Host")
+        let observations = (0..<2).map { index in
+            AgentWorkflowObservation(
+                pluginID: "antigravity", processID: Int32(500 + index), processRuntimeID: "rt-\(index)",
+                workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%\(index + 1)", conversationID: "conv-\(index)", displayName: "Agent \(index)", workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+        }
+        let instances = try await store.reconcile(observations)
+        let entry = AgentWorkflowNode(name: "Start", content: .init(text: "Start"))
+        let branchA = AgentWorkflowNode(name: "Branch A", agentInstanceID: instances[0].id, completion: .explicit)
+        let branchB = AgentWorkflowNode(name: "Branch B", agentInstanceID: instances[1].id)
+        let definition = try await store.saveDefinition(.init(
+            name: "Interleaved approval",
+            hostID: hostID,
+            nodes: [entry, branchA, branchB],
+            edges: [.init(source: entry.id, target: branchA.id), .init(source: entry.id, target: branchB.id)],
+            entryNodeID: entry.id
+        ), expectedRevision: nil)
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: .now, authorizationExpiresAt: .now.addingTimeInterval(3_600))
+        let parallelApproval = scenario == "duringBOpenLateBNotificationParallel"
+        let preparedRun = try await store.update(runID: run.id) { execution in
+            _ = try execution.prepareInvocation(nodeID: entry.id, now: .now)
+            let callA = try execution.prepareInvocation(nodeID: branchA.id, now: .now)
+            try execution.beginWriting(invocationID: callA.id, instance: instances[0], now: .now)
+            try execution.accept(invocationID: callA.id, instance: instances[0], nativeTurnID: "turn-a")
+            let callB = try execution.prepareInvocation(nodeID: branchB.id, now: .now)
+            if parallelApproval {
+                try execution.beginWriting(invocationID: callB.id, instance: instances[1], now: .now)
+                try execution.accept(invocationID: callB.id, instance: instances[1], nativeTurnID: "turn-b")
+            }
+        }
+        let callBID = try #require(preparedRun.invocations.first(where: { $0.nodeID == branchB.id })?.id)
+
+        let inspectCount = LockIsolated(0)
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: .init(
+                inspect: { instance in
+                    inspectCount.withValue { $0 += 1 }
+                    return instance
+                },
+                prepare: { _, _ in },
+                write: { _, _ in }
+            ),
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        func waitForBranchBAcceptance() async throws -> AgentWorkflowArchive {
+            var archive = try await store.snapshot()
+            for _ in 0..<200 {
+                if archive.runs.first?.invocations.first(where: { $0.id == callBID })?.status == .awaitingAcceptance {
+                    return archive
+                }
+                try await Task.sleep(for: .milliseconds(10))
+                archive = try await store.snapshot()
+            }
+            return archive
+        }
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DeviceNameClient.self].current = { "Mac Host" }
+        } operation: {
+            let coordinator = AppCoordinator()
+            let recovery = WorkspaceRecoveryController(
+                store: .inMemory(),
+                tmux: WorkspaceTmuxClient(
+                    capture: { .init(serverID: instances[0].workspacePane.serverID, sessions: []) },
+                    restore: { _ in .init(state: .init(serverID: instances[0].workspacePane.serverID, sessions: []), failures: [], createdPaneIDs: []) }
+                ),
+                system: .init(bootID: { "test-boot" }, directoryExists: { _ in true }, pathExists: { _ in true }),
+                mode: { .layoutAndAgents },
+                captureExtras: { $0 },
+                present: { _, _ in },
+                resumeAgents: { source, _, _, _ in (source, []) },
+                resolveHostID: { _ in hostID }
+            )
+            await recovery.start(periodic: false)
+            coordinator.workspaceRecovery = recovery
+            coordinator.agentWorkflowStore = store
+            coordinator.agentWorkflowRunner = runner
+
+            let paneA = PaneState(
+                paneId: instances[0].paneID,
+                sessionName: "work",
+                windowName: "Orbie dev",
+                agentSession: .init(
+                    paneId: instances[0].paneID,
+                    pluginID: instances[0].pluginID,
+                    state: .working,
+                    processRuntimeID: instances[0].processRuntimeID
+                ),
+                claudeSessionID: instances[0].conversationID,
+                workspaceIdentity: instances[0].workspacePane
+            )
+            let branchBApproval = AgentState.awaitingPermission(.init(title: "Run command", description: "Allow B?"), requestID: "req-branch-b")
+            let paneB = PaneState(
+                paneId: instances[1].paneID,
+                sessionName: "work",
+                windowName: "Reviewer",
+                agentSession: .init(
+                    paneId: instances[1].paneID,
+                    pluginID: instances[1].pluginID,
+                    state: parallelApproval ? branchBApproval : .working,
+                    processRuntimeID: instances[1].processRuntimeID
+                ),
+                claudeSessionID: instances[1].conversationID,
+                workspaceIdentity: instances[1].workspacePane
+            )
+            coordinator.windowManager.setPaneStatesForPreview([paneA, paneB])
+
+            let reqA = AgentState.awaitingPermission(.init(title: "Run command", description: "Allow A?"), requestID: "conv:step-0:A")
+            let reqB = AgentState.awaitingPermission(.init(title: "Run command", description: "Allow B?"), requestID: "conv:step-0:B")
+
+            // 1. Approval A opens and pauses the run.
+            await coordinator.handlePluginState(
+                pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                state: reqA, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+            )
+            await coordinator.handlePluginNotification(
+                .init(title: "Antigravity", body: "Allow A?", kind: .approval),
+                paneId: instances[0].paneID, pluginID: instances[0].pluginID, formState: reqA
+            )
+            #expect(try await store.snapshot().runs.first?.status == .paused)
+            #expect(try await store.snapshot().notifications?[run.id]?.approvalRequestID == "conv:step-0:A")
+
+            // 2. Approval A leaves to .working; capture its pending closing set before any async push completes.
+            let previousRequestID = coordinator.windowManager.paneStates[instances[0].paneID]?.agentSession?.state.openApprovalRequestID
+            let previousIdentity = coordinator.workflowApprovalIdentity(forPane: instances[0].paneID)
+            coordinator.windowManager.applyState(
+                pluginID: instances[0].pluginID,
+                sessionID: instances[0].conversationID,
+                state: .working,
+                tmuxPane: instances[0].paneID,
+                projectPath: nil
+            )
+            let closingA = try #require(coordinator.recordPendingClosedWorkflowApprovals(
+                paneID: instances[0].paneID,
+                previousRequestID: previousRequestID,
+                previousIdentity: previousIdentity,
+                newRequestID: coordinator.windowManager.paneStates[instances[0].paneID]?.agentSession?.state.openApprovalRequestID,
+                currentIdentity: coordinator.workflowApprovalIdentity(forPane: instances[0].paneID)
+            ))
+
+            if scenario == "beforeBOpensLateBNotification" {
+                // Row 1: A's close callback completes before B opens; B later closes before B's notification arrives.
+                await coordinator.resolveWorkflowApprovalIfNeeded(
+                    paneID: instances[0].paneID,
+                    closingRequestIDs: closingA.requestIDs,
+                    identity: closingA.identity
+                )
+                let resumed = try await waitForBranchBAcceptance()
+                #expect(resumed.runs.first?.status == .running)
+                let revisionAfterA = resumed.runs.first?.revision
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: reqB, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: .working, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                await coordinator.handlePluginNotification(
+                    .init(title: "Antigravity", body: "Allow B?", kind: .approval),
+                    paneId: instances[0].paneID, pluginID: instances[0].pluginID, formState: reqB
+                )
+                #expect(try await store.snapshot().runs.first?.revision == revisionAfterA)
+            } else if scenario == "sessionSwitchDoesNotCarryOverClosedApproval" {
+                // Switching conversation invalidates A's pending closed IDs and blocks A's stale callback.
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: "conv-switched",
+                    state: reqB, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                await coordinator.resolveWorkflowApprovalIfNeeded(
+                    paneID: instances[0].paneID,
+                    closingRequestIDs: closingA.requestIDs,
+                    identity: closingA.identity
+                )
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: "conv-switched",
+                    state: .working, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                let switchedArchive = try await store.snapshot()
+                #expect(switchedArchive.runs.first?.status == .paused)
+                #expect(switchedArchive.notifications?[run.id]?.approvalRequestID == "conv:step-0:A")
+                #expect(inspectCount.value == 0)
+                #expect(coordinator.pendingClosedWorkflowApprovalsByPane[instances[0].paneID] == nil)
+                return
+            } else {
+                // Rows 2, 3, 4 & parallel: B opens while A's closing callback is still suspended.
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: reqB, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                if scenario == "duringBOpenEarlyBNotification" {
+                    await coordinator.handlePluginNotification(
+                        .init(title: "Antigravity", body: "Allow B?", kind: .approval),
+                        paneId: instances[0].paneID, pluginID: instances[0].pluginID, formState: reqB
+                    )
+                    #expect(try await store.snapshot().notifications?[run.id]?.approvalRequestID == "conv:step-0:B")
+                }
+                if scenario != "afterBClosesLateBNotification" {
+                    // A's delayed callback runs while B is live: must stay paused and preserve A.
+                    await coordinator.resolveWorkflowApprovalIfNeeded(
+                        paneID: instances[0].paneID,
+                        closingRequestIDs: closingA.requestIDs,
+                        identity: closingA.identity
+                    )
+                }
+                try await Task.sleep(for: .milliseconds(30))
+                #expect(try await store.snapshot().runs.first?.status == .paused)
+                #expect(inspectCount.value == 0)
+
+                // B closes to .working; if B's notification was delayed it arrives afterwards.
+                await coordinator.handlePluginState(
+                    pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                    state: .working, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+                )
+                if scenario != "duringBOpenEarlyBNotification" {
+                    await coordinator.handlePluginNotification(
+                        .init(title: "Antigravity", body: "Allow B?", kind: .approval),
+                        paneId: instances[0].paneID, pluginID: instances[0].pluginID, formState: reqB
+                    )
+                }
+                if scenario == "afterBClosesLateBNotification" {
+                    // Row 3: A's delayed callback arrives after B has already closed and resumed the run.
+                    let resumed = try await waitForBranchBAcceptance()
+                    let revisionAfterB = resumed.runs.first?.revision
+                    await coordinator.resolveWorkflowApprovalIfNeeded(
+                        paneID: instances[0].paneID,
+                        closingRequestIDs: closingA.requestIDs,
+                        identity: closingA.identity
+                    )
+                    #expect(try await store.snapshot().runs.first?.revision == revisionAfterB)
+                }
+            }
+
+            if parallelApproval {
+                // Pane A finished A and B, so ownership transfers to Branch B's still-open approval.
+                let midArchive = try await store.snapshot()
+                #expect(midArchive.runs.first?.status == .paused)
+                #expect(midArchive.runs.first?.issue == "Branch B: approval required. Run command: Allow B?")
+                let transferred = try #require(midArchive.notifications?[run.id])
+                #expect(transferred.approvalRequestID == "req-branch-b")
+                #expect(transferred.agentID == instances[1].agentID)
+                #expect(transferred.subtitle == "Mac Host · Branch B · Agent 1")
+                #expect(transferred.body == "Run command: Allow B?")
+
+                await coordinator.handlePluginState(
+                    pluginID: instances[1].pluginID, sessionID: instances[1].conversationID,
+                    state: .working, tmuxPane: instances[1].paneID, projectPath: nil, permissionMode: nil
+                )
+            } else {
+                let resumed = try await waitForBranchBAcceptance()
+                #expect(resumed.runs.first?.invocations.first(where: { $0.id == callBID })?.status == .awaitingAcceptance)
+            }
+
+            // Follow-up question + working must leave the run running with no workflow banner.
+            let question = AskUserQuestionRequest(questions: [.init(id: "q0", question: "Next?", header: "", options: [.init(id: "q0-o0", label: "Continue", description: "")], multiSelect: false)])
+            await coordinator.handlePluginState(
+                pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                state: .awaitingReplies(question, requestID: "conv:step-0:Q"), tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+            )
+            await coordinator.handlePluginState(
+                pluginID: instances[0].pluginID, sessionID: instances[0].conversationID,
+                state: .working, tmuxPane: instances[0].paneID, projectPath: nil, permissionMode: nil
+            )
+
+            let finalArchive = try await store.snapshot()
+            #expect(finalArchive.runs.first?.status == .running)
+            #expect(finalArchive.notifications?[run.id] == nil)
+            let livePane = try #require(coordinator.windowManager.paneStates[instances[0].paneID])
+            let workflowStatus = try #require(coordinator.windowManager.workflowStatus(for: livePane))
+            #expect(workflowStatus.status == .running && !workflowStatus.needsAttention)
+            if !parallelApproval {
+                #expect(inspectCount.value == 1)
+            }
+            #expect(coordinator.pendingClosedWorkflowApprovalsByPane[instances[0].paneID] == nil)
+        }
+        await runner.shutdown()
     }
 
     @Test("Workflow alerts once and individual stop alerts are opt-in", arguments: [nil, true] as [Bool?])

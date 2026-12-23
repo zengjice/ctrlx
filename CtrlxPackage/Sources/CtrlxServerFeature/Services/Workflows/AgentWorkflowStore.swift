@@ -1518,8 +1518,16 @@ actor AgentWorkflowStore {
                 guard let old = previous.runs.first(where: { $0.id == run.id }) else { continue }
                 let kind: AgentWorkflowNotification.Kind?
                 var awaitingInvocation: AgentWorkflowInvocation?
+                let existingApprovalTransfer = updated.notifications?[run.id].map { current in
+                    current.approvalRequestID != nil
+                        && current.issue == run.issue
+                        && previous.notifications?[run.id]?.id == current.id
+                        && previous.notifications?[run.id]?.approvalRequestID != nil
+                } ?? false
                 if override?.target.runID == run.id {
                     kind = override?.kind
+                } else if existingApprovalTransfer {
+                    kind = nil
                 } else if run.status == .completed, old.status != .completed {
                     kind = .completed
                 } else if

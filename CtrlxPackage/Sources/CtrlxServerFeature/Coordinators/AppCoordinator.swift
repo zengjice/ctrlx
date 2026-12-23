@@ -229,6 +229,7 @@
         @ObservationIgnored var agentWorkflowNotifications: AgentWorkflowNotificationDelivery?
         @ObservationIgnored var agentWorkflowStore: AgentWorkflowStore?
         @ObservationIgnored var agentWorkflowPresentationTask: Task<Void, Never>?
+        @ObservationIgnored var pendingClosedWorkflowApprovalsByPane: [String: PendingClosedWorkflowApprovals] = [:]
 
         var agentWorkflowService: AgentWorkflowService?
 
@@ -2119,7 +2120,7 @@
         /// `agent_session_status` push to iOS and refresh the full session state.
         /// The open response form rides `state`, so it travels in both pushes
         /// without a separate transport.
-        private func handlePluginState(
+        func handlePluginState(
             pluginID: String,
             sessionID: String,
             state: AgentState,
@@ -2131,6 +2132,8 @@
                 AntigravityHookTiming.current?.record(.stateRejected)
                 return
             }
+            let previousApprovalRequestID = tmuxPane.flatMap { windowManager.paneStates[$0]?.agentSession?.state.openApprovalRequestID }
+            let previousApprovalIdentity = workflowApprovalIdentity(forPane: tmuxPane)
             windowManager.applyState(
                 pluginID: pluginID,
                 sessionID: sessionID,
@@ -2139,6 +2142,13 @@
                 projectPath: projectPath,
                 permissionMode: permissionMode,
                 completionTurn: AgentEventContext.current?.completionTurn
+            )
+            let closingApproval = recordPendingClosedWorkflowApprovals(
+                paneID: tmuxPane,
+                previousRequestID: previousApprovalRequestID,
+                previousIdentity: previousApprovalIdentity,
+                newRequestID: tmuxPane.flatMap { windowManager.paneStates[$0]?.agentSession?.state.openApprovalRequestID },
+                currentIdentity: workflowApprovalIdentity(forPane: tmuxPane)
             )
             AntigravityHookTiming.current?.record(.stateApplied, state: state)
             if let paneID = tmuxPane, let names = pluginRegistry?.processNamesByPlugin {
@@ -2175,6 +2185,13 @@
                 )
             }
             await windowManager.reconcileResolvedQuestions(forPane: tmuxPane)
+            if let closingApproval {
+                await resolveWorkflowApprovalIfNeeded(
+                    paneID: tmuxPane,
+                    closingRequestIDs: closingApproval.requestIDs,
+                    identity: closingApproval.identity
+                )
+            }
             await connectedViewerManager?.pushSessionStateToAll()
             // The two pushes above only reach *connected* viewers over the live
             // WebSocket. When this state change CLEARS attention (the agent
@@ -2212,7 +2229,7 @@
         /// sessions bound to a tracked pane: the submission guard routes
         /// answers via `paneStates[sessionId]`, so a pane-less session's
         /// buttons could never deliver (every answer would drop as stale).
-        private func handlePluginNotification(
+        func handlePluginNotification(
             _ notification: NotificationSpec,
             paneId: String?,
             pluginID: String? = nil,
@@ -2293,10 +2310,30 @@
                 workflow: workflowContext?.target
             )
             if
+                let requestID = formState?.openApprovalRequestID, let paneId,
+                windowManager.paneStates[paneId]?.agentSession?.state.openApprovalRequestID != requestID {
+                return
+            }
+            if
                 let workflowContext, let formState, let requestID = formState.openForm?.requestID, !isQuestion,
+                let paneId,
+                windowManager.paneStates[paneId]?.agentSession?.state.openApprovalRequestID == requestID,
                 let store = agentWorkflowStore {
                 do {
                     if try await store.pauseForApproval(context: workflowContext, requestID: requestID, body: presentation.body, action: action) {
+                        if
+                            let currentPane = windowManager.paneStates[paneId],
+                            currentPane.agentSession?.state.openApprovalRequestID != requestID {
+                            await resolveWorkflowApprovalIfNeeded(
+                                paneID: paneId,
+                                closingRequestIDs: [requestID],
+                                identity: .init(
+                                    agentID: workflowContext.instance.agentID,
+                                    runtimeID: workflowContext.instance.processRuntimeID,
+                                    conversationID: workflowContext.instance.conversationID
+                                )
+                            )
+                        }
                         return
                     }
                 } catch {
@@ -4299,12 +4336,25 @@
                             let originalPane,
                             let context = try? PluginResponseContext(pluginID: session.pluginID, pane: originalPane, requestID: requestID),
                             (try? context.validate(pluginID: session.pluginID, paneID: command.paneId, pane: winManager.paneStates[command.paneId])) != nil {
+                            let previousApprovalIdentity = self?.workflowApprovalIdentity(forPane: command.paneId)
                             winManager.applyState(
                                 pluginID: session.pluginID,
                                 sessionID: originalPane.claudeSessionID ?? command.paneId,
                                 state: .working,
                                 tmuxPane: command.paneId,
                                 projectPath: nil
+                            )
+                            let closing = self?.recordPendingClosedWorkflowApprovals(
+                                paneID: command.paneId,
+                                previousRequestID: requestID,
+                                previousIdentity: previousApprovalIdentity,
+                                newRequestID: winManager.paneStates[command.paneId]?.agentSession?.state.openApprovalRequestID,
+                                currentIdentity: self?.workflowApprovalIdentity(forPane: command.paneId)
+                            )
+                            await self?.resolveWorkflowApprovalIfNeeded(
+                                paneID: command.paneId,
+                                closingRequestIDs: closing?.requestIDs ?? [requestID],
+                                identity: closing?.identity ?? previousApprovalIdentity
                             )
                         }
                     }

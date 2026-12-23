@@ -18,7 +18,9 @@ public enum AgentState: Codable, Sendable, Equatable {
 
     /// True while the agent is actively processing (not waiting for input or done).
     public var isActiveWorking: Bool {
-        if case .working = self { return true }
+        if case .working = self {
+            return true
+        }
         return false
     }
 
@@ -46,6 +48,21 @@ public enum AgentState: Codable, Sendable, Equatable {
         case .working,
              .doneWorking,
              .idle: return nil
+        }
+    }
+
+    /// The request ID of an open permission or plan approval form, if any.
+    /// Questions (`awaitingReplies`) are excluded because they do not pause workflows.
+    public var openApprovalRequestID: String? {
+        switch self {
+        case let .awaitingPlanApproval(_, id),
+             let .awaitingPermission(_, id):
+            return id
+        case .awaitingReplies,
+             .working,
+             .doneWorking,
+             .idle:
+            return nil
         }
     }
 }

@@ -44,6 +44,20 @@ struct AgentStateTests {
         #expect(AgentState.idle.openForm == nil)
     }
 
+    @Test("openApprovalRequestID returns only permission and plan request IDs, excluding questions")
+    func openApprovalRequestIDDerivation() {
+        let perm = PermissionRequest(title: "Bash", description: "ls")
+        let plan = ApprovePlanRequest(title: "Plan", plan: "steps")
+        let question = AskUserQuestionRequest(questions: [])
+
+        #expect(AgentState.awaitingPermission(perm, requestID: "p1").openApprovalRequestID == "p1")
+        #expect(AgentState.awaitingPlanApproval(plan, requestID: "plan1").openApprovalRequestID == "plan1")
+        #expect(AgentState.awaitingReplies(question, requestID: "q1").openApprovalRequestID == nil)
+        #expect(AgentState.working.openApprovalRequestID == nil)
+        #expect(AgentState.doneWorking(summary: nil).openApprovalRequestID == nil)
+        #expect(AgentState.idle.openApprovalRequestID == nil)
+    }
+
     @Test("round-trips through Codable")
     func codableRoundTrip() throws {
         let states: [AgentState] = [

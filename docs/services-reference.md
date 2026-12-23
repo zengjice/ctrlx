@@ -2390,7 +2390,10 @@ Viewers. Open approvals and unanswered questions remain pending.
 
 Workflow questions carry the workflow and step names and open the asking Agent.
 Permission/plan approvals atomically pause the run and save one actionable
-workflow alert instead of sending a second Agent alert. Workflow-owned failures
+workflow alert instead of sending a second Agent alert; once the Agent leaves
+that approval state, a run paused solely for that approval resumes automatically
+and clears its approval alert (or transfers ownership to another branch's still-open
+approval). Workflow-owned failures
 likewise use the run's blocking alert. Repeated checks of one approval request
 do not create new alerts. Mac and iOS group/replace delivered alerts by Host/run,
 while preserving Agent destinations and current-request checks for questions

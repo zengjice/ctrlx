@@ -104,6 +104,36 @@ extension AgentWorkflowStore {
         return nil
     }
 
+    struct OpenApproval: Sendable {
+        let agentID: AgentID
+        let runtimeID: String
+        let conversationID: String
+        let paneID: String
+        let requestID: String
+        let detail: String?
+
+        init(
+            agentID: AgentID,
+            runtimeID: String,
+            conversationID: String,
+            paneID: String,
+            requestID: String,
+            detail: String? = nil
+        ) {
+            self.agentID = agentID
+            self.runtimeID = runtimeID
+            self.conversationID = conversationID
+            self.paneID = paneID
+            self.requestID = requestID
+            self.detail = detail
+        }
+    }
+
+    struct ApprovalResolution: Equatable, Sendable {
+        let modified: Bool
+        let resumedRunIDs: [UUID]
+    }
+
     /// Persist the pause and its actionable alert together. The Agent alert is
     /// replaced by this intent, so approval and automatic pause cannot double-alert.
     func pauseForApproval(context: NotificationContext, requestID: String, body: String, action: NotificationActionContext?) throws -> Bool {
@@ -122,6 +152,18 @@ extension AgentWorkflowStore {
         if archive.notifications?[context.run.id]?.approvalRequestID == requestID {
             return true
         }
+        if
+            current.status == .paused,
+            archive.notifications?[context.run.id]?.approvalRequestID == nil
+            || archive.notifications?[context.run.id]?.issue != current.issue
+            || current.automaticRetrySuppressed == true
+            || current.pendingApproval != nil
+            || current.invocations.contains(where: {
+                $0.round == current.round
+                    && ($0.status == .uncertain || ($0.interruptedTurnID != nil && $0.interruptionResumeRequested != true))
+            }) {
+            return false
+        }
         var execution = try AgentWorkflowExecution(validating: archive.runs[index])
         execution.pause(reason: "\(context.nodeName): approval required. \(String(body.prefix(200)))")
         archive.runs[index] = execution.run
@@ -134,6 +176,113 @@ extension AgentWorkflowStore {
         event.attentionDetail = NotificationCopy.preview(body)
         try commit(archive, notification: event)
         return true
+    }
+
+    /// Resumes any run paused solely for an Agent tool/plan approval once that
+    /// request is no longer open, or transfers ownership to another branch's
+    /// still-open approval in the same run.
+    @discardableResult
+    func resolveApproval(
+        agentID: AgentID,
+        runtimeID: String,
+        conversationID: String,
+        openApprovalRequestID: String?,
+        closingRequestIDs: Set<String>? = nil,
+        openApprovals: [OpenApproval] = [],
+        now: Date = Date()
+    ) throws -> ApprovalResolution {
+        var archive = try load()
+        var resumed: [UUID] = []
+        var modified = false
+        for index in archive.runs.indices {
+            let run = archive.runs[index]
+            guard
+                run.status == .paused,
+                run.pendingApproval == nil,
+                run.automaticRetrySuppressed != true,
+                now < run.authorizationExpiresAt,
+                let event = archive.notifications?[run.id],
+                let approvalRequestID = event.approvalRequestID,
+                event.issue == run.issue,
+                event.agentID == agentID,
+                openApprovalRequestID != approvalRequestID,
+                closingRequestIDs.map({ $0.contains(approvalRequestID) }) ?? true,
+                !openApprovals.contains(where: {
+                    $0.agentID == agentID
+                        && $0.runtimeID == runtimeID
+                        && $0.conversationID == conversationID
+                        && $0.requestID == approvalRequestID
+                }),
+                archive.pendingFailure(in: run) == nil,
+                let invocationID = event.invocationID,
+                let call = run.invocations.first(where: { $0.id == invocationID }),
+                call.round == run.round,
+                [.awaitingAcceptance, .running, .succeeded].contains(call.status),
+                let instance = run.instance(for: call),
+                instance.agentID == agentID,
+                instance.processRuntimeID == runtimeID,
+                instance.conversationID == conversationID,
+                !run.invocations.contains(where: {
+                    $0.round == run.round
+                        && ($0.status == .failed || $0.status == .uncertain || ($0.interruptedTurnID != nil && $0.interruptionResumeRequested != true))
+                }) else { continue }
+
+            if
+                let remaining = run.invocations.reversed().compactMap({ otherCall -> (AgentWorkflowInvocation, AgentWorkflowInstance, OpenApproval)? in
+                    guard
+                        otherCall.round == run.round,
+                        [.awaitingAcceptance, .running].contains(otherCall.status),
+                        let otherInstance = run.instance(for: otherCall),
+                        let open = openApprovals.first(where: {
+                            $0.agentID == otherInstance.agentID
+                                && $0.runtimeID == otherInstance.processRuntimeID
+                                && $0.conversationID == otherInstance.conversationID
+                                && (otherInstance.agentID != agentID || $0.requestID != approvalRequestID)
+                        }) else { return nil }
+                    return (otherCall, otherInstance, open)
+                }).first {
+                let otherNodeName = run.definition.nodes.first { $0.id == remaining.0.nodeID }?.name ?? remaining.1.displayName
+                let trimmedDetail = remaining.2.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let detailBody = trimmedDetail.isEmpty ? "Approval required for \(otherNodeName)." : trimmedDetail
+                let reason = trimmedDetail.isEmpty
+                    ? "\(otherNodeName): approval required."
+                    : "\(otherNodeName): approval required. \(String(trimmedDetail.prefix(200)))"
+                var execution = try AgentWorkflowExecution(validating: run)
+                execution.pause(reason: reason)
+                archive.runs[index] = execution.run
+                var reassigned = event
+                reassigned.invocationID = remaining.0.id
+                reassigned.nodeName = otherNodeName
+                reassigned.subtitle = AgentWorkflowNotification.subtitle(
+                    run: execution.run,
+                    kind: event.kind,
+                    hostName: notificationHostName,
+                    call: remaining.0,
+                    awaitingStepReply: false
+                )
+                reassigned.issue = execution.run.issue
+                reassigned.attentionDetail = NotificationCopy.preview(detailBody)
+                reassigned.agentID = remaining.1.agentID
+                reassigned.paneID = remaining.2.paneID
+                reassigned.approvalRequestID = remaining.2.requestID
+                reassigned.action = nil
+                archive.notifications?[run.id] = reassigned
+                modified = true
+                continue
+            }
+
+            var execution = try AgentWorkflowExecution(validating: run)
+            guard execution.resumeFromApproval(now: now) else { continue }
+            archive.runs[index] = execution.run
+            modified = true
+            if [.running, .finishing].contains(execution.run.status) {
+                resumed.append(execution.run.id)
+            }
+        }
+        if modified {
+            try commit(archive)
+        }
+        return .init(modified: modified, resumedRunIDs: resumed)
     }
 
     func setNotificationDeliveries(eventID: UUID, runID: UUID, deliveries: [AgentWorkflowNotification.Delivery]) throws {

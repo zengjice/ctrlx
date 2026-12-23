@@ -263,6 +263,7 @@ extension AppCoordinator {
         agentWorkflowAgentService = nil
         agentWorkflowStore = nil
         agentWorkflowNotifications = nil
+        pendingClosedWorkflowApprovalsByPane.removeAll()
         tmuxService.workflowInputGate = nil
         controlClientManager.workflowInputGate = nil
     }
@@ -499,7 +500,176 @@ extension AppCoordinator {
         ["local"] + settings.pairedViewers.flatMap { ["push:\($0.id)", "live:\($0.id)"] }
     }
 
-    private func publishWorkflowPresentation(_ archive: AgentWorkflowArchive) async {
+    struct WorkflowApprovalIdentity: Equatable, Sendable {
+        let agentID: AgentID
+        let runtimeID: String
+        let conversationID: String
+    }
+
+    struct PendingClosedWorkflowApprovals: Equatable, Sendable {
+        let identity: WorkflowApprovalIdentity
+        var requestIDs: Set<String>
+    }
+
+    func workflowApprovalIdentity(forPane paneID: String?) -> WorkflowApprovalIdentity? {
+        guard
+            let paneID,
+            let pane = windowManager.paneStates[paneID],
+            let agentID = agentID(forPane: paneID),
+            let runtimeID = pane.agentSession?.processRuntimeID,
+            let conversationID = pane.claudeSessionID else { return nil }
+        return .init(agentID: agentID, runtimeID: runtimeID, conversationID: conversationID)
+    }
+
+    /// Records closed same-pane approval request IDs for the verified Agent
+    /// identity without discarding them until `store.resolveApproval` runs, so
+    /// direct replacements (`A → B`) and interleaved callbacks (`A → working → B`)
+    /// still clear `A` once the final approval closes.
+    func recordPendingClosedWorkflowApprovals(
+        paneID: String?,
+        previousRequestID: String?,
+        previousIdentity: WorkflowApprovalIdentity?,
+        newRequestID: String?,
+        currentIdentity: WorkflowApprovalIdentity?
+    ) -> (requestIDs: Set<String>, identity: WorkflowApprovalIdentity)? {
+        guard let paneID else { return nil }
+        guard let currentIdentity else {
+            pendingClosedWorkflowApprovalsByPane.removeValue(forKey: paneID)
+            return nil
+        }
+
+        var entry = pendingClosedWorkflowApprovalsByPane[paneID]
+        if entry?.identity != currentIdentity {
+            entry = nil
+        }
+
+        if
+            let previousRequestID,
+            previousRequestID != newRequestID,
+            previousIdentity == currentIdentity {
+            if entry == nil {
+                entry = .init(identity: currentIdentity, requestIDs: [])
+            }
+            entry?.requestIDs.insert(previousRequestID)
+        }
+
+        if let newRequestID {
+            entry?.requestIDs.remove(newRequestID)
+            if let entry, !entry.requestIDs.isEmpty {
+                pendingClosedWorkflowApprovalsByPane[paneID] = entry
+            } else {
+                pendingClosedWorkflowApprovalsByPane.removeValue(forKey: paneID)
+            }
+            return nil
+        }
+
+        guard let entry, !entry.requestIDs.isEmpty else {
+            pendingClosedWorkflowApprovalsByPane.removeValue(forKey: paneID)
+            return nil
+        }
+        pendingClosedWorkflowApprovalsByPane[paneID] = entry
+        return (entry.requestIDs, currentIdentity)
+    }
+
+    func resolveWorkflowApprovalIfNeeded(
+        paneID: String?,
+        closingRequestIDs: Set<String>,
+        identity: WorkflowApprovalIdentity? = nil
+    ) async {
+        guard
+            !closingRequestIDs.isEmpty,
+            let paneID,
+            let store = agentWorkflowStore,
+            let pane = windowManager.paneStates[paneID],
+            let liveIdentity = workflowApprovalIdentity(forPane: paneID) else { return }
+        if let identity, identity != liveIdentity {
+            if pendingClosedWorkflowApprovalsByPane[paneID]?.identity != liveIdentity {
+                pendingClosedWorkflowApprovalsByPane.removeValue(forKey: paneID)
+            }
+            return
+        }
+
+        let liveOpenApprovalRequestID = pane.agentSession?.state.openApprovalRequestID
+        if let liveOpenApprovalRequestID {
+            // Preserve closed request IDs (excluding the currently open approval)
+            // so closing the live approval still reconciles an earlier pause.
+            let deferred = closingRequestIDs.subtracting([liveOpenApprovalRequestID])
+            if !deferred.isEmpty {
+                var entry = pendingClosedWorkflowApprovalsByPane[paneID]
+                if entry?.identity != liveIdentity {
+                    entry = .init(identity: liveIdentity, requestIDs: [])
+                }
+                entry?.requestIDs.formUnion(deferred)
+                entry?.requestIDs.remove(liveOpenApprovalRequestID)
+                if let entry, !entry.requestIDs.isEmpty {
+                    pendingClosedWorkflowApprovalsByPane[paneID] = entry
+                }
+            }
+            return
+        }
+
+        var requestIDsToResolve = closingRequestIDs
+        if let pending = pendingClosedWorkflowApprovalsByPane[paneID] {
+            if pending.identity == liveIdentity {
+                requestIDsToResolve.formUnion(pending.requestIDs)
+            } else {
+                pendingClosedWorkflowApprovalsByPane.removeValue(forKey: paneID)
+            }
+        }
+        guard !requestIDsToResolve.isEmpty else { return }
+
+        let openApprovals: [AgentWorkflowStore.OpenApproval] = windowManager.paneStates.values.compactMap { other in
+            guard
+                let otherState = other.agentSession?.state,
+                let requestID = otherState.openApprovalRequestID,
+                let otherIdentity = workflowApprovalIdentity(forPane: other.paneId) else { return nil }
+            let detail: String? = switch otherState {
+            case let .awaitingPermission(request, _):
+                NotificationCopy.preview("\(request.title): \(request.description)")
+            case let .awaitingPlanApproval(request, _):
+                NotificationCopy.preview("\(request.title): \(request.plan)")
+            default:
+                nil
+            }
+            return .init(
+                agentID: otherIdentity.agentID,
+                runtimeID: otherIdentity.runtimeID,
+                conversationID: otherIdentity.conversationID,
+                paneID: other.paneId,
+                requestID: requestID,
+                detail: detail
+            )
+        }
+        do {
+            let resolution = try await store.resolveApproval(
+                agentID: liveIdentity.agentID,
+                runtimeID: liveIdentity.runtimeID,
+                conversationID: liveIdentity.conversationID,
+                openApprovalRequestID: liveOpenApprovalRequestID,
+                closingRequestIDs: requestIDsToResolve,
+                openApprovals: openApprovals
+            )
+            if var pending = pendingClosedWorkflowApprovalsByPane[paneID], pending.identity == liveIdentity {
+                pending.requestIDs.subtract(requestIDsToResolve)
+                if pending.requestIDs.isEmpty {
+                    pendingClosedWorkflowApprovalsByPane.removeValue(forKey: paneID)
+                } else {
+                    pendingClosedWorkflowApprovalsByPane[paneID] = pending
+                }
+            }
+            if resolution.modified {
+                let archive = try await store.snapshot()
+                await publishWorkflowPresentation(archive)
+            }
+            for runID in resolution.resumedRunIDs {
+                await agentWorkflowRunner?.schedule(runID: runID)
+            }
+        } catch {
+            workflowLogger.error("Could not resolve workflow approval: \(error)")
+        }
+    }
+
+    func publishWorkflowPresentation(_ archive: AgentWorkflowArchive) async {
         let statuses = AgentWorkflowPaneStatus.presentations(
             runs: archive.runs, hostID: archive.hostID,
             attentionRunIDs: Set(archive.notifications?.values.filter(\.needsAttention).map { $0.target.runID } ?? [])

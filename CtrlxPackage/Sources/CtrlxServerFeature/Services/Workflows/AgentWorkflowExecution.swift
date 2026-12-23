@@ -788,6 +788,26 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    /// Resumes a run that was paused solely for an Agent permission or plan
+    /// approval once that approval is no longer open.
+    @discardableResult
+    mutating func resumeFromApproval(now: Date) -> Bool {
+        guard
+            run.status == .paused,
+            run.pendingApproval == nil,
+            run.automaticRetrySuppressed != true,
+            now < run.authorizationExpiresAt,
+            !run.invocations.contains(where: {
+                $0.round == run.round
+                    && ($0.status == .failed || $0.status == .uncertain || ($0.interruptedTurnID != nil && $0.interruptionResumeRequested != true))
+            }) else { return false }
+        run.status = run.finishRequest == nil ? .running : .finishing
+        run.issue = nil
+        settle(now: now)
+        changed()
+        return true
+    }
+
     mutating func waitForAgent(_ instance: AgentWorkflowInstance, reason: String) {
         guard
             !run.status.isTerminal,

@@ -134,11 +134,19 @@ struct AskUserQuestionResponseView: View {
             }
 
             // Answers list
-            VStack(alignment: .leading, spacing: 8) {
+            let answers = VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(questions.enumerated()), id: \.offset) { index, question in
                     summaryRow(for: question, at: index)
                 }
             }
+            ViewThatFits(in: .vertical) {
+                answers
+                ScrollView {
+                    answers
+                        .padding(1)
+                }
+            }
+            .frame(maxHeight: 260)
 
             // Action buttons
             HStack(spacing: 12) {
@@ -177,24 +185,39 @@ struct AskUserQuestionResponseView: View {
         .padding(.vertical, 4)
     }
 
+    static let otherPreviewLineLimit = 3
+
+    static func normalizedHeader(_ header: String) -> String? {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed.uppercased()
+    }
+
     private func summaryRow(
         for question: AskUserQuestionRequest.Question,
         at index: Int
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            // Question header tag
-            Text(question.header.uppercased())
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(.blue))
+            // Question header tag (or question prompt when the plugin omits a header)
+            if let header = Self.normalizedHeader(question.header) {
+                Text(header)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(.blue))
+            } else {
+                Text(question.question)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             // Answer
             if let answer = collectedAnswers[index] {
                 Text(answer.displayText(for: question))
                     .font(.subheadline)
                     .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(10)
@@ -277,12 +300,14 @@ struct AskUserQuestionResponseView: View {
     private func questionHeader(_ question: AskUserQuestionRequest.Question) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             // Header tag
-            Text(question.header.uppercased())
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(.blue))
+            if let header = Self.normalizedHeader(question.header) {
+                Text(header)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(.blue))
+            }
 
             // Question text
             Text(question.question)
@@ -293,11 +318,19 @@ struct AskUserQuestionResponseView: View {
     }
 
     private func optionsList(_ question: AskUserQuestionRequest.Question) -> some View {
-        VStack(spacing: 8) {
+        let rows = VStack(spacing: 8) {
             ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
                 optionButton(option, index: index, isMultiSelect: question.multiSelect)
             }
         }
+        return ViewThatFits(in: .vertical) {
+            rows
+            ScrollView {
+                rows
+                    .padding(1)
+            }
+        }
+        .frame(maxHeight: 260)
     }
 
     private func optionButton(
@@ -331,16 +364,18 @@ struct AskUserQuestionResponseView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if !option.description.isEmpty {
                         Text(option.description)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
             }
             .padding(12)
             .frame(maxWidth: .infinity)
@@ -415,8 +450,11 @@ struct AskUserQuestionResponseView: View {
                             .font(.subheadline)
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.leading)
+                            .lineLimit(Self.otherPreviewLineLimit)
+                            .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity)

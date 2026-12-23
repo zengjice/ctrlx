@@ -2247,6 +2247,18 @@
             }
         }
 
+        private var isShowingBlockingResponseForm: Bool {
+            guard
+                terminalIsVisible, !chatPaneIDs.contains(activePaneId ?? ""),
+                let responseState = activeService?.responseState else { return false }
+            return responseState.request.isBlocking
+                && AgentInputPresentation.showsResponseForm(
+                    isBlocking: true,
+                    quickInputEnabled: settings.agentQuickInputEnabled,
+                    keyboardActive: isKeyboardActive
+                )
+        }
+
         private func windowContent(_ window: TmuxWindow) -> some View {
             VStack(spacing: 0) {
                 if let activePaneId {
@@ -2524,7 +2536,11 @@
                 }
                 .overlay(alignment: .top) {
                     if
-                        let status = pane.workflow, AgentWorkflowContinuationBanner.shouldDisplay(for: status),
+                        let status = pane.workflow,
+                        AgentInputPresentation.showsWorkflowBanner(
+                            for: status,
+                            showingBlockingResponseForm: isShowingBlockingResponseForm && pane.paneId == activePaneId
+                        ),
                         let host = settings.pairedHosts.first(where: { $0.id == hostId }) {
                         AgentWorkflowContinuationBanner(
                             status: status,
