@@ -18,6 +18,37 @@ public struct PaneKey: Hashable, Sendable {
     }
 }
 
+/// Equatable routing snapshot for remote panes and Host scopes.
+/// Used by root workspace observers so activity/render updates do not invalidate `MainView`.
+public struct RemoteRoomRoutingSnapshot: Equatable, Sendable {
+    public struct Location: Equatable, Sendable {
+        public let sessionName: String
+        public let windowID: String
+        public let identity: WorkspacePaneIdentity?
+
+        public init(sessionName: String, windowID: String, identity: WorkspacePaneIdentity?) {
+            self.sessionName = sessionName
+            self.windowID = windowID
+            self.identity = identity
+        }
+    }
+
+    public let locations: [PaneKey: Location]
+    public let scopes: [String: WorkspaceIdentityScope]
+
+    public init(locations: [PaneKey: Location] = [:], scopes: [String: WorkspaceIdentityScope] = [:]) {
+        self.locations = locations
+        self.scopes = scopes
+    }
+
+    public init(panes: [PaneKey: PaneState], scopes: [String: WorkspaceIdentityScope] = [:]) {
+        self.locations = panes.mapValues {
+            Location(sessionName: $0.sessionName, windowID: $0.windowId, identity: $0.workspaceIdentity)
+        }
+        self.scopes = scopes
+    }
+}
+
 /// Manages local session state received from multiple host servers.
 ///
 /// This store maintains a synchronized view of Claude Code sessions and hook events
@@ -32,19 +63,58 @@ final public class RoomStore {
     /// Per-pane state keyed by `(pairId, paneId)` to disambiguate panes
     /// whose IDs collide across hosts.
     public private(set) var resourceRoomsByHost: [String: [ResourceRoom]] = [:] {
-        didSet { cachedRoomsByHost.removeAll(keepingCapacity: true) }
+        didSet {
+            resourceRoomsShadow = resourceRoomsByHost
+            cachedRoomsByHost.removeAll(keepingCapacity: true)
+            syncSidebarState()
+        }
     }
 
     public private(set) var paneStates: [PaneKey: PaneState] = [:] {
         didSet {
+            paneStatesShadow = paneStates
             cachedWindowsByHost.removeAll(keepingCapacity: true)
             cachedRoomsByHost.removeAll(keepingCapacity: true)
+            syncDerivedPaneState()
         }
     }
 
+    /// Scalar attention count across all Hosts, updated only when the count changes.
+    public private(set) var pendingSessionCount = 0
+    /// Per-Host attention summary (count + question flag), updated only when changed.
+    public private(set) var pendingAttentionSummaryByHost: [String: PendingAttentionSummary] = [:]
+    /// Routing-only snapshot of remote panes and Host identity scopes.
+    public private(set) var routingSnapshot = RemoteRoomRoutingSnapshot()
+    /// Revision that increments only when sidebar-visible remote pane or resource fields change.
+    public private(set) var sidebarRevision: UInt64 = 0
+    /// Agent image targets keyed by `(pairId, sessionName)`, updated only when targets change.
+    public private(set) var agentImageTargetsByRoom: [RemoteRoomKey: [AgentImageTarget]] = [:]
+
+    public struct RemoteRoomKey: Hashable, Sendable {
+        public let pairId: String
+        public let sessionName: String
+
+        public init(pairId: String, sessionName: String) {
+            self.pairId = pairId
+            self.sessionName = sessionName
+        }
+    }
+
+    @ObservationIgnored private var paneStatesShadow: [PaneKey: PaneState] = [:]
+    @ObservationIgnored private var resourceRoomsShadow: [String: [ResourceRoom]] = [:]
+    @ObservationIgnored private var sidebarPaneDigest: [PaneKey: SidebarPaneProjection] = [:]
+    @ObservationIgnored private var sidebarResourceDigest: [String: [ResourceRoom]] = [:]
     @ObservationIgnored private var cachedWindowsByHost: [String: [TmuxWindow]] = [:]
     @ObservationIgnored private var cachedRoomsByHost: [String: [RemoteRoom]] = [:]
-    public private(set) var workspaceCatalogsByHost: [String: ViewerWorkspaceCatalog] = [:]
+    @ObservationIgnored private var cachedSidebarRoomsByHost: [String: [RemoteRoom]] = [:]
+    public private(set) var workspaceCatalogsByHost: [String: ViewerWorkspaceCatalog] = [:] {
+        didSet {
+            workspaceScopesShadow = workspaceCatalogsByHost.mapValues(\.scope)
+            syncRoutingSnapshot()
+        }
+    }
+
+    @ObservationIgnored private var workspaceScopesShadow: [String: WorkspaceIdentityScope] = [:]
     /// Changes even when a fresh snapshot contains the same routes, or cannot form a catalog.
     public private(set) var sessionSnapshotIDsByHost: [String: UUID] = [:]
     private var lastWorkspaceScopeByHost: [String: WorkspaceIdentityScope] = [:]
@@ -205,6 +275,85 @@ final public class RoomStore {
         return result
     }
 
+    /// Sidebar-scoped view of remote rooms that only tracks `sidebarRevision`,
+    /// ignoring non-sidebar pane updates (dimensions, recap, telemetry, etc.).
+    public func roomsForSidebar(for hostId: String) -> [RemoteRoom] {
+        _ = sidebarRevision
+        if let cached = cachedSidebarRoomsByHost[hostId] {
+            return cached
+        }
+        let hostPanes = paneStatesShadow
+            .filter { $0.key.pairId == hostId }
+            .map(\.value)
+        let windows = TmuxWindow.groupPanes(hostPanes)
+        let resources = resourceRoomsShadow[hostId] ?? []
+        let result = RemoteRoom.groupWindows(windows, resources: resources)
+        cachedSidebarRoomsByHost[hostId] = result
+        return result
+    }
+
+    public func pendingAttentionSummary(for hostIDs: [String]) -> PendingAttentionSummary {
+        hostIDs.reduce(PendingAttentionSummary()) { total, hostID in
+            total + (pendingAttentionSummaryByHost[hostID] ?? PendingAttentionSummary())
+        }
+    }
+
+    public func agentImageTargets(forHost hostId: String, sessionName: String) -> [AgentImageTarget] {
+        agentImageTargetsByRoom[RemoteRoomKey(pairId: hostId, sessionName: sessionName)] ?? []
+    }
+
+    private func syncDerivedPaneState() {
+        var summaries: [String: PendingAttentionSummary] = [:]
+        var totalPending = 0
+        var targetsByRoom: [RemoteRoomKey: [(windowIndex: Int, paneIndex: Int, paneID: String, target: AgentImageTarget)]] = [:]
+        for (hostID, entries) in Dictionary(grouping: paneStatesShadow, by: \.key.pairId) {
+            let panes = entries.map(\.value)
+            let summary = panes.pendingAttentionSummary
+            if !summary.isEmpty {
+                summaries[hostID] = summary
+                totalPending += summary.count
+            }
+            for pane in panes where !pane.sessionName.isEmpty {
+                guard let target = AgentImageTarget(pane: pane) else { continue }
+                let roomKey = RemoteRoomKey(pairId: hostID, sessionName: pane.sessionName)
+                targetsByRoom[roomKey, default: []].append((pane.windowIndex, pane.paneIndex, pane.paneId, target))
+            }
+        }
+        let sortedTargets = targetsByRoom.mapValues { list in
+            list.sorted {
+                ($0.windowIndex, $0.paneIndex, $0.paneID) < ($1.windowIndex, $1.paneIndex, $1.paneID)
+            }.map(\.target)
+        }
+        if agentImageTargetsByRoom != sortedTargets {
+            agentImageTargetsByRoom = sortedTargets
+        }
+        if pendingAttentionSummaryByHost != summaries {
+            pendingAttentionSummaryByHost = summaries
+        }
+        if pendingSessionCount != totalPending {
+            pendingSessionCount = totalPending
+        }
+        syncRoutingSnapshot()
+        syncSidebarState()
+    }
+
+    private func syncRoutingSnapshot() {
+        let next = RemoteRoomRoutingSnapshot(panes: paneStatesShadow, scopes: workspaceScopesShadow)
+        if routingSnapshot != next {
+            routingSnapshot = next
+        }
+    }
+
+    private func syncSidebarState() {
+        let nextPanes = paneStatesShadow.mapValues(SidebarPaneProjection.init(pane:))
+        if sidebarPaneDigest != nextPanes || sidebarResourceDigest != resourceRoomsShadow {
+            sidebarPaneDigest = nextPanes
+            sidebarResourceDigest = resourceRoomsShadow
+            cachedSidebarRoomsByHost.removeAll(keepingCapacity: true)
+            sidebarRevision &+= 1
+        }
+    }
+
     public func room(named name: String, hostId: String) -> RemoteRoom? {
         let states = paneStates
         let resources = resourceRoomsByHost[hostId] ?? []
@@ -331,12 +480,17 @@ final public class RoomStore {
     public func handleStateUpdate(_ state: SessionStateMessage) {
         let hostId = state.pairId
         sessionSnapshotIDsByHost[hostId] = UUID()
-        resourceRoomsByHost[hostId] = state.independentResources?.rooms ?? []
+        let incomingResources = state.independentResources?.rooms ?? []
+        if resourceRoomsByHost[hostId] != incomingResources {
+            resourceRoomsByHost[hostId] = incomingResources
+        }
         let catalog = ViewerWorkspaceCatalog(state: state)
         let previousScope = lastWorkspaceScopeByHost[hostId]
         let workspaceChanged = catalog.map { previousScope != nil && previousScope != $0.scope } ?? false
-        workspaceCatalogsByHost[hostId] = catalog
-        if let scope = catalog?.scope {
+        if workspaceCatalogsByHost[hostId] != catalog {
+            workspaceCatalogsByHost[hostId] = catalog
+        }
+        if let scope = catalog?.scope, lastWorkspaceScopeByHost[hostId] != scope {
             lastWorkspaceScopeByHost[hostId] = scope
         }
         if workspaceChanged {
@@ -381,75 +535,35 @@ final public class RoomStore {
             lastTurnSummaryByPane.removeValue(forKey: key)
         }
 
-        worktreeRepositoriesByHost[hostId] = state.worktreeRepositories
-        agentProjectsByHost[hostId] = state.agentProjects ?? []
-        if state.supportsAgentFork == true {
-            hostsSupportingAgentFork.insert(hostId)
-        } else {
-            hostsSupportingAgentFork.remove(hostId)
+        if worktreeRepositoriesByHost[hostId] != state.worktreeRepositories {
+            worktreeRepositoriesByHost[hostId] = state.worktreeRepositories
         }
-        if state.supportsSameAgentContextFork == true {
-            hostsSupportingSameAgentContextFork.insert(hostId)
-        } else {
-            hostsSupportingSameAgentContextFork.remove(hostId)
+        let incomingProjects = state.agentProjects ?? []
+        if agentProjectsByHost[hostId] != incomingProjects {
+            agentProjectsByHost[hostId] = incomingProjects
         }
-        if state.supportsAgentHandoff == true {
-            hostsSupportingAgentHandoff.insert(hostId)
-        } else {
-            hostsSupportingAgentHandoff.remove(hostId)
+        setCapability(\.hostsSupportingAgentFork, hostId: hostId, supported: state.supportsAgentFork == true)
+        setCapability(\.hostsSupportingSameAgentContextFork, hostId: hostId, supported: state.supportsSameAgentContextFork == true)
+        setCapability(\.hostsSupportingAgentHandoff, hostId: hostId, supported: state.supportsAgentHandoff == true)
+        setCapability(\.hostsSupportingAgentRestart, hostId: hostId, supported: state.supportsAgentRestart == true)
+        setCapability(\.hostsSupportingAgentLogout, hostId: hostId, supported: state.supportsAgentLogout == true)
+        setCapability(\.hostsSupportingAgentForkDirectory, hostId: hostId, supported: state.supportsAgentForkDirectory == true)
+        setCapability(\.hostsSupportingAgentWindowLaunch, hostId: hostId, supported: state.supportsAgentWindowLaunch == true)
+        if homeDirectoryByHost[hostId] != state.homeDirectory {
+            homeDirectoryByHost[hostId] = state.homeDirectory
         }
-        if state.supportsAgentRestart == true {
-            hostsSupportingAgentRestart.insert(hostId)
-        } else {
-            hostsSupportingAgentRestart.remove(hostId)
-        }
-        if state.supportsAgentLogout == true {
-            hostsSupportingAgentLogout.insert(hostId)
-        } else {
-            hostsSupportingAgentLogout.remove(hostId)
-        }
-        if state.supportsAgentForkDirectory == true {
-            hostsSupportingAgentForkDirectory.insert(hostId)
-        } else {
-            hostsSupportingAgentForkDirectory.remove(hostId)
-        }
-        if state.supportsAgentWindowLaunch == true {
-            hostsSupportingAgentWindowLaunch.insert(hostId)
-        } else {
-            hostsSupportingAgentWindowLaunch.remove(hostId)
-        }
-        homeDirectoryByHost[hostId] = state.homeDirectory
-        if state.supportsDirectoryBrowsing == true {
-            hostsSupportingDirectoryBrowsing.insert(hostId)
-        } else {
-            hostsSupportingDirectoryBrowsing.remove(hostId)
-        }
-        if state.supportsDirectoryCreation == true {
-            hostsSupportingDirectoryCreation.insert(hostId)
-        } else {
-            hostsSupportingDirectoryCreation.remove(hostId)
-        }
-        if state.supportsSessionWorktrees == true {
-            hostsSupportingSessionWorktrees.insert(hostId)
-        } else {
-            hostsSupportingSessionWorktrees.remove(hostId)
-        }
-        if state.supportsSessionPinning == true {
-            hostsSupportingSessionPinning.insert(hostId)
-        } else {
-            hostsSupportingSessionPinning.remove(hostId)
-        }
-        if let usageOverview = state.usageOverview {
-            usageOverviewByHost[hostId] = usageOverview
-        } else {
-            usageOverviewByHost.removeValue(forKey: hostId)
+        setCapability(\.hostsSupportingDirectoryBrowsing, hostId: hostId, supported: state.supportsDirectoryBrowsing == true)
+        setCapability(\.hostsSupportingDirectoryCreation, hostId: hostId, supported: state.supportsDirectoryCreation == true)
+        setCapability(\.hostsSupportingSessionWorktrees, hostId: hostId, supported: state.supportsSessionWorktrees == true)
+        setCapability(\.hostsSupportingSessionPinning, hostId: hostId, supported: state.supportsSessionPinning == true)
+        if usageOverviewByHost[hostId] != state.usageOverview {
+            usageOverviewByHost[hostId] = state.usageOverview
         }
         // An unrecognized raw value (newer host with a future mode) parses to
         // nil and clears the stored Host preference.
-        if let sortMode = state.sidebarSortMode.flatMap(SidebarSortMode.init(rawValue:)) {
-            sidebarSortModeByHost[hostId] = sortMode
-        } else {
-            sidebarSortModeByHost.removeValue(forKey: hostId)
+        let incomingSortMode = state.sidebarSortMode.flatMap(SidebarSortMode.init(rawValue:))
+        if sidebarSortModeByHost[hostId] != incomingSortMode {
+            sidebarSortModeByHost[hostId] = incomingSortMode
         }
         if var layouts = state.sessionTabLayouts {
             for (id, current) in roomTabLayoutsByHost[hostId] ?? [:] {
@@ -460,7 +574,7 @@ final public class RoomStore {
             if roomTabLayoutsByHost[hostId] != layouts {
                 roomTabLayoutsByHost[hostId] = layouts
             }
-        } else {
+        } else if roomTabLayoutsByHost[hostId] != nil {
             roomTabLayoutsByHost.removeValue(forKey: hostId)
         }
         if let layouts = state.sharedTerminalLayouts {
@@ -470,13 +584,17 @@ final public class RoomStore {
                     accepted[sessionName] = current
                 }
             }
-            sharedTerminalLayoutsByHost[hostId] = accepted
-            hostsSupportingSharedTerminalLayouts.insert(hostId)
+            if sharedTerminalLayoutsByHost[hostId] != accepted {
+                sharedTerminalLayoutsByHost[hostId] = accepted
+            }
+            setCapability(\.hostsSupportingSharedTerminalLayouts, hostId: hostId, supported: true)
         } else {
-            sharedTerminalLayoutsByHost.removeValue(forKey: hostId)
-            hostsSupportingSharedTerminalLayouts.remove(hostId)
+            if sharedTerminalLayoutsByHost[hostId] != nil {
+                sharedTerminalLayoutsByHost.removeValue(forKey: hostId)
+            }
+            setCapability(\.hostsSupportingSharedTerminalLayouts, hostId: hostId, supported: false)
         }
-        hostsWithReceivedState.insert(hostId)
+        setCapability(\.hostsWithReceivedState, hostId: hostId, supported: true)
 
         if let incoming = state.agentModelShortcuts, let catalog {
             let windows = Set(catalog.routes.values.map { $0.identity.windowID })
@@ -489,13 +607,26 @@ final public class RoomStore {
             if agentModelShortcutsByHost[hostId] != accepted {
                 agentModelShortcutsByHost[hostId] = accepted
             }
-        } else {
+        } else if agentModelShortcutsByHost[hostId] != nil {
             agentModelShortcutsByHost.removeValue(forKey: hostId)
         }
 
         // Open response forms ride `AgentSession.state` inside `paneStates`, so a
         // form that opened while we were disconnected is replayed for free as part
         // of the snapshot above — no separate reconcile needed.
+    }
+
+    private func setCapability(
+        _ keyPath: ReferenceWritableKeyPath<RoomStore, Set<String>>,
+        hostId: String,
+        supported: Bool
+    ) {
+        guard self[keyPath: keyPath].contains(hostId) != supported else { return }
+        if supported {
+            self[keyPath: keyPath].insert(hostId)
+        } else {
+            self[keyPath: keyPath].remove(hostId)
+        }
     }
 
     /// Clear all sessions and panes for a specific host
@@ -513,23 +644,23 @@ final public class RoomStore {
         agentProjectsByHost.removeValue(forKey: hostId)
         launchAgentsByHost.removeValue(forKey: hostId)
         homeDirectoryByHost.removeValue(forKey: hostId)
-        hostsSupportingDirectoryBrowsing.remove(hostId)
-        hostsSupportingDirectoryCreation.remove(hostId)
-        hostsSupportingSessionWorktrees.remove(hostId)
-        hostsSupportingAgentWindowLaunch.remove(hostId)
-        hostsSupportingAgentFork.remove(hostId)
-        hostsSupportingAgentHandoff.remove(hostId)
-        hostsSupportingSameAgentContextFork.remove(hostId)
-        hostsSupportingAgentRestart.remove(hostId)
-        hostsSupportingAgentLogout.remove(hostId)
-        hostsSupportingAgentForkDirectory.remove(hostId)
-        hostsSupportingSessionPinning.remove(hostId)
+        setCapability(\.hostsSupportingDirectoryBrowsing, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingDirectoryCreation, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingSessionWorktrees, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingAgentWindowLaunch, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingAgentFork, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingAgentHandoff, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingSameAgentContextFork, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingAgentRestart, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingAgentLogout, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingAgentForkDirectory, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingSessionPinning, hostId: hostId, supported: false)
         usageOverviewByHost.removeValue(forKey: hostId)
         sidebarSortModeByHost.removeValue(forKey: hostId)
         roomTabLayoutsByHost.removeValue(forKey: hostId)
         sharedTerminalLayoutsByHost.removeValue(forKey: hostId)
-        hostsSupportingSharedTerminalLayouts.remove(hostId)
-        hostsWithReceivedState.remove(hostId)
+        setCapability(\.hostsSupportingSharedTerminalLayouts, hostId: hostId, supported: false)
+        setCapability(\.hostsWithReceivedState, hostId: hostId, supported: false)
 
         logger.info("Cleared all sessions for host: \(hostId)")
     }

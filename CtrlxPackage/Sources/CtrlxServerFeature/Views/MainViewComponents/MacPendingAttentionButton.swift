@@ -10,7 +10,13 @@ struct MacPendingAttentionButton: View {
     @Environment(\.openWindow) private var openWindow
     @State private var showingList = false
 
-    private var items: [PendingAttentionItem] {
+    private var summary: PendingAttentionSummary {
+        let local = windowManager.pendingAttentionSummary
+        let remote = coordinator.remoteRoomStore?.pendingAttentionSummary(for: settings.pairedHosts.map(\.id)) ?? PendingAttentionSummary()
+        return local + remote
+    }
+
+    private func currentItems() -> [PendingAttentionItem] {
         let local = PendingAttentionItem.items(pairID: "local", hostName: "This Mac", panes: Array(windowManager.presentedPaneStates.values)) {
             coordinator.agentID(forPane: $0.paneId)
         }
@@ -25,8 +31,9 @@ struct MacPendingAttentionButton: View {
     }
 
     var body: some View {
-        let items = items
-        PendingAttentionButton(count: items.count, hasQuestions: items.contains { $0.status == .reply }) {
+        let summary = summary
+        PendingAttentionButton(count: summary.count, hasQuestions: summary.hasQuestions) {
+            let items = currentItems()
             if let item = PendingAttentionItem.directTarget(in: items, connectedHostIDs: connectedHosts) {
                 open(item)
             } else {
@@ -35,6 +42,7 @@ struct MacPendingAttentionButton: View {
         }
         .help("Needs Attention")
         .popover(isPresented: $showingList) {
+            let items = currentItems()
             VStack(alignment: .leading, spacing: 0) {
                 Text("Needs Attention").font(.headline).padding()
                 Divider()

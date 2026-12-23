@@ -551,14 +551,14 @@ public struct MainView: View {
 
     @ViewBuilder private var workspaceContent: some View {
         if detachedWorkspace != nil {
-            detailContent
+            ObservationScope { detailContent }
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { detailPaneSize = $0 }
         } else {
             NavigationSplitView(columnVisibility: $columnVisibility) {
-                sidebarContent
+                ObservationScope { sidebarContent }
                     .background(settings.theme.sidebarBackgroundColor)
             } detail: {
-                detailContent
+                ObservationScope { detailContent }
                     .background(settings.theme.workspaceBackgroundColor)
                     .onGeometryChange(for: CGSize.self) { proxy in
                         proxy.size
@@ -650,9 +650,7 @@ public struct MainView: View {
         ))
     }
 
-    @ViewBuilder private var workspaceLifecycle: some View {
-        @Bindable var coordinator = coordinator
-
+    private var workspaceChrome: some View {
         VStack(spacing: 0) {
             if detachedWorkspace == nil {
                 AgentCLIStartupPrompt()
@@ -665,7 +663,7 @@ public struct MainView: View {
             fileLinkWorkspace
                 .fileBrowserCacheMaintenance()
         }
-        .environment(\.browserAnnotationContext, browserAnnotationContext)
+        .modifier(BrowserAnnotationContextModifier { browserAnnotationContext })
         .environment(\.resourceTabActions, resourceTabActions)
         .background(settings.theme.workspaceBackgroundColor)
         .containerBackground(settings.theme.workspaceBackgroundColor, for: .window)
@@ -673,7 +671,7 @@ public struct MainView: View {
         .preferredColorScheme(settings.theme.workspaceColorScheme)
         .foregroundStyle(settings.theme.workspacePrimaryTextColor)
         .tint(settings.theme.workspaceAccentColor)
-        .navigationTitle(workspaceTitle)
+        .modifier(NavigationTitleModifier { workspaceTitle })
         .toolbar(removing: .title)
         .toolbar {
             toolbarContent
@@ -877,120 +875,124 @@ public struct MainView: View {
                 persistChangedRemoteLayouts()
             }
         }
-        .modifier(AlertsModifier(
-            attachError: $attachError,
-            hookTrustMessage: $hookTrustMessage,
-            closeConfirmation: $closeConfirmation,
-            logoutConfirmation: $logoutConfirmation,
-            onPerformClose: { performClose($0) }
-        ))
-        .overlay(alignment: .bottomTrailing) {
-            if let notice = renameSyncNotice {
-                AgentSessionRenameBannerView(
-                    notice: notice,
-                    retrying: retryingRenameSync,
-                    onRetry: notice.retryRequest == nil ? nil : { retryRenameSync(notice) },
-                    onDismiss: { renameSyncNotice = nil }
+    }
+
+    private var workspaceLifecycle: some View {
+        workspaceChrome
+            .modifier(AlertsModifier(
+                attachError: $attachError,
+                hookTrustMessage: $hookTrustMessage,
+                closeConfirmation: $closeConfirmation,
+                logoutConfirmation: $logoutConfirmation,
+                onPerformClose: { performClose($0) }
+            ))
+            .overlay(alignment: .bottomTrailing) {
+                if let notice = renameSyncNotice {
+                    AgentSessionRenameBannerView(
+                        notice: notice,
+                        retrying: retryingRenameSync,
+                        onRetry: notice.retryRequest == nil ? nil : { retryRenameSync(notice) },
+                        onDismiss: { renameSyncNotice = nil }
+                    )
+                    .frame(maxWidth: 420)
+                    .padding(16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .sheet(item: $pendingBrowserURLPrompt) { prompt in
+                BrowserURLConfirmationView(
+                    url: prompt.url,
+                    onResolve: { choice, rememberScope in
+                        pendingBrowserURLPrompt = nil
+                        resolveBrowserURLPrompt(prompt, choice: choice, rememberScope: rememberScope)
+                    },
+                    onCancel: {
+                        pendingBrowserURLPrompt = nil
+                    }
                 )
-                .frame(maxWidth: 420)
-                .padding(16)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-        }
-        .sheet(item: $pendingBrowserURLPrompt) { prompt in
-            BrowserURLConfirmationView(
-                url: prompt.url,
-                onResolve: { choice, rememberScope in
-                    pendingBrowserURLPrompt = nil
-                    resolveBrowserURLPrompt(prompt, choice: choice, rememberScope: rememberScope)
-                },
-                onCancel: {
-                    pendingBrowserURLPrompt = nil
+            .modifier(TextEntryPresentation(
+                isPresented: Binding(
+                    get: { pendingRoomMove != nil },
+                    set: {
+                        if !$0 {
+                            pendingRoomMove = nil
+                        }
+                    }
+                ),
+                title: "Move to New Room",
+                message: pendingRoomMove?.options.explanation ?? "",
+                placeholder: "Room Name",
+                text: $moveRoomName,
+                onSave: { name in
+                    guard let pendingRoomMove else { return }
+                    moveAgentTab(pendingRoomMove.options.request(.newRoom(name)), pairID: pendingRoomMove.pairID)
                 }
-            )
-        }
-        .modifier(TextEntryPresentation(
-            isPresented: Binding(
-                get: { pendingRoomMove != nil },
-                set: {
-                    if !$0 {
-                        pendingRoomMove = nil
+            ))
+            .sheet(item: $pendingAgentFork) { configuration in
+                AgentForkPanel(configuration: configuration)
+            }
+            .modifier(TextEntryPresentation(
+                isPresented: Binding(
+                    get: { pendingTerminalRename != nil },
+                    set: {
+                        if !$0 {
+                            pendingTerminalRename = nil
+                        }
+                    }
+                ),
+                title: "Rename Tab",
+                message: "Enter a new name for this tab",
+                placeholder: "Tab Name",
+                text: $terminalRenameName,
+                onSave: { name in
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        pendingTerminalRename?(trimmed)
                     }
                 }
-            ),
-            title: "Move to New Room",
-            message: pendingRoomMove?.options.explanation ?? "",
-            placeholder: "Room Name",
-            text: $moveRoomName,
-            onSave: { name in
-                guard let pendingRoomMove else { return }
-                moveAgentTab(pendingRoomMove.options.request(.newRoom(name)), pairID: pendingRoomMove.pairID)
+            ))
+            .sheet(item: $pendingTerminalAgent) { configuration in
+                NewAgentTabPanel(configuration: configuration)
             }
-        ))
-        .sheet(item: $pendingAgentFork) { configuration in
-            AgentForkPanel(configuration: configuration)
-        }
-        .modifier(TextEntryPresentation(
-            isPresented: Binding(
-                get: { pendingTerminalRename != nil },
-                set: {
-                    if !$0 {
-                        pendingTerminalRename = nil
-                    }
-                }
-            ),
-            title: "Rename Tab",
-            message: "Enter a new name for this tab",
-            placeholder: "Tab Name",
-            text: $terminalRenameName,
-            onSave: { name in
-                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    pendingTerminalRename?(trimmed)
+            .sheet(item: $pendingTerminalPhotos) { destination in
+                PhotoLibraryPicker(limit: 5, isSubmitting: $terminalPhotosAreSubmitting) { photos in
+                    try await addTerminalPhotos(photos, to: destination)
                 }
             }
-        ))
-        .sheet(item: $pendingTerminalAgent) { configuration in
-            NewAgentTabPanel(configuration: configuration)
-        }
-        .sheet(item: $pendingTerminalPhotos) { destination in
-            PhotoLibraryPicker(limit: 5, isSubmitting: $terminalPhotosAreSubmitting) { photos in
-                try await addTerminalPhotos(photos, to: destination)
+            .onChange(of: sidebarRoomSelection.wrappedValue) {
+                showingNewTabMenu = false
+                pendingTerminalAgent = nil
+                if !terminalPhotosAreSubmitting {
+                    pendingTerminalPhotos = nil
+                }
             }
-        }
-        .onChange(of: sidebarRoomSelection.wrappedValue) {
-            showingNewTabMenu = false
-            pendingTerminalAgent = nil
-            if !terminalPhotosAreSubmitting {
-                pendingTerminalPhotos = nil
+            // Consent dialog for the editor-override conflict (issue #591). Deferred
+            // to the first session so "Ctrl-G" has context; fires on whichever of
+            // {session appears, probe finishes} happens last.
+            .sheet(isPresented: Binding(
+                get: { detachedWorkspace == nil && coordinator.isShowingEditorOverrideDialog },
+                set: { coordinator.isShowingEditorOverrideDialog = $0 }
+            )) {
+                EditorOverrideDialog()
             }
-        }
-        // Consent dialog for the editor-override conflict (issue #591). Deferred
-        // to the first session so "Ctrl-G" has context; fires on whichever of
-        // {session appears, probe finishes} happens last.
-        .sheet(isPresented: Binding(
-            get: { detachedWorkspace == nil && coordinator.isShowingEditorOverrideDialog },
-            set: { coordinator.isShowingEditorOverrideDialog = $0 }
-        )) {
-            EditorOverrideDialog()
-        }
-        // Session info sheet (right-click a local session → "Agent Info"),
-        // the macOS counterpart to the iOS detail popover.
-        .sheet(item: $roomInfoSheet) { target in
-            LocalRoomInfoSheet(remoteStore: coordinator.remoteRoomStore, hostID: target.hostID, paneId: target.paneID) {
-                roomInfoSheet = nil
+            // Session info sheet (right-click a local session → "Agent Info"),
+            // the macOS counterpart to the iOS detail popover.
+            .sheet(item: $roomInfoSheet) { target in
+                LocalRoomInfoSheet(remoteStore: coordinator.remoteRoomStore, hostID: target.hostID, paneId: target.paneID) {
+                    roomInfoSheet = nil
+                }
             }
-        }
-        .onChange(of: tmuxService.sessions.isEmpty) { _, isEmpty in
-            if detachedWorkspace == nil, !isEmpty {
-                coordinator.maybePresentEditorOverrideDialog()
+            .onChange(of: tmuxService.sessions.isEmpty) { _, isEmpty in
+                if detachedWorkspace == nil, !isEmpty {
+                    coordinator.maybePresentEditorOverrideDialog()
+                }
             }
-        }
-        .onChange(of: coordinator.editorOverrideProbeResult) {
-            if detachedWorkspace == nil {
-                coordinator.maybePresentEditorOverrideDialog()
+            .onChange(of: coordinator.editorOverrideProbeResult) {
+                if detachedWorkspace == nil {
+                    coordinator.maybePresentEditorOverrideDialog()
+                }
             }
-        }
     }
 
     private var paneLifecycle: some View {
@@ -1142,7 +1144,7 @@ public struct MainView: View {
             .environment(\.macKeyboardShortcuts, settings.keyboardShortcuts)
             .background(AgentNotesWindowAnchor(controller: agentNotesPanel).frame(width: 0, height: 0))
             .modifier(RemoteRoomStructureModifier(
-                structure: RemoteRoomStructure(panes: coordinator.remoteRoomStore?.paneStates ?? [:], scopes: coordinator.remoteRoomStore?.workspaceCatalogsByHost.mapValues(\.scope) ?? [:]),
+                structure: RemoteRoomStructure(snapshot: coordinator.remoteRoomStore?.routingSnapshot ?? RemoteRoomRoutingSnapshot()),
                 browserCatalogs: remoteBrowserCatalogs,
                 simulatorCatalogs: remoteSimulatorCatalogs,
                 selection: selectedRemoteRoom,
@@ -1181,7 +1183,7 @@ public struct MainView: View {
                 handleSelectionChanged()
             }
             .onChange(of: selectedRemoteWindowId) { handleSelectionChanged() }
-            .onChange(of: selectedRemoteWindowSelection, initial: true) { previous, current in
+            .modifier(ObservedChangeModifier(value: { selectedRemoteWindowSelection }, initial: true) { previous, current in
                 reconcileRemoteWindowSelection(previous: previous, current: current)
                 if
                     let remote = selectedRemoteRoom,
@@ -1195,7 +1197,7 @@ public struct MainView: View {
                 // the session is already seeded (issue #608).
                 seedRemoteLayoutIfNeeded()
                 scheduleSharedTerminalLayoutSync()
-            }
+            })
             .onChange(of: settings.pairedHosts.map(\.id)) { _, currentHostIds in
                 coordinator.retainWorkspaceRecoveryHosts()
                 remoteHostHeaderFrames = remoteHostHeaderFrames.filter { currentHostIds.contains($0.key) }
@@ -1281,8 +1283,10 @@ public struct MainView: View {
                     currentRoomTabs?.isRightPaneFocused = currentRoomTabs?.rightSide.contains(.window(windowID)) == true
                 }
             }
-            .modifier(menuCommands)
-            .onChange(of: roomNoteTarget?.scope) { agentNotesPanel.dismiss() }
+            .modifier(ObservedModifierScope { menuCommands })
+            .modifier(ObservedChangeModifier(value: { roomNoteTarget?.scope }) { _, _ in
+                agentNotesPanel.dismiss()
+            })
             .onDisappear { agentNotesPanel.dismiss() }
             .onChange(of: coordinator.pendingMenuBarSelection) {
                 applyPendingMenuBarSelection()
@@ -1371,11 +1375,16 @@ public struct MainView: View {
     /// Sidebar-ordered local sessions, via the shared entry point (also used
     /// by the menu bar dropdown so both surfaces cannot drift apart).
     private var sortedLocalRooms: [LocalRoom] {
+        let paneStates = windowManager.sidebarPaneStates(includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
+        return sortedLocalRooms(paneStates: paneStates)
+    }
+
+    private func sortedLocalRooms(paneStates: [String: PaneState]) -> [LocalRoom] {
         RoomSortData.sortedLocalRooms(
             tmuxService.sessions,
             mode: settings.sidebarSortMode,
-            paneStates: windowManager.paneStates,
-            lastActivity: { windowManager.lastActivity(for: $0) },
+            paneStates: paneStates,
+            lastActivity: { paneStates[$0]?.lastAgentActivityAt },
             sidebarFields: settings.sidebarFields,
             sidebarTerminalFields: settings.sidebarTerminalFields,
             preferredSessionNames: settings.localSessionOrder
@@ -1389,11 +1398,13 @@ public struct MainView: View {
 
     private func crossHostRoomsLayout(
         localSessions: [LocalRoom],
+        localPaneStates: [String: PaneState]? = nil,
         now: Date? = nil
     ) -> CrossHostRoomsLayout<MacSidebarRoomPayload> {
+        let paneStates = localPaneStates ?? windowManager.sidebarPaneStates(includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
         var inputs: [CrossHostRoomInput<MacSidebarRoomPayload>] = []
         for session in localSessions {
-            let states = session.windows.flatMap(\.panes).compactMap { windowManager.paneStates[$0.paneId] }
+            let states = session.windows.flatMap(\.panes).compactMap { paneStates[$0.paneId] }
             let representative = states.representativeAgentPane
             let cliState = states.lazy.compactMap(\.cliSessionState).first
             let displayed = if cliState == nil, representative?.agentSession?.hasPendingQuestions == true {
@@ -1406,7 +1417,7 @@ public struct MainView: View {
                 session.sessionName,
                 "This Mac",
                 "Local",
-                localRoomSortData(session).primaryLabel,
+                localRoomSortData(session, paneStates: paneStates).primaryLabel,
                 representative?.agentSession?.displayName,
             ].compactMap { $0 }.filter { !$0.isEmpty }
             inputs.append(CrossHostRoomInput(
@@ -1415,14 +1426,14 @@ public struct MainView: View {
                 hostOrderIndex: 0,
                 isHostOnline: true,
                 isOrbie: session.isOrbie,
-                isPinned: session.isPinned(paneStates: windowManager.paneStates),
+                isPinned: session.isPinned(paneStates: paneStates),
                 displayedState: displayed,
                 hasPendingQuestions: representative?.agentSession?.hasPendingQuestions == true,
                 hasProgress: states.effectiveProgress != nil,
                 hasActiveWorkflow: !workflows.isEmpty,
                 hasWorkflowAttention: workflows.contains(where: \.needsAttention),
-                lastAgentActivityAt: session.windows.flatMap(\.panes).compactMap { windowManager.lastActivity(for: $0.paneId) }.max(),
-                lastUserInteractionAt: session.lastUserInteractionAt(paneStates: windowManager.paneStates),
+                lastAgentActivityAt: states.compactMap(\.lastAgentActivityAt).max(),
+                lastUserInteractionAt: session.lastUserInteractionAt(paneStates: paneStates),
                 localLastVisitedAt: settings.lastVisitedRoom(host: .local, sessionName: session.sessionName),
                 searchableTexts: searchable,
                 payload: .local(session)
@@ -1434,7 +1445,7 @@ public struct MainView: View {
                 let connection = coordinator.viewerConnectionManager?.connection(for: host.id)
                 let isOnline = connection?.isHostConnected == true
                 let hostName = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
-                for room in roomStore.rooms(for: host.id) {
+                for room in roomStore.roomsForSidebar(for: host.id) {
                     let panes = room.windows.flatMap(\.panes)
                     let workflows = panes.activeWorkflowStatuses
                     let searchable = [
@@ -1469,8 +1480,9 @@ public struct MainView: View {
     }
 
     private var windowList: some View {
-        let sortedSessions = sortedLocalRooms
-        let layout = crossHostRoomsLayout(localSessions: sortedSessions)
+        let localPaneStates = windowManager.sidebarPaneStates(includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
+        let sortedSessions = sortedLocalRooms(paneStates: localPaneStates)
+        let layout = crossHostRoomsLayout(localSessions: sortedSessions, localPaneStates: localPaneStates)
         let isActivityFirst = settings.effectiveSidebarGroupingMode == .activityFirst
         let needsPeriodicClock = isActivityFirst && (!layout.recentRooms.isEmpty || !layout.activeRooms.isEmpty)
 
@@ -1478,9 +1490,9 @@ public struct MainView: View {
             List(selection: sidebarRoomSelection) {
                 sidebarGroupingToolbar
                 if isActivityFirst {
-                    crossHostActivitySections(layout: layout)
+                    crossHostActivitySections(layout: layout, localPaneStates: localPaneStates)
                 }
-                localRoomsSection(sessions: sortedSessions, summary: layout.summary(for: .local))
+                localRoomsSection(sessions: sortedSessions, summary: layout.summary(for: .local), localPaneStates: localPaneStates)
                 remoteHostSections(layout: layout)
             }
             .listStyle(.sidebar)
@@ -1566,11 +1578,14 @@ public struct MainView: View {
     }
 
     @ViewBuilder
-    private func crossHostActivitySections(layout: CrossHostRoomsLayout<MacSidebarRoomPayload>) -> some View {
+    private func crossHostActivitySections(
+        layout: CrossHostRoomsLayout<MacSidebarRoomPayload>,
+        localPaneStates: [String: PaneState]
+    ) -> some View {
         if !layout.activeRooms.isEmpty {
             Section {
                 ForEach(layout.activeRooms) { entry in
-                    crossHostSidebarRow(entry)
+                    crossHostSidebarRow(entry, localPaneStates: localPaneStates)
                 }
             } header: {
                 HStack(spacing: 6) {
@@ -1589,7 +1604,7 @@ public struct MainView: View {
             Section {
                 if !settings.isRecentRoomsSectionCollapsed {
                     ForEach(layout.recentRooms) { entry in
-                        crossHostSidebarRow(entry)
+                        crossHostSidebarRow(entry, localPaneStates: localPaneStates)
                     }
                 }
             } header: {
@@ -1616,13 +1631,17 @@ public struct MainView: View {
     }
 
     @ViewBuilder
-    private func crossHostSidebarRow(_ entry: CrossHostRoomEntry<MacSidebarRoomPayload>) -> some View {
+    private func crossHostSidebarRow(
+        _ entry: CrossHostRoomEntry<MacSidebarRoomPayload>,
+        localPaneStates: [String: PaneState]
+    ) -> some View {
         let timeLabel = RoomActivityRelativeTime.label(for: entry.effectiveRecencyTimestamp, relativeTo: sidebarClockNow)
         let hostBadge: String? = settings.hasRemoteHosts ? entry.hostDisplayName : nil
         switch entry.payload {
         case let .local(session):
             roomButton(
                 session: session,
+                paneStates: localPaneStates,
                 hostBadge: hostBadge,
                 activityTimeLabel: timeLabel,
                 renameScope: "aggregate",
@@ -1703,7 +1722,11 @@ public struct MainView: View {
         }
     }
 
-    private func localRoomsSection(sessions: [LocalRoom], summary: CrossHostHostSummary) -> some View {
+    private func localRoomsSection(
+        sessions: [LocalRoom],
+        summary: CrossHostHostSummary,
+        localPaneStates: [String: PaneState]
+    ) -> some View {
         let isExpanded = settings.isSidebarHostExpanded("local")
         return Section {
             if isExpanded {
@@ -1728,7 +1751,7 @@ public struct MainView: View {
                         onDetach: { session, point in detachSession(hostID: nil, name: session.sessionName, position: point) },
                         canReorder: { !$0.isOrbie }
                     ) { session in
-                        roomButton(session: session)
+                        roomButton(session: session, paneStates: localPaneStates)
                     }
                 }
             }
@@ -1800,7 +1823,7 @@ public struct MainView: View {
     /// Computes the primary sidebar label for a remote session using the same logic as `RemoteHostSidebarSection.sortedSessions`.
     private func remoteRoomPrimaryLabel(hostId: String, sessionName: String) -> String? {
         guard let roomStore = coordinator.remoteRoomStore else { return nil }
-        guard let session = roomStore.room(named: sessionName, hostId: hostId) else {
+        guard let session = roomStore.roomsForSidebar(for: hostId).first(where: { $0.sessionName == sessionName }) else {
             return nil
         }
         return RoomSortData.forRemoteRoom(
@@ -1813,11 +1836,12 @@ public struct MainView: View {
 
     /// Sort data for a local session, via the shared builder so the sidebar
     /// and the menu bar dropdown order sessions identically.
-    private func localRoomSortData(_ session: LocalRoom) -> RoomSortData {
-        RoomSortData.forLocalRoom(
+    private func localRoomSortData(_ session: LocalRoom, paneStates: [String: PaneState]? = nil) -> RoomSortData {
+        let states = paneStates ?? windowManager.sidebarPaneStates(includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
+        return RoomSortData.forLocalRoom(
             session,
-            paneStates: windowManager.paneStates,
-            lastActivity: { windowManager.lastActivity(for: $0) },
+            paneStates: states,
+            lastActivity: { states[$0]?.lastAgentActivityAt },
             sidebarFields: settings.sidebarFields,
             sidebarTerminalFields: settings.sidebarTerminalFields
         )
@@ -1908,6 +1932,7 @@ public struct MainView: View {
 
     private func roomButton(
         session: LocalRoom,
+        paneStates: [String: PaneState],
         help: String? = nil,
         hostBadge: String? = nil,
         activityTimeLabel: String? = nil,
@@ -1915,7 +1940,7 @@ public struct MainView: View {
         usesScrollID: Bool = true
     ) -> some View {
         let activeWindow = session.activeWindow
-        let data = RoomSidebarData(session: session, paneStates: windowManager.paneStates, includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
+        let data = RoomSidebarData(session: session, paneStates: paneStates, includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
         let renameKey = "\(renameScope):\(session.sessionName)"
         return Button {
             if NSApp.currentEvent?.clickCount == 2 {
@@ -1944,7 +1969,7 @@ public struct MainView: View {
         }
         .modifier(RoomWorktreeStatusModifier(
             repositories: windowManager.worktreeRepositories,
-            paths: Set(session.windows.flatMap(\.panes).compactMap { windowManager.paneStates[$0.paneId]?.gitWorktreePath })
+            paths: Set(session.windows.flatMap(\.panes).compactMap { paneStates[$0.paneId]?.gitWorktreePath })
         ))
         .modifier(DescriptionEditingModifier(
             sessionName: session.sessionName,
@@ -3257,24 +3282,26 @@ public struct MainView: View {
                 MacPendingAttentionButton()
             }
         }
-        WorkbenchWindowTitle(title: workspaceTitle)
+        WorkbenchWindowTitle { workspaceTitle }
         ToolbarItem(id: "ctrlx.toolbar.trial", placement: .automatic) {
             TrialStatusToolbarItem()
         }
 
         ToolbarItem(id: "ctrlx.toolbar.connection", placement: .automatic) {
-            connectionStatusView
+            ObservationScope { connectionStatusView }
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
-            workbenchTabToolbar
-        }
-    }
-
-    @ViewBuilder private var workbenchTabToolbar: some View {
-        if let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
-            activeWorkflowControl
-            makeTabToolbar(sessionName: sessionName)
+            ObservationScope {
+                if selectedRemoteRoom != nil || currentLocalRoomName != nil {
+                    activeWorkflowControl
+                }
+            }
+            ObservationScope {
+                if let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
+                    makeTabToolbar(sessionName: sessionName)
+                }
+            }
         }
     }
 
@@ -5287,15 +5314,13 @@ public struct MainView: View {
     private var browserAnnotationContext: BrowserAnnotationContext? {
         if let remote = selectedRemoteRoom {
             guard let client = coordinator.viewerConnectionManager?.connection(for: remote.hostId)?.relayClient else { return nil }
-            let targets = remoteRoomWindows(hostId: remote.hostId, sessionName: remote.sessionName)
-                .flatMap(\.panes).compactMap(AgentImageTarget.init(pane:))
+            let targets = coordinator.remoteRoomStore?.agentImageTargets(forHost: remote.hostId, sessionName: remote.sessionName) ?? []
             return .remote(targets: targets, client: client) { target in
                 revealAnnotationTarget(target, hostID: remote.hostId)
             }
         }
         guard let sessionName = currentLocalRoom()?.sessionName else { return nil }
-        let targets = windowManager.paneStates.values.filter { $0.sessionName == sessionName }
-            .sorted { $0.target < $1.target }.compactMap(AgentImageTarget.init(pane:))
+        let targets = windowManager.agentImageTargets(forSession: sessionName)
         return BrowserAnnotationContext(targets: targets) { image, target in
             try await coordinator.insertBrowserImage(image, target: target)
         } didSend: { target in revealAnnotationTarget(target, hostID: nil) }

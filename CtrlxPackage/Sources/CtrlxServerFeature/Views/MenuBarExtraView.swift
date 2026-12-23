@@ -161,7 +161,7 @@ public struct MenuBarExtraView: View {
     /// `Color.accentColor` resolves to the system accent inside an NSMenu
     /// context, so we load the asset-catalog color via `Bundle.main`.
     @MainActor
-    private static let attentionIconImage: NSImage? = {
+    static let attentionIconImage: NSImage? = {
         let renderer = ImageRenderer(
             content:
             Symbols.handsAndSparklesFill.image
@@ -384,6 +384,14 @@ public struct MenuBarExtraView: View {
 /// Uses ImageRenderer to bypass SwiftUI's limitation where menu bar icons
 /// don't respect color modifiers directly.
 public struct MenuBarLabel: View {
+    private struct BadgeCacheKey: Hashable {
+        let pendingCount: Int
+        let lowQuotaCount: Int
+    }
+
+    @MainActor private static var badgeImageCache: [BadgeCacheKey: NSImage] = [:]
+    @MainActor private static var symbolImageCache: [Symbols: NSImage] = [:]
+
     let pendingCount: Int
     let lowQuotaCount: Int
     @Environment(\.openWindow) private var openWindow
@@ -393,8 +401,58 @@ public struct MenuBarLabel: View {
         self.lowQuotaCount = lowQuotaCount
     }
 
-    /// The icon view with color and badge - rendered to NSImage (only used when pendingCount > 0)
-    private var iconView: some View {
+    public static func accessibilityText(pendingCount: Int, lowQuotaCount: Int) -> String {
+        "CtrlX · \(pendingCount) need attention · \(lowQuotaCount) accounts low on quota"
+    }
+
+    /// Cached badge pill image for `(pendingCount, lowQuotaCount)` when `pendingCount > 0`.
+    /// Reusing the same `NSImage` avoids redundant `ImageRenderer` allocations and
+    /// identity-change redraws on `NSStatusBarButton`.
+    @MainActor
+    public static func badgeImage(pendingCount: Int, lowQuotaCount: Int) -> NSImage? {
+        guard pendingCount > 0 else { return nil }
+        let key = BadgeCacheKey(pendingCount: pendingCount, lowQuotaCount: lowQuotaCount)
+        if let cached = badgeImageCache[key] {
+            return cached
+        }
+        let renderer = ImageRenderer(content: badgeIconView(pendingCount: pendingCount, lowQuotaCount: lowQuotaCount))
+        renderer.scale = 2 // Retina
+        guard let image = renderer.nsImage else { return nil }
+        image.isTemplate = false
+        if badgeImageCache.count >= 32 {
+            badgeImageCache.removeAll(keepingCapacity: true)
+        }
+        badgeImageCache[key] = image
+        return image
+    }
+
+    /// Cached status bar image for native `NSStatusItem` buttons: colored badge pill when
+    /// `pendingCount > 0`, otherwise a template SF Symbol that adapts across displays
+    /// without re-invoking `setImage:`.
+    @MainActor
+    public static func statusImage(pendingCount: Int, lowQuotaCount: Int) -> NSImage? {
+        if pendingCount > 0, let badge = badgeImage(pendingCount: pendingCount, lowQuotaCount: lowQuotaCount) {
+            return badge
+        }
+        let symbol: Symbols = lowQuotaCount > 0 ? .exclamationmarkTriangle : .sparkles
+        return templateSymbolImage(symbol)
+    }
+
+    @MainActor
+    private static func templateSymbolImage(_ symbol: Symbols) -> NSImage? {
+        if let cached = symbolImageCache[symbol] {
+            return cached
+        }
+        guard let image = NSImage(systemSymbolName: symbol.rawValue, accessibilityDescription: nil) else {
+            return nil
+        }
+        image.isTemplate = true
+        symbolImageCache[symbol] = image
+        return image
+    }
+
+    @MainActor
+    private static func badgeIconView(pendingCount: Int, lowQuotaCount: Int) -> some View {
         HStack(spacing: 4) {
             Symbols.handsAndSparklesFill.image
                 .font(.system(size: 12, weight: .medium))
@@ -415,16 +473,9 @@ public struct MenuBarLabel: View {
         )
     }
 
-    /// Renders the icon view to an NSImage for proper color support
-    private var renderedImage: NSImage? {
-        let renderer = ImageRenderer(content: iconView)
-        renderer.scale = 2 // Retina
-        return renderer.nsImage
-    }
-
     public var body: some View {
         Group {
-            if pendingCount > 0, let image = renderedImage {
+            if pendingCount > 0, let image = Self.badgeImage(pendingCount: pendingCount, lowQuotaCount: lowQuotaCount) {
                 Image(nsImage: image)
             } else if lowQuotaCount > 0 {
                 Symbols.exclamationmarkTriangle.image
@@ -432,7 +483,7 @@ public struct MenuBarLabel: View {
                 Symbols.sparkles.image
             }
         }
-        .accessibilityLabel("CtrlX · \(pendingCount) need attention · \(lowQuotaCount) accounts low on quota")
+        .accessibilityLabel(Self.accessibilityText(pendingCount: pendingCount, lowQuotaCount: lowQuotaCount))
         .onReceive(NotificationCenter.default.publisher(for: DashboardNotificationClient.openNotification)) { _ in
             NSApp.setActivationPolicy(.regular)
             openWindow(id: "dashboard")

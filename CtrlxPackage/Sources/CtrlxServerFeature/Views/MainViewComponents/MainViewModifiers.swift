@@ -2,6 +2,70 @@ import CtrlxCommon
 import CtrlxNetworking
 import SwiftUI
 
+/// Isolates `@Observable` reads inside `content()` into a dedicated SwiftUI
+/// `DynamicBody` subgraph so high-frequency updates do not invalidate parent views.
+struct ObservationScope<Content: View>: View {
+    private let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        content()
+    }
+}
+
+/// Isolates `@Observable` reads used to construct a modifier so changes only
+/// invalidate this modifier node instead of the enclosing `MainView.body`.
+struct ObservedModifierScope<Modifier: ViewModifier>: ViewModifier {
+    private let makeModifier: () -> Modifier
+
+    init(_ makeModifier: @escaping () -> Modifier) {
+        self.makeModifier = makeModifier
+    }
+
+    func body(content: Content) -> some View {
+        content.modifier(makeModifier())
+    }
+}
+
+struct NavigationTitleModifier: ViewModifier {
+    let title: () -> String
+
+    func body(content: Content) -> some View {
+        content.navigationTitle(title())
+    }
+}
+
+struct BrowserAnnotationContextModifier: ViewModifier {
+    let context: () -> BrowserAnnotationContext?
+
+    func body(content: Content) -> some View {
+        content.environment(\.browserAnnotationContext, context())
+    }
+}
+
+struct ObservedChangeModifier<Value: Equatable>: ViewModifier {
+    let value: () -> Value
+    let initial: Bool
+    let action: (Value, Value) -> Void
+
+    init(
+        value: @escaping () -> Value,
+        initial: Bool = false,
+        action: @escaping (Value, Value) -> Void
+    ) {
+        self.value = value
+        self.initial = initial
+        self.action = action
+    }
+
+    func body(content: Content) -> some View {
+        content.onChange(of: value(), initial: initial, action)
+    }
+}
+
 /// Keeps menu routing scene-local, including when several workbenches are visible.
 struct MenuCommandsModifier: ViewModifier {
     let onOpenContentSearch: @MainActor () -> Void

@@ -13,12 +13,20 @@ struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
     }
 
     func updateNSView(_ view: Anchor, context: Context) {
-        view.widthChanged = { width = $0 }
-        view.dismissed = { isPresented = false }
-        view.update(
-            content: AnyView(content().environment(\.colorScheme, context.environment.colorScheme)),
-            presented: isPresented
-        )
+        view.widthChanged = { newWidth in
+            if width != newWidth {
+                width = newWidth
+            }
+        }
+        view.dismissed = {
+            if isPresented {
+                isPresented = false
+            }
+        }
+        let colorScheme = context.environment.colorScheme
+        view.update(presented: isPresented) {
+            AnyView(content().environment(\.colorScheme, colorScheme))
+        }
     }
 
     static func dismantleNSView(_ view: Anchor, coordinator: ()) {
@@ -30,6 +38,7 @@ struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
         var dismissed: (() -> Void)?
         private var observation: Task<Void, Never>?
         private var monitor: Any?
+        private var lastReportedWidth: CGFloat?
         private let popover = NSPopover()
         private let host = NSHostingController(rootView: AnyView(EmptyView()))
 
@@ -56,22 +65,31 @@ struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
                 return
             }
             observation = Task { @MainActor [weak self] in
-                self?.widthChanged?(self?.window?.frame.width ?? 0)
+                self?.reportWidthIfChanged(self?.window?.frame.width ?? 0)
                 // Do not retain the owning window across the suspension point.
                 for await notification in NotificationCenter.default.notifications(named: NSWindow.didResizeNotification) {
                     guard !Task.isCancelled, let self else { return }
                     if let window = self.window, notification.object as? NSWindow === window {
-                        self.widthChanged?(window.frame.width)
+                        self.reportWidthIfChanged(window.frame.width)
                     }
                 }
             }
         }
 
-        func update(content: AnyView, presented: Bool) {
-            guard presented else { popover.close()
+        func reportWidthIfChanged(_ newWidth: CGFloat) {
+            guard lastReportedWidth != newWidth else { return }
+            lastReportedWidth = newWidth
+            widthChanged?(newWidth)
+        }
+
+        func update(presented: Bool, content: () -> AnyView) {
+            guard presented else {
+                if popover.isShown {
+                    popover.close()
+                }
                 return
             }
-            host.rootView = content
+            host.rootView = content()
             guard !popover.isShown, window != nil else { return }
             popover.show(relativeTo: bounds, of: self, preferredEdge: .minY)
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
@@ -104,7 +122,10 @@ struct DashboardQuotaPopover<Content: View>: NSViewRepresentable {
             observation?.cancel()
             observation = nil
             dismissed = nil
-            popover.close()
+            lastReportedWidth = nil
+            if popover.isShown {
+                popover.close()
+            }
             removeMonitor()
         }
 

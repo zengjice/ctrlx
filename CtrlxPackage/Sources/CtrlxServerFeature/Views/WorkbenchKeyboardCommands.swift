@@ -6,6 +6,7 @@ import SwiftUI
 public struct WorkbenchKeyboardCommands: Commands {
     private let settings: AppSettings
     @FocusedValue(\.workbenchMenuActions) private var actions
+    @Environment(\.openWindow) private var openWindow
 
     public init(settings: AppSettings) {
         self.settings = settings
@@ -36,6 +37,13 @@ public struct WorkbenchKeyboardCommands: Commands {
                 .disabled(actions?.showAgentNotes == nil)
         }
         CommandGroup(before: .windowList) {
+            Button("Show Rooms") {
+                NSApp.setActivationPolicy(.regular)
+                openWindow(id: "panes")
+                MenuBarExtraView.bringAppToFront()
+            }
+            .macKeyboardShortcut(.showRooms, settings: settings.keyboardShortcuts)
+            Divider()
             Button("Switch Room…") { actions?.switchRoom?() }
                 .macKeyboardShortcut(.switchRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.switchRoom == nil)

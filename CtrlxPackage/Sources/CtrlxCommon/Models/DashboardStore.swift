@@ -31,13 +31,13 @@ public struct DashboardEndpoint {
         }
     }
 
-    fileprivate func fetch() async -> DashboardHost {
+    fileprivate func fetch(now: @MainActor @Sendable () -> Date = { Date() }) async -> DashboardHost {
         var result = host
-        let started = Date()
+        let started = now()
         do {
             result.snapshot = try await read()
             result.requestedAt = started
-            result.receivedAt = Date()
+            result.receivedAt = now()
         } catch { result.error = "Could not refresh. Showing the last observation." }
         return result
     }
@@ -46,7 +46,14 @@ public struct DashboardEndpoint {
 @Observable
 @MainActor
 final public class DashboardStore {
-    public private(set) var hosts: [DashboardHost] = []
+    public private(set) var hosts: [DashboardHost] = [] {
+        didSet {
+            syncLowQuotaCount()
+        }
+    }
+
+    /// Scalar count of low-quota accounts, updated only when the count changes.
+    public private(set) var lowQuotaCount = 0
     public private(set) var isRefreshing = false
     public private(set) var cacheError: String?
     public private(set) var notificationError: String?
@@ -64,6 +71,13 @@ final public class DashboardStore {
     @ObservationIgnored private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var restored = false
     @ObservationIgnored private var lastSavedAt: Date?
+    @ObservationIgnored var quotaNow: @MainActor @Sendable () -> Date = { Date() }
+    @ObservationIgnored var quotaSleep: @MainActor @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
+
+    @ObservationIgnored private nonisolated(unsafe) var lowQuotaExpiryTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledLowQuotaDeadline: Date?
     private static let key = "dashboard.snapshots.v1"
     private static let quotaRecoveryKey = "dashboard.quotaRecoveries.v1"
 
@@ -75,8 +89,121 @@ final public class DashboardStore {
         }
     }
 
-    public func quotaSummaries(at date: Date = Date()) -> [DashboardQuotaSummary] {
-        DashboardOverview.accounts(in: hosts).map { DashboardQuotaSummary(group: $0, at: date) }
+    deinit {
+        lowQuotaExpiryTask?.cancel()
+    }
+
+    public func quotaSummaries(at date: Date? = nil) -> [DashboardQuotaSummary] {
+        let effectiveDate = date ?? quotaNow()
+        return DashboardOverview.accounts(in: hosts).map { DashboardQuotaSummary(group: $0, at: effectiveDate) }
+    }
+
+    /// Recomputes `lowQuotaCount` at the current clock time and schedules a single
+    /// wakeup for the earliest freshness/reset transition that can change it.
+    @discardableResult
+    public func syncLowQuotaCount() -> [DashboardQuotaSummary] {
+        let currentNow = quotaNow()
+        let groups = DashboardOverview.accounts(in: hosts)
+        let summaries = groups.map { DashboardQuotaSummary(group: $0, at: currentNow) }
+        let next = summaries.filter(\.isLow).count
+        if next != lowQuotaCount {
+            lowQuotaCount = next
+        }
+        scheduleLowQuotaExpiry(for: groups, at: currentNow)
+        return summaries
+    }
+
+    private func scheduleLowQuotaExpiry(for groups: [DashboardAccountGroup], at now: Date) {
+        guard let deadline = nextLowQuotaTransitionDate(for: groups, at: now) else {
+            lowQuotaExpiryTask?.cancel()
+            lowQuotaExpiryTask = nil
+            scheduledLowQuotaDeadline = nil
+            return
+        }
+        if scheduledLowQuotaDeadline == deadline, lowQuotaExpiryTask != nil {
+            return
+        }
+        lowQuotaExpiryTask?.cancel()
+        scheduledLowQuotaDeadline = deadline
+        let delay = min(max(0.01, deadline.timeIntervalSince(now)), 3_600)
+        let sleep = quotaSleep
+        lowQuotaExpiryTask = Task { @MainActor [weak self] in
+            do {
+                try await sleep(.milliseconds(Int64((delay * 1_000).rounded(.up))))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.lowQuotaExpiryTask = nil
+            self.scheduledLowQuotaDeadline = nil
+            self.syncLowQuotaCount()
+        }
+    }
+
+    private func nextLowQuotaTransitionDate(
+        for groups: [DashboardAccountGroup],
+        at now: Date
+    ) -> Date? {
+        var earliest: Date?
+        let margin: TimeInterval = 0.01
+
+        func consider(_ candidate: Date) {
+            guard candidate > now else { return }
+            if let current = earliest {
+                if candidate < current {
+                    earliest = candidate
+                }
+            } else {
+                earliest = candidate
+            }
+        }
+
+        for group in groups {
+            guard case .verified = group.id, let selected = group.selection, !selected.uncertain else { continue }
+            let source = selected.source
+            guard
+                !source.isHistorical, source.host.isConnected, source.host.error == nil,
+                source.account.authentication == .signedIn, source.account.availability == .available,
+                let received = source.host.receivedAt,
+                let interval = source.interval
+            else { continue }
+
+            let receivedExpiry = received.addingTimeInterval(120 + margin)
+            let observedExpiry = interval.lowerBound.addingTimeInterval(300 + margin)
+            let freshnessExpiry = min(receivedExpiry, observedExpiry)
+
+            if now < interval.upperBound.addingTimeInterval(-5) {
+                let becomesCurrentAt = interval.upperBound.addingTimeInterval(-5 + margin)
+                if becomesCurrentAt < freshnessExpiry {
+                    let lowAtEntry = source.account.windows.contains {
+                        ($0.remainingPercent(at: becomesCurrentAt) ?? .infinity) <= 10
+                    }
+                    if lowAtEntry {
+                        consider(becomesCurrentAt)
+                    }
+                }
+                continue
+            }
+
+            guard
+                now <= received.addingTimeInterval(120),
+                interval.lowerBound >= now.addingTimeInterval(-300)
+            else { continue }
+
+            let activeLowWindows = source.account.windows.filter {
+                ($0.remainingPercent(at: now) ?? .infinity) <= 10
+            }
+            guard !activeLowWindows.isEmpty else { continue }
+
+            var groupExpiry = freshnessExpiry
+            if
+                activeLowWindows.allSatisfy({ $0.resetsAt != nil }),
+                let latestLowReset = activeLowWindows.compactMap(\.resetsAt).max() {
+                groupExpiry = min(groupExpiry, latestLowReset.addingTimeInterval(margin))
+            }
+            consider(groupExpiry)
+        }
+        return earliest
     }
 
     public func markQuotaRecoveryRead(_ id: DashboardQuotaRecoveryNotice.ID) {
@@ -157,9 +284,10 @@ final public class DashboardStore {
             }
             return host
         }
+        let now = quotaNow
         await withTaskGroup(of: DashboardHost.self) { group in
             for endpoint in endpoints where endpoint.host.isConnected && endpoint.host.isSupported {
-                group.addTask { await endpoint.fetch() }
+                group.addTask { await endpoint.fetch(now: now) }
             }
             for await host in group {
                 guard !Task.isCancelled, let index = hosts.firstIndex(where: { $0.id == host.id }) else { continue }
@@ -174,8 +302,9 @@ final public class DashboardStore {
         }
         guard !Task.isCancelled else { return }
         pruneQuotaObservations()
+        let currentNow = quotaNow()
         if lowQuotaAlertsEnabled {
-            let tracking = quotaAlerts.updateDetailed(hosts: hosts, at: Date())
+            let tracking = quotaAlerts.updateDetailed(hosts: hosts, at: currentNow)
             for alert in tracking.alerts {
                 do {
                     try await notifications.notify(alert)
@@ -190,10 +319,10 @@ final public class DashboardStore {
             let current = host.snapshot?.accounts ?? []
             return old.map(\.id) != current.map(\.id) || old.map(\.identity) != current.map(\.identity)
         }
-        if accountBindingsChanged || (lastSavedAt.map { Date().timeIntervalSince($0) >= 60 } ?? true) {
+        if accountBindingsChanged || (lastSavedAt.map { currentNow.timeIntervalSince($0) >= 60 } ?? true) {
             do {
                 try preferences.setData(JSONEncoder().encode(hosts), Self.key)
-                lastSavedAt = Date()
+                lastSavedAt = currentNow
                 cacheError = nil
             } catch { cacheError = "Dashboard data could not be saved for offline viewing." }
         }

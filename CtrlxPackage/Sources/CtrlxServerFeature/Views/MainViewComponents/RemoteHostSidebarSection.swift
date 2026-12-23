@@ -36,7 +36,7 @@ struct RemoteHostSidebarSection: View {
 
     /// Remote sessions grouped by tmux session (mirrors local session grouping)
     private var tmuxSessions: [RemoteRoom] {
-        roomStore.rooms(for: host.id)
+        roomStore.roomsForSidebar(for: host.id)
     }
 
     private var hasContent: Bool {
