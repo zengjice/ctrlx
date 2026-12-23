@@ -54,6 +54,7 @@
                 let connection = connectionManager.connection(for: host.id)
                 let isOnline = connection?.isHostConnected == true
                 let hostName = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
+                let remoteRoomOrder = RemoteRoomOrder.rankByName(settings.remoteSessionOrder(for: host.id))
                 for room in roomStore.rooms(for: host.id) {
                     let panes = room.windows.flatMap(\.panes)
                     let workflows = panes.activeWorkflowStatuses
@@ -68,6 +69,7 @@
                         key: CrossHostRoomKey(host: .remote(hostID: host.id), sessionName: room.sessionName),
                         hostDisplayName: hostName,
                         hostOrderIndex: index,
+                        roomOrderIndex: remoteRoomOrder[room.sessionName],
                         isHostOnline: isOnline,
                         isOrbie: room.isOrbie,
                         isPinned: room.isPinned,
@@ -175,8 +177,8 @@
                     }
                 }
             }
-            .task(id: (settings.roomGroupingMode == .activityFirst && (!layout.recentRooms.isEmpty || !layout.activeRooms.isEmpty)) || isSearching) {
-                guard (settings.roomGroupingMode == .activityFirst && (!layout.recentRooms.isEmpty || !layout.activeRooms.isEmpty)) || isSearching else { return }
+            .task(id: (settings.roomGroupingMode == .activityFirst && layout.hasTopRooms) || isSearching) {
+                guard (settings.roomGroupingMode == .activityFirst && layout.hasTopRooms) || isSearching else { return }
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(60))
                     guard !Task.isCancelled else { break }
@@ -440,6 +442,22 @@
                     }
 
                     if isActivityFirst {
+                        if !layout.pinnedRooms.isEmpty {
+                            Section("Pinned · \(layout.pinnedRooms.count)") {
+                                ForEach(layout.pinnedRooms) { entry in
+                                    crossHostRoomRow(
+                                        entry.payload.room,
+                                        on: entry.payload.host,
+                                        hostBadge: isMultiHost ? entry.hostDisplayName : nil,
+                                        activityTimeLabel: RoomActivityRelativeTime.label(
+                                            for: entry.effectiveRecencyTimestamp,
+                                            relativeTo: clockNow
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
                         if !layout.activeRooms.isEmpty {
                             Section("Active · \(layout.activeRooms.count)") {
                                 ForEach(layout.activeRooms) { entry in
@@ -488,7 +506,7 @@
                                 .buttonStyle(.plain)
                                 .accessibilityIdentifier("recent-rooms-toggle")
                             }
-                        } else if isMultiHost, layout.activeRooms.isEmpty, !connectedHosts.isEmpty {
+                        } else if isMultiHost, !layout.hasTopRooms, !connectedHosts.isEmpty {
                             Section {
                                 Label("All rooms are quiet", symbol: .moonFill)
                                     .font(.subheadline)

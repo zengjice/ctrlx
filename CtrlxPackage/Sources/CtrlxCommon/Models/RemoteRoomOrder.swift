@@ -15,17 +15,22 @@ public enum RemoteRoomOrder {
         return result
     }
 
+    /// Returns a 0-based lookup map for manually ordered session names.
+    public static func rankByName(_ preferredSessionNames: [String]) -> [String: Int] {
+        var ranks: [String: Int] = [:]
+        for name in preferredSessionNames where !name.isEmpty && ranks[name] == nil {
+            ranks[name] = ranks.count
+        }
+        return ranks
+    }
+
     public static func applying<Element>(
         _ preferredSessionNames: [String],
         to elements: [Element],
         sessionName: (Element) -> String
     ) -> [Element] {
-        guard !preferredSessionNames.isEmpty else { return elements }
-
-        var rankByName: [String: Int] = [:]
-        for name in preferredSessionNames where rankByName[name] == nil {
-            rankByName[name] = rankByName.count
-        }
+        let rankByName = rankByName(preferredSessionNames)
+        guard !rankByName.isEmpty else { return elements }
 
         return elements.enumerated().sorted { lhs, rhs in
             let lhsRank = rankByName[sessionName(lhs.element)]

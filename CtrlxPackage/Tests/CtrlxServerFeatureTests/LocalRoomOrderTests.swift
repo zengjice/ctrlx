@@ -19,18 +19,23 @@
                      paneIndex: 0, command: "zsh", currentPath: "/tmp", width: 80, height: 24, isActive: true)
         }
 
-        private func manager(settings: AppSettings) -> MirrorWindowManager {
+        private func makeEnvironment(settings: AppSettings) -> (tmux: TmuxService, manager: MirrorWindowManager) {
             withDependencies {
                 $0[ProcessRunner.self] = .previewValue
                 $0[PreferencesService.self] = .inMemory()
             } operation: {
                 let tmux = TmuxService()
-                return MirrorWindowManager(
+                let manager = MirrorWindowManager(
                     settings: settings, tmuxService: tmux,
                     paneStreamManager: PaneStreamManager(tmuxService: tmux, controlClientManager: TmuxControlClientManager()),
                     editorSessionManager: EditorSessionManager()
                 )
+                return (tmux: tmux, manager: manager)
             }
+        }
+
+        private func manager(settings: AppSettings) -> MirrorWindowManager {
+            makeEnvironment(settings: settings).manager
         }
 
         @Test("Manual local order persists independently of remote hosts")
@@ -172,6 +177,199 @@
                 settings.setLocalSessionOrder(["b", "a", "b", ""])
             }
             #expect(writes.value == baseline)
+        }
+
+        @Test("Pane refresh preserves manual order for resource-only rooms and prunes removed resources")
+        func preservesResourceOnlyRoomRankAcrossPaneRefreshes() {
+            let preferences = PreferencesService.inMemory()
+            let settings = settings(preferences)
+            let env = makeEnvironment(settings: settings)
+            let resourceRoom = ResourceRoom(id: UUID(), name: "Z-files", directory: "/tmp", isPinned: true)
+            env.tmux.resourceRooms = [resourceRoom]
+
+            let zPane = pane("%1", session: "Z-files")
+            let aPane = pane("%2", session: "A-shell")
+            let bPane = pane("%3", session: "B-shell")
+
+            func pinnedAndCyclingOrder(panes: [PaneInfo]) -> (pinned: [String], cycling: [SidebarRoomSelection]) {
+                let rooms = LocalRoom.groupWindows(
+                    LocalTmuxWindow.groupPanes(panes),
+                    resources: env.tmux.resourceRooms
+                )
+                let ranks = RemoteRoomOrder.rankByName(settings.localSessionOrder)
+                let inputs = rooms.map { room in
+                    CrossHostRoomInput(
+                        key: CrossHostRoomKey(host: .local, sessionName: room.sessionName),
+                        hostDisplayName: "This Mac",
+                        hostOrderIndex: 0,
+                        roomOrderIndex: ranks[room.sessionName],
+                        isHostOnline: true,
+                        isOrbie: false,
+                        isPinned: true,
+                        displayedState: .idle,
+                        hasPendingQuestions: false,
+                        hasProgress: false,
+                        hasActiveWorkflow: false,
+                        hasWorkflowAttention: false,
+                        lastAgentActivityAt: nil,
+                        lastUserInteractionAt: nil,
+                        localLastVisitedAt: nil,
+                        searchableTexts: [room.sessionName],
+                        payload: SidebarRoomSelection.local(sessionName: room.sessionName)
+                    )
+                }
+                let layout = CrossHostRoomGrouping.layout(inputs)
+                let visible = SidebarRoomCycling.visibleOrder(
+                    groupingMode: .activityFirst,
+                    pinnedRooms: layout.pinnedRooms.map(\.payload),
+                    activeRooms: layout.activeRooms.map(\.payload),
+                    recentRooms: layout.recentRooms.map(\.payload),
+                    isRecentCollapsed: false,
+                    localRooms: rooms.map(\.sessionName),
+                    isLocalExpanded: false,
+                    remoteHosts: []
+                )
+                return (layout.pinnedRooms.map(\.key.sessionName), visible.map(\.selection))
+            }
+
+            // 1. Both rooms start with terminals; user drags Z-files ahead of A-shell.
+            env.manager.updatePaneStates(from: [zPane, aPane])
+            settings.setLocalSessionOrder(["Z-files", "A-shell"])
+            env.manager.updatePaneStates(from: [zPane, aPane])
+            #expect(settings.localSessionOrder == ["Z-files", "A-shell"])
+
+            // 2. Closing Z-files's last terminal while its file tab survives must retain Z-files's rank.
+            env.manager.updatePaneStates(from: [aPane])
+            #expect(settings.localSessionOrder == ["Z-files", "A-shell"])
+            #expect(self.settings(preferences).localSessionOrder == ["Z-files", "A-shell"])
+            let afterClosingTerminal = pinnedAndCyclingOrder(panes: [aPane])
+            #expect(afterClosingTerminal.pinned == ["Z-files", "A-shell"])
+            #expect(afterClosingTerminal.cycling == [.local(sessionName: "Z-files"), .local(sessionName: "A-shell")])
+
+            // 3. Re-dragging resource-only room first and repeating periodic refreshes keeps order stable,
+            //    even when a third terminal room joins.
+            settings.setLocalSessionOrder(["Z-files", "A-shell"])
+            for _ in 0..<5 {
+                env.manager.updatePaneStates(from: [aPane])
+            }
+            #expect(settings.localSessionOrder == ["Z-files", "A-shell"])
+
+            env.manager.updatePaneStates(from: [aPane, bPane])
+            #expect(settings.localSessionOrder == ["Z-files", "A-shell", "B-shell"])
+            let withThirdRoom = pinnedAndCyclingOrder(panes: [aPane, bPane])
+            #expect(withThirdRoom.pinned == ["Z-files", "A-shell", "B-shell"])
+            #expect(withThirdRoom.cycling == [
+                .local(sessionName: "Z-files"),
+                .local(sessionName: "A-shell"),
+                .local(sessionName: "B-shell"),
+            ])
+
+            // 4. Removing Z-files's last resource tab prunes its stale rank on the next refresh.
+            env.tmux.resourceRooms = []
+            env.manager.updatePaneStates(from: [aPane, bPane])
+            #expect(settings.localSessionOrder == ["A-shell", "B-shell"])
+            #expect(self.settings(preferences).localSessionOrder == ["A-shell", "B-shell"])
+        }
+
+        @Test("Deleting resource-only rooms with zero terminals prunes ranks and restores automatic ordering")
+        func deletingResourceOnlyRoomsWithZeroTerminalsPrunesRankAndRestoresAutomaticOrder() {
+            let preferences = PreferencesService.inMemory()
+            let settings = settings(preferences)
+            let env = makeEnvironment(settings: settings)
+
+            let zOriginal = ResourceRoom(id: UUID(), name: "Z-files", directory: "/tmp", isPinned: true)
+            let aOriginal = ResourceRoom(id: UUID(), name: "A-files", directory: "/tmp", isPinned: true)
+            env.tmux.resourceRooms = [zOriginal, aOriginal]
+
+            let zPane = pane("%1", session: "Z-files")
+            let aPane = pane("%2", session: "A-files")
+
+            func pinnedOrder() -> [String] {
+                let rooms = LocalRoom.groupWindows([], resources: env.tmux.resourceRooms)
+                let ranks = RemoteRoomOrder.rankByName(settings.localSessionOrder)
+                let inputs = rooms.map { room in
+                    CrossHostRoomInput(
+                        key: CrossHostRoomKey(host: .local, sessionName: room.sessionName),
+                        hostDisplayName: "This Mac",
+                        hostOrderIndex: 0,
+                        roomOrderIndex: ranks[room.sessionName],
+                        isHostOnline: true,
+                        isOrbie: false,
+                        isPinned: true,
+                        displayedState: .idle,
+                        hasPendingQuestions: false,
+                        hasProgress: false,
+                        hasActiveWorkflow: false,
+                        hasWorkflowAttention: false,
+                        lastAgentActivityAt: nil,
+                        lastUserInteractionAt: nil,
+                        localLastVisitedAt: nil,
+                        searchableTexts: [room.sessionName],
+                        payload: room.sessionName
+                    )
+                }
+                return CrossHostRoomGrouping.layout(inputs).pinnedRooms.map(\.key.sessionName)
+            }
+
+            // 1. Pin both rooms and move Z-files ahead of A-files, then close both terminals.
+            env.manager.updatePaneStates(from: [zPane, aPane])
+            settings.setLocalSessionOrder(["Z-files", "A-files"])
+            env.manager.updatePaneStates(from: [aPane])
+            env.manager.updatePaneStates(from: [])
+            #expect(settings.localSessionOrder == ["Z-files", "A-files"])
+            #expect(pinnedOrder() == ["Z-files", "A-files"])
+
+            // 2. Delete Z-files while zero terminals exist; repeated empty refreshes must prune Z-files.
+            env.tmux.resourceRooms = [aOriginal]
+            env.manager.updatePaneStates(from: [])
+            env.manager.updatePaneStates(from: [])
+            #expect(settings.localSessionOrder == ["A-files"])
+            #expect(self.settings(preferences).localSessionOrder == ["A-files"])
+            #expect(pinnedOrder() == ["A-files"])
+
+            // 3. Reusing the name Z-files with a new UUID must NOT inherit its deleted first-place rank.
+            let zRecreated = ResourceRoom(id: UUID(), name: "Z-files", directory: "/tmp", isPinned: true)
+            env.tmux.resourceRooms = [aOriginal, zRecreated]
+            #expect(pinnedOrder() == ["A-files", "Z-files"])
+            env.manager.updatePaneStates(from: [])
+            #expect(settings.localSessionOrder == ["A-files", "Z-files"])
+            #expect(pinnedOrder() == ["A-files", "Z-files"])
+
+            // 4. Deleting all remaining resource-only rooms empties localSessionOrder so future rooms stay automatic.
+            env.tmux.resourceRooms = []
+            env.manager.updatePaneStates(from: [])
+            #expect(settings.localSessionOrder.isEmpty)
+            #expect(self.settings(preferences).localSessionOrder.isEmpty)
+
+            let cFresh = ResourceRoom(id: UUID(), name: "C-fresh", directory: "/tmp", isPinned: true)
+            let bFresh = ResourceRoom(id: UUID(), name: "B-fresh", directory: "/tmp", isPinned: true)
+            env.tmux.resourceRooms = [cFresh]
+            env.manager.updatePaneStates(from: [])
+            env.tmux.resourceRooms = [cFresh, bFresh]
+            env.manager.updatePaneStates(from: [])
+            #expect(settings.localSessionOrder.isEmpty)
+            #expect(pinnedOrder() == ["B-fresh", "C-fresh"])
+        }
+
+        @Test("Observed restored resource room is pruned immediately if closed after startup before pane polling")
+        func closingSoleRestoredResourceRoomPrunesRankImmediately() {
+            let preferences = PreferencesService.inMemory()
+            let settings = settings(preferences)
+            let env = makeEnvironment(settings: settings)
+
+            // Cold launch restores persisted order before tmux or resource rooms finish restoring.
+            settings.setLocalSessionOrder(["Z-files"])
+            env.manager.updatePaneStates(from: [])
+            #expect(settings.localSessionOrder == ["Z-files"])
+
+            // Recovery observes restored resource room without pruning prematurely.
+            env.manager.observeResourceRoomNames(["Z-files"])
+            #expect(settings.localSessionOrder == ["Z-files"])
+
+            // Once recovery completes and the user closes that sole resource room, immediate reconcile clears it.
+            env.manager.reconcileLocalResourceRoomOrder(resourceSessionNames: [])
+            #expect(settings.localSessionOrder.isEmpty)
+            #expect(self.settings(preferences).localSessionOrder.isEmpty)
         }
 
         @Test("The shared local sorter honors manual rank across modes and state changes", arguments: SidebarSortMode.allCases)

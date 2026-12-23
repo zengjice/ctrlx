@@ -23,12 +23,13 @@ enum SidebarRoomCycling {
     }
 
     /// Computes the deduplicated visible sidebar order:
-    /// - In `.activityFirst`, visible `Active` and non-collapsed `Recent` rows come first.
+    /// - In `.activityFirst`, visible `Pinned`, `Active`, and non-collapsed `Recent` rows come first.
     /// - Expanded host sections (`Local`, then paired remote hosts) follow in display order.
     /// - Collapsed or alert-replaced host sections are skipped so keyboard cycling never
     ///   selects a hidden row.
     static func visibleOrder(
         groupingMode: RoomGroupingMode,
+        pinnedRooms: [SidebarRoomSelection] = [],
         activeRooms: [SidebarRoomSelection],
         recentRooms: [SidebarRoomSelection],
         isRecentCollapsed: Bool,
@@ -45,6 +46,9 @@ enum SidebarRoomCycling {
         }
 
         if groupingMode == .activityFirst {
+            for selection in pinnedRooms {
+                append(selection, scrollID: aggregateScrollID(for: selection))
+            }
             for selection in activeRooms {
                 append(selection, scrollID: aggregateScrollID(for: selection))
             }
@@ -78,6 +82,21 @@ enum SidebarRoomCycling {
         let remoteSessionOrderByHost: [String: [String]]
         let pairedHostIDs: [String]
         let sortMode: SidebarSortMode
+        let pinnedRooms: [SidebarRoomSelection]
+
+        init(
+            localSessionOrder: [String],
+            remoteSessionOrderByHost: [String: [String]],
+            pairedHostIDs: [String],
+            sortMode: SidebarSortMode,
+            pinnedRooms: [SidebarRoomSelection] = []
+        ) {
+            self.localSessionOrder = localSessionOrder
+            self.remoteSessionOrderByHost = remoteSessionOrderByHost
+            self.pairedHostIDs = pairedHostIDs
+            self.sortMode = sortMode
+            self.pinnedRooms = pinnedRooms
+        }
 
         static let `default` = OrderContext(
             localSessionOrder: [],

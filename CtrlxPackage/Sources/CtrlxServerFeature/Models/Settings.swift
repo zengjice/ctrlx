@@ -1162,11 +1162,18 @@ final public class AppSettings {
         localSessionOrder = normalized
     }
 
-    func reconcileLocalRoomOrder(previousPaneStates: [String: PaneState], panes: [PaneInfo]) {
+    func reconcileLocalRoomOrder(
+        previousPaneStates: [String: PaneState],
+        panes: [PaneInfo],
+        previousResourceSessionNames: Set<String> = [],
+        resourceSessionNames: Set<String> = []
+    ) {
         let oldPaneIDs = Dictionary(grouping: previousPaneStates.values.filter { !$0.sessionName.isEmpty }, by: \.sessionName)
             .mapValues { Set($0.map(\.paneId)) }
-        // An empty, uninitialized pane cache must not erase the saved rank on launch.
-        guard !panes.isEmpty || !oldPaneIDs.isEmpty else { return }
+        // An empty, uninitialized room snapshot must not erase the saved rank on launch.
+        guard !panes.isEmpty || !oldPaneIDs.isEmpty || !resourceSessionNames.isEmpty || !previousResourceSessionNames.isEmpty else {
+            return
+        }
         let newPaneIDs = Dictionary(grouping: panes, by: \.sessionName)
             .mapValues { Set($0.map(\.paneId)) }
         let renames = RoomRenameMapping.detectNames(from: oldPaneIDs, to: newPaneIDs)
@@ -1178,7 +1185,12 @@ final public class AppSettings {
         for rename in renames {
             order = RemoteRoomOrder.replacing(rename.oldName, with: rename.newName, in: order)
         }
-        setLocalSessionOrder(RemoteRoomOrder.applying(order, to: Set(newPaneIDs.keys).union(pendingRecoverySessionNames).sorted(), sessionName: { $0 }))
+        let renamedOldNames = Set(renames.map(\.oldName))
+        let liveSessionNames = Set(newPaneIDs.keys)
+            .union(resourceSessionNames.subtracting(renamedOldNames))
+            .union(pendingRecoverySessionNames)
+            .sorted()
+        setLocalSessionOrder(RemoteRoomOrder.applying(order, to: liveSessionNames, sessionName: { $0 }))
     }
 
     @ObservationIgnored var pendingRecoverySessionNames: Set<String> = []

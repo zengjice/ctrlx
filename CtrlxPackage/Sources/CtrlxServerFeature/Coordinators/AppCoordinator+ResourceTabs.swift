@@ -255,6 +255,14 @@ extension AppCoordinator {
         }
         resourceRooms.retainResources(in: Set(ids), roomsWithNotes: roomsWithNotes)
         tmuxService.resourceRooms = resourceRooms.sessions.filter { (try? resourceRooms.resolve($0.id)) != nil }
+        // Retain names of sessions still in `resourceRooms.sessions` (including in-flight closes)
+        // so a failed close never drops a manual rank while confirmed removals prune immediately.
+        let retainedResourceNames = Set(resourceRooms.sessions.map(\.name))
+        if workspaceRecoveryReady, tmuxService.hasAuthoritativePaneSnapshot {
+            windowManager.reconcileLocalResourceRoomOrder(resourceSessionNames: retainedResourceNames)
+        } else if !retainedResourceNames.isEmpty {
+            windowManager.observeResourceRoomNames(retainedResourceNames)
+        }
         let panes = tmuxService.layoutPanes
         if agentNotes.hasReadableCatalog, workspaceRecoveryReady, tmuxService.hasAuthoritativePaneSnapshot, panes.allSatisfy({ $0.workspaceIdentity != nil }) {
             var retainedRooms = Set(tmuxService.resourceRooms.map(\.id))

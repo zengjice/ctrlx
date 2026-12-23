@@ -167,9 +167,9 @@ flowchart LR
 
 | 层级 | 枚举值 | 判定条件（满足其一） | 所属展示区 |
 | --- | --- | --- | --- |
-| 1 | `.needsAttention` | `displayedState == .waiting`（提问/审批/完成未读/手动 Waiting）或 `hasPendingQuestions` 或 `activeWorkflowStatuses` 含待处理项 | **活跃中（Active）** |
-| 2 | `.working` | `displayedState == .working` 或 `effectiveProgress != nil`（`OSC 9;4` 进度）或存在运行中 Workflow | **活跃中（Active）** |
-| 3 | `.pinned` | `isPinned == true`（且不属于前两层） | **活跃中（Active）** |
+| 1 | `.needsAttention` | `displayedState == .waiting`（提问/审批/完成未读/手动 Waiting）或 `hasPendingQuestions` 或 `activeWorkflowStatuses` 含待处理项 | 未置顶（或待处理 Orbie）→ **活跃中（Active）**；置顶非 Orbie → 固定留在 **已置顶（Pinned）** |
+| 2 | `.working` | `displayedState == .working` 或 `effectiveProgress != nil`（`OSC 9;4` 进度）或存在运行中 Workflow | 未置顶 → **活跃中（Active）**；置顶非 Orbie → 固定留在 **已置顶（Pinned）** |
+| 3 | `.pinned` | `isPinned == true`（非 Orbie，且不属于前两层） | **已置顶（Pinned）** |
 | 4 | `.recent` | 不属于前三层，且 `effectiveRecencyTimestamp` 距当前时间 **≤ 30 分钟**（`1800s`） | **最近活跃（Recent）** |
 | 5 | `.quiet` | 其余休眠/纯终端 Room，或离线 Host 的缓存 Room | 仅在对应 **Host 目录** 中展示 |
 
@@ -177,19 +177,25 @@ flowchart LR
 - `effectiveRecencyTimestamp = max(lastAgentActivityAt, lastUserInteractionAt, localLastVisitedAt)`（取非空最大值）。
 - **Orbie 规则**：当 `room.isOrbie == true` 时：
   - 若 `tier == .needsAttention`：进入 **活跃中（Active）**，确保 Orbie 提问/审批不会被漏掉；
-  - 其他状态：不进入 `Active` / `Recent`，继续通过 Host 头部的 `✨` 入口或展开 Host 后列表底部的 Orbie 项访问。
-- **离线 Host 规则**：远端 Host 未连接时，其缓存 Room 一律归入 `.quiet`（不进入顶部 `Active` / `Recent`），并在 Host 折叠条中标注离线状态。
+  - 其他状态：不进入 `Pinned` / `Active` / `Recent`，继续通过 Host 头部的 `✨` 入口或展开 Host 后列表底部的 Orbie 项访问。
+- **离线 Host 规则**：远端 Host 未连接时，其缓存 Room 一律归入 `.quiet`（不进入顶部 `Pinned` / `Active` / `Recent`），并在 Host 折叠条中标注离线状态。
 
 ### 5.3 组内排序规则
 
+- **已置顶（Pinned）**：
+  1. 位于列表最顶部（仅在存在在线非 Orbie 置顶 Room 时展示），与 `Active` / `Recent` 严格互斥；
+  2. 无论实时状态处于 `needsAttention`、`working` 还是 `idle`，均**固定停留在 `Pinned` 原位不跳走**，实时状态通过行内指示灯/进度条表达；
+  3. 严格按固定空间序排列：**Host 顺序 → 该 Host 内手动顺序（`preferredSessionNames`）→ `sessionName` 字典序**，不随时间戳或点击访问重排。
 - **活跃中（Active）**：
-  1. 层级优先：`.needsAttention` → `.working` → `.pinned`；
-  2. 同层级内：`effectiveRecencyTimestamp` 降序（最新在前；若均为空则按 Host 顺序 → `sessionName` 字典序）；
-  3. 不在跨 Host 活跃区启用跨 Host 手动拖拽，避免与实时紧迫度冲突。
+  1. 仅展示未置顶的 `.needsAttention` / `.working`（及处于 `.needsAttention` 的 Orbie）；
+  2. **不按 `effectiveRecencyTimestamp` 重排，也不因 `waiting ↔ working` 切换互相换位**，与 `Pinned` 同样采用固定空间序（**Host 顺序 → 该 Host 内手动顺序 → `sessionName` 字典序**），彻底避免多 Agent 并行调工具或点击行时列表跳动；
+  3. 不在跨 Host 聚合区启用跨 Host 手动拖拽。
 - **最近活跃（Recent）**：
   1. 按 `effectiveRecencyTimestamp` 降序；
   2. **最多展示 5 条**（常量 `recentLimit = 5`），保持首屏紧凑；
-  3. 仅展示 `Active` 之外的在线 Room（与 `Active` 严格互斥，避免顶部重复）。
+  3. 仅展示 `Pinned` / `Active` 之外的在线 Room（与顶部区块严格互斥，避免重复）。
+- **`Cmd+K` 快速切换器与跨 Host 搜索（`allEntries`）**：
+  - 继续保留「在线优先 → 层级（`.needsAttention` > `.working` > `.pinned` > `.recent` > `.quiet`）→ `effectiveRecencyTimestamp` 降序 → 固定空间序」排序，方便一键跳转到最新待处理会话。
 - **各 Host 目录内排序**：
   - 复用现有 `RoomSortData.sortedRemoteRooms` / `RoomSortData.sortedLocalRooms`：
     - 保留各 Host 自己的手动拖拽排序（`remoteSessionOrder(for:)` / `localSessionOrder`）；
@@ -235,20 +241,22 @@ flowchart LR
 │ (仅存在订阅过期 / 版本不匹配 / 限流 Host 时显示) │
 │ ⚠ Dev-Box needs updating                    │
 ├─────────────────────────────────────────────┤
-│ ACTIVE · 3                                  │
+│ PINNED · 1                                  │
+│ ┃ 📌 api-server            MacBook Pro      │
+│ ┃    Idle · 3m ago                          │
+├─────────────────────────────────────────────┤
+│ ACTIVE · 2                                  │
 │ ┃ 🟠 ctrlx-ios             MacBook Pro      │
 │ ┃    Questions · 1m ago                     │
 │ ┃ ◐  vaka-eval             Mac Studio       │
 │ ┃    Working · 60%   ━━━━━━━━━░░░░░         │
-│ ┃ 📌 api-server            MacBook Pro      │
-│ ┃    Idle · 3m ago                          │
 ├─────────────────────────────────────────────┤
 │ RECENT · 2                              ⌄   │
 │ ┃ ✨ docs-refactor         Mac Studio · 5m  │
 │ ┃ ⌘  deploy-shell          Linux-Dev  · 12m │
 ├─────────────────────────────────────────────┤
 │ HOSTS                                       │
-│ ▸ ● MacBook Pro       2 active · 11  ✨  +  │
+│ ▸ ● MacBook Pro       1 attention · 11 ✨ + │
 │ ▸ ● Mac Studio        1 active · 8   ✨  +  │
 │ ▸ ○ Linux-Dev         Offline        ✨  +  │
 ├─────────────────────────────────────────────┤
@@ -260,13 +268,14 @@ flowchart LR
 
 1. **Host 异常提示区（条件展示）**：
    - 仅当存在 `hostSubscriptionInactive` / `versionMismatch` / `relayAccessRestriction` 的 Host 时置顶展示紧凑行（点击重试/查看详情行为沿用现有 `HostVersionMismatchRow`）。
-2. **`ACTIVE` 区块**：
-   - 展示跨所有在线 Host 的 `.needsAttention` → `.working` → `.pinned`。
+2. **`PINNED` 与 `ACTIVE` 区块**：
+   - **`PINNED`（顶部独立固定区，有置顶项才显示）**：展示跨所有在线 Host 的非 Orbie 置顶 Room，按固定空间序（Host 顺序 → 手动顺序 → 房间名）排列，状态变化或点击访问均不跳位；
+   - **`ACTIVE`（紧接 `PINNED` 下方）**：展示跨所有在线 Host 未置顶的 `.needsAttention` / `.working`（含待处理 Orbie），同样按固定空间序排列，不再因 `waiting ↔ working` 或 hook/点击时间戳频繁换位；
    - **行视觉**：复用 `RoomRowView` / `TerminalRowView`，新增可选参数 `hostBadge: String?`、`isPinned: Bool` 与 `activityTimestamp: Date?`：
      - 标题行右侧（紧贴或次级胶囊）显示紧凑 Host 名称（重名时自动带上 `@username`）；
      - 置顶项在标题旁显示轻量 `Symbols.pinFill.image`（`.caption2`，`.secondary` 或强调色）；
      - 保留现有左竖颜色条、Emoji、进度条、`WorkflowPaneStatusLabel`、`SessionTelemetrySummary`。
-   - 当 `activeRooms` 为空且 `recentRooms` 也为空时，隐藏 `ACTIVE` 空框，在 `HOSTS` 上方或首屏展示轻量单行提示 `"All rooms are quiet"`（避免空白大块占位）。
+   - 当 `pinnedRooms`、`activeRooms`、`recentRooms` 均为空时，隐藏空区块并在 `HOSTS` 上方展示轻量单行提示 `"All rooms are quiet"`（避免空白大块占位）。
 3. **`RECENT` 区块（独立可折叠）**：
    - 仅当 `!recentRooms.isEmpty` 时渲染；
    - 区块头可点击折叠/展开（默认**展开**，折叠偏好持久化到 `IOSSettings.isRecentRoomsSectionCollapsed`）；
@@ -285,9 +294,9 @@ flowchart LR
 5. **行手势与操作（[RoomSwipeActionsModifier](../CtrlxPackage/Sources/CtrlxFeature/Views/RoomSwipeActionsModifier.swift)）**：
    - **右滑（`.trailing`, `allowsFullSwipe: true`）**：`Pin` / `Unpin`（黄色/橙色 tint，图标 `pin` / `pinSlash`）；若该 Host 不支持 `supportsSessionPinning` 或已离线，则隐藏该右滑动作；
    - **左滑（`.leading`, `allowsFullSwipe: false`）**：保留现有 `Rename` / `More` / `Close`；同时在 `More` sheet 中加入 `Pin Room` / `Unpin Room` 项（同样受能力位门控），方便习惯点菜单的用户。
-   - 以上手势在 `ACTIVE`、`RECENT`、展开的 `HOSTS` 及搜索结果中保持行为一致。
+   - 以上手势在 `PINNED`、`ACTIVE`、`RECENT`、展开的 `HOSTS` 及搜索结果中保持行为一致。
 6. **单 Host 降级简化（`pairedHosts.count <= 1`）**：
-   - 不强制把唯一一台 Host 折叠进 `HOSTS` 折叠行：上方正常展示 `ACTIVE` / `RECENT`（有内容时），下方直接展开该唯一 Host 的区块（保留其 Host Header、`✨`、`+`、Worktree 与 Usage），避免单机用户多点一次展开。
+   - 不强制把唯一一台 Host 折叠进 `HOSTS` 折叠行：上方正常展示 `PINNED` / `ACTIVE` / `RECENT`（有内容时），下方直接展开该唯一 Host 的区块（保留其 Host Header、`✨`、`+`、Worktree 与 Usage），避免单机用户多点一次展开。
 7. **`Grouped by Host` 经典模式**：
    - 用户通过 `⋯` 菜单切回后，按 Host 分区直接展开展示，但仍保留本次新增的：Host 可折叠、跨 Host 搜索、顶栏 `+`、跨端 Pin 与 `lastUserInteractionAt` 排序。
 
@@ -302,12 +311,12 @@ flowchart LR
 1. **视图模式控制**（`AppSettings.sidebarGroupingMode`: `.activityFirst` / `.byHost`）：
    - 多 Host（`settings.hasRemoteHosts == true`）时默认 `.activityFirst`；仅本机无远端 Host 时默认保持 `.byHost`（用户亦可在侧边栏设置或顶部轻量图标菜单手动切换）。
    - 不在侧边栏塞入占高度的横向 Host 胶囊栏；在侧边栏顶部放一个极轻量的过滤/模式入口（或整合在 Sidebar 标题工具栏中），支持切换「活跃优先 / 按 Host 分组」与「展开/折叠全部 Host」。
-2. **跨 Host `Active` 与可折叠 `Recent` 区块**（`.activityFirst` 模式下出现于侧边栏顶部）：
+2. **跨 Host `Pinned`、`Active` 与可折叠 `Recent` 区块**（`.activityFirst` 模式下出现于侧边栏顶部）：
    - 汇总 `This Mac` 与所有在线 Remote Hosts，复用 `CrossHostRoomGrouping`（规则与 iOS 完全一致）；
    - 每行复用 `RoomSidebarRow` / `RemoteRoomSidebarRow`，增加轻量 Host 来源徽章（`This Mac` 或远端 Host 名）与置顶图标 `pin.fill`；
    - 点击直接选中对应本地或远端 Room（复用 `sidebarRoomSelection` 的 `.local(sessionName:)` / `.remote(hostID:sessionName:)`）；
    - 右键菜单同步支持 `Pin Room` / `Unpin Room`、`Open in New Window`、重命名/颜色/Emoji/状态设置。
-   - **选中态与双处出现处理**：SwiftUI `List(selection:)` 要求每个 tag 唯一，跨 Host 聚合区块的行 tag 与下方 Host 目录中的行不能冲突；方案：在 `Active` / `Recent` 中使用独立 `Button` 触发 `sidebarRoomSelection` 并按当前选中态渲染 `SidebarSelectionBackground`（与现有 `RoomReorderableRows` 样式一致），或仅将 Host 目录行绑定为 `List` selection，确保双击重命名、键盘导航与右键菜单无冲突。
+   - **选中态与双处出现处理**：SwiftUI `List(selection:)` 要求每个 tag 唯一，跨 Host 聚合区块的行 tag 与下方 Host 目录中的行不能冲突；方案：在 `Pinned` / `Active` / `Recent` 中使用独立 `Button` 触发 `sidebarRoomSelection` 并按当前选中态渲染 `SidebarSelectionBackground`（与现有 `RoomReorderableRows` 样式一致），或仅将 Host 目录行绑定为 `List` selection，确保双击重命名、键盘导航与右键菜单无冲突。
 3. **可折叠的 Host 分组（`This Mac` + 各 Remote Host）**：
    - [SectionHeader](../CtrlxPackage/Sources/CtrlxServerFeature/Views/MainViewComponents/SectionHeader.swift) 增加可选折叠能力（`isExpanded: Binding<Bool>?` + `collapsedSummary: String?` + `hasAttention: Bool`）；
    - 折叠状态持久化在 `AppSettings.collapsedSidebarHostIDs`（含 `"local"` 与各远端 `pairId`）；多 Host 首次进入 `.activityFirst` 时，远端不活跃 Host 可默认折叠（或用户点一次折叠后持久记住）；
@@ -330,15 +339,15 @@ flowchart LR
 
 | 场景 | 预期行为 |
 | --- | --- |
-| 多 Host 同名 Room（如两台 Mac 都有 `ctrlx`） | 跨 Host `Active` / `Recent` / 搜索结果均以 `(hostKey, sessionName)` 为 ID，行内清晰标出各自 Host 名（重名 Host 附 `@username`），点击路由、Pin、Rename 均严格作用于目标 Host |
+| 多 Host 同名 Room（如两台 Mac 都有 `ctrlx`） | 跨 Host `Pinned` / `Active` / `Recent` / 搜索结果均以 `(hostKey, sessionName)` 为 ID，行内清晰标出各自 Host 名（重名 Host 附 `@username`），点击路由、Pin、Rename 均严格作用于目标 Host |
 | 查看 `doneWorking` Room 后返回 | `markHandled()` 使其转为 `idle`，但因 `localLastVisitedAt` 与 `lastAgentActivityAt` 均在 30 分钟内，该 Room 平滑落入 `RECENT` 首条，不会突然消失 |
-| 某台 Host 突然断网/离线 | 其 Room 立即退出顶部 `ACTIVE` / `RECENT`，在 `HOSTS` 列表显示红色/黄色状态点与 `Offline`；重连并收到新快照后自动恢复 |
+| 某台 Host 突然断网/离线 | 其 Room 立即退出顶部 `PINNED` / `ACTIVE` / `RECENT`，在 `HOSTS` 列表显示红色/黄色状态点与 `Offline`；重连并收到新快照后自动恢复 |
 | 后台纯终端或空闲 TUI 持续输出（如 `agy` 重绘、`tail -f`） | 不采集 tmux 原始 `window_activity` / `session_activity`，后台输出既不会挤进 `ACTIVE` 也不会污染 `RECENT`，且零 Relay 广播 |
 | Room 重命名 | `@ctrlx-pinned` 附着在 tmux session 上自动跟随；`RoomInteractionStore` 按持久 `sessionID` 存储自动跟随；`RoomVisitHistory` 在重命名成功后迁移 `(hostKey, oldName) → (hostKey, newName)` |
-| 仅有独立资源标签、无 tmux pane 的 Room | Pin 与交互时间持久化在 `ResourceRoom.isPinned` / `ResourceRoom.lastUserInteractionAt`（`HostResourceRoomStore` + `RoomInteractionStore`）；参与 `ACTIVE`（置顶）与 `RECENT` 跨端展示 |
+| 仅有独立资源标签、无 tmux pane 的 Room | Pin 与交互时间持久化在 `ResourceRoom.isPinned` / `ResourceRoom.lastUserInteractionAt`（`HostResourceRoomStore` + `RoomInteractionStore`）；参与 `PINNED`（置顶）与 `RECENT` 跨端展示 |
 | 连接旧版本 Host | `supportsSessionPinning` 缺失 → 隐藏/禁用远端 Pin，永不发送未知命令；`lastUserInteractionAt` 缺失 → 回退到 `lastAgentActivityAt` + `localLastVisitedAt`，并自动忽略老版本可能发送的噪声 `sessionActivityAt` |
 | 单 Host 用户 | iOS 不额外折叠唯一 Host；macOS 默认保持展开，不引入多余操作层级 |
-| `RECENT` 30 分钟过期刷新 | 仅在 Rooms 视图可见且 `recentRooms` 非空时启用 60 秒低频刷新，后台零唤醒 |
+| 顶部相对时间与 `RECENT` 过期刷新 | 仅在 Rooms 视图可见且存在 `Pinned` / `Active` / `Recent` 项（或 iOS 搜索激活）时启用 60 秒低频刷新，后台零唤醒 |
 
 ---
 

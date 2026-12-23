@@ -1408,6 +1408,7 @@ public struct MainView: View {
         now: Date? = nil
     ) -> CrossHostRoomsLayout<MacSidebarRoomPayload> {
         let paneStates = localPaneStates ?? windowManager.sidebarPaneStates(includeTelemetry: settings.sidebarFields.contains(.tokenUsage))
+        let localRoomOrder = RemoteRoomOrder.rankByName(settings.localSessionOrder)
         var inputs: [CrossHostRoomInput<MacSidebarRoomPayload>] = []
         for session in localSessions {
             let states = session.windows.flatMap(\.panes).compactMap { paneStates[$0.paneId] }
@@ -1430,6 +1431,7 @@ public struct MainView: View {
                 key: CrossHostRoomKey(host: .local, sessionName: session.sessionName),
                 hostDisplayName: "This Mac",
                 hostOrderIndex: 0,
+                roomOrderIndex: localRoomOrder[session.sessionName],
                 isHostOnline: true,
                 isOrbie: session.isOrbie,
                 isPinned: session.isPinned(paneStates: paneStates),
@@ -1451,6 +1453,7 @@ public struct MainView: View {
                 let connection = coordinator.viewerConnectionManager?.connection(for: host.id)
                 let isOnline = connection?.isHostConnected == true
                 let hostName = host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
+                let remoteRoomOrder = RemoteRoomOrder.rankByName(settings.remoteSessionOrder(for: host.id))
                 for room in roomStore.roomsForSidebar(for: host.id) {
                     let panes = room.windows.flatMap(\.panes)
                     let workflows = panes.activeWorkflowStatuses
@@ -1465,6 +1468,7 @@ public struct MainView: View {
                         key: CrossHostRoomKey(host: .remote(hostID: host.id), sessionName: room.sessionName),
                         hostDisplayName: hostName,
                         hostOrderIndex: index + 1,
+                        roomOrderIndex: remoteRoomOrder[room.sessionName],
                         isHostOnline: isOnline,
                         isOrbie: room.isOrbie,
                         isPinned: room.isPinned,
@@ -1490,7 +1494,7 @@ public struct MainView: View {
         let sortedSessions = sortedLocalRooms(paneStates: localPaneStates)
         let layout = crossHostRoomsLayout(localSessions: sortedSessions, localPaneStates: localPaneStates)
         let isActivityFirst = settings.effectiveSidebarGroupingMode == .activityFirst
-        let needsPeriodicClock = isActivityFirst && (!layout.recentRooms.isEmpty || !layout.activeRooms.isEmpty)
+        let needsPeriodicClock = isActivityFirst && layout.hasTopRooms
 
         return ScrollViewReader { proxy in
             List(selection: sidebarRoomSelection) {
@@ -1588,6 +1592,24 @@ public struct MainView: View {
         layout: CrossHostRoomsLayout<MacSidebarRoomPayload>,
         localPaneStates: [String: PaneState]
     ) -> some View {
+        if !layout.pinnedRooms.isEmpty {
+            Section {
+                ForEach(layout.pinnedRooms) { entry in
+                    crossHostSidebarRow(entry, localPaneStates: localPaneStates)
+                }
+            } header: {
+                HStack(spacing: 6) {
+                    Symbols.pinFill.image
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("Pinned · \(layout.pinnedRooms.count)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            }
+        }
+
         if !layout.activeRooms.isEmpty {
             Section {
                 ForEach(layout.activeRooms) { entry in
@@ -4168,6 +4190,7 @@ public struct MainView: View {
     }
 
     private func toggleLocalRoomPinned(_ session: LocalRoom, pinned: Bool) {
+        sidebarCycleSession = nil
         let identity = session.windows.first?.panes.first?.workspaceIdentity
         let resourceSessionID = identity == nil ? session.resourceRoom?.id : nil
         Task {
@@ -4250,6 +4273,7 @@ public struct MainView: View {
 
     private func sendRemoteRoomPinned(_ pinned: Bool, for sessionName: String, on host: PairedHost) {
         guard coordinator.remoteRoomStore?.hostsSupportingSessionPinning.contains(host.id) == true else { return }
+        sidebarCycleSession = nil
         let client = coordinator.viewerConnectionManager?.connection(for: host.id)?.relayClient
         let binding = client?.workspaceInputState.sessionBinding(name: sessionName) ?? .unavailable
         let resourceSessionID: UUID? = if case .unavailable = binding {
@@ -5978,9 +6002,10 @@ public struct MainView: View {
     /// Rebuilds the sidebar's visible session order in lockstep with `windowList`
     /// and `RemoteHostSidebarSection` so keyboard cycling only lands on visible
     /// rows (skipping collapsed or alert-replaced host sections).
-    private func orderedVisibleSidebarItems() -> [SidebarRoomCycling.Item] {
+    private func orderedVisibleSidebarItems() -> (items: [SidebarRoomCycling.Item], pinnedRooms: [SidebarRoomSelection]) {
         let localSorted = sortedLocalRooms
         let layout = crossHostRoomsLayout(localSessions: localSorted)
+        let pinnedSelections = layout.pinnedRooms.map { sidebarSelection(for: $0.payload) }
         let activeSelections = layout.activeRooms.map { sidebarSelection(for: $0.payload) }
         let recentSelections = layout.recentRooms.map { sidebarSelection(for: $0.payload) }
 
@@ -6008,8 +6033,9 @@ public struct MainView: View {
             }
         }
 
-        return SidebarRoomCycling.visibleOrder(
+        let items = SidebarRoomCycling.visibleOrder(
             groupingMode: settings.effectiveSidebarGroupingMode,
+            pinnedRooms: pinnedSelections,
             activeRooms: activeSelections,
             recentRooms: recentSelections,
             isRecentCollapsed: settings.isRecentRoomsSectionCollapsed,
@@ -6017,6 +6043,7 @@ public struct MainView: View {
             isLocalExpanded: settings.isSidebarHostExpanded("local"),
             remoteHosts: remoteSlices
         )
+        return (items: items, pinnedRooms: pinnedSelections)
     }
 
     private func sidebarSelection(for payload: MacSidebarRoomPayload) -> SidebarRoomSelection {
@@ -6034,18 +6061,19 @@ public struct MainView: View {
     /// from the leading edge (forward) or trailing edge (backward).
     private func selectAdjacentRoom(direction: Int) {
         guard detachedWorkspace == nil else { return }
-        let items = orderedVisibleSidebarItems()
+        let snapshot = orderedVisibleSidebarItems()
         var cycle = sidebarCycleSession
         let orderContext = SidebarRoomCycling.OrderContext(
             localSessionOrder: settings.localSessionOrder,
             remoteSessionOrderByHost: settings.remoteSessionOrderByHost,
             pairedHostIDs: settings.pairedHosts.map(\.id),
-            sortMode: settings.sidebarSortMode
+            sortMode: settings.sidebarSortMode,
+            pinnedRooms: snapshot.pinnedRooms
         )
         guard
             let next = SidebarRoomCycling.nextInCycle(
                 session: &cycle,
-                liveItems: items,
+                liveItems: snapshot.items,
                 current: sidebarRoomSelection.wrappedValue,
                 direction: direction,
                 groupingMode: settings.effectiveSidebarGroupingMode,

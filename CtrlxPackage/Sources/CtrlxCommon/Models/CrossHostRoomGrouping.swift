@@ -22,10 +22,10 @@ public enum RoomActivityTier: Int, Comparable, Sendable, Equatable {
     public var isActiveSection: Bool {
         switch self {
         case .needsAttention,
-             .working,
-             .pinned:
+             .working:
             true
-        case .recent,
+        case .pinned,
+             .recent,
              .quiet:
             false
         }
@@ -37,6 +37,7 @@ public struct CrossHostRoomInput<Payload> {
     public let key: CrossHostRoomKey
     public let hostDisplayName: String
     public let hostOrderIndex: Int
+    public let roomOrderIndex: Int?
     public let isHostOnline: Bool
     public let isOrbie: Bool
     public let isPinned: Bool
@@ -55,6 +56,7 @@ public struct CrossHostRoomInput<Payload> {
         key: CrossHostRoomKey,
         hostDisplayName: String,
         hostOrderIndex: Int,
+        roomOrderIndex: Int? = nil,
         isHostOnline: Bool,
         isOrbie: Bool,
         isPinned: Bool,
@@ -72,6 +74,7 @@ public struct CrossHostRoomInput<Payload> {
         self.key = key
         self.hostDisplayName = hostDisplayName
         self.hostOrderIndex = hostOrderIndex
+        self.roomOrderIndex = roomOrderIndex
         self.isHostOnline = isHostOnline
         self.isOrbie = isOrbie
         self.isPinned = isPinned
@@ -101,6 +104,7 @@ public struct CrossHostRoomEntry<Payload>: Identifiable {
     public let key: CrossHostRoomKey
     public let hostDisplayName: String
     public let hostOrderIndex: Int
+    public let roomOrderIndex: Int?
     public let isHostOnline: Bool
     public let isOrbie: Bool
     public let isPinned: Bool
@@ -157,10 +161,15 @@ public struct CrossHostHostSummary: Equatable, Sendable {
 /// Cross-Host layout output consumed identically by iOS `RoomListView`,
 /// macOS Sidebar, and macOS `RoomSwitcherView`.
 public struct CrossHostRoomsLayout<Payload> {
+    public let pinnedRooms: [CrossHostRoomEntry<Payload>]
     public let activeRooms: [CrossHostRoomEntry<Payload>]
     public let recentRooms: [CrossHostRoomEntry<Payload>]
     public let allEntries: [CrossHostRoomEntry<Payload>]
     public let hostSummaries: [RoomHostKey: CrossHostHostSummary]
+
+    public var hasTopRooms: Bool {
+        !pinnedRooms.isEmpty || !activeRooms.isEmpty || !recentRooms.isEmpty
+    }
 
     public func summary(for host: RoomHostKey) -> CrossHostHostSummary {
         hostSummaries[host] ?? CrossHostHostSummary(host: host)
@@ -204,6 +213,7 @@ public enum CrossHostRoomGrouping {
                 key: input.key,
                 hostDisplayName: input.hostDisplayName,
                 hostOrderIndex: input.hostOrderIndex,
+                roomOrderIndex: input.roomOrderIndex,
                 isHostOnline: input.isHostOnline,
                 isOrbie: input.isOrbie,
                 isPinned: input.isPinned,
@@ -215,7 +225,15 @@ public enum CrossHostRoomGrouping {
         }
 
         let sortedAll = entries.sorted(by: compareEntries)
-        let active = sortedAll.filter(\.tier.isActiveSection)
+        // Pinned rooms stay fixed in their own top section regardless of live status or recency.
+        let pinned = entries
+            .filter { $0.isHostOnline && !$0.isOrbie && $0.isPinned }
+            .sorted(by: compareStableSpatialOrder)
+        // Active rooms exclude pinned non-Orbie rooms (already shown in Pinned) and use
+        // deterministic spatial order so waiting/working flips and agent hooks never shuffle rows.
+        let active = entries
+            .filter { $0.isHostOnline && $0.tier.isActiveSection && !($0.isPinned && !$0.isOrbie) }
+            .sorted(by: compareStableSpatialOrder)
         let recent = Array(sortedAll.filter { $0.tier == .recent }.prefix(max(0, recentLimit)))
 
         var counts: [RoomHostKey: (attention: Int, working: Int, pinned: Int, total: Int)] = [:]
@@ -252,6 +270,7 @@ public enum CrossHostRoomGrouping {
         }
 
         return CrossHostRoomsLayout(
+            pinnedRooms: pinned,
             activeRooms: active,
             recentRooms: recent,
             allEntries: sortedAll,
@@ -274,6 +293,36 @@ public enum CrossHostRoomGrouping {
         .sorted(by: compareEntries)
     }
 
+    private static func compareStableSpatialOrder<Payload>(
+        _ lhs: CrossHostRoomEntry<Payload>,
+        _ rhs: CrossHostRoomEntry<Payload>
+    ) -> Bool {
+        if lhs.isHostOnline != rhs.isHostOnline {
+            return lhs.isHostOnline
+        }
+        if lhs.hostOrderIndex != rhs.hostOrderIndex {
+            return lhs.hostOrderIndex < rhs.hostOrderIndex
+        }
+        switch (lhs.roomOrderIndex, rhs.roomOrderIndex) {
+        case let (lIndex?, rIndex?) where lIndex != rIndex:
+            return lIndex < rIndex
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        default:
+            break
+        }
+        let nameOrder = lhs.key.sessionName.localizedCaseInsensitiveCompare(rhs.key.sessionName)
+        if nameOrder != .orderedSame {
+            return nameOrder == .orderedAscending
+        }
+        if lhs.key.sessionName != rhs.key.sessionName {
+            return lhs.key.sessionName < rhs.key.sessionName
+        }
+        return lhs.key.storageKey < rhs.key.storageKey
+    }
+
     private static func compareEntries<Payload>(
         _ lhs: CrossHostRoomEntry<Payload>,
         _ rhs: CrossHostRoomEntry<Payload>
@@ -289,10 +338,7 @@ public enum CrossHostRoomGrouping {
         if lTime != rTime {
             return lTime > rTime
         }
-        if lhs.hostOrderIndex != rhs.hostOrderIndex {
-            return lhs.hostOrderIndex < rhs.hostOrderIndex
-        }
-        return lhs.key.sessionName.localizedCaseInsensitiveCompare(rhs.key.sessionName) == .orderedAscending
+        return compareStableSpatialOrder(lhs, rhs)
     }
 }
 

@@ -323,6 +323,7 @@ final public class MirrorWindowManager {
     private let logger = Logger(label: "com.jicezeng.ctrlx.mirrorwindowmanager")
     private let settings: AppSettings
     private let tmuxService: TmuxService
+    @ObservationIgnored private var observedResourceSessionNames: Set<String> = []
 
     /// Pane stream manager for sharing streams
     public var paneStreamManager: PaneStreamManager
@@ -427,7 +428,14 @@ final public class MirrorWindowManager {
     /// are still observable via the warnings below and the producer-side logs.
     @discardableResult
     public func updatePaneStates(from panes: [PaneInfo], observedAt: ContinuousClock.Instant? = nil) -> Bool {
-        settings.reconcileLocalRoomOrder(previousPaneStates: paneStates, panes: panes)
+        let currentResourceNames = Set(tmuxService.resourceRooms.map(\.name))
+        settings.reconcileLocalRoomOrder(
+            previousPaneStates: paneStates,
+            panes: panes,
+            previousResourceSessionNames: observedResourceSessionNames,
+            resourceSessionNames: currentResourceNames
+        )
+        observedResourceSessionNames = currentResourceNames
         if panes.isEmpty && !paneStates.isEmpty {
             logger.warning("updatePaneStates clearing non-empty state from empty panes", metadata: [
                 "existingPaneCount": "\(paneStates.count)",
@@ -2133,6 +2141,20 @@ final public class MirrorWindowManager {
             // plugin activity is reflected.
             clearCLISessionState(forSessionOfPane: paneId)
         }
+    }
+
+    func observeResourceRoomNames(_ names: Set<String>) {
+        observedResourceSessionNames.formUnion(names)
+    }
+
+    func reconcileLocalResourceRoomOrder(resourceSessionNames: Set<String>) {
+        settings.reconcileLocalRoomOrder(
+            previousPaneStates: paneStates,
+            panes: tmuxService.panes,
+            previousResourceSessionNames: observedResourceSessionNames,
+            resourceSessionNames: resourceSessionNames
+        )
+        observedResourceSessionNames = resourceSessionNames
     }
 
     /// Updates the terminal title for a pane.

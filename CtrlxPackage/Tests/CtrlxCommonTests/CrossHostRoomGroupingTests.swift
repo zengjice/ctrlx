@@ -11,6 +11,7 @@ struct CrossHostRoomGroupingTests {
         host: RoomHostKey,
         hostName: String,
         hostOrder: Int = 0,
+        roomOrder: Int? = nil,
         session: String,
         isOnline: Bool = true,
         isOrbie: Bool = false,
@@ -29,6 +30,7 @@ struct CrossHostRoomGroupingTests {
             key: CrossHostRoomKey(host: host, sessionName: session),
             hostDisplayName: hostName,
             hostOrderIndex: hostOrder,
+            roomOrderIndex: roomOrder,
             isHostOnline: isOnline,
             isOrbie: isOrbie,
             isPinned: isPinned,
@@ -97,7 +99,19 @@ struct CrossHostRoomGroupingTests {
 
         let layout = CrossHostRoomGrouping.layout(inputs, now: baseTime)
 
+        #expect(layout.hasTopRooms)
+        // Pinned rooms live in their own fixed top section; offline pinned rooms stay excluded.
+        #expect(layout.pinnedRooms.map(\.key.sessionName) == [
+            "pinned-shell",
+        ])
+        // Active rooms exclude pinned rooms and stay in stable spatial order (hostOrder -> sessionName).
         #expect(layout.activeRooms.map(\.key.sessionName) == [
+            "working-room",
+            "progress-shell",
+            "waiting-room",
+        ])
+        // Cmd+K / Search (`allEntries`) still ranks by urgency tier and recency first.
+        #expect(layout.allEntries.prefix(4).map(\.key.sessionName) == [
             "waiting-room",
             "working-room",
             "progress-shell",
@@ -141,15 +155,178 @@ struct CrossHostRoomGroupingTests {
             ),
             makeInput(
                 host: .remote(hostID: "h2"), hostName: "Mac Studio",
-                session: "Orbie", isOrbie: true, displayedState: .waiting,
+                session: "Orbie", isOrbie: true, isPinned: true, displayedState: .waiting,
                 hasPendingQuestions: true, lastAgentActivityAt: baseTime
             ),
         ]
 
         let layout = CrossHostRoomGrouping.layout(inputs, now: baseTime)
+        #expect(layout.pinnedRooms.isEmpty)
         #expect(layout.activeRooms.count == 1)
         #expect(layout.activeRooms.first?.key == CrossHostRoomKey(host: .remote(hostID: "h2"), sessionName: "Orbie"))
         #expect(layout.recentRooms.isEmpty)
+    }
+
+    @Test("Pinned rooms stay fixed in their own top section regardless of status or recency changes")
+    func pinnedRoomsStayFixedAcrossStatusAndTimestampChanges() {
+        func buildLayout(
+            zetaState: CLIRoomState?,
+            alphaActivity: Date?,
+            remoteVisit: Date?
+        ) -> CrossHostRoomsLayout<String> {
+            let inputs = [
+                makeInput(
+                    host: .local, hostName: "This Mac", hostOrder: 0, roomOrder: 1,
+                    session: "alpha", isPinned: true, displayedState: .working,
+                    lastAgentActivityAt: alphaActivity
+                ),
+                makeInput(
+                    host: .local, hostName: "This Mac", hostOrder: 0, roomOrder: 0,
+                    session: "zeta", isPinned: true, displayedState: zetaState,
+                    lastAgentActivityAt: baseTime.addingTimeInterval(-300)
+                ),
+                makeInput(
+                    host: .local, hostName: "This Mac", hostOrder: 0, roomOrder: nil,
+                    session: "beta", isPinned: true, displayedState: .idle,
+                    lastUserInteractionAt: baseTime.addingTimeInterval(-10)
+                ),
+                makeInput(
+                    host: .remote(hostID: "h1"), hostName: "Studio", hostOrder: 1,
+                    session: "api", isPinned: true, displayedState: .idle,
+                    localLastVisitedAt: remoteVisit
+                ),
+            ]
+            return CrossHostRoomGrouping.layout(inputs, now: baseTime)
+        }
+
+        let initial = buildLayout(
+            zetaState: .idle,
+            alphaActivity: baseTime.addingTimeInterval(-120),
+            remoteVisit: baseTime.addingTimeInterval(-600)
+        )
+        let afterChanges = buildLayout(
+            zetaState: .waiting,
+            alphaActivity: baseTime,
+            remoteVisit: baseTime
+        )
+
+        let expectedPinnedOrder = ["zeta", "alpha", "beta", "api"]
+        #expect(initial.pinnedRooms.map(\.key.sessionName) == expectedPinnedOrder)
+        #expect(afterChanges.pinnedRooms.map(\.key.sessionName) == expectedPinnedOrder)
+        #expect(initial.activeRooms.isEmpty)
+        #expect(afterChanges.activeRooms.isEmpty)
+        #expect(afterChanges.recentRooms.isEmpty)
+        #expect(afterChanges.hasTopRooms)
+
+        // Host summaries and allEntries (Cmd+K/search) still reflect live attention/working state on pinned rooms.
+        let localSummary = afterChanges.summary(for: .local)
+        #expect(localSummary.attentionCount == 1)
+        #expect(localSummary.workingCount == 1)
+        #expect(localSummary.pinnedCount == 3)
+        #expect(afterChanges.allEntries.prefix(2).map(\.key.sessionName) == ["zeta", "alpha"])
+    }
+
+    @Test("Active rooms keep stable spatial order across waiting/working flips, hooks, clicks, and input permutations")
+    func activeRoomsStayStableAcrossFlipsHooksAndPermutations() {
+        let localManualOrder = RemoteRoomOrder.rankByName(["deploy", "api"])
+
+        func buildInputs(
+            deployState: CLIRoomState,
+            apiState: CLIRoomState,
+            remoteState: CLIRoomState,
+            remoteActivity: Date,
+            apiVisit: Date?
+        ) -> [CrossHostRoomInput<String>] {
+            [
+                makeInput(
+                    host: .remote(hostID: "h1"), hostName: "Studio", hostOrder: 1,
+                    session: "zeta", displayedState: remoteState,
+                    lastAgentActivityAt: remoteActivity
+                ),
+                makeInput(
+                    host: .local, hostName: "This Mac", hostOrder: 0,
+                    roomOrder: localManualOrder["api"],
+                    session: "api", displayedState: apiState,
+                    lastAgentActivityAt: baseTime.addingTimeInterval(-30),
+                    localLastVisitedAt: apiVisit
+                ),
+                makeInput(
+                    host: .local, hostName: "This Mac", hostOrder: 0,
+                    roomOrder: nil,
+                    session: "build", displayedState: .working,
+                    lastAgentActivityAt: baseTime
+                ),
+                makeInput(
+                    host: .local, hostName: "This Mac", hostOrder: 0,
+                    roomOrder: localManualOrder["deploy"],
+                    session: "deploy", displayedState: deployState,
+                    lastAgentActivityAt: baseTime.addingTimeInterval(-600)
+                ),
+                makeInput(
+                    host: .remote(hostID: "h1"), hostName: "Studio", hostOrder: 1,
+                    session: "Alpha", displayedState: .working,
+                    lastAgentActivityAt: baseTime.addingTimeInterval(-100)
+                ),
+                makeInput(
+                    host: .remote(hostID: "h1"), hostName: "Studio", hostOrder: 1,
+                    session: "alpha", displayedState: .waiting,
+                    lastAgentActivityAt: baseTime
+                ),
+            ]
+        }
+
+        let phase1 = buildInputs(
+            deployState: .working,
+            apiState: .working,
+            remoteState: .waiting,
+            remoteActivity: baseTime,
+            apiVisit: nil
+        )
+        let phase2 = buildInputs(
+            deployState: .waiting,
+            apiState: .waiting,
+            remoteState: .working,
+            remoteActivity: baseTime.addingTimeInterval(-5),
+            apiVisit: baseTime
+        )
+
+        let expectedActive = ["deploy", "api", "build", "Alpha", "alpha", "zeta"]
+        #expect(CrossHostRoomGrouping.layout(phase1, now: baseTime).activeRooms.map(\.key.sessionName) == expectedActive)
+        #expect(CrossHostRoomGrouping.layout(phase2, now: baseTime).activeRooms.map(\.key.sessionName) == expectedActive)
+        #expect(CrossHostRoomGrouping.layout(Array(phase2.reversed()), now: baseTime).activeRooms.map(\.key.sessionName) == expectedActive)
+
+        for shift in 1..<phase1.count {
+            let rotated = Array(phase1[shift...]) + Array(phase1[..<shift])
+            #expect(CrossHostRoomGrouping.layout(rotated, now: baseTime).activeRooms.map(\.key.sessionName) == expectedActive)
+        }
+
+        // Cmd+K / Search (`allEntries`) still ranks `.needsAttention` ahead of `.working`.
+        let phase1All = CrossHostRoomGrouping.layout(phase1, now: baseTime).allEntries
+        #expect(Set(phase1All.prefix(2).map(\.key.sessionName)) == ["zeta", "alpha"])
+    }
+
+    @Test("hasTopRooms reflects Pinned-only and all-quiet layouts")
+    func hasTopRoomsTracksPinnedOnlyAndQuietStates() {
+        let pinnedOnly = CrossHostRoomGrouping.layout([
+            makeInput(
+                host: .local, hostName: "This Mac",
+                session: "notes", isPinned: true, displayedState: .idle,
+                lastUserInteractionAt: baseTime.addingTimeInterval(-3_600)
+            ),
+        ], now: baseTime)
+        #expect(pinnedOnly.pinnedRooms.map(\.key.sessionName) == ["notes"])
+        #expect(pinnedOnly.activeRooms.isEmpty)
+        #expect(pinnedOnly.recentRooms.isEmpty)
+        #expect(pinnedOnly.hasTopRooms)
+
+        let allQuiet = CrossHostRoomGrouping.layout([
+            makeInput(
+                host: .local, hostName: "This Mac",
+                session: "old", isPinned: false, displayedState: .idle,
+                lastUserInteractionAt: baseTime.addingTimeInterval(-3_600)
+            ),
+        ], now: baseTime)
+        #expect(!allQuiet.hasTopRooms)
     }
 
     @Test("Cross-host duplicate room names stay isolated and support multi-word search")

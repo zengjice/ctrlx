@@ -689,36 +689,40 @@ struct RoomPinAndActivityTests {
         #expect(SidebarRoomCycling.adjacentItem(in: byHostOrder, current: .local(sessionName: "a1"), direction: -1)?.selection == .remote(hostID: "host-c", sessionName: "c1"))
         #expect(SidebarRoomCycling.adjacentItem(in: byHostOrder, current: .remote(hostID: "host-c", sessionName: "c1"), direction: -1)?.selection == .local(sessionName: "a2"))
 
-        // 2. Activity First with all Host directories collapsed: cycles visible Active & non-collapsed Recent.
+        // 2. Activity First with all Host directories collapsed: cycles visible Pinned, Active, & non-collapsed Recent.
         let activityCollapsedOrder = SidebarRoomCycling.visibleOrder(
             groupingMode: .activityFirst,
+            pinnedRooms: [.local(sessionName: "pinned-1")],
             activeRooms: [.remote(hostID: "host-b", sessionName: "hot")],
             recentRooms: [.local(sessionName: "recent-1")],
             isRecentCollapsed: false,
-            localRooms: ["recent-1", "quiet-local"],
+            localRooms: ["pinned-1", "recent-1", "quiet-local"],
             isLocalExpanded: false,
             remoteHosts: [
                 .init(hostID: "host-b", isExpanded: false, isHiddenByAlert: false, rooms: ["hot", "cold"]),
             ]
         )
         #expect(activityCollapsedOrder == [
+            .init(selection: .local(sessionName: "pinned-1"), scrollID: "aggregate:pinned-1"),
             .init(selection: .remote(hostID: "host-b", sessionName: "hot"), scrollID: "aggregate:host-b:hot"),
             .init(selection: .local(sessionName: "recent-1"), scrollID: "aggregate:recent-1"),
         ])
 
-        // 3. Activity First with Recent collapsed and Local expanded deduplicates rooms shown in Active.
+        // 3. Activity First with Recent collapsed and Local expanded deduplicates rooms shown in Pinned/Active.
         let activityMixedOrder = SidebarRoomCycling.visibleOrder(
             groupingMode: .activityFirst,
+            pinnedRooms: [.local(sessionName: "p1")],
             activeRooms: [.local(sessionName: "a1")],
             recentRooms: [.local(sessionName: "a2")],
             isRecentCollapsed: true,
-            localRooms: ["a1", "a2"],
+            localRooms: ["p1", "a1", "a2"],
             isLocalExpanded: true,
             remoteHosts: [
                 .init(hostID: "host-c", isExpanded: true, isHiddenByAlert: false, rooms: ["a1"]),
             ]
         )
         #expect(activityMixedOrder == [
+            .init(selection: .local(sessionName: "p1"), scrollID: "aggregate:p1"),
             .init(selection: .local(sessionName: "a1"), scrollID: "aggregate:a1"),
             .init(selection: .local(sessionName: "a2"), scrollID: "a2"),
             .init(selection: .remote(hostID: "host-c", sessionName: "a1"), scrollID: "remote:host-c:a1"),
@@ -826,6 +830,7 @@ struct RoomPinAndActivityTests {
             let layout = CrossHostRoomGrouping.layout(inputs, now: now)
             return SidebarRoomCycling.visibleOrder(
                 groupingMode: .activityFirst,
+                pinnedRooms: layout.pinnedRooms.map(\.payload),
                 activeRooms: layout.activeRooms.map(\.payload),
                 recentRooms: layout.recentRooms.map(\.payload),
                 isRecentCollapsed: false,
@@ -835,8 +840,9 @@ struct RoomPinAndActivityTests {
             )
         }
 
-        // Verify both Recent (unpinned) and Active (pinned) rooms traverse A -> B -> C -> A -> B -> C -> A.
-        for pinned in [false, true] {
+        // 1. Recent (unpinned) rooms sort by recency, so continuous cycling freezes [A, B, C]
+        //    and adopts the updated recency order [B, C, A] only after inactivity timeout.
+        do {
             visits = RoomVisitHistory()
             now = Date(timeIntervalSince1970: 1_760_000_000)
             visits.record(host: .local, sessionName: "C", at: now.addingTimeInterval(-300))
@@ -851,7 +857,7 @@ struct RoomPinAndActivityTests {
                 now = now.addingTimeInterval(0.5)
                 let next = try #require(SidebarRoomCycling.nextInCycle(
                     session: &cycle,
-                    liveItems: liveItems(pinned: pinned),
+                    liveItems: liveItems(pinned: false),
                     current: current,
                     direction: 1,
                     now: now
@@ -871,7 +877,7 @@ struct RoomPinAndActivityTests {
                 now = now.addingTimeInterval(0.5)
                 let prev = try #require(SidebarRoomCycling.nextInCycle(
                     session: &cycle,
-                    liveItems: liveItems(pinned: pinned),
+                    liveItems: liveItems(pinned: false),
                     current: current,
                     direction: -1,
                     now: now
@@ -886,20 +892,62 @@ struct RoomPinAndActivityTests {
             #expect(reversePath == [c, b, a])
 
             // After pausing past the inactivity timeout, cycling restarts from the current live visual order.
-            // Most recently visited was A -> B -> C (with A newest, B second, C oldest), so live order is [A, B, C].
             now = now.addingTimeInterval(SidebarRoomCycling.CycleSession.inactivityTimeout + 1)
-            // Make C the newest visually before pressing next while still on B.
             visits.record(host: .local, sessionName: "C", at: now.addingTimeInterval(-2))
             visits.record(host: .remote(hostID: "h1"), sessionName: "B", at: now.addingTimeInterval(-1))
             // Live order is now [B, C, A]; pressing next from B after timeout goes to C (not A).
             let afterPause = try #require(SidebarRoomCycling.nextInCycle(
                 session: &cycle,
-                liveItems: liveItems(pinned: pinned),
+                liveItems: liveItems(pinned: false),
                 current: b,
                 direction: 1,
                 now: now
             ))
             #expect(afterPause.selection == c)
+        }
+
+        // 2. Pinned rooms stay in fixed spatial order [A, C, B] (host 0: A, C -> host 1: B)
+        //    regardless of visit timestamps, both during continuous cycling and after timeout.
+        do {
+            visits = RoomVisitHistory()
+            now = Date(timeIntervalSince1970: 1_760_000_000)
+            visits.record(host: .local, sessionName: "C", at: now.addingTimeInterval(-300))
+            visits.record(host: .remote(hostID: "h1"), sessionName: "B", at: now.addingTimeInterval(-200))
+            visits.record(host: .local, sessionName: "A", at: now.addingTimeInterval(-100))
+
+            var cycle: SidebarRoomCycling.CycleSession?
+            var current: SidebarRoomSelection = a
+            var forwardPath: [SidebarRoomSelection] = [current]
+
+            for _ in 0..<6 {
+                now = now.addingTimeInterval(0.5)
+                let next = try #require(SidebarRoomCycling.nextInCycle(
+                    session: &cycle,
+                    liveItems: liveItems(pinned: true),
+                    current: current,
+                    direction: 1,
+                    now: now
+                ))
+                current = next.selection
+                switch current {
+                case let .local(name): visits.record(host: .local, sessionName: name, at: now)
+                case let .remote(hostID, name): visits.record(host: .remote(hostID: hostID), sessionName: name, at: now)
+                }
+                forwardPath.append(current)
+            }
+            #expect(forwardPath == [a, c, b, a, c, b, a])
+
+            now = now.addingTimeInterval(SidebarRoomCycling.CycleSession.inactivityTimeout + 1)
+            visits.record(host: .remote(hostID: "h1"), sessionName: "B", at: now)
+            // Even when B was just visited, pinned spatial order remains [A, C, B], so next after B wraps to A.
+            let afterPause = try #require(SidebarRoomCycling.nextInCycle(
+                session: &cycle,
+                liveItems: liveItems(pinned: true),
+                current: b,
+                direction: 1,
+                now: now
+            ))
+            #expect(afterPause.selection == a)
         }
     }
 
@@ -1383,6 +1431,28 @@ struct RoomPinAndActivityTests {
         ))
         #expect(afterSortChange.selection == b)
         #expect(activityCycle?.orderContext == context3)
+
+        // Pinning B (e.g. from iOS or CLI) within 1s invalidates the cached [A, B, C] order:
+        // advancing from B must land on A under [B, A, C], whereas reusing the stale cache would land on C.
+        let context4 = SidebarRoomCycling.OrderContext(
+            localSessionOrder: [],
+            remoteSessionOrderByHost: ["h1": ["R2", "R1"]],
+            pairedHostIDs: ["h1"],
+            sortMode: .alphabetical,
+            pinnedRooms: [b]
+        )
+        let afterPinChange = try #require(SidebarRoomCycling.nextInCycle(
+            session: &activityCycle,
+            liveItems: makeItems([b, a, c]),
+            current: b,
+            direction: 1,
+            groupingMode: .activityFirst,
+            orderContext: context4,
+            now: now.addingTimeInterval(3)
+        ))
+        #expect(afterPinChange.selection == a)
+        #expect(activityCycle?.orderedSelections == [b, a, c])
+        #expect(activityCycle?.orderContext == context4)
     }
 
     @MainActor
