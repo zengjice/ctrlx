@@ -127,4 +127,46 @@ struct AntigravityRecoveryModeTests {
         #expect(try AgentResumeArguments.capture(["--", "server", "agentview"], values: [], flags: [], ignoredValues: [], ignoredFlags: []) == [])
         #expect(try AntigravityPluginCore.capture(["--agent", "server", "--model", "agentview"]).suffix(4) == ["--agent", "server", "--model", "agentview"])
     }
+
+    @Test("Persisted updater .old descriptors resume and fork using the active sibling agy binary")
+    func persistedUpdaterBackupDescriptorResolvesToActiveBinary() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-backup-resume-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let backup = directory.appendingPathComponent("agy.1797925193560694000.old")
+        let active = directory.appendingPathComponent("agy")
+        try Data("#!/bin/sh\n[ \"$1\" = --version ] || exit 99\nprintf '1.6.1\\n'\n".utf8).write(to: backup)
+        try Data("#!/bin/sh\n[ \"$1\" = --version ] || exit 99\nprintf '1.6.3\\n'\n".utf8).write(to: active)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: backup.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: active.path)
+
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let parent = UUID().uuidString
+        let child = UUID().uuidString
+        let descriptor = AgentResumeDescriptor(
+            pluginID: "antigravity", sessionID: parent, projectPath: directory.path,
+            configurationRoot: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path,
+            usesDefaultConfiguration: true, executable: backup.path, cliVersion: "1.6.1",
+            sourceProcessVersion: "1.6.1", arguments: Self.standalone, automaticResumeUnavailableReason: nil
+        )
+        let source = AgentResumeInvocation(
+            executable: backup.path, arguments: Self.standalone,
+            version: "1.6.1", processVersion: "1.6.1"
+        )
+        try await withDependencies {
+            $0.continuousClock = ContinuousClock()
+            $0[ProcessRunner.self] = .liveValue
+            $0[AgentResumeExecutableClient.self] = .liveValue
+            $0[AntigravitySessionClient.self].verify = { _, _ in }
+            $0[AntigravityACPClient.self].fork = { command, _, _, _ in
+                #expect(command == active.path)
+                return child
+            }
+        } operation: {
+            let resumed = try await core.commandForResume(descriptor)
+            #expect(resumed.command.command == active.path)
+            let forked = try await core.commandForFork(sessionID: parent, projectPath: directory.path, inheriting: source)
+            #expect(forked.command.command == active.path)
+        }
+    }
 }

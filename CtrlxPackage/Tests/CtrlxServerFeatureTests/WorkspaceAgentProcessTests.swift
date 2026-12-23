@@ -327,4 +327,402 @@ struct WorkspaceAgentProcessTests {
             }
         }
     }
+
+    @Test("In-place updater .old backups fall back to the original launch path across canonical dirs and symlinks")
+    func resolvedExecutablePrefersOriginalOverUpdaterBackup() {
+        let resolvePath: (String) -> String = { path in
+            switch path {
+            case "/var/bin": "/private/var/bin"
+            case "/opt/bin/agy": "/Users/test/.local/bin/agy"
+            case "/var/link": "/private/var/real/sub"
+            case "/private/var/real/sub/..": "/private/var/real"
+            case "/var/work": "/private/var/work"
+            case "/private/var/work/.": "/private/var/work"
+            case "/private/var/aliases/.": "/private/var/aliases"
+            case "/private/var/aliases/../app": "/private/var/app"
+            case "/private/var/aliases/../bin/..": "/private/var/app"
+            case "/private/var/aliases/custom-agy",
+                 "/private/var/app/agy": "/private/var/v163/agy"
+            default: path
+            }
+        }
+        let symlinks: [String: String] = [
+            "/opt/bin/dangling-agy": "/Users/test/.local/bin/agy",
+            "/opt/bin/hop-1": "hop-2",
+            "/opt/bin/hop-2": "/Users/test/.local/bin/agy",
+            "/opt/bin/cycle-1": "/opt/bin/cycle-2",
+            "/opt/bin/cycle-2": "/opt/bin/cycle-1",
+            "/var/link/rel-agy": "../agy",
+            "/private/var/real/sub/rel-agy": "../agy",
+            "/private/var/work/custom-agy": "/Users/test/.local/bin/agy",
+            "/private/var/work/explicit-backup": "/Users/test/.local/bin/agy.1797925193560694000.old",
+            "/private/var/work/agy": "/Users/test/.local/bin/agy.1797925193560694000.old",
+            "/private/var/aliases/custom-agy": "../app/agy",
+            "/private/var/aliases/bin-hop": "../bin/../agy",
+        ]
+        let backup = "/Users/test/.local/bin/agy.1797925193560694000.old"
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: nil, parsedExecutable: "/Users/test/.local/bin/agy", resolvePath: resolvePath) == "/Users/test/.local/bin/agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: "/private/var/bin/agy", parsedExecutable: "/var/bin/agy", resolvePath: resolvePath) == "/private/var/bin/agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "/Users/test/.local/bin/agy", resolvePath: resolvePath) == "/Users/test/.local/bin/agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: "/private/var/bin/agy.1797925193560694000.old", parsedExecutable: "/var/bin/agy", resolvePath: resolvePath) == "/var/bin/agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "/opt/bin/agy", resolvePath: resolvePath) == "/opt/bin/agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "/opt/bin/dangling-agy", resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == "/opt/bin/dangling-agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "/opt/bin/hop-1", resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == "/opt/bin/hop-1")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "/opt/bin/cycle-1", resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == backup)
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: "/private/var/real/agy.1797925193560694000.old", parsedExecutable: "/var/link/rel-agy", resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == "/var/link/rel-agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "./agy", resolvePath: resolvePath) == "/Users/test/.local/bin/agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "./custom-agy", searchDirectories: ["/var/work"], resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == "/Users/test/.local/bin/agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "./explicit-backup", searchDirectories: ["/var/work"], resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == backup)
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "./agy", searchDirectories: ["/var/work"], resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == backup)
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: "/other/dir/agy", resolvePath: resolvePath) == backup)
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: backup, parsedExecutable: backup, resolvePath: resolvePath) == backup)
+        // Cross-directory alias pointing to an original slot replaced with a symlink to another dir,
+        // and intermediate symlinked dir traversal (`../bin/../agy`).
+        let appBackup = "/private/var/app/agy.123.old"
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: appBackup, parsedExecutable: "/private/var/aliases/custom-agy", resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == "/private/var/aliases/custom-agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: appBackup, parsedExecutable: "./custom-agy", searchDirectories: ["/private/var/aliases"], resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == "/private/var/app/agy")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: appBackup, parsedExecutable: "/private/var/aliases/bin-hop", resolvePath: resolvePath, symlinkDestination: { symlinks[$0] }) == "/private/var/aliases/bin-hop")
+        // Volume case sensitivity: case-sensitive volumes reject different case; case-insensitive volumes accept it.
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: appBackup, parsedExecutable: "/private/var/app/AGY", resolvePath: resolvePath, isCaseSensitiveDirectory: { _ in true }) == appBackup)
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: appBackup, parsedExecutable: "/private/var/app/AGY", resolvePath: resolvePath, isCaseSensitiveDirectory: { _ in false }) == "/private/var/app/AGY")
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: appBackup, parsedExecutable: "./AGY", searchDirectories: ["/private/var/app"], resolvePath: resolvePath, isCaseSensitiveDirectory: { _ in true }) == appBackup)
+        #expect(WorkspaceAgentProcessArguments.resolvedExecutable(kernelPath: appBackup, parsedExecutable: "./AGY", searchDirectories: ["/private/var/app"], resolvePath: resolvePath, isCaseSensitiveDirectory: { _ in false }) == "/private/var/app/agy")
+    }
+
+    @Test("Renaming a running binary to .old in place keeps the original launch path and uses the replacement binary")
+    func renamedUpdaterBackupExecutable() async throws {
+        try await withDependencies {
+            $0[ProcessRunner.self] = .liveValue
+            $0.continuousClock = ContinuousClock()
+        } operation: {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-rename-\(UUID())")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let source = directory.appendingPathComponent("agent.c")
+            let executable = directory.appendingPathComponent("agy")
+            let backup = directory.appendingPathComponent("agy.1797925193560694000.old")
+            let ready = directory.appendingPathComponent("ready")
+            try #"""
+            #include <unistd.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            int main(int argc, char **argv) {
+                if (argc > 1) { puts("1.6.1"); return 0; }
+                FILE *f = fopen(getenv("CTRLX_TEST_READY"), "w");
+                if (!f) return 1;
+                fclose(f);
+                sleep(30);
+                return 0;
+            }
+            """#.write(to: source, atomically: true, encoding: .utf8)
+            let compiled = try await ProcessRunner.liveValue.run("/usr/bin/clang", [source.path, "-o", executable.path], nil, 15)
+            try #require(compiled.isSuccess, "\(compiled.stderrString)")
+            let process = Process()
+            process.executableURL = executable
+            process.environment = ["PATH": "/usr/bin:/bin", "CTRLX_TEST_READY": ready.path]
+            let exits = AsyncStream<Int32> { continuation in
+                process.terminationHandler = { process in
+                    continuation.yield(process.terminationStatus)
+                    continuation.finish()
+                }
+            }
+            try process.run()
+            func stopProcess() async {
+                if process.isRunning {
+                    process.terminate()
+                }
+                var exit = exits.makeAsyncIterator()
+                _ = await exit.next()
+            }
+            do {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while !FileManager.default.fileExists(atPath: ready.path), process.isRunning, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try #require(FileManager.default.fileExists(atPath: ready.path))
+                let pid = String(process.processIdentifier)
+                let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+                let client = WorkspaceAgentProcessClient.liveValue
+
+                // Rename in place without unlinking, mirroring agy's self-updater.
+                try FileManager.default.moveItem(at: executable, to: backup)
+                let midUpdate = try await client.invocation(pid, runtime)
+                #expect(midUpdate.executable == executable.path)
+                #expect(midUpdate.version == nil)
+                #expect(midUpdate.processVersion == nil)
+
+                // Place the upgraded binary while leaving `.old` on disk.
+                try "#!/bin/sh\nprintf '1.6.3\\n'\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+                let updated = try await client.invocation(pid, runtime)
+                #expect(updated.executable == executable.path)
+                #expect(updated.version == "1.6.3")
+                #expect(updated.processVersion == nil)
+
+                let context = try await client.modelContext(pid, runtime, directory.path, "agy")
+                #expect(context.invocation.executable == executable.path)
+                #expect(context.discoveryExecutable == executable.path)
+                #expect(context.discoveryVersion == "1.6.3")
+            } catch {
+                await stopProcess()
+                throw error
+            }
+            await stopProcess()
+        }
+    }
+
+    @Test("A process launched through a relative or multi-hop alias symlink resolves to the updated binary instead of .old", arguments: ["relative-alias", "absolute-alias", "explicit-backup-alias"])
+    func renamedUpdaterBackupViaRelativeAliasSymlink(scenario: String) async throws {
+        try await withDependencies {
+            $0[ProcessRunner.self] = .liveValue
+            $0.continuousClock = ContinuousClock()
+        } operation: {
+            let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("ctrlx-agy-rel-alias-\(UUID())")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let source = directory.appendingPathComponent("agent.c")
+            let launcher = directory.appendingPathComponent("launcher")
+            let executable = directory.appendingPathComponent("agy")
+            let hop = directory.appendingPathComponent("hop-agy")
+            let alias = directory.appendingPathComponent("custom-agy")
+            let backup = directory.appendingPathComponent("agy.1797925193560694000.old")
+            let ready = directory.appendingPathComponent("ready")
+            try #"""
+            #include <unistd.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            int main(int argc, char **argv) {
+                if (argc == 3 && strcmp(argv[1], "--exec") == 0) {
+                    execl(argv[2], argv[2], (char *)NULL);
+                    return 127;
+                }
+                if (argc > 1) { puts("1.6.1"); return 0; }
+                FILE *f = fopen(getenv("CTRLX_TEST_READY"), "w");
+                if (!f) return 1;
+                fclose(f);
+                sleep(30);
+                return 0;
+            }
+            """#.write(to: source, atomically: true, encoding: .utf8)
+            let compiled = try await ProcessRunner.liveValue.run("/usr/bin/clang", [source.path, "-o", launcher.path], nil, 15)
+            try #require(compiled.isSuccess, "\(compiled.stderrString)")
+
+            if scenario == "explicit-backup-alias" {
+                try FileManager.default.copyItem(at: launcher, to: backup)
+                try "#!/bin/sh\nprintf '1.6.3\\n'\n".write(to: executable, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+                try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: "./\(backup.lastPathComponent)")
+            } else {
+                try FileManager.default.copyItem(at: launcher, to: executable)
+                try FileManager.default.createSymbolicLink(atPath: hop.path, withDestinationPath: "./agy")
+                try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: "./hop-agy")
+            }
+
+            let process = Process()
+            process.currentDirectoryURL = directory
+            if scenario == "absolute-alias" {
+                process.executableURL = alias
+            } else {
+                process.executableURL = launcher
+                process.arguments = ["--exec", "./custom-agy"]
+            }
+            // Deliberately omit PWD so relative resolution relies on the inspected process's own cwd, never Host cwd.
+            process.environment = ["PATH": "/usr/bin:/bin", "CTRLX_TEST_READY": ready.path]
+            let exits = AsyncStream<Int32> { continuation in
+                process.terminationHandler = { process in
+                    continuation.yield(process.terminationStatus)
+                    continuation.finish()
+                }
+            }
+            try process.run()
+            func stopProcess() async {
+                if process.isRunning {
+                    process.terminate()
+                }
+                var exit = exits.makeAsyncIterator()
+                _ = await exit.next()
+            }
+            do {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while !FileManager.default.fileExists(atPath: ready.path), process.isRunning, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try #require(FileManager.default.fileExists(atPath: ready.path))
+                let pid = String(process.processIdentifier)
+                let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+                let client = WorkspaceAgentProcessClient.liveValue
+
+                if scenario == "explicit-backup-alias" {
+                    let invocation = try await client.invocation(pid, runtime)
+                    #expect(URL(fileURLWithPath: invocation.executable).resolvingSymlinksInPath().path == backup.path)
+                    #expect(invocation.version == "1.6.1")
+                    let context = try await client.modelContext(pid, runtime, directory.path, "agy")
+                    #expect(URL(fileURLWithPath: context.discoveryExecutable).resolvingSymlinksInPath().path == backup.path)
+                    #expect(context.discoveryVersion == "1.6.1")
+                } else {
+                    let expectedPath = scenario == "absolute-alias" ? alias.path : executable.path
+                    // Mid-update: multi-hop alias symlink is temporarily dangling.
+                    try FileManager.default.moveItem(at: executable, to: backup)
+                    let midUpdate = try await client.invocation(pid, runtime)
+                    #expect(midUpdate.executable == expectedPath)
+                    #expect(midUpdate.version == nil)
+                    #expect(midUpdate.processVersion == nil)
+
+                    // Post-update: new 1.6.3 installed at original path while `.old` stays on disk.
+                    try "#!/bin/sh\nprintf '1.6.3\\n'\n".write(to: executable, atomically: true, encoding: .utf8)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+                    let updated = try await client.invocation(pid, runtime)
+                    #expect(updated.executable == expectedPath)
+                    #expect(updated.version == "1.6.3")
+                    #expect(updated.processVersion == nil)
+
+                    let context = try await client.modelContext(pid, runtime, directory.path, "agy")
+                    #expect(context.invocation.executable == expectedPath)
+                    #expect(context.discoveryExecutable == expectedPath)
+                    #expect(context.discoveryVersion == "1.6.3")
+                }
+            } catch {
+                await stopProcess()
+                throw error
+            }
+            await stopProcess()
+        }
+    }
+
+    @Test("Cross-directory alias symlinks and case-variant launches resolve to the updated binary when the original slot is replaced by a symlink", arguments: ["cross-dir-relative", "cross-dir-absolute", "cross-dir-symlink-parent", "case-variant-absolute", "case-variant-relative"])
+    func renamedUpdaterBackupCrossDirSymlinkAndCaseVariant(scenario: String) async throws {
+        try await withDependencies {
+            $0[ProcessRunner.self] = .liveValue
+            $0.continuousClock = ContinuousClock()
+        } operation: {
+            let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("ctrlx-agy-edge-\(UUID())")
+            let app = root.appendingPathComponent("app")
+            let appBin = app.appendingPathComponent("bin")
+            let aliases = root.appendingPathComponent("aliases")
+            let upgraded = root.appendingPathComponent("v163")
+            let fallbackBin = root.appendingPathComponent("fallback-bin")
+            for dir in [appBin, aliases, upgraded, fallbackBin] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let isCaseVariant = scenario.hasPrefix("case-variant-")
+            if isCaseVariant {
+                let caseSensitive = (try? app.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? true
+                if caseSensitive {
+                    return
+                }
+            }
+
+            let source = root.appendingPathComponent("agent.c")
+            let launcher = root.appendingPathComponent("launcher")
+            let executable = app.appendingPathComponent("agy")
+            let uppercaseExecutable = app.appendingPathComponent("AGY")
+            let backup = app.appendingPathComponent("agy.1797925193560694000.old")
+            let upgradedBinary = upgraded.appendingPathComponent("agy")
+            let fallbackBinary = fallbackBin.appendingPathComponent("agy")
+            let ready = root.appendingPathComponent("ready")
+            try #"""
+            #include <unistd.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            int main(int argc, char **argv) {
+                if (argc == 3 && strcmp(argv[1], "--exec") == 0) {
+                    execl(argv[2], argv[2], (char *)NULL);
+                    return 127;
+                }
+                if (argc > 1) { puts("1.6.1"); return 0; }
+                FILE *f = fopen(getenv("CTRLX_TEST_READY"), "w");
+                if (!f) return 1;
+                fclose(f);
+                sleep(30);
+                return 0;
+            }
+            """#.write(to: source, atomically: true, encoding: .utf8)
+            let compiled = try await ProcessRunner.liveValue.run("/usr/bin/clang", [source.path, "-o", launcher.path], nil, 15)
+            try #require(compiled.isSuccess, "\(compiled.stderrString)")
+            try FileManager.default.copyItem(at: launcher, to: executable)
+            for script in [upgradedBinary, fallbackBinary] {
+                try "#!/bin/sh\nprintf '1.6.3\\n'\n".write(to: script, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+            }
+
+            let alias = aliases.appendingPathComponent("custom-agy")
+            if scenario == "cross-dir-symlink-parent" {
+                try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent("bin").path, withDestinationPath: "app/bin")
+                try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: "../bin/../agy")
+            } else if scenario.hasPrefix("cross-dir-") {
+                try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: "../app/agy")
+            }
+
+            let process = Process()
+            switch scenario {
+            case "cross-dir-relative":
+                process.currentDirectoryURL = aliases
+                process.executableURL = launcher
+                process.arguments = ["--exec", "./custom-agy"]
+            case "cross-dir-absolute",
+                 "cross-dir-symlink-parent":
+                process.currentDirectoryURL = aliases
+                process.executableURL = alias
+            case "case-variant-absolute":
+                process.currentDirectoryURL = app
+                process.executableURL = uppercaseExecutable
+            default:
+                process.currentDirectoryURL = app
+                process.executableURL = launcher
+                process.arguments = ["--exec", "./AGY"]
+            }
+            process.environment = ["PATH": "\(fallbackBin.path):/usr/bin:/bin", "CTRLX_TEST_READY": ready.path]
+            let exits = AsyncStream<Int32> { continuation in
+                process.terminationHandler = { process in
+                    continuation.yield(process.terminationStatus)
+                    continuation.finish()
+                }
+            }
+            try process.run()
+            func stopProcess() async {
+                if process.isRunning {
+                    process.terminate()
+                }
+                var exit = exits.makeAsyncIterator()
+                _ = await exit.next()
+            }
+            do {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while !FileManager.default.fileExists(atPath: ready.path), process.isRunning, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                try #require(FileManager.default.fileExists(atPath: ready.path))
+                let pid = String(process.processIdentifier)
+                let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+                let client = WorkspaceAgentProcessClient.liveValue
+
+                // Mid-update: original slot missing while `.old` remains executable on disk.
+                // Discovery must skip `.old` and fall back to `1.6.3` in PATH.
+                try FileManager.default.moveItem(at: executable, to: backup)
+                let midUpdate = try await client.invocation(pid, runtime)
+                #expect(midUpdate.version == nil)
+                #expect(midUpdate.processVersion == nil)
+                let midContext = try await client.modelContext(pid, runtime, root.path, "agy")
+                #expect(midContext.discoveryExecutable == fallbackBinary.path)
+                #expect(midContext.discoveryVersion == "1.6.3")
+
+                // Post-update: original slot is replaced by a symlink to another directory's 1.6.3 binary.
+                try FileManager.default.createSymbolicLink(atPath: executable.path, withDestinationPath: upgradedBinary.path)
+                let updated = try await client.invocation(pid, runtime)
+                #expect(updated.version == "1.6.3")
+                #expect(updated.processVersion == nil)
+                let updatedContext = try await client.modelContext(pid, runtime, root.path, "agy")
+                #expect(updatedContext.discoveryVersion == "1.6.3")
+                #expect(URL(fileURLWithPath: updatedContext.discoveryExecutable).resolvingSymlinksInPath().path == upgradedBinary.path)
+            } catch {
+                await stopProcess()
+                throw error
+            }
+            await stopProcess()
+        }
+    }
 }

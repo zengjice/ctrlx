@@ -49,7 +49,8 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
             directory.hasPrefix("/"), !directory.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
             source?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else { throw AgentResumeConfigurationError("Choose an absolute Antigravity Fork directory and supported configuration.") }
         @Dependency(AntigravitySessionClient.self) var sessions
-        let executable = descriptor.executable ?? command
+        @Dependency(AgentResumeExecutableClient.self) var executables
+        let executable = try await executables.resolve(descriptor.executable, command)
         let version = try await verifiedCLIVersion(executable)
         guard VersionCompatibility.compare(version, "1.5.26") != .orderedAscending else {
             throw AgentResumeConfigurationError("Native Fork requires agy 1.5.26 or later within the supported 1.5.x and 1.6.x series.")

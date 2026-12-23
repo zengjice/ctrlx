@@ -50,7 +50,7 @@ struct AntigravityProcessVersionTests {
         #expect(AntigravityProcessVersionReader.startupVersion(Data(input.utf8), processID: "123") == (scenario == "wrong-pid" ? .unrelated : .invalid))
     }
 
-    @Test("A replaced binary migrates only a proven legacy process, retaining its native conversation", arguments: ["legacy", "agentview", "wrong-pid", "wrong-root", "readonly", "replaced-log", "stale-log", "symlink", "conflict", "unreplaced", "shared-log", "acl-log", "foreign-start", "duplicate-modern", "mixed-starts", "incomplete-log", "unrelated-log", "multiple-handles"])
+    @Test("A replaced binary migrates only a proven legacy process, retaining its native conversation", arguments: ["legacy", "renamed-legacy", "agentview", "wrong-pid", "wrong-root", "readonly", "replaced-log", "stale-log", "symlink", "conflict", "unreplaced", "shared-log", "acl-log", "foreign-start", "duplicate-modern", "mixed-starts", "incomplete-log", "unrelated-log", "multiple-handles"])
     func replacedExecutable(scenario: String) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-version-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -155,15 +155,23 @@ struct AntigravityProcessVersionTests {
                         try Self.header(pid: pid).write(to: file, atomically: true, encoding: .utf8)
                     }
                 }
-                // The native image is now unlinked; disk version must not identify it.
+                // The native image is now unlinked or renamed to `.old`; disk version must not identify it.
                 let diskVersion = scenario == "agentview" ? "1.5.32" : "1.6.0"
-                if scenario != "unreplaced" {
+                if scenario == "renamed-legacy" {
+                    let backup = directory.appendingPathComponent("custom-agy.1797925193560694000.old")
+                    try FileManager.default.moveItem(at: executable, to: backup)
+                    try "#!/bin/sh\nprintf '\(diskVersion)\\n'\n".write(to: executable, atomically: true, encoding: .utf8)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+                } else if scenario != "unreplaced" {
                     try FileManager.default.removeItem(at: executable)
                     try "#!/bin/sh\nprintf '\(diskVersion)\\n'\n".write(to: executable, atomically: true, encoding: .utf8)
                     try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
                 }
                 let invocation = try await WorkspaceAgentProcessClient.liveValue.invocation(pid, runtime)
-                let migrates = ["legacy", "unrelated-log", "multiple-handles"].contains(scenario)
+                let migrates = ["legacy", "renamed-legacy", "unrelated-log", "multiple-handles"].contains(scenario)
+                if scenario == "renamed-legacy" {
+                    #expect(invocation.executable == executable.path)
+                }
                 #expect(invocation.version == diskVersion)
                 #expect(invocation.processVersion == (scenario == "unreplaced" ? "1.6.0" : migrates || scenario == "agentview" ? sourceVersion : nil))
                 #expect(AntigravityProcessVersionReader.version(processID: pid, runtimeID: "stale-runtime", configurationRoot: directory.path) == nil)
@@ -178,6 +186,9 @@ struct AntigravityProcessVersionTests {
                     } operation: {
                         let saved = try JSONDecoder().decode(AgentResumeDescriptor.self, from: JSONEncoder().encode(descriptor))
                         let launch = try await core.commandForExitAndResume(saved)
+                        if scenario == "renamed-legacy" {
+                            #expect(launch.resume.command.command == executable.path)
+                        }
                         #expect(launch.resume.command.args.contains("--no-server"))
                         #expect(launch.resume.command.args.contains(#"{"agentViewOnStart":false,"altScreenMode":"always","showFeedbackSurvey":false}"#))
                         #expect(launch.resume.command.args.suffix(2) == ["--conversation", id])

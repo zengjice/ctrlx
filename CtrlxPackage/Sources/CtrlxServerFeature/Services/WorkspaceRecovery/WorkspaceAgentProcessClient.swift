@@ -116,10 +116,24 @@ private actor WorkspaceAgentProcessReader {
             parsed.arguments[index + 1] == "unix://" + (binding.tuiSocketPath ?? binding.socketPath) {
             parsed.arguments.removeSubrange(index...(index + 1))
         }
-        let executable = removed ? parsed.executable : String(bytes: path.prefix { $0 != 0 }, encoding: .utf8)
+        let kernelPath = removed ? nil : String(bytes: path.prefix { $0 != 0 }, encoding: .utf8)
+        var searchDirectories: [String] = []
+        if !removed, !parsed.executable.hasPrefix("/") {
+            if let cwd = Self.processWorkingDirectory(pid), cwd.hasPrefix("/") {
+                searchDirectories.append(cwd)
+            }
+            if let pwd = parsed.environment["PWD"], pwd.hasPrefix("/"), !searchDirectories.contains(pwd) {
+                searchDirectories.append(pwd)
+            }
+        }
+        let executable = WorkspaceAgentProcessArguments.resolvedExecutable(
+            kernelPath: kernelPath,
+            parsedExecutable: parsed.executable,
+            searchDirectories: searchDirectories
+        )
         guard let executable, executable.hasPrefix("/") else { throw WorkspaceRecoveryError("The Agent executable could not be identified.") }
         try verifyProcess(processID, runtimeID)
-        if let script = try WorkspaceAgentProcessArguments.scriptExecutable(kernelExecutable: executable, parsed: parsed, isExecutable: FileManager.default.isExecutableFile(atPath:)) {
+        if let script = try WorkspaceAgentProcessArguments.scriptExecutable(kernelExecutable: executable, parsed: parsed, isExecutable: AgentResumeExecutableClient.isExecutableFile(atPath:)) {
             // Node's process.title changes kernel argv to `pi` and blank slots.
             // Invoke the CLI launcher, never `node --version` or `node --session`.
             parsed.arguments = [script] + parsed.arguments.dropFirst().filter { !$0.isEmpty }
@@ -128,21 +142,30 @@ private actor WorkspaceAgentProcessReader {
         return Startup(executable: executable, parsed: parsed)
     }
 
+    private static func processWorkingDirectory(_ pid: Int32) -> String? {
+        var info = proc_vnodepathinfo()
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, Int32(MemoryLayout.size(ofValue: info))) == MemoryLayout.size(ofValue: info) else {
+            return nil
+        }
+        return withUnsafeBytes(of: info.pvi_cdir.vip_path) {
+            String(bytes: $0.prefix { $0 != 0 }, encoding: .utf8)
+        }
+    }
+
     private func discoveryExecutable(_ startup: Startup, directory: String, command: String?) throws -> String {
-        let manager = FileManager.default
-        if manager.isExecutableFile(atPath: startup.executable) {
+        if AgentResumeExecutableClient.isExecutableFile(atPath: startup.executable) {
             return startup.executable
         }
         guard let command else {
             throw AgentModelError("This session's model discovery CLI is unavailable. Use /model in this terminal.")
         }
-        if let original = startup.parsed.arguments.first, original.hasPrefix("/"), URL(fileURLWithPath: original).lastPathComponent == command, manager.isExecutableFile(atPath: original) {
+        if let original = startup.parsed.arguments.first, original.hasPrefix("/"), URL(fileURLWithPath: original).lastPathComponent == command, AgentResumeExecutableClient.isExecutableFile(atPath: original) {
             return original
         }
         for component in (startup.parsed.environment["PATH"] ?? "").split(separator: ":", omittingEmptySubsequences: false) {
             let root = component.hasPrefix("/") ? URL(fileURLWithPath: String(component)) : URL(fileURLWithPath: directory).appendingPathComponent(String(component))
             let candidate = root.appendingPathComponent(command).path
-            if manager.isExecutableFile(atPath: candidate) {
+            if AgentResumeExecutableClient.isExecutableFile(atPath: candidate) {
                 return candidate
             }
         }
@@ -213,6 +236,94 @@ enum WorkspaceAgentProcessArguments {
         var configurationRoots: [String: String]
         var providerID: String?
         var environment: [String: String] = [:]
+    }
+
+    private static func isCaseSensitiveVolume(atPath path: String) -> Bool {
+        (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? true
+    }
+
+    /// An in-place updater (such as `agy`) can rename a running binary to
+    /// `<name>.<digits>.old` without unlinking it, causing `proc_pidpath` to follow
+    /// the vnode to the `.old` backup while `KERN_PROCARGS2` retains the original
+    /// launch path. Prefer the non-backup launch path so Fork, Resume, and version
+    /// checks target the active binary instead of relaunching `.old`.
+    static func resolvedExecutable(
+        kernelPath: String?,
+        parsedExecutable: String,
+        searchDirectories: [String] = [],
+        resolvePath: (String) -> String = { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path },
+        symlinkDestination: (String) -> String? = { try? FileManager.default.destinationOfSymbolicLink(atPath: $0) },
+        isCaseSensitiveDirectory: (String) -> Bool = isCaseSensitiveVolume(atPath:)
+    ) -> String? {
+        guard let kernelPath else { return parsedExecutable }
+        let kernelURL = URL(fileURLWithPath: kernelPath)
+        guard let baseName = AgentResumeExecutableClient.updaterBackupBaseName(for: kernelURL.lastPathComponent) else {
+            return kernelPath
+        }
+        let kernelDirectory = resolvePath(kernelURL.deletingLastPathComponent().path)
+        let backupName = kernelURL.lastPathComponent
+        let caseSensitive = isCaseSensitiveDirectory(kernelDirectory)
+        func matchesName(_ lhs: String, _ rhs: String) -> Bool {
+            caseSensitive ? lhs == rhs : lhs.compare(rhs, options: .caseInsensitive) == .orderedSame
+        }
+        func normalizeParentKeepingLeaf(_ rawPath: String) -> String {
+            let url = URL(fileURLWithPath: rawPath)
+            let parent = resolvePath(url.deletingLastPathComponent().path)
+            return URL(fileURLWithPath: parent).appendingPathComponent(url.lastPathComponent).path
+        }
+        func matchesInKernelDirectory(_ candidate: String, expectedName: String) -> Bool {
+            let url = URL(fileURLWithPath: candidate)
+            return matchesName(url.lastPathComponent, expectedName)
+                && resolvePath(url.deletingLastPathComponent().path) == kernelDirectory
+        }
+        enum LinkMatch {
+            case original
+            case backup
+            case other
+        }
+        func inspectLink(_ start: String) -> LinkMatch {
+            var current = normalizeParentKeepingLeaf(start)
+            var visited: Set<String> = []
+            for _ in 0..<16 {
+                if matchesInKernelDirectory(current, expectedName: baseName) {
+                    return .original
+                }
+                let resolved = resolvePath(current)
+                if resolved != current, matchesInKernelDirectory(resolved, expectedName: baseName) {
+                    return .original
+                }
+                guard visited.insert(current).inserted, let destination = symlinkDestination(current) else {
+                    return matchesInKernelDirectory(resolved, expectedName: backupName)
+                        || matchesInKernelDirectory(current, expectedName: backupName) ? .backup : .other
+                }
+                let parent = resolvePath(URL(fileURLWithPath: current).deletingLastPathComponent().path)
+                let nextRaw = destination.hasPrefix("/")
+                    ? destination
+                    : URL(fileURLWithPath: parent).appendingPathComponent(destination).path
+                current = normalizeParentKeepingLeaf(nextRaw)
+            }
+            return matchesInKernelDirectory(current, expectedName: baseName) ? .original : .other
+        }
+        if parsedExecutable.hasPrefix("/") {
+            return inspectLink(parsedExecutable) == .original ? parsedExecutable : kernelPath
+        }
+        let originalInKernelDirectory = URL(fileURLWithPath: kernelDirectory).appendingPathComponent(baseName).path
+        for directory in searchDirectories where directory.hasPrefix("/") {
+            let base = resolvePath(directory)
+            let candidate = normalizeParentKeepingLeaf(URL(fileURLWithPath: base).appendingPathComponent(parsedExecutable).path)
+            switch inspectLink(candidate) {
+            case .original:
+                return originalInKernelDirectory
+            case .backup:
+                return kernelPath
+            case .other:
+                continue
+            }
+        }
+        if matchesName(URL(fileURLWithPath: parsedExecutable).lastPathComponent, baseName) {
+            return originalInKernelDirectory
+        }
+        return kernelPath
     }
 
     static func scriptExecutable(kernelExecutable: String, parsed: Parsed, isExecutable: (String) -> Bool) throws -> String? {

@@ -113,7 +113,8 @@ extension AntigravityPluginCore: AgentSessionResuming {
         try Self.validateStandaloneRecovery(captured, processVersion: descriptor.sourceProcessVersion)
         @Dependency(AntigravitySessionClient.self) var sessions
         try await sessions.verify(descriptor.configurationRoot, descriptor.sessionID)
-        let executable = descriptor.executable ?? command
+        @Dependency(AgentResumeExecutableClient.self) var executables
+        let executable = try await executables.resolve(descriptor.executable, command)
         var environment = try Self.authenticationEnvironment(descriptor)
         environment["ANTIGRAVITY_GEMINI_DIR"] = descriptor.configurationRoot
         // Read-only native metadata verifies availability before the old terminal
