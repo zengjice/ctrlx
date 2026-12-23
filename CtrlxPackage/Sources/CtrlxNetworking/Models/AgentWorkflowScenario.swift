@@ -3,7 +3,7 @@ import Foundation
 /// These presets expand into ordinary, editable workflows. No scenario identifier
 /// or installation-specific Agent binding is needed by the scheduler.
 public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, Sendable {
-    public static let currentVersion = 2
+    public static let currentVersion = 3
 
     case feature
     case bugfix
@@ -182,7 +182,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             step("Collect evidence", "\(readOnly) Establish scope and timeline. Gather evidence and identify gaps.", discuss: true, allowsFinish: true)
             step("Test hypotheses", "\(readOnly) Test competing explanations. \(deliverable)")
         case .codeReview:
-            step("Review changes", "\(readOnly) Confirm scope and intent. Independently inspect changes and tests against the baseline. \(deliverable)")
+            step("Review changes", "\(readOnly) Scope to the requested diff or range. Check the strongest reason the current work is right, trace triggers and sibling/bypass paths for shared logic or rules, and report numbered P1–P3 findings with evidence. \(deliverable)")
         case .release:
             let candidateOnly = "Do not publish or deploy."
             let scope = step("Confirm scope", "Confirm version, source range, components, channel and authorization. Summarize changes and risks. \(candidateOnly)", discuss: true, allowsFinish: true)
@@ -228,7 +228,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         if group == .development {
             let review = step(
                 "Review",
-                "\(readOnly) \(reviewFocus) Approve only with sufficient evidence and no blockers; else report severity, location, trigger and evidence.",
+                "\(readOnly) Scope to this workflow's changes. \(reviewFocus) Trace triggers and sibling/bypass paths for shared logic or rules; report only actionable numbered P1–P3 findings (location, trigger, evidence). Keep IDs on follow-up rounds; never re-block a Rejected item without new evidence and honor user rulings. Approve when no P1/P2 blockers remain.",
                 review: true,
                 task: self == .feature ? .omit : .textAndAttachments,
                 taskScope: self == .feature ? nil : .firstRoundOnly
@@ -236,8 +236,15 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             if let baselineNodeID {
                 definition.edges.append(.init(source: baselineNodeID, target: review, includesResult: true))
             }
-            step("Judge findings", "Read only. Accept or reject each finding with reasons.")
-            let repair = step("Repair", "Fix accepted findings only. Rerun affected checks against the baseline. If all were rejected, return evidence without edits. \(localOnly)")
+            step(
+                "Judge findings",
+                "Read only. Keep IDs and verify each finding against evidence and contracts; judge the issue and proposed fix separately. Mark each Accept, Reject or Needs context with reasons, plus verification and a preserved path for shared changes. If the same item stays Reject or Needs context for 2 consecutive rounds, or requires a user decision, do not complete—summarize both sides and ask the user to rule; otherwise complete and hand off.",
+                discuss: true
+            )
+            let repair = step(
+                "Repair",
+                "Fix accepted items only using minimal root-cause changes; combine shared causes and check sibling paths on repeats. Rerun affected checks plus a preserved path for shared changes. Report back by ID with fixes, checks and concise reasons for any Reject, Needs context or user ruling (without edits if none accepted). \(localOnly)"
+            )
             let instructions = commit
                 ? "If the diff changed, do not commit or complete; report changes and wait. Else commit reviewed changes locally, complete and report the hash. Do not merge, push, install, publish or deploy."
                 : localOnly

@@ -49,7 +49,8 @@ struct AgentWorkflowScenarioTests {
         #expect(draft.template == .init(scenarioID: scenario.id, version: AgentWorkflowScenario.currentVersion, taskHint: scenario.taskHint))
         #expect(draft.tags == [scenario.id])
         for node in draft.nodes {
-            #expect(node.input.text.split(whereSeparator: \.isWhitespace).count <= 40, "\(scenario.id)/\(node.name)")
+            #expect(node.input.text.split(whereSeparator: \.isWhitespace).count <= 80, "\(scenario.id)/\(node.name)")
+            #expect(!node.input.text.localizedCaseInsensitiveContains("skill"), "\(scenario.id)/\(node.name) should not reference external skills")
         }
         // No same-role consecutive edge may echo the Agent's own previous reply back into itself.
         let nodesByID = Dictionary(uniqueKeysWithValues: draft.nodes.map { ($0.id, $0) })
@@ -69,8 +70,15 @@ struct AgentWorkflowScenarioTests {
         guard scenario.group == .development else { return }
         #expect(draft.nodes.allSatisfy { $0.input.text.contains("Read only") || $0.input.text.contains("Do not commit") })
         let review = try #require(draft.nodes.first { $0.name == "Review" })
+        let judge = try #require(draft.nodes.first { $0.name == "Judge findings" })
         let repair = try #require(draft.nodes.first { $0.name == "Repair" })
+        #expect(review.input.text.contains("this workflow's changes"))
+        #expect(review.input.text.contains("never re-block a Rejected item without new evidence"))
+        #expect(review.input.text.contains("honor user rulings"))
+        #expect(judge.completion == .explicit)
+        #expect(judge.input.text.contains("2 consecutive rounds"))
         #expect(repair.completion == .replyEnded)
+        #expect(repair.input.text.contains("Reject, Needs context or user ruling"))
         if scenario == .feature {
             let designReview = try #require(draft.nodes.first { $0.name == "Review design" })
             #expect(designReview.completion == .explicit)
@@ -310,6 +318,70 @@ struct AgentWorkflowScenarioTests {
             try execution.requestStepCompletion(invocationID: callID, instance: dev, turnID: "turn-2", now: now)
         }
         #expect(try await store.snapshot().runs.first?.invocations.first?.stepTurn?.completionRequested == true)
+    }
+
+    @Test
+    func judgeFindingsEscalatesTwoRoundDisputeToUserAndResumesAfterRuling() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AgentWorkflowStore(fileURL: dir.appendingPathComponent("ledger.json"), hostID: hostID, notificationHostName: "Mac")
+        let obs = observations(directory: dir.path)
+        let agents = try await store.reconcile(obs)
+        var draft = try AgentWorkflowScenario.bugfix.definition(hostID: hostID)
+        for (role, agent) in zip(draft.agents, agents) {
+            draft.bind(agent.target, to: role.id)
+        }
+        let saved = try await store.saveDefinition(draft, expectedRevision: nil)
+        let run = try await store.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: .init(text: "Fix crash"))
+        let nodes = saved.nodes
+        let dev = try #require(run.instances.first)
+
+        // Advance to Round 2 Judge findings; Developer escalates a 2-round Reject dispute by stopping without complete-step.
+        let atJudgeR2 = try await store.update(runID: run.id) { execution in
+            try execute(nodes[0], in: &execution, result: "Reproduced")
+            try execute(nodes[1], in: &execution, result: "Fixed")
+            try execute(nodes[2], in: &execution, result: "P2-01: edge case")
+            try execute(nodes[3], in: &execution, result: "P2-01: Reject (unreachable)")
+            try execute(nodes[4], in: &execution, result: "No edits. P2-01 Rejected (unreachable).")
+            try execute(nodes[2], in: &execution, result: "P2-01 still open with new trace")
+            let call = try execution.prepareInvocation(nodeID: nodes[3].id, now: now)
+            try execution.beginWriting(invocationID: call.id, instance: dev, now: now)
+            try execution.didWrite(invocationID: call.id)
+            try execution.accept(invocationID: call.id, instance: dev, nativeTurnID: "judge-r2-1", transcriptPath: "/mock/j.jsonl")
+        }
+        let judgeCall = try #require(atJudgeR2.invocations.last)
+        #expect(judgeCall.round == 2 && judgeCall.nodeID == nodes[3].id)
+
+        // Stopping without complete-step raises Waiting for reply notification and holds handoff to Repair.
+        let disputePrompt = "Dispute on P2-01 (2 consecutive rounds): Reviewer cites trace X; Developer argues unreachable. Please rule Accept or Reject."
+        _ = try await store.recordCompletionEvidence(.init(
+            runID: run.id, invocation: judgeCall, instance: dev,
+            candidate: .init(kind: .stopCandidate, nativeTurnID: "judge-r2-1", transcriptPath: "/mock/j.jsonl", text: disputePrompt)
+        ))
+        let waiting = try await store.snapshot()
+        let waitingRun = try #require(waiting.runs.first)
+        #expect(waitingRun.status == .running && waitingRun.hasAwaitingStepCompletion)
+        let notice = try #require(waiting.notifications?[run.id])
+        #expect(notice.awaitingStepReply == true && notice.nodeName == "Judge findings" && notice.body.contains("Dispute on P2-01"))
+        #expect(try AgentWorkflowExecution(validating: waitingRun).readyNodeIDs.isEmpty)
+
+        // User replies with binding ruling -> notification clears -> Developer completes step -> Repair becomes ready.
+        _ = try await store.update(runID: run.id) { execution in
+            try execution.observeStepTurn(
+                invocationID: judgeCall.id, instance: dev,
+                turn: .init(id: "judge-r2-2", transcriptPath: "/mock/j.jsonl", prompt: "User ruling: Reject P2-01, out of scope.")
+            )
+        }
+        #expect(try await store.snapshot().notifications?[run.id] == nil)
+        let handedOff = try await store.update(runID: run.id) { execution in
+            try execution.requestStepCompletion(invocationID: judgeCall.id, instance: dev, turnID: "judge-r2-2", now: now)
+            try execution.succeed(
+                .init(invocationID: judgeCall.id, nativeTurnID: "judge-r2-2", text: "User ruling recorded: Reject P2-01.", completedAt: now),
+                instance: dev, now: now
+            )
+        }
+        #expect(try AgentWorkflowExecution(validating: handedOff).readyNodeIDs == [nodes[4].id])
     }
 
     @Test

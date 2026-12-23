@@ -38,7 +38,7 @@ flowchart LR
         D1["1. Baseline / Reproduce (Dev · explicit · finish)"] -.-> D2["2. Fix / Optimize (Dev · auto)"]
         D1 --> D3["3. Review (Reviewer · firstRoundOnly)"]
         D2 --> D3
-        D3 --> D4["4. Judge findings (Dev · auto)"]
+        D3 --> D4["4. Judge findings (Dev · explicit)"]
         D4 -.-> D5["5. Repair (Dev · auto)"]
         D5 -->|Next round| D3
         D3 -->|exit-loop| D6["6. Delivery / Commit (Dev)"]
@@ -59,7 +59,7 @@ flowchart LR
 
 | 场景 | 角色 | 步骤与完成策略 | 循环与退出 |
 | --- | --- | --- | --- |
-| **Feature** | Developer, Reviewer | `Define acceptance`（explicit, finish）→ `Review design`（Reviewer, explicit, textAndAttachments）→ `Implement and verify`（Dev, auto）→ `Review`（Reviewer, omit）→ `Judge findings`（Dev, auto）-.-> `Repair`（Dev, auto） | `Review → Repair` 最多 5 轮；`exit-loop` 到 `Delivery`（auto）或 `Commit`（explicit） |
+| **Feature** | Developer, Reviewer | `Define acceptance`（explicit, finish）→ `Review design`（Reviewer, explicit, textAndAttachments）→ `Implement and verify`（Dev, auto）→ `Review`（Reviewer, omit）→ `Judge findings`（Dev, explicit）-.-> `Repair`（Dev, auto） | `Review → Repair` 最多 5 轮；`exit-loop` 到 `Delivery`（auto）或 `Commit`（explicit） |
 | **Bugfix** | Developer, Reviewer | `Reproduce`（explicit, finish）-.-> `Fix and retest`（auto）；两者同连 `Review`（firstRoundOnly textAndAttachments）→ `Judge` -.-> `Repair` | 最多 5 轮；`exit-loop` 到 `Delivery` / `Commit` |
 | **Hotfix** | Developer, Reviewer | `Check affected release`（explicit, finish）-.-> `Prepare minimal patch`（auto）；两者同连 `Review` → `Judge` -.-> `Repair` | 最多 2 轮；`exit-loop` 到 `Delivery` / `Commit` |
 | **Refactor** | Developer, Reviewer | `Capture contract`（explicit, finish）-.-> `Refactor and compare`（auto）；两者同连 `Review` → `Judge` -.-> `Repair` | 最多 5 轮；`exit-loop` 到 `Delivery` / `Commit` |
@@ -69,9 +69,15 @@ flowchart LR
 | **Release**（默认） | Release Manager, Verifier | `Confirm scope`（explicit, finish）-.-> `Prepare candidate`（auto）；两者同连 `Verify candidate`（Verifier, auto, textAndAttachments） | 无循环 |
 | **Release**（`--publish`） | Release Manager, Verifier | `Confirm scope`（explicit, finish）-.-> `[Prepare candidate → Verify candidate]`（最多 3 轮）==▶ `Approve publication`（默认 `requiresArtifacts: true`，可通过 `--no-artifacts` 或编辑器关闭）→ `Publish once` → `Verify publication` | `Verify candidate` 阻塞时回流 `Prepare candidate`；通过时 `exit-loop` 进入审批 |
 
-### 2.3 场景化 `Review` 门禁（保持 ≤40 词预算）
+### 2.3 场景化 `Review` 门禁与通用争议裁决闭环（Template v3，保持 ≤80 词预算）
 
-每个开发场景的 `Review` 节点在共用只读与举证约束之外，携带各自的一句话验收聚焦点：
+`Review → Judge findings (explicit) → Repair` 是一套不依赖外部 Skill、且与具体领域解耦的通用评审闭环（当前用于 5 个开发类场景，后续设计评审、技术调研、内容审稿与数据分析等非研发场景可直接复用同一闭环并替换 `reviewFocus`）：
+
+- **聚焦本工作流与关联/旁路排查**：`Review` 限定审查本工作流改动，核对共享逻辑或共用口径的同级/旁路路径，按编号报 P1–P3 实质问题，无 P1/P2 阻塞即 `exit-loop`；复审保留原编号，**不对作者/Developer 已 `Reject` 的项在无新证据时重复阻塞**，并遵循用户裁决。
+- **问题与方案分离 + 争议交由用户裁决**：`Judge findings` 使用 `completion: .explicit`，将问题成立与建议方案分开评估，为涉及共享变更的 `Accept` 项写明验收与需保留的正常路径；若同一编号连续 2 轮维持 `Reject` 或 `Needs context`（或涉及工作区外产品决策），**不调用 `complete-step`**，停步触发 `"Waiting for reply"` 提醒交由用户裁决，裁决后再完成交接。
+- **根因最小修订与完整回传**：`Repair` 按最小根因修订并核验受影响处与正常对照路径，按编号一并回传修改结果及本轮所有 `Reject` / `Needs context` / 用户裁决的简明理由，确保下轮复审不丢失分诊上下文。
+
+每个开发场景的 `Review` 节点还携带各自的一句话验收聚焦点：
 
 - **Feature**：核对约定验收标准、测试证据与失败路径。
 - **Bugfix**：核对根因、原失败用例前后结果及一条正常路径。
@@ -147,7 +153,7 @@ flowchart LR
 
 ## 6. 验收清单
 
-1. **拓扑与提示**：8 模板全部无同角色 `includesResult: true` 边；开发类首轮 `Review` 携带前置基线与修复输出；`Release --publish` 支持 Verifier 阻塞回流修复；默认步骤 prompt ≤40 词；场景化 `Review` 门禁互不相同。
+1. **拓扑与提示**：8 模板全部无同角色 `includesResult: true` 边；开发类首轮 `Review` 携带前置基线与修复输出；`Release --publish` 支持 Verifier 阻塞回流修复；默认步骤 prompt ≤80 词；场景化 `Review` 门禁互不相同；`Judge findings` 使用 `.explicit` 支持连续 2 轮 `Reject`/`Needs context` 争议停步交由用户裁决。
 2. **停步提醒**：`.explicit` 停步触发通知、Pane 状态与 Orbie `attention`，回复或 `complete-step` 后自动清除；`remindStep` 可直接催办当前停步步骤。
 3. **首轮作用域**：`firstRoundOnly` 在 Round 1 传文字与图片，Round 2+ 省略；旧配置维持原行为。
 4. **Release 前置校验与开关**：支持纯 JSON 与单个 ```` ```json ```` 围栏；校验失败将 `Verify candidate` 标为 `.failed` 暂停，Continue 可清除 `loopExitRequest` 重跑；脏 tracked 文件被拒绝，未跟踪打包产物不误报；`--no-artifacts` 保留审批门但跳过本地清单校验。

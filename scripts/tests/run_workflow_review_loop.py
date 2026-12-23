@@ -135,7 +135,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     reply = "DEVELOPMENT_DONE: implemented safe_divide in sample.py."
             elif invocation and "Only judge the findings" in prompt:
                 assert codex and "P2 REVIEW_FINDING" in prompt
-                reply = "Accepted: REVIEW_FINDING — add an explicit zero-denominator guard. Rejected: none. No repair performed yet."
+                if phase == 0:
+                    call = ("exec_command", {"cmd": f"ctrlx workflow complete-step --invocation {invocation} --json", "login": False})
+                else:
+                    reply = "Accepted: REVIEW_FINDING — add an explicit zero-denominator guard. Rejected: none. No repair performed yet."
             elif invocation and "Fix the Accepted findings" in prompt:
                 assert codex and "Accepted: REVIEW_FINDING" in "\n".join(text_values(messages)), "Developer lost its judgment context"
                 assert "Accepted: REVIEW_FINDING" not in prompt, "Completion-only edge forwarded a judgment"
