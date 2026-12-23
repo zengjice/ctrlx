@@ -7,6 +7,7 @@ public struct WorkbenchKeyboardCommands: Commands {
     private let settings: AppSettings
     private let openWorkflows: (@MainActor () -> Void)?
     @FocusedValue(\.workbenchMenuActions) private var actions
+    @Environment(\.openWindow) private var openWindow
 
     public init(settings: AppSettings, openWorkflows: (@MainActor () -> Void)? = nil) {
         self.settings = settings
@@ -38,6 +39,12 @@ public struct WorkbenchKeyboardCommands: Commands {
                 .disabled(actions?.showAgentNotes == nil)
         }
         CommandGroup(before: .windowList) {
+            Button("Show Rooms") {
+                NSApp.setActivationPolicy(.regular)
+                openWindow(id: "panes")
+                MenuBarExtraView.bringAppToFront()
+            }
+            .macKeyboardShortcut(.showRooms, settings: settings.keyboardShortcuts)
             Button("Workflows") {
                 if let show = actions?.showWorkflows {
                     show()
@@ -47,6 +54,7 @@ public struct WorkbenchKeyboardCommands: Commands {
             }
             .macKeyboardShortcut(.showWorkflows, settings: settings.keyboardShortcuts)
             .disabled(actions?.showWorkflows == nil && openWorkflows == nil)
+            Divider()
             Button("Switch Room…") { actions?.switchRoom?() }
                 .macKeyboardShortcut(.switchRoom, settings: settings.keyboardShortcuts)
                 .disabled(actions?.switchRoom == nil)

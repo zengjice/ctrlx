@@ -153,4 +153,108 @@ public extension Collection where Element == PaneState {
     var pendingSessionCount: Int {
         pendingAttentionPanes.count
     }
+
+    var pendingAttentionSummary: PendingAttentionSummary {
+        let pending = pendingAttentionPanes
+        let hasQuestions = pending.contains { pane in
+            guard !pane.showsWorkflowAttention else { return false }
+            if pane.agentSession?.hasPendingQuestions == true {
+                return true
+            }
+            if case .awaitingReplies = pane.agentSession?.state {
+                return true
+            }
+            return false
+        }
+        return PendingAttentionSummary(count: pending.count, hasQuestions: hasQuestions)
+    }
+}
+
+/// Scalar summary of panes that need user attention, letting status bars and
+/// toolbar badges observe only count/question transitions instead of full pane maps.
+public struct PendingAttentionSummary: Equatable, Sendable {
+    public var count: Int
+    public var hasQuestions: Bool
+
+    public var isEmpty: Bool {
+        count == 0
+    }
+
+    public init(count: Int = 0, hasQuestions: Bool = false) {
+        self.count = count
+        self.hasQuestions = hasQuestions
+    }
+
+    public static func + (lhs: Self, rhs: Self) -> Self {
+        Self(count: lhs.count + rhs.count, hasQuestions: lhs.hasQuestions || rhs.hasQuestions)
+    }
+}
+
+/// Projection of `PaneState` fields that affect sidebar grouping, sorting, or rows.
+/// Changes to non-sidebar fields (e.g. dimensions, recap, telemetry when hidden) compare equal.
+public struct SidebarPaneProjection: Equatable, Sendable {
+    public let paneId: String
+    public let sessionName: String
+    public let windowIndex: Int
+    public let tmuxWindowId: String?
+    public let paneIndex: Int
+    public let isWindowActive: Bool
+    public let isActive: Bool
+    public let workspaceIdentity: WorkspacePaneIdentity?
+    public let orbieHostID: UUID?
+    public let windowName: String
+    public let terminalTitle: String?
+    public let command: String?
+    public let currentPath: String?
+    public let gitBranch: String?
+    public let gitWorktreePath: String?
+    public let customDescription: String?
+    public let customColor: RoomColor?
+    public let customEmoji: String?
+    public let isPinned: Bool?
+    public let agentSession: AgentSession?
+    public let cliSessionState: CLIRoomState?
+    public let workflow: AgentWorkflowPaneStatus?
+    public let progress: TerminalProgressState?
+    public let lastAgentActivityAt: Date?
+    public let lastUserInteractionAt: Date?
+
+    public init(pane: PaneState) {
+        self.paneId = pane.paneId
+        self.sessionName = pane.sessionName
+        self.windowIndex = pane.windowIndex
+        self.tmuxWindowId = pane.tmuxWindowId
+        self.paneIndex = pane.paneIndex
+        self.isWindowActive = pane.isWindowActive
+        self.isActive = pane.isActive
+        self.workspaceIdentity = pane.workspaceIdentity
+        self.orbieHostID = pane.orbieHostID
+        self.windowName = pane.windowName
+        self.terminalTitle = pane.terminalTitle
+        self.command = pane.command
+        self.currentPath = pane.currentPath
+        self.gitBranch = pane.gitBranch
+        self.gitWorktreePath = pane.gitWorktreePath
+        self.customDescription = pane.customDescription
+        self.customColor = pane.customColor
+        self.customEmoji = pane.customEmoji
+        self.isPinned = pane.isPinned
+        self.agentSession = pane.agentSession
+        self.cliSessionState = pane.cliSessionState
+        self.workflow = pane.workflow
+        self.progress = pane.progress
+        self.lastAgentActivityAt = pane.lastAgentActivityAt
+        self.lastUserInteractionAt = pane.lastUserInteractionAt
+    }
+}
+
+/// Optional sidebar telemetry projection tracked only when the Token Usage field is enabled.
+public struct SidebarTelemetryProjection: Equatable, Sendable {
+    public let telemetry: SessionTelemetry?
+    public let permissionMode: String?
+
+    public init(pane: PaneState) {
+        self.telemetry = pane.telemetry
+        self.permissionMode = pane.permissionMode
+    }
 }

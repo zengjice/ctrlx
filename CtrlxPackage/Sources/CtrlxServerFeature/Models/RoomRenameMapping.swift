@@ -62,14 +62,15 @@ struct RoomRenameMapping: Equatable, Sendable {
 
 /// Observe routing identity only; agent activity and pane rendering updates are not layout changes.
 struct RemoteRoomStructure: Equatable {
-    struct Location: Equatable {
-        let sessionName: String
-        let windowID: String
-        let identity: WorkspacePaneIdentity?
-    }
+    typealias Location = RemoteRoomRoutingSnapshot.Location
 
     let locations: [PaneKey: Location]
     let scopes: [String: WorkspaceIdentityScope]
+
+    init(snapshot: RemoteRoomRoutingSnapshot) {
+        self.locations = snapshot.locations
+        self.scopes = snapshot.scopes
+    }
 
     init(panes: [PaneKey: PaneState], scopes: [String: WorkspaceIdentityScope] = [:]) {
         self.locations = panes.mapValues { Location(sessionName: $0.sessionName, windowID: $0.windowId, identity: $0.workspaceIdentity) }

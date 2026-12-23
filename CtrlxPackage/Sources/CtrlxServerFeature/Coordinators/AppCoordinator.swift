@@ -2848,6 +2848,55 @@
 
         // MARK: - Private Setup Methods
 
+        nonisolated static func parseCLISessionState(_ state: String) throws -> CLIRoomState? {
+            guard let parsed = CLIRoomState.parse(state) else {
+                throw APIError.notFound(
+                    "Unknown state '\(state)'. Use working, idle, waiting, or clear."
+                )
+            }
+            return switch parsed {
+            case let .set(value): value
+            case .clear: nil
+            }
+        }
+
+        static func applyCLISessionState(
+            _ override: CLIRoomState?,
+            paneId: String?,
+            sessionId: String?,
+            refreshedPanes: [PaneInfo],
+            currentPanes: [PaneInfo],
+            windowManager: MirrorWindowManager
+        ) -> Int {
+            windowManager.batchingDerivedSync {
+                // Reconcile the current snapshot, never an older result held across an actor hop.
+                windowManager.updatePaneStates(from: currentPanes)
+
+                let targets: [String]
+                if let paneId {
+                    targets = refreshedPanes.contains(where: { $0.paneId == paneId }) ? [paneId] : []
+                } else if let sessionId {
+                    targets = refreshedPanes.filter { $0.sessionName == sessionId }.map(\.paneId)
+                } else {
+                    let active = refreshedPanes.first(where: { $0.isActive && $0.isWindowActive })
+                    targets = active.map { [$0.paneId] } ?? []
+                }
+                let refreshedIdentities = Dictionary(
+                    refreshedPanes.map { ($0.paneId, $0.workspaceIdentity) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let currentIdentities = Dictionary(
+                    currentPanes.map { ($0.paneId, $0.workspaceIdentity) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let validatedTargets = targets.filter { target in
+                    guard let original = refreshedIdentities[target] ?? nil else { return false }
+                    return (currentIdentities[target] ?? nil) == original
+                }
+                return windowManager.setCLISessionState(override, forPanes: validatedTargets)
+            }
+        }
+
         /// Resolves the session a `set_title` / `set_color` request should
         /// target. Window/pane targeting is intentionally unsupported — the
         /// CLI flags only expose `--session`, and `paneId` (when present) is
@@ -3112,39 +3161,17 @@
                     try await tmux.killSession(sessionId)
                 },
                 onSessionSetState: { [tmux, winManager, weak self] state, paneId, sessionId in
-                    guard let parsed = CLIRoomState.parse(state) else {
-                        throw APIError.notFound(
-                            "Unknown state '\(state)'. Use working, idle, waiting, or clear."
-                        )
-                    }
-                    let override: CLIRoomState? = switch parsed {
-                    case let .set(value): value
-                    case .clear: nil
-                    }
+                    let override = try Self.parseCLISessionState(state)
                     let panes = await tmux.refreshPanes()
                     return await MainActor.run { () -> Int in
-                        // Reconcile the current snapshot, never an older result held across an actor hop.
-                        winManager.updatePaneStates(from: tmux.panes)
-
-                        let targets: [String]
-                        if let paneId {
-                            targets = panes.contains(where: { $0.paneId == paneId }) ? [paneId] : []
-                        } else if let sessionId {
-                            let matching = panes.filter { $0.sessionName == sessionId }
-                            targets = matching.map(\.paneId)
-                        } else {
-                            let active = panes.first(where: { $0.isActive && $0.isWindowActive })
-                            targets = active.map { [$0.paneId] } ?? []
-                        }
-                        var applied = 0
-                        for target in targets {
-                            guard
-                                let original = panes.first(where: { $0.paneId == target })?.workspaceIdentity,
-                                tmux.panes.first(where: { $0.paneId == target })?.workspaceIdentity == original else { continue }
-                            if winManager.setCLISessionState(override, for: target) {
-                                applied += 1
-                            }
-                        }
+                        let applied = Self.applyCLISessionState(
+                            override,
+                            paneId: paneId,
+                            sessionId: sessionId,
+                            refreshedPanes: panes,
+                            currentPanes: tmux.panes,
+                            windowManager: winManager
+                        )
                         if applied > 0 {
                             Task {
                                 await self?.connectedViewerManager?.pushSessionStateToAll()

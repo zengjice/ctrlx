@@ -23,6 +23,13 @@
     final public class AppShutdownDelegate: NSObject, NSApplicationDelegate, @preconcurrency CXBrowserTerminationDelegate {
         public var onOpenFiles: (@MainActor ([URL]) -> Void)?
 
+        /// Invoked once when AppKit finishes launching the application.
+        public var onDidFinishLaunching: (@MainActor () -> Void)?
+
+        public func applicationDidFinishLaunching(_: Notification) {
+            onDidFinishLaunching?()
+        }
+
         public func application(_: NSApplication, open urls: [URL]) {
             onOpenFiles?(urls)
         }

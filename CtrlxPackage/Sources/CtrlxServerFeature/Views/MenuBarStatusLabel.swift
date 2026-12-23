@@ -19,22 +19,11 @@ public struct MenuBarStatusLabel: View {
     }
 
     public var body: some View {
-        let pendingCount = totalPendingSessionCount
-        MenuBarLabel(pendingCount: pendingCount, lowQuotaCount: dashboard.quotaSummaries().filter(\.isLow).count)
+        let pendingCount = windowManager.pendingSessionCount + (remoteStore?.pendingSessionCount ?? 0)
+        MenuBarLabel(pendingCount: pendingCount, lowQuotaCount: dashboard.lowQuotaCount)
             .onChange(of: pendingCount, initial: true) { _, count in
                 // Keep the service's activation-policy badge restoration.
                 dockIconService.setBadgeCount(count)
             }
-    }
-
-    private var totalPendingSessionCount: Int {
-        let localCount = windowManager.pendingSessionCount
-        // Same-named sessions and pane numbers on different Hosts stay distinct.
-        let remoteCount = remoteStore.map { store in
-            Dictionary(grouping: store.paneStates, by: \.key.pairId)
-                .values
-                .reduce(0) { $0 + $1.map(\.value).pendingSessionCount }
-        } ?? 0
-        return localCount + remoteCount
     }
 }

@@ -18,58 +18,79 @@ struct DashboardQuotaToolbar: View {
         case overflow(Int)
     }
 
+    static let maxVisibleAccounts = 4
+    static let itemSize: CGFloat = 32
+    static let itemSpacing: CGFloat = 6
+    static let itemStride: CGFloat = itemSize + itemSpacing
+
+    static func idealWidth(for total: Int) -> CGFloat {
+        guard total > 0 else { return 0 }
+        let slots = min(total, maxVisibleAccounts) + (total > maxVisibleAccounts ? 1 : 0)
+        return CGFloat(slots) * itemStride - itemSpacing
+    }
+
+    static func availableWidth(for total: Int, windowWidth: CGFloat) -> CGFloat {
+        min(idealWidth(for: total), max(itemSize, windowWidth - 800))
+    }
+
+    /// Computes how many quota rings fit inside `availableWidth` in O(1), replacing
+    /// `ViewThatFits { ForEach }` which forced multi-pass layout fitting in `NSToolbarItemViewer`.
+    static func visibleAccountCount(total: Int, availableWidth: CGFloat) -> Int {
+        guard total > 0 else { return 0 }
+        if total <= maxVisibleAccounts, availableWidth >= idealWidth(for: total) {
+            return total
+        }
+        let slots = Int(floor((availableWidth + itemSpacing) / itemStride))
+        return max(0, min(min(maxVisibleAccounts, total - 1), slots - 1))
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 15)) { _ in
-            // Store updates can arrive between timer ticks; judge them against now.
-            let now = Date()
-            let accounts = DashboardToolbarItem.items(in: store.hosts, at: now)
-            if !accounts.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    ForEach((0...min(4, accounts.count)).reversed(), id: \.self) { count in
-                        strip(accounts: accounts, count: count)
-                            .fixedSize()
-                    }
-                }
-                // AppKit treats a SwiftUI toolbar item's ideal width as fixed. Give it
-                // a bounded width before it decides which native toolbar items to overflow.
-                .frame(width: min(idealWidth(accounts.count), max(32, windowWidth - 800)), height: 32, alignment: .leading)
-                .background(DashboardQuotaPopover(width: $windowWidth, isPresented: Binding(
-                    get: { presentation != nil },
-                    set: {
-                        if !$0 {
+        if !store.hosts.isEmpty {
+            TimelineView(.periodic(from: .now, by: 15)) { _ in
+                // Store updates can arrive between timer ticks; judge them against now.
+                let now = Date()
+                let accounts = DashboardToolbarItem.items(in: store.hosts, at: now)
+                if !accounts.isEmpty {
+                    let width = Self.availableWidth(for: accounts.count, windowWidth: windowWidth)
+                    let count = Self.visibleAccountCount(total: accounts.count, availableWidth: width)
+                    strip(accounts: accounts, count: count)
+                        // AppKit treats a SwiftUI toolbar item's ideal width as fixed. Give it
+                        // a bounded width before it decides which native toolbar items to overflow.
+                        .frame(width: width, height: Self.itemSize, alignment: .leading)
+                        .background(DashboardQuotaPopover(width: $windowWidth, isPresented: Binding(
+                            get: { presentation != nil },
+                            set: {
+                                if !$0 {
+                                    presentation = nil
+                                }
+                            }
+                        )) {
+                            popover(accounts: accounts, at: now)
+                                .padding(16)
+                                .frame(width: 340)
+                        })
+                        .task(id: hoveredID) {
+                            if case .account = presentation {
+                                return
+                            }
+                            if case .overflow = presentation {
+                                return
+                            }
                             presentation = nil
+                            guard let hoveredID else {
+                                return
+                            }
+                            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+                            guard case nil = presentation else { return }
+                            presentation = .summary(hoveredID)
                         }
-                    }
-                )) {
-                    popover(accounts: accounts, at: now)
-                        .padding(16)
-                        .frame(width: 340)
-                })
-                .task(id: hoveredID) {
-                    if case .account = presentation {
-                        return
-                    }
-                    if case .overflow = presentation {
-                        return
-                    }
-                    presentation = nil
-                    guard let hoveredID else {
-                        return
-                    }
-                    do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-                    guard case nil = presentation else { return }
-                    presentation = .summary(hoveredID)
-                }
-                .onDisappear {
-                    presentation = nil
-                    hoveredID = nil
+                        .onDisappear {
+                            presentation = nil
+                            hoveredID = nil
+                        }
                 }
             }
         }
-    }
-
-    private func idealWidth(_ total: Int) -> CGFloat {
-        CGFloat(max(1, min(total, 4) + (total > 4 ? 1 : 0)) * 38 - 6)
     }
 
     private func strip(accounts: [DashboardToolbarItem], count: Int) -> some View {

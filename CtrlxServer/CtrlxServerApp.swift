@@ -18,6 +18,7 @@ enum CtrlxAppEntry {
 struct TmuxPaneMirrorApp: App {
     @State private var ipaFiles: IPAFileIntegration
     @State private var coordinator: AppCoordinator
+    @State private var statusBarController: MacStatusBarController
     @State private var showingTmuxInstallGuide: Bool
     @State private var showingLaunchAtLoginPrompt = false
     @NSApplicationDelegateAdaptor private var shutdownDelegate: AppShutdownDelegate
@@ -411,12 +412,18 @@ struct TmuxPaneMirrorApp: App {
         _ipaFiles = State(initialValue: ipaFiles)
         let coord = AppCoordinator()
         _coordinator = State(initialValue: coord)
+        let statusBar = MacStatusBarController(coordinator: coord, ipaFiles: ipaFiles)
+        _statusBarController = State(initialValue: statusBar)
+        shutdownDelegate.onDidFinishLaunching = {
+            statusBar.start(deferServicesUntilTmuxInstalled: !tmuxFound)
+        }
         shutdownDelegate.onOpenFiles = { ipaFiles.receive($0) }
         // Wire cleanup before any delegate calls can fire. applicationShouldTerminate
         // returns .terminateNow when onShouldTerminate is nil; setting it here (in
         // @MainActor init) ensures it is never nil when the delegate is invoked —
         // SwiftUI can call NSApp.terminate during scene setup on .regular-policy apps.
         shutdownDelegate.onShouldTerminate = {
+            statusBar.stop()
             await coord.shutdown()
         }
         shutdownDelegate.installNativeTerminationHandling()
@@ -424,6 +431,10 @@ struct TmuxPaneMirrorApp: App {
     }
 
     var body: some Scene {
+        let _ = statusBarController.configureWindowActions(
+            openWindow: openWindow,
+            openSettings: openSettings
+        )
         // AppShutdownDelegate routes IPA files to a specific installer window.
         // Prevent SwiftUI from also opening an unrelated or empty scene.
         appScenes.handlesExternalEvents(matching: [])
@@ -457,7 +468,8 @@ struct TmuxPaneMirrorApp: App {
                     }
                 }
                 .sheet(isPresented: $showingTmuxInstallGuide, onDismiss: {
-                    // After tmux is found, proceed with launch-at-login prompt
+                    // After tmux is found, start host services and proceed with launch-at-login prompt
+                    statusBarController.startServicesIfNeeded()
                     Task { await checkForLaunchAtLoginPrompt() }
                 }) {
                     TmuxInstallationGuideView { foundPath in
@@ -592,40 +604,6 @@ struct TmuxPaneMirrorApp: App {
         }
         .defaultSize(width: 860, height: 680)
         .windowResizability(.contentMinSize)
-
-        // Menu bar extra - always visible, main entry point to the app
-        MenuBarExtra {
-            MenuBarExtraView()
-                .labelStyle(.titleAndIcon)
-                .environment(coordinator.windowManager)
-                .environment(coordinator.settings)
-                .environment(coordinator)
-        } label: {
-            MenuBarStatusLabel(
-                windowManager: coordinator.windowManager,
-                remoteStore: coordinator.remoteRoomStore,
-                dashboard: coordinator.dashboardStore
-            )
-            .handleIPAFileRequests(ipaFiles)
-            .orbiePanelIntegration(coordinator: coordinator)
-            .task { await coordinator.cliInstaller.setupAutomatically() }
-            .task {
-                coordinator.settings.applyAppearance()
-                // Capture the Settings-opening action once at launch so a
-                // non-view context (the license trial-expiry notification
-                // tap handler) can open Settings later. `MenuBarLabel` is
-                // the menu bar icon itself, so — unlike the Panes window's
-                // content — it's guaranteed to run even if no window is
-                // ever shown (issue #392, Task 14).
-                coordinator.openSettingsAction = { openSettings() }
-                coordinator.openWorkflowsAction = { openWindow(id: "workflows") }
-            }
-            .task(id: showingTmuxInstallGuide) {
-                guard !showingTmuxInstallGuide else { return }
-                await coordinator.setupAllServices()
-                await coordinator.dashboardStore.monitor(endpoints: coordinator.dashboardEndpoints)
-            }
-        }
     }
 
     /// Checks if we should show the launch at login prompt.
