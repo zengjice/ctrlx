@@ -45,6 +45,7 @@ actor HostTerminalConnection {
     private var pendingFit: FitProjection?
     private var fitWorker: Task<Void, Never>?
     private var uiBytes = 0
+    private var maxUIBytes = 4 * 1_024 * 1_024
     private var uiWorker: Task<Void, Never>?
     private var commands: [(CommandMessage, ContinuousClock.Instant, Int, Bool)] = []
     private var commandBytes = 0
@@ -107,7 +108,7 @@ actor HostTerminalConnection {
                 }
                 let message: WebSocketMessage
                 if RelayTransportFrame.recognizes(bytes) {
-                    let frame = try RelayTransportFrame(decoding: bytes)
+                    let frame = try RelayTransportFrame(decoding: bytes, maxChunkBytes: RelayTransportConfig.maximumChunkBytes)
                     if frame.isAcknowledgement {
                         _ = try await transport.receive(bytes)
                         continue
@@ -125,6 +126,9 @@ actor HostTerminalConnection {
                 switch decrypted {
                 case let .hostRegistered(registration):
                     relayAdvertisedTransport = registration.relayTransportVersion == RelayTransportFrame.version
+                    maxUIBytes = (registration.relayTransportConfig?.isExpanded == true ? 8 : 4) * 1_024 * 1_024
+                case let .relayTransportConfig(config):
+                    maxUIBytes = (config.isExpanded ? 8 : 4) * 1_024 * 1_024
                 case .ping:
                     _ = await sendPlain(.pong)
                     continue
@@ -162,7 +166,7 @@ actor HostTerminalConnection {
                     startCommands()
                 } else {
                     let size = try RelayPayloadLimits.encodeFrame(message).count
-                    guard uiMessages.count < 1_024, uiBytes + size <= 4 * 1_024 * 1_024 else {
+                    guard uiMessages.count < 1_024, uiBytes + size <= maxUIBytes else {
                         throw RelayTransportError.disconnected
                     }
                     let deadline: ContinuousClock.Instant?

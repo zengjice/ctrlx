@@ -741,4 +741,50 @@ struct FileBrowserLayoutTests {
         #expect(!tabs.tabOrder.contains(.fileExplorer))
         #expect(tabs.selectedRight == tabs.openFileTabs.first.map { .file($0.id) })
     }
+
+    @Test
+    func downloadSupportsNegotiated512KiBChunksAndDefaultsTo128KiB() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-host-dl-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("archive.dmg")
+        let payload = Data((0..<(700 * 1_024)).map { UInt8($0 % 251) })
+        try payload.write(to: file)
+
+        let host = HostFileBrowser()
+        guard case let .info(info) = try await host.request(.info(path: file.path)) else {
+            Issue.record("Expected info")
+            return
+        }
+        // Default request without maxDownloadChunkBytes keeps 128 KiB compatibility.
+        guard case let .chunk(legacy) = try await host.request(.download(path: info.path, offset: 0, revision: info.revision)) else {
+            Issue.record("Expected legacy chunk")
+            return
+        }
+        #expect(legacy.data.count == FileBrowserLimits.chunkBytes)
+        #expect(legacy.data == payload.prefix(FileBrowserLimits.chunkBytes))
+
+        // Negotiated 512 KiB download returns full 512 KiB chunk.
+        guard
+            case let .chunk(large) = try await host.request(
+                .download(path: info.path, offset: 0, revision: info.revision),
+                maxDownloadChunkBytes: FileBrowserLimits.largeDownloadChunkBytes
+            ) else {
+            Issue.record("Expected 512 KiB chunk")
+            return
+        }
+        #expect(large.data.count == FileBrowserLimits.largeDownloadChunkBytes)
+        #expect(large.data == payload.prefix(FileBrowserLimits.largeDownloadChunkBytes))
+
+        // Oversized hint is clamped to 512 KiB; tail read returns exact remaining bytes.
+        guard
+            case let .chunk(tail) = try await host.request(
+                .download(path: info.path, offset: FileBrowserLimits.largeDownloadChunkBytes, revision: info.revision),
+                maxDownloadChunkBytes: 4 * 1_024 * 1_024
+            ) else {
+            Issue.record("Expected tail chunk")
+            return
+        }
+        #expect(tail.data == payload.dropFirst(FileBrowserLimits.largeDownloadChunkBytes))
+    }
 }

@@ -9,18 +9,21 @@ actor RelayService {
     private let connectionHub: ConnectionHub
     private let pushQueue: APNsSendQueue?
     private let metricsService: MetricsService
+    private let accessService: RelayAccessService?
     private let logger = Logger(label: "relay-service")
 
     init(
         pairingService: PairingService,
         connectionHub: ConnectionHub,
         pushQueue: APNsSendQueue?,
-        metricsService: MetricsService
+        metricsService: MetricsService,
+        accessService: RelayAccessService? = nil
     ) {
         self.pairingService = pairingService
         self.connectionHub = connectionHub
         self.pushQueue = pushQueue
         self.metricsService = metricsService
+        self.accessService = accessService
     }
 
     // MARK: - Connection Notifications
@@ -200,8 +203,28 @@ actor RelayService {
 
     // MARK: - Registration Handlers
 
+    private func recommendedTransportConfig(pairId: String, deviceType: DeviceType) async -> RelayTransportConfig {
+        guard let accessService else {
+            return RelayTransportConfig.recommended(rateLimitBitsPerSecond: nil)
+        }
+        guard let accountID = await connectionHub.getConnection(pairId: pairId, deviceType: deviceType)?.principal?.accountID else {
+            return .legacyDefault
+        }
+        do {
+            let bps = try await accessService.accountRateLimitBitsPerSecond(accountID: accountID)
+            return RelayTransportConfig.recommended(rateLimitBitsPerSecond: bps)
+        } catch {
+            return .legacyDefault
+        }
+    }
+
     private func handleHostRegistration(_ registration: RegisterHostMessage, pairId: String) async {
-        await connectionHub.setTransportVersion(registration.relayTransportVersion, pairId: pairId, deviceType: .host)
+        await connectionHub.setTransportVersion(
+            registration.relayTransportVersion,
+            maxChunkBytes: registration.maxRelayTransportChunkBytes,
+            pairId: pairId,
+            deviceType: .host
+        )
         // Store host's public key, username, and current device name for the pair.
         // Updating the name here lets the host change its display name and have
         // viewers pick it up on the next connection without re-pairing.
@@ -218,6 +241,8 @@ actor RelayService {
 
         // Get viewer public key if available
         let viewerKeyInfo = await pairingService.getViewerPublicKey(pairId: pairId)
+        let transportConfig = await recommendedTransportConfig(pairId: pairId, deviceType: .host)
+        await connectionHub.recordSentTransportConfig(transportConfig, pairId: pairId, deviceType: .host)
 
         logger.info("Host registration complete", metadata: [
             "pairId": "\(pairId)",
@@ -231,7 +256,8 @@ actor RelayService {
             viewerDeviceName: viewerDeviceName,
             viewerPublicKey: viewerKeyInfo?.key,
             viewerPublicKeyId: viewerKeyInfo?.keyId,
-            relayTransportVersion: RelayTransportFrame.version
+            relayTransportVersion: RelayTransportFrame.version,
+            relayTransportConfig: transportConfig
         )
 
         await connectionHub.send(.hostRegistered(response), to: pairId, deviceType: .host)
@@ -264,7 +290,12 @@ actor RelayService {
     }
 
     private func handleViewerRegistration(_ registration: RegisterViewerMessage, pairId: String) async {
-        await connectionHub.setTransportVersion(registration.relayTransportVersion, pairId: pairId, deviceType: .viewer)
+        await connectionHub.setTransportVersion(
+            registration.relayTransportVersion,
+            maxChunkBytes: registration.maxRelayTransportChunkBytes,
+            pairId: pairId,
+            deviceType: .viewer
+        )
         // Store viewer's public key and current device name for the pair.
         // Updating the name here lets the user rename their iOS device in
         // settings and have hosts pick up the new name on the next reconnect.
@@ -281,6 +312,8 @@ actor RelayService {
 
         // Get host public key if available
         let hostKeyInfo = await pairingService.getHostPublicKey(pairId: pairId)
+        let transportConfig = await recommendedTransportConfig(pairId: pairId, deviceType: .viewer)
+        await connectionHub.recordSentTransportConfig(transportConfig, pairId: pairId, deviceType: .viewer)
 
         logger.info("Viewer registration complete", metadata: [
             "pairId": "\(pairId)",
@@ -295,7 +328,8 @@ actor RelayService {
             hostPublicKey: hostKeyInfo?.key,
             hostPublicKeyId: hostKeyInfo?.keyId,
             hostUsername: hostUsername,
-            relayTransportVersion: RelayTransportFrame.version
+            relayTransportVersion: RelayTransportFrame.version,
+            relayTransportConfig: transportConfig
         )
 
         await connectionHub.send(.viewerRegistered(response), to: pairId, deviceType: .viewer)

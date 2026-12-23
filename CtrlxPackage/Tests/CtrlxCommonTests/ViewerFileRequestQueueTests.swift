@@ -194,4 +194,48 @@ struct ViewerFileRequestQueueTests {
         try await queuedThumb.value
         #expect(queue.hasSlot(queuedThumbID))
     }
+
+    @Test
+    func downloadsUseBackgroundSlotsAndExpandedConcurrencyPreservesInteractiveSlots() async throws {
+        let queue = ViewerFileRequestQueue()
+        defer { queue.reset() }
+        let download = BrowseFiles(.download(path: "/Host/large.dmg", offset: 0, revision: "1")).commandType
+        let browse = BrowseFiles(.list(path: "/Host", offset: 0, includeHidden: false)).commandType
+
+        // Default queue (4 slots, 1 reserved): 3 downloads run, 4th queues, interactive takes slot 4.
+        let legacyDownloads = (0..<3).map { _ in UUID() }
+        for id in legacyDownloads {
+            try await queue.acquire(id, command: download)
+        }
+        let queuedLegacyID = UUID()
+        let queuedLegacy = Task { try await queue.acquire(queuedLegacyID, command: download) }
+        try await waitForWaiter(queue)
+        let interactiveID = UUID()
+        try await queue.acquire(interactiveID, command: browse)
+        #expect(queue.hasSlot(interactiveID) && !queue.hasSlot(queuedLegacyID))
+
+        // Expanding to 6 slots / 2 reserved admits 4 concurrent downloads once interactive finishes,
+        // while keeping 2 dedicated slots available for interactive requests.
+        queue.configure(limit: FileBrowserLimits.expandedConcurrentRequests, reservedInteractiveSlots: 2)
+        #expect(!queue.hasSlot(queuedLegacyID))
+        queue.release(interactiveID)
+        try await queuedLegacy.value
+        #expect(queue.hasSlot(queuedLegacyID))
+
+        // 5th download queues while 2 interactive requests still acquire immediately (slots 5 and 6).
+        let fifthDownloadID = UUID()
+        let fifthDownload = Task { try await queue.acquire(fifthDownloadID, command: download) }
+        try await waitForWaiter(queue)
+        let firstInteractiveID = UUID()
+        let secondInteractiveID = UUID()
+        try await queue.acquire(firstInteractiveID, command: browse)
+        try await queue.acquire(secondInteractiveID, command: browse)
+        #expect(queue.hasSlot(firstInteractiveID) && queue.hasSlot(secondInteractiveID) && !queue.hasSlot(fifthDownloadID))
+
+        queue.release(firstInteractiveID)
+        queue.release(secondInteractiveID)
+        queue.release(legacyDownloads[0])
+        try await fifthDownload.value
+        #expect(queue.hasSlot(fifthDownloadID))
+    }
 }

@@ -2,6 +2,7 @@ import Crypto
 import CtrlxNetworking
 import Foundation
 import NIOPosix
+import Synchronization
 
 struct RelayPrincipal: Sendable {
     let credentialHash: String
@@ -31,16 +32,32 @@ public struct RelayAccountConfiguration: Codable, Sendable {
 /// or Swift's cooperative executor. Transactions also coordinate admin processes.
 final public class RelayAccessService: Sendable {
     public static let defaultRateLimitBitsPerSecond: Int64 = 2_500_000
+    static let cacheTTL: Duration = .seconds(1)
+    static let flushByteThreshold: Int64 = 1_048_576
+    static let flushTimeThreshold: Duration = .milliseconds(500)
+
     let authenticationHelpMessage: String?
     private let pool: NIOThreadPool
     private let database: RelaySQLite
     private let rateLimiter = RelayAccountRateLimiter()
+    private let ledger: UsageLedger
+    private let rateChangeHandler = Mutex<(@Sendable (String, Int64) async -> Void)?>(nil)
 
     private init(pool: NIOThreadPool, database: RelaySQLite, authenticationHelpMessage: String?) {
         self.pool = pool
         self.database = database
         let help = authenticationHelpMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.authenticationHelpMessage = help.isEmpty ? nil : help
+        self.ledger = UsageLedger(pool: pool, database: database)
+    }
+
+    func setOnAccountRateChanged(_ handler: (@Sendable (String, Int64) async -> Void)?) {
+        rateChangeHandler.withLock { $0 = handler }
+    }
+
+    private func notifyRateChangeIfNeeded(_ changedRate: (accountID: String, bitsPerSecond: Int64)?) async {
+        guard let changedRate, let handler = rateChangeHandler.withLock({ $0 }) else { return }
+        await handler(changedRate.accountID, changedRate.bitsPerSecond)
     }
 
     public static func open(directory: URL, authenticationHelpMessage: String? = nil) async throws -> RelayAccessService {
@@ -67,9 +84,46 @@ final public class RelayAccessService: Sendable {
     }
 
     public func shutdown() async throws {
+        var flushError: (any Error)?
+        do {
+            try await ledger.shutdownAndFlushAll()
+        } catch {
+            flushError = error
+        }
         let database = database
         try await pool.runIfActive { try database.close() }
         try await pool.shutdownGracefully()
+        if let flushError {
+            throw flushError
+        }
+    }
+
+    func flush(account accountID: String) async {
+        do {
+            try await ledger.flush(accountID: accountID)
+        } catch {
+            // Best-effort flush on disconnect; remaining bytes stay pending in memory
+            // until the next successful flush or shutdown.
+        }
+    }
+
+    func invalidateCache(accountID: String? = nil, pairID: String? = nil) async {
+        await ledger.invalidate(accountID: accountID, pairID: pairID)
+        if let accountID {
+            await rateLimiter.invalidate(account: accountID)
+        } else {
+            await rateLimiter.invalidateAll()
+        }
+    }
+
+    func ledgerFlushCount() async -> Int {
+        await ledger.flushTransactionCount
+    }
+
+    func accountRateLimitBitsPerSecond(accountID: String) async throws -> Int64 {
+        let result = try await ledger.rateLimitBitsPerSecond(accountID: accountID)
+        await notifyRateChangeIfNeeded(result.changedRate)
+        return result.bitsPerSecond
     }
 
     func perform<T: Sendable>(_ body: @escaping @Sendable (RelaySQLite) throws -> T) async throws -> T {
@@ -109,42 +163,51 @@ final public class RelayAccessService: Sendable {
 
     func admit(_ principal: RelayPrincipal, bytes: Int, now: Date = Date()) async throws -> RelayQuotaStatus {
         guard bytes >= 0 else { throw RelaySQLite.Failure(description: "Invalid traffic size") }
-        return try await perform { db in
-            let status = try db.allowance(principal, bytes: bytes, now: now)
-            if bytes > 0 {
-                try db.query(
-                    "UPDATE usage SET used_bytes=used_bytes+? WHERE account_id=? AND period=?",
-                    [.integer(Int64(bytes)), .text(principal.accountID), .text(status.period)]
-                )
-                try db.bump(principal.accountID)
-            }
-            return try db.quota(account: principal.accountID, now: now)
-        }
+        let result = try await ledger.admit(principal, bytes: bytes, now: now)
+        await notifyRateChangeIfNeeded(result.changedRate)
+        return result.status
     }
 
     func pace(_ principal: RelayPrincipal, bytes: Int) async throws {
         guard bytes >= 0 else { throw RelaySQLite.Failure(description: "Invalid traffic size") }
-        try await rateLimiter.wait(account: principal.accountID, bytes: bytes) {
-            try await self.perform { db in
-                _ = try db.allowance(principal, bytes: bytes, now: Date())
-                guard
-                    let row = try db.query("SELECT rate_limit_bps FROM accounts WHERE id=?", [.text(principal.accountID)]).first,
-                    let rate = row["rate_limit_bps"].flatMap(Int64.init), rate > 0 else {
-                    throw RelaySQLite.Failure(description: "Invalid account rate limit")
-                }
-                return rate
-            }
+        // Verify credential, enabled state, and remaining monthly quota before
+        // entering the bandwidth queue so exhausted accounts fail immediately
+        // without sleeping or charging.
+        let initial = try await ledger.checkAllowanceAndRate(principal, bytes: bytes, now: Date())
+        await notifyRateChangeIfNeeded(initial.changedRate)
+        guard bytes > 0 else { return }
+        try await rateLimiter.wait(account: principal.accountID, bytes: bytes, initialRate: initial.sample) {
+            let refreshed = try await self.ledger.checkAllowanceAndRate(principal, bytes: bytes, now: Date())
+            await self.notifyRateChangeIfNeeded(refreshed.changedRate)
+            return refreshed.sample
         }
     }
 
     public func status(token: String, requireAccount: Bool = false, now: Date = Date()) async throws -> RelayQuotaStatus {
-        try await perform { db in
-            let principal = try db.principal(hash: Self.digest(token))
+        let hash = Self.digest(token)
+        if let cachedAccount = await ledger.cachedAccountID(forCredentialHash: hash) {
+            try await ledger.flush(accountID: cachedAccount)
+        }
+        let resolved: (accountID: String, status: RelayQuotaStatus) = try await perform { db in
+            let principal = try db.principal(hash: hash)
             guard !requireAccount || principal.role == "account" else {
                 throw RelayAccessFailure(code: .accessDenied, message: "Enter an account access key, not a pairing credential.")
             }
-            return try db.quota(account: principal.accountID, now: now)
+            return try (principal.accountID, db.quota(account: principal.accountID, now: now))
         }
+        // If another credential for the same account had unflushed bytes (e.g.
+        // host traffic queried via account key), flush once and re-read exact usage.
+        if await ledger.hasPendingBytes(accountID: resolved.accountID) {
+            try await ledger.flush(accountID: resolved.accountID)
+            return try await perform { db in
+                let principal = try db.principal(hash: hash)
+                guard !requireAccount || principal.role == "account" else {
+                    throw RelayAccessFailure(code: .accessDenied, message: "Enter an account access key, not a pairing credential.")
+                }
+                return try db.quota(account: principal.accountID, now: now)
+            }
+        }
+        return resolved.status
     }
 
     public func createAccount(name: String, monthlyBytes: Int64, rateLimitBitsPerSecond: Int64 = defaultRateLimitBitsPerSecond) async throws -> RelayAccountKey {
@@ -167,7 +230,9 @@ final public class RelayAccessService: Sendable {
     }
 
     public func accountStatus(account: String, now: Date = Date()) async throws -> RelayQuotaStatus {
-        try await perform { db in try db.quota(account: db.accountID(account), now: now) }
+        let id = try await perform { db in try db.accountID(account) }
+        try await ledger.flush(accountID: id)
+        return try await perform { db in try db.quota(account: id, now: now) }
     }
 
     public func accountConfiguration(account: String) async throws -> RelayAccountConfiguration {
@@ -197,7 +262,9 @@ final public class RelayAccessService: Sendable {
             throw RelaySQLite.Failure(description: "Positive quota, request ID and reason are required")
         }
         let start = try RelayBillingPeriod(month: month).start
-        return try await perform { db in
+        let resolvedID = try await perform { db in try db.accountID(account) }
+        try await ledger.flush(accountID: resolvedID)
+        let result = try await perform { db in
             let account = try db.accountID(account)
             if let row = try db.query("SELECT * FROM adjustments WHERE request_id=?", [.text(requestID)]).first {
                 guard
@@ -234,11 +301,15 @@ final public class RelayAccessService: Sendable {
             try db.bump(account)
             return try db.quota(account: account, now: start)
         }
+        await invalidateCache(accountID: resolvedID)
+        return result
     }
 
     public func setAccount(account: String, enabled: Bool? = nil, monthlyBytes: Int64? = nil, rateLimitBitsPerSecond: Int64? = nil) async throws {
         guard monthlyBytes.map({ $0 >= 0 }) ?? true else { throw RelaySQLite.Failure(description: "Invalid monthly quota") }
         guard rateLimitBitsPerSecond.map({ $0 > 0 }) ?? true else { throw RelaySQLite.Failure(description: "Invalid account rate limit") }
+        let resolvedID = try await perform { db in try db.accountID(account) }
+        try await ledger.flush(accountID: resolvedID)
         try await perform { db in
             let account = try db.accountID(account)
             if let enabled {
@@ -254,11 +325,18 @@ final public class RelayAccessService: Sendable {
             }
             try db.bump(account)
         }
+        await invalidateCache(accountID: resolvedID)
+        if let rateLimitBitsPerSecond {
+            await ledger.recordNotifiedRate(accountID: resolvedID, bitsPerSecond: rateLimitBitsPerSecond)
+            await notifyRateChangeIfNeeded((resolvedID, rateLimitBitsPerSecond))
+        }
     }
 
     public func rotateKey(account: String, revokePairs: Bool = false) async throws -> RelayAccountKey {
         let key = Self.newKey()
-        return try await perform { db in
+        let resolvedID = try await perform { db in try db.accountID(account) }
+        try await ledger.flush(accountID: resolvedID)
+        let result = try await perform { db in
             let account = try db.accountID(account)
             try db.query(revokePairs ? "DELETE FROM credentials WHERE account_id=?" : "DELETE FROM credentials WHERE account_id=? AND role='account'", [.text(account)])
             try db.query(
@@ -268,12 +346,640 @@ final public class RelayAccessService: Sendable {
             try db.bump(account)
             return RelayAccountKey(accountID: account, key: key)
         }
+        await invalidateCache(accountID: resolvedID)
+        return result
     }
 
     public func revokePair(_ pairID: String) async throws {
         try await perform { db in
             try db.query("DELETE FROM credentials WHERE pair_id=?", [.text(pairID)])
         }
+        await invalidateCache(pairID: pairID)
+    }
+}
+
+/// In-memory hard-enforced quota ledger with batched additive SQLite flushes.
+/// Keeps monthly limits exact to the byte while collapsing per-chunk fsyncs
+/// into single additive `UPDATE usage SET used_bytes = used_bytes + ?` writes
+/// triggered at 1 MiB, 500 ms, quota exhaustion, status queries, disconnect,
+/// or shutdown.
+private actor UsageLedger {
+    private struct PeriodKey: Hashable {
+        let accountID: String
+        let period: String
+    }
+
+    private struct AccountSnapshot {
+        var accountName: String
+        var enabled: Bool
+        var rateLimitBitsPerSecond: Int64
+        var revision: Int64
+        var refreshedAt: ContinuousClock.Instant
+    }
+
+    private struct PeriodState {
+        var resetsAt: Date
+        var baseBytes: Int64
+        var extraBytes: Int64
+        var persistedUsedBytes: Int64
+        var flushingBytes: Int64 = 0
+        var pendingBytes: Int64 = 0
+        var firstPendingAt: ContinuousClock.Instant?
+        var refreshedAt: ContinuousClock.Instant
+        var hasWriteFailure = false
+        var consecutiveFlushFailures = 0
+
+        var totalBytes: Int64 {
+            baseBytes + extraBytes
+        }
+
+        var effectiveUsedBytes: Int64 {
+            persistedUsedBytes + flushingBytes + pendingBytes
+        }
+
+        var remainingBytes: Int64 {
+            max(0, totalBytes - effectiveUsedBytes)
+        }
+    }
+
+    private struct CredentialEntry {
+        let principal: RelayPrincipal
+        let expiresAt: ContinuousClock.Instant
+    }
+
+    private struct ReloadedAccount: Sendable {
+        let status: RelayQuotaStatus
+        let rateLimitBitsPerSecond: Int64
+    }
+
+    private let pool: NIOThreadPool
+    private let database: RelaySQLite
+    private var accounts: [String: AccountSnapshot] = [:]
+    private var periods: [PeriodKey: PeriodState] = [:]
+    private var credentials: [String: CredentialEntry] = [:]
+    private var activeFlushes: [PeriodKey: (id: UUID, task: Task<Void, any Error>)] = [:]
+    private var flushTimers: [PeriodKey: Task<Void, Never>] = [:]
+    private var lastObservedRates: [String: Int64] = [:]
+    private var pendingRateChanges: [String: Int64] = [:]
+    private var isShutDown = false
+    private(set) var flushTransactionCount = 0
+
+    init(pool: NIOThreadPool, database: RelaySQLite) {
+        self.pool = pool
+        self.database = database
+    }
+
+    func recordNotifiedRate(accountID: String, bitsPerSecond: Int64) {
+        lastObservedRates[accountID] = bitsPerSecond
+        pendingRateChanges.removeValue(forKey: accountID)
+    }
+
+    private func takePendingRateChange(accountID: String) -> (accountID: String, bitsPerSecond: Int64)? {
+        guard let rate = pendingRateChanges.removeValue(forKey: accountID) else { return nil }
+        return (accountID, rate)
+    }
+
+    func cachedAccountID(forCredentialHash hash: String) -> String? {
+        credentials[hash]?.principal.accountID
+    }
+
+    func hasPendingBytes(accountID: String) -> Bool {
+        periods.contains { $0.key.accountID == accountID && ($0.value.pendingBytes > 0 || $0.value.flushingBytes > 0) }
+    }
+
+    func rateLimitBitsPerSecond(accountID: String) async throws -> (bitsPerSecond: Int64, changedRate: (accountID: String, bitsPerSecond: Int64)?) {
+        let now = ContinuousClock.now
+        if let account = accounts[accountID], now - account.refreshedAt < RelayAccessService.cacheTTL {
+            return (account.rateLimitBitsPerSecond, takePendingRateChange(accountID: accountID))
+        }
+        let reloaded = try await loadAccountAndQuota(accountID: accountID, now: Date())
+        applyReloaded(reloaded, accountID: accountID, at: ContinuousClock.now)
+        return (reloaded.rateLimitBitsPerSecond, takePendingRateChange(accountID: accountID))
+    }
+
+    func checkAllowanceAndRate(
+        _ principal: RelayPrincipal,
+        bytes: Int,
+        now: Date
+    ) async throws -> (sample: RelayAccountRateLimiter.RateSample, changedRate: (accountID: String, bitsPerSecond: Int64)?) {
+        try requireActive()
+        let period = RelayBillingPeriod(now: now)
+        let key = PeriodKey(accountID: principal.accountID, period: period.id)
+        var changedRate = try await ensureFresh(principal: principal, key: key, now: now, forceReload: false)
+        try requireActive()
+        if periods[key]?.hasWriteFailure == true {
+            if let recovered = try await recoverWriteFailure(key: key, now: now) {
+                changedRate = recovered
+            }
+            try requireActive()
+        }
+        guard let account = accounts[principal.accountID], let state = periods[key] else {
+            throw RelaySQLite.Failure(description: "Invalid Relay account state")
+        }
+        guard account.enabled else {
+            throw RelayAccessFailure(code: .accountDisabled, message: "This Relay account is disabled. Contact the administrator.")
+        }
+        if Int64(bytes) > state.remainingBytes {
+            // Reconcile against SQLite before rejecting in case an out-of-process
+            // admin command added quota within the 1s TTL window.
+            try await flush(key: key)
+            if let reloaded = try await ensureFresh(principal: principal, key: key, now: now, forceReload: true) {
+                changedRate = reloaded
+            }
+            try requireActive()
+            guard let freshAccount = accounts[principal.accountID], let freshState = periods[key] else {
+                throw RelaySQLite.Failure(description: "Invalid Relay account state")
+            }
+            guard freshAccount.enabled else {
+                throw RelayAccessFailure(code: .accountDisabled, message: "This Relay account is disabled. Contact the administrator.")
+            }
+            guard Int64(bytes) <= freshState.remainingBytes else {
+                throw RelayAccessFailure(
+                    code: .quotaExceeded,
+                    message: "Relay traffic quota is insufficient. Add quota or wait for the monthly reset.",
+                    quota: quotaStatus(accountID: principal.accountID, period: period.id, account: freshAccount, state: freshState),
+                    requiredBytes: Int64(bytes)
+                )
+            }
+            return (
+                .init(bitsPerSecond: freshAccount.rateLimitBitsPerSecond, expiresAt: freshAccount.refreshedAt + RelayAccessService.cacheTTL),
+                takePendingRateChange(accountID: principal.accountID) ?? changedRate
+            )
+        }
+        return (
+            .init(bitsPerSecond: account.rateLimitBitsPerSecond, expiresAt: account.refreshedAt + RelayAccessService.cacheTTL),
+            takePendingRateChange(accountID: principal.accountID) ?? changedRate
+        )
+    }
+
+    func admit(
+        _ principal: RelayPrincipal,
+        bytes: Int,
+        now: Date
+    ) async throws -> (status: RelayQuotaStatus, changedRate: (accountID: String, bitsPerSecond: Int64)?) {
+        try requireActive()
+        let period = RelayBillingPeriod(now: now)
+        let key = PeriodKey(accountID: principal.accountID, period: period.id)
+        var changedRate = try await ensureFresh(principal: principal, key: key, now: now, forceReload: false)
+        try requireActive()
+
+        if bytes == 0 {
+            if periods[key]?.hasWriteFailure == true {
+                if let recovered = try await recoverWriteFailure(key: key, now: now) {
+                    changedRate = recovered
+                }
+                try requireActive()
+            }
+            if let state = periods[key], state.remainingBytes == 0 {
+                try await flush(key: key)
+                if let reloaded = try await ensureFresh(principal: principal, key: key, now: now, forceReload: true) {
+                    changedRate = reloaded
+                }
+                try requireActive()
+            }
+            guard let account = accounts[principal.accountID], let state = periods[key] else {
+                throw RelaySQLite.Failure(description: "Invalid Relay account state")
+            }
+            guard account.enabled else {
+                throw RelayAccessFailure(code: .accountDisabled, message: "This Relay account is disabled. Contact the administrator.")
+            }
+            return (quotaStatus(accountID: principal.accountID, period: period.id, account: account, state: state), changedRate)
+        }
+
+        // Loop to reconcile concurrent flushes, write-failure recovery, and
+        // out-of-process top-ups (reloaded at most once after apparent exhaustion).
+        var reloadedAfterExhaustion = false
+        while true {
+            try requireActive()
+            if periods[key]?.hasWriteFailure == true {
+                if let recovered = try await recoverWriteFailure(key: key, now: now) {
+                    changedRate = recovered
+                }
+                continue
+            }
+            guard let account = accounts[principal.accountID], var state = periods[key] else {
+                throw RelaySQLite.Failure(description: "Invalid Relay account state")
+            }
+            guard account.enabled else {
+                throw RelayAccessFailure(code: .accountDisabled, message: "This Relay account is disabled. Contact the administrator.")
+            }
+            let charge = Int64(bytes)
+            if charge <= state.remainingBytes {
+                let clockNow = ContinuousClock.now
+                let projectedPending = state.pendingBytes + charge
+                let reachedZero = charge == state.remainingBytes
+                let hitByteThreshold = projectedPending >= RelayAccessService.flushByteThreshold
+                let hitTimeThreshold = state.firstPendingAt.map { clockNow - $0 >= RelayAccessService.flushTimeThreshold } ?? false
+                if reachedZero || hitByteThreshold || hitTimeThreshold {
+                    // Wait for any in-flight flush before starting a synchronous commit
+                    // so uncommitted bytes are never rolled into another flush or
+                    // charged if SQLite rolls back.
+                    if let running = activeFlushes[key]?.task {
+                        try await running.value
+                        continue
+                    }
+                    try await flushOnce(key: key, uncommittedBytes: charge)
+                    if let updatedAccount = accounts[principal.accountID], let updatedState = periods[key] {
+                        return (
+                            quotaStatus(accountID: principal.accountID, period: period.id, account: updatedAccount, state: updatedState),
+                            changedRate ?? consumePendingRateChange(accountID: principal.accountID, account: updatedAccount)
+                        )
+                    }
+                    return (quotaStatus(accountID: principal.accountID, period: period.id, account: account, state: state), changedRate)
+                }
+                state.pendingBytes = projectedPending
+                if state.firstPendingAt == nil {
+                    state.firstPendingAt = clockNow
+                }
+                periods[key] = state
+                scheduleFlushTimer(for: key)
+                return (quotaStatus(accountID: principal.accountID, period: period.id, account: account, state: state), changedRate)
+            }
+            if !reloadedAfterExhaustion {
+                reloadedAfterExhaustion = true
+                try await flush(key: key)
+                if let reloaded = try await ensureFresh(principal: principal, key: key, now: now, forceReload: true) {
+                    changedRate = reloaded
+                }
+                continue
+            }
+            throw RelayAccessFailure(
+                code: .quotaExceeded,
+                message: "Relay traffic quota is insufficient. Add quota or wait for the monthly reset.",
+                quota: quotaStatus(accountID: principal.accountID, period: period.id, account: account, state: state),
+                requiredBytes: charge
+            )
+        }
+    }
+
+    func flush(accountID: String) async throws {
+        let matchingKeys = periods.keys.filter { $0.accountID == accountID }
+        for key in matchingKeys {
+            try await flush(key: key)
+        }
+    }
+
+    func shutdownAndFlushAll() async throws {
+        isShutDown = true
+        for timer in flushTimers.values {
+            timer.cancel()
+        }
+        flushTimers.removeAll()
+        var firstError: (any Error)?
+        var failedKeys: Set<PeriodKey> = []
+        // Drain every active flush and every committed pending byte across all
+        // periods. `requireActive()` prevents any new admissions once `isShutDown`
+        // is set, so this loop always terminates.
+        while true {
+            let remainingKeys = periods.compactMap { key, state -> PeriodKey? in
+                guard !failedKeys.contains(key) else { return nil }
+                return (state.pendingBytes > 0 || state.flushingBytes > 0 || activeFlushes[key] != nil) ? key : nil
+            }
+            guard !remainingKeys.isEmpty else { break }
+            for key in remainingKeys {
+                do {
+                    try await flush(key: key)
+                } catch {
+                    failedKeys.insert(key)
+                    if firstError == nil {
+                        firstError = error
+                    }
+                }
+            }
+        }
+        if let firstError {
+            throw firstError
+        }
+    }
+
+    func invalidate(accountID: String?, pairID: String?) {
+        if let accountID {
+            accounts.removeValue(forKey: accountID)
+            for key in Array(periods.keys) where key.accountID == accountID {
+                if let state = periods[key], state.pendingBytes == 0, state.flushingBytes == 0, !state.hasWriteFailure {
+                    periods.removeValue(forKey: key)
+                } else {
+                    periods[key]?.refreshedAt = ContinuousClock.now - RelayAccessService.cacheTTL - .seconds(1)
+                }
+            }
+            credentials = credentials.filter { $0.value.principal.accountID != accountID }
+        } else if let pairID {
+            credentials = credentials.filter { $0.value.principal.pairID != pairID }
+        } else {
+            accounts.removeAll()
+            credentials.removeAll()
+            for key in Array(periods.keys) {
+                if let state = periods[key], state.pendingBytes == 0, state.flushingBytes == 0, !state.hasWriteFailure {
+                    periods.removeValue(forKey: key)
+                } else {
+                    periods[key]?.refreshedAt = ContinuousClock.now - RelayAccessService.cacheTTL - .seconds(1)
+                }
+            }
+        }
+    }
+
+    private func requireActive() throws {
+        guard !isShutDown else {
+            throw RelayAccessFailure(
+                code: .unavailable,
+                message: "Relay quota storage is unavailable. Please try again later."
+            )
+        }
+    }
+
+    private func recoverWriteFailure(key: PeriodKey, now: Date) async throws -> (accountID: String, bitsPerSecond: Int64)? {
+        try await flush(key: key)
+        if periods[key]?.hasWriteFailure == true {
+            try await flushOnce(key: key, uncommittedBytes: 0, forceWriteProbe: true)
+        }
+        if periods[key] == nil {
+            let reloaded = try await loadAccountAndQuota(accountID: key.accountID, now: now)
+            return applyReloaded(reloaded, accountID: key.accountID, at: ContinuousClock.now)
+        }
+        return accounts[key.accountID].flatMap { consumePendingRateChange(accountID: key.accountID, account: $0) }
+    }
+
+    private func ensureFresh(
+        principal: RelayPrincipal,
+        key: PeriodKey,
+        now: Date,
+        forceReload: Bool
+    ) async throws -> (accountID: String, bitsPerSecond: Int64)? {
+        try requireActive()
+        let clockNow = ContinuousClock.now
+        let credentialFresh = !forceReload && credentials[principal.credentialHash].map { entry in
+            clockNow < entry.expiresAt && Self.principalsMatch(entry.principal, principal)
+        } == true
+        let accountFresh = !forceReload && accounts[principal.accountID].map {
+            clockNow - $0.refreshedAt < RelayAccessService.cacheTTL
+        } == true
+        let periodFresh = !forceReload && periods[key].map {
+            clockNow - $0.refreshedAt < RelayAccessService.cacheTTL
+        } == true
+        guard !(credentialFresh && accountFresh && periodFresh) else { return nil }
+
+        // If switching away from an older billing period with unflushed bytes, flush it first.
+        for existingKey in Array(periods.keys) where existingKey.accountID == principal.accountID && existingKey != key {
+            if let existing = periods[existingKey], existing.pendingBytes > 0 || existing.flushingBytes > 0 {
+                try await flush(key: existingKey)
+            }
+        }
+        // Wait for any in-flight flush on this period so persistedUsedBytes and
+        // flushingBytes cannot overlap when reloading from SQLite.
+        if let running = activeFlushes[key]?.task {
+            try await running.value
+        }
+        try requireActive()
+
+        let reloaded: (principal: RelayPrincipal, account: ReloadedAccount) = try await runDB { db in
+            let current = try db.principal(hash: principal.credentialHash)
+            guard Self.principalsMatch(current, principal) else {
+                throw RelayAccessFailure(code: .accessDenied, message: "Relay credential changed. Pair this device again.")
+            }
+            let status = try db.quota(account: current.accountID, now: now)
+            guard
+                let row = try db.query("SELECT rate_limit_bps FROM accounts WHERE id=?", [.text(current.accountID)]).first,
+                let rate = row["rate_limit_bps"].flatMap(Int64.init), rate > 0 else {
+                throw RelaySQLite.Failure(description: "Invalid account rate limit")
+            }
+            return (current, ReloadedAccount(status: status, rateLimitBitsPerSecond: rate))
+        }
+        try requireActive()
+        let refreshedAt = ContinuousClock.now
+        credentials[principal.credentialHash] = CredentialEntry(
+            principal: reloaded.principal,
+            expiresAt: refreshedAt + RelayAccessService.cacheTTL
+        )
+        return applyReloaded(reloaded.account, accountID: principal.accountID, at: refreshedAt)
+    }
+
+    private func loadAccountAndQuota(accountID: String, now: Date) async throws -> ReloadedAccount {
+        try await runDB { db in
+            let status = try db.quota(account: accountID, now: now)
+            guard
+                let row = try db.query("SELECT rate_limit_bps FROM accounts WHERE id=?", [.text(accountID)]).first,
+                let rate = row["rate_limit_bps"].flatMap(Int64.init), rate > 0 else {
+                throw RelaySQLite.Failure(description: "Invalid account rate limit")
+            }
+            return ReloadedAccount(status: status, rateLimitBitsPerSecond: rate)
+        }
+    }
+
+    @discardableResult
+    private func applyReloaded(
+        _ reloaded: ReloadedAccount,
+        accountID: String,
+        at refreshedAt: ContinuousClock.Instant
+    ) -> (accountID: String, bitsPerSecond: Int64)? {
+        let status = reloaded.status
+        accounts[accountID] = AccountSnapshot(
+            accountName: status.accountName,
+            enabled: status.enabled,
+            rateLimitBitsPerSecond: reloaded.rateLimitBitsPerSecond,
+            revision: status.revision,
+            refreshedAt: refreshedAt
+        )
+        let key = PeriodKey(accountID: accountID, period: status.period)
+        var periodState = periods[key] ?? PeriodState(
+            resetsAt: status.resetsAt,
+            baseBytes: status.baseBytes,
+            extraBytes: status.extraBytes,
+            persistedUsedBytes: status.usedBytes,
+            refreshedAt: refreshedAt
+        )
+        periodState.resetsAt = status.resetsAt
+        periodState.baseBytes = status.baseBytes
+        periodState.extraBytes = status.extraBytes
+        periodState.persistedUsedBytes = status.usedBytes
+        periodState.refreshedAt = refreshedAt
+        periods[key] = periodState
+        let previousRate = lastObservedRates[accountID]
+        lastObservedRates[accountID] = reloaded.rateLimitBitsPerSecond
+        if let previousRate, previousRate != reloaded.rateLimitBitsPerSecond {
+            pendingRateChanges[accountID] = reloaded.rateLimitBitsPerSecond
+            return (accountID, reloaded.rateLimitBitsPerSecond)
+        }
+        return nil
+    }
+
+    private func consumePendingRateChange(
+        accountID: String,
+        account: AccountSnapshot
+    ) -> (accountID: String, bitsPerSecond: Int64)? {
+        if let pending = takePendingRateChange(accountID: accountID) {
+            return pending
+        }
+        let previousRate = lastObservedRates[accountID]
+        lastObservedRates[accountID] = account.rateLimitBitsPerSecond
+        if let previousRate, previousRate != account.rateLimitBitsPerSecond {
+            return (accountID, account.rateLimitBitsPerSecond)
+        }
+        return nil
+    }
+
+    private func scheduleFlushTimer(for key: PeriodKey, delay: Duration = RelayAccessService.flushTimeThreshold) {
+        guard !isShutDown, flushTimers[key] == nil else { return }
+        flushTimers[key] = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.handleFlushTimerFired(for: key)
+        }
+    }
+
+    private func handleFlushTimerFired(for key: PeriodKey) async {
+        flushTimers[key] = nil
+        do {
+            try await flushOnce(key: key)
+        } catch {
+            // `restoreFailedFlush` already re-arms a bounded retry timer if bytes remain.
+        }
+    }
+
+    private static func retryDelay(failures: Int) -> Duration {
+        switch failures {
+        case ...1: RelayAccessService.flushTimeThreshold
+        case 2: .seconds(1)
+        case 3: .seconds(2)
+        default: .seconds(5)
+        }
+    }
+
+    /// Drains all in-flight and pending bytes for `key` to SQLite before returning.
+    private func flush(key: PeriodKey) async throws {
+        while true {
+            if let running = activeFlushes[key]?.task {
+                try await running.value
+                continue
+            }
+            guard let state = periods[key], state.pendingBytes > 0 else { return }
+            try await flushOnce(key: key)
+        }
+    }
+
+    /// Persists the current pending delta (plus optional `uncommittedBytes` from
+    /// a synchronous admission caller) in a single additive SQLite transaction.
+    /// On rollback, only previously committed `pendingBytes` are restored;
+    /// `uncommittedBytes` are discarded so rejected requests are never billed.
+    private func flushOnce(key: PeriodKey, uncommittedBytes: Int64 = 0, forceWriteProbe: Bool = false) async throws {
+        if let running = activeFlushes[key]?.task {
+            try await running.value
+        }
+        guard var state = periods[key] else { return }
+        let committedDelta = state.pendingBytes
+        let totalDelta = committedDelta + uncommittedBytes
+        guard totalDelta > 0 || forceWriteProbe else { return }
+        flushTimers[key]?.cancel()
+        flushTimers[key] = nil
+
+        state.pendingBytes = 0
+        state.flushingBytes += totalDelta
+        state.firstPendingAt = nil
+        periods[key] = state
+
+        let resetsAt = state.resetsAt
+        let periodDate = resetsAt.addingTimeInterval(-1)
+        let flushID = UUID()
+        let task = Task<Void, any Error> {
+            let reloaded: ReloadedAccount
+            do {
+                reloaded = try await self.runDB { db in
+                    try db.query(
+                        "UPDATE usage SET used_bytes=used_bytes+? WHERE account_id=? AND period=?",
+                        [.integer(totalDelta), .text(key.accountID), .text(key.period)]
+                    )
+                    try db.bump(key.accountID)
+                    let status = try db.quota(account: key.accountID, now: periodDate)
+                    guard
+                        let row = try db.query("SELECT rate_limit_bps FROM accounts WHERE id=?", [.text(key.accountID)]).first,
+                        let rate = row["rate_limit_bps"].flatMap(Int64.init), rate > 0 else {
+                        throw RelaySQLite.Failure(description: "Invalid account rate limit")
+                    }
+                    return ReloadedAccount(status: status, rateLimitBitsPerSecond: rate)
+                }
+            } catch {
+                self.restoreFailedFlush(key: key, flushID: flushID, committedDelta: committedDelta, totalDelta: totalDelta)
+                throw error
+            }
+            self.completeFlush(key: key, flushID: flushID, totalDelta: totalDelta, reloaded: reloaded)
+        }
+        activeFlushes[key] = (id: flushID, task: task)
+        defer {
+            if activeFlushes[key]?.id == flushID {
+                activeFlushes.removeValue(forKey: key)
+            }
+        }
+        try await task.value
+        if let remaining = periods[key], remaining.pendingBytes > 0 {
+            scheduleFlushTimer(for: key)
+        }
+    }
+
+    private func completeFlush(key: PeriodKey, flushID: UUID, totalDelta: Int64, reloaded: ReloadedAccount) {
+        if activeFlushes[key]?.id == flushID {
+            activeFlushes.removeValue(forKey: key)
+        }
+        flushTransactionCount += 1
+        if var state = periods[key] {
+            state.flushingBytes = max(0, state.flushingBytes - totalDelta)
+            state.hasWriteFailure = false
+            state.consecutiveFlushFailures = 0
+            periods[key] = state
+        }
+        applyReloaded(reloaded, accountID: key.accountID, at: ContinuousClock.now)
+    }
+
+    private func restoreFailedFlush(key: PeriodKey, flushID: UUID, committedDelta: Int64, totalDelta: Int64) {
+        if activeFlushes[key]?.id == flushID {
+            activeFlushes.removeValue(forKey: key)
+        }
+        if var state = periods[key] {
+            state.flushingBytes = max(0, state.flushingBytes - totalDelta)
+            state.pendingBytes += committedDelta
+            state.hasWriteFailure = true
+            state.consecutiveFlushFailures = min(state.consecutiveFlushFailures + 1, 10)
+            if state.pendingBytes > 0, state.firstPendingAt == nil {
+                state.firstPendingAt = ContinuousClock.now
+            }
+            periods[key] = state
+            if !isShutDown, state.pendingBytes > 0 {
+                scheduleFlushTimer(for: key, delay: Self.retryDelay(failures: state.consecutiveFlushFailures))
+            }
+        }
+    }
+
+    private func runDB<T: Sendable>(_ body: @escaping @Sendable (RelaySQLite) throws -> T) async throws -> T {
+        let database = database
+        return try await pool.runIfActive { try database.transaction { try body(database) } }
+    }
+
+    private func quotaStatus(
+        accountID: String,
+        period: String,
+        account: AccountSnapshot,
+        state: PeriodState
+    ) -> RelayQuotaStatus {
+        RelayQuotaStatus(
+            accountID: accountID,
+            accountName: account.accountName,
+            enabled: account.enabled,
+            period: period,
+            resetsAt: state.resetsAt,
+            baseBytes: state.baseBytes,
+            extraBytes: state.extraBytes,
+            usedBytes: state.effectiveUsedBytes,
+            revision: account.revision
+        )
+    }
+
+    private static func principalsMatch(_ lhs: RelayPrincipal, _ rhs: RelayPrincipal) -> Bool {
+        lhs.accountID == rhs.accountID
+            && lhs.pairID == rhs.pairID
+            && lhs.role == rhs.role
+            && lhs.deviceID == rhs.deviceID
     }
 }
 

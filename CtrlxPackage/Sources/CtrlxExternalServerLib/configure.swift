@@ -53,6 +53,12 @@ public func configure(_ app: Application, env: [String: String]? = nil) async th
     }
     let pairingService = PairingService(dataDirectory: dataDirectory, initialPairs: accessPairs)
     let connectionHub = ConnectionHub()
+    if let relayAccess = app.relayAccess {
+        relayAccess.setOnAccountRateChanged { accountID, bitsPerSecond in
+            let config = RelayTransportConfig.recommended(rateLimitBitsPerSecond: bitsPerSecond)
+            await connectionHub.publishTransportConfig(config, forAccount: accountID)
+        }
+    }
     let metricsService = MetricsService()
     app.storage[RelayBuildInfoKey.self] = RelayBuildInfo.fromEnvironment(env)
 
@@ -137,7 +143,8 @@ public func configure(_ app: Application, env: [String: String]? = nil) async th
         pushQueue: APNsSendQueue { payload, pairId, deviceToken in
             await apnsService.sendEncryptedNotification(payload: payload, pairId: pairId, deviceToken: deviceToken)
         },
-        metricsService: metricsService
+        metricsService: metricsService,
+        accessService: app.relayAccess
     )
 
     // Store services in app storage

@@ -124,6 +124,7 @@ extension RelayAccessService {
             try db.query("DELETE FROM credentials WHERE pair_id=?", [.text(pairID)])
             try db.query("DELETE FROM access_pairs WHERE id=?", [.text(pairID)])
         }
+        await invalidateCache(pairID: pairID)
     }
 
     /// Account credentials can revoke their own invitations even after redemption expires.
@@ -138,6 +139,7 @@ extension RelayAccessService {
             try db.query("DELETE FROM credentials WHERE pair_id=?", [.text(pairID)])
             try db.query("DELETE FROM access_pairs WHERE id=?", [.text(pairID)])
         }
+        await invalidateCache(pairID: pairID)
     }
 
     func updatePair(_ principal: RelayPrincipal, message: WebSocketMessage) async throws -> Pair? {

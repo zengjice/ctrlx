@@ -101,6 +101,37 @@ public extension WebSocketMessage {
         }
     }
 
+    /// Scheduling priority within `RelayPeerTransport`:
+    /// 0 = interactive (keyboard, answers, non-file commands)
+    /// 1 = terminal stream & audio
+    /// 2 = session state & lightweight Files metadata (directory listings, info, search, tabs)
+    /// 3 = bulk transfers (file chunks, upload appends, previews, background)
+    var transportSchedulingPriority: Int {
+        switch self {
+        case let .commandResponse(response):
+            if let fileBrowser = response.fileBrowser {
+                if case .chunk = fileBrowser {
+                    return RelayTrafficClass.file.priority
+                }
+                return RelayTrafficClass.state.priority
+            }
+            return trafficClass.priority
+        case let .command(command):
+            if case let .browseFiles(spec) = command.command {
+                switch spec.operation {
+                case .download,
+                     .upload(.append):
+                    return RelayTrafficClass.file.priority
+                default:
+                    return RelayTrafficClass.state.priority
+                }
+            }
+            return trafficClass.priority
+        default:
+            return trafficClass.priority
+        }
+    }
+
     /// Input and side effects keep their original order, even across priorities.
     var transportOrderingKey: String {
         switch self {

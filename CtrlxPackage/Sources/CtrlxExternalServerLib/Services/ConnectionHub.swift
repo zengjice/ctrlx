@@ -214,8 +214,61 @@ actor ConnectionHub {
 
     // MARK: - Sending Messages
 
-    func setTransportVersion(_ version: Int?, pairId: String, deviceType: DeviceType) {
+    func setTransportVersion(_ version: Int?, maxChunkBytes: Int? = nil, pairId: String, deviceType: DeviceType) {
         connections[pairId]?[deviceType]?.relayTransportVersion = version
+        if version == RelayTransportFrame.version {
+            connections[pairId]?[deviceType]?.maxTransportChunkBytes = RelayTransportConfig.sanitizedChunkBytes(maxChunkBytes)
+            connections[pairId]?[deviceType]?.advertisedAdaptiveTransport = maxChunkBytes != nil
+        } else {
+            connections[pairId]?[deviceType]?.maxTransportChunkBytes = RelayTransportFrame.chunkBytes
+            connections[pairId]?[deviceType]?.advertisedAdaptiveTransport = false
+            connections[pairId]?[deviceType]?.lastSentTransportConfig = nil
+        }
+    }
+
+    func recordSentTransportConfig(_ config: RelayTransportConfig, pairId: String, deviceType: DeviceType) {
+        connections[pairId]?[deviceType]?.lastSentTransportConfig = config
+    }
+
+    /// Pushes an updated transport window config to connected adaptive-capable
+    /// peers belonging to `accountID` whenever the recommended tier changes.
+    /// Legacy peers that omitted `maxRelayTransportChunkBytes` are never sent
+    /// this message.
+    func publishTransportConfig(_ config: RelayTransportConfig, forAccount accountID: String) async {
+        var targets: [(pairId: String, deviceType: DeviceType, webSocket: WebSocket)] = []
+        for (pairId, pairConnections) in connections {
+            for (deviceType, connection) in pairConnections {
+                guard
+                    connection.principal?.accountID == accountID,
+                    connection.relayTransportVersion == RelayTransportFrame.version,
+                    connection.advertisedAdaptiveTransport,
+                    connection.lastSentTransportConfig != config
+                else { continue }
+                connections[pairId]?[deviceType]?.lastSentTransportConfig = config
+                targets.append((pairId: pairId, deviceType: deviceType, webSocket: connection.webSocket))
+            }
+        }
+        guard !targets.isEmpty else { return }
+        let data: Data
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            data = try encoder.encode(WebSocketMessage.relayTransportConfig(config))
+        } catch {
+            logger.error("Failed to encode relayTransportConfig update: \(error)")
+            return
+        }
+        for target in targets {
+            guard isCurrent(pairId: target.pairId, deviceType: target.deviceType, webSocket: target.webSocket) else {
+                continue
+            }
+            _ = await sendEncoded(
+                data,
+                to: target.pairId,
+                deviceType: target.deviceType,
+                messageType: "relayTransportConfig"
+            )
+        }
     }
 
     func supportsTransport(pairId: String, deviceType: DeviceType) -> Bool {

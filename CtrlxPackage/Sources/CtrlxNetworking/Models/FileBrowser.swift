@@ -6,10 +6,13 @@ public struct BrowseFiles: CommandSpec, Equatable {
     public let operation: FileBrowserOperation
     /// Optional owning Host room ID for independent Files tabs that have no source pane.
     public let resourceSessionID: UUID?
+    /// Optional per-request download chunk ceiling negotiated with Hosts advertising `fileDownloadChunkBytes`.
+    public let maxChunkBytes: Int?
 
-    public init(_ operation: FileBrowserOperation, resourceSessionID: UUID? = nil) {
+    public init(_ operation: FileBrowserOperation, resourceSessionID: UUID? = nil, maxChunkBytes: Int? = nil) {
         self.operation = operation
         self.resourceSessionID = resourceSessionID
+        self.maxChunkBytes = maxChunkBytes
     }
 
     public var commandType: CommandType {
@@ -62,10 +65,14 @@ public enum FileBrowserKind: String, Codable, Sendable {
 
 public enum FileBrowserLimits {
     public static let maximumConcurrentRequests = 4
+    public static let expandedConcurrentRequests = 6
     public static let busyError = "Too many file requests. Please retry."
     public static let directoryPageSize = 200
     public static let maximumDirectoryEntries = 50_000
     public static let chunkBytes = 128 * 1_024
+    public static let largeDownloadChunkBytes = 512 * 1_024
+    public static let downloadWindowChunks = 4
+    public static let downloadChunkTimeout: TimeInterval = 30
     public static let maximumPreviewBytes = 8 * 1_024 * 1_024
     public static let maximumTextBytes = 512 * 1_024
     public static let maximumDownloadBytes = 1_024 * 1_024 * 1_024

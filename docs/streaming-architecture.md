@@ -57,47 +57,66 @@ also compared; the socket ID does not replace E2EE authentication.
 
 `RelayPeerTransport` encodes each business message, optionally applies bounded LZ4
 compression to text/state, encrypts it with the existing per-pair E2EE session, then
-splits the binary ciphertext envelope into 16 KiB chunks. The 29-byte `CXR2` header
-carries a message UUID, offset and total, never plaintext business metadata. JPEG,
-AAC and file replies do not get another general-purpose compression pass. Inner
-business JSON still represents binary fields as Base64; this removes the **outer**
-Base64 layer, not both layers. Plaintext expansion and ciphertext message size are
-bounded below/at 1 MiB, respectively.
+splits the binary ciphertext envelope into transport chunks (`16 KiB` by default, or
+up to `64 KiB` when Relay, Host and Viewer all advertise `maxRelayTransportChunkBytes`).
+The 29-byte `CXR2` header carries a message UUID, offset and total, never plaintext
+business metadata. JPEG, AAC and file replies do not get another general-purpose
+compression pass. When both peers advertise `supportsBinaryAttachments` in
+`peerHello`, `RelayPlaintextCodec` wraps `FileBrowserChunk.data` and file `upload.append`
+payloads in the inner `CXP3` binary attachment envelope (17-byte header + JSON metadata
++ raw binary bytes), removing both the outer and inner Base64 expansion (~25% smaller
+wire payload and quota charge); older peers automatically stay on `CXP2` JSON. Plaintext
+expansion and ciphertext message size remain bounded below/at 1 MiB, respectively.
 
-At most four chunks per sender await Relay forwarding. The Relay writes each chunk
-to the current paired destination, checks that neither socket was replaced, then
-returns a 29-byte ACK. The account is paced and charged for **both** chunk and ACK.
-ACK means a socket write completed, not that the peer decrypted, rendered or
-executed the operation. Pings remain liveness probes, not forwarding progress.
-RPC deadlines and socket liveness remain separate: a deliberately low account rate
-can legitimately delay ACKs, so there is no fixed per-fragment disconnect timer.
-Fire-and-forget terminal keys, terminal output (including bootstrap/reset chunks)
-and browser audio return after the socket write, without waiting for one Relay
-round trip per batch. Fully written messages can pipeline in socket order while
-their ACKs still occupy the four forwarding credits. Snapshot metadata, content
-chunks and following live bytes retain their order; a bootstrap-ready response
-is enqueued only after those bytes have been written. File and command replies
-continue waiting for forwarding feedback. This avoids serial ACK waits delaying
-later subscription/resize commands in the Host inbox; it does not cancel a
-bootstrap already in progress or change RPC deadlines.
+Each sender's in-flight forwarding window is rate-adapted via optional
+`relayTransportConfig` in `HostRegistered` / `ViewerRegistered` (and live
+`relayTransportConfig` updates pushed to connected adaptive peers when an account's
+rate tier changes): legacy Relays, `<= 2.5 Mbps` accounts, and legacy v2 senders
+keep the default **4 × 16 KiB (64 KiB)** window; against a high-rate or open new
+Relay, a new sender talking to a legacy v2 receiver (omitting
+`maxRelayTransportChunkBytes` in `peerHello`) stays on 16 KiB chunks with up to
+**16 × 16 KiB (256 KiB)** in flight; when Relay, Host, and Viewer all support
+adaptive transport, higher rates and open Relays scale up to
+**32 × 64 KiB (2 MiB)**—strictly below the 8 MiB account ingress budget—with **4
+credits permanently reserved** for interactive, terminal and audio frames so bulk
+`.file` transfers never starve interaction. The Relay writes each chunk to the current
+paired destination, checks that neither socket was replaced, then returns a 29-byte ACK.
+The account is paced and charged for **both** chunk and ACK. ACK means a socket write
+completed, not that the peer decrypted, rendered or executed the operation. Pings remain
+liveness probes, not forwarding progress. RPC deadlines and socket liveness remain
+separate: a deliberately low account rate can legitimately delay ACKs, so there is no
+fixed per-fragment disconnect timer. Fire-and-forget terminal keys, terminal output
+(including bootstrap/reset chunks) and browser audio return after the socket write,
+without waiting for one Relay round trip per batch. Fully written messages can pipeline
+in socket order while their ACKs still occupy forwarding credits. Snapshot metadata,
+content chunks and following live bytes retain their order; a bootstrap-ready response
+is enqueued only after those bytes have been written. File and command replies continue
+waiting for forwarding feedback. This avoids serial ACK waits delaying later
+subscription/resize commands in the Host inbox; it does not cancel a bootstrap already
+in progress or change RPC deadlines.
 
-The sender admits at most 256 jobs / 4 MiB plaintext, reserving 32 jobs / 1 MiB
-for interactive, terminal and audio traffic. Scheduling preserves each terminal,
-input/write flow, upload and state sequence, gives small interactive work priority,
-and grants the oldest eligible work every eighth turn. Unstarted audio older than
-500 ms may be dropped; partial messages and terminal bytes are never dropped.
-Unstarted cancelled jobs are removed. Once transmission starts it completes or the
-connection fails; cancellation/timeout does not prove a write was not executed.
-Disposable reads carry a relative lifetime, measured on Host receipt, allowing an
-expired reply to be dropped before transmission without comparing device clocks.
+The sender admits at most 256 jobs / 4 MiB plaintext (expanding to 8 MiB total / 6 MiB
+bulk when an adaptive window is active), reserving interactive capacity for keyboard,
+terminal and audio traffic. Scheduling preserves each terminal, input/write flow, upload
+and state sequence, ranks keyboard (0) and terminal/audio (1) above session state and
+lightweight Files metadata such as directory listings/info/search (2), ranks bulk file
+download/upload chunks and previews lowest (3), and grants the oldest eligible work
+every eighth turn so bulk transfers never starve. Unstarted audio older than 500 ms may
+be dropped; partial messages and terminal bytes are never dropped. Unstarted cancelled
+jobs are removed. Once transmission starts it completes or the connection fails;
+cancellation/timeout does not prove a write was not executed. Disposable reads carry a
+relative lifetime, measured on Host receipt, allowing an expired reply to be dropped
+before transmission without comparing device clocks.
 
-The receiver bounds partial reassembly to eight messages / 4 MiB and business
-dispatch to 1,024 queued entries / 4 MiB. Forwarding ACKs are handled outside that
-FIFO so a business handler awaiting a send cannot deadlock the receive loop.
+The receiver bounds partial reassembly to eight messages / 4 MiB and business dispatch
+to 1,024 queued entries / 4 MiB (expanding to 16 partials / 8 MiB reassembly and 8 MiB
+dispatch when an adaptive window is negotiated). Forwarding ACKs are handled outside
+that FIFO so a business handler awaiting a send cannot deadlock the receive loop.
 Disconnect/replacement clears credits, reassembly, conditional-read and state bases.
 Relay admission additionally bounds all queued/active frames of one account to
 8 MiB / 4,096 entries across pairings and directions; the existing per-socket bound
-still applies. Its shared rate limiter yields between at most 50 ms of prepaid
+still applies. Its shared bounded token-bucket rate limiter (`min(64 KiB, 50 ms × rate)`)
+yields between at most 50 ms of prepaid
 bandwidth, including legacy envelopes/APNs, so another connection's small message
 can progress without waiting for an entire large envelope. This is an account
 ceiling, not a guaranteed bandwidth reservation or a global egress shaper.

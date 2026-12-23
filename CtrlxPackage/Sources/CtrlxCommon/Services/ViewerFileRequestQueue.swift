@@ -12,6 +12,14 @@ final class ViewerFileRequestQueue {
 
     private var active: Set<UUID> = []
     private var waiting: [Waiter] = []
+    private var limit = FileBrowserLimits.maximumConcurrentRequests
+    private var reservedInteractiveSlots = 1
+
+    func configure(limit: Int, reservedInteractiveSlots: Int) {
+        self.limit = max(FileBrowserLimits.maximumConcurrentRequests, limit)
+        self.reservedInteractiveSlots = max(1, min(reservedInteractiveSlots, self.limit - 1))
+        drainWaiters()
+    }
 
     func hasSlot(_ id: UUID) -> Bool {
         active.contains(id)
@@ -41,6 +49,12 @@ final class ViewerFileRequestQueue {
             } else {
                 false
             }
+        case let .browseFiles(request):
+            if case .download = request.operation {
+                true
+            } else {
+                false
+            }
         default:
             false
         }
@@ -63,6 +77,10 @@ final class ViewerFileRequestQueue {
     /// Sent work retains its slot until a response, timeout or connection reset.
     func release(_ id: UUID) {
         guard active.remove(id) != nil else { return }
+        drainWaiters()
+    }
+
+    private func drainWaiters() {
         while let index = nextWaiterIndex() {
             let next = waiting.remove(at: index)
             active.insert(next.id)
@@ -78,8 +96,8 @@ final class ViewerFileRequestQueue {
     }
 
     private func canAcquire(background: Bool) -> Bool {
-        // Text reads across all panes leave one slot for answers and other interactive requests.
-        active.count < FileBrowserLimits.maximumConcurrentRequests - (background ? 1 : 0)
+        // Background reads and file downloads leave reserved slots for interactive requests.
+        active.count < limit - (background ? reservedInteractiveSlots : 0)
     }
 
     private func cancelWaiting(_ id: UUID) {

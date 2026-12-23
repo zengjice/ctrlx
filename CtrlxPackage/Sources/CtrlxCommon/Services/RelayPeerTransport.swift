@@ -2,13 +2,14 @@ import CtrlxEncryption
 import CtrlxNetworking
 import Foundation
 
-/// Socket-scoped, bounded sender. Four chunks at most may wait inside the Relay.
+/// Socket-scoped, bounded sender. Negotiated credits bound chunks waiting inside the Relay.
 /// Enqueue is synchronous so task scheduling cannot reorder a terminal stream.
 public actor RelayPeerTransport {
     final private class Job {
         let id = UUID()
         let message: WebSocketMessage
         let plaintext: Data
+        let attachment: Data?
         let queuedAt = ContinuousClock.now
         let completion: AsyncStream<Bool>.Continuation
         let encode: @Sendable (Data) async throws -> EncryptedPayload
@@ -20,9 +21,14 @@ public actor RelayPeerTransport {
         var cancelled = false
         var offset = 0
         var pending = 0
+        var logicalBytes: Int {
+            plaintext.count + (attachment?.count ?? 0)
+        }
+
         init(
             message: WebSocketMessage,
             plaintext: Data,
+            attachment: Data? = nil,
             completion: AsyncStream<Bool>.Continuation,
             encode: @escaping @Sendable (Data) async throws -> EncryptedPayload,
             send: @escaping @Sendable (Data) async -> Bool,
@@ -31,6 +37,7 @@ public actor RelayPeerTransport {
         ) {
             self.message = message
             self.plaintext = plaintext
+            self.attachment = attachment
             self.completion = completion
             self.encode = encode
             self.send = send
@@ -49,6 +56,8 @@ public actor RelayPeerTransport {
     private var worker: Task<Void, Never>?
     private var generation = UUID()
     private var sequence = 0
+    private var config: RelayTransportConfig = .legacyDefault
+    private var peerSupportsBinaryAttachments = false
     private var reassembly = RelayTransportReassembly()
     private var outgoingState = SessionStateWireCache()
     private actor Decoder {
@@ -56,10 +65,15 @@ public actor RelayPeerTransport {
         func decode(_ plaintext: Data) throws -> WebSocketMessage {
             let started = ContinuousClock.now
             defer { RelayTrafficMetrics.shared.recordWait(.decoding, since: started) }
-            let json = try state.decode(RelayPlaintextCodec.decode(plaintext))
+            let envelope = try RelayPlaintextCodec.decodeEnvelope(plaintext)
+            let json = try state.decode(envelope.json)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(WebSocketMessage.self, from: json)
+            let message = try decoder.decode(WebSocketMessage.self, from: json)
+            if let attachment = envelope.attachment {
+                return try message.attachingBinaryAttachment(attachment)
+            }
+            return message
         }
     }
 
@@ -67,7 +81,22 @@ public actor RelayPeerTransport {
     private var requestedStateRecovery = false
     private var onFailure: (@Sendable () async -> Void)?
     public var pendingBytes: Int {
-        jobs.reduce(0) { $0 + $1.plaintext.count }
+        jobs.reduce(0) { $0 + $1.logicalBytes }
+    }
+
+    public var transportConfig: RelayTransportConfig {
+        config
+    }
+
+    public var usesBinaryAttachments: Bool {
+        peerSupportsBinaryAttachments
+    }
+
+    public func configure(_ newConfig: RelayTransportConfig, binaryAttachments: Bool = false) {
+        config = newConfig
+        peerSupportsBinaryAttachments = binaryAttachments
+        reassembly.configure(for: newConfig)
+        kick()
     }
 
     private var queueIdentifier: String?
@@ -104,9 +133,19 @@ public actor RelayPeerTransport {
         send: @escaping @Sendable (Data) async -> Bool
     ) -> Task<Bool, Never> {
         let plaintext: Data
+        let attachment: Data?
         let started = ContinuousClock.now
-        do { plaintext = try RelayPayloadLimits.encodeFrame(message) }
-        catch { return Task { false } }
+        do {
+            if peerSupportsBinaryAttachments, let detached = message.detachingBinaryAttachment() {
+                plaintext = try RelayPayloadLimits.encodeFrame(detached.message)
+                attachment = detached.attachment
+            } else {
+                plaintext = try RelayPayloadLimits.encodeFrame(message)
+                attachment = nil
+            }
+        } catch {
+            return Task { false }
+        }
         RelayTrafficMetrics.shared.recordWait(.encoding, since: started)
         if case .sessionState = message {
             for job in jobs where !job.preparing && job.body == nil {
@@ -115,11 +154,13 @@ public actor RelayPeerTransport {
                 }
             }
         }
+        let logicalBytes = plaintext.count + (attachment?.count ?? 0)
         let interactive = message.trafficClass.priority < 2
-        let queueLimit = (interactive ? 4 : 3) * RelayTransportFrame.maximumMessageBytes
+        let queueMultiplier = config.isExpanded ? (interactive ? 8 : 6) : (interactive ? 4 : 3)
+        let queueLimit = queueMultiplier * RelayTransportFrame.maximumMessageBytes
         guard
-            jobs.count < (interactive ? 256 : 224), plaintext.count <= RelayPlaintextCodec.maximumBytes,
-            pendingBytes + plaintext.count <= queueLimit else {
+            jobs.count < (interactive ? 256 : 224), logicalBytes <= RelayPlaintextCodec.maximumBytes,
+            pendingBytes + logicalBytes <= queueLimit else {
             if message.trafficClass == .terminal {
                 let failed = onFailure
                 reset()
@@ -130,7 +171,16 @@ public actor RelayPeerTransport {
             return Task { false }
         }
         let (stream, continuation) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let job = Job(message: message, plaintext: plaintext, completion: continuation, encode: encode, send: send, isValid: isValid, waitForForwarding: waitForForwarding)
+        let job = Job(
+            message: message,
+            plaintext: plaintext,
+            attachment: attachment,
+            completion: continuation,
+            encode: encode,
+            send: send,
+            isValid: isValid,
+            waitForForwarding: waitForForwarding
+        )
         jobs.append(job)
         recordQueue()
         kick()
@@ -148,7 +198,7 @@ public actor RelayPeerTransport {
     }
 
     public func receive(_ data: Data) throws -> WebSocketMessage? {
-        let frame = try RelayTransportFrame(decoding: data)
+        let frame = try RelayTransportFrame(decoding: data, maxChunkBytes: RelayTransportConfig.maximumChunkBytes)
         if frame.isAcknowledgement {
             let key = Self.key(frame)
             guard let flight = flights[key] else { return nil } // ACK from a previous peer/connection generation.
@@ -221,6 +271,8 @@ public actor RelayPeerTransport {
         }
         jobs.removeAll()
         flights.removeAll()
+        config = .legacyDefault
+        peerSupportsBinaryAttachments = false
         reassembly = RelayTransportReassembly()
         outgoingState.reset()
         incomingDecoder = Decoder()
@@ -263,6 +315,7 @@ public actor RelayPeerTransport {
         var keys: Set<String> = []
         let active = jobs.filter { $0.body != nil }
         let reserved = active.reduce(0) { $0 + ($1.body?.count ?? 0) }
+        let allowBulk = flights.count < config.bulkInFlightChunks
         let candidates = jobs.filter { job in
             // A fully written message cannot be overtaken on the same socket.
             // Its ACK still holds a credit, but need not serialize later input.
@@ -270,24 +323,30 @@ public actor RelayPeerTransport {
                 return false
             }
             guard keys.insert(job.message.transportOrderingKey).inserted else { return false }
+            let interactive = job.message.trafficClass.priority < 2
+            if !interactive, !allowBulk {
+                return false
+            }
             if let body = job.body {
                 return job.offset < body.count
             }
-            let interactive = job.message.trafficClass.priority < 2
-            return active.count < (interactive ? 8 : 6)
-                && reserved + job.plaintext.count + 256 <= (interactive ? 4 : 3) * RelayTransportFrame.maximumMessageBytes
+            let activeLimit = config.isExpanded ? (interactive ? 16 : 12) : (interactive ? 8 : 6)
+            let reservedLimit = (config.isExpanded ? (interactive ? 8 : 6) : (interactive ? 4 : 3))
+                * RelayTransportFrame.maximumMessageBytes
+            return active.count < activeLimit
+                && reserved + job.logicalBytes + 256 <= reservedLimit
         }
         // Every eighth turn admits the oldest eligible bulk job, preventing starvation.
         sequence &+= 1
         if sequence.isMultiple(of: 8) {
             return candidates.first
         }
-        return candidates.min { $0.message.trafficClass.priority < $1.message.trafficClass.priority }
+        return candidates.min { $0.message.transportSchedulingPriority < $1.message.transportSchedulingPriority }
     }
 
     private func pump(epoch: UUID) async {
         while
-            generation == epoch, !Task.isCancelled, flights.count < RelayTransportFrame.maximumInFlightChunks,
+            generation == epoch, !Task.isCancelled, flights.count < config.maximumInFlightChunks,
             let job = nextJob() {
             do {
                 let valid = if job.offset > 0 {
@@ -304,13 +363,21 @@ public actor RelayPeerTransport {
                     job.preparing = true
                     RelayTrafficMetrics.shared.recordWait(.sourceQueue, since: job.queuedAt)
                     let kind = job.message.trafficClass
-                    let plaintext: Data
-                    if case .sessionState = job.message {
-                        plaintext = try outgoingState.encodeSnapshot(job.plaintext)
+                    let encoded: Data
+                    if let attachment = job.attachment, peerSupportsBinaryAttachments {
+                        encoded = try RelayPlaintextCodec.encode(job.plaintext, attachment: attachment, compress: false)
+                    } else if job.attachment != nil {
+                        let fallback = try RelayPayloadLimits.encodeFrame(job.message)
+                        encoded = try RelayPlaintextCodec.encode(fallback, compress: false)
                     } else {
-                        plaintext = job.plaintext
+                        let plaintext: Data
+                        if case .sessionState = job.message {
+                            plaintext = try outgoingState.encodeSnapshot(job.plaintext)
+                        } else {
+                            plaintext = job.plaintext
+                        }
+                        encoded = try RelayPlaintextCodec.encode(plaintext, compress: kind != .preview && kind != .audio && kind != .file)
                     }
-                    let encoded = try RelayPlaintextCodec.encode(plaintext, compress: kind != .preview && kind != .audio && kind != .file)
                     let started = ContinuousClock.now
                     let encrypted = try await job.encode(encoded)
                     TerminalTransportMetrics.shared.recordDuration(.encryption, since: started)
@@ -327,10 +394,10 @@ public actor RelayPeerTransport {
                         continue
                     }
                     job.body = try RelayTransportFrame.envelope(encrypted)
-                    RelayTrafficMetrics.shared.recordMessage(kind, jsonBytes: job.plaintext.count, sealedBytes: encrypted.ciphertext.count, rawBytes: job.message.rawContentBytes)
+                    RelayTrafficMetrics.shared.recordMessage(kind, jsonBytes: job.logicalBytes, sealedBytes: encrypted.ciphertext.count, rawBytes: job.message.rawContentBytes)
                 }
                 guard let body = job.body else { return }
-                let end = min(job.offset + RelayTransportFrame.chunkBytes, body.count)
+                let end = min(job.offset + config.chunkBytes, body.count)
                 let frame = RelayTransportFrame(id: job.id, offset: job.offset, total: body.count, bytes: body.subdata(in: job.offset..<end))
                 let wire = try frame.encode()
                 job.offset = end

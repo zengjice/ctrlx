@@ -283,5 +283,55 @@
                 }
             }
         }
+
+        @Test("Speed test flushes trailing metered usage immediately upon completion and early disconnect (F7)")
+        func speedTestDisconnectFlushesImmediately() async throws {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-speed-flush-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let access = try await RelayAccessService.open(directory: directory)
+            let observer = try await RelayAccessService.open(directory: directory)
+            do {
+                let config = RelaySpeedTestConfiguration(payloadBytes: 65_536, chunkBytes: 16_384)
+                let key = try await access.createAccount(
+                    name: "speed-flush", monthlyBytes: 2_000_000, rateLimitBitsPerSecond: 100_000_000
+                )
+                try await withServer(configuration: config, access: access) { _, server in
+                    _ = try await RelaySpeedTestClient.measure(
+                        server: server, pairedHostIDs: [], credentials: credentials(key.key), progress: { _ in }
+                    )
+                    // Independent handle reads SQLite directly without triggering `access.status()` flush.
+                    #expect(try await observer.status(token: key.key).usedBytes == Int64(config.payloadBytes * 2))
+
+                    // Early client disconnect mid-download also flushes promptly (< 250 ms, well under 500 ms timer).
+                    let cancelTask = Task {
+                        try await RelaySpeedTestClient.measure(
+                            server: server, pairedHostIDs: [], credentials: credentials(key.key)
+                        ) { progress in
+                            if progress.phase == .download, progress.fraction == 0 {
+                                withUnsafeCurrentTask { $0?.cancel() }
+                            }
+                        }
+                    }
+                    _ = await cancelTask.result
+                    let expectedMin = Int64(config.payloadBytes * 3)
+                    let deadline = ContinuousClock.now + .milliseconds(250)
+                    var observed: Int64 = 0
+                    while ContinuousClock.now < deadline {
+                        observed = try await observer.status(token: key.key).usedBytes
+                        if observed >= expectedMin {
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    #expect(observed >= expectedMin)
+                }
+                try await observer.shutdown()
+                try await access.shutdown()
+            } catch {
+                try? await observer.shutdown()
+                try? await access.shutdown()
+                throw error
+            }
+        }
     }
 #endif
