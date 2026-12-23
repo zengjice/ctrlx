@@ -32,8 +32,7 @@ public struct DirectoryRoomForm: View {
         self.isCreating = isCreating
         self.onStart = onStart
         self.onCancel = onCancel
-        let pluginID = AgentLaunchDefaults.selectedID(availableIDs: agents.map(\.id))
-        self._selectedProviderID = State(initialValue: agents.first { $0.id == pluginID }?.initialProviderID)
+        self._selectedProviderID = State(initialValue: nil)
     }
 
     private var pluginID: String? {
@@ -134,7 +133,7 @@ public struct DirectoryRoomForm: View {
             }
         }
         .disabled(isCreating || isCreatingDirectory)
-        .onChange(of: pluginID) { selectedProviderID = selectedAgent?.initialProviderID }
+        .onChange(of: pluginID) { selectedProviderID = nil }
         .task(id: worktreeQuery) { await prepareWorktree() }
     }
 

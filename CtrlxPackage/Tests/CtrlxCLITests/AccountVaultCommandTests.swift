@@ -1,0 +1,1947 @@
+import ArgumentParser
+@testable import CtrlxVaultCore
+import CtrlxVaultProtocol
+import Foundation
+import Security
+import Testing
+@testable import CtrlxCLI
+
+@Suite(.serialized)
+struct AccountVaultCommandTests {
+    @Test
+    func accountVaultAndAgentRunParseCleanlyWithPassthroughAndLeadingGlobalOptions() throws {
+        let add = try #require(CtrlxCLI.parseNormalized(["account", "add", "codex", "work", "--json"]) as? AccountAddCommand)
+        #expect(add.pluginID == "codex")
+        #expect(add.alias == "work")
+        #expect(add.options.json)
+
+        let ls = try #require(CtrlxCLI.parseNormalized(["--json", "account", "ls", "--plugin", "codex", "--refresh"]) as? AccountListCommand)
+        #expect(ls.plugin == "codex")
+        #expect(ls.refresh)
+        #expect(ls.options.json)
+
+        let use = try #require(CtrlxCLI.parseNormalized(["account", "use", "claude-code", "k1", "--here"]) as? AccountUseCommand)
+        #expect(use.pluginID == "claude-code")
+        #expect(use.target == "k1")
+        #expect(use.here)
+
+        let rm = try #require(CtrlxCLI.parseNormalized(["account", "rm", "codex", "work", "--purge-dir"]) as? AccountRemoveCommand)
+        #expect(rm.purgeDir)
+
+        #expect(try CtrlxCLI.parseNormalized(["vault", "status", "--json"]) is VaultStatusCommand)
+        let vaultSet = try #require(CtrlxCLI.parseNormalized([
+            "vault", "set", "--plugin", "codex", "--provider", "openrouter",
+            "--url", "https://openrouter.ai/api/v1", "--auth", "bearer",
+        ]) as? VaultSetCommand)
+        #expect(vaultSet.plugin == "codex")
+        #expect(vaultSet.provider == "openrouter")
+        #expect(vaultSet.auth == "bearer")
+
+        #expect(try CtrlxCLI.parseNormalized(["vault", "ls", "--plugin", "claude-code", "--json"]) is VaultListCommand)
+        #expect(try CtrlxCLI.parseNormalized(["vault", "rm", "--plugin", "codex", "--provider", "openrouter"]) is VaultRemoveCommand)
+        #expect(try CtrlxCLI.parseNormalized(["vault", "migrate", "--plugin", "codex"]) is VaultMigrateCommand)
+
+        // Ensure `-- --json` after passthrough is passed through to the child and NOT treated as CtrlX `--json`.
+        let rawRunArgs = ["agent", "run", "codex", "-a", "work", "--", "--model", "gpt-5.4", "--json"]
+        let normalizedRun = CtrlxCLI.normalizeLeadingGlobalOptions(rawRunArgs)
+        #expect(!CtrlxCLI.argumentsBeforePassthrough(normalizedRun).contains("--json"))
+        let runCmd = try #require(CtrlxCLI.parseNormalized(rawRunArgs) as? AgentRunCommand)
+        #expect(runCmd.pluginID == "codex")
+        #expect(runCmd.account == "work")
+        #expect(runCmd.passthrough.contains("--json"))
+        #expect(!runCmd.options.json)
+    }
+
+    @Test
+    func offlineLocalCommandsRejectRemoteHostFlag() async throws {
+        let cases: [[String]] = [
+            ["--host", "remote-pair", "account", "ls"],
+            ["account", "add", "codex", "work", "--host", "remote-pair"],
+            ["account", "use", "codex", "c1", "--host", "remote-pair"],
+            ["account", "rm", "codex", "c1", "--host", "remote-pair"],
+            ["--host", "remote-pair", "vault", "status"],
+            ["vault", "ls", "--host", "remote-pair"],
+            ["vault", "set", "--plugin", "codex", "--provider", "or", "--url", "https://openrouter.ai/api/v1", "--auth", "bearer", "--host", "remote-pair"],
+            ["vault", "rm", "--plugin", "codex", "--provider", "or", "--host", "remote-pair"],
+            ["vault", "migrate", "--host", "remote-pair"],
+            ["--host", "remote-pair", "agent", "run", "codex"],
+        ]
+        for args in cases {
+            let parsed = try CtrlxCLI.parseNormalized(args)
+            var asyncCmd = try #require(parsed as? AsyncParsableCommand)
+            await #expect(throws: ValidationError.self, "Expected --host rejection for \(args.joined(separator: " "))") {
+                try await asyncCmd.run()
+            }
+        }
+    }
+
+    @Test
+    func agentRunRejectsConflictingAccountAndProviderAndUnsupportedPlugins() async throws {
+        let conflict = try #require(CtrlxCLI.parseNormalized(["agent", "run", "codex", "-a", "work", "--provider", "openrouter"]) as? AgentRunCommand)
+        await #expect(throws: ValidationError.self) {
+            try await conflict.run()
+        }
+
+        let unsupported = try #require(CtrlxCLI.parseNormalized(["agent", "run", "traex"]) as? AgentRunCommand)
+        await #expect(throws: ValidationError.self) {
+            try await unsupported.run()
+        }
+
+        let reservedVault = try #require(CtrlxCLI.parseNormalized([
+            "vault", "set", "--plugin", "codex", "--provider", "openai:c1",
+            "--url", "https://openrouter.ai/api/v1", "--auth", "bearer",
+        ]) as? VaultSetCommand)
+        await #expect(throws: ValidationError.self) {
+            try await reservedVault.run()
+        }
+
+        // R19: Codex rejects non-bearer auth flags in `vault set`.
+        let badCodexAuth = try #require(CtrlxCLI.parseNormalized([
+            "vault", "set", "--plugin", "codex", "--provider", "openrouter",
+            "--url", "https://openrouter.ai/api/v1", "--auth", "api-key",
+        ]) as? VaultSetCommand)
+        await #expect(throws: ValidationError.self) {
+            try await badCodexAuth.run()
+        }
+    }
+
+    @Test
+    func probeAccountIdentityUsesAppServerForKeyringCodexWithoutAuthJSON() throws {
+        // R14: Mock codex CLI with NO auth.json responds to `app-server --stdio`
+        // with signed-in email (keyring mode) or signed-out null account.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cx-cli-r14-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mockCodex = dir.appendingPathComponent("mock-codex")
+        let script = #"""
+        #!/usr/bin/env python3
+        import json, os, sys
+        if len(sys.argv) >= 2 and sys.argv[1] == "app-server":
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                mid = msg.get("id")
+                method = msg.get("method")
+                if method == "initialize":
+                    print(json.dumps({"id": mid, "result": {}}), flush=True)
+                elif method == "account/read":
+                    if os.environ.get("CODEX_HOME", "").endswith("signed-out"):
+                        print(json.dumps({"id": mid, "result": {"account": None}}), flush=True)
+                    else:
+                        print(json.dumps({"id": mid, "result": {"account": {"type": "chatgpt", "email": "keyring@example.test"}}}), flush=True)
+                elif method == "account/rateLimits/read":
+                    print(json.dumps({"id": mid, "result": {"accountId": "ws-kr", "rateLimits": {"primary": {"usedPercent": 20, "windowDurationMins": 10080}}, "rateLimitResetCredits": {"availableCount": 2}}}), flush=True)
+        """#
+        try Data(script.utf8).write(to: mockCodex)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockCodex.path)
+
+        let signedInRoot = dir.appendingPathComponent("signed-in", isDirectory: true)
+        let signedOutRoot = dir.appendingPathComponent("signed-out", isDirectory: true)
+        try FileManager.default.createDirectory(at: signedInRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: signedOutRoot, withIntermediateDirectories: true)
+
+        let probed = probeAccountIdentity(
+            plugin: .codex,
+            command: mockCodex.path,
+            configRoot: signedInRoot.path,
+            isDefault: false,
+            includeQuotas: true
+        )
+        #expect(probed.loggedIn)
+        #expect(probed.hint == "keyring@example.test")
+        #expect(probed.identityKey == "openai:ws-kr:keyring@example.test")
+        #expect(probed.resetCreditsAvailableCount == 2)
+        #expect(probed.quotaSummary?.contains("80% left (7d)") == true)
+
+        let signedOut = probeAccountIdentity(
+            plugin: .codex,
+            command: mockCodex.path,
+            configRoot: signedOutRoot.path,
+            isDefault: false,
+            includeQuotas: false
+        )
+        #expect(!signedOut.loggedIn)
+        #expect(signedOut.identityKey == nil)
+    }
+
+    @Test
+    func humanFormatterForAgentInspectDisplaysProviderAndAccountAlias() {
+        let formatted = formatHumanResult([
+            "pane_id": .string("%5"),
+            "plugin_id": .string("codex"),
+            "provider_id": .string("openai:c1"),
+            "account_alias": .string("Work Pro"),
+            "agent_state": .string("working"),
+        ], method: "agent.inspect")
+        #expect(formatted?.contains("provider: openai:c1") == true)
+        #expect(formatted?.contains("account: Work Pro") == true)
+    }
+
+    // MARK: - R05c: Offline CLI Launch Precedence Matches Host (Custom API Global Default vs --here vs Explicit)
+
+    @Test(arguments: [ManagedAccountPlugin.codex, ManagedAccountPlugin.claudeCode])
+    func agentRunCommandMatchesHostPrecedenceForCustomAPIGlobalDefault(plugin: ManagedAccountPlugin) throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r05c-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let a1 = try registry.allocateAccount(pluginID: plugin.pluginID, alias: "Primary")
+        try registry.registerAccount(a1)
+        let a2 = try registry.allocateAccount(pluginID: plugin.pluginID, alias: "ProjectSub")
+        try registry.registerAccount(a2)
+        let boundDir = root.appendingPathComponent("bound-project").path
+        try registry.bindProject(pluginID: plugin.pluginID, directory: boundDir, identifier: a2.id)
+
+        let pluginSettings: [String: Any] = [
+            "default_provider_id": "openrouter",
+            "providers": [
+                ["id": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1"],
+            ],
+        ]
+
+        // 1. No explicit arg, unbound directory -> global custom API default wins!
+        let unbound = try AgentRunCommand.resolveLaunchSelection(
+            plugin: plugin,
+            explicitAccount: nil,
+            explicitProvider: nil,
+            workingDirectory: root.appendingPathComponent("other").path,
+            pluginSettings: pluginSettings,
+            registry: registry
+        )
+        #expect(unbound == .customProvider("openrouter"))
+
+        // 2. No explicit arg, `--here` bound project -> project binding beats custom API global default!
+        let bound = try AgentRunCommand.resolveLaunchSelection(
+            plugin: plugin,
+            explicitAccount: nil,
+            explicitProvider: nil,
+            workingDirectory: boundDir,
+            pluginSettings: pluginSettings,
+            registry: registry
+        )
+        if case let .subscription(sub) = bound {
+            #expect(sub.accountID == a2.id)
+            #expect(sub.matchedProjectBinding)
+        } else {
+            Issue.record("Expected project-bound subscription, got \(bound)")
+        }
+
+        // 3. Explicit `-a` beats everything!
+        let explicit = try AgentRunCommand.resolveLaunchSelection(
+            plugin: plugin,
+            explicitAccount: a1.alias,
+            explicitProvider: nil,
+            workingDirectory: boundDir,
+            pluginSettings: pluginSettings,
+            registry: registry
+        )
+        if case let .subscription(sub) = explicit {
+            #expect(sub.accountID == a1.id)
+        } else {
+            Issue.record("Expected explicit subscription, got \(explicit)")
+        }
+    }
+
+    // MARK: - R23 & R36: Vault Migration Conflict Guard & Concurrent Settings Preservation
+
+    @Test
+    func vaultMigrationRejectsStaleOrMismatchedMetadataAndPreservesConcurrentSettingsEdits() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r23-r36-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let settingsURL = root.appendingPathComponent("claude-settings.json")
+        let checkpointURL = root.appendingPathComponent(".migrate-pending.json")
+        let metadataStore = VaultMetadataStore(ctrlxRootDirectory: root)
+        let initialSettings: [String: Any] = [
+            "auto_run": true,
+            "providers": [
+                ["id": "diff-url", "name": "DiffURL", "base_url": "https://a.example/v1", "auth_kind": "api_key"],
+                ["id": "diff-auth", "name": "DiffAuth", "base_url": "https://auth.example/v1", "auth_kind": "api_key"],
+                ["id": "meta-only", "name": "MetaOnly", "base_url": "https://meta.example/v1", "auth_kind": "api_key"],
+                ["id": "independent-set", "name": "IndependentSet", "base_url": "https://shared.example/v1", "auth_kind": "api_key"],
+                ["id": "superseded-resume", "name": "SupersededResume", "base_url": "https://superseded.example/v1", "auth_kind": "api_key"],
+                ["id": "local-stale", "name": "LocalStale", "base_url": "http://127.0.0.1:11434/v1", "auth_kind": "api_key"],
+                ["id": "valid-resume", "name": "ValidResume", "base_url": "https://resume.example/v1", "auth_kind": "auth_token"],
+                ["id": "fresh-ok", "name": "FreshOK", "base_url": "https://fresh.example/v1", "auth_kind": "api_key"],
+                ["id": "fresh-legacy-rotated", "name": "FreshLegacyRotated", "base_url": "https://rotated.example/v1", "auth_kind": "api_key"],
+                ["id": "concurrent-changed", "name": "ConcChanged", "base_url": "https://old-target.example/v1", "auth_kind": "api_key"],
+                ["id": "concurrent-same-url-vault", "name": "ConcSameURLVault", "base_url": "https://same-v.example/v1", "auth_kind": "api_key"],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: initialSettings, options: [.prettyPrinted, .sortedKeys]).write(to: settingsURL)
+
+        let keychain = VaultKeychainClient.inMemory()
+        for (prov, url, auth, rev, secret) in [
+            ("diff-url", "https://other.example/v1", VaultAuthHeader.xAPIKey, "rev-diff-url", "vk-1"),
+            ("diff-auth", "https://auth.example/v1", VaultAuthHeader.anthropicAuthToken, "rev-diff-auth", "vk-2"),
+            ("independent-set", "https://shared.example/v1", VaultAuthHeader.xAPIKey, "rev-ind", "vk-ind"),
+            // R23: Checkpoint recorded `rev-old-mig`, but an independent `vault set` overwrote
+            // the same endpoint with `rev-new-ind` (secret B)!
+            ("superseded-resume", "https://superseded.example/v1", VaultAuthHeader.xAPIKey, "rev-new-ind", "vk-B"),
+            ("local-stale", "https://stale.example/v1", VaultAuthHeader.xAPIKey, "rev-local", "vk-local"),
+            ("valid-resume", "https://resume.example/v1", VaultAuthHeader.anthropicAuthToken, "rev-valid-resume", "sk-5"),
+        ] {
+            _ = try await metadataStore.storeSecretAtomically(
+                record: .init(pluginID: "claude-code", providerID: prov, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                reason: "seed",
+                keychain: keychain,
+                revision: rev
+            )
+        }
+        // Orphan metadata (no Keychain item) for `meta-only`.
+        try metadataStore.upsert(.init(
+            pluginID: "claude-code",
+            providerID: "meta-only",
+            allowedBaseUrl: "https://meta.example/v1",
+            authHeader: .xAPIKey,
+            revision: "rev-meta-only"
+        ))
+
+        // Seed migration checkpoints for `valid-resume` (matching `rev-valid-resume`) AND
+        // `superseded-resume` (pointing at stale `rev-old-mig` that was overwritten by `rev-new-ind`).
+        let resumeEntry = VaultMigrationEngine.PendingMigrationEntry(
+            pluginID: "claude-code",
+            providerID: "valid-resume",
+            allowedBaseURL: "https://resume.example/v1",
+            authHeader: .anthropicAuthToken,
+            legacySecretSHA256: VaultMigrationEngine.sha256Hex("sk-5"),
+            vaultRevision: "rev-valid-resume"
+        )
+        let supersededEntry = VaultMigrationEngine.PendingMigrationEntry(
+            pluginID: "claude-code",
+            providerID: "superseded-resume",
+            allowedBaseURL: "https://superseded.example/v1",
+            authHeader: .xAPIKey,
+            legacySecretSHA256: VaultMigrationEngine.sha256Hex("sk-superseded-A"),
+            vaultRevision: "rev-old-mig"
+        )
+        try JSONEncoder().encode([
+            resumeEntry.key: resumeEntry,
+            supersededEntry.key: supersededEntry,
+        ]).write(to: checkpointURL, options: .atomic)
+
+        final class LegacyState: @unchecked Sendable {
+            let lock = NSLock()
+            var secrets: [String: String] = [
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "diff-url"): "sk-1",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "diff-auth"): "sk-2",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "meta-only"): "sk-3",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "independent-set"): "sk-independent-legacy",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "superseded-resume"): "sk-superseded-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "local-stale"): "sk-4",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "valid-resume"): "sk-5",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-ok"): "sk-6",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-legacy-rotated"): "sk-rot-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "concurrent-changed"): "sk-7",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "concurrent-same-url-vault"): "sk-8",
+            ]
+            var deleted: Set<String> = []
+            var removedVaultIDs: Set<String> = []
+        }
+        let legacy = LegacyState()
+
+        let engine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { plugin, prov in metadataStore.metadata(pluginID: plugin, providerID: prov) },
+            verifyVaultExists: { plugin, prov, url, auth, expectedRev in
+                guard keychain.exists(plugin, prov),
+                      let meta = metadataStore.metadata(pluginID: plugin, providerID: prov),
+                      (try? VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl)) == url,
+                      meta.authHeader == auth else {
+                    return false
+                }
+                if let expectedRev {
+                    return meta.revision == expectedRev
+                }
+                return true
+            },
+            storeVaultSecret: { plugin, prov, url, auth, secret in
+                let committed = try await metadataStore.storeSecretAtomically(
+                    record: .init(pluginID: plugin, providerID: prov, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                    reason: "migrate",
+                    keychain: keychain
+                )
+                if prov == "fresh-ok" {
+                    // R36: Simulate GUI concurrently adding a new provider and setting default_provider_id during Touch ID wait!
+                    let data = try Data(contentsOf: settingsURL)
+                    var doc = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    doc["default_provider_id"] = "gui-added"
+                    var list = try #require(doc["providers"] as? [[String: Any]])
+                    list.append(["id": "gui-added", "name": "GUI Added", "base_url": "https://gui.example/v1", "auth_kind": "api_key"])
+                    doc["providers"] = list
+                    try JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]).write(to: settingsURL, options: .atomic)
+                } else if prov == "fresh-legacy-rotated" {
+                    // R48: Simulate legacy Keychain updated from A -> B during Touch ID wait while URL/auth stayed identical!
+                    legacy.lock.withLock {
+                        legacy.secrets[VaultLaunchSpec.keychainAccount(pluginID: plugin, providerID: prov)] = "sk-rot-B-uncopied"
+                    }
+                } else if prov == "concurrent-changed" {
+                    // R36: Simulate GUI concurrently changing target's URL from A -> B (still non-Vault)!
+                    let data = try Data(contentsOf: settingsURL)
+                    var doc = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    var list = try #require(doc["providers"] as? [[String: Any]])
+                    if let idx = list.firstIndex(where: { ($0["id"] as? String) == "concurrent-changed" }) {
+                        list[idx]["base_url"] = "https://new-target.example/v1"
+                    }
+                    doc["providers"] = list
+                    try JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]).write(to: settingsURL, options: .atomic)
+                } else if prov == "concurrent-same-url-vault" {
+                    // R36: Simulate settings concurrently changing URL -> B AND another Vault write
+                    // saving a NEWER secret for the EXACT SAME URL A (`rev2 != rev1`)!
+                    let data = try Data(contentsOf: settingsURL)
+                    var doc = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    var list = try #require(doc["providers"] as? [[String: Any]])
+                    if let idx = list.firstIndex(where: { ($0["id"] as? String) == "concurrent-same-url-vault" }) {
+                        list[idx]["base_url"] = "https://changed-settings.example/v1"
+                    }
+                    doc["providers"] = list
+                    try JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]).write(to: settingsURL, options: .atomic)
+                    _ = try await metadataStore.storeSecretAtomically(
+                        record: .init(pluginID: plugin, providerID: prov, allowedBaseUrl: url, authHeader: auth, secret: "sk-newer-same-url"),
+                        reason: "concurrent-same-url-write",
+                        keychain: keychain
+                    )
+                }
+                return committed
+            },
+            removeVaultSecretIfRevision: { plugin, prov, expectedRev in
+                do {
+                    try await metadataStore.removeSecretAtomically(
+                        pluginID: plugin,
+                        providerID: prov,
+                        reason: "rollback",
+                        keychain: keychain,
+                        expectedRevision: expectedRev
+                    )
+                    legacy.lock.withLock { _ = legacy.removedVaultIDs.insert(prov) }
+                    return true
+                } catch VaultError.revisionMismatch {
+                    return false
+                }
+            },
+            readLegacySecret: { account in
+                legacy.lock.withLock { legacy.secrets[account] }
+            },
+            deleteLegacySecret: { account in
+                legacy.lock.withLock {
+                    legacy.deleted.insert(account)
+                    legacy.secrets.removeValue(forKey: account)
+                }
+                return errSecSuccess
+            },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+
+        let outcome = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        let migratedIDs = Set(outcome.migrated.compactMap { $0.objectValue?["provider_id"]?.stringValue })
+        #expect(migratedIDs == ["valid-resume", "fresh-ok", "fresh-legacy-rotated"])
+
+        func skipReason(_ id: String) -> String? {
+            outcome.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == id })?.objectValue?["reason"]?.stringValue
+        }
+        #expect(skipReason("diff-url") == "vault_binding_conflict")
+        #expect(skipReason("diff-auth") == "vault_binding_conflict")
+        #expect(skipReason("meta-only") == "vault_binding_conflict")
+        #expect(skipReason("independent-set") == "vault_binding_conflict")
+        #expect(skipReason("superseded-resume") == "vault_binding_conflict")
+        #expect(skipReason("local-stale") == "loopback_direct")
+        #expect(skipReason("concurrent-changed") == "settings_changed_concurrently")
+        #expect(skipReason("concurrent-same-url-vault") == "settings_changed_concurrently")
+
+        // R23 & R48: Independent `vault set`, superseded checkpoint `superseded-resume`, AND
+        // mid-wait rotated legacy key `fresh-legacy-rotated` MUST ALL preserve their legacy secrets!
+        let remaining = legacy.lock.withLock { legacy.secrets }
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "diff-url")] == "sk-1")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "diff-auth")] == "sk-2")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "meta-only")] == "sk-3")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "independent-set")] == "sk-independent-legacy")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "superseded-resume")] == "sk-superseded-A")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "local-stale")] == "sk-4")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-legacy-rotated")] == "sk-rot-B-uncopied")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "concurrent-changed")] == "sk-7")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "concurrent-same-url-vault")] == "sk-8")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "valid-resume")] == nil)
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-ok")] == nil)
+
+        let rotatedEntry = outcome.migrated.first(where: { $0.objectValue?["provider_id"]?.stringValue == "fresh-legacy-rotated" })?.objectValue
+        #expect(rotatedEntry?["deleted_legacy"]?.boolValue == false)
+        #expect(rotatedEntry?["legacy_delete_skipped"]?.stringValue == "legacy_secret_changed")
+
+        // R36: Stale binding rolled back ONLY on `concurrent-changed`; newer same-URL Vault
+        // write `sk-newer-same-url` on `concurrent-same-url-vault` was PRESERVED by revision CAS!
+        #expect(metadataStore.metadata(pluginID: "claude-code", providerID: "concurrent-changed") == nil)
+        #expect(try await keychain.load("claude-code", "concurrent-same-url-vault", "verify").secret == "sk-newer-same-url")
+        let removedIDs = legacy.lock.withLock { legacy.removedVaultIDs }
+        #expect(removedIDs == ["concurrent-changed"])
+
+        // Concurrent GUI additions & edits survived intact!
+        let finalDoc = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any])
+        #expect(finalDoc["default_provider_id"] as? String == "gui-added")
+        let finalProviders = try #require(finalDoc["providers"] as? [[String: Any]])
+        #expect(finalProviders.contains(where: { ($0["id"] as? String) == "gui-added" }))
+        #expect(finalProviders.first(where: { ($0["id"] as? String) == "fresh-ok" })?["storage_mode"] as? String == "vault_data_protection")
+        #expect(finalProviders.first(where: { ($0["id"] as? String) == "concurrent-changed" })?["base_url"] as? String == "https://new-target.example/v1")
+        #expect(finalProviders.first(where: { ($0["id"] as? String) == "concurrent-changed" })?["storage_mode"] == nil)
+
+        // Confirm `concurrent-changed` (URL B) plans cleanly using legacy Keychain with zero Vault hijacking!
+        let planB = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .claudeCode,
+            providerID: "concurrent-changed",
+            cliExecutable: "claude",
+            pluginSettings: finalDoc,
+            extraArgs: [],
+            metadata: metadataStore.metadata(pluginID: "claude-code", providerID: "concurrent-changed"),
+            inheritedEnv: [:],
+            jsonErrorFormat: false,
+            ensureCleanCodexAPI: { root },
+            resolveVaultBinary: { URL(fileURLWithPath: "/fake/CtrlXVault") },
+            readLegacySecret: { remaining[$0] }
+        )
+        #expect(!planB.usesVaultProxy)
+        #expect(planB.environment["ANTHROPIC_BASE_URL"] == "https://new-target.example/v1")
+        #expect(planB.environment["ANTHROPIC_API_KEY"] == "sk-7")
+    }
+
+    // MARK: - R40: File-Mode Codex Probe Verifies auth.json & Live Identity Consistency
+
+    @Test
+    func codexFileModeProbeRejectsMismatchedLiveAccountAndAcceptsStableAccount() throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r40-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func makeJWT(email: String) -> String {
+            let header = Data(#"{"alg":"none"}"#.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            let payload = Data(#"{"email":"\#(email)"}"#.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            return "\(header).\(payload).sig"
+        }
+
+        let authDoc: [String: Any] = [
+            "tokens": [
+                "account_id": "ws-A",
+                "id_token": makeJWT(email: "a@example.test"),
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: authDoc).write(to: root.appendingPathComponent("auth.json"))
+
+        // 1. Mismatched live app-server returning Account B -> MUST NOT pair A's identityKey with B's hint/quota!
+        let mockB = root.appendingPathComponent("codex-b")
+        let scriptB = #"""
+        #!/usr/bin/env python3
+        import json, sys
+        for line in sys.stdin:
+            msg = json.loads(line)
+            mid, method = msg.get("id"), msg.get("method")
+            if method == "initialize":
+                print(json.dumps({"id": mid, "result": {}}), flush=True)
+            elif method == "account/read":
+                print(json.dumps({"id": mid, "result": {"account": {"type": "chatgpt", "email": "b@example.test"}}}), flush=True)
+            elif method == "account/rateLimits/read":
+                print(json.dumps({"id": mid, "result": {"accountId": "ws-B", "rateLimits": {"primary": {"usedPercent": 70, "windowDurationMins": 300}}}}), flush=True)
+        """#
+        try Data(scriptB.utf8).write(to: mockB)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockB.path)
+
+        let mismatched = probeAccountIdentity(
+            plugin: .codex,
+            command: mockB.path,
+            configRoot: root.path,
+            isDefault: false,
+            includeQuotas: true
+        )
+        #expect(mismatched.loggedIn)
+        #expect(mismatched.identityKey == "openai:ws-A:a@example.test")
+        #expect(mismatched.hint == "a@example.test")
+        #expect(mismatched.quotaSummary == nil)
+
+        // 2. Stable matching live app-server returning Account A -> returns A's identity + quota cleanly.
+        let mockA = root.appendingPathComponent("codex-a")
+        let scriptA = scriptB
+            .replacingOccurrences(of: "b@example.test", with: "a@example.test")
+            .replacingOccurrences(of: "ws-B", with: "ws-A")
+        try Data(scriptA.utf8).write(to: mockA)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockA.path)
+
+        let matched = probeAccountIdentity(
+            plugin: .codex,
+            command: mockA.path,
+            configRoot: root.path,
+            isDefault: false,
+            includeQuotas: true
+        )
+        #expect(matched.loggedIn)
+        #expect(matched.identityKey == "openai:ws-A:a@example.test")
+        #expect(matched.hint == "a@example.test")
+        #expect(matched.quotaSummary?.contains("30% left (5h)") == true)
+    }
+
+    // MARK: - R42 (CLI): account use Rolls Back Registry When settings.json Cannot Be Updated
+
+    @Test
+    func accountUseRollsBackRegistryDefaultWhenSettingsWriteFails() throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r42-cli-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.appendingPathComponent("ro").path)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let c1 = try registry.allocateAccount(pluginID: "codex", alias: "Work")
+        try registry.registerAccount(c1)
+        let c2 = try registry.allocateAccount(pluginID: "codex", alias: "Personal")
+        try registry.registerAccount(c2)
+        try registry.setDefaultAccount(pluginID: "codex", identifier: "c1")
+
+        // Put settings.json inside a read-only directory so clearing default_provider_id fails on write.
+        let roDir = root.appendingPathComponent("ro", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        let settingsURL = roDir.appendingPathComponent("settings.json")
+        try JSONSerialization.data(withJSONObject: ["default_provider_id": "openrouter"]).write(to: settingsURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roDir.path)
+
+        #expect(throws: VaultError.self) {
+            _ = try AccountUseCommand.setGlobalDefault(
+                pluginID: "codex",
+                target: "c2",
+                registry: registry,
+                settingsURL: settingsURL
+            )
+        }
+        // AccountRegistry MUST have been rolled back to c1 (not silently left at c2)!
+        #expect(try registry.load().defaultAccountID["codex"] == "c1")
+
+        // Once writable, setGlobalDefault updates BOTH AccountRegistry and clears default_provider_id.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roDir.path)
+        let resolved = try AccountUseCommand.setGlobalDefault(
+            pluginID: "codex",
+            target: "c2",
+            registry: registry,
+            settingsURL: settingsURL
+        )
+        #expect(resolved.providerID == "openai:c2")
+        #expect(try registry.load().defaultAccountID["codex"] == "c2")
+        let updatedDoc = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any])
+        #expect(updatedDoc["default_provider_id"] == nil)
+    }
+
+    // MARK: - R43: Offline agent run Aligns Storage Modes With Host (Legacy, Loopback With/Without Key, Vault)
+
+    @Test
+    func agentRunPlanCustomProviderMatchesHostAcrossLegacyLoopbackAndVaultModes() throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r43-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let fakeVaultBin = URL(fileURLWithPath: "/Applications/CtrlX.app/Contents/Helpers/CtrlXVault.app/Contents/MacOS/CtrlXVault")
+
+        for plugin in ManagedAccountPlugin.allCases {
+            let envKey = plugin == .codex ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"
+            let settings: [String: Any] = [
+                "default_provider_id": "legacy-ext",
+                "providers": [
+                    ["id": "legacy-ext", "name": "LegacyExt", "base_url": "https://legacy.example/v1", "model": "m1"],
+                    ["id": "local-with-key", "name": "LocalKey", "base_url": "http://127.0.0.1:11434/v1", "model": "m2", "storage_mode": "direct_loopback"],
+                    ["id": "local-no-key", "name": "LocalAnon", "base_url": "http://127.0.0.1:11434/v1", "model": "m3", "storage_mode": "direct_loopback"],
+                    ["id": "vault-ext", "name": "VaultExt", "base_url": "https://openrouter.ai/api/v1", "model": "m4", "storage_mode": "vault_data_protection"],
+                ],
+            ]
+            let legacyStore: [String: String] = [
+                VaultLaunchSpec.keychainAccount(pluginID: plugin.pluginID, providerID: "legacy-ext"): "sk-legacy-secret",
+                VaultLaunchSpec.keychainAccount(pluginID: plugin.pluginID, providerID: "local-with-key"): "sk-local-auth",
+            ]
+
+            // Default selection picks `legacy-ext` and launches directly with legacy Keychain secret!
+            let defaultSel = try AgentRunCommand.resolveLaunchSelection(
+                plugin: plugin,
+                explicitAccount: nil,
+                explicitProvider: nil,
+                workingDirectory: root.path,
+                pluginSettings: settings,
+                registry: registry
+            )
+            #expect(defaultSel == .customProvider("legacy-ext"))
+            let fakeCatalog = root.appendingPathComponent("catalog.json")
+            let stubCatalog: (String, String, [String], String?) throws -> URL = { _, _, _, _ in fakeCatalog }
+
+            let legacyPlan = try AgentRunCommand.planCustomProviderLaunch(
+                plugin: plugin,
+                providerID: "legacy-ext",
+                cliExecutable: plugin.defaultCommand,
+                pluginSettings: settings,
+                extraArgs: [],
+                metadata: nil,
+                inheritedEnv: [:],
+                jsonErrorFormat: false,
+                ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+                resolveVaultBinary: { nil },
+                readLegacySecret: { legacyStore[$0] },
+                prepareCodexModelCatalog: stubCatalog
+            )
+            #expect(!legacyPlan.usesVaultProxy)
+            #expect(legacyPlan.environment[envKey] == "sk-legacy-secret")
+
+            // Loopback with saved Keychain key uses the saved key!
+            let localWithKeyPlan = try AgentRunCommand.planCustomProviderLaunch(
+                plugin: plugin,
+                providerID: "local-with-key",
+                cliExecutable: plugin.defaultCommand,
+                pluginSettings: settings,
+                extraArgs: [],
+                metadata: nil,
+                inheritedEnv: [envKey: "sk-env-fallback"],
+                jsonErrorFormat: false,
+                ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+                resolveVaultBinary: { nil },
+                readLegacySecret: { legacyStore[$0] },
+                prepareCodexModelCatalog: stubCatalog
+            )
+            #expect(!localWithKeyPlan.usesVaultProxy)
+            #expect(localWithKeyPlan.environment[envKey] == "sk-local-auth")
+
+            // Loopback without saved Keychain key falls back to local-loopback.
+            let localNoKeyPlan = try AgentRunCommand.planCustomProviderLaunch(
+                plugin: plugin,
+                providerID: "local-no-key",
+                cliExecutable: plugin.defaultCommand,
+                pluginSettings: settings,
+                extraArgs: [],
+                metadata: nil,
+                inheritedEnv: [:],
+                jsonErrorFormat: false,
+                ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+                resolveVaultBinary: { nil },
+                readLegacySecret: { legacyStore[$0] },
+                prepareCodexModelCatalog: stubCatalog
+            )
+            #expect(!localNoKeyPlan.usesVaultProxy)
+            #expect(localNoKeyPlan.environment[envKey] == "local-loopback")
+
+            // Explicit Vault provider MUST use CtrlXVault proxy (and fails if helper unavailable — never downgrades!).
+            #expect(throws: VaultError.unavailable(.helperNotFound)) {
+                _ = try AgentRunCommand.planCustomProviderLaunch(
+                    plugin: plugin,
+                    providerID: "vault-ext",
+                    cliExecutable: plugin.defaultCommand,
+                    pluginSettings: settings,
+                    extraArgs: [],
+                    metadata: nil,
+                    inheritedEnv: [:],
+                    jsonErrorFormat: false,
+                    ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+                    resolveVaultBinary: { nil },
+                    readLegacySecret: { _ in "should-not-downgrade" },
+                    prepareCodexModelCatalog: stubCatalog
+                )
+            }
+            let vaultPlan = try AgentRunCommand.planCustomProviderLaunch(
+                plugin: plugin,
+                providerID: "vault-ext",
+                cliExecutable: plugin.defaultCommand,
+                pluginSettings: settings,
+                extraArgs: [],
+                metadata: nil,
+                inheritedEnv: [:],
+                jsonErrorFormat: false,
+                ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+                resolveVaultBinary: { fakeVaultBin },
+                readLegacySecret: { _ in "should-not-leak" },
+                prepareCodexModelCatalog: stubCatalog
+            )
+            #expect(vaultPlan.usesVaultProxy)
+            #expect(vaultPlan.command == fakeVaultBin.path)
+            #expect(vaultPlan.environment[envKey] == nil)
+        }
+    }
+
+    // MARK: - R32: Cross-Plugin Non-Colon Legacy IDs Accepted by Protocol Validation
+
+    @Test
+    func vaultSetValidationAllowsLegacyCrossPluginIDsAndRejectsOwnBuiltInOrColon() {
+        #expect(!ManagedSubscriptionProviderID.isReservedCustomProviderID("anthropic", pluginID: "codex"))
+        #expect(!ManagedSubscriptionProviderID.isReservedCustomProviderID("openai", pluginID: "claude-code"))
+        #expect(!ManagedSubscriptionProviderID.isReservedCustomProviderID("account", pluginID: "codex"))
+        #expect(ManagedSubscriptionProviderID.isReservedCustomProviderID("openai", pluginID: "codex"))
+        #expect(ManagedSubscriptionProviderID.isReservedCustomProviderID("anthropic", pluginID: "claude-code"))
+        #expect(ManagedSubscriptionProviderID.isReservedCustomProviderID("openai:c1", pluginID: "codex"))
+        #expect(ManagedSubscriptionProviderID.isReservedCustomProviderID("account:x", pluginID: "codex"))
+    }
+
+    // MARK: - R50, R53, R54 & R56: Alias Resolution, Codex Passthrough Dedup, Claude Effort/Settings & account ls Truth
+
+    @Test
+    func agentRunResolvesAccountAliasesConsistentlyAndDeduplicatesCodexAndClaudeArguments() throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r50-54-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let fakeVault = URL(fileURLWithPath: "/Applications/CtrlX.app/Contents/Helpers/CtrlXVault.app/Contents/MacOS/CtrlXVault")
+
+        // R50: Managed accounts aliased `openai` / `anthropic` resolve identically in `account use` and `agent run -a`.
+        let c1 = try registry.allocateAccount(pluginID: "codex", alias: "work")
+        try registry.registerAccount(c1)
+        let c2 = try registry.allocateAccount(pluginID: "codex", alias: "openai")
+        try registry.registerAccount(c2)
+        let k1 = try registry.allocateAccount(pluginID: "claude-code", alias: "work")
+        try registry.registerAccount(k1)
+        let k2 = try registry.allocateAccount(pluginID: "claude-code", alias: "anthropic")
+        try registry.registerAccount(k2)
+
+        let selCodexAlias = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .codex, explicitAccount: "openai", explicitProvider: nil,
+            workingDirectory: root.path, pluginSettings: nil, registry: registry
+        )
+        if case let .subscription(sub) = selCodexAlias {
+            #expect(sub.providerID == "openai:c2")
+        } else {
+            Issue.record("Expected managed subscription openai:c2")
+        }
+        let selCodexBuiltIn = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .codex, explicitAccount: nil, explicitProvider: "openai",
+            workingDirectory: root.path, pluginSettings: nil, registry: registry
+        )
+        if case let .subscription(sub) = selCodexBuiltIn {
+            #expect(sub.providerID == "openai")
+        } else {
+            Issue.record("Expected built-in openai")
+        }
+        let selClaudeAlias = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .claudeCode, explicitAccount: "anthropic", explicitProvider: nil,
+            workingDirectory: root.path, pluginSettings: nil, registry: registry
+        )
+        if case let .subscription(sub) = selClaudeAlias {
+            #expect(sub.providerID == "anthropic:k2")
+        } else {
+            Issue.record("Expected managed subscription anthropic:k2")
+        }
+
+        // R53: Codex passthrough `--model`, `-m`, `-m<val>`, `--model=`, `-m=`, `-c model=`, `--no-daemon` must never duplicate.
+        let codexSettings: [String: Any] = [
+            "providers": [
+                ["id": "or", "name": "OR", "base_url": "https://openrouter.ai/api/v1", "model": "default-m", "storage_mode": "vault_data_protection"],
+            ],
+        ]
+        let stubCatalog: (String, String, [String], String?) throws -> URL = { _, _, _, _ in
+            root.appendingPathComponent("or.json")
+        }
+        for extra in [
+            ["--model", "override-m", "--no-daemon"],
+            ["--model=override-m"],
+            ["-m", "override-m"],
+            ["-m=override-m"],
+            ["-moverride-m"],
+            ["-c", "model=\"override-m\""],
+            ["-cmodel=\"override-m\""],
+        ] {
+            let plan = try AgentRunCommand.planCustomProviderLaunch(
+                plugin: .codex, providerID: "or", cliExecutable: "codex",
+                pluginSettings: codexSettings, extraArgs: extra, metadata: nil,
+                inheritedEnv: [:], jsonErrorFormat: false,
+                ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+                resolveVaultBinary: { fakeVault }, readLegacySecret: { _ in nil },
+                prepareCodexModelCatalog: stubCatalog
+            )
+            let sep = try #require(plan.arguments.firstIndex(of: "--"))
+            let inner = Array(plan.arguments[(sep + 2)...])
+            #expect(inner.filter { $0 == "--no-daemon" }.count == 1)
+            #expect(!inner.contains("default-m"))
+        }
+        // Positional `-m` after `--` MUST NOT suppress the default model!
+        let postTerminatorPlan = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .codex, providerID: "or", cliExecutable: "codex",
+            pluginSettings: codexSettings, extraArgs: ["--", "-moverride-m"], metadata: nil,
+            inheritedEnv: [:], jsonErrorFormat: false,
+            ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+            resolveVaultBinary: { fakeVault }, readLegacySecret: { _ in nil },
+            prepareCodexModelCatalog: stubCatalog
+        )
+        let ptSep = try #require(postTerminatorPlan.arguments.firstIndex(of: "--"))
+        let ptInner = Array(postTerminatorPlan.arguments[(ptSep + 2)...])
+        #expect(ptInner.contains("--model"))
+        #expect(ptInner.contains("default-m"))
+
+        let defaultCodexPlan = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .codex, providerID: "or", cliExecutable: "codex",
+            pluginSettings: codexSettings, extraArgs: [], metadata: nil,
+            inheritedEnv: [:], jsonErrorFormat: false,
+            ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+            resolveVaultBinary: { fakeVault }, readLegacySecret: { _ in nil },
+            prepareCodexModelCatalog: stubCatalog
+        )
+        let defSep = try #require(defaultCodexPlan.arguments.firstIndex(of: "--"))
+        let defInner = Array(defaultCodexPlan.arguments[(defSep + 2)...])
+        #expect(defInner.contains("--no-daemon"))
+        #expect(defInner.contains("--model"))
+        #expect(defInner.contains("default-m"))
+
+        // R54: Claude Code custom provider emits `--effort` and `--settings` (matching Host) and respects overrides.
+        let claudeSettings: [String: Any] = [
+            "providers": [
+                [
+                    "id": "or-claude",
+                    "name": "OR Claude",
+                    "base_url": "https://openrouter.ai/api",
+                    "model": "claude-sonnet",
+                    "models": ["claude-sonnet", "claude-opus"],
+                    "auth_kind": "auth_token",
+                    "reasoning_effort": "high",
+                    "context_window_tokens": 200_000,
+                    "storage_mode": "vault_data_protection",
+                ],
+            ],
+        ]
+        let claudeVaultPlan = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .claudeCode, providerID: "or-claude", cliExecutable: "claude",
+            pluginSettings: claudeSettings, extraArgs: [], metadata: nil,
+            inheritedEnv: [:], jsonErrorFormat: false,
+            ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+            resolveVaultBinary: { fakeVault }, readLegacySecret: { _ in nil }
+        )
+        let cSep = try #require(claudeVaultPlan.arguments.firstIndex(of: "--"))
+        let cInner = Array(claudeVaultPlan.arguments[(cSep + 2)...])
+        #expect(cInner.contains("--effort"))
+        #expect(cInner.contains("high"))
+        let settingsIdx = try #require(cInner.firstIndex(of: "--settings"))
+        let settingsJSON = cInner[settingsIdx + 1]
+        #expect(settingsJSON.contains("\"replaceBuiltInOptions\":true"))
+        #expect(settingsJSON.contains("claude-sonnet"))
+        #expect(settingsJSON.contains("claude-opus"))
+        #expect(claudeVaultPlan.environment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "200000")
+
+        // Explicit passthrough `--effort` and `--settings` are not duplicated.
+        let claudeOverridePlan = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .claudeCode, providerID: "or-claude", cliExecutable: "claude",
+            pluginSettings: claudeSettings, extraArgs: ["--effort", "low", "--settings", "{}"], metadata: nil,
+            inheritedEnv: [:], jsonErrorFormat: false,
+            ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+            resolveVaultBinary: { fakeVault }, readLegacySecret: { _ in nil }
+        )
+        let coSep = try #require(claudeOverridePlan.arguments.firstIndex(of: "--"))
+        let coInner = Array(claudeOverridePlan.arguments[(coSep + 2)...])
+        #expect(coInner.filter { $0 == "--effort" }.count == 1)
+        #expect(coInner.filter { $0 == "--settings" }.count == 1)
+    }
+
+    @Test
+    func accountListDoesNotMarkOfficialSubscriptionActiveWhenCustomAPIGlobalDefaultWins() throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r56-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let unboundDir = root.appendingPathComponent("unbound", isDirectory: true)
+        let boundDir = root.appendingPathComponent("bound", isDirectory: true)
+        try FileManager.default.createDirectory(at: unboundDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: boundDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let k1 = try registry.allocateAccount(pluginID: "claude-code", alias: "Work")
+        try registry.registerAccount(k1)
+        try registry.bindProject(pluginID: "claude-code", directory: boundDir.path, identifier: "k1")
+
+        let customSettings: [String: Any] = [
+            "default_provider_id": "sample",
+            "providers": [
+                ["id": "sample", "name": "Sample", "base_url": "https://sample.example", "model": "m1"],
+            ],
+        ]
+        let store = try registry.load()
+
+        // 1. Unbound dir with custom API default -> NO subscription row is default or active (`*`)!
+        let unbound = AccountListCommand.buildPluginRows(
+            plugin: .claudeCode, store: store, pluginSettings: customSettings,
+            registry: registry, workingDirectory: unboundDir.path
+        )
+        for row in unbound.rows {
+            #expect(row.objectValue?["is_default"]?.boolValue == false)
+            #expect(row.objectValue?["is_active_here"]?.boolValue == false)
+        }
+        #expect(unbound.humanLines.allSatisfy { !$0.hasPrefix("*") })
+
+        // 2. Bound dir (`--here k1`) overrides custom API default -> k1 is active (`*`), `is_default` stays false.
+        let bound = AccountListCommand.buildPluginRows(
+            plugin: .claudeCode, store: store, pluginSettings: customSettings,
+            registry: registry, workingDirectory: boundDir.path
+        )
+        let k1Row = bound.rows.first(where: { $0.objectValue?["id"]?.stringValue == "k1" })?.objectValue
+        #expect(k1Row?["is_default"]?.boolValue == false)
+        #expect(k1Row?["is_active_here"]?.boolValue == true)
+        #expect(bound.humanLines.contains(where: { $0.hasPrefix("* claude-code\tWork") }))
+
+        // 3. Switch back to official subscription default (`k1`, no custom API default) -> k1 is both default and active.
+        try registry.setDefaultAccount(pluginID: "claude-code", identifier: "k1")
+        let switchedStore = try registry.load()
+        let official = AccountListCommand.buildPluginRows(
+            plugin: .claudeCode, store: switchedStore, pluginSettings: ["providers": []],
+            registry: registry, workingDirectory: unboundDir.path
+        )
+        let officialK1 = official.rows.first(where: { $0.objectValue?["id"]?.stringValue == "k1" })?.objectValue
+        #expect(officialK1?["is_default"]?.boolValue == true)
+        #expect(officialK1?["is_active_here"]?.boolValue == true)
+    }
+
+    // MARK: - R23 & R36: Fresh Migration Verifies Committed Revision Before Flipping Settings or Deleting Legacy
+
+    @Test
+    func freshMigrationRejectsDeletedOrReplacedRevisionAndHandlesIfAbsentLockConflict() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r23-36-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let metadataStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+        let keychain = VaultKeychainClient.inMemory()
+        let settingsURL = root.appendingPathComponent("settings.json")
+        let checkpointURL = root.appendingPathComponent("pending.json")
+
+        let providers: [[String: Any]] = [
+            ["id": "fresh-deleted", "name": "Del", "base_url": "https://del.example/v1", "auth_kind": "api_key"],
+            ["id": "fresh-replaced-same", "name": "RepSame", "base_url": "https://same.example/v1", "auth_kind": "api_key"],
+            ["id": "fresh-replaced-diff", "name": "RepDiff", "base_url": "https://diff.example/v1", "auth_kind": "api_key"],
+            ["id": "fresh-lock-conflict", "name": "LockConf", "base_url": "https://lock.example/v1", "auth_kind": "api_key"],
+        ]
+        try JSONSerialization.data(withJSONObject: ["providers": providers], options: [.sortedKeys]).write(to: settingsURL)
+
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var secrets: [String: String] = [
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-deleted"): "sk-del-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-replaced-same"): "sk-same-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-replaced-diff"): "sk-diff-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-lock-conflict"): "sk-lock-A",
+            ]
+        }
+        let legacy = Box()
+
+        let engine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { p, id in metadataStore.metadata(pluginID: p, providerID: id) },
+            verifyVaultExists: { p, id, url, auth, expectedRev in
+                guard keychain.exists(p, id),
+                      let meta = metadataStore.metadata(pluginID: p, providerID: id),
+                      (try? VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl)) == url,
+                      meta.authHeader == auth else {
+                    return false
+                }
+                return expectedRev == nil || meta.revision == expectedRev
+            },
+            storeVaultSecret: { p, id, url, auth, secret in
+                if id == "fresh-lock-conflict" {
+                    // Simulate R36: independent `vault set` committed B while we waited for `providers.lock`.
+                    _ = try await metadataStore.storeSecretAtomically(
+                        record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: "sk-independent-B"),
+                        reason: "independent",
+                        keychain: keychain
+                    )
+                    return try await metadataStore.storeSecretAtomically(
+                        record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                        reason: "migrate",
+                        keychain: keychain,
+                        ifAbsent: true
+                    )
+                }
+                let committed = try await metadataStore.storeSecretAtomically(
+                    record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true
+                )
+                // Simulate R23: another operation removes or replaces our freshly written entry
+                // while settings.json URL & auth header remain unchanged!
+                switch id {
+                case "fresh-deleted":
+                    try await metadataStore.removeSecretAtomically(pluginID: p, providerID: id, reason: "rm", keychain: keychain)
+                case "fresh-replaced-same":
+                    _ = try await metadataStore.storeSecretAtomically(
+                        record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: "sk-same-B"),
+                        reason: "replace-same",
+                        keychain: keychain
+                    )
+                case "fresh-replaced-diff":
+                    _ = try await metadataStore.storeSecretAtomically(
+                        record: .init(pluginID: p, providerID: id, allowedBaseUrl: "https://other.example/v1", authHeader: auth, secret: "sk-diff-B"),
+                        reason: "replace-diff",
+                        keychain: keychain
+                    )
+                default:
+                    break
+                }
+                return committed
+            },
+            removeVaultSecretIfRevision: { p, id, rev in
+                do {
+                    try await metadataStore.removeSecretAtomically(pluginID: p, providerID: id, reason: "rb", keychain: keychain, expectedRevision: rev)
+                    return true
+                } catch VaultError.revisionMismatch {
+                    return false
+                }
+            },
+            readLegacySecret: { acc in legacy.lock.withLock { legacy.secrets[acc] } },
+            deleteLegacySecret: { acc in
+                legacy.lock.withLock { _ = legacy.secrets.removeValue(forKey: acc) }
+                return errSecSuccess
+            },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+
+        let outcome = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        #expect(outcome.migrated.isEmpty)
+        #expect(outcome.skipped.count == 4)
+        for id in ["fresh-deleted", "fresh-replaced-same", "fresh-replaced-diff", "fresh-lock-conflict"] {
+            let reason = outcome.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == id })?.objectValue?["reason"]?.stringValue
+            #expect(reason == "vault_binding_conflict")
+        }
+
+        // ALL 4 legacy secrets MUST be preserved (never deleted!), and settings.json MUST NOT flip to vault_data_protection!
+        let remaining = legacy.lock.withLock { legacy.secrets }
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-deleted")] == "sk-del-A")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-replaced-same")] == "sk-same-A")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-replaced-diff")] == "sk-diff-A")
+        #expect(remaining[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-lock-conflict")] == "sk-lock-A")
+
+        let finalDoc = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any])
+        let finalProviders = try #require(finalDoc["providers"] as? [[String: Any]])
+        for entry in finalProviders {
+            #expect(entry["storage_mode"] == nil)
+        }
+        // Independent/newer Vault writes MUST remain intact; deleted entry remains absent.
+        #expect(metadataStore.metadata(pluginID: "claude-code", providerID: "fresh-deleted") == nil)
+        #expect(try await keychain.load("claude-code", "fresh-replaced-same", "v").secret == "sk-same-B")
+        #expect(try await keychain.load("claude-code", "fresh-replaced-diff", "v").secret == "sk-diff-B")
+        #expect(try await keychain.load("claude-code", "fresh-lock-conflict", "v").secret == "sk-independent-B")
+    }
+
+    // MARK: - R58: Offline Codex Subscription Pins `model_provider="openai"` When Selected/Bound/Configured & Preserves Native Config When Untouched
+
+    @Test
+    func codexSubscriptionLaunchPinsOpenAIProviderOnlyWhenExplicitBoundOrDefaultAndNeverAffectsClaude() throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r58-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let proj = root.appendingPathComponent("proj", isDirectory: true)
+        try FileManager.default.createDirectory(at: proj, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let c1 = try registry.allocateAccount(pluginID: "codex", alias: "work")
+        try registry.registerAccount(c1)
+        let k1 = try registry.allocateAccount(pluginID: "claude-code", alias: "work")
+        try registry.registerAccount(k1)
+
+        // 1. Untouched bare `ctrlx agent run codex` (no selector, no binding, no default) -> preserves native CLI config!
+        let bareSel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .codex, explicitAccount: nil, explicitProvider: nil,
+            workingDirectory: root.path, pluginSettings: nil, registry: registry
+        )
+        guard case let .subscription(bareSub) = bareSel else {
+            Issue.record("Expected subscription fallback")
+            return
+        }
+        #expect(!bareSub.isExplicitOrConfigured)
+        let barePlan = AgentRunCommand.planSubscriptionLaunch(
+            plugin: .codex, resolved: bareSub, cliExecutable: "codex", extraArgs: [],
+            inheritedEnv: ["OPENAI_API_KEY": "native-key"]
+        )
+        #expect(barePlan.arguments.isEmpty)
+        #expect(barePlan.environment["OPENAI_API_KEY"] == "native-key")
+
+        // 2. Explicit `-a default`, `-a work`, `--provider openai`, `--provider openai:c1` ALL pin `-c model_provider="openai"`!
+        for (acc, prov) in [("default", nil as String?), ("work", nil), (nil, "openai"), (nil, "openai:c1")] {
+            let sel = try AgentRunCommand.resolveLaunchSelection(
+                plugin: .codex, explicitAccount: acc, explicitProvider: prov,
+                workingDirectory: root.path, pluginSettings: nil, registry: registry
+            )
+            guard case let .subscription(sub) = sel else {
+                Issue.record("Expected subscription")
+                continue
+            }
+            #expect(sub.isExplicitOrConfigured)
+            let plan = AgentRunCommand.planSubscriptionLaunch(
+                plugin: .codex, resolved: sub, cliExecutable: "codex", extraArgs: [],
+                inheritedEnv: ["OPENAI_API_KEY": "should-scrub"]
+            )
+            #expect(plan.arguments == ["-c", #"model_provider="openai""#])
+            #expect(plan.environment["OPENAI_API_KEY"] == nil)
+        }
+
+        // 3. Project binding `--here` and registry default ALSO pin `-c model_provider="openai"`.
+        try registry.bindProject(pluginID: "codex", directory: proj.path, identifier: "c1")
+        let boundSel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .codex, explicitAccount: nil, explicitProvider: nil,
+            workingDirectory: proj.path, pluginSettings: nil, registry: registry
+        )
+        if case let .subscription(sub) = boundSel {
+            let plan = AgentRunCommand.planSubscriptionLaunch(plugin: .codex, resolved: sub, cliExecutable: "codex", extraArgs: [], inheritedEnv: [:])
+            #expect(plan.arguments == ["-c", #"model_provider="openai""#])
+        }
+        try registry.setDefaultAccount(pluginID: "codex", identifier: "default")
+        let defSel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .codex, explicitAccount: nil, explicitProvider: nil,
+            workingDirectory: root.path, pluginSettings: nil, registry: registry
+        )
+        if case let .subscription(sub) = defSel {
+            #expect(sub.isExplicitOrConfigured)
+            let plan = AgentRunCommand.planSubscriptionLaunch(plugin: .codex, resolved: sub, cliExecutable: "codex", extraArgs: [], inheritedEnv: [:])
+            #expect(plan.arguments == ["-c", #"model_provider="openai""#])
+            // Explicit user passthrough `-c model_provider=...` is respected without duplicating!
+            let overridePlan = AgentRunCommand.planSubscriptionLaunch(
+                plugin: .codex, resolved: sub, cliExecutable: "codex",
+                extraArgs: ["-c", #"model_provider="custom""#], inheritedEnv: [:]
+            )
+            #expect(overridePlan.arguments == ["-c", #"model_provider="custom""#])
+        }
+
+        // 4. Claude Code subscription launches are unaffected (never get Codex `-c model_provider="openai"`).
+        let claudeSel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .claudeCode, explicitAccount: "work", explicitProvider: nil,
+            workingDirectory: root.path, pluginSettings: nil, registry: registry
+        )
+        if case let .subscription(sub) = claudeSel {
+            let plan = AgentRunCommand.planSubscriptionLaunch(plugin: .claudeCode, resolved: sub, cliExecutable: "claude", extraArgs: [], inheritedEnv: [:])
+            #expect(plan.arguments.isEmpty)
+            #expect(plan.environment["CLAUDE_CONFIG_DIR"] == k1.path)
+        }
+    }
+
+    // MARK: - R60: Offline Codex Custom Provider Applies Reasoning Effort and Generates Model Catalog Across All 3 Storage Modes
+
+    @Test
+    func offlineCodexCustomProviderEmitsReasoningEffortAndModelCatalogAcrossLegacyLoopbackAndVault() throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r60-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let stateDir = root.appendingPathComponent("codex-state", isDirectory: true)
+        let fakeVault = URL(fileURLWithPath: "/Applications/CtrlX.app/Contents/Helpers/CtrlXVault.app/Contents/MacOS/CtrlXVault")
+        let bundledCatalog = Data(#"{"models":[{"slug":"gpt-5.4","display_name":"GPT-5.4","base_instructions":"You are a helpful coding assistant.","visibility":"list"}]}"#.utf8)
+
+        let settings: [String: Any] = [
+            "providers": [
+                [
+                    "id": "legacy-p", "name": "Legacy P", "base_url": "https://legacy.example/v1",
+                    "model": "m-primary", "models": ["m-primary", "m-secondary"],
+                    "reasoning_effort": "high", "storage_mode": "legacy_login_keychain",
+                ],
+                [
+                    "id": "loop-p", "name": "Loop P", "base_url": "http://127.0.0.1:11434/v1",
+                    "model": "qwen-1", "models": ["qwen-1", "qwen-2"],
+                    "reasoning_effort": "high", "storage_mode": "direct_loopback",
+                ],
+                [
+                    "id": "vault-p", "name": "Vault P", "base_url": "https://vault.example/v1",
+                    "model": "v-primary", "models": ["v-primary", "v-extra"],
+                    "reasoning_effort": "high", "storage_mode": "vault_data_protection",
+                ],
+                [
+                    "id": "no-effort", "name": "No Effort", "base_url": "http://127.0.0.1:11434/v1",
+                    "model": "plain-m", "storage_mode": "direct_loopback",
+                ],
+            ],
+        ]
+        let legacySecrets = [
+            VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "legacy-p"): "sk-legacy",
+        ]
+
+        let writeRealCatalog: (String, String, [String], String?) throws -> URL = { id, name, models, effort in
+            try CodexProviderModelCatalogBuilder.writeCatalog(
+                fromBundledCatalog: bundledCatalog,
+                providerID: id,
+                providerName: name,
+                modelIDs: models,
+                defaultReasoningEffort: effort,
+                stateDirectory: stateDir
+            )
+        }
+
+        for (id, expectedModels) in [
+            ("legacy-p", ["m-primary", "m-secondary"]),
+            ("loop-p", ["qwen-1", "qwen-2"]),
+            ("vault-p", ["v-primary", "v-extra"]),
+        ] {
+            let plan = try AgentRunCommand.planCustomProviderLaunch(
+                plugin: .codex, providerID: id, cliExecutable: "codex",
+                pluginSettings: settings, extraArgs: [], metadata: nil,
+                inheritedEnv: [:], jsonErrorFormat: false,
+                ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+                resolveVaultBinary: { fakeVault },
+                readLegacySecret: { legacySecrets[$0] },
+                prepareCodexModelCatalog: writeRealCatalog
+            )
+            let args: [String] = if plan.usesVaultProxy {
+                Array(plan.arguments[(try #require(plan.arguments.firstIndex(of: "--")) + 2)...])
+            } else {
+                plan.arguments
+            }
+            #expect(args.contains(#"model_reasoning_effort="high""#))
+            let expectedCatalogPath = stateDir.appendingPathComponent("model-catalogs/\(id).json").path
+            #expect(args.contains("model_catalog_json=\(CodexPassthroughArguments.tomlString(expectedCatalogPath))"))
+            #expect(args.contains("--model"))
+            #expect(args.contains(expectedModels[0]))
+
+            // Verify generated catalog JSON matches Codex schema and contains all models + reasoning effort!
+            let written = try Data(contentsOf: URL(fileURLWithPath: expectedCatalogPath))
+            let doc = try #require(JSONSerialization.jsonObject(with: written) as? [String: Any])
+            let models = try #require(doc["models"] as? [[String: Any]])
+            #expect(models.compactMap { $0["slug"] as? String } == expectedModels)
+            #expect(models.first?["default_reasoning_level"] as? String == "high")
+        }
+
+        // Explicit passthrough overrides suppress duplicate `model_reasoning_effort` and `model_catalog_json`.
+        let overridden = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .codex, providerID: "loop-p", cliExecutable: "codex",
+            pluginSettings: settings,
+            extraArgs: ["-c", #"model_reasoning_effort="low""#, "-c", #"model_catalog_json="/tmp/custom.json""#],
+            metadata: nil, inheritedEnv: [:], jsonErrorFormat: false,
+            ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+            resolveVaultBinary: { fakeVault }, readLegacySecret: { _ in nil },
+            prepareCodexModelCatalog: { _, _, _, _ in Issue.record("Should not generate catalog when overridden"); return root }
+        )
+        #expect(!overridden.arguments.contains(#"model_reasoning_effort="high""#))
+        #expect(overridden.arguments.contains(#"model_reasoning_effort="low""#))
+        #expect(overridden.arguments.contains(#"model_catalog_json="/tmp/custom.json""#))
+
+        // Provider without configured `reasoning_effort` does NOT emit `model_reasoning_effort`.
+        let noEffort = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .codex, providerID: "no-effort", cliExecutable: "codex",
+            pluginSettings: settings, extraArgs: [], metadata: nil,
+            inheritedEnv: [:], jsonErrorFormat: false,
+            ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
+            resolveVaultBinary: { fakeVault }, readLegacySecret: { _ in nil },
+            prepareCodexModelCatalog: writeRealCatalog
+        )
+        #expect(!noEffort.arguments.contains(where: { $0.hasPrefix("model_reasoning_effort=") }))
+    }
+
+    // MARK: - R23: Transient Helper Verification Failure Preserves Checkpoint for Clean Resume (Pre-Merge & Post-Merge)
+
+    @Test
+    func transientVerificationFailurePreservesCheckpointAndResumesCleanlyOnRetry() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r23-retry-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let metadataStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+        let keychain = VaultKeychainClient.inMemory()
+        let settingsURL = root.appendingPathComponent("settings.json")
+        let checkpointURL = root.appendingPathComponent("pending.json")
+
+        let providers: [[String: Any]] = [
+            ["id": "pre-fail", "name": "PreFail", "base_url": "https://pre.example/v1", "auth_kind": "api_key"],
+            ["id": "post-fail", "name": "PostFail", "base_url": "https://post.example/v1", "auth_kind": "api_key"],
+        ]
+        try JSONSerialization.data(withJSONObject: ["providers": providers], options: [.sortedKeys]).write(to: settingsURL)
+
+        final class State: @unchecked Sendable {
+            let lock = NSLock()
+            var secrets: [String: String] = [
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "pre-fail"): "sk-pre-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "post-fail"): "sk-post-A",
+            ]
+            var verifyCalls: [String: Int] = [:]
+        }
+        let state = State()
+
+        let engine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { p, id in metadataStore.metadata(pluginID: p, providerID: id) },
+            verifyVaultExists: { p, id, url, auth, expectedRev in
+                let callNum = state.lock.withLock { () -> Int in
+                    let n = (state.verifyCalls[id] ?? 0) + 1
+                    state.verifyCalls[id] = n
+                    return n
+                }
+                // `pre-fail` throws on 1st call (pre-merge verification); succeeds on 2nd+!
+                if id == "pre-fail" && callNum == 1 {
+                    throw VaultError.processFailure("transient helper error during pre-merge verify")
+                }
+                // `post-fail` succeeds on 1st call (pre-merge), throws on 2nd call (post-merge), succeeds on 3rd!
+                if id == "post-fail" && callNum == 2 {
+                    throw VaultError.processFailure("transient helper error during post-merge verify")
+                }
+                guard keychain.exists(p, id),
+                      let meta = metadataStore.metadata(pluginID: p, providerID: id),
+                      (try? VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl)) == url,
+                      meta.authHeader == auth else {
+                    return false
+                }
+                return expectedRev == nil || meta.revision == expectedRev
+            },
+            storeVaultSecret: { p, id, url, auth, secret in
+                try await metadataStore.storeSecretAtomically(
+                    record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true
+                )
+            },
+            removeVaultSecretIfRevision: { p, id, rev in
+                do {
+                    try await metadataStore.removeSecretAtomically(pluginID: p, providerID: id, reason: "rb", keychain: keychain, expectedRevision: rev)
+                    return true
+                } catch VaultError.revisionMismatch {
+                    return false
+                }
+            },
+            readLegacySecret: { acc in state.lock.withLock { state.secrets[acc] } },
+            deleteLegacySecret: { acc in
+                state.lock.withLock { _ = state.secrets.removeValue(forKey: acc) }
+                return errSecSuccess
+            },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+
+        // Run 1:
+        // - `pre-fail`: Vault written + checkpoint saved, pre-merge verify throws -> skipped as `vault_verification_failed`, checkpoint KEPT, settings still legacy, legacy secret KEPT!
+        // - `post-fail`: pre-merge ok, settings flipped to Vault, post-merge verify throws -> migrated with `deleted_legacy=false`, `legacy_delete_skipped=vault_verification_failed`, checkpoint KEPT, legacy secret KEPT!
+        let run1 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        let preSkip = run1.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == "pre-fail" })?.objectValue
+        #expect(preSkip?["reason"]?.stringValue == "vault_verification_failed")
+        let postMig = run1.migrated.first(where: { $0.objectValue?["provider_id"]?.stringValue == "post-fail" })?.objectValue
+        #expect(postMig?["deleted_legacy"]?.boolValue == false)
+        #expect(postMig?["legacy_delete_skipped"]?.stringValue == "vault_verification_failed")
+
+        #expect(FileManager.default.fileExists(atPath: checkpointURL.path))
+        let afterRun1Secrets = state.lock.withLock { state.secrets }
+        #expect(afterRun1Secrets[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "pre-fail")] == "sk-pre-A")
+        #expect(afterRun1Secrets[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "post-fail")] == "sk-post-A")
+
+        let docAfterRun1 = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any])
+        let providersAfterRun1 = try #require(docAfterRun1["providers"] as? [[String: Any]])
+        #expect(providersAfterRun1.first(where: { ($0["id"] as? String) == "pre-fail" })?["storage_mode"] == nil)
+        #expect(providersAfterRun1.first(where: { ($0["id"] as? String) == "post-fail" })?["storage_mode"] as? String == "vault_data_protection")
+
+        // Run 2 (helper recovered): BOTH resume cleanly using their preserved checkpoints!
+        let run2 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        let preResumed = run2.migrated.first(where: { $0.objectValue?["provider_id"]?.stringValue == "pre-fail" })?.objectValue
+        #expect(preResumed?["deleted_legacy"]?.boolValue == true)
+        #expect(preResumed?["repaired_settings"]?.boolValue == true)
+        let postCleaned = run2.migrated.first(where: { $0.objectValue?["provider_id"]?.stringValue == "post-fail" })?.objectValue
+        #expect(postCleaned?["deleted_legacy"]?.boolValue == true)
+        #expect(postCleaned?["completed_legacy_cleanup"]?.boolValue == true)
+
+        let afterRun2Secrets = state.lock.withLock { state.secrets }
+        #expect(afterRun2Secrets.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        let docAfterRun2 = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any])
+        let providersAfterRun2 = try #require(docAfterRun2["providers"] as? [[String: Any]])
+        #expect(providersAfterRun2.first(where: { ($0["id"] as? String) == "pre-fail" })?["storage_mode"] as? String == "vault_data_protection")
+
+        // Run 3: Both are now fully migrated with no pending checkpoints -> cleanly skipped as `already_in_vault`.
+        let run3 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        #expect(run3.migrated.isEmpty)
+        #expect(run3.skipped.count == 2)
+        for item in run3.skipped {
+            #expect(item.objectValue?["reason"]?.stringValue == "already_in_vault")
+        }
+    }
+
+    // MARK: - R23 (Fault Injection): Malformed Helper `{}` Reply & Unreadable Index Preserve Checkpoint for Resume
+
+    @Test
+    func migrationPreservesCheckpointOnMalformedHelperReplyAndUnreadableIndexAndResumesAfterRecovery() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r23-fault-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let metadataStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: metadataStore.fileURL.path)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let keychain = VaultKeychainClient.inMemory()
+        let settingsURL = root.appendingPathComponent("settings.json")
+        let checkpointURL = root.appendingPathComponent("pending.json")
+
+        let replyFile = root.appendingPathComponent("helper-reply.json")
+        let mockHelper = root.appendingPathComponent("mock-vault")
+        try Data("""
+        #!/bin/sh
+        cat '\(replyFile.path)'
+        exit 0
+        """.utf8).write(to: mockHelper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockHelper.path)
+        let liveClient = VaultHelperClient.makeLive(binaryURL: { mockHelper }, metadataStore: { metadataStore })
+
+        let providers: [[String: Any]] = [
+            ["id": "malformed-reply", "name": "Malformed", "base_url": "https://mal.example/v1", "auth_kind": "api_key"],
+            ["id": "unreadable-idx", "name": "Unreadable", "base_url": "https://unr.example/v1", "auth_kind": "api_key"],
+        ]
+        try JSONSerialization.data(withJSONObject: ["providers": providers], options: [.sortedKeys]).write(to: settingsURL)
+
+        final class LegacyBox: @unchecked Sendable {
+            let lock = NSLock()
+            var secrets: [String: String] = [
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "malformed-reply"): "sk-mal-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "unreadable-idx"): "sk-unr-A",
+            ]
+            var lockIndexOnStore = true
+        }
+        let box = LegacyBox()
+
+        // Case 1: Helper exits 0 with `{}` on Run 1; `unreadable-idx` makes `providers.json` unreadable right after store!
+        try Data("{}".utf8).write(to: replyFile)
+
+        let engine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { p, id in try metadataStore.metadataThrowing(pluginID: p, providerID: id) },
+            verifyVaultExists: { p, id, url, auth, rev in
+                try await liveClient.existsWithRevision(p, id, url, auth, rev)
+            },
+            storeVaultSecret: { p, id, url, auth, secret in
+                let committed = try await metadataStore.storeSecretAtomically(
+                    record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true
+                )
+                if id == "unreadable-idx", box.lock.withLock({ box.lockIndexOnStore }) {
+                    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: metadataStore.fileURL.path)
+                }
+                return committed
+            },
+            removeVaultSecretIfRevision: { p, id, rev in
+                do {
+                    try await metadataStore.removeSecretAtomically(pluginID: p, providerID: id, reason: "rb", keychain: keychain, expectedRevision: rev)
+                    return true
+                } catch VaultError.revisionMismatch {
+                    return false
+                }
+            },
+            readLegacySecret: { acc in box.lock.withLock { box.secrets[acc] } },
+            deleteLegacySecret: { acc in
+                box.lock.withLock { _ = box.secrets.removeValue(forKey: acc) }
+                return errSecSuccess
+            },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+
+        let run1 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        #expect(run1.migrated.isEmpty)
+        #expect(run1.skipped.count == 2)
+        for id in ["malformed-reply", "unreadable-idx"] {
+            let reason = run1.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == id })?.objectValue?["reason"]?.stringValue
+            #expect(reason == "vault_verification_failed")
+        }
+        // Checkpoints preserved, settings untouched, both legacy secrets intact!
+        #expect(FileManager.default.fileExists(atPath: checkpointURL.path))
+        #expect(box.lock.withLock { box.secrets.count } == 2)
+
+        // Recover BOTH helper reply AND index readability, then retry!
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: metadataStore.fileURL.path)
+        try Data(#"{"exists":true,"metadata_matches":true}"#.utf8).write(to: replyFile)
+        box.lock.withLock { box.lockIndexOnStore = false }
+
+        let run2 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        #expect(run2.migrated.count == 2)
+        #expect(run2.skipped.isEmpty)
+        #expect(box.lock.withLock { box.secrets.isEmpty })
+        #expect(!FileManager.default.fileExists(atPath: checkpointURL.path))
+    }
+
+    // MARK: - R62: Legacy Delete/Read Failure Keeps Checkpoint for Retry, Rotation Never Claims Cleanup Complete, Text Summary Warns
+
+    @Test
+    func legacyDeleteAndReadFailuresRemainRetryableAndRotationNeverClaimsCompletedCleanup() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r62-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let metadataStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+        let keychain = VaultKeychainClient.inMemory()
+        let settingsURL = root.appendingPathComponent("settings.json")
+        let checkpointURL = root.appendingPathComponent("pending.json")
+
+        let providers: [[String: Any]] = [
+            ["id": "fresh-del-fail", "name": "FreshDelFail", "base_url": "https://fdel.example/v1", "auth_kind": "api_key"],
+            ["id": "deferred-del-fail", "name": "DefDelFail", "base_url": "https://ddel.example/v1", "auth_kind": "api_key"],
+            ["id": "deferred-read-fail", "name": "DefReadFail", "base_url": "https://dread.example/v1", "auth_kind": "api_key"],
+            ["id": "deferred-rotated", "name": "DefRotated", "base_url": "https://drot.example/v1", "auth_kind": "api_key"],
+        ]
+        try JSONSerialization.data(withJSONObject: ["providers": providers], options: [.sortedKeys]).write(to: settingsURL)
+
+        final class MockKeychainState: @unchecked Sendable {
+            let lock = NSLock()
+            var secrets: [String: String] = [
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "fresh-del-fail"): "sk-fdel-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "deferred-del-fail"): "sk-ddel-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "deferred-read-fail"): "sk-dread-A",
+                VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "deferred-rotated"): "sk-drot-A",
+            ]
+            var verifyCalls: [String: Int] = [:]
+            var deleteAttempts: [String: Int] = [:]
+            var failReadForAccounts: Set<String> = []
+        }
+        let state = MockKeychainState()
+
+        let engine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { p, id in try metadataStore.metadataThrowing(pluginID: p, providerID: id) },
+            verifyVaultExists: { p, id, url, auth, expectedRev in
+                let n = state.lock.withLock { () -> Int in
+                    let next = (state.verifyCalls[id] ?? 0) + 1
+                    state.verifyCalls[id] = next
+                    return next
+                }
+                // Force deferred cleanup path for the three `deferred-*` providers on Run 1's post-merge check (call #2).
+                if id.hasPrefix("deferred-") && n == 2 {
+                    throw VaultError.processFailure("transient post-merge verify error")
+                }
+                guard keychain.exists(p, id),
+                      let meta = try metadataStore.metadataThrowing(pluginID: p, providerID: id),
+                      (try? VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl)) == url,
+                      meta.authHeader == auth else {
+                    return false
+                }
+                return expectedRev == nil || meta.revision == expectedRev
+            },
+            storeVaultSecret: { p, id, url, auth, secret in
+                try await metadataStore.storeSecretAtomically(
+                    record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true
+                )
+            },
+            removeVaultSecretIfRevision: { p, id, rev in
+                do {
+                    try await metadataStore.removeSecretAtomically(pluginID: p, providerID: id, reason: "rb", keychain: keychain, expectedRevision: rev)
+                    return true
+                } catch VaultError.revisionMismatch {
+                    return false
+                }
+            },
+            readLegacySecret: { acc in state.lock.withLock { state.secrets[acc] } },
+            readLegacySecretResult: { acc in
+                state.lock.withLock {
+                    if state.failReadForAccounts.contains(acc) {
+                        return .failed(errSecInteractionNotAllowed)
+                    }
+                    if let val = state.secrets[acc] {
+                        return .found(val)
+                    }
+                    return .notFound
+                }
+            },
+            deleteLegacySecret: { acc in
+                state.lock.withLock {
+                    let count = (state.deleteAttempts[acc] ?? 0) + 1
+                    state.deleteAttempts[acc] = count
+                    // Fail first delete attempt on `fresh-del-fail` & `deferred-del-fail` with -25308!
+                    if (acc.hasSuffix("fresh-del-fail") || acc.hasSuffix("deferred-del-fail")) && count == 1 {
+                        return errSecInteractionNotAllowed
+                    }
+                    guard state.secrets.removeValue(forKey: acc) != nil else {
+                        return errSecItemNotFound
+                    }
+                    return errSecSuccess
+                }
+            },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+
+        // Run 1:
+        // - `fresh-del-fail`: Vault & settings updated, delete fails with -25308 -> checkpoint KEPT!
+        // - `deferred-*`: post-merge verify throws -> checkpoint KEPT!
+        let run1 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        #expect(run1.migrated.count == 4)
+        let fdel1 = run1.migrated.first(where: { $0.objectValue?["provider_id"]?.stringValue == "fresh-del-fail" })?.objectValue
+        #expect(fdel1?["deleted_legacy"]?.boolValue == false)
+        #expect(fdel1?["legacy_delete_error"]?.stringValue == "OSStatus -25308")
+        #expect(VaultMigrateCommand.formatTextSummary(run1).contains("Warning:"))
+        #expect(FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        // Prepare Run 2:
+        // - `fresh-del-fail`: delete now succeeds!
+        // - `deferred-del-fail`: delete fails with -25308 (1st delete attempt) -> MUST keep checkpoint & NOT claim completed_legacy_cleanup!
+        // - `deferred-read-fail`: Keychain read returns -25308 -> MUST keep checkpoint (NOT treat as absent)!
+        // - `deferred-rotated`: legacy rotated to B -> MUST protect B, retire checkpoint, & NOT claim completed_legacy_cleanup!
+        state.lock.withLock {
+            state.failReadForAccounts.insert(VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "deferred-read-fail"))
+            state.secrets[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "deferred-rotated")] = "sk-drot-B-new"
+        }
+
+        let run2 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        let fdel2 = run2.migrated.first(where: { $0.objectValue?["provider_id"]?.stringValue == "fresh-del-fail" })?.objectValue
+        #expect(fdel2?["deleted_legacy"]?.boolValue == true)
+        #expect(fdel2?["completed_legacy_cleanup"]?.boolValue == true)
+
+        let ddel2 = run2.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == "deferred-del-fail" })?.objectValue
+        #expect(ddel2?["reason"]?.stringValue == "legacy_delete_failed")
+        #expect(ddel2?["deleted_legacy"]?.boolValue == false)
+        #expect(ddel2?["legacy_delete_error"]?.stringValue == "OSStatus -25308")
+        #expect(ddel2?["completed_legacy_cleanup"] == nil)
+
+        let dread2 = run2.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == "deferred-read-fail" })?.objectValue
+        #expect(dread2?["reason"]?.stringValue == "legacy_delete_failed")
+        #expect(dread2?["deleted_legacy"]?.boolValue == false)
+        #expect(dread2?["completed_legacy_cleanup"] == nil)
+
+        let drot2 = run2.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == "deferred-rotated" })?.objectValue
+        #expect(drot2?["reason"]?.stringValue == "legacy_secret_changed")
+        #expect(drot2?["legacy_delete_skipped"]?.stringValue == "legacy_secret_changed")
+        #expect(drot2?["completed_legacy_cleanup"] == nil)
+        #expect(state.lock.withLock { state.secrets[VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "deferred-rotated")] } == "sk-drot-B-new")
+
+        let summary2 = VaultMigrateCommand.formatTextSummary(run2)
+        #expect(summary2.contains("Warning:"))
+        #expect(summary2.contains("Note:"))
+
+        // Run 3 (Keychain unlocked -> read & delete succeed): `deferred-del-fail` & `deferred-read-fail` BOTH complete cleanup!
+        state.lock.withLock { state.failReadForAccounts.removeAll() }
+        let run3 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        let cleanedIDs = Set(run3.migrated.compactMap { $0.objectValue?["provider_id"]?.stringValue })
+        #expect(cleanedIDs == ["deferred-del-fail", "deferred-read-fail"])
+        for item in run3.migrated {
+            #expect(item.objectValue?["deleted_legacy"]?.boolValue == true)
+            #expect(item.objectValue?["completed_legacy_cleanup"]?.boolValue == true)
+        }
+        // Only the protected rotated secret remains; checkpoint file is cleanly removed!
+        #expect(state.lock.withLock { Array(state.secrets.keys) } == [
+            VaultLaunchSpec.keychainAccount(pluginID: "claude-code", providerID: "deferred-rotated"),
+        ])
+        #expect(!FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        // Run 4: All 4 now skip cleanly as `already_in_vault`, and text summary has no warning/note!
+        let run4 = try await engine.migrate(plugins: [.claudeCode], deleteLegacy: true)
+        #expect(run4.migrated.isEmpty)
+        #expect(run4.skipped.count == 4)
+        for item in run4.skipped {
+            #expect(item.objectValue?["reason"]?.stringValue == "already_in_vault")
+        }
+        #expect(VaultMigrateCommand.formatTextSummary(run4) == "Migrated 0 provider(s), skipped 4.")
+    }
+
+    // MARK: - R37 (0-Byte Truncated Index), R23 (Transient Keychain -25291), & R63 (Scoped Retry Command Hint)
+
+    @Test
+    func zeroByteIndexProtectsExistingVaultAndPreservesCheckpointAndKeychainUnavailableResumesAndRetryHintPreservesScope() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r37-23-63-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let metadataStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+        let keychain = VaultKeychainClient.inMemory()
+        let settingsURL = root.appendingPathComponent("settings.json")
+        let checkpointURL = root.appendingPathComponent("pending.json")
+
+        // 1. R37: Independent Vault secret B exists, then `providers.json` is truncated to 0 bytes.
+        //    Fresh migration MUST fail verification without calling store or overwriting B!
+        let recordB = VaultProviderSecretRecord(
+            pluginID: "codex",
+            providerID: "or",
+            allowedBaseUrl: "https://api.example/v1",
+            authHeader: .authorizationBearer,
+            secret: "sk-independent-B"
+        )
+        _ = try await metadataStore.storeSecretAtomically(record: recordB, reason: "independent", keychain: keychain)
+        let savedIndexBytes = try Data(contentsOf: metadataStore.fileURL)
+        try Data().write(to: metadataStore.fileURL, options: .atomic)
+
+        try JSONSerialization.data(
+            withJSONObject: ["providers": [["id": "or", "name": "OR", "base_url": "https://api.example/v1", "model": "m"]]],
+            options: [.sortedKeys]
+        ).write(to: settingsURL)
+
+        final class CounterBox: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+            func inc() { lock.withLock { count += 1 } }
+            var value: Int { lock.withLock { count } }
+        }
+        let storeCalls = CounterBox()
+        let zeroEngine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { p, id in try metadataStore.metadataThrowing(pluginID: p, providerID: id) },
+            verifyVaultExists: { _, _, _, _, _ in true },
+            storeVaultSecret: { p, id, url, auth, secret in
+                storeCalls.inc()
+                return try await metadataStore.storeSecretAtomically(
+                    record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true
+                )
+            },
+            removeVaultSecretIfRevision: { _, _, _ in false },
+            readLegacySecret: { _ in "sk-legacy-A" },
+            deleteLegacySecret: { _ in errSecSuccess },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+        let zeroOutcome = try await zeroEngine.migrate(plugins: [.codex], deleteLegacy: false)
+        #expect(zeroOutcome.migrated.isEmpty)
+        #expect(zeroOutcome.skipped.first?.objectValue?["reason"]?.stringValue == "vault_verification_failed")
+        #expect(storeCalls.value == 0)
+        #expect(try await keychain.load("codex", "or", "verify").secret == "sk-independent-B")
+        #expect(try Data(contentsOf: metadataStore.fileURL).isEmpty)
+
+        // 1b. R37 (post-store 0-byte read): truncate `providers.json` to 0 bytes right after store commits
+        //     -> MUST report `vault_verification_failed`, preserve checkpoint, and resume cleanly once restored!
+        try savedIndexBytes.write(to: metadataStore.fileURL, options: .atomic)
+        try JSONSerialization.data(
+            withJSONObject: ["providers": [["id": "p-zero-verify", "name": "ZV", "base_url": "https://zv.example/v1", "model": "m"]]],
+            options: [.sortedKeys]
+        ).write(to: settingsURL)
+        final class ZeroVerifyState: @unchecked Sendable {
+            let lock = NSLock()
+            var savedPostStoreBytes: Data?
+            var truncateOnce = true
+        }
+        let zvState = ZeroVerifyState()
+        let zvEngine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { p, id in try metadataStore.metadataThrowing(pluginID: p, providerID: id) },
+            verifyVaultExists: { p, id, url, auth, rev in
+                guard try keychain.existsThrowing(p, id),
+                      let meta = try metadataStore.metadataThrowing(pluginID: p, providerID: id),
+                      (try? VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl)) == url,
+                      meta.authHeader == auth else {
+                    return false
+                }
+                return rev == nil || meta.revision == rev
+            },
+            storeVaultSecret: { p, id, url, auth, secret in
+                let committed = try await metadataStore.storeSecretAtomically(
+                    record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true
+                )
+                if zvState.lock.withLock({ zvState.truncateOnce }) {
+                    let goodBytes = try Data(contentsOf: metadataStore.fileURL)
+                    zvState.lock.withLock {
+                        zvState.savedPostStoreBytes = goodBytes
+                        zvState.truncateOnce = false
+                    }
+                    try Data().write(to: metadataStore.fileURL, options: .atomic)
+                }
+                return committed
+            },
+            removeVaultSecretIfRevision: { _, _, _ in false },
+            readLegacySecret: { _ in "sk-zv-A" },
+            deleteLegacySecret: { _ in errSecSuccess },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+        let zvRun1 = try await zvEngine.migrate(plugins: [.codex], deleteLegacy: false)
+        #expect(zvRun1.migrated.isEmpty)
+        #expect(zvRun1.skipped.first?.objectValue?["reason"]?.stringValue == "vault_verification_failed")
+        #expect(FileManager.default.fileExists(atPath: checkpointURL.path))
+        // Restore committed index bytes and retry -> resumes cleanly using preserved checkpoint!
+        try (try #require(zvState.lock.withLock { zvState.savedPostStoreBytes })).write(to: metadataStore.fileURL, options: .atomic)
+        let zvRun2 = try await zvEngine.migrate(plugins: [.codex], deleteLegacy: false)
+        #expect(zvRun2.migrated.count == 1)
+        #expect(zvRun2.migrated.first?.objectValue?["repaired_settings"]?.boolValue == true)
+        #expect(!FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        // Restore valid index for clean R23 test below (with a fresh provider `p-kc`).
+        try savedIndexBytes.write(to: metadataStore.fileURL, options: .atomic)
+        try JSONSerialization.data(
+            withJSONObject: ["providers": [
+                ["id": "p-kc-pre", "name": "Pre", "base_url": "https://pre.example/v1", "model": "m"],
+                ["id": "p-kc-post", "name": "Post", "base_url": "https://post.example/v1", "model": "m"],
+                ["id": "p-kc-missing", "name": "Missing", "base_url": "https://miss.example/v1", "model": "m"],
+            ]],
+            options: [.sortedKeys]
+        ).write(to: settingsURL)
+
+        final class KCState: @unchecked Sendable {
+            let lock = NSLock()
+            var secrets: [String: String] = [
+                VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "p-kc-pre"): "sk-pre",
+                VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "p-kc-post"): "sk-post",
+                VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "p-kc-missing"): "sk-miss",
+            ]
+            var verifyCalls: [String: Int] = [:]
+        }
+        let kcState = KCState()
+
+        // 2. R23: `errSecNotAvailable` (-25291) at pre-merge AND post-merge preserves checkpoint & recovers on retry;
+        //    confirmed `errSecItemNotFound` (`false`) retires stale checkpoint as `vault_binding_conflict`!
+        let kcEngine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { p, id in try metadataStore.metadataThrowing(pluginID: p, providerID: id) },
+            verifyVaultExists: { p, id, url, auth, rev in
+                let callNum = kcState.lock.withLock { () -> Int in
+                    let n = (kcState.verifyCalls[id] ?? 0) + 1
+                    kcState.verifyCalls[id] = n
+                    return n
+                }
+                if id == "p-kc-pre" && callNum == 1 {
+                    throw VaultError.keychainFailure(errSecNotAvailable)
+                }
+                if id == "p-kc-post" && callNum == 2 {
+                    throw VaultError.keychainFailure(errSecNotAvailable)
+                }
+                if id == "p-kc-missing" {
+                    return false
+                }
+                guard try keychain.existsThrowing(p, id),
+                      let meta = try metadataStore.metadataThrowing(pluginID: p, providerID: id),
+                      (try? VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl)) == url,
+                      meta.authHeader == auth else {
+                    return false
+                }
+                return rev == nil || meta.revision == rev
+            },
+            storeVaultSecret: { p, id, url, auth, secret in
+                try await metadataStore.storeSecretAtomically(
+                    record: .init(pluginID: p, providerID: id, allowedBaseUrl: url, authHeader: auth, secret: secret),
+                    reason: "migrate",
+                    keychain: keychain,
+                    ifAbsent: true
+                )
+            },
+            removeVaultSecretIfRevision: { _, _, _ in false },
+            readLegacySecret: { acc in kcState.lock.withLock { kcState.secrets[acc] } },
+            deleteLegacySecret: { acc in
+                kcState.lock.withLock { _ = kcState.secrets.removeValue(forKey: acc) }
+                return errSecSuccess
+            },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+
+        let r1 = try await kcEngine.migrate(plugins: [.codex], deleteLegacy: true)
+        #expect(r1.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == "p-kc-pre" })?.objectValue?["reason"]?.stringValue == "vault_verification_failed")
+        #expect(r1.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == "p-kc-missing" })?.objectValue?["reason"]?.stringValue == "vault_binding_conflict")
+        let postR1 = r1.migrated.first(where: { $0.objectValue?["provider_id"]?.stringValue == "p-kc-post" })?.objectValue
+        #expect(postR1?["deleted_legacy"]?.boolValue == false)
+        #expect(postR1?["legacy_delete_skipped"]?.stringValue == "vault_verification_failed")
+        #expect(FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        let r2 = try await kcEngine.migrate(plugins: [.codex], deleteLegacy: true)
+        let r2MigratedIDs = Set(r2.migrated.compactMap { $0.objectValue?["provider_id"]?.stringValue })
+        #expect(r2MigratedIDs == ["p-kc-pre", "p-kc-post"])
+        #expect(r2.skipped.first(where: { $0.objectValue?["provider_id"]?.stringValue == "p-kc-missing" })?.objectValue?["reason"]?.stringValue == "vault_binding_conflict")
+        // Both transient-error providers completed & cleaned up; missing provider's legacy secret stayed protected!
+        #expect(kcState.lock.withLock { Array(kcState.secrets.keys) } == [
+            VaultLaunchSpec.keychainAccount(pluginID: "codex", providerID: "p-kc-missing"),
+        ])
+
+        // 3. R63: `formatTextSummary` preserves exact caller scope (`--plugin` & `--delete-legacy`) across all 4 combinations!
+        let retryableOutcome = VaultMigrationEngine.Outcome(
+            migrated: [],
+            skipped: [.object(["plugin_id": .string("codex"), "provider_id": .string("or"), "reason": .string("vault_verification_failed")])]
+        )
+        let sNoPluginKeep = VaultMigrateCommand.formatTextSummary(retryableOutcome, pluginFilter: nil, deleteLegacy: false)
+        #expect(sNoPluginKeep.contains("`ctrlx vault migrate`"))
+        #expect(!sNoPluginKeep.contains("--delete-legacy"))
+        #expect(!sNoPluginKeep.contains("--plugin"))
+
+        let sCodexKeep = VaultMigrateCommand.formatTextSummary(retryableOutcome, pluginFilter: "codex", deleteLegacy: false)
+        #expect(sCodexKeep.contains("`ctrlx vault migrate --plugin codex`"))
+        #expect(!sCodexKeep.contains("--delete-legacy"))
+
+        let sNoPluginDel = VaultMigrateCommand.formatTextSummary(retryableOutcome, pluginFilter: nil, deleteLegacy: true)
+        #expect(sNoPluginDel.contains("`ctrlx vault migrate --delete-legacy`"))
+        #expect(!sNoPluginDel.contains("--plugin"))
+
+        let sCodexDel = VaultMigrateCommand.formatTextSummary(retryableOutcome, pluginFilter: "codex", deleteLegacy: true)
+        #expect(sCodexDel.contains("`ctrlx vault migrate --plugin codex --delete-legacy`"))
+    }
+}

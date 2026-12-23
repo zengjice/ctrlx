@@ -1,5 +1,6 @@
 #if os(macOS)
     import CtrlxNetworking
+    import CtrlxVaultProtocol
     import Dependencies
     import DependenciesMacros
     import Foundation
@@ -1042,6 +1043,16 @@
                     )
                 }
                 return .internalError(id: id, error.localizedDescription)
+            } catch let error as WorktreeVaultLaunchError {
+                return JSONRPCResponse(
+                    id: id,
+                    error: JSONRPCError(code: error.vaultError.errorCode, message: error.descriptionText)
+                )
+            } catch let error as VaultError {
+                return JSONRPCResponse(
+                    id: id,
+                    error: JSONRPCError(code: error.errorCode, message: error.localizedDescription)
+                )
             } catch {
                 return .internalError(id: id, error.localizedDescription)
             }

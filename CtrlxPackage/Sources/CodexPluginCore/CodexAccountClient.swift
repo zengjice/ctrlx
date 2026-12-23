@@ -17,17 +17,53 @@ struct CodexAccountClient: Sendable {
 struct CodexAccountReply: Sendable {
     var account: Data
     var limits: Data?
+    /// Post-limits `account/read` confirmation used to detect keyring-mode
+    /// account switches occurring between `account/read` and `account/rateLimits/read`.
+    var confirmedAccount: Data?
+
+    init(account: Data, limits: Data?, confirmedAccount: Data? = nil) {
+        self.account = account
+        self.limits = limits
+        self.confirmedAccount = confirmedAccount
+    }
 }
 
 extension CodexAccountClient: DependencyKey {
     static let liveValue = Self(read: { command, configRoot in
         #if os(macOS)
             return try await CodexAppServerProcess().run(command: command, configRoot: configRoot) { server, input in
-                let account = try await server.request(2, method: "account/read", params: ["refreshToken": false], input: input)
+                let account: Data
+                var nextID = 3
+                do {
+                    account = try await server.request(2, method: "account/read", params: ["refreshToken": false], input: input)
+                } catch CodexAccountError.workspaceRouting {
+                    account = try await server.request(3, method: "account/read", params: ["refreshToken": false], input: input)
+                    nextID = 4
+                }
                 let parsed = try JSONDecoder().decode(CodexAccountParser.AccountResponse.self, from: account)
-                let limits = parsed.account?.type == "chatgpt"
-                    ? try await server.request(3, method: "account/rateLimits/read", params: [:], input: input) : nil
-                return CodexAccountReply(account: account, limits: limits)
+                let limits: Data?
+                let confirmedAccount: Data?
+                if parsed.account?.type == "chatgpt" {
+                    limits = try await server.request(nextID, method: "account/rateLimits/read", params: [:], input: input)
+                    // Re-read account identity after reading limits so keyring-mode
+                    // switches between RPC #2 and #3 cannot pair email A with limits B.
+                    do {
+                        confirmedAccount = try await server.request(
+                            nextID + 1,
+                            method: "account/read",
+                            params: ["refreshToken": false],
+                            input: input
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        confirmedAccount = nil
+                    }
+                } else {
+                    limits = nil
+                    confirmedAccount = nil
+                }
+                return CodexAccountReply(account: account, limits: limits, confirmedAccount: confirmedAccount)
             }
         #else
             throw CodexAccountError.unavailable
@@ -55,12 +91,14 @@ enum CodexAccountError: Error, LocalizedError, Equatable {
     case invalidResponse
     case timeout
     case workspaceRouting
+    case identityChanged
     var errorDescription: String? {
         switch self {
         case .unavailable: "Codex account information is unavailable. Check CLI sign-in and version."
         case .invalidResponse: "Codex returned an unsupported account response."
         case .timeout: "Codex account lookup timed out."
         case .workspaceRouting: "Codex could not load ChatGPT workspace routing."
+        case .identityChanged: "Codex account changed while refreshing quotas."
         }
     }
 }
@@ -95,8 +133,15 @@ enum CodexAccountError: Error, LocalizedError, Equatable {
                 @Dependency(LoginShellPath.self) var loginShellPath
                 var inherited = ProcessInfo.processInfo.environment
                 inherited["PATH"] = ProcessRunner.effectivePath(resolved: loginShellPath.resolve(), inherited: inherited["PATH"])
+                // Scrub host API key environment variables so subscription quota
+                // lookups always reflect the target CODEX_HOME login state.
+                inherited.removeValue(forKey: "OPENAI_API_KEY")
+                inherited.removeValue(forKey: "OPENAI_BASE_URL")
+                inherited.removeValue(forKey: "CODEX_API_KEY")
                 if let configRoot {
                     inherited["CODEX_HOME"] = configRoot
+                } else {
+                    inherited.removeValue(forKey: "CODEX_HOME")
                 }
                 process.environment = inherited
             }
@@ -157,7 +202,7 @@ enum CodexAccountError: Error, LocalizedError, Equatable {
                         return try result.get()
                     }
                     group.addTask { [clock] in
-                        try await clock.sleep(for: .seconds(20))
+                        try await clock.sleep(for: .seconds(30))
                         if process.isRunning {
                             kill(process.processIdentifier, SIGKILL)
                         }

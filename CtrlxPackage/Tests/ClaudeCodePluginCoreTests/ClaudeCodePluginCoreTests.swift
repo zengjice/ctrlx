@@ -232,6 +232,7 @@ struct ClaudeCodePluginCoreTests {
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_MODEL",
             "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            "CLAUDE_CONFIG_DIR",
         ]))
     }
 

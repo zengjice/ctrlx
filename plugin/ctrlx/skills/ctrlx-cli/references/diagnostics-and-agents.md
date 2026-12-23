@@ -110,3 +110,27 @@ ctrlx dashboard --json
   and `--host <pairID>` writes) enforce kernel peer-ancestry authorization:
   managed Agent processes receive `operator_only`, and Tier 3B high-risk actions
   additionally require interactive confirmation on the Mac Host.
+- `agent inspect` also exposes non-secret `provider_id` and `account_alias` when
+  a pane runs under a managed subscription account (`openai:c1`, `anthropic:k1`)
+  or custom API Provider.
+
+## Local Accounts, API Vault & `agent run` (Offline)
+
+```sh
+ctrlx account ls --json
+ctrlx account add codex work
+ctrlx account use codex work --here
+ctrlx vault status --json
+ctrlx vault ls --json
+ctrlx agent run codex -a work -- --no-daemon
+ctrlx agent run claude-code --provider openrouter
+```
+
+- `account`, `vault`, and `agent run` are local offline commands (they reject `--host`).
+- Managed official subscriptions use unified Provider IDs (`openai:c1`, `anthropic:k1`)
+  that also work across `new-room --provider`, `new-window --provider`,
+  `start-project --provider`, and remote `--host <pairID>` launches.
+- `vault set` / `vault rm` / `vault migrate` and Vault-backed `agent run` require
+  macOS Touch ID (`.userPresence`) through `CtrlXVault.app` and never expose plaintext
+  API keys to Agent processes or CLI output. `account rm --purge-dir` requires an
+  interactive TTY confirmation.

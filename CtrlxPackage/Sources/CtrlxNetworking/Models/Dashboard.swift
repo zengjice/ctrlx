@@ -82,10 +82,20 @@ public struct DashboardAccount: Codable, Equatable, Sendable, Identifiable {
 public struct DashboardCredits: Codable, Equatable, Sendable {
     public var balance: String?
     public var unlimited: Bool
+    public var resetCredits: String?
+    /// Real `codex app-server` v2 `GetAccountRateLimitsResponse.rateLimitResetCredits.availableCount`.
+    public var resetCreditsAvailableCount: Int?
 
-    public init(balance: String?, unlimited: Bool) {
+    public init(
+        balance: String?,
+        unlimited: Bool,
+        resetCredits: String? = nil,
+        resetCreditsAvailableCount: Int? = nil
+    ) {
         self.balance = balance
         self.unlimited = unlimited
+        self.resetCredits = resetCredits
+        self.resetCreditsAvailableCount = resetCreditsAvailableCount
     }
 }
 

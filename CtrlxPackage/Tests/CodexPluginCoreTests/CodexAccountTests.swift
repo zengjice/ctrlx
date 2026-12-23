@@ -174,7 +174,7 @@ struct CodexAccountTests {
                 #expect(errno == ESRCH)
             }
             let methods = try String(contentsOf: directory.appendingPathComponent("methods"), encoding: .utf8)
-            #expect(methods.split(separator: "\n").map(String.init) == Array(repeating: ["initialize", "initialized", "account/read", "account/rateLimits/read"], count: 5).flatMap { $0 })
+            #expect(methods.split(separator: "\n").map(String.init) == Array(repeating: ["initialize", "initialized", "account/read", "account/rateLimits/read", "account/read"], count: 5).flatMap { $0 })
         }
 
         @Test(arguments: [false, true])
@@ -280,7 +280,7 @@ struct CodexAccountTests {
                 if cancel {
                     task.cancel()
                 } else {
-                    await clock.advance(by: .seconds(20))
+                    await clock.advance(by: .seconds(30))
                 }
                 do {
                     _ = try await task.value

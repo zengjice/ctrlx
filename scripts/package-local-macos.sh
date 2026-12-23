@@ -50,6 +50,7 @@ DMG_PATH="$DIST_DIR/CtrlX-$VERSION.dmg"
 APP_PATH="$DERIVED_DATA/Build/Products/Release/CtrlX.app"
 DEVELOPMENT_TEAM="$(read_xcconfig_value "$LOCAL_MAC_CONFIG" CTRLX_MAC_DEVELOPMENT_TEAM)"
 [ -n "$DEVELOPMENT_TEAM" ] || log_error 'CTRLX_MAC_DEVELOPMENT_TEAM is empty.'
+VAULT_DEV_PROFILE="$(read_xcconfig_value "$LOCAL_MAC_CONFIG" CTRLX_VAULT_DEV_PROVISIONING_PROFILE 2>/dev/null || true)"
 SIGNING_IDENTITY="$(find_apple_development_identity "$DEVELOPMENT_TEAM")"
 
 [ -n "$SIGNING_IDENTITY" ] \
@@ -68,6 +69,10 @@ cleanup_macos_workspace() {
 trap cleanup_macos_workspace EXIT
 
 invalidate_local_app macos Release
+export CTRLX_MAC_DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM"
+if [ -n "$VAULT_DEV_PROFILE" ]; then
+    export CTRLX_VAULT_PROVISIONING_PROFILE="$VAULT_DEV_PROFILE"
+fi
 CTRLX_AGENT_BROWSER_SIGN_IDENTITY="$SIGNING_IDENTITY" bash "$SCRIPT_DIR/build-agent-browser.sh"
 CTRLX_DEVICE_INSTALLER_SIGN_IDENTITY="$SIGNING_IDENTITY" bash "$SCRIPT_DIR/build-device-installer.sh"
 CTRLX_FEISHU_SIGN_IDENTITY="$SIGNING_IDENTITY" bash "$SCRIPT_DIR/build-feishu-channel.sh"

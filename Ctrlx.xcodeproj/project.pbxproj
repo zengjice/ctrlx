@@ -398,6 +398,7 @@
 				CBEF09220000000000000004 /* Embed Feishu Channel */,
 				CBEF09220000000000000002 /* Embed Agent Simulator */,
 				CBEF09220000000000000003 /* Embed Device Installer */,
+				CBEF09220000000000000005 /* Embed CtrlX Vault */,
 				815F9E5A2F09BFF8003791F7 /* Frameworks */,
 				815F9E5B2F09BFF8003791F7 /* Resources */,
 				81B5E4A02F90000100000001 /* Sync Codex Skills */,
@@ -813,6 +814,18 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
 			shellScript = "bash \"${SRCROOT}/scripts/embed-device-installer.sh\"\n";
+		};
+		CBEF09220000000000000005 /* Embed CtrlX Vault */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ();
+			outputPaths = ();
+			name = "Embed CtrlX Vault";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "bash \"${SRCROOT}/scripts/embed-ctrlx-vault.sh\"\n";
 		};
 		81E2E2332F8576310057AA49 /* Copy CtrlX CLI to bundle */ = {
 			isa = PBXShellScriptBuildPhase;

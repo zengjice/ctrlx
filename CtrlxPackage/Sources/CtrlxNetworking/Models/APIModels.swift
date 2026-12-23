@@ -92,6 +92,8 @@ public struct APIPaneInfo: Codable, Sendable {
     public let permissionMode: String?
     public let hasOpenForm: Bool?
     public let progress: JSONValue?
+    public let providerID: String?
+    public let accountAlias: String?
 
     public init(
         id: String,
@@ -110,7 +112,9 @@ public struct APIPaneInfo: Codable, Sendable {
         yoloMode: Bool? = nil,
         permissionMode: String? = nil,
         hasOpenForm: Bool? = nil,
-        progress: JSONValue? = nil
+        progress: JSONValue? = nil,
+        providerID: String? = nil,
+        accountAlias: String? = nil
     ) {
         self.id = id
         self.index = index
@@ -129,6 +133,8 @@ public struct APIPaneInfo: Codable, Sendable {
         self.permissionMode = permissionMode
         self.hasOpenForm = hasOpenForm
         self.progress = progress
+        self.providerID = providerID
+        self.accountAlias = accountAlias
     }
 
     public func toJSONValue() -> [String: JSONValue] {
@@ -166,6 +172,12 @@ public struct APIPaneInfo: Codable, Sendable {
         }
         if let progress {
             result["progress"] = progress
+        }
+        if let providerID {
+            result["provider_id"] = .string(providerID)
+        }
+        if let accountAlias {
+            result["account_alias"] = .string(accountAlias)
         }
         return result
     }

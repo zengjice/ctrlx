@@ -5,6 +5,10 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+#if os(macOS)
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
+#endif
 
 /// The OpenAI Codex CLI agent, behind the agent-blind `PluginCore` contract.
 /// An in-process actor constructed from the compile-time registry.
@@ -33,6 +37,11 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
 
     @Dependency(ProcessRunner.self) private var processRunner
     @Dependency(SecretsService.self) private var secrets
+    #if os(macOS)
+        @Dependency(AccountRegistryClient.self) private var accountRegistry
+        @Dependency(VaultMetadataClient.self) private var vaultMetadata
+        @Dependency(VaultHelperClient.self) private var vaultHelper
+    #endif
 
     private var marketplaceSource = URL(fileURLWithPath: "/")
     private var command = "codex"
@@ -71,6 +80,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
 
     #if os(macOS)
         private var watchers: [CodexSessionsWatcher] = []
+        private var watchedRootPaths: Set<String> = []
 
         /// Panes confirmed running a `codex` process on the previous monitor tick.
         /// A recorded pane dropping out of this set means its Codex process exited.
@@ -110,7 +120,36 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
 
     public func dashboardAccounts() async -> [DashboardAccount] {
         guard distribution == .codex else { return [] }
-        return await accountReporter.accounts(command: command, roots: codexHomeRoots())
+        #if os(macOS)
+            let aliases = accountRegistry.aliasByPath(CodexPluginCore.pluginID)
+        #else
+            let aliases: [String: String] = [:]
+        #endif
+        return await accountReporter.accounts(command: command, roots: codexSubscriptionRoots(), aliasesByPath: aliases)
+    }
+
+    /// Call after managed subscription accounts or `~/.ctrlx/a/` directories
+    /// change so session watchers, hooks, and project discovery track the
+    /// updated roots idempotently.
+    public func managedAccountRootsChanged() async {
+        guard distribution == .codex else { return }
+        #if os(macOS)
+            await syncCleanAPIRootIfNeeded(restartWatchersIfMissing: false)
+            stopWatchers()
+            startWatchers()
+        #endif
+        await refreshProjects()
+    }
+
+    /// Returns static model options for a configured custom API Provider so
+    /// Settings → Model Shortcuts never invokes `CtrlXVault` or triggers Touch ID.
+    public func customProviderModelOptions(providerID: String) -> [AgentModelOption]? {
+        guard let profile = settings.providers.first(where: { $0.id == providerID }) else { return nil }
+        let efforts = CodexReasoningEffort.allCases.map(\.rawValue)
+        let defaultEffort = profile.reasoningEffort?.rawValue
+        return profile.modelIDs.map { modelID in
+            AgentModelOption(id: modelID, name: modelID, efforts: efforts, defaultEffort: defaultEffort)
+        }
     }
 
     public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
@@ -131,6 +170,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         }
         await refreshProjects()
         #if os(macOS)
+            await syncCleanAPIRootIfNeeded(restartWatchersIfMissing: false)
             startWatchers()
             startSessionEndMonitor()
         #endif
@@ -549,12 +589,75 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
 
     private static let bypassHookTrustArgument = "--dangerously-bypass-hook-trust"
 
-    public func commandForLaunch(projectPath _: String) async -> LaunchCommand? {
-        try? await commandForLaunch(projectPath: "", providerID: nil)
+    public func commandForLaunch(projectPath: String) async -> LaunchCommand? {
+        try? await commandForLaunch(projectPath: projectPath, providerID: nil)
     }
 
     public func providerOptions() async -> [AgentProviderOption] {
-        settings.providerOptions.filter { distribution == .codex || $0.id != CodexSettings.builtInProviderID }
+        guard distribution == .codex else {
+            return settings.providerOptions.filter { $0.id != CodexSettings.builtInProviderID }
+        }
+        return settings.providerOptions(managedAccounts: managedSubscriptionProviderOptions())
+    }
+
+    private func managedSubscriptionProviderOptions() -> [AgentProviderOption] {
+        #if os(macOS)
+            guard distribution == .codex else { return [] }
+            return accountRegistry.accounts(CodexPluginCore.pluginID).map { account in
+                AgentProviderOption(
+                    id: account.providerID,
+                    name: "OpenAI · \(account.alias)",
+                    kind: .officialSubscription
+                )
+            }
+        #else
+            return []
+        #endif
+    }
+
+    private static func isOfficialSubscriptionProviderID(_ providerID: String?) -> Bool {
+        guard let providerID else { return true }
+        if providerID == CodexSettings.builtInProviderID {
+            return true
+        }
+        #if os(macOS)
+            return ManagedSubscriptionProviderID.isOfficialSubscription(providerID, pluginID: CodexPluginCore.pluginID)
+        #else
+            return false
+        #endif
+    }
+
+    private func resolvedLaunchProviderID(requested: String?, projectPath: String) -> String? {
+        if let requested {
+            return requested
+        }
+        #if os(macOS)
+            if distribution == .codex {
+                let cwd = projectPath.isEmpty ? nil : projectPath
+                let resolved = try? accountRegistry.resolveLaunchTarget(CodexPluginCore.pluginID, nil, cwd)
+                // Longest-prefix project binding wins over any global default
+                // (including a custom API Provider default).
+                if let resolved, resolved.matchedProjectBinding {
+                    return resolved.providerID
+                }
+                if let defaultID = settings.defaultProviderID,
+                   !Self.isOfficialSubscriptionProviderID(defaultID) {
+                    return defaultID
+                }
+                if let resolved {
+                    return resolved.providerID
+                }
+            }
+        #endif
+        if let defaultID = settings.defaultProviderID {
+            #if os(macOS)
+                if case .managed = ManagedSubscriptionProviderID.parse(defaultID, pluginID: CodexPluginCore.pluginID) {
+                    return nil
+                }
+            #endif
+            return defaultID
+        }
+        return nil
     }
 
     public func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand? {
@@ -562,22 +665,24 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
     }
 
     public func commandForLaunch(
-        projectPath _: String,
+        projectPath: String,
         providerID: String?,
         overridingArguments: [String]?
     ) async throws -> LaunchCommand? {
         guard settings.autoRun else { return nil }
         let overrides = (overridingArguments?.isEmpty == false) ? overridingArguments! : nil
+        let effectiveProviderID = resolvedLaunchProviderID(requested: providerID, projectPath: projectPath)
         let provider = try await providerConfiguration(
-            providerID ?? settings.defaultProviderID,
+            effectiveProviderID,
             overridingArguments: overrides ?? []
         )
         let userArgs = overrides ?? terminalLaunchArguments()
         return try terminalCommand(LaunchCommand(
             command: settings.commandPath,
             args: provider.arguments + userArgs,
-            env: provider.environment
-        ))
+            env: provider.environment,
+            unsetEnvironment: provider.unsetEnvironment
+        ), vaultProxy: provider.vaultProxy)
     }
 
     public func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch {
@@ -585,19 +690,98 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
     }
 
     public func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?) async throws -> AgentForkLaunch {
+        try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: targetProviderID, locatingWith: nil)
+    }
+
+    public func commandForFork(
+        sessionID: String,
+        projectPath: String,
+        targetProviderID: String?,
+        locatingWith invocation: AgentResumeInvocation?
+    ) async throws -> AgentForkLaunch {
         guard UUID(uuidString: sessionID) != nil else { throw AgentForkError("Invalid Codex conversation ID.") }
         @Dependency(AgentForkHistoryClient.self) var history
-        let root = try await history.root(sessionID, codexHomeRoots().map(\.path), distribution.historyLayout)
+        var candidateRoots: [String] = []
+        if let sourceHome = invocation?.configurationRoots[distribution.homeVariable], !sourceHome.isEmpty {
+            candidateRoots.append(sourceHome)
+        }
+        for path in codexHomeRoots().map(\.path) where !candidateRoots.contains(path) {
+            candidateRoots.append(path)
+        }
+        let root = try await history.root(sessionID, candidateRoots, distribution.historyLayout)
+        try validateCrossSubscriptionFork(
+            sourceRoot: root,
+            targetProviderID: targetProviderID,
+            sourceInvocation: invocation
+        )
         let provider = try await providerConfiguration(targetProviderID, configurationRoot: root)
         var environment = provider.environment
         // The fork must read history from the source root; Provider overrides
         // only change how the copied conversation talks to its model endpoint.
         environment[distribution.homeVariable] = root
-        return try AgentForkLaunch(command: terminalCommand(LaunchCommand(
-            command: settings.commandPath,
-            args: ["fork", sessionID, "-C", projectPath] + provider.arguments + terminalLaunchArguments(),
-            env: environment
-        )))
+        return try AgentForkLaunch(
+            command: terminalCommand(LaunchCommand(
+                command: settings.commandPath,
+                args: ["fork", sessionID, "-C", projectPath] + provider.arguments + terminalLaunchArguments(),
+                env: environment,
+                unsetEnvironment: provider.unsetEnvironment
+            ), vaultProxy: provider.vaultProxy),
+            unsetEnvironment: provider.unsetEnvironment
+        )
+    }
+
+    /// Rejects native Fork when switching between different official Codex
+    /// subscription roots (`CODEX_HOME`), including managed directories that
+    /// were already removed from `accounts.json` without `--purge`. Preserves
+    /// unmanaged additional config folders switching back to built-in `openai`.
+    private func validateCrossSubscriptionFork(
+        sourceRoot: String,
+        targetProviderID: String?,
+        sourceInvocation: AgentResumeInvocation?
+    ) throws {
+        guard distribution == .codex, let targetProviderID else { return }
+        let normalizedSource = URL(fileURLWithPath: sourceRoot).resolvingSymlinksInPath().path
+        #if os(macOS)
+            let accountsRoot = accountRegistry.accountsRootDirectory().resolvingSymlinksInPath().path
+            let accountsPrefix = accountsRoot.hasSuffix("/") ? accountsRoot : accountsRoot + "/"
+            let sourceUnderManagedRoot = normalizedSource.hasPrefix(accountsPrefix)
+            let sourceUsedManagedSubscription: Bool = {
+                guard let sourceProvider = sourceInvocation?.providerID else { return false }
+                if case .managed = ManagedSubscriptionProviderID.parse(sourceProvider, pluginID: CodexPluginCore.pluginID) {
+                    return true
+                }
+                return false
+            }()
+
+            if targetProviderID == CodexSettings.builtInProviderID {
+                let managedPaths = Set(
+                    accountRegistry.allManagedRoots(CodexPluginCore.pluginID).map {
+                        $0.resolvingSymlinksInPath().path
+                    }
+                )
+                let cleanAPIPath = accountRegistry.existingCleanCodexAPIDirectory()?.resolvingSymlinksInPath().path
+                if managedPaths.contains(normalizedSource)
+                    || normalizedSource == cleanAPIPath
+                    || sourceUnderManagedRoot
+                    || sourceUsedManagedSubscription {
+                    throw AgentForkError(
+                        "Native Fork cannot switch between different official Codex subscription accounts because Codex binds login state to CODEX_HOME. Use Context Handoff (--context) to continue under OpenAI (Default)."
+                    )
+                }
+                return
+            }
+            if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(targetProviderID, pluginID: CodexPluginCore.pluginID) {
+                guard let account = accountRegistry.account(CodexPluginCore.pluginID, shortID) else {
+                    throw AgentProviderError("The selected Codex subscription account '\(targetProviderID)' no longer exists.")
+                }
+                let targetHome = URL(fileURLWithPath: account.path).resolvingSymlinksInPath().path
+                guard normalizedSource == targetHome else {
+                    throw AgentForkError(
+                        "Native Fork cannot switch between different official Codex subscription accounts because Codex binds login state to CODEX_HOME. Use Context Handoff (--context) to continue under 'OpenAI · \(account.alias)'."
+                    )
+                }
+            }
+        #endif
     }
 
     public func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String? {
@@ -670,7 +854,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
     }
 
     public func commandForLogoutAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
-        guard descriptor.providerID == nil || descriptor.providerID == CodexSettings.builtInProviderID else {
+        guard Self.isOfficialSubscriptionProviderID(descriptor.providerID) else {
             throw AgentProviderError("Log Out and Log In is not supported for custom API Providers. Do not log out. Update the API key in Settings → Agents → \(distribution.displayName) → Providers.")
         }
         let launch = try await commandForResume(descriptor)
@@ -685,7 +869,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         let launch = try await commandForResume(descriptor)
         guard
             distribution == .codex,
-            descriptor.providerID == nil || descriptor.providerID == CodexSettings.builtInProviderID,
+            Self.isOfficialSubscriptionProviderID(descriptor.providerID),
             !descriptor.arguments.contains("--oss"),
             // The native CLI accepts --profile for Resume, but rejects it for app-server.
             !descriptor.arguments.contains("--profile") else { return .init(resume: launch) }
@@ -751,21 +935,62 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 }
             }
         }
-        return try AgentForkLaunch(command: terminalCommand(LaunchCommand(
-            command: executable,
-            args: topLevelArguments + [isFork ? "fork" : "resume", descriptor.sessionID, "-C", descriptor.projectPath] + arguments + provider.arguments + terminalTelemetryArguments(),
-            env: provider.environment.merging([distribution.homeVariable: root]) { _, root in root }
-        )))
+        return try AgentForkLaunch(
+            command: terminalCommand(LaunchCommand(
+                command: executable,
+                args: topLevelArguments + [isFork ? "fork" : "resume", descriptor.sessionID, "-C", descriptor.projectPath] + arguments + provider.arguments + terminalTelemetryArguments(),
+                env: provider.environment.merging([distribution.homeVariable: root]) { _, root in root },
+                unsetEnvironment: provider.unsetEnvironment
+            ), vaultProxy: provider.vaultProxy),
+            unsetEnvironment: provider.unsetEnvironment
+        )
     }
 
-    private func terminalCommand(_ command: LaunchCommand) throws -> LaunchCommand {
+    private func terminalCommand(_ command: LaunchCommand, vaultProxy: CodexVaultProxySpec? = nil) throws -> LaunchCommand {
         // Bare commands must still expand user aliases/functions in the login
-        // shell. Managed zsh supplies the native launcher only when none exists.
-        guard distribution == .codex, command.command.hasPrefix("/") else { return command }
-        return try CodexNativeChatLaunch.command(command)
+        // shell when launched directly. Under CtrlXVault proxy, the outer shell
+        // invokes CtrlXVault (bypassing the `codex` shell wrapper), so we wrap
+        // the inner command with `native_chat.py` explicitly unless `--remote`
+        // is already present.
+        let hasRemoteOption = command.args.contains { $0 == "--remote" || $0.hasPrefix("--remote=") }
+        let needsNativeChat = distribution == .codex
+            && !hasRemoteOption
+            && (command.command.hasPrefix("/") || vaultProxy != nil)
+        let inner: LaunchCommand = if needsNativeChat {
+            try CodexNativeChatLaunch.command(command)
+        } else {
+            command
+        }
+        #if os(macOS)
+            if let vaultProxy {
+                let proxyArgs = VaultLaunchSpec.buildProxyArguments(
+                    pluginID: CodexPluginCore.pluginID,
+                    providerID: vaultProxy.providerID,
+                    expectURL: vaultProxy.expectURL,
+                    envKey: vaultProxy.envKey,
+                    baseURLEnvKey: nil,
+                    unsetKeys: vaultProxy.unsetKeys,
+                    targetCommand: inner.command,
+                    targetArguments: inner.args
+                )
+                return LaunchCommand(
+                    command: vaultProxy.binaryPath,
+                    args: proxyArgs,
+                    env: inner.env,
+                    unsetEnvironment: inner.unsetEnvironment
+                )
+            }
+        #endif
+        return inner
     }
 
     // MARK: - Provider launch configuration
+
+    private static let officialSubscriptionUnsetKeys = [
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "CODEX_API_KEY",
+    ]
 
     private func providerConfiguration(
         _ requestedID: String?,
@@ -776,17 +1001,111 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             throw AgentProviderError("The selected \(distribution.displayName) Provider no longer exists in Settings → Agents → \(distribution.displayName).")
         }
         if providerID == CodexSettings.builtInProviderID {
+            let unset = Self.officialSubscriptionUnsetKeys + (configurationRoot == nil ? [distribution.homeVariable] : [])
             return CodexProviderLaunch(
                 arguments: ["-c", #"model_provider="openai""#],
-                environment: [AgentProviderEnvironment.markerKey: providerID]
+                environment: [AgentProviderEnvironment.markerKey: providerID],
+                unsetEnvironment: unset
             )
         }
+        #if os(macOS)
+            if
+                distribution == .codex,
+                case let .managed(shortID) = ManagedSubscriptionProviderID.parse(providerID, pluginID: CodexPluginCore.pluginID) {
+                guard let account = accountRegistry.account(CodexPluginCore.pluginID, shortID) else {
+                    throw AgentProviderError("The selected Codex subscription account '\(providerID)' no longer exists.")
+                }
+                var environment = [AgentProviderEnvironment.markerKey: providerID]
+                if configurationRoot == nil {
+                    environment[distribution.homeVariable] = account.path
+                }
+                return CodexProviderLaunch(
+                    arguments: ["-c", #"model_provider="openai""#],
+                    environment: environment,
+                    unsetEnvironment: Self.officialSubscriptionUnsetKeys
+                )
+            }
+        #endif
         guard let profile = settings.providers.first(where: { $0.id == providerID }) else {
             throw AgentProviderError("The selected \(distribution.displayName) Provider no longer exists in Settings → Agents → \(distribution.displayName).")
         }
         guard profile.isValid else {
             throw AgentProviderError("The selected \(distribution.displayName) Provider has invalid settings. Edit it in Settings → Agents → \(distribution.displayName) → Providers.")
         }
+
+        #if os(macOS)
+            let isVaultBacked = distribution == .codex && (
+                profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                    || vaultMetadata.metadata(CodexPluginCore.pluginID, profile.id) != nil
+            )
+            if isVaultBacked {
+                if let meta = vaultMetadata.metadata(CodexPluginCore.pluginID, profile.id),
+                   meta.authHeader != .authorizationBearer {
+                    throw AgentProviderError(
+                        "Codex Provider '\(profile.name)' uses an incompatible Vault auth header (\(meta.authHeader.rawValue)). Re-save it with bearer authentication."
+                    )
+                }
+                let normalizedURL: String
+                do {
+                    normalizedURL = try VaultLaunchSpec.normalizedBaseURLString(profile.baseURL)
+                } catch {
+                    throw AgentProviderError(error.localizedDescription)
+                }
+                guard let vaultBinary = vaultHelper.resolveBinaryURL() else {
+                    throw AgentProviderError(VaultUnavailableReason.helperNotFound.message)
+                }
+                let syncRoot: String
+                var environment: [String: String] = [AgentProviderEnvironment.markerKey: profile.id]
+                if let configurationRoot {
+                    // Fork / Resume MUST keep the source CODEX_HOME so Codex finds the rollout.
+                    syncRoot = configurationRoot
+                } else {
+                    let cleanDir = try accountRegistry.ensureCleanCodexAPIDirectory()
+                    syncRoot = cleanDir.path
+                    environment[distribution.homeVariable] = cleanDir.path
+                    await syncCleanAPIRootIfNeeded(restartWatchersIfMissing: true)
+                }
+                @Dependency(CodexProviderConfigurationClient.self) var configuration
+                try await configuration.synchronize(catalogCommand ?? settings.commandPath, [syncRoot], [profile])
+
+                let prefix = "model_providers.\(profile.id)"
+                var arguments = [
+                    "-c", "model_provider=\(Self.tomlString(profile.id))",
+                    "-c", "\(prefix).name=\(Self.tomlString(profile.name))",
+                    "-c", "\(prefix).base_url=\(Self.tomlString(VaultLaunchSpec.baseURLPlaceholder))",
+                    "-c", "\(prefix).env_key=\(Self.tomlString(profile.environmentKey))",
+                    "-c", #"\#(prefix).wire_api="responses""#,
+                    "-c", "\(prefix).requires_openai_auth=false",
+                ]
+                if includesModelDefaults, !Self.hasModelOption("model_reasoning_effort", in: overridingArguments), let reasoningEffort = profile.reasoningEffort {
+                    arguments += ["-c", "model_reasoning_effort=\(Self.tomlString(reasoningEffort.rawValue))"]
+                }
+                if !Self.hasModelOption("model_catalog_json", in: overridingArguments) {
+                    let catalogURL = try await providerModelCatalogURL(
+                        for: profile,
+                        command: catalogCommand ?? settings.commandPath
+                    )
+                    arguments += ["-c", "model_catalog_json=\(Self.tomlString(catalogURL.path))"]
+                }
+                if includesModelDefaults, !Self.hasModelOption("model", in: overridingArguments) {
+                    arguments += ["--model", profile.model]
+                }
+                let unset = Array(Set(Self.officialSubscriptionUnsetKeys + [profile.environmentKey])).sorted()
+                return CodexProviderLaunch(
+                    arguments: arguments,
+                    environment: environment,
+                    unsetEnvironment: unset,
+                    vaultProxy: CodexVaultProxySpec(
+                        binaryPath: vaultBinary.path,
+                        providerID: profile.id,
+                        expectURL: normalizedURL,
+                        envKey: profile.environmentKey,
+                        unsetKeys: unset
+                    )
+                )
+            }
+        #endif
+
         let account = AgentProviderKeychainAccount.account(pluginID: distribution.pluginID, providerID: profile.id)
         let apiKey: String?
         do {
@@ -794,12 +1113,37 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         } catch {
             throw AgentProviderError("The API key for \(distribution.displayName) Provider '\(profile.name)' could not be read from Keychain.")
         }
-        guard let apiKey, !apiKey.isEmpty else {
+        let resolvedKey: String
+        if let apiKey, !apiKey.isEmpty {
+            resolvedKey = apiKey
+        } else if profile.storageMode == "direct_loopback" {
+            resolvedKey = "local-loopback"
+        } else {
             throw AgentProviderError("Add an API key for \(distribution.displayName) Provider '\(profile.name)' in Settings → Agents → \(distribution.displayName) → Providers.")
         }
+        var environment: [String: String] = [
+            profile.environmentKey: resolvedKey,
+            AgentProviderEnvironment.markerKey: profile.id,
+        ]
         if distribution == .codex {
+            let syncRoot: String
+            #if os(macOS)
+                if let configurationRoot {
+                    // Fork / Resume MUST keep the source CODEX_HOME so Codex finds the rollout.
+                    syncRoot = configurationRoot
+                } else {
+                    // New custom API sessions (Vault, legacy, and direct loopback) all share
+                    // the clean `~/.ctrlx/a/c-api` root so Host and offline CLI match (`R55`).
+                    let cleanDir = try accountRegistry.ensureCleanCodexAPIDirectory()
+                    syncRoot = cleanDir.path
+                    environment[distribution.homeVariable] = cleanDir.path
+                    await syncCleanAPIRootIfNeeded(restartWatchersIfMissing: true)
+                }
+            #else
+                syncRoot = configurationRoot ?? distribution.defaultHome().path
+            #endif
             @Dependency(CodexProviderConfigurationClient.self) var configuration
-            try await configuration.synchronize(catalogCommand ?? settings.commandPath, [configurationRoot ?? distribution.defaultHome().path], [profile])
+            try await configuration.synchronize(catalogCommand ?? settings.commandPath, [syncRoot], [profile])
         }
         let prefix = "model_providers.\(profile.id)"
         var arguments = [
@@ -813,20 +1157,19 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         if includesModelDefaults, !Self.hasModelOption("model_reasoning_effort", in: overridingArguments), let reasoningEffort = profile.reasoningEffort {
             arguments += ["-c", "model_reasoning_effort=\(Self.tomlString(reasoningEffort.rawValue))"]
         }
-        let catalogURL = try await providerModelCatalogURL(
-            for: profile,
-            command: catalogCommand ?? settings.commandPath
-        )
-        arguments += ["-c", "model_catalog_json=\(Self.tomlString(catalogURL.path))"]
+        if !Self.hasModelOption("model_catalog_json", in: overridingArguments) {
+            let catalogURL = try await providerModelCatalogURL(
+                for: profile,
+                command: catalogCommand ?? settings.commandPath
+            )
+            arguments += ["-c", "model_catalog_json=\(Self.tomlString(catalogURL.path))"]
+        }
         if includesModelDefaults, !Self.hasModelOption("model", in: overridingArguments) {
             arguments += ["--model", profile.model]
         }
         return CodexProviderLaunch(
             arguments: arguments,
-            environment: [
-                profile.environmentKey: apiKey,
-                AgentProviderEnvironment.markerKey: profile.id,
-            ]
+            environment: environment
         )
     }
 
@@ -907,10 +1250,38 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
     }
 
     private static func hasModelOption(_ name: String, in arguments: [String]) -> Bool {
-        // Resume descriptors contain canonical, whitelisted option/value pairs.
-        zip(arguments, arguments.dropFirst()).contains { option, value in
-            (name == "model" && option == "--model") || (option == "--config" && value.hasPrefix("\(name)="))
-        }
+        #if os(macOS)
+            if name == "model" {
+                return CodexPassthroughArguments.hasModelOverride(in: arguments)
+            }
+            return CodexPassthroughArguments.hasConfigOverride(name, in: arguments)
+        #else
+            var idx = 0
+            while idx < arguments.count {
+                let arg = arguments[idx]
+                if arg == "--" { break }
+                if name == "model",
+                   arg == "--model" || arg == "-m" || arg.hasPrefix("--model=") || arg.hasPrefix("-m=") || (arg.hasPrefix("-m") && arg.count > 2) {
+                    return true
+                }
+                if (arg == "--config" || arg == "-c"), idx + 1 < arguments.count {
+                    let trimmed = arguments[idx + 1].trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix(name), trimmed.dropFirst(name.count).drop(while: { $0 == " " || $0 == "\t" }).first == "=" {
+                        return true
+                    }
+                    idx += 2
+                    continue
+                }
+                if let inline = inlineConfigValue(arg) ?? ((arg.hasPrefix("-c") && arg.count > 2) ? String(arg.dropFirst(2)) : nil) {
+                    let trimmed = inline.trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix(name), trimmed.dropFirst(name.count).drop(while: { $0 == " " || $0 == "\t" }).first == "=" {
+                        return true
+                    }
+                }
+                idx += 1
+            }
+            return false
+        #endif
     }
 
     private static func inlineConfigValue(_ value: String) -> String? {
@@ -1024,12 +1395,35 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         )
     }
 
-    /// Returns all CODEX_HOME roots to scan/watch: the default root plus any
-    /// additional roots from settings.
-    func codexHomeRoots() -> [URL] {
-        [distribution.defaultHome()] + settings.additionalConfigFolders.map {
+    /// Official subscription CODEX_HOME roots used for quota polling:
+    /// default root, managed official subscription roots, and additional
+    /// configured folders. Explicitly excludes `c-api` so clean pay-as-you-go
+    /// API sessions never appear as subscription quota accounts.
+    func codexSubscriptionRoots() -> [URL] {
+        var candidates: [URL] = [distribution.defaultHome()]
+        #if os(macOS)
+            if distribution == .codex {
+                candidates += accountRegistry.allManagedRoots(CodexPluginCore.pluginID)
+            }
+        #endif
+        candidates += settings.additionalConfigFolders.map {
             URL(fileURLWithPath: $0).standardizedFileURL
         }
+        var seen = Set<String>()
+        return candidates.map(\.standardizedFileURL).filter { seen.insert($0.path).inserted }
+    }
+
+    /// Returns all CODEX_HOME roots to scan/watch/locate rollouts: official
+    /// subscription roots plus `~/.ctrlx/a/c-api` when present.
+    func codexHomeRoots() -> [URL] {
+        var candidates = codexSubscriptionRoots()
+        #if os(macOS)
+            if distribution == .codex, let cleanAPI = accountRegistry.existingCleanCodexAPIDirectory() {
+                candidates.append(cleanAPI)
+            }
+        #endif
+        var seen = Set<String>()
+        return candidates.map(\.standardizedFileURL).filter { seen.insert($0.path).inserted }
     }
 
     // MARK: - Session-end monitor (no Codex `SessionEnd` hook)
@@ -1141,9 +1535,29 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             ), origin: origin)
         }
 
+        private func syncCleanAPIRootIfNeeded(restartWatchersIfMissing: Bool) async {
+            guard distribution == .codex,
+                  let cleanDir = accountRegistry.existingCleanCodexAPIDirectory() else {
+                return
+            }
+            let normalizedPath = cleanDir.standardizedFileURL.path
+            if restartWatchersIfMissing && !watchers.isEmpty && !watchedRootPaths.contains(normalizedPath) {
+                stopWatchers()
+                startWatchers()
+            }
+            if marketplaceSource.path != "/" {
+                let status = await installStatus(configRoot: normalizedPath)
+                if case .notInstalled = status {
+                    _ = try? await install(configRoot: normalizedPath)
+                }
+            }
+        }
+
         private func startWatchers() {
             guard watchers.isEmpty else { return }
-            for root in codexHomeRoots() {
+            let roots = codexHomeRoots()
+            watchedRootPaths = Set(roots.map { $0.standardizedFileURL.path })
+            for root in roots {
                 let sessionsPath = root.appendingPathComponent(distribution.sessionsDirectory).path
                 let watcher = CodexSessionsWatcher(path: sessionsPath) { [weak self] in
                     Task { [weak self] in
@@ -1160,6 +1574,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 watcher.stop()
             }
             watchers = []
+            watchedRootPaths.removeAll()
         }
     #endif
 
@@ -1171,7 +1586,17 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
     }
 }
 
+private struct CodexVaultProxySpec {
+    let binaryPath: String
+    let providerID: String
+    let expectURL: String
+    let envKey: String
+    let unsetKeys: [String]
+}
+
 private struct CodexProviderLaunch {
     let arguments: [String]
     let environment: [String: String]
+    var unsetEnvironment: [String] = []
+    var vaultProxy: CodexVaultProxySpec?
 }

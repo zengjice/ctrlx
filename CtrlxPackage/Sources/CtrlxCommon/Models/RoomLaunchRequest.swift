@@ -83,11 +83,13 @@ public struct RoomLaunchAgent: Identifiable, Sendable, Equatable {
     }
 
     public var initialProviderID: String? {
-        defaultProvider?.id ?? AgentLaunchDefaults.providerID(pluginID: id, availableIDs: providers.map(\.id))
+        // Untouched forms stay `nil` ("Auto") so the Host resolves `--here`
+        // project bindings before falling back to the global default.
+        nil
     }
 
     public func providerID(for selection: String?) -> String? {
-        selection ?? defaultProvider?.id
+        selection
     }
 }
 

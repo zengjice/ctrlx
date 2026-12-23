@@ -25,6 +25,10 @@ require_config CTRLX_MAC_DEVELOPMENT_TEAM
 require_config CTRLX_MAC_SIGNING_IDENTITY
 require_config CTRLX_NOTARYTOOL_PROFILE
 require_config CTRLX_DOWNLOAD_URL_PREFIX
+require_config CTRLX_VAULT_PROVISIONING_PROFILE
+
+[ -f "$CTRLX_VAULT_PROVISIONING_PROFILE" ] && [ -r "$CTRLX_VAULT_PROVISIONING_PROFILE" ] \
+    || log_error "CTRLX_VAULT_PROVISIONING_PROFILE does not exist or is unreadable: $CTRLX_VAULT_PROVISIONING_PROFILE"
 
 SIGN_UPDATE="$PROJECT_ROOT/.build-local/SourcePackages/artifacts/sparkle/Sparkle/bin/sign_update"
 [ -x "$SIGN_UPDATE" ] || SIGN_UPDATE="$(command -v sign_update || true)"
@@ -40,6 +44,18 @@ NATIVE_SIGN_IDENTITY="$(security find-identity -v -p codesigning \
     || log_error 'Expected exactly one matching Developer ID certificate and private key.'
 # Fail before compiling if authentication is missing. Passwords stay in Keychain.
 xcrun notarytool history --keychain-profile "$CTRLX_NOTARYTOOL_PROFILE" --output-format json >/dev/null
+# Fail before archiving if the Developer ID CtrlXVault profile is invalid, expired,
+# or mismatched with the release team/signing certificate.
+RESOLVED_VAULT_PROFILE_NAME="$(python3 "$SCRIPT_DIR/macos_signing.py" vault-entitlements \
+    --profile "$CTRLX_VAULT_PROVISIONING_PROFILE" \
+    --requested "$PROJECT_ROOT/Config/CtrlXVault.entitlements" \
+    --bundle-id com.gravtice.ctrlx.vault \
+    --team "$CTRLX_MAC_DEVELOPMENT_TEAM" \
+    --identity "$CTRLX_MAC_SIGNING_IDENTITY" \
+    --print-profile-name)"
+export CTRLX_VAULT_PROFILE_NAME="${CTRLX_VAULT_PROFILE_NAME:-$RESOLVED_VAULT_PROFILE_NAME}"
+export CTRLX_VAULT_PROVISIONING_PROFILE
+export CTRLX_VAULT_REQUIRE_PROFILE=1
 
 if [ -n "$(git -C "$PROJECT_ROOT" status --porcelain)" ]; then
     log_error "Release requires a clean worktree."
@@ -145,11 +161,17 @@ CTRLX_EXPORT_OPTIONS="$WORK_ROOT/export-options.plist" \
 import os
 import plistlib
 from pathlib import Path
-Path(os.environ['CTRLX_EXPORT_OPTIONS']).write_bytes(plistlib.dumps({
+options = {
     'method': 'developer-id', 'signingStyle': 'manual', 'destination': 'export',
     'teamID': os.environ['CTRLX_MAC_DEVELOPMENT_TEAM'],
     'signingCertificate': os.environ['CTRLX_MAC_SIGNING_IDENTITY'],
-}))
+}
+vault_profile_name = os.environ.get('CTRLX_VAULT_PROFILE_NAME', '').strip()
+if vault_profile_name:
+    options['provisioningProfiles'] = {
+        'com.gravtice.ctrlx.vault': vault_profile_name,
+    }
+Path(os.environ['CTRLX_EXPORT_OPTIONS']).write_bytes(plistlib.dumps(options))
 PY
 
 xcodebuild -exportArchive \
@@ -160,7 +182,9 @@ xcodebuild -exportArchive \
 
 [ -d "$APP_PATH" ] || log_error "Archive export did not produce $APP_PATH."
 python3 "$SCRIPT_DIR/macos_signing.py" sign "$APP_PATH" \
-    --identity "$CTRLX_MAC_SIGNING_IDENTITY" --team "$CTRLX_MAC_DEVELOPMENT_TEAM"
+    --identity "$CTRLX_MAC_SIGNING_IDENTITY" \
+    --team "$CTRLX_MAC_DEVELOPMENT_TEAM" \
+    --require-vault-profile
 
 [ "$(git -C "$PROJECT_ROOT" rev-parse HEAD)" = "$SOURCE_REVISION" ] \
     && [ -z "$(git -C "$PROJECT_ROOT" status --porcelain)" ] \
@@ -178,7 +202,9 @@ if ! xcrun stapler validate "$APP_PATH" >/dev/null 2>&1; then
     xcrun stapler staple "$APP_PATH"
 fi
 xcrun stapler validate "$APP_PATH"
-python3 "$SCRIPT_DIR/macos_signing.py" verify "$APP_PATH" --team "$CTRLX_MAC_DEVELOPMENT_TEAM"
+python3 "$SCRIPT_DIR/macos_signing.py" verify "$APP_PATH" \
+    --team "$CTRLX_MAC_DEVELOPMENT_TEAM" \
+    --require-vault-profile
 spctl --assess --type execute --verbose=2 "$APP_PATH"
 
 if [ ! -f "$STAGED_DMG" ]; then

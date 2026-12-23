@@ -51,6 +51,9 @@ public struct ClaudeProviderProfile: Codable, Sendable, Equatable, Identifiable 
     public var environmentKey: String
     public var reasoningEffort: ClaudeReasoningEffort?
     public var contextWindowTokens: Int?
+    /// Storage mode for this provider's API key (`vault_data_protection`,
+    /// `loopback_direct`, or `legacy_login_keychain` / `nil`).
+    public var storageMode: String?
 
     public init(
         id: String,
@@ -61,7 +64,8 @@ public struct ClaudeProviderProfile: Codable, Sendable, Equatable, Identifiable 
         authKind: ClaudeProviderAuthKind,
         environmentKey: String,
         reasoningEffort: ClaudeReasoningEffort? = nil,
-        contextWindowTokens: Int? = nil
+        contextWindowTokens: Int? = nil,
+        storageMode: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -72,6 +76,7 @@ public struct ClaudeProviderProfile: Codable, Sendable, Equatable, Identifiable 
         self.environmentKey = environmentKey
         self.reasoningEffort = reasoningEffort
         self.contextWindowTokens = contextWindowTokens
+        self.storageMode = storageMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -84,6 +89,7 @@ public struct ClaudeProviderProfile: Codable, Sendable, Equatable, Identifiable 
         case environmentKey = "environment_key"
         case reasoningEffort = "reasoning_effort"
         case contextWindowTokens = "context_window_tokens"
+        case storageMode = "storage_mode"
     }
 }
 
@@ -122,7 +128,8 @@ public struct ClaudeCodeSettings: Codable, Sendable, Equatable {
     public static let builtInProviderID = "anthropic"
     public static let builtInProvider = AgentProviderOption(
         id: builtInProviderID,
-        name: "Anthropic (official login)"
+        name: "Anthropic (official login)",
+        kind: .officialSubscription
     )
 
     public init(
@@ -176,18 +183,46 @@ public struct ClaudeCodeSettings: Codable, Sendable, Equatable {
     }
 
     public var providerOptions: [AgentProviderOption] {
+        providerOptions(managedAccounts: [])
+    }
+
+    public func providerOptions(managedAccounts: [AgentProviderOption]) -> [AgentProviderOption] {
         var seen = Set<String>()
-        return ([Self.builtInProvider] + providers.map { AgentProviderOption(id: $0.id, name: $0.name) })
+        let custom = providers.map { profile in
+            let badge: String? = switch profile.storageMode {
+            case "vault_data_protection": "Vault"
+            case "direct_loopback": "Local"
+            default: nil
+            }
+            return AgentProviderOption(id: profile.id, name: profile.name, kind: .customAPI, storageBadge: badge)
+        }
+        return ([Self.builtInProvider] + managedAccounts + custom)
             .filter { seen.insert($0.id).inserted }
     }
 
     public var resolvedDefaultProviderID: String? {
-        guard let defaultProviderID, providerOptions.contains(where: { $0.id == defaultProviderID }) else { return nil }
+        resolvedDefaultProviderID(managedAccounts: [])
+    }
+
+    public func resolvedDefaultProviderID(managedAccounts: [AgentProviderOption]) -> String? {
+        guard let defaultProviderID, providerOptions(managedAccounts: managedAccounts).contains(where: { $0.id == defaultProviderID }) else { return nil }
         return defaultProviderID
+    }
+
+    public func modelShortcuts(forProviderID providerID: String?) -> AgentModelShortcuts {
+        let id = providerID ?? resolvedDefaultProviderID ?? ""
+        if let saved = modelShortcutDefaults[id] {
+            return saved
+        }
+        if id.hasPrefix("\(Self.builtInProviderID):"), let builtIn = modelShortcutDefaults[Self.builtInProviderID] {
+            return builtIn
+        }
+        return .init()
     }
 
     public static func isValidProviderID(_ id: String) -> Bool {
         id != builtInProviderID
+            && !id.contains(":")
             && id.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"#, options: .regularExpression) != nil
     }
 

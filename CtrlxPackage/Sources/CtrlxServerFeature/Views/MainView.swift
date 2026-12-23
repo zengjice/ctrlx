@@ -3259,9 +3259,31 @@ public struct MainView: View {
             }
         }
         ToolbarItem(id: "ctrlx.toolbar.quotas", placement: .automatic) {
-            DashboardQuotaToolbar(store: coordinator.dashboardStore) {
-                openWindow(id: "dashboard")
-            }
+            DashboardQuotaToolbar(
+                store: coordinator.dashboardStore,
+                openDashboard: {
+                    openWindow(id: "dashboard")
+                },
+                canPerformLocalAction: { localAccount in
+                    coordinator.providerID(forDashboardAccount: localAccount) != nil
+                },
+                onSetDefault: { localAccount in
+                    Task { await coordinator.setDefaultFromDashboardAccount(localAccount) }
+                },
+                onNewSession: { localAccount in
+                    guard let providerID = coordinator.providerID(forDashboardAccount: localAccount) else { return }
+                    let path = coordinator.currentAgentProjects().first(where: { $0.pluginID == localAccount.pluginID })?.path
+                        ?? FileManager.default.homeDirectoryForCurrentUser.path
+                    createNewRoom(request: .directory(
+                        path: path,
+                        pluginID: localAccount.pluginID,
+                        providerID: providerID
+                    ))
+                },
+                onRefresh: {
+                    Task { await coordinator.refreshDashboardNow(force: true) }
+                }
+            )
         }
         if detachedWorkspace == nil {
             ToolbarItem(id: "ctrlx.toolbar.attention", placement: .automatic) {
@@ -8816,9 +8838,14 @@ public struct MainView: View {
             }
         } else {
             guard localIdentity != nil || resourceID != nil else { throw NewAgentTabConfiguration.LaunchError("Room identity is not available yet. Reopen this dialog after discovery.") }
-            let shortcutDefaults = coordinator.newAgentModelShortcuts(pluginID: pluginID, providerID: request.providerID)
-            let paneID = try await TmuxWindowCreation.create(
+            let created = try await TmuxWindowCreation.createWithResolvedProvider(
                 request, core: coordinator.pluginRegistry?.core(pluginID), tmux: tmuxService, expectedWorkspacePane: localIdentity
+            )
+            let paneID = created.paneID
+            let shortcutDefaults = coordinator.newAgentModelShortcuts(
+                pluginID: pluginID,
+                providerID: created.resolvedProviderID,
+                workingDirectory: request.workingDirectory
             )
             if let captured = try? await tmuxService.captureWorkspacePane(target: paneID) {
                 coordinator.agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
@@ -9500,7 +9527,6 @@ public struct MainView: View {
             do {
                 // Determine session name and working directory
                 let sessionName = project?.name ?? "terminal"
-                let shortcutDefaults = project.map { coordinator.newAgentModelShortcuts(pluginID: $0.pluginID, providerID: request.providerID) }
 
                 // Resolve the launch command from the project's owning plugin core
                 // (`commandForLaunch`, gated on the plugin's auto-run setting). A
@@ -9517,7 +9543,20 @@ public struct MainView: View {
                     RoomLaunchPreparation(workingDirectory: nil, launch: nil)
                 }
                 preparation = launch
-                let agentLaunch = try tmuxService.agentLaunch(launch)
+                let shortcutDefaults = project.map {
+                    coordinator.newAgentModelShortcuts(
+                        pluginID: $0.pluginID,
+                        providerID: request.providerID,
+                        workingDirectory: launch.workingDirectory ?? $0.path,
+                        prepared: launch
+                    )
+                }
+                #if os(macOS)
+                    let vaultLaunch = try await tmuxService.prepareVaultLaunch(launch)
+                    let agentLaunch = vaultLaunch.agentLaunch
+                #else
+                    let agentLaunch = try tmuxService.agentLaunch(launch)
+                #endif
                 let workingDirectory = launch.workingDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path()
 
                 var extraEnvironment: [String] = []
@@ -9535,16 +9574,27 @@ public struct MainView: View {
                 } else {
                     "terminal 1"
                 }
-                let created = try await tmuxService.createSession(
-                    baseName: sessionName,
-                    width: dimensions.columns,
-                    height: dimensions.rows,
-                    workingDirectory: workingDirectory,
-                    runCommand: agentLaunch?.command,
-                    extraEnvironment: extraEnvironment,
-                    launchPayload: agentLaunch?.payload,
-                    firstWindowName: request.worktree?.name ?? firstWindowName
-                )
+                let created: TmuxService.CreatedRoom
+                do {
+                    created = try await tmuxService.createSession(
+                        baseName: sessionName,
+                        width: dimensions.columns,
+                        height: dimensions.rows,
+                        workingDirectory: workingDirectory,
+                        runCommand: agentLaunch?.command,
+                        extraEnvironment: extraEnvironment,
+                        launchPayload: agentLaunch?.payload,
+                        firstWindowName: request.worktree?.name ?? firstWindowName
+                    )
+                    #if os(macOS)
+                        try await vaultLaunch.awaitReady()
+                    #endif
+                } catch {
+                    #if os(macOS)
+                        vaultLaunch.cleanup()
+                    #endif
+                    throw error
+                }
                 if
                     launch.launch != nil, let shortcutDefaults,
                     let captured = try? await tmuxService.captureWorkspacePane(target: created.paneId),

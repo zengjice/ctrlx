@@ -166,6 +166,25 @@ struct AgentModelStatusBar: View {
 
     private var inlineControls: some View {
         HStack(spacing: 4) {
+            if hostID == nil, let badge = coordinator.resolvePaneAccountIdentity(paneID: paneID).badge {
+                HStack(spacing: 4) {
+                    if badge.isVault {
+                        Symbols.lockFill.image.font(.caption2).foregroundStyle(.green)
+                    } else if badge.isLegacyAPI {
+                        Symbols.exclamationmarkTriangle.image.font(.caption2).foregroundStyle(.orange)
+                    }
+                    Text(badge.label)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.quaternary.opacity(0.6), in: Capsule())
+                .fixedSize()
+                .help(badge.detail)
+                .accessibilityLabel("Account or Provider: \(badge.label)")
+                .accessibilityIdentifier("agent-account-badge")
+            }
             if let snapshot, !snapshot.models.isEmpty {
                 // Cached readiness can lag behind a cleared draft or a completed
                 // turn. Let the Host validate the click against the live terminal.

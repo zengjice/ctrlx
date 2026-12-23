@@ -16,9 +16,26 @@
         private var queriedAt: [String: Date] = [:]
         private var queries: [String: Task<Void, Never>] = [:]
 
+        func invalidate(sourceIDs: Set<String>? = nil) {
+            if let sourceIDs {
+                for id in sourceIDs {
+                    queriedAt.removeValue(forKey: id)
+                    queries.removeValue(forKey: id)?.cancel()
+                }
+            } else {
+                for query in queries.values {
+                    query.cancel()
+                }
+                queries.removeAll()
+                queriedAt.removeAll()
+            }
+        }
+
         func snapshot(
             hostID: UUID, paths: [String], sources: [Source],
-            usage: UsageOverview?, workingAgentCount: Int, at date: Date = Date()
+            usage: UsageOverview?, workingAgentCount: Int,
+            at date: Date = Date(),
+            forceRefresh: Bool = false
         ) async -> DashboardSnapshot {
             let active = Set(sources.map(\.id))
             accounts = accounts.filter { active.contains($0.key) }
@@ -26,8 +43,12 @@
                 queries.removeValue(forKey: id)?.cancel()
             }
             queriedAt = queriedAt.filter { active.contains($0.key) }
+            if forceRefresh {
+                invalidate(sourceIDs: active)
+            }
+            var awaitedTasks: [Task<Void, Never>] = []
             for source in sources {
-                let needsQuery = queriedAt[source.id].map { date.timeIntervalSince($0) >= 60 || date < $0 } ?? true
+                let needsQuery = forceRefresh || (queriedAt[source.id].map { date.timeIntervalSince($0) >= 60 || date < $0 } ?? true)
                 if queries[source.id] != nil {
                     if needsQuery {
                         // Keep one in-flight call even if a provider ignores cancellation.
@@ -48,7 +69,7 @@
                 }
                 guard needsQuery else { continue }
                 queriedAt[source.id] = date
-                queries[source.id] = Task {
+                let task = Task {
                     let result = await source.reporter?.dashboardAccounts() ?? [DashboardAccount(
                         id: source.id, pluginID: source.id, providerName: source.name,
                         label: source.name, configurationLabel: "Default",
@@ -59,6 +80,13 @@
                     accounts[source.id] = result
                     queries[source.id] = nil
                 }
+                queries[source.id] = task
+                if forceRefresh {
+                    awaitedTasks.append(task)
+                }
+            }
+            for task in awaitedTasks {
+                await task.value
             }
             let sampled = await resources.read(paths: paths, at: date)
             return DashboardSnapshot(

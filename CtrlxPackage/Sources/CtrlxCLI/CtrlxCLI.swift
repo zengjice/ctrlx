@@ -59,6 +59,8 @@ struct CtrlxCLI: AsyncParsableCommand {
             PluginCommand.self,
             AgentPluginCommand.self,
             AgentCommand.self,
+            AccountCommand.self,
+            VaultCommand.self,
             HostsCommand.self,
             WorkflowCommand.self,
             OrbiterCommand.self,
@@ -387,6 +389,8 @@ func formatHumanResult(_ result: [String: JSONValue], method: String?) -> String
         appendKV("room", result["room"]?.stringValue)
         appendKV("window", [result["window_id"]?.stringValue, result["window_name"]?.stringValue].compactMap { $0 }.joined(separator: " "))
         appendKV("plugin", result["plugin_id"]?.stringValue ?? "none")
+        appendKV("provider", result["provider_id"]?.stringValue)
+        appendKV("account", result["account_alias"]?.stringValue)
         appendKV("state", result["agent_state"]?.stringValue ?? "none")
         appendKV("runtime", result["runtime_id"]?.stringValue)
         appendKV("conversation", result["effective_conversation_id"]?.stringValue ?? result["conversation_id"]?.stringValue)

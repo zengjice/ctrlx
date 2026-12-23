@@ -19,9 +19,14 @@ Codex-only model/trust automation and account handling do not imply Traex suppor
 | `auto_run` | Bool | `true` |
 | `log_level` | enum | `info` |
 | `export_telemetry` | Bool | `true` |
-| `providers` | array | `[]` |
-| `default_provider_id` | String? | `null` |
-| `model_shortcut_defaults` | object | `{}` (hidden shortcut IDs by Provider; empty key means current CLI configuration) |
+| `providers` | array | `[]` (`storage_mode`: `vault_data_protection`, `direct_loopback`, or legacy) |
+| `default_provider_id` | String? | `null` (persists a custom API Provider ID in `settings.json`; official subscription defaults `openai` / `openai:<shortID>` are persisted in `~/.ctrlx/vault/accounts.json` via `ctrlx account use codex <alias\|shortID\|default>` or Settings → Agents → Codex) |
+| `model_shortcut_defaults` | object | `{}` (hidden shortcut IDs by Provider; empty key means current CLI configuration; `openai:<shortID>` inherits `openai`) |
+
+## Multi-account subscriptions & Tier-3 API Vault
+
+- **Managed official subscriptions (`openai:<shortID>`)**: Isolated under `~/.ctrlx/a/c<N>` (tracked in `~/.ctrlx/vault/accounts.json`, mode `0600`) with `SUN_LEN` path validation (`< 100` UTF-8 bytes including `/app-server-control/app-server-control.sock`). Single-launch selections accept `openai`, `openai:<shortID>`, or a custom Provider ID; persisted global subscription defaults are written to `~/.ctrlx/vault/accounts.json` via `ctrlx account use codex <alias|shortID|default>` (or Settings → Agents → Codex), which clears `default_provider_id` in `settings.json` (and `--here` binds a directory in `accounts.json` with highest automatic precedence). Official subscription launches scrub `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `CODEX_API_KEY` (and `CODEX_HOME` for default `openai`), never proxy official OAuth tokens, and support `Logout and Resume` and `Exit and Resume` readiness checks. Account aliases flow to `DashboardAccount.configurationLabel`; quota reads retry `workspaceRouting` once with a 30s timeout and preserve `rateLimitResetCredits` when returned.
+- **Tier-3 `CtrlXVault` custom API providers**: HTTPS providers stored in `CtrlXVault.app` (`storage_mode: "vault_data_protection"`) launch with outer `CtrlXVault proxy` → inner `native_chat.py` → `codex`, substituting `-c model_providers.<id>.base_url="__CTRLX_VAULT_BASE_URL__"` to the ephemeral `127.0.0.1:<port>` loopback proxy. New API sessions use a clean `~/.ctrlx/a/c-api` `CODEX_HOME`, while Fork and Resume preserve the source rollout `CODEX_HOME`. Plaintext API keys never enter `LaunchCommand.env`, tmux environment, recovery snapshots, or `config.toml`. Traex remains isolated from Codex managed accounts and `CtrlXVault`.
 
 ## Native automatic approval
 
@@ -263,9 +268,14 @@ written to recovery snapshots.
   renamed. The list shows the name and Base URL, without exposing the ID. New or
   renamed entries must have distinct names within Codex, ignoring case and outer
   whitespace; unchanged legacy duplicate names remain editable.
-- `default_provider_id = null` keeps the CLI's current configuration for new
-  sessions. An explicit `openai` selection forces the official login even when
-  the user's Codex config names another Provider.
+- `default_provider_id = null` in `settings.json` defers to the active official
+  subscription default in `~/.ctrlx/vault/accounts.json` (or keeps the CLI's
+  current configuration when no managed default is saved). Setting `openai` as
+  the global default via `ctrlx account use codex default` / Settings (or
+  passing `openai` for a single launch) forces the official login even when the
+  user's Codex config names another Provider; `openai:<shortID>` is accepted as
+  a single-launch Provider ID and persisted as a global default in
+  `accounts.json` (not `settings.json`).
 - `reasoning_effort` is optional and overrides `model_reasoning_effort` for
   New Agent, Fork and recovery launches that use this Provider. Unset keeps the
   CLI configuration. Settings exposes `minimal`, `low`, `medium`, `high`,

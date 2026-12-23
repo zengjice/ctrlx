@@ -254,16 +254,16 @@ extension AppCoordinator {
         for pluginID in AgentHandoffService.supportedPluginOrder {
             let core = registry.core(pluginID)
             let displayName = registry.manifest(pluginID)?.displayName ?? Self.fallbackDisplayName(for: pluginID)
+            let presentation = agentProviderPresentation(id: pluginID)
             let providers: [AgentProviderOption]
-            let defaultProviderID: String?
-            if let selecting = core as? any AgentProviderSelecting {
-                providers = await selecting.providerOptions()
-                defaultProviderID = agentProviderPresentation(id: pluginID).defaultProviderID
-            } else {
-                let presentation = agentProviderPresentation(id: pluginID)
+            if !presentation.options.isEmpty {
                 providers = presentation.options
-                defaultProviderID = presentation.defaultProviderID
+            } else if let selecting = core as? any AgentProviderSelecting {
+                providers = await selecting.providerOptions()
+            } else {
+                providers = []
             }
+            let defaultProviderID = presentation.defaultProviderID
             infos.append(AgentHandoffService.TargetPluginInfo(
                 pluginID: pluginID,
                 displayName: displayName,
@@ -282,18 +282,39 @@ extension AppCoordinator {
         targetPluginID: String,
         targetProviderID: String?
     ) async throws -> AgentHandoffService.LaunchedTarget {
-        let shortcutDefaults = newAgentModelShortcuts(pluginID: targetPluginID, providerID: targetProviderID)
-        let agentLaunch = try tmuxService.agentLaunch(prepared)
-        let paneID = try await tmuxService.newWindow(
-            sessionName: source.sessionName,
+        let shortcutDefaults = newAgentModelShortcuts(
+            pluginID: targetPluginID,
+            providerID: targetProviderID,
             workingDirectory: prepared.workingDirectory,
-            windowName: windowName,
-            runCommand: agentLaunch?.command,
-            launchPayload: agentLaunch?.payload,
-            forceLoginShell: true,
-            expectedWorkspacePane: source.workspaceIdentity,
-            expectedSourcePaneID: source.paneID
+            prepared: prepared
         )
+        #if os(macOS)
+            let vaultLaunch = try await tmuxService.prepareVaultLaunch(prepared)
+            let agentLaunch = vaultLaunch.agentLaunch
+        #else
+            let agentLaunch = try tmuxService.agentLaunch(prepared)
+        #endif
+        let paneID: String
+        do {
+            paneID = try await tmuxService.newWindow(
+                sessionName: source.sessionName,
+                workingDirectory: prepared.workingDirectory,
+                windowName: windowName,
+                runCommand: agentLaunch?.command,
+                launchPayload: agentLaunch?.payload,
+                forceLoginShell: true,
+                expectedWorkspacePane: source.workspaceIdentity,
+                expectedSourcePaneID: source.paneID
+            )
+            #if os(macOS)
+                try await vaultLaunch.awaitReady()
+            #endif
+        } catch {
+            #if os(macOS)
+                vaultLaunch.cleanup()
+            #endif
+            throw error
+        }
         for attempt in 0..<PaneSurfaceRetry.attempts {
             let panes = await tmuxService.refreshPanes()
             windowManager.updatePaneStates(from: panes)

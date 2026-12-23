@@ -1,6 +1,9 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 
 /// The launcher execs the real TUI; the private server remains its child.
 public enum CodexNativeChatLaunch {
@@ -20,9 +23,23 @@ public enum CodexNativeChatLaunch {
     }
 
     static func executable(_ launch: LaunchCommand) -> String {
+        let unwrappedCommand: String
+        let unwrappedArgs: [String]
+        #if os(macOS)
+            if let unwrapped = VaultLaunchSpec.unwrapProxyInvocation(command: launch.command, arguments: launch.args) {
+                unwrappedCommand = unwrapped.command
+                unwrappedArgs = unwrapped.arguments
+            } else {
+                unwrappedCommand = launch.command
+                unwrappedArgs = launch.args
+            }
+        #else
+            unwrappedCommand = launch.command
+            unwrappedArgs = launch.args
+        #endif
         guard
-            launch.command == "/usr/bin/python3", launch.args.count >= 4,
-            launch.args[0] == "-I", launch.args[1] == launcherPath, launch.args[2] == "launch" else { return launch.command }
-        return launch.args[3]
+            unwrappedCommand == "/usr/bin/python3", unwrappedArgs.count >= 4,
+            unwrappedArgs[0] == "-I", unwrappedArgs[1] == launcherPath, unwrappedArgs[2] == "launch" else { return unwrappedCommand }
+        return unwrappedArgs[3]
     }
 }

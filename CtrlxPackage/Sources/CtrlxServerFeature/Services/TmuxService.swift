@@ -1,6 +1,10 @@
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
+#endif
 import Dependencies
 import Foundation
 import Logging
@@ -310,6 +314,46 @@ final public class TmuxService {
         try preparation.agentLaunch(shell: loginShellPath, tmuxExecutable: tmuxPath)
     }
 
+    #if os(macOS)
+        /// Shared Host-side Vault preflight + handshake wrapper used by EVERY
+        /// tmux launch entry point (new Room, new Window, Workflow, Fork,
+        /// Handoff, remote `--host`, and local GUI).
+        struct PreparedVaultLaunch: Sendable {
+            let preparation: RoomLaunchPreparation
+            let agentLaunch: RoomLaunchPreparation.AgentLaunch?
+            let handshake: VaultLaunchHandshake.Handle?
+
+            func awaitReady() async throws {
+                if let handshake {
+                    try await VaultLaunchHandshake.waitForResult(handshake)
+                }
+            }
+
+            func cleanup() {
+                handshake?.cleanup()
+            }
+        }
+
+        func prepareVaultLaunch(_ preparation: RoomLaunchPreparation) async throws -> PreparedVaultLaunch {
+            var effective = preparation
+            var handshake: VaultLaunchHandshake.Handle?
+            if let vaultInfo = preparation.vaultProxyLaunchInfo {
+                @Dependency(VaultHelperClient.self) var vaultHelper
+                try await vaultHelper.preflight(vaultInfo.pluginID, vaultInfo.providerID, vaultInfo.expectURL)
+                let handle = try VaultLaunchHandshake.prepare()
+                handshake = handle
+                effective = preparation.withVaultStatusFile(handle.statusFileURL.path)
+            }
+            do {
+                let launch = try agentLaunch(effective)
+                return PreparedVaultLaunch(preparation: effective, agentLaunch: launch, handshake: handshake)
+            } catch {
+                handshake?.cleanup()
+                throw error
+            }
+        }
+    #endif
+
     static func recoveryProcess(loginShell: String, invocation: String, prefix: String?, shellCommand: String) -> [String] {
         let line = prefix.map { "\($0); \(invocation)" } ?? invocation
         return [loginShell, "-l", "-i", "-c", line + " && exec /bin/sh -c " + shellCommand.posixSingleQuoted]
@@ -361,9 +405,21 @@ final public class TmuxService {
         guard system.directoryExists(pane.directory) else { throw WorkspaceRecoveryError("The original working directory is unavailable: \(pane.directory)") }
         let process: [String]
         var launchPayload: String?
+        #if os(macOS)
+            var vaultLaunch: PreparedVaultLaunch?
+        #endif
         if let command {
             let preparation = RoomLaunchPreparation(workingDirectory: pane.directory, fork: command)
-            guard let launch = try agentLaunch(preparation) else { throw WorkspaceRecoveryError("The Agent did not provide a resume command.") }
+            #if os(macOS)
+                let preparedVault = try await prepareVaultLaunch(preparation)
+                guard let launch = preparedVault.agentLaunch else {
+                    preparedVault.cleanup()
+                    throw WorkspaceRecoveryError("The Agent did not provide a resume command.")
+                }
+                vaultLaunch = preparedVault
+            #else
+                guard let launch = try agentLaunch(preparation) else { throw WorkspaceRecoveryError("The Agent did not provide a resume command.") }
+            #endif
             launchPayload = launch.payload
             process = Self.recoveryProcess(
                 loginShell: loginShellPath,
@@ -380,7 +436,13 @@ final public class TmuxService {
             let arguments = WorkspaceAgentTerminal.launchArguments(runtimeID: runtimeID, pane: pane, record: record, process: process, environment: environment)
             let result = try await runTmuxCommand(arguments)
             try WorkspaceAgentTerminal.verifyLaunch(result, record: record)
+            #if os(macOS)
+                try await vaultLaunch?.awaitReady()
+            #endif
         } catch {
+            #if os(macOS)
+                vaultLaunch?.cleanup()
+            #endif
             await clearLaunchPayload(paneID: runtimeID)
             throw error
         }
@@ -407,44 +469,140 @@ final public class TmuxService {
     ) async throws {
         guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
         let launch = try await prepareAgentRestart(command, source: proof.source)
-        try await gate.restart(paneID: proof.source.paneID, inputClaim: inputClaim) { @MainActor claim in
-            try await self.performAgentRestart(proof, launch: launch, gate: gate, claim: claim, validate: validate)
-            if let handleStartupPrompts {
-                handleStartupPrompts(claim)
-            } else if inputClaim == nil, let workspace = proof.source.workspaceIdentity {
-                self.onAgentPromptLaunch?(workspace, proof.source.workingDirectory, claim, proof.runtimeID, proof.source.pluginID)
+        do {
+            try await gate.restart(paneID: proof.source.paneID, inputClaim: inputClaim) { @MainActor claim in
+                try await self.performAgentRestart(proof, launch: launch, gate: gate, claim: claim, validate: validate)
+                if let handleStartupPrompts {
+                    handleStartupPrompts(claim)
+                } else if inputClaim == nil, let workspace = proof.source.workspaceIdentity {
+                    self.onAgentPromptLaunch?(workspace, proof.source.workingDirectory, claim, proof.runtimeID, proof.source.pluginID)
+                }
             }
+        } catch {
+            #if os(macOS)
+                await launch.vaultSession?.cancel()
+            #endif
+            throw error
         }
     }
 
-    private func prepareAgentRestart(_ restart: AgentRestartLaunch, source: AgentForkSource) async throws -> (process: [String], environment: [String], payload: String?) {
+    private struct PreparedAgentRestart {
+        let process: [String]
+        let environment: [String]
+        let payload: String?
+        #if os(macOS)
+            let vaultSession: VaultAuthorizedSession?
+        #endif
+    }
+
+    private func prepareAgentRestart(_ restart: AgentRestartLaunch, source: AgentForkSource) async throws -> PreparedAgentRestart {
         let shell = await recoveryShell()
         var prefix = overrideCommandPrefix()
         var command = restart.resume
-        if let checkReadiness = restart.checkReadiness {
-            let inherited = try await restartEnvironment(source, overrides: shell.environment)
-            let login = try await AgentRestartTerminal.loginEnvironment(
-                shell: loginShellPath, prefix: prefix, directory: source.workingDirectory, environment: inherited, runner: processRunner
-            )
-            var prepared = login.variables
-            for key in command.unsetEnvironment + command.command.unsetEnvironment {
-                prepared.removeValue(forKey: key)
+        #if os(macOS)
+            var vaultSession: VaultAuthorizedSession?
+            if
+                let vaultInfo = VaultLaunchSpec.parseProxyLaunchInfo(
+                    command: command.command.command,
+                    arguments: command.command.args
+                ),
+                let unwrapped = VaultLaunchSpec.unwrapProxyInvocation(
+                    command: command.command.command,
+                    arguments: command.command.args
+                ) {
+                // Step 1: Non-interactive preflight catches locked Mac / missing
+                // profile / URL mismatch immediately before prompting.
+                @Dependency(VaultHelperClient.self) var vaultHelper
+                try await vaultHelper.preflight(vaultInfo.pluginID, vaultInfo.providerID, vaultInfo.expectURL)
+                // Step 2: Acquire single Touch ID authorization & ephemeral proxy
+                // BEFORE terminating the running Agent so user cancellation or
+                // timeout leaves the existing session untouched.
+                let session = try await vaultHelper.authorizeSession(
+                    vaultInfo.pluginID,
+                    vaultInfo.providerID,
+                    vaultInfo.expectURL,
+                    .seconds(45)
+                )
+                vaultSession = session
+
+                // Unwrap outer `CtrlXVault proxy` so respawn runs directly against
+                // the pre-authorized local proxy without a second Touch ID prompt.
+                var env = command.command.env
+                for key in vaultInfo.unsetKeys {
+                    env.removeValue(forKey: key)
+                }
+                if !vaultInfo.envKey.isEmpty {
+                    env[vaultInfo.envKey] = session.placeholderToken
+                }
+                if let baseURLEnvKey = vaultInfo.baseURLEnvKey, !baseURLEnvKey.isEmpty {
+                    env[baseURLEnvKey] = session.localBaseURL
+                }
+                if env["CTRLX_AGENT_PROVIDER_ID"] == nil {
+                    env["CTRLX_AGENT_PROVIDER_ID"] = vaultInfo.providerID
+                }
+                let vaultBinaryPath = command.command.command
+                let rewrittenArgs = unwrapped.arguments.map { arg in
+                    arg.replacingOccurrences(of: VaultLaunchSpec.baseURLPlaceholder, with: session.localBaseURL)
+                }
+                let combinedUnset = Array(Set(command.command.unsetEnvironment + command.unsetEnvironment + vaultInfo.unsetKeys)).sorted()
+                let updatedCmd: LaunchCommand
+                if let socketPath = session.sessionSocketPath, !socketPath.isEmpty {
+                    // Wrap the respawned Agent in the non-prompting `exec-session`
+                    // lifecycle client so `serve-session` tears down immediately
+                    // when the Agent exits (while the tmux pane returns to shell).
+                    updatedCmd = LaunchCommand(
+                        command: vaultBinaryPath,
+                        args: ["exec-session", "--socket", socketPath, "--", unwrapped.command] + rewrittenArgs,
+                        env: env,
+                        unsetEnvironment: combinedUnset
+                    )
+                } else {
+                    updatedCmd = LaunchCommand(
+                        command: unwrapped.command,
+                        args: rewrittenArgs,
+                        env: env,
+                        unsetEnvironment: combinedUnset
+                    )
+                }
+                command = AgentForkLaunch(command: updatedCmd, unsetEnvironment: combinedUnset)
             }
-            prepared.merge(command.command.env) { _, scoped in scoped }
-            try await checkReadiness(prepared)
-            command = AgentForkLaunch(command: LaunchCommand(command: command.command.command, args: command.command.args, env: prepared))
-            prefix = "umask \(login.fileCreationMask)"
+        #endif
+
+        do {
+            if let checkReadiness = restart.checkReadiness {
+                let inherited = try await restartEnvironment(source, overrides: shell.environment)
+                let login = try await AgentRestartTerminal.loginEnvironment(
+                    shell: loginShellPath, prefix: prefix, directory: source.workingDirectory, environment: inherited, runner: processRunner
+                )
+                var prepared = login.variables
+                for key in command.unsetEnvironment + command.command.unsetEnvironment {
+                    prepared.removeValue(forKey: key)
+                }
+                prepared.merge(command.command.env) { _, scoped in scoped }
+                try await checkReadiness(prepared)
+                command = AgentForkLaunch(command: LaunchCommand(command: command.command.command, args: command.command.args, env: prepared))
+                prefix = "umask \(login.fileCreationMask)"
+            }
+            let exactEnvironment = restart.checkReadiness != nil
+            let preparation = RoomLaunchPreparation(workingDirectory: source.workingDirectory, fork: command)
+            guard let launch = try preparation.agentLaunch(shell: loginShellPath, tmuxExecutable: tmuxPath, exactEnvironment: exactEnvironment) else {
+                throw AgentRestartError("The Agent returned no Resume command.")
+            }
+            let process = AgentRestartTerminal.process(
+                loginShell: exactEnvironment ? nil : loginShellPath, invocation: launch.command,
+                prefix: prefix, shellCommand: shell.command
+            )
+            #if os(macOS)
+                return PreparedAgentRestart(process: process, environment: shell.environment, payload: launch.payload, vaultSession: vaultSession)
+            #else
+                return PreparedAgentRestart(process: process, environment: shell.environment, payload: launch.payload)
+            #endif
+        } catch {
+            #if os(macOS)
+                await vaultSession?.cancel()
+            #endif
+            throw error
         }
-        let exactEnvironment = restart.checkReadiness != nil
-        let preparation = RoomLaunchPreparation(workingDirectory: source.workingDirectory, fork: command)
-        guard let launch = try preparation.agentLaunch(shell: loginShellPath, tmuxExecutable: tmuxPath, exactEnvironment: exactEnvironment) else {
-            throw AgentRestartError("The Agent returned no Resume command.")
-        }
-        let process = AgentRestartTerminal.process(
-            loginShell: exactEnvironment ? nil : loginShellPath, invocation: launch.command,
-            prefix: prefix, shellCommand: shell.command
-        )
-        return (process, shell.environment, launch.payload)
     }
 
     private func restartEnvironment(_ source: AgentForkSource, overrides: [String]) async throws -> [String: String] {
@@ -491,30 +649,58 @@ final public class TmuxService {
         }
         try await gate.human(paneID: pane.paneId) { @MainActor in
             let arguments: [String]
+            #if os(macOS)
+                var vaultLaunch: PreparedVaultLaunch?
+            #endif
             do {
                 @Dependency(RoomDirectoryClient.self) var directories
                 let directory = try await directories.resolve(directory)
-                guard let launch = try self.agentLaunch(.init(workingDirectory: directory, fork: command)) else {
-                    throw AgentRestartError("The Agent returned no Resume command.")
-                }
+                let preparation = RoomLaunchPreparation(workingDirectory: directory, fork: command)
+                #if os(macOS)
+                    let preparedVault = try await self.prepareVaultLaunch(preparation)
+                    guard let launch = preparedVault.agentLaunch else {
+                        preparedVault.cleanup()
+                        throw AgentRestartError("The Agent returned no Resume command.")
+                    }
+                    vaultLaunch = preparedVault
+                #else
+                    guard let launch = try self.agentLaunch(preparation) else {
+                        throw AgentRestartError("The Agent returned no Resume command.")
+                    }
+                #endif
                 let shell = await self.recoveryShell()
                 let snapshot = try await self.stoppedRoleSnapshot(pane)
                 let process = AgentRestartTerminal.process(loginShell: self.loginShellPath, invocation: launch.command, prefix: self.overrideCommandPrefix(), shellCommand: shell.command)
                 let commands = try AgentRestartTerminal.launchCommands(paneID: pane.paneId, original: snapshot, ready: snapshot, directory: directory, process: process, environment: shell.environment, payload: launch.payload, roleResumeID: intentID)
                 arguments = try WorkspaceTerminalInputGuard.arguments(target: pane.paneId, identity: identity, commands: commands)
-            } catch { throw AgentRoleRecovery.NotLaunched(reason: error.localizedDescription) }
+            } catch {
+                #if os(macOS)
+                    vaultLaunch?.cleanup()
+                #endif
+                throw AgentRoleRecovery.NotLaunched(reason: error.localizedDescription)
+            }
             var input = ["source-file", "-"]
             if let socketPath = self.socketPath {
                 input = ["-S", socketPath] + input
             }
             let script = arguments.map(\.posixSingleQuoted).joined(separator: " ") + "\n"
-            let result = try await self.processRunner.runWithInput(executable: self.tmuxPath, arguments: input, environment: ["TMUX": "", "TMUX_PANE": ""], timeout: nil, input: Data(script.utf8))
-            let output = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
-            if result.isSuccess, [AgentRestartTerminal.rejection, WorkspaceTerminalInputGuard.rejection].contains(output) {
-                throw AgentRoleRecovery.NotLaunched(reason: "The terminal changed before Resume could start. Check its tab and try again.")
-            }
-            guard result.isSuccess, output == AgentRestartTerminal.success else {
-                throw AgentRestartError("Resume was not confirmed. Check the original tab before retrying. \(result.stderrString)")
+            do {
+                let result = try await self.processRunner.runWithInput(executable: self.tmuxPath, arguments: input, environment: ["TMUX": "", "TMUX_PANE": ""], timeout: nil, input: Data(script.utf8))
+                let output = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+                if result.isSuccess, [AgentRestartTerminal.rejection, WorkspaceTerminalInputGuard.rejection].contains(output) {
+                    throw AgentRoleRecovery.NotLaunched(reason: "The terminal changed before Resume could start. Check its tab and try again.")
+                }
+                guard result.isSuccess, output == AgentRestartTerminal.success else {
+                    throw AgentRestartError("Resume was not confirmed. Check the original tab before retrying. \(result.stderrString)")
+                }
+                #if os(macOS)
+                    try await vaultLaunch?.awaitReady()
+                #endif
+            } catch {
+                #if os(macOS)
+                    vaultLaunch?.cleanup()
+                #endif
+                throw error
             }
         }
     }
@@ -531,7 +717,7 @@ final public class TmuxService {
     }
 
     private func performAgentRestart(
-        _ proof: AgentSessionIdentity, launch: (process: [String], environment: [String], payload: String?),
+        _ proof: AgentSessionIdentity, launch: PreparedAgentRestart,
         gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim, validate: @MainActor @Sendable () async throws -> Void
     ) async throws {
         let source = proof.source
@@ -604,6 +790,16 @@ final public class TmuxService {
                     throw AgentRestartError("Resume could not be confirmed. Check the original tab before retrying.")
                 }
                 logger.info("Agent restart \(paneID): confirmed launch and exit setting (attempt \(attempts))")
+                #if os(macOS)
+                    if let vaultSession = launch.vaultSession {
+                        do {
+                            try await vaultSession.awaitAttach()
+                        } catch {
+                            await vaultSession.cancel()
+                            throw AgentRestartError("Resume started, but CtrlXVault proxy could not bind to the Agent: \(error.localizedDescription)")
+                        }
+                    }
+                #endif
                 return
             }
             throw AgentRestartError("The terminal did not settle in time. Check the original tab before resuming manually.")

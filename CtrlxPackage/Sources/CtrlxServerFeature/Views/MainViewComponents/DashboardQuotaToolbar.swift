@@ -7,6 +7,10 @@ import SwiftUI
 struct DashboardQuotaToolbar: View {
     let store: DashboardStore
     let openDashboard: () -> Void
+    var canPerformLocalAction: ((DashboardAccount) -> Bool)?
+    var onSetDefault: ((DashboardAccount) -> Void)?
+    var onNewSession: ((DashboardAccount) -> Void)?
+    var onRefresh: (() -> Void)?
 
     @State private var windowWidth: CGFloat = 0
     @State private var hoveredID: DashboardToolbarItem.ID?
@@ -122,7 +126,30 @@ struct DashboardQuotaToolbar: View {
                     if item.isProviderGroup {
                         providerCard(item: item, at: now)
                     } else {
-                        DashboardQuotaCard(item: item.representative, at: now, compact: isSummary) {
+                        let localAccount = item.representative.localAccount
+                        let canActLocally = localAccount.map { canPerformLocalAction?($0) ?? true } ?? false
+                        DashboardQuotaCard(
+                            item: item.representative,
+                            at: now,
+                            compact: isSummary,
+                            onSetDefault: (canActLocally ? localAccount : nil).flatMap { local in
+                                onSetDefault.map { handler in
+                                    {
+                                        presentation = nil
+                                        handler(local)
+                                    }
+                                }
+                            },
+                            onNewSession: (canActLocally ? localAccount : nil).flatMap { local in
+                                onNewSession.map { handler in
+                                    {
+                                        presentation = nil
+                                        handler(local)
+                                    }
+                                }
+                            },
+                            onRefresh: onRefresh
+                        ) {
                             presentation = nil
                             openDashboard()
                         }
@@ -239,14 +266,40 @@ private struct DashboardQuotaCard: View {
     let at: Date
     let compact: Bool
     var standalone = true
+    var onSetDefault: (() -> Void)?
+    var onNewSession: (() -> Void)?
+    var onRefresh: (() -> Void)?
     let openDashboard: () -> Void
+
+    private var headerTitle: String {
+        let alias = item.account.configurationLabel
+        if !alias.isEmpty && alias != "Default" && alias != item.account.label {
+            return "\(item.account.providerName) · \(alias)"
+        }
+        return item.account.providerName
+    }
+
+    private static func formatCredits(_ credits: DashboardCredits) -> String {
+        var parts: [String] = []
+        if credits.unlimited {
+            parts.append("Extra credits: unlimited")
+        } else if let balance = credits.balance, !balance.isEmpty {
+            parts.append("Extra credits: \(balance)")
+        }
+        if let count = credits.resetCreditsAvailableCount {
+            parts.append("Reset credits: \(count) available")
+        } else if let resetText = credits.resetCredits, !resetText.isEmpty {
+            parts.append("Reset credits: \(resetText)")
+        }
+        return parts.joined(separator: " · ")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 DashboardQuotaRing(item: item)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.account.providerName).font(.headline)
+                    Text(headerTitle).font(.headline)
                     Text(item.account.label).font(.subheadline).textSelection(.enabled)
                 }
             }
@@ -277,8 +330,11 @@ private struct DashboardQuotaCard: View {
             }
             if !compact {
                 if let credits = item.account.credits {
-                    Text(credits.unlimited ? "Extra credits: unlimited" : "Extra credits: \(credits.balance ?? "unavailable")")
-                        .font(.caption)
+                    let creditSummary = Self.formatCredits(credits)
+                    if !creditSummary.isEmpty {
+                        Text(creditSummary)
+                            .font(.caption)
+                    }
                 }
                 if standalone {
                     Divider()
@@ -298,7 +354,31 @@ private struct DashboardQuotaCard: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !compact, standalone {
-                Button("Open Dashboard", action: openDashboard)
+                HStack(spacing: 8) {
+                    if let onNewSession {
+                        Button("New Session", action: onNewSession)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                    if let onSetDefault {
+                        Button("Set Default", action: onSetDefault)
+                            .controlSize(.small)
+                    }
+                    if let onRefresh {
+                        Button {
+                            onRefresh()
+                        } label: {
+                            Symbols.arrowClockwise.image
+                        }
+                        .controlSize(.small)
+                        .help("Refresh quotas")
+                        .accessibilityLabel("Refresh quotas")
+                    }
+                    Spacer()
+                    Button("Dashboard", action: openDashboard)
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                }
             }
         }
     }

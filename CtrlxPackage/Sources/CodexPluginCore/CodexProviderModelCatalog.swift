@@ -1,5 +1,8 @@
 import CtrlxCommon
 import Foundation
+#if os(macOS)
+    import CtrlxVaultCore
+#endif
 
 /// Builds the per-Provider model catalog that makes Codex's native `/model`
 /// command aware of a custom Provider's model and reasoning levels.
@@ -29,33 +32,54 @@ enum CodexProviderModelCatalog {
         guard !result.outputTruncated else {
             throw CodexProviderModelCatalogError.bundledCatalogTooLarge
         }
-        guard
-            let object = try JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
-            let models = object["models"] as? [[String: Any]],
-            let template = models.first
-        else {
-            throw CodexProviderModelCatalogError.invalidBundledCatalog
-        }
-        guard let instructions = instructionTemplate(from: template) else {
-            throw CodexProviderModelCatalogError.missingInstructions
-        }
+        #if os(macOS)
+            do {
+                return try CodexProviderModelCatalogBuilder.writeCatalog(
+                    fromBundledCatalog: result.stdout,
+                    providerID: provider.id,
+                    providerName: provider.name,
+                    modelIDs: provider.modelIDs,
+                    defaultReasoningEffort: provider.reasoningEffort?.rawValue,
+                    stateDirectory: stateDirectory
+                )
+            } catch let error as CodexProviderModelCatalogBuilder.CatalogError {
+                switch error {
+                case let .commandFailed(diagnostic): throw CodexProviderModelCatalogError.commandFailed(diagnostic)
+                case .bundledCatalogTooLarge: throw CodexProviderModelCatalogError.bundledCatalogTooLarge
+                case .invalidBundledCatalog: throw CodexProviderModelCatalogError.invalidBundledCatalog
+                case .missingInstructions: throw CodexProviderModelCatalogError.missingInstructions
+                case let .writeFailed(diagnostic): throw CodexProviderModelCatalogError.writeFailed(diagnostic)
+                }
+            }
+        #else
+            guard
+                let object = try JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
+                let models = object["models"] as? [[String: Any]],
+                let template = models.first
+            else {
+                throw CodexProviderModelCatalogError.invalidBundledCatalog
+            }
+            guard let instructions = instructionTemplate(from: template) else {
+                throw CodexProviderModelCatalogError.missingInstructions
+            }
 
-        let customModels = provider.modelIDs.enumerated().map { index, id in
-            customModel(from: template, provider: provider, id: id, priority: index, instructions: instructions)
-        }
-        let catalog = try JSONSerialization.data(
-            withJSONObject: ["models": customModels],
-            options: [.sortedKeys]
-        )
-        let directory = stateDirectory.appendingPathComponent("model-catalogs", isDirectory: true)
-        let catalogURL = directory.appendingPathComponent("\(provider.id).json", isDirectory: false)
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try catalog.write(to: catalogURL, options: .atomic)
-        } catch {
-            throw CodexProviderModelCatalogError.writeFailed(error.localizedDescription)
-        }
-        return catalogURL
+            let customModels = provider.modelIDs.enumerated().map { index, id in
+                customModel(from: template, provider: provider, id: id, priority: index, instructions: instructions)
+            }
+            let catalog = try JSONSerialization.data(
+                withJSONObject: ["models": customModels],
+                options: [.sortedKeys]
+            )
+            let directory = stateDirectory.appendingPathComponent("model-catalogs", isDirectory: true)
+            let catalogURL = directory.appendingPathComponent("\(provider.id).json", isDirectory: false)
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try catalog.write(to: catalogURL, options: .atomic)
+            } catch {
+                throw CodexProviderModelCatalogError.writeFailed(error.localizedDescription)
+            }
+            return catalogURL
+        #endif
     }
 
     private static func instructionTemplate(from model: [String: Any]) -> String? {

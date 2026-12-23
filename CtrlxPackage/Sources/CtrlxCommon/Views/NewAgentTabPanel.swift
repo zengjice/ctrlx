@@ -193,7 +193,7 @@ private struct AgentTabLaunchCard: View {
         self.onStart = onStart
         // Seed a user-owned draft once, not a binding to a moving terminal cwd.
         _directory = State(initialValue: initialDirectory)
-        _providerID = State(initialValue: agent.initialProviderID)
+        _providerID = State(initialValue: nil)
     }
 
     var body: some View {

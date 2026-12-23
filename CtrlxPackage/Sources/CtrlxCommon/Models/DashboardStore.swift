@@ -62,10 +62,19 @@ final public class DashboardStore {
     @ObservationIgnored @Dependency(DashboardNotificationClient.self) private var notifications
     @ObservationIgnored private var quotaAlerts = DashboardQuotaAlertTracker()
     @ObservationIgnored private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var pendingForcedRefresh: PendingForcedRefresh?
     @ObservationIgnored private var restored = false
     @ObservationIgnored private var lastSavedAt: Date?
     private static let key = "dashboard.snapshots.v1"
     private static let quotaRecoveryKey = "dashboard.quotaRecoveries.v1"
+
+    private struct PendingForcedRefresh {
+        var prepares: [@MainActor () async -> Void]
+        var endpoints: @MainActor () -> [DashboardEndpoint]
+        var requiresFresh: Bool
+        var completions: [@MainActor () async -> Void]
+        var waiters: [CheckedContinuation<Void, Never>]
+    }
 
     public init() {
         @Dependency(PreferencesService.self) var preferences
@@ -127,15 +136,100 @@ final public class DashboardStore {
 
     public func refresh(_ endpoints: [DashboardEndpoint]) async {
         guard !isRefreshing, !Task.isCancelled else { return }
+        await runRefreshLoop(initialPrepare: nil, initialEndpoints: { endpoints }, initialCompletion: nil)
+    }
+
+    /// Executes a forced refresh serialized across EVERY entry point (`monitor`,
+    /// `DashboardView`, and Host `refreshDashboardNow`). When another refresh is
+    /// already in flight, queues a single coalesced follow-up pass that runs its
+    /// `prepare` hook (e.g. cache invalidation) immediately after the active
+    /// pass finishes, instead of being dropped by `guard !isRefreshing`.
+    /// When multiple forced callers overlap, a non-fresh caller (`requiresFresh == false`)
+    /// never downgrades a queued fresh endpoint closure (`R17`).
+    public func refreshForced(
+        requiresFresh: Bool = true,
+        prepare: (@MainActor () async -> Void)? = nil,
+        endpoints: @escaping @MainActor () -> [DashboardEndpoint],
+        completion: (@MainActor () async -> Void)? = nil
+    ) async {
+        guard !Task.isCancelled else { return }
+        if isRefreshing {
+            await withCheckedContinuation { continuation in
+                if var existing = pendingForcedRefresh {
+                    if let prepare { existing.prepares.append(prepare) }
+                    if requiresFresh || !existing.requiresFresh {
+                        existing.endpoints = endpoints
+                        existing.requiresFresh = existing.requiresFresh || requiresFresh
+                    }
+                    if let completion { existing.completions.append(completion) }
+                    existing.waiters.append(continuation)
+                    pendingForcedRefresh = existing
+                } else {
+                    pendingForcedRefresh = PendingForcedRefresh(
+                        prepares: prepare.map { [$0] } ?? [],
+                        endpoints: endpoints,
+                        requiresFresh: requiresFresh,
+                        completions: completion.map { [$0] } ?? [],
+                        waiters: [continuation]
+                    )
+                }
+            }
+            return
+        }
+        await runRefreshLoop(initialPrepare: prepare, initialEndpoints: endpoints, initialCompletion: completion)
+    }
+
+    private func runRefreshLoop(
+        initialPrepare: (@MainActor () async -> Void)?,
+        initialEndpoints: @MainActor () -> [DashboardEndpoint],
+        initialCompletion: (@MainActor () async -> Void)?
+    ) async {
         isRefreshing = true
         defer {
             isRefreshing = false
+            if let leftover = pendingForcedRefresh {
+                pendingForcedRefresh = nil
+                for waiter in leftover.waiters {
+                    waiter.resume()
+                }
+            }
             let waiters = refreshWaiters
             refreshWaiters.removeAll()
             for waiter in waiters {
                 waiter.resume()
             }
         }
+
+        if let initialPrepare {
+            await initialPrepare()
+        }
+        await performRefresh(initialEndpoints())
+        if let initialCompletion {
+            await initialCompletion()
+        }
+
+        while let pending = pendingForcedRefresh {
+            pendingForcedRefresh = nil
+            // Run queued forced refreshes in an unstructured MainActor task so
+            // cancellation of the previous monitor tick cannot drop a separate
+            // caller's forced refresh.
+            await Task { @MainActor in
+                for prepare in pending.prepares {
+                    await prepare()
+                }
+                await performRefresh(pending.endpoints())
+                for completion in pending.completions {
+                    await completion()
+                }
+            }.value
+            for waiter in pending.waiters {
+                waiter.resume()
+            }
+        }
+    }
+
+    private func performRefresh(_ endpoints: [DashboardEndpoint]) async {
+        guard !Task.isCancelled else { return }
         if !restored {
             restored = true
             if let data = preferences.data(Self.key) {

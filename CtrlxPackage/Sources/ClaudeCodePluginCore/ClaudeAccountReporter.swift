@@ -9,13 +9,17 @@ actor ClaudeAccountReporter {
     /// Credentials never become wire identities and are never written by this reporter.
     private var cache: [String: (token: String, account: DashboardAccount)] = [:]
 
-    func accounts(command: String, roots: [URL]) async -> [DashboardAccount] {
+    func accounts(
+        command: String,
+        roots: [URL],
+        aliasesByPath: [String: String] = [:]
+    ) async -> [DashboardAccount] {
         var result: [DashboardAccount] = []
         var seen: Set<String> = []
         let defaultPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude").path
         for root in roots.map(\.standardizedFileURL) where seen.insert(root.path).inserted {
             let isDefault = root.path == defaultPath
-            let label = isDefault ? "Default" : root.lastPathComponent
+            let label = aliasesByPath[root.path] ?? (isDefault ? "Default" : root.lastPathComponent)
             var base = DashboardAccount(id: root.path, pluginID: "claude-code", providerName: "Claude Code", label: label, configurationLabel: label)
             var token: String?
             var readStatus = false

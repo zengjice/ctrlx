@@ -52,6 +52,7 @@ conversation to use these commands.
 | Rename / sync Agent | `ctrlx rename-window work:1 logs [--sync-agent]`; `ctrlx agent inspect --pane %3 --json` |
 | Type / submit / key | `ctrlx send 'text' --pane %3` (add `--enter`); `ctrlx paste` / `ctrlx send-key enter --pane %3` |
 | Close a window/room | `ctrlx close-window work:1`; `ctrlx close-room work` |
+| Accounts & API Vault | `ctrlx account ls --json`; `ctrlx vault status --json`; `ctrlx agent run codex -a work -- --model gpt-5.4` |
 | Live wait / files / remote | `ctrlx wait agent --until idle --pane %3`; `ctrlx files list /path --json`; `ctrlx --host PAIR_ID dashboard --json` |
 
 Inspection does not authorize input or closing rooms. `send` is literal text

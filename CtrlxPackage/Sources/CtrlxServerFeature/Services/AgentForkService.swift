@@ -12,6 +12,7 @@ final class AgentForkService {
     private let inherit: @MainActor (AgentForkSource, String) async throws -> AgentForkLaunch
     private let sourceSettings: @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings?
     private let sourceInvocation: @MainActor (AgentForkSource) async throws -> AgentResumeInvocation
+    private let providerOptions: (@MainActor (String) async -> [AgentProviderOption])?
     private let launch: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
     private let prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffService.PreparationResult?)?
     private let executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)?
@@ -25,6 +26,7 @@ final class AgentForkService {
         inherit: @escaping @MainActor (AgentForkSource, String) async throws -> AgentForkLaunch = { _, _ in throw AgentForkError("Source configuration is unavailable.") },
         sourceSettings: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings? = { _ in nil },
         sourceInvocation: @escaping @MainActor (AgentForkSource) async throws -> AgentResumeInvocation = { _ in throw AgentForkError("The source Agent process configuration is unavailable.") },
+        providerOptions: (@MainActor (String) async -> [AgentProviderOption])? = nil,
         launch: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String,
         prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffService.PreparationResult?)? = nil,
         executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)? = nil
@@ -35,6 +37,7 @@ final class AgentForkService {
         self.inherit = inherit
         self.sourceSettings = sourceSettings
         self.sourceInvocation = sourceInvocation
+        self.providerOptions = providerOptions
         self.launch = launch
         self.prepareHandoff = prepareHandoff
         self.executeHandoff = executeHandoff
@@ -61,7 +64,9 @@ final class AgentForkService {
                     _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
                 }
             }
-            if let selecting = agent as? any AgentProviderSelecting {
+            if let providerOptions {
+                providers = await providerOptions(captured.pluginID)
+            } else if let selecting = agent as? any AgentProviderSelecting {
                 providers = await selecting.providerOptions()
             } else {
                 providers = []

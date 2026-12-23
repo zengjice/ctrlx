@@ -812,7 +812,7 @@ public struct AgentForkPanel: View {
                 if !providers.isEmpty {
                     Picker("Target Provider", selection: $targetProviderID) {
                         ForEach(providers) { provider in
-                            Text(provider.name).tag(Optional(provider.id))
+                            Text(AgentLaunchProviderPicker.menuLabel(for: provider)).tag(Optional(provider.id))
                         }
                         Text("Current CLI configuration").tag(String?.none)
                     }
@@ -826,7 +826,7 @@ public struct AgentForkPanel: View {
                 if !providers.isEmpty {
                     Picker("Target Provider", selection: $targetProviderID) {
                         ForEach(providers) { provider in
-                            Text(provider.name).tag(Optional(provider.id))
+                            Text(AgentLaunchProviderPicker.menuLabel(for: provider)).tag(Optional(provider.id))
                         }
                         if let providerID = settings?.providerID, !providers.contains(where: { $0.id == providerID }) {
                             Text(providerID).tag(Optional(providerID))

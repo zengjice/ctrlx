@@ -7,6 +7,8 @@
     import CtrlxEncryption
     import CtrlxNetworking
     import CtrlxPluginProtocol
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
     import Dependencies
     import SwiftUI
     import UniformTypeIdentifiers
@@ -284,6 +286,14 @@
         @State private var providerEditor: AgentProviderEditorPresentation?
         @State private var modelShortcutDefaults: [String: AgentModelShortcuts] = [:]
         @State private var modelShortcutProvider: AgentProviderModelShortcutPresentation?
+        // Managed subscription account sheets & dialogs (codex / claude-code)
+        @State private var showAddManagedAccountSheet = false
+        @State private var accountToRename: ManagedAccountProfile?
+        @State private var renameAccountDraft = ""
+        @State private var accountToRemove: ManagedAccountProfile?
+        @State private var showRemoveAccountConfirmation = false
+        @State private var vaultStatus: VaultCapabilityStatus = .unavailable(reason: .helperNotFound)
+        @State private var migratingProviderID: String?
         // Codex-only: point Codex's OTLP export at the loopback receiver (#602).
         @State private var exportTelemetry = true
         // Claude-only: verify Stop hooks with Apple Intelligence (#644).
@@ -387,6 +397,11 @@
                 }
 
                 .settingsAnchor(.agentCommand)
+
+                // Subscription Accounts (Codex & Claude Code only)
+                if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID {
+                    managedAccountsSection
+                }
 
                 // Providers
                 if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID || pluginID == "traex" {
@@ -632,6 +647,21 @@
             .task(id: pluginID) {
                 await loadSettings()
             }
+            .onChange(of: coordinator.pluginSettingsRevision) {
+                guard isLoaded else { return }
+                let committedData = coordinator.pluginSettingsData(id: pluginID)
+                if pluginID == CodexPluginCore.pluginID {
+                    providers = CodexSettings.decode(from: committedData).providers.map {
+                        AgentProviderDraft(profile: $0, pluginID: pluginID)
+                    }
+                    defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
+                } else if pluginID == ClaudeCodePluginCore.pluginID {
+                    providers = ClaudeCodeSettings.decode(from: committedData).providers.map {
+                        AgentProviderDraft(profile: $0, pluginID: pluginID)
+                    }
+                    defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
+                }
+            }
             .onChange(of: coordinator.agentCLIInstallations?.commandRevision) {
                 guard isLoaded, let agent = InstallableAgentCLI(rawValue: pluginID) else { return }
                 if commandPath == agent.command {
@@ -647,8 +677,73 @@
             .sheet(item: $providerEditor) { presentation in
                 AgentProviderEditorSheet(
                     presentation: presentation,
-                    onSave: { draft in saveProvider(draft) }
+                    onSave: { draft in await saveProvider(draft) },
+                    onRollback: { original, providerID in
+                        await rollbackProvider(original: original, providerID: providerID)
+                    },
+                    onCommitted: {
+                        await coordinator.bumpPluginSettingsAndRepublish()
+                    }
                 )
+            }
+            .sheet(isPresented: $showAddManagedAccountSheet) {
+                ManagedAccountLoginSheet(
+                    pluginID: pluginID,
+                    commandPath: commandPath,
+                    onAdded: { }
+                )
+            }
+            .sheet(item: $accountToRename) { account in
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Rename Subscription Account").font(.headline)
+                    Text("The isolated directory \(account.path) stays unchanged so session history is preserved.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextField("Alias", text: $renameAccountDraft)
+                        .textFieldStyle(.roundedBorder)
+                    HStack {
+                        Spacer()
+                        Button("Cancel", role: .cancel) { accountToRename = nil }
+                        Button("Save") {
+                            let targetID = account.id
+                            let nextAlias = renameAccountDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            accountToRename = nil
+                            guard !nextAlias.isEmpty else { return }
+                            Task {
+                                do {
+                                    try await coordinator.renameManagedAccount(pluginID: pluginID, id: targetID, newAlias: nextAlias)
+                                } catch {
+                                    writeError = error.localizedDescription
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(renameAccountDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(20)
+                .frame(width: 380)
+            }
+            .confirmationDialog("Remove Subscription Account", isPresented: $showRemoveAccountConfirmation, titleVisibility: .visible, presenting: accountToRemove) { account in
+                Button("Remove '\(account.alias)' (Keep Files)", role: .destructive) {
+                    let targetID = account.id
+                    let targetPath = account.path
+                    accountToRemove = nil
+                    Task {
+                        do {
+                            try await coordinator.removeManagedAccount(
+                                pluginID: pluginID,
+                                id: targetID,
+                                expectedPath: targetPath,
+                                purgeDirectory: false
+                            )
+                        } catch {
+                            writeError = error.localizedDescription
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) { accountToRemove = nil }
+            } message: { account in
+                Text("This removes '\(account.alias)' from CtrlX's account list. Its isolated directory (\(account.path)) and session history are kept on disk.")
             }
             .sheet(item: $modelShortcutProvider) { provider in
                 AgentProviderModelShortcuts(
@@ -684,19 +779,145 @@
             ).modelShortcuts(forProviderID: providerID ?? "")
         }
 
+        private var managedAccountsSection: some View {
+            let accounts = coordinator.managedAccounts(for: pluginID)
+            let defaultSlot = coordinator.managedAccountDefaultID(for: pluginID)
+            return Section {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Default")
+                            if defaultSlot == AccountRegistry.defaultSlotID {
+                                Text("Default")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(.tint.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        Text(defaultConfigRoot)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if defaultSlot != AccountRegistry.defaultSlotID {
+                        Button("Set Default") {
+                            Task {
+                                do {
+                                    try await coordinator.setDefaultManagedAccount(pluginID: pluginID, identifier: AccountRegistry.defaultSlotID)
+                                    defaultProviderID = builtInProvider?.id
+                                } catch {
+                                    writeError = error.localizedDescription
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+
+                ForEach(accounts) { account in
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(account.alias)
+                                if defaultSlot == account.id {
+                                    Text("Default")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(.tint.opacity(0.14), in: Capsule())
+                                }
+                            }
+                            Text([account.accountHint, account.providerID, account.path].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer()
+                        if defaultSlot != account.id {
+                            Button("Set Default") {
+                                Task {
+                                    do {
+                                        try await coordinator.setDefaultManagedAccount(pluginID: pluginID, identifier: account.id)
+                                        defaultProviderID = account.providerID
+                                    } catch {
+                                        writeError = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        Button("Rename") {
+                            renameAccountDraft = account.alias
+                            accountToRename = account
+                        }
+                        .buttonStyle(.borderless)
+                        Button(role: .destructive) {
+                            accountToRemove = account
+                            showRemoveAccountConfirmation = true
+                        } label: {
+                            Symbols.minusCircleFill.image
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove \(account.alias)")
+                    }
+                }
+
+                Button {
+                    showAddManagedAccountSheet = true
+                } label: {
+                    Label("Add Subscription Account…", symbol: .plusCircleFill)
+                }
+                .accessibilityIdentifier("agentAddSubscriptionAccount-\(pluginID)")
+            } header: {
+                Text("Subscription Accounts")
+            } footer: {
+                Text("Each official subscription account uses its own isolated directory (~/.ctrlx/a/…) and native CLI login without proxying or storing official subscription tokens.")
+                    .font(.caption)
+            }
+        }
+
         private var providerSettingsSection: some View {
-            Section {
+            let managedOptions = coordinator.managedAccounts(for: pluginID).map { acct in
+                AgentProviderOption(
+                    id: acct.providerID,
+                    name: "\(pluginID == ClaudeCodePluginCore.pluginID ? "Anthropic" : "OpenAI") · \(acct.alias)",
+                    kind: .officialSubscription
+                )
+            }
+            return Section {
                 Picker("Launch Default Provider", selection: $defaultProviderID) {
                     Text("Current CLI configuration").tag(String?.none)
                     if let builtInProvider {
                         Text(builtInProvider.name).tag(Optional(builtInProvider.id))
+                    }
+                    ForEach(managedOptions) { option in
+                        Text(option.name).tag(Optional(option.id))
                     }
                     ForEach(providers) { provider in
                         Text(provider.name.isEmpty ? "Unnamed Provider" : provider.name)
                             .tag(Optional(provider.providerID))
                     }
                 }
-                .onChange(of: defaultProviderID) { persist() }
+                .onChange(of: defaultProviderID) { _, newValue in
+                    guard isLoaded else { return }
+                    if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID {
+                        guard coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID != newValue else { return }
+                        let targetID = pluginID
+                        Task {
+                            do {
+                                try await coordinator.setDefaultProviderSelection(pluginID: targetID, providerID: newValue)
+                                writeError = nil
+                            } catch {
+                                writeError = error.localizedDescription
+                                defaultProviderID = coordinator.enrichedProviderPresentation(id: targetID).defaultProviderID
+                            }
+                        }
+                    } else {
+                        persist()
+                    }
+                }
                 .accessibilityIdentifier("agentDefaultProvider-\(pluginID)")
 
                 LabeledContent("Current CLI configuration") {
@@ -712,9 +933,35 @@
                 }
 
                 ForEach(providers) { provider in
+                    let isVault = isVaultBacked(provider)
+                    let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(provider.baseURL)
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(provider.name.isEmpty ? "Unnamed Provider" : provider.name)
+                            HStack(spacing: 6) {
+                                Text(provider.name.isEmpty ? "Unnamed Provider" : provider.name)
+                                if isVault {
+                                    Label("Vault · Touch ID", symbol: .lockFill)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(.green.opacity(0.12), in: Capsule())
+                                } else if isLoopback {
+                                    Text("Local HTTP")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(.secondary.opacity(0.14), in: Capsule())
+                                } else {
+                                    Label("Legacy env (Agent visible)", symbol: .exclamationmarkTriangle)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(.orange.opacity(0.12), in: Capsule())
+                                }
+                            }
                             Text(provider.baseURL)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -728,6 +975,13 @@
                             }
                         }
                         Spacer()
+                        if !isVault && !isLoopback && vaultStatus.isAvailable && (pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID) {
+                            Button(migratingProviderID == provider.providerID ? "Migrating…" : "Migrate to Vault") {
+                                migrateProvider(provider)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(migratingProviderID != nil)
+                        }
                         modelShortcutsButton(providerID: provider.providerID, name: provider.name)
                         Button("Edit") {
                             providerEditor = AgentProviderEditorPresentation(
@@ -760,10 +1014,49 @@
                 Text("Providers")
             } footer: {
                 Text("The launch default applies when no Provider is selected. New Agent and Fork can choose a Provider for that launch.")
-                Text("Provider settings stay on this Host. API keys are stored in Keychain and never included in settings, synchronized state, or recovery snapshots.")
-                    .font(.caption)
+                if case let .unavailable(reason) = vaultStatus, pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID {
+                    Text("CtrlXVault (Touch ID isolation) unavailable on this build: \(reason.message)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("HTTPS API keys are protected by CtrlXVault (Data Protection Keychain + Touch ID) and injected via a loopback placeholder proxy so Agents never see the real key.")
+                        .font(.caption)
+                }
             }
             .settingsAnchor(.agentProviders)
+        }
+
+        private func isVaultBacked(_ provider: AgentProviderDraft) -> Bool {
+            provider.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                || coordinator.vaultProviderMetadata(pluginID: pluginID, providerID: provider.providerID) != nil
+        }
+
+        private func migrateProvider(_ provider: AgentProviderDraft) {
+            guard migratingProviderID == nil else { return }
+            migratingProviderID = provider.providerID
+            writeError = nil
+            let authHeader: VaultAuthHeader = if pluginID == ClaudeCodePluginCore.pluginID {
+                provider.authKind == .authToken ? .anthropicAuthToken : .xAPIKey
+            } else {
+                .authorizationBearer
+            }
+            Task {
+                defer { migratingProviderID = nil }
+                do {
+                    try await coordinator.migrateLegacyProviderToVault(
+                        pluginID: pluginID,
+                        providerID: provider.providerID,
+                        baseURL: provider.baseURL,
+                        authHeader: authHeader,
+                        deleteLegacy: false
+                    )
+                    if let idx = providers.firstIndex(where: { $0.providerID == provider.providerID }) {
+                        providers[idx].storageMode = VaultProviderStorageMode.vaultDataProtection.rawValue
+                    }
+                } catch {
+                    writeError = error.localizedDescription
+                }
+            }
         }
 
         private var builtInProvider: AgentProviderOption? {
@@ -802,27 +1095,112 @@
                 .joined(separator: " · ")
         }
 
-        private func saveProvider(_ draft: AgentProviderDraft) {
+        private func saveProvider(_ draft: AgentProviderDraft) async -> String? {
+            let previous = providers
             if let index = providers.firstIndex(where: { $0.providerID == draft.providerID }) {
                 providers[index] = draft
             } else {
                 providers.append(draft)
             }
-            persist()
+            let error = await coordinator.setPluginSettings(
+                id: pluginID,
+                encodeSettings(providerMutation: .upsert(draft))
+            )
+            if let error {
+                providers = previous
+                writeError = error
+                return error
+            }
+            writeError = nil
+            return nil
+        }
+
+        private func rollbackProvider(original: AgentProviderDraft?, providerID: String) async {
+            let mutation: PluginAgentSettingsPersistence.ProviderMutation
+            if let original {
+                if let index = providers.firstIndex(where: { $0.providerID == providerID }) {
+                    providers[index] = original
+                } else {
+                    providers.append(original)
+                }
+                mutation = .upsert(original)
+            } else {
+                providers.removeAll { $0.providerID == providerID }
+                mutation = .remove(providerID)
+            }
+            _ = await coordinator.setPluginSettings(
+                id: pluginID,
+                encodeSettings(providerMutation: mutation)
+            )
         }
 
         private func deleteProvider(_ provider: AgentProviderDraft) {
-            providers.removeAll { $0.providerID == provider.providerID }
-            modelShortcutDefaults.removeValue(forKey: provider.providerID)
-            if defaultProviderID == provider.providerID {
-                defaultProviderID = nil
-            }
-            let account = AgentProviderKeychainAccount.account(pluginID: pluginID, providerID: provider.providerID)
+            let wasVault = isVaultBacked(provider)
+            let targetPluginID = pluginID
+            let targetProviderID = provider.providerID
+            let targetName = provider.name
+            let previousProviders = providers
+            let previousShortcuts = modelShortcutDefaults
+            let previousDefault = defaultProviderID
+            let committedData = coordinator.pluginSettingsData(id: targetPluginID)
+            let committedDefault = PluginAgentSettingsPersistence.committedDefaultProviderID(
+                pluginID: targetPluginID,
+                settingsData: committedData
+            )
+            let committedRollbackTarget = PluginAgentSettingsPersistence.committedProviderDraft(
+                pluginID: targetPluginID,
+                providerID: targetProviderID,
+                settingsData: committedData
+            ) ?? provider
+            @Dependency(VaultHelperClient.self) var vaultHelper
+            writeError = nil
             Task {
-                do { try await secrets.deleteSecret(account) }
-                catch { writeError = "The Provider credential could not be removed from Keychain: \(error.localizedDescription)" }
+                let error = await AgentProviderDeleteWorkflow.commit(
+                    pluginID: targetPluginID,
+                    providerID: targetProviderID,
+                    providerName: targetName,
+                    wasVaultManaged: wasVault,
+                    secrets: secrets,
+                    vaultHelper: vaultHelper,
+                    persistRemoval: {
+                        providers.removeAll { $0.providerID == targetProviderID }
+                        modelShortcutDefaults.removeValue(forKey: targetProviderID)
+                        let clearDefault = (committedDefault == targetProviderID) || (defaultProviderID == targetProviderID)
+                        if defaultProviderID == targetProviderID {
+                            defaultProviderID = nil
+                        }
+                        let encoded = encodeSettings(
+                            explicitDefaultOverride: clearDefault ? .some(nil) : nil,
+                            providerMutation: .remove(targetProviderID)
+                        )
+                        if let persistError = await coordinator.setPluginSettings(id: targetPluginID, encoded) {
+                            providers = previousProviders
+                            modelShortcutDefaults = previousShortcuts
+                            defaultProviderID = previousDefault
+                            return persistError
+                        }
+                        return nil
+                    },
+                    rollbackRemoval: {
+                        providers = previousProviders
+                        modelShortcutDefaults = previousShortcuts
+                        defaultProviderID = previousDefault
+                        let restoredDefault: String?? = (committedDefault == targetProviderID) ? .some(committedDefault) : nil
+                        _ = await coordinator.setPluginSettings(
+                            id: targetPluginID,
+                            encodeSettings(
+                                explicitDefaultOverride: restoredDefault,
+                                providerMutation: .upsert(committedRollbackTarget)
+                            )
+                        )
+                    }
+                )
+                guard pluginID == targetPluginID else { return }
+                writeError = error
+                if error == nil {
+                    await coordinator.bumpPluginSettingsAndRepublish()
+                }
             }
-            persist()
         }
 
         private func saveNativeKey(remove: Bool) async {
@@ -957,9 +1335,10 @@
                 exportTelemetry = true
                 detectFalseStops = s.detectFalseStops
                 providers = s.providers.map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
-                defaultProviderID = s.resolvedDefaultProviderID
+                defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
                 modelShortcutDefaults = s.modelShortcutDefaults
                 detectFalseStopsAvailability = stopFinalityClassifier.availability()
+                vaultStatus = await coordinator.vaultCapabilityStatus()
             case "codex",
                  "traex":
                 let s = (pluginID == "traex" ? CodexDistribution.traex : .codex).settings(from: data)
@@ -971,7 +1350,12 @@
                 exportTelemetry = s.exportTelemetry
                 detectFalseStops = true
                 providers = s.providers.map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
-                defaultProviderID = s.resolvedDefaultProviderID
+                if pluginID == CodexPluginCore.pluginID {
+                    defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
+                    vaultStatus = await coordinator.vaultCapabilityStatus()
+                } else {
+                    defaultProviderID = s.resolvedDefaultProviderID(managedAccounts: [])
+                }
                 modelShortcutDefaults = s.modelShortcutDefaults
             default:
                 // Any non-bundled sidecar: generic settings that persist + reach
@@ -1026,12 +1410,27 @@
             }
         }
 
-        private func encodeSettings(commandPath: String? = nil) -> Data {
+        private func encodeSettings(
+            commandPath: String? = nil,
+            explicitDefaultOverride: String?? = nil,
+            providerMutation: PluginAgentSettingsPersistence.ProviderMutation? = nil
+        ) -> Data {
             let savedCommand = commandPath ?? self.commandPath
+            let committedData = coordinator.pluginSettingsData(id: pluginID)
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             switch pluginID {
             case "claude-code":
+                let persistedDefault = PluginAgentSettingsPersistence.resolvedPersistedDefaultProviderID(
+                    pluginID: pluginID,
+                    committedSettingsData: committedData,
+                    formDefaultProviderID: defaultProviderID,
+                    explicitDefaultOverride: explicitDefaultOverride
+                )
+                let persistedProviders = PluginAgentSettingsPersistence.resolvedClaudeProviders(
+                    committedSettingsData: committedData,
+                    mutation: providerMutation
+                )
                 let s = ClaudeCodeSettings(
                     commandPath: savedCommand,
                     autoRun: autoRun,
@@ -1039,13 +1438,24 @@
                     additionalConfigFolders: additionalConfigFolders,
                     closePaneOnSessionEnd: closePaneOnSessionEnd,
                     detectFalseStops: detectFalseStops,
-                    providers: providers.map { $0.claudeProfile() },
-                    defaultProviderID: defaultProviderID,
+                    providers: persistedProviders,
+                    defaultProviderID: persistedDefault,
                     modelShortcutDefaults: modelShortcutDefaults
                 )
                 return (try? encoder.encode(s)) ?? Data()
             case "codex",
                  "traex":
+                let persistedDefault = PluginAgentSettingsPersistence.resolvedPersistedDefaultProviderID(
+                    pluginID: pluginID,
+                    committedSettingsData: committedData,
+                    formDefaultProviderID: defaultProviderID,
+                    explicitDefaultOverride: explicitDefaultOverride
+                )
+                let persistedProviders = PluginAgentSettingsPersistence.resolvedCodexProviders(
+                    pluginID: pluginID,
+                    committedSettingsData: committedData,
+                    mutation: providerMutation
+                )
                 let s = CodexSettings(
                     commandPath: savedCommand,
                     autoRun: autoRun,
@@ -1053,8 +1463,8 @@
                     closePaneOnSessionEnd: closePaneOnSessionEnd,
                     additionalConfigFolders: additionalConfigFolders,
                     exportTelemetry: exportTelemetry,
-                    providers: providers.map { $0.codexProfile() },
-                    defaultProviderID: defaultProviderID,
+                    providers: persistedProviders,
+                    defaultProviderID: persistedDefault,
                     modelShortcutDefaults: modelShortcutDefaults
                 )
                 return (try? encoder.encode(s)) ?? Data()
@@ -1150,6 +1560,7 @@
         var reasoningEffort: CodexReasoningEffort?
         var claudeReasoningEffort: ClaudeReasoningEffort?
         var contextWindowTokens: Int?
+        var storageMode: String?
 
         var id: String {
             providerID
@@ -1163,6 +1574,7 @@
             self.reasoningEffort = nil
             self.claudeReasoningEffort = nil
             self.contextWindowTokens = nil
+            self.storageMode = nil
             if pluginID != ClaudeCodePluginCore.pluginID {
                 self.environmentKey = "OPENAI_API_KEY"
                 self.authKind = .apiKey
@@ -1183,6 +1595,7 @@
             self.reasoningEffort = profile.reasoningEffort
             self.claudeReasoningEffort = nil
             self.contextWindowTokens = nil
+            self.storageMode = profile.storageMode
         }
 
         init(profile: ClaudeProviderProfile, pluginID _: String) {
@@ -1196,6 +1609,7 @@
             self.reasoningEffort = nil
             self.claudeReasoningEffort = profile.reasoningEffort
             self.contextWindowTokens = profile.contextWindowTokens
+            self.storageMode = profile.storageMode
         }
 
         func codexProfile() -> CodexProviderProfile {
@@ -1206,7 +1620,8 @@
                 model: model,
                 models: models,
                 environmentKey: environmentKey,
-                reasoningEffort: reasoningEffort
+                reasoningEffort: reasoningEffort,
+                storageMode: storageMode
             )
         }
 
@@ -1220,7 +1635,8 @@
                 authKind: authKind,
                 environmentKey: authKind.environmentKey,
                 reasoningEffort: claudeReasoningEffort,
-                contextWindowTokens: contextWindowTokens
+                contextWindowTokens: contextWindowTokens,
+                storageMode: storageMode
             )
         }
     }
@@ -1249,26 +1665,337 @@
         }
     }
 
+    /// Shared persistence helper ensuring ordinary form edits (such as toggling
+    /// `closePaneOnSessionEnd` while Settings stays open) never overwrite a
+    /// `default_provider_id` (`R05c`) or migrated Provider `storage_mode` (`R59`)
+    /// committed externally by CLI.
+    enum PluginAgentSettingsPersistence {
+        enum ProviderMutation: Equatable {
+            case upsert(AgentProviderDraft)
+            case remove(String)
+        }
+
+        static func committedDefaultProviderID(pluginID: String, settingsData: Data) -> String? {
+            switch pluginID {
+            case ClaudeCodePluginCore.pluginID:
+                ClaudeCodeSettings.decode(from: settingsData).defaultProviderID
+            case CodexPluginCore.pluginID:
+                CodexSettings.decode(from: settingsData).defaultProviderID
+            case "traex":
+                CodexDistribution.traex.settings(from: settingsData).defaultProviderID
+            default:
+                nil
+            }
+        }
+
+        static func committedProviderDraft(
+            pluginID: String,
+            providerID: String,
+            settingsData: Data
+        ) -> AgentProviderDraft? {
+            switch pluginID {
+            case ClaudeCodePluginCore.pluginID:
+                ClaudeCodeSettings.decode(from: settingsData).providers
+                    .first(where: { $0.id == providerID })
+                    .map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
+            case CodexPluginCore.pluginID:
+                CodexSettings.decode(from: settingsData).providers
+                    .first(where: { $0.id == providerID })
+                    .map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
+            case "traex":
+                CodexDistribution.traex.settings(from: settingsData).providers
+                    .first(where: { $0.id == providerID })
+                    .map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
+            default:
+                nil
+            }
+        }
+
+        /// Ordinary form edits (`mutation == nil`) preserve the latest
+        /// committed disk `providers` verbatim (`R59`); explicit provider edits
+        /// merge ONLY the target `providerID` against committed disk state.
+        static func resolvedCodexProviders(
+            pluginID: String,
+            committedSettingsData: Data,
+            mutation: ProviderMutation? = nil
+        ) -> [CodexProviderProfile] {
+            var list = (pluginID == "traex" ? CodexDistribution.traex : .codex)
+                .settings(from: committedSettingsData)
+                .providers
+            switch mutation {
+            case nil:
+                return list
+            case let .upsert(draft):
+                let profile = draft.codexProfile()
+                if let idx = list.firstIndex(where: { $0.id == profile.id }) {
+                    list[idx] = profile
+                } else {
+                    list.append(profile)
+                }
+                return list
+            case let .remove(providerID):
+                list.removeAll { $0.id == providerID }
+                return list
+            }
+        }
+
+        static func resolvedClaudeProviders(
+            committedSettingsData: Data,
+            mutation: ProviderMutation? = nil
+        ) -> [ClaudeProviderProfile] {
+            var list = ClaudeCodeSettings.decode(from: committedSettingsData).providers
+            switch mutation {
+            case nil:
+                return list
+            case let .upsert(draft):
+                let profile = draft.claudeProfile()
+                if let idx = list.firstIndex(where: { $0.id == profile.id }) {
+                    list[idx] = profile
+                } else {
+                    list.append(profile)
+                }
+                return list
+            case let .remove(providerID):
+                list.removeAll { $0.id == providerID }
+                return list
+            }
+        }
+
+        static func resolvedPersistedDefaultProviderID(
+            pluginID: String,
+            committedSettingsData: Data,
+            formDefaultProviderID: String?,
+            explicitDefaultOverride: String?? = nil
+        ) -> String? {
+            let candidate: String?
+            if let explicitDefaultOverride {
+                candidate = explicitDefaultOverride
+            } else if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID {
+                // Default provider changes for Codex/Claude flow exclusively
+                // through `setDefaultProviderSelection` or explicit provider
+                // deletion — ordinary form edits preserve the latest committed value.
+                candidate = committedDefaultProviderID(pluginID: pluginID, settingsData: committedSettingsData)
+            } else {
+                candidate = formDefaultProviderID
+            }
+            if (pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID),
+               ManagedSubscriptionProviderID.isOfficialSubscription(candidate, pluginID: pluginID) {
+                return nil
+            }
+            return candidate
+        }
+    }
+
+    /// Safe Provider deletion workflow (`R51`): confirms Host settings removal
+    /// FIRST before touching CtrlXVault or legacy Keychain, rolling back
+    /// settings if Vault unbinding is cancelled or fails.
+    @MainActor
+    enum AgentProviderDeleteWorkflow {
+        static func commit(
+            pluginID: String,
+            providerID: String,
+            providerName: String,
+            wasVaultManaged: Bool,
+            secrets: SecretsService,
+            vaultHelper: VaultHelperClient,
+            persistRemoval: @MainActor () async -> String?,
+            rollbackRemoval: @MainActor () async -> Void
+        ) async -> String? {
+            if let settingsError = await persistRemoval() {
+                return settingsError
+            }
+            if wasVaultManaged {
+                do {
+                    try await vaultHelper.removeSecret(pluginID, providerID)
+                } catch {
+                    await rollbackRemoval()
+                    return "Could not delete '\(providerName)' from CtrlXVault: \(error.localizedDescription)"
+                }
+            }
+            let account = AgentProviderKeychainAccount.account(pluginID: pluginID, providerID: providerID)
+            do {
+                try await secrets.deleteSecret(account)
+            } catch {
+                return "The Provider credential could not be removed from Keychain: \(error.localizedDescription)"
+            }
+            return nil
+        }
+    }
+
+    /// Coordinates saving a provider draft with Host validation and Keychain/Vault
+    /// mutations so NO failure path (local Keychain write failure, Host settings
+    /// rejection, Vault write/unbind error, or Touch ID cancellation) can ever
+    /// delete or corrupt an existing CtrlXVault credential.
+    @MainActor
+    enum AgentProviderSaveWorkflow {
+        /// Distinguishes an unchanged pre-filled legacy Keychain secret from a
+        /// newly typed key (`R52`). Relying on whether THIS editor session
+        /// pre-filled `originalLoadedLegacyKey` (rather than the dynamic
+        /// post-open Vault state) ensures that an external `vault set` or
+        /// `vault migrate` while the sheet is open never causes untouched
+        /// legacy input to overwrite the newer Vault secret on rename.
+        static func effectiveSubmittedKey(
+            isNew: Bool,
+            isExistingVaultManaged _: Bool,
+            currentInput: String,
+            originalLoadedLegacyKey: String?
+        ) -> String {
+            let trimmed = currentInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !isNew,
+               let originalLoadedLegacyKey,
+               trimmed == originalLoadedLegacyKey {
+                return ""
+            }
+            return trimmed
+        }
+
+        static func commit(
+            pluginID: String,
+            original: AgentProviderDraft?,
+            draft: AgentProviderDraft,
+            trimmedKey: String,
+            usesWriteOnlyVault: Bool,
+            isExistingVaultManaged: Bool,
+            isLoopback: Bool,
+            isClaude: Bool,
+            secrets: SecretsService,
+            vaultHelper: VaultHelperClient,
+            persistSettings: @MainActor (AgentProviderDraft) async -> String?,
+            rollbackSettings: @MainActor (AgentProviderDraft?, String) async -> Void
+        ) async -> String? {
+            var prepared = draft
+            let providerID = prepared.providerID
+            let normalizedHTTPS: String?
+
+            // Only store or stay in Vault mode when the provider is ALREADY
+            // Vault-managed OR the caller explicitly entered a new API key.
+            // Leaving the key blank on an existing legacy provider preserves
+            // its legacy Keychain storage mode instead of writing a broken
+            // `vault_data_protection` config with no Vault Keychain item.
+            let effectiveUsesVault = usesWriteOnlyVault && (isExistingVaultManaged || !trimmedKey.isEmpty)
+
+            // Snapshot any pre-existing legacy/local secret before mutating
+            // `SecretsService` so rejected settings or cancelled Vault unbind
+            // restores the exact previous value/absence.
+            var modifiedLocalAccount: String?
+            var previousLocalSecret: String?
+            let rollbackLocalSecret: () async -> Void = {
+                guard let account = modifiedLocalAccount else { return }
+                if let previousLocalSecret {
+                    try? await secrets.storeSecret(previousLocalSecret, account)
+                } else {
+                    try? await secrets.deleteSecret(account)
+                }
+            }
+
+            if effectiveUsesVault {
+                do {
+                    let normalized = try VaultLaunchSpec.normalizedBaseURLString(prepared.baseURL)
+                    normalizedHTTPS = normalized
+                    if trimmedKey.isEmpty, let original {
+                        let originalNormalized = (try? VaultLaunchSpec.normalizedBaseURLString(original.baseURL)) ?? original.baseURL
+                        if originalNormalized != normalized {
+                            return "Changing Base URL on a Vault-protected provider requires re-entering the API key to re-bind the origin via Touch ID."
+                        }
+                        if isClaude && original.authKind != prepared.authKind {
+                            return "Changing credential type on a Vault-protected provider requires re-entering the API key to update the Touch ID Vault binding."
+                        }
+                    }
+                    prepared.baseURL = normalized
+                    prepared.storageMode = VaultProviderStorageMode.vaultDataProtection.rawValue
+                } catch {
+                    return error.localizedDescription
+                }
+            } else {
+                normalizedHTTPS = nil
+                prepared.storageMode = isLoopback
+                    ? VaultProviderStorageMode.directLoopback.rawValue
+                    : VaultProviderStorageMode.legacyLoginKeychain.rawValue
+                // Store optional local/legacy secret FIRST before modifying
+                // settings or unbinding an existing Vault credential, keeping
+                // a snapshot to restore on any downstream failure.
+                if !trimmedKey.isEmpty {
+                    let account = AgentProviderKeychainAccount.account(pluginID: pluginID, providerID: providerID)
+                    do {
+                        previousLocalSecret = try await secrets.loadSecret(account)
+                    } catch {
+                        return "The existing API key could not be read before saving: \(error.localizedDescription)"
+                    }
+                    do {
+                        try await secrets.storeSecret(trimmedKey, account)
+                        modifiedLocalAccount = account
+                    } catch {
+                        return "The API key could not be stored in Keychain: \(error.localizedDescription)"
+                    }
+                }
+            }
+
+            // Persist and validate settings on Host BEFORE mutating or removing
+            // any Vault credential so rejected settings never touch Vault.
+            if let settingsError = await persistSettings(prepared) {
+                await rollbackLocalSecret()
+                return settingsError
+            }
+
+            if effectiveUsesVault, !trimmedKey.isEmpty, let normalizedHTTPS {
+                let authHeader: VaultAuthHeader = if isClaude {
+                    prepared.authKind == .authToken ? .anthropicAuthToken : .xAPIKey
+                } else {
+                    .authorizationBearer
+                }
+                do {
+                    _ = try await vaultHelper.setSecret(pluginID, providerID, normalizedHTTPS, authHeader, trimmedKey)
+                } catch {
+                    await rollbackSettings(original, providerID)
+                    return error.localizedDescription
+                }
+            } else if !effectiveUsesVault && isExistingVaultManaged && isLoopback {
+                do {
+                    try await vaultHelper.removeSecret(pluginID, providerID)
+                } catch {
+                    await rollbackSettings(original, providerID)
+                    await rollbackLocalSecret()
+                    return "Could not unbind existing CtrlXVault credential before switching to local loopback: \(error.localizedDescription)"
+                }
+            }
+
+            return nil
+        }
+    }
+
     struct AgentProviderEditorSheet: View {
         let presentation: AgentProviderEditorPresentation
-        let onSave: (AgentProviderDraft) -> Void
+        let onSave: @MainActor (AgentProviderDraft) async -> String?
+        let onRollback: @MainActor (AgentProviderDraft?, String) async -> Void
+        let onCommitted: @MainActor () async -> Void
 
         @Environment(\.dismiss) private var dismiss
         @Dependency(SecretsService.self) private var secrets
+        @Dependency(VaultHelperClient.self) private var vaultHelper
+        @Dependency(VaultMetadataClient.self) private var vaultMetadata
 
         @State private var draft: AgentProviderDraft
         @State private var contextWindowTokensText: String
         @State private var additionalModelsText: String
         @State private var apiKey = ""
+        @State private var originalLoadedLegacyKey: String?
         @State private var isAPIKeyVisible = false
         @State private var hasStoredKey = false
         @State private var isLoadingKey = false
         @State private var isSaving = false
+        @State private var vaultStatus: VaultCapabilityStatus = .unavailable(reason: .helperNotFound)
         @State private var errorMessage: String?
 
-        init(presentation: AgentProviderEditorPresentation, onSave: @escaping (AgentProviderDraft) -> Void) {
+        init(
+            presentation: AgentProviderEditorPresentation,
+            onSave: @escaping @MainActor (AgentProviderDraft) async -> String?,
+            onRollback: @escaping @MainActor (AgentProviderDraft?, String) async -> Void = { _, _ in },
+            onCommitted: @escaping @MainActor () async -> Void = { }
+        ) {
             self.presentation = presentation
             self.onSave = onSave
+            self.onRollback = onRollback
+            self.onCommitted = onCommitted
             let original = presentation.original ?? AgentProviderDraft(pluginID: presentation.pluginID)
             _draft = State(initialValue: original)
             _additionalModelsText = State(initialValue: original.modelIDs.filter { $0 != original.model }.joined(separator: "\n"))
@@ -1283,8 +2010,76 @@
             presentation.pluginID == ClaudeCodePluginCore.pluginID
         }
 
+        private var supportsVault: Bool {
+            presentation.pluginID == CodexPluginCore.pluginID || presentation.pluginID == ClaudeCodePluginCore.pluginID
+        }
+
+        private var isLoopbackURL: Bool {
+            VaultLaunchSpec.isLoopbackBaseURL(draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        private var isExistingVaultManaged: Bool {
+            guard supportsVault, let original = presentation.original else { return false }
+            return original.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                || vaultMetadata.metadata(presentation.pluginID, original.providerID) != nil
+        }
+
+        /// True when the field must operate strictly write-only (already in
+        /// CtrlXVault, or a brand-new HTTPS Provider when Vault is available).
+        /// Existing legacy Providers stay honest about legacy storage until the
+        /// user actually enters a replacement key or runs explicit Migrate (`R52`).
+        private var isStrictWriteOnlyField: Bool {
+            supportsVault && !isLoopbackURL && (isExistingVaultManaged || (isNew && vaultStatus.isAvailable))
+        }
+
+        private var effectiveSubmittedKey: String {
+            AgentProviderSaveWorkflow.effectiveSubmittedKey(
+                isNew: isNew,
+                isExistingVaultManaged: isExistingVaultManaged,
+                currentInput: apiKey,
+                originalLoadedLegacyKey: originalLoadedLegacyKey
+            )
+        }
+
+        private var presets: [VaultProviderPreset] {
+            VaultProviderPreset.presets(for: presentation.pluginID)
+        }
+
+        private func applyPreset(_ preset: VaultProviderPreset) {
+            draft.name = preset.defaultName
+            draft.baseURL = preset.baseURL
+            draft.model = preset.defaultModel
+            additionalModelsText = preset.additionalModels.joined(separator: "\n")
+            if isClaude {
+                draft.authKind = preset.authHeader == .anthropicAuthToken ? .authToken : .apiKey
+                draft.environmentKey = draft.authKind.environmentKey
+            } else {
+                draft.environmentKey = preset.environmentKey
+            }
+            draft.storageMode = preset.isLoopbackDirect ? VaultProviderStorageMode.directLoopback.rawValue : nil
+        }
+
         var body: some View {
             Form {
+                if isNew && !presets.isEmpty {
+                    Section("Quick Preset") {
+                        HStack(spacing: 8) {
+                            Menu("Choose a Preset…") {
+                                ForEach(presets) { preset in
+                                    Button("\(preset.displayName) (\(preset.baseURL))") {
+                                        applyPreset(preset)
+                                    }
+                                }
+                            }
+                            .accessibilityIdentifier("agentProviderPresetMenu")
+                            Spacer()
+                            Text("Pre-fills URL, models & auth header")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 Section("Provider") {
                     TextField("Name", text: $draft.name)
                         .accessibilityIdentifier("agentProviderName")
@@ -1355,7 +2150,7 @@
                     }
                     HStack {
                         Group {
-                            if isAPIKeyVisible {
+                            if !isStrictWriteOnlyField && isAPIKeyVisible {
                                 TextField(apiKeyPrompt, text: $apiKey)
                             } else {
                                 SecureField(apiKeyPrompt, text: $apiKey)
@@ -1366,27 +2161,58 @@
                         .privacySensitive()
                         .accessibilityIdentifier("agentProviderAPIKey")
 
-                        Button {
-                            isAPIKeyVisible.toggle()
-                        } label: {
-                            Label(
-                                isAPIKeyVisible ? "Hide API Key" : "Show API Key",
-                                symbol: isAPIKeyVisible ? .eyeSlash : .eye
-                            )
-                            .labelStyle(.iconOnly)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                        if !isStrictWriteOnlyField {
+                            Button {
+                                isAPIKeyVisible.toggle()
+                            } label: {
+                                Label(
+                                    isAPIKeyVisible ? "Hide API Key" : "Show API Key",
+                                    symbol: isAPIKeyVisible ? .eyeSlash : .eye
+                                )
+                                .labelStyle(.iconOnly)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .help(isAPIKeyVisible ? "Hide API Key" : "Show API Key")
+                            .accessibilityIdentifier("agentProviderAPIKeyVisibility")
                         }
-                        .buttonStyle(.borderless)
-                        .help(isAPIKeyVisible ? "Hide API Key" : "Show API Key")
-                        .accessibilityIdentifier("agentProviderAPIKeyVisibility")
                     }
-                    if hasStoredKey {
-                        Text("A key is stored in Keychain. Enter a new value only to replace it.")
+                    if isExistingVaultManaged && !isLoopbackURL {
+                        Label(
+                            "Protected by CtrlXVault (Touch ID, write-only). Enter a new key only to replace it.",
+                            symbol: .lockFill
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    } else if isNew && supportsVault && !isLoopbackURL && vaultStatus.isAvailable {
+                        Label(
+                            "Will be saved directly to CtrlXVault (Data Protection Keychain + Touch ID). Agents never see this key.",
+                            symbol: .lockFill
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    } else if !isNew && !isExistingVaultManaged && supportsVault && !isLoopbackURL && vaultStatus.isAvailable {
+                        Label(
+                            effectiveSubmittedKey.isEmpty
+                                ? "Stored in legacy login Keychain. Enter a new key or use Migrate to upgrade to CtrlXVault (Touch ID)."
+                                : "New key will be saved to CtrlXVault (Data Protection Keychain + Touch ID).",
+                            symbol: effectiveSubmittedKey.isEmpty ? .exclamationmarkTriangle : .lockFill
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    } else if isLoopbackURL {
+                        Text("Local loopback endpoint (http://127.0.0.1 / localhost). Connects directly without CtrlXVault; API key is optional.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        if hasStoredKey {
+                            Text("A key is stored in legacy login Keychain. Enter a new value only to replace it.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text("Stored in Keychain on this Host; never written to settings or sent to Viewers.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Stored in Keychain on this Host; never written to settings or sent to Viewers.")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
 
                 if let errorMessage {
@@ -1408,9 +2234,17 @@
                 }
             }
             .formStyle(.grouped)
-            .frame(width: 520, height: 560)
+            .frame(width: 520, height: 600)
             .task {
+                if supportsVault {
+                    vaultStatus = await vaultHelper.status()
+                }
                 guard let original = presentation.original else { return }
+                // Vault-managed keys are strictly write-only: never call loadSecret to echo plaintext.
+                if isExistingVaultManaged {
+                    hasStoredKey = true
+                    return
+                }
                 isLoadingKey = true
                 defer { isLoadingKey = false }
                 let account = AgentProviderKeychainAccount.account(
@@ -1418,8 +2252,10 @@
                     providerID: original.providerID
                 )
                 do {
-                    apiKey = try await secrets.loadSecret(account) ?? ""
-                    hasStoredKey = !apiKey.isEmpty
+                    let loaded = try await secrets.loadSecret(account) ?? ""
+                    apiKey = loaded
+                    originalLoadedLegacyKey = loaded.trimmingCharacters(in: .whitespacesAndNewlines)
+                    hasStoredKey = !loaded.isEmpty
                 } catch {
                     errorMessage = "The stored API key could not be read from Keychain."
                 }
@@ -1427,13 +2263,15 @@
         }
 
         private var apiKeyPrompt: String {
-            hasStoredKey && !isNew ? "API key (leave blank to keep stored key)" : "API key"
+            if isLoopbackURL {
+                return "API key (optional for local loopback)"
+            }
+            return hasStoredKey && !isNew ? "API key (leave blank to keep stored key)" : "API key"
         }
 
         private func save() async {
             guard !isSaving else { return }
             errorMessage = nil
-            let providerID = draft.providerID
             let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
             let baseURL = draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let model = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1459,11 +2297,24 @@
                 errorMessage = error
                 return
             }
-            guard
-                let url = URL(string: baseURL), url.scheme == "http" || url.scheme == "https", url.host != nil
-            else {
-                errorMessage = "Enter an absolute http:// or https:// Base URL."
-                return
+            let loopback = VaultLaunchSpec.isLoopbackBaseURL(baseURL)
+            let submittedKey = effectiveSubmittedKey
+            let canUseVault = supportsVault && !loopback && (isExistingVaultManaged || vaultStatus.isAvailable)
+            let effectiveUsesVault = canUseVault && (isExistingVaultManaged || !submittedKey.isEmpty)
+            if effectiveUsesVault {
+                do {
+                    _ = try VaultLaunchSpec.normalizedBaseURLString(baseURL)
+                } catch {
+                    errorMessage = error.localizedDescription
+                    return
+                }
+            } else {
+                guard
+                    let url = URL(string: baseURL), url.scheme == "http" || url.scheme == "https", url.host != nil
+                else {
+                    errorMessage = "Enter an absolute http:// or https:// Base URL."
+                    return
+                }
             }
             let models = AgentProviderModels.ids(defaultModel: model, models: additionalModelsText.components(separatedBy: .newlines))
             guard AgentProviderModels.isValid(defaultModel: model, models: models) else {
@@ -1477,33 +2328,40 @@
                 errorMessage = "Enter a valid environment variable name."
                 return
             }
-            guard !apiKey.isEmpty || hasStoredKey else {
+            guard !submittedKey.isEmpty || hasStoredKey || loopback else {
                 errorMessage = "Enter the API key for this Provider."
                 return
             }
 
             isSaving = true
             defer { isSaving = false }
-            let account = AgentProviderKeychainAccount.account(
+            var candidate = draft
+            candidate.name = name
+            candidate.baseURL = baseURL
+            candidate.model = model
+            candidate.models = models
+            candidate.environmentKey = environmentKey
+            candidate.contextWindowTokens = contextWindowTokens
+
+            if let saveError = await AgentProviderSaveWorkflow.commit(
                 pluginID: presentation.pluginID,
-                providerID: providerID
-            )
-            do {
-                if !apiKey.isEmpty {
-                    try await secrets.storeSecret(apiKey, account)
-                }
-            } catch {
-                errorMessage = "The API key could not be stored in Keychain: \(error.localizedDescription)"
+                original: presentation.original,
+                draft: candidate,
+                trimmedKey: submittedKey,
+                usesWriteOnlyVault: canUseVault,
+                isExistingVaultManaged: isExistingVaultManaged,
+                isLoopback: loopback,
+                isClaude: isClaude,
+                secrets: secrets,
+                vaultHelper: vaultHelper,
+                persistSettings: onSave,
+                rollbackSettings: onRollback
+            ) {
+                errorMessage = saveError
                 return
             }
 
-            draft.name = name
-            draft.baseURL = baseURL
-            draft.model = model
-            draft.models = models
-            draft.environmentKey = environmentKey
-            draft.contextWindowTokens = contextWindowTokens
-            onSave(draft)
+            await onCommitted()
             dismiss()
         }
     }

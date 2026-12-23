@@ -1,0 +1,899 @@
+#if os(macOS)
+    import ClaudeCodePluginCore
+    import CodexPluginCore
+    import CtrlxCommon
+    import CtrlxEncryption
+    import CtrlxNetworking
+    import CtrlxPluginProtocol
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
+    import Darwin
+    import Dependencies
+    import Dispatch
+    import Foundation
+
+    /// Watches `~/.ctrlx/vault/` AND `~/.ctrlx/a/` for external CLI mutations
+    /// (`accounts.json`, `providers.json`, and newly created `c-api` / account
+    /// directories) via lightweight `DispatchSourceFileSystemObject`s so
+    /// Watchers, hooks, provider lists, and connected Viewers stay in sync
+    /// without restarting CtrlX.
+    final class VaultDirectoryWatcher: @unchecked Sendable {
+        private let directoryURLs: [URL]
+        private let queue = DispatchQueue(label: "com.gravtice.ctrlx.vault.dir-watcher")
+        private let onChange: @Sendable () -> Void
+        private var watched: [(fd: CInt, source: DispatchSourceFileSystemObject)] = []
+        private var pendingWorkItem: DispatchWorkItem?
+        private let debounceInterval: TimeInterval
+
+        init(
+            directoryURL: URL,
+            debounceInterval: TimeInterval = 0.15,
+            onChange: @escaping @Sendable () -> Void
+        ) {
+            self.directoryURLs = [directoryURL]
+            self.debounceInterval = debounceInterval
+            self.onChange = onChange
+        }
+
+        init(
+            directoryURLs: [URL] = [AccountRegistry().vaultDirectory, AccountRegistry().accountsRootDirectory],
+            debounceInterval: TimeInterval = 0.15,
+            onChange: @escaping @Sendable () -> Void
+        ) {
+            self.directoryURLs = directoryURLs
+            self.debounceInterval = debounceInterval
+            self.onChange = onChange
+        }
+
+        func start() {
+            queue.async { [weak self] in
+                guard let self, self.watched.isEmpty else { return }
+                for dirURL in self.directoryURLs {
+                    try? FileManager.default.createDirectory(
+                        at: dirURL,
+                        withIntermediateDirectories: true,
+                        attributes: [.posixPermissions: 0o700]
+                    )
+                    let fd = open(dirURL.path, O_EVTONLY)
+                    guard fd >= 0 else { continue }
+                    let source = DispatchSource.makeFileSystemObjectSource(
+                        fileDescriptor: fd,
+                        eventMask: [.write, .rename, .delete, .attrib, .extend],
+                        queue: self.queue
+                    )
+                    source.setEventHandler { [weak self] in
+                        self?.scheduleNotify()
+                    }
+                    source.setCancelHandler {
+                        close(fd)
+                    }
+                    self.watched.append((fd: fd, source: source))
+                    source.resume()
+                }
+            }
+        }
+
+        private func scheduleNotify() {
+            pendingWorkItem?.cancel()
+            let callback = onChange
+            let item = DispatchWorkItem {
+                callback()
+            }
+            pendingWorkItem = item
+            queue.asyncAfter(deadline: .now() + debounceInterval, execute: item)
+        }
+
+        func stop() {
+            queue.sync {
+                pendingWorkItem?.cancel()
+                pendingWorkItem = nil
+                for entry in watched {
+                    entry.source.cancel()
+                }
+                watched.removeAll()
+            }
+        }
+    }
+
+    /// Serializes and coalesces overlapping forced dashboard refreshes so a
+    /// second trigger (e.g. directory watcher firing while a GUI refresh is in
+    /// flight) never cancels the running query or gets dropped by `isRefreshing`.
+    @MainActor
+    final class DashboardRefreshCoalescer {
+        private var inFlightTask: Task<Void, Never>?
+        private var hasPending = false
+        private var pendingForce = false
+        private var pendingAllPlugins = false
+        private var pendingPluginIDs: Set<String> = []
+
+        func run(
+            force: Bool,
+            pluginIDs: Set<String>?,
+            operation: @escaping @MainActor (_ force: Bool, _ pluginIDs: Set<String>?) async -> Void
+        ) async {
+            if inFlightTask != nil {
+                hasPending = true
+                pendingForce = pendingForce || force
+                if let pluginIDs {
+                    if !pendingAllPlugins {
+                        pendingPluginIDs.formUnion(pluginIDs)
+                    }
+                } else {
+                    pendingAllPlugins = true
+                    pendingPluginIDs.removeAll()
+                }
+                while let active = inFlightTask {
+                    await active.value
+                }
+                return
+            }
+
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                var nextForce = force
+                var nextPluginIDs = pluginIDs
+                while true {
+                    await operation(nextForce, nextPluginIDs)
+                    guard self.hasPending else { break }
+                    nextForce = self.pendingForce
+                    nextPluginIDs = self.pendingAllPlugins ? nil : self.pendingPluginIDs
+                    self.hasPending = false
+                    self.pendingForce = false
+                    self.pendingAllPlugins = false
+                    self.pendingPluginIDs.removeAll()
+                }
+                self.inFlightTask = nil
+            }
+            inFlightTask = task
+            await task.value
+        }
+    }
+
+    /// Non-secret account/provider status badge displayed in `AgentModelStatusBar`
+    /// and surfaced via `agent.inspect` / `APIPaneInfo`. Never contains secrets.
+    struct ActivePaneAccountBadge: Equatable, Sendable {
+        let label: String
+        let detail: String
+        let isVault: Bool
+        let isLegacyAPI: Bool
+        let providerID: String?
+    }
+
+    /// Lightweight per-runtime cache so SwiftUI re-renders of `AgentModelStatusBar`
+    /// never invoke `KERN_PROCARGS2` sysctl on every tick.
+    @MainActor
+    final class PaneAccountIdentityCache {
+        private var entries: [String: (providerID: String?, configRoot: String?)] = [:]
+
+        func lookup(runtimeID: String, processID: String, pluginID: String) -> (providerID: String?, configRoot: String?) {
+            if let cached = entries[runtimeID] {
+                return cached
+            }
+            let parsed = readProcessProviderAndRoot(processID: processID, pluginID: pluginID)
+            if parsed.providerID != nil || parsed.configRoot != nil {
+                entries[runtimeID] = parsed
+                if entries.count > 256 {
+                    entries.removeAll(keepingCapacity: true)
+                    entries[runtimeID] = parsed
+                }
+            }
+            return parsed
+        }
+
+        private func readProcessProviderAndRoot(processID: String, pluginID: String) -> (providerID: String?, configRoot: String?) {
+            guard let pid = Int32(processID) else { return (nil, nil) }
+            var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+            var length = 0
+            guard sysctl(&mib, UInt32(mib.count), nil, &length, nil, 0) == 0, length > 4, length <= 2 * 1_024 * 1_024 else {
+                return (nil, nil)
+            }
+            var bytes = [UInt8](repeating: 0, count: length)
+            guard sysctl(&mib, UInt32(mib.count), &bytes, &length, nil, 0) == 0 else {
+                return (nil, nil)
+            }
+            guard let parsed = try? WorkspaceAgentProcessArguments.parse(Data(bytes.prefix(length))) else {
+                return (nil, nil)
+            }
+            let rootKey = pluginID == ClaudeCodePluginCore.pluginID ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"
+            return (parsed.providerID, parsed.configurationRoots[rootKey])
+        }
+    }
+
+    extension AppCoordinator {
+        private static let paneAccountCache = PaneAccountIdentityCache()
+
+        // MARK: - Managed Subscription Account Queries & Mutations
+
+        func managedAccounts(for pluginID: String) -> [ManagedAccountProfile] {
+            _ = pluginSettingsRevision
+            @Dependency(AccountRegistryClient.self) var registry
+            return registry.accounts(pluginID)
+        }
+
+        func managedAccountDefaultID(for pluginID: String) -> String {
+            _ = pluginSettingsRevision
+            @Dependency(AccountRegistryClient.self) var registry
+            return registry.defaultAccountID(pluginID) ?? AccountRegistry.defaultSlotID
+        }
+
+        func vaultCapabilityStatus() async -> VaultCapabilityStatus {
+            @Dependency(VaultHelperClient.self) var helper
+            return await helper.status()
+        }
+
+        func vaultProviderMetadata(pluginID: String, providerID: String) -> VaultProviderMetadata? {
+            @Dependency(VaultMetadataClient.self) var store
+            return store.metadata(pluginID, providerID)
+        }
+
+        /// Enriches `AgentProviderOption` entries for `codex` and `claude-code`
+        /// with managed subscription accounts, cached remaining quota subtitles,
+        /// and Vault/Local/Legacy storage indicators.
+        func enrichedProviderPresentation(id: String) -> (options: [AgentProviderOption], defaultProviderID: String?) {
+            @Dependency(AccountRegistryClient.self) var registry
+            @Dependency(VaultMetadataClient.self) var vaultMeta
+            let now = Date()
+            let cachedAccounts = localDashboardAccounts(for: id)
+
+            switch id {
+            case CodexPluginCore.pluginID:
+                let settings = CodexSettings.decode(from: pluginSettingsData(id: id))
+                let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path
+                let defaultQuota = quotaAnnotation(forRootPath: defaultRoot, in: cachedAccounts, at: now)
+                let builtIn = AgentProviderOption(
+                    id: CodexSettings.builtInProviderID,
+                    name: CodexSettings.builtInProvider.name,
+                    kind: .officialSubscription,
+                    subtitle: defaultQuota.subtitle,
+                    isLimitReached: defaultQuota.limitReached
+                )
+                let managed = registry.accounts(id).map { account -> AgentProviderOption in
+                    let quota = quotaAnnotation(forRootPath: account.path, in: cachedAccounts, at: now)
+                    return AgentProviderOption(
+                        id: account.providerID,
+                        name: "OpenAI · \(account.alias)",
+                        kind: .officialSubscription,
+                        subtitle: quota.subtitle,
+                        isLimitReached: quota.limitReached
+                    )
+                }
+                let custom = settings.providers.map { profile -> AgentProviderOption in
+                    let badge = customProviderStorageBadge(
+                        pluginID: id,
+                        providerID: profile.id,
+                        baseURL: profile.baseURL,
+                        storageMode: profile.storageMode,
+                        vaultMeta: vaultMeta
+                    )
+                    return AgentProviderOption(
+                        id: profile.id,
+                        name: profile.name,
+                        kind: .customAPI,
+                        storageBadge: badge
+                    )
+                }
+                var seen = Set<String>()
+                let options = ([builtIn] + managed + custom).filter { seen.insert($0.id).inserted }
+                let resolvedDefault = resolvedDefaultProvider(
+                    settingsDefault: settings.defaultProviderID,
+                    registryDefault: registry.defaultAccountID(id),
+                    plugin: .codex,
+                    options: options
+                )
+                return (options, resolvedDefault)
+
+            case ClaudeCodePluginCore.pluginID:
+                let settings = ClaudeCodeSettings.decode(from: pluginSettingsData(id: id))
+                let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude").path
+                let defaultQuota = quotaAnnotation(forRootPath: defaultRoot, in: cachedAccounts, at: now)
+                let builtIn = AgentProviderOption(
+                    id: ClaudeCodeSettings.builtInProviderID,
+                    name: ClaudeCodeSettings.builtInProvider.name,
+                    kind: .officialSubscription,
+                    subtitle: defaultQuota.subtitle,
+                    isLimitReached: defaultQuota.limitReached
+                )
+                let managed = registry.accounts(id).map { account -> AgentProviderOption in
+                    let quota = quotaAnnotation(forRootPath: account.path, in: cachedAccounts, at: now)
+                    return AgentProviderOption(
+                        id: account.providerID,
+                        name: "Anthropic · \(account.alias)",
+                        kind: .officialSubscription,
+                        subtitle: quota.subtitle,
+                        isLimitReached: quota.limitReached
+                    )
+                }
+                let custom = settings.providers.map { profile -> AgentProviderOption in
+                    let badge = customProviderStorageBadge(
+                        pluginID: id,
+                        providerID: profile.id,
+                        baseURL: profile.baseURL,
+                        storageMode: profile.storageMode,
+                        vaultMeta: vaultMeta
+                    )
+                    return AgentProviderOption(
+                        id: profile.id,
+                        name: profile.name,
+                        kind: .customAPI,
+                        storageBadge: badge
+                    )
+                }
+                var seen = Set<String>()
+                let options = ([builtIn] + managed + custom).filter { seen.insert($0.id).inserted }
+                let resolvedDefault = resolvedDefaultProvider(
+                    settingsDefault: settings.defaultProviderID,
+                    registryDefault: registry.defaultAccountID(id),
+                    plugin: .claudeCode,
+                    options: options
+                )
+                return (options, resolvedDefault)
+
+            default:
+                return ([], nil)
+            }
+        }
+
+        private func resolvedDefaultProvider(
+            settingsDefault: String?,
+            registryDefault: String?,
+            plugin: ManagedAccountPlugin,
+            options: [AgentProviderOption]
+        ) -> String? {
+            if
+                let settingsDefault,
+                !ManagedSubscriptionProviderID.isOfficialSubscription(settingsDefault, pluginID: plugin.pluginID),
+                options.contains(where: { $0.id == settingsDefault }) {
+                return settingsDefault
+            }
+            if
+                let registryDefault,
+                registryDefault != AccountRegistry.defaultSlotID {
+                let scoped = ManagedSubscriptionProviderID.make(plugin: plugin, shortID: registryDefault)
+                if options.contains(where: { $0.id == scoped }) {
+                    return scoped
+                }
+            }
+            if registryDefault == AccountRegistry.defaultSlotID {
+                return plugin.builtInProviderID
+            }
+            if
+                let settingsDefault,
+                settingsDefault == plugin.builtInProviderID,
+                options.contains(where: { $0.id == settingsDefault }) {
+                return settingsDefault
+            }
+            return nil
+        }
+
+        private func customProviderStorageBadge(
+            pluginID: String,
+            providerID: String,
+            baseURL: String,
+            storageMode: String?,
+            vaultMeta: VaultMetadataClient
+        ) -> String {
+            if
+                storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                || vaultMeta.metadata(pluginID, providerID) != nil {
+                return "Vault · Touch ID"
+            }
+            if
+                storageMode == VaultProviderStorageMode.directLoopback.rawValue
+                || VaultLaunchSpec.isLoopbackBaseURL(baseURL) {
+                return "Local"
+            }
+            return "Legacy"
+        }
+
+        func localDashboardAccounts(for pluginID: String) -> [DashboardAccount] {
+            guard let localHost = dashboardStore.hosts.first(where: { $0.isLocal }) else {
+                return []
+            }
+            return localHost.snapshot?.accounts.filter { $0.pluginID == pluginID } ?? []
+        }
+
+        private func quotaAnnotation(
+            forRootPath rootPath: String,
+            in accounts: [DashboardAccount],
+            at now: Date
+        ) -> (subtitle: String?, limitReached: Bool?) {
+            let standardized = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+            let matching = accounts.filter {
+                $0.id == standardized || $0.id.hasPrefix(standardized + ":")
+            }
+            guard let account = matching.first else { return (nil, nil) }
+            guard account.availability == .available else { return (nil, nil) }
+
+            let remainingPairs = account.windows.compactMap { window -> (window: DashboardQuotaWindow, remaining: Double)? in
+                guard let remaining = window.remainingPercent(at: now) else { return nil }
+                return (window, remaining)
+            }
+            guard let tightest = remainingPairs.min(by: { $0.remaining < $1.remaining }) else {
+                return (nil, account.limitReached)
+            }
+            let pct = Int(tightest.remaining.rounded())
+            let shortWindow = compactWindowLabel(tightest.window.durationMinutes)
+            if account.limitReached == true || pct <= 0 {
+                if let reset = tightest.window.resetsAt, reset > now {
+                    return ("Limit reached · resets \(reset.formatted(.relative(presentation: .named)))", true)
+                }
+                return ("Limit reached", true)
+            }
+            if pct <= 20, let reset = tightest.window.resetsAt, reset > now {
+                return ("\(pct)% left (\(shortWindow)) · resets \(reset.formatted(.relative(presentation: .named)))", false)
+            }
+            return ("\(pct)% left (\(shortWindow))", false)
+        }
+
+        private func compactWindowLabel(_ minutes: Int?) -> String {
+            guard let minutes, minutes > 0 else { return "quota" }
+            if minutes % 1_440 == 0 {
+                return "\(minutes / 1_440)d"
+            }
+            if minutes % 60 == 0 {
+                return "\(minutes / 60)h"
+            }
+            return "\(minutes)m"
+        }
+
+        // MARK: - Account Lifecycle Actions
+
+        func registerManagedAccount(_ profile: ManagedAccountProfile, defaultIdentityKey: String? = nil) async throws {
+            let registry = AccountRegistry()
+            try registry.registerAccount(profile, defaultIdentityKey: defaultIdentityKey)
+            await notifyManagedAccountsMutated(pluginID: profile.pluginID)
+        }
+
+        func renameManagedAccount(pluginID: String, id: String, newAlias: String) async throws {
+            let registry = AccountRegistry()
+            try registry.renameAccount(pluginID: pluginID, id: id, newAlias: newAlias)
+            await notifyManagedAccountsMutated(pluginID: pluginID)
+        }
+
+        func removeManagedAccount(
+            pluginID: String,
+            id: String,
+            expectedPath: String? = nil,
+            purgeDirectory: Bool = false
+        ) async throws {
+            let registry = AccountRegistry()
+            let removed = try registry.removeAccount(
+                pluginID: pluginID,
+                id: id,
+                expectedPath: expectedPath,
+                purgeDirectory: purgeDirectory
+            )
+            // If settings default pointed to this removed account, clear it.
+            await clearDefaultProviderIfMatching(pluginID: pluginID, removedProviderID: removed.providerID)
+            await notifyManagedAccountsMutated(pluginID: pluginID)
+        }
+
+        func setDefaultManagedAccount(pluginID: String, identifier: String) async throws {
+            guard let plugin = ManagedAccountPlugin(rawValue: pluginID) else {
+                throw VaultError.unsupportedPlugin(pluginID)
+            }
+            let providerID: String
+            if identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == AccountRegistry.defaultSlotID {
+                providerID = plugin.builtInProviderID
+            } else if ManagedSubscriptionProviderID.parse(identifier, pluginID: pluginID) != nil {
+                providerID = identifier
+            } else {
+                @Dependency(AccountRegistryClient.self) var registry
+                guard let matched = registry.account(pluginID, identifier) else {
+                    throw VaultError.notFound("Managed \(pluginID) account '\(identifier)' was not found.")
+                }
+                providerID = matched.providerID
+            }
+            try await setDefaultProviderSelection(pluginID: pluginID, providerID: providerID)
+        }
+
+        /// Single source of truth for changing the global Launch Default Provider
+        /// from either Account cards ("Set Default") or Settings → Launch Default
+        /// Provider dropdown. Synchronizes `AccountRegistry` and plugin settings
+        /// so GUI, published Viewer options, and offline CLI always agree.
+        func setDefaultProviderSelection(pluginID: String, providerID: String?) async throws {
+            guard ManagedAccountPlugin(rawValue: pluginID) != nil else {
+                if let error = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: providerID) {
+                    throw AgentProviderError(error)
+                }
+                await bumpPluginSettingsAndRepublish()
+                return
+            }
+            @Dependency(AccountRegistryClient.self) var registry
+            let previousAccountID = registry.defaultAccountID(pluginID)
+            let restoreRegistry: () -> Void = {
+                if let previousAccountID, !previousAccountID.isEmpty {
+                    try? registry.setDefaultAccount(pluginID, previousAccountID)
+                } else {
+                    try? registry.clearDefaultAccount(pluginID)
+                }
+            }
+
+            let trimmed = providerID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let targetSettingsProviderID: String?
+            if let trimmed, !trimmed.isEmpty {
+                if let parsed = ManagedSubscriptionProviderID.parse(trimmed, pluginID: pluginID) {
+                    switch parsed {
+                    case .defaultAccount:
+                        try registry.setDefaultAccount(pluginID, AccountRegistry.defaultSlotID)
+                    case let .managed(shortID):
+                        try registry.setDefaultAccount(pluginID, shortID)
+                    }
+                    // Keep official subscription defaults strictly in AccountRegistry
+                    // so settings.defaultProviderID never diverges from CLI.
+                    targetSettingsProviderID = nil
+                } else {
+                    // Custom API Provider default lives in plugin settings; clear
+                    // any subscription default in AccountRegistry so CLI & Host agree.
+                    try registry.clearDefaultAccount(pluginID)
+                    targetSettingsProviderID = trimmed
+                }
+            } else {
+                try registry.clearDefaultAccount(pluginID)
+                targetSettingsProviderID = nil
+            }
+
+            if let settingsError = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: targetSettingsProviderID) {
+                restoreRegistry()
+                throw AgentProviderError(settingsError)
+            }
+            await notifyManagedAccountsMutated(pluginID: pluginID)
+        }
+
+        func migrateLegacyProviderToVault(
+            pluginID: String,
+            providerID: String,
+            baseURL: String,
+            authHeader: VaultAuthHeader,
+            deleteLegacy: Bool
+        ) async throws {
+            @Dependency(SecretsService.self) var secrets
+            @Dependency(VaultHelperClient.self) var vaultHelper
+            let legacyAccount = AgentProviderKeychainAccount.account(pluginID: pluginID, providerID: providerID)
+            guard let secret = try await secrets.loadSecret(legacyAccount), !secret.isEmpty else {
+                throw AgentProviderError("No legacy Keychain secret found for '\(providerID)'.")
+            }
+            let normalized = try VaultLaunchSpec.normalizedBaseURLString(baseURL)
+            do {
+                _ = try await vaultHelper.setSecretIfAbsent(pluginID, providerID, normalized, authHeader, secret)
+            } catch VaultError.entryAlreadyExists {
+                throw AgentProviderError(
+                    "'\(providerID)' already has a CtrlXVault credential. Reload Settings to review it; neither CtrlXVault nor the legacy Keychain entry was modified."
+                )
+            }
+            // Persist storage_mode FIRST and verify it succeeded before touching
+            // the legacy Keychain entry.
+            try await markProviderStorageMode(pluginID: pluginID, providerID: providerID, mode: .vaultDataProtection)
+            if deleteLegacy {
+                try await secrets.deleteSecret(legacyAccount)
+            }
+            await bumpPluginSettingsAndRepublish()
+        }
+
+        func startVaultDirectoryWatcher() {
+            guard !isE2ETest, vaultDirectoryWatcher == nil else { return }
+            let watcher = VaultDirectoryWatcher { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.handleExternalVaultDirectoryMutation()
+                }
+            }
+            vaultDirectoryWatcher = watcher
+            watcher.start()
+        }
+
+        func stopVaultDirectoryWatcher() {
+            vaultDirectoryWatcher?.stop()
+            vaultDirectoryWatcher = nil
+        }
+
+        func handleExternalVaultDirectoryMutation() async {
+            for plugin in ManagedAccountPlugin.allCases {
+                let pluginID = plugin.pluginID
+                // Re-apply latest settings.json from disk into the live plugin
+                // actor (serialized with any in-flight GUI save) so offline CLI
+                // mutations such as `ctrlx account use` clearing a custom API
+                // `default_provider_id` take effect immediately without restart.
+                if let registry = pluginRegistry, let core = registry.core(pluginID) {
+                    await registry.withPluginOperation(pluginID) {
+                        let freshData = self.pluginSettingsData(id: pluginID)
+                        _ = await core.applySettings(freshData)
+                    }
+                }
+                if let codex = pluginRegistry?.core(pluginID) as? CodexPluginCore {
+                    await codex.managedAccountRootsChanged()
+                } else if let claude = pluginRegistry?.core(pluginID) as? ClaudeCodePluginCore {
+                    await claude.managedAccountRootsChanged()
+                }
+                await reconcileManagedAccountHooks(for: pluginID)
+            }
+            await bumpPluginSettingsAndRepublish()
+            Task { [weak self] in
+                await self?.refreshDashboardNow(force: true)
+            }
+        }
+
+        func notifyManagedAccountsMutated(pluginID: String) async {
+            if let codex = pluginRegistry?.core(pluginID) as? CodexPluginCore {
+                await codex.managedAccountRootsChanged()
+            } else if let claude = pluginRegistry?.core(pluginID) as? ClaudeCodePluginCore {
+                await claude.managedAccountRootsChanged()
+            }
+            await reconcileManagedAccountHooks(for: pluginID)
+            await bumpPluginSettingsAndRepublish()
+            Task { [weak self] in
+                await self?.refreshDashboardNow(force: true, pluginIDs: [pluginID])
+            }
+        }
+
+        /// Ensures CtrlX hooks are installed on any newly added managed
+        /// subscription root (and Codex's clean `c-api` directory when present).
+        func reconcileManagedAccountHooks(for pluginID: String) async {
+            guard !isE2ETest, let core = pluginRegistry?.core(pluginID) as? any AgentPluginMaintenance else { return }
+            let registry = AccountRegistry()
+            var roots = registry.allManagedRoots(for: pluginID).map(\.path)
+            if pluginID == CodexPluginCore.pluginID {
+                let cleanAPI = registry.codexCleanAPIDirectory.path
+                if FileManager.default.fileExists(atPath: cleanAPI) {
+                    roots.append(cleanAPI)
+                }
+            }
+            for root in Array(Set(roots)).sorted() {
+                let status = await core.installStatus(configRoot: root)
+                if case .notInstalled = status {
+                    _ = await installPlugin(id: pluginID, configRoot: root)
+                }
+            }
+        }
+
+        func refreshDashboardNow(force: Bool = true, pluginIDs: Set<String>? = nil) async {
+            await dashboardRefreshCoalescer.run(force: force, pluginIDs: pluginIDs) { [weak self] effectiveForce, effectivePluginIDs in
+                guard let self else { return }
+                await self.dashboardStore.refreshForced(
+                    requiresFresh: effectiveForce,
+                    prepare: { [weak self] in
+                        guard let self, effectiveForce else { return }
+                        await self.hostDashboard.invalidate(sourceIDs: effectivePluginIDs)
+                    },
+                    endpoints: { [weak self] in
+                        guard let self else { return [] }
+                        return self.dashboardEndpoints(forceRefresh: effectiveForce)
+                    },
+                    completion: { [weak self] in
+                        guard let self else { return }
+                        await self.bumpPluginSettingsAndRepublish()
+                    }
+                )
+            }
+        }
+
+        // MARK: - Dashboard Quota Popover Quick Actions
+
+        func providerID(forDashboardAccount account: DashboardAccount) -> String? {
+            guard let plugin = ManagedAccountPlugin(rawValue: account.pluginID) else { return nil }
+            let defaultPath = plugin.defaultHomeDirectory().path
+            if account.id == defaultPath || account.id.hasPrefix(defaultPath + ":") {
+                return plugin.builtInProviderID
+            }
+            for managed in managedAccounts(for: account.pluginID) {
+                if account.id == managed.path || account.id.hasPrefix(managed.path + ":") {
+                    return managed.providerID
+                }
+            }
+            return nil
+        }
+
+        func setDefaultFromDashboardAccount(_ account: DashboardAccount) async {
+            guard let providerID = providerID(forDashboardAccount: account) else { return }
+            let identifier: String = if let parsed = ManagedSubscriptionProviderID.parse(providerID, pluginID: account.pluginID) {
+                switch parsed {
+                case .defaultAccount: AccountRegistry.defaultSlotID
+                case let .managed(shortID): shortID
+                }
+            } else {
+                AccountRegistry.defaultSlotID
+            }
+            try? await setDefaultManagedAccount(pluginID: account.pluginID, identifier: identifier)
+        }
+
+        // MARK: - Active Pane Non-Secret Account/Provider Badge & Inspect Metadata
+
+        func resolvePaneAccountIdentity(paneID: String) -> (providerID: String?, accountAlias: String?, badge: ActivePaneAccountBadge?) {
+            guard
+                let state = windowManager.paneStates[paneID],
+                let session = state.agentSession else {
+                return (nil, nil, nil)
+            }
+            let pluginID = session.pluginID
+            guard pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID else {
+                return (nil, nil, nil)
+            }
+            let cached: (providerID: String?, configRoot: String?)
+            if
+                let binding = windowManager.currentAgentBinding(forPane: paneID),
+                !binding.runtimeID.isEmpty,
+                !binding.processID.isEmpty {
+                cached = Self.paneAccountCache.lookup(
+                    runtimeID: binding.runtimeID,
+                    processID: binding.processID,
+                    pluginID: pluginID
+                )
+            } else {
+                cached = (nil, nil)
+            }
+
+            @Dependency(AccountRegistryClient.self) var registry
+            @Dependency(VaultMetadataClient.self) var vaultMeta
+
+            // 1. Resolve from explicit providerID marker first.
+            if let providerID = cached.providerID {
+                if let parsed = ManagedSubscriptionProviderID.parse(providerID, pluginID: pluginID) {
+                    switch parsed {
+                    case .defaultAccount:
+                        let dir = pluginID == CodexPluginCore.pluginID ? "~/.codex" : "~/.claude"
+                        return (
+                            providerID,
+                            "Default",
+                            ActivePaneAccountBadge(
+                                label: "Default",
+                                detail: "Official subscription · \(dir)",
+                                isVault: false,
+                                isLegacyAPI: false,
+                                providerID: providerID
+                            )
+                        )
+                    case let .managed(shortID):
+                        let acct = registry.account(pluginID, shortID)
+                        let alias = acct?.alias ?? shortID
+                        let path = acct?.path ?? "~/.ctrlx/a/\(shortID)"
+                        return (
+                            providerID,
+                            alias,
+                            ActivePaneAccountBadge(
+                                label: alias,
+                                detail: "Subscription account '\(alias)' · \(path)",
+                                isVault: false,
+                                isLegacyAPI: false,
+                                providerID: providerID
+                            )
+                        )
+                    }
+                }
+                // Custom API Provider
+                if pluginID == CodexPluginCore.pluginID {
+                    let profile = CodexSettings.decode(from: pluginSettingsData(id: pluginID))
+                        .providers.first(where: { $0.id == providerID })
+                    let name = profile?.name ?? providerID
+                    let url = vaultMeta.metadata(pluginID, providerID)?.allowedBaseUrl ?? profile?.baseURL ?? ""
+                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                        || vaultMeta.metadata(pluginID, providerID) != nil
+                    let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(url)
+                    return (
+                        providerID,
+                        name,
+                        ActivePaneAccountBadge(
+                            label: name,
+                            detail: isVault ? "CtrlXVault (Touch ID) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
+                            isVault: isVault,
+                            isLegacyAPI: !isVault && !isLoopback,
+                            providerID: providerID
+                        )
+                    )
+                } else {
+                    let profile = ClaudeCodeSettings.decode(from: pluginSettingsData(id: pluginID))
+                        .providers.first(where: { $0.id == providerID })
+                    let name = profile?.name ?? providerID
+                    let url = vaultMeta.metadata(pluginID, providerID)?.allowedBaseUrl ?? profile?.baseURL ?? ""
+                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                        || vaultMeta.metadata(pluginID, providerID) != nil
+                    let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(url)
+                    return (
+                        providerID,
+                        name,
+                        ActivePaneAccountBadge(
+                            label: name,
+                            detail: isVault ? "CtrlXVault (Touch ID) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
+                            isVault: isVault,
+                            isLegacyAPI: !isVault && !isLoopback,
+                            providerID: providerID
+                        )
+                    )
+                }
+            }
+
+            // 2. Fallback: match CODEX_HOME / CLAUDE_CONFIG_DIR against managed accounts.
+            if let root = cached.configRoot {
+                let standardized = URL(fileURLWithPath: root).standardizedFileURL.path
+                if let acct = registry.accounts(pluginID).first(where: { $0.path == standardized }) {
+                    return (
+                        acct.providerID,
+                        acct.alias,
+                        ActivePaneAccountBadge(
+                            label: acct.alias,
+                            detail: "Subscription account '\(acct.alias)' · \(acct.path)",
+                            isVault: false,
+                            isLegacyAPI: false,
+                            providerID: acct.providerID
+                        )
+                    )
+                }
+            }
+
+            return (nil, nil, nil)
+        }
+
+        // MARK: - Settings Mutation Helpers
+
+        private func updateDefaultProviderInSettings(pluginID: String, providerID: String?) async -> String? {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            switch pluginID {
+            case CodexPluginCore.pluginID:
+                var s = CodexSettings.decode(from: pluginSettingsData(id: pluginID))
+                s.defaultProviderID = providerID
+                do {
+                    let encoded = try encoder.encode(s)
+                    return await setPluginSettings(id: pluginID, encoded)
+                } catch {
+                    return error.localizedDescription
+                }
+            case ClaudeCodePluginCore.pluginID:
+                var s = ClaudeCodeSettings.decode(from: pluginSettingsData(id: pluginID))
+                s.defaultProviderID = providerID
+                do {
+                    let encoded = try encoder.encode(s)
+                    return await setPluginSettings(id: pluginID, encoded)
+                } catch {
+                    return error.localizedDescription
+                }
+            default:
+                return nil
+            }
+        }
+
+        private func clearDefaultProviderIfMatching(pluginID: String, removedProviderID: String) async {
+            switch pluginID {
+            case CodexPluginCore.pluginID:
+                let s = CodexSettings.decode(from: pluginSettingsData(id: pluginID))
+                if s.defaultProviderID == removedProviderID {
+                    _ = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: nil)
+                }
+            case ClaudeCodePluginCore.pluginID:
+                let s = ClaudeCodeSettings.decode(from: pluginSettingsData(id: pluginID))
+                if s.defaultProviderID == removedProviderID {
+                    _ = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: nil)
+                }
+            default:
+                break
+            }
+        }
+
+        private func markProviderStorageMode(pluginID: String, providerID: String, mode: VaultProviderStorageMode) async throws {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            switch pluginID {
+            case CodexPluginCore.pluginID:
+                var s = CodexSettings.decode(from: pluginSettingsData(id: pluginID))
+                guard let idx = s.providers.firstIndex(where: { $0.id == providerID }) else {
+                    throw AgentProviderError("Provider '\(providerID)' was not found in Codex settings.")
+                }
+                s.providers[idx].storageMode = mode.rawValue
+                let encoded = try encoder.encode(s)
+                if let error = await setPluginSettings(id: pluginID, encoded) {
+                    throw AgentProviderError("Failed to save Codex settings after Vault write: \(error)")
+                }
+            case ClaudeCodePluginCore.pluginID:
+                var s = ClaudeCodeSettings.decode(from: pluginSettingsData(id: pluginID))
+                guard let idx = s.providers.firstIndex(where: { $0.id == providerID }) else {
+                    throw AgentProviderError("Provider '\(providerID)' was not found in Claude Code settings.")
+                }
+                s.providers[idx].storageMode = mode.rawValue
+                let encoded = try encoder.encode(s)
+                if let error = await setPluginSettings(id: pluginID, encoded) {
+                    throw AgentProviderError("Failed to save Claude Code settings after Vault write: \(error)")
+                }
+            default:
+                throw VaultError.unsupportedPlugin(pluginID)
+            }
+        }
+    }
+#endif

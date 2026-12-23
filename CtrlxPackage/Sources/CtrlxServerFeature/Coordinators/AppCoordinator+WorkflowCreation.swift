@@ -45,30 +45,57 @@ extension AppCoordinator {
             guard await agentRuntimeCatalog?.hostID == hostID else {
                 throw AgentWorkflowError("The Host is unavailable or changed. Reload before creating an Agent.")
             }
-            let shortcutDefaults = newAgentModelShortcuts(pluginID: pluginID, providerID: request.providerID)
             let paneID: String
             let serverID: String
+            let shortcutDefaults: AgentModelShortcuts
             if let session {
-                paneID = try await TmuxWindowCreation.create(
+                let created = try await TmuxWindowCreation.createWithResolvedProvider(
                     request, core: core, tmux: tmuxService, expectedWorkspacePane: session.identity,
                     windowName: firstWindowName, creationID: creationID
                 )
+                paneID = created.paneID
                 serverID = session.identity.serverID
+                shortcutDefaults = newAgentModelShortcuts(
+                    pluginID: pluginID,
+                    providerID: created.resolvedProviderID,
+                    workingDirectory: request.workingDirectory
+                )
             } else {
                 let prepared = try await RoomLaunchPreparation.prepare(
                     path: request.workingDirectory, pluginID: pluginID, requireAgentLaunch: true,
                     core: core, providerID: request.providerID
                 )
-                let launch = try tmuxService.agentLaunch(prepared)
-                let created = try await tmuxService.createSession(
-                    baseName: request.sessionName, width: 120, height: 40,
+                shortcutDefaults = newAgentModelShortcuts(
+                    pluginID: pluginID,
+                    providerID: request.providerID,
                     workingDirectory: prepared.workingDirectory,
-                    runCommand: launch?.command, launchPayload: launch?.payload,
-                    firstWindowName: firstWindowName ?? (creationID == nil ? (pluginRegistry?.manifest(pluginID)?.shortName ?? pluginID) : "Orbie"),
-                    creationID: creationID, sessionOptions: sessionOptions
+                    prepared: prepared
                 )
-                paneID = created.paneId
-                serverID = created.serverID
+                #if os(macOS)
+                    let vaultLaunch = try await tmuxService.prepareVaultLaunch(prepared)
+                    let launch = vaultLaunch.agentLaunch
+                #else
+                    let launch = try tmuxService.agentLaunch(prepared)
+                #endif
+                do {
+                    let created = try await tmuxService.createSession(
+                        baseName: request.sessionName, width: 120, height: 40,
+                        workingDirectory: prepared.workingDirectory,
+                        runCommand: launch?.command, launchPayload: launch?.payload,
+                        firstWindowName: firstWindowName ?? (creationID == nil ? (pluginRegistry?.manifest(pluginID)?.shortName ?? pluginID) : "Orbie"),
+                        creationID: creationID, sessionOptions: sessionOptions
+                    )
+                    #if os(macOS)
+                        try await vaultLaunch.awaitReady()
+                    #endif
+                    paneID = created.paneId
+                    serverID = created.serverID
+                } catch {
+                    #if os(macOS)
+                        vaultLaunch.cleanup()
+                    #endif
+                    throw error
+                }
             }
             _ = await tmuxService.refreshPanes()
             if let captured = try? await tmuxService.captureWorkspacePane(target: paneID), captured.identity.serverID == serverID {

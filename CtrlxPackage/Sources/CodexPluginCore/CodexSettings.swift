@@ -48,12 +48,24 @@ public struct CodexProviderProfile: Codable, Sendable, Equatable, Identifiable {
 
     public var environmentKey: String
     public var reasoningEffort: CodexReasoningEffort?
+    /// Storage mode for this provider's API key (`vault_data_protection`,
+    /// `loopback_direct`, or `legacy_login_keychain` / `nil`).
+    public var storageMode: String?
 
     var isValid: Bool {
-        CodexSettings.isValidProviderID(id)
+        let validURL: Bool = if let url = URL(string: baseURL), let host = url.host, !host.isEmpty {
+            if storageMode == "vault_data_protection" {
+                url.scheme?.lowercased() == "https" && url.user == nil && url.password == nil
+            } else {
+                url.scheme == "http" || url.scheme == "https"
+            }
+        } else {
+            false
+        }
+        return CodexSettings.isValidProviderID(id)
             && CodexSettings.isValidEnvironmentKey(environmentKey)
             && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && URL(string: baseURL).map { ($0.scheme == "http" || $0.scheme == "https") && $0.host != nil } == true
+            && validURL
             && AgentProviderModels.isValid(defaultModel: model, models: models)
     }
 
@@ -64,7 +76,8 @@ public struct CodexProviderProfile: Codable, Sendable, Equatable, Identifiable {
         model: String,
         models: [String]? = nil,
         environmentKey: String,
-        reasoningEffort: CodexReasoningEffort? = nil
+        reasoningEffort: CodexReasoningEffort? = nil,
+        storageMode: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -73,6 +86,7 @@ public struct CodexProviderProfile: Codable, Sendable, Equatable, Identifiable {
         self.models = models
         self.environmentKey = environmentKey
         self.reasoningEffort = reasoningEffort
+        self.storageMode = storageMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -83,6 +97,7 @@ public struct CodexProviderProfile: Codable, Sendable, Equatable, Identifiable {
         case models
         case environmentKey = "environment_key"
         case reasoningEffort = "reasoning_effort"
+        case storageMode = "storage_mode"
     }
 }
 
@@ -120,7 +135,8 @@ public struct CodexSettings: Codable, Sendable, Equatable {
     public static let builtInProviderID = "openai"
     public static let builtInProvider = AgentProviderOption(
         id: builtInProviderID,
-        name: "OpenAI (official login)"
+        name: "OpenAI (official login)",
+        kind: .officialSubscription
     )
 
     public init(
@@ -173,13 +189,29 @@ public struct CodexSettings: Codable, Sendable, Equatable {
     }
 
     public var providerOptions: [AgentProviderOption] {
+        providerOptions(managedAccounts: [])
+    }
+
+    public func providerOptions(managedAccounts: [AgentProviderOption]) -> [AgentProviderOption] {
         var seen = Set<String>()
-        return ([Self.builtInProvider] + providers.map { AgentProviderOption(id: $0.id, name: $0.name) })
+        let custom = providers.map { profile in
+            let badge: String? = switch profile.storageMode {
+            case "vault_data_protection": "Vault"
+            case "direct_loopback": "Local"
+            default: nil
+            }
+            return AgentProviderOption(id: profile.id, name: profile.name, kind: .customAPI, storageBadge: badge)
+        }
+        return ([Self.builtInProvider] + managedAccounts + custom)
             .filter { seen.insert($0.id).inserted }
     }
 
     public var resolvedDefaultProviderID: String? {
-        guard let defaultProviderID, providerOptions.contains(where: { $0.id == defaultProviderID }) else { return nil }
+        resolvedDefaultProviderID(managedAccounts: [])
+    }
+
+    public func resolvedDefaultProviderID(managedAccounts: [AgentProviderOption]) -> String? {
+        guard let defaultProviderID, providerOptions(managedAccounts: managedAccounts).contains(where: { $0.id == defaultProviderID }) else { return nil }
         return defaultProviderID
     }
 
@@ -187,6 +219,11 @@ public struct CodexSettings: Codable, Sendable, Equatable {
         let id = providerID ?? resolvedDefaultProviderID ?? ""
         if let saved = modelShortcutDefaults[id] {
             return saved
+        }
+        // Scoped official subscription accounts (`openai:<shortID>`) inherit
+        // the official OpenAI model shortcut defaults when no scoped entry exists.
+        if id.hasPrefix("\(Self.builtInProviderID):"), let builtIn = modelShortcutDefaults[Self.builtInProviderID] {
+            return builtIn
         }
         guard providers.contains(where: { $0.id == id }) else { return .init() }
         // Custom catalogs advertise every level, without verifying endpoint support.
@@ -196,6 +233,7 @@ public struct CodexSettings: Codable, Sendable, Equatable {
 
     public static func isValidProviderID(_ id: String) -> Bool {
         id != builtInProviderID
+            && !id.contains(":")
             && id.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"#, options: .regularExpression) != nil
     }
 

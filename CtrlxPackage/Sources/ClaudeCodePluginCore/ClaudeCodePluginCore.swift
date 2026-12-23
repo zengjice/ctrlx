@@ -4,6 +4,10 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+#if os(macOS)
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
+#endif
 
 /// The Claude Code agent, behind the agent-blind `PluginCore` contract (spec §4).
 /// An in-process actor constructed from the compile-time registry.
@@ -29,6 +33,11 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
     @Dependency(ProcessRunner.self) private var processRunner
     @Dependency(SecretsService.self) private var secrets
     @Dependency(StopFinalityClassifier.self) private var stopFinalityClassifier
+    #if os(macOS)
+        @Dependency(AccountRegistryClient.self) private var accountRegistry
+        @Dependency(VaultMetadataClient.self) private var vaultMetadata
+        @Dependency(VaultHelperClient.self) private var vaultHelper
+    #endif
 
     private var marketplaceSource = URL(fileURLWithPath: "/")
     private var command = "claude"
@@ -38,15 +47,43 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
     private var pendingRequests: [String: PendingRequest] = [:]
 
     #if os(macOS)
-        private var watcher: ClaudeCodeProjectsWatcher?
+        private var watchers: [ClaudeCodeProjectsWatcher] = []
     #endif
 
     public init() { }
 
     public func dashboardAccounts() async -> [DashboardAccount] {
-        let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
-        let paths = [ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]].compactMap { $0 } + settings.additionalConfigFolders
-        return await accountReporter.accounts(command: command, roots: [defaultRoot] + paths.map { URL(fileURLWithPath: $0) })
+        #if os(macOS)
+            let aliases = accountRegistry.aliasByPath(Self.pluginID)
+        #else
+            let aliases: [String: String] = [:]
+        #endif
+        return await accountReporter.accounts(command: command, roots: claudeConfigRoots(), aliasesByPath: aliases)
+    }
+
+    public func managedAccountRootsChanged() async {
+        await refreshProjects()
+        #if os(macOS)
+            stopWatchers()
+            startWatchers()
+        #endif
+    }
+
+    /// Returns static model options for a configured custom API Provider so
+    /// Settings → Model Shortcuts never invokes `CtrlXVault` or triggers Touch ID.
+    public func customProviderModelOptions(providerID: String) -> [AgentModelOption]? {
+        guard let profile = settings.providers.first(where: { $0.id == providerID }) else { return nil }
+        let efforts = ClaudeReasoningEffort.allCases.map(\.rawValue)
+        let defaultEffort = profile.reasoningEffort?.rawValue
+        return profile.modelIDs.map { modelID in
+            AgentModelOption(
+                id: modelID,
+                name: modelID,
+                efforts: efforts,
+                defaultEffort: defaultEffort,
+                contextWindowTokens: profile.contextWindowTokens
+            )
+        }
     }
 
     // MARK: - Lifecycle
@@ -58,13 +95,14 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         marketplaceSource = env.marketplaceSource
         command = settings.commandPath
         await refreshProjects()
-        startWatcher()
+        #if os(macOS)
+            startWatchers()
+        #endif
     }
 
     public func shutdown() async {
         #if os(macOS)
-            watcher?.stop()
-            watcher = nil
+            stopWatchers()
         #endif
         host = nil
     }
@@ -236,26 +274,84 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
 
     // MARK: - Projects
 
-    /// Rescan `~/.claude.json` + `~/.claude/projects/` (and extra config folders)
+    /// Rescan `~/.claude.json` + `~/.claude/projects/` (and managed + extra config folders)
     /// and push the agent-blind project list to the host.
     public func refreshProjects() async {
         guard let host else { return }
         let home = FileManager.default.homeDirectoryForCurrentUser
+        let extraFolders = claudeExtraConfigFolderPaths()
         let projects = scanner.scan(
             home: home,
-            additionalConfigFolders: settings.additionalConfigFolders
+            additionalConfigFolders: extraFolders
         )
         await host.setProjects(projects)
     }
 
     // MARK: - Auto-launch
 
-    public func commandForLaunch(projectPath _: String) async -> LaunchCommand? {
-        try? await commandForLaunch(projectPath: "", providerID: nil)
+    public func commandForLaunch(projectPath: String) async -> LaunchCommand? {
+        try? await commandForLaunch(projectPath: projectPath, providerID: nil)
     }
 
     public func providerOptions() async -> [AgentProviderOption] {
-        settings.providerOptions
+        settings.providerOptions(managedAccounts: managedSubscriptionProviderOptions())
+    }
+
+    private func managedSubscriptionProviderOptions() -> [AgentProviderOption] {
+        #if os(macOS)
+            return accountRegistry.accounts(Self.pluginID).map { account in
+                AgentProviderOption(
+                    id: account.providerID,
+                    name: "Anthropic · \(account.alias)",
+                    kind: .officialSubscription
+                )
+            }
+        #else
+            return []
+        #endif
+    }
+
+    private static func isOfficialSubscriptionProviderID(_ providerID: String?) -> Bool {
+        guard let providerID else { return true }
+        if providerID == ClaudeCodeSettings.builtInProviderID {
+            return true
+        }
+        #if os(macOS)
+            return ManagedSubscriptionProviderID.isOfficialSubscription(providerID, pluginID: Self.pluginID)
+        #else
+            return false
+        #endif
+    }
+
+    private func resolvedLaunchProviderID(requested: String?, projectPath: String) -> String? {
+        if let requested {
+            return requested
+        }
+        #if os(macOS)
+            let cwd = projectPath.isEmpty ? nil : projectPath
+            let resolved = try? accountRegistry.resolveLaunchTarget(Self.pluginID, nil, cwd)
+            // Longest-prefix project binding wins over any global default
+            // (including a custom API Provider default).
+            if let resolved, resolved.matchedProjectBinding {
+                return resolved.providerID
+            }
+            if let defaultID = settings.defaultProviderID,
+               !Self.isOfficialSubscriptionProviderID(defaultID) {
+                return defaultID
+            }
+            if let resolved {
+                return resolved.providerID
+            }
+        #endif
+        if let defaultID = settings.defaultProviderID {
+            #if os(macOS)
+                if case .managed = ManagedSubscriptionProviderID.parse(defaultID, pluginID: Self.pluginID) {
+                    return nil
+                }
+            #endif
+            return defaultID
+        }
+        return nil
     }
 
     public func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand? {
@@ -263,23 +359,24 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
     }
 
     public func commandForLaunch(
-        projectPath _: String,
+        projectPath: String,
         providerID: String?,
         overridingArguments: [String]?
     ) async throws -> LaunchCommand? {
         guard settings.autoRun else { return nil }
-        let provider = try await providerConfiguration(providerID ?? settings.defaultProviderID)
+        let effectiveProviderID = resolvedLaunchProviderID(requested: providerID, projectPath: projectPath)
+        let provider = try await providerConfiguration(effectiveProviderID, preservesConfigDir: false)
         let args: [String] = if let overridingArguments, !overridingArguments.isEmpty {
             provider.arguments + overridingArguments
         } else {
             provider.arguments + provider.modelPickerArguments
         }
-        return LaunchCommand(
+        return wrapVaultIfNeeded(LaunchCommand(
             command: settings.commandPath,
             args: args,
             env: provider.environment,
             unsetEnvironment: provider.unsetEnvironment
-        )
+        ), vaultProxy: provider.vaultProxy)
     }
 
     public func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch {
@@ -287,13 +384,35 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
     }
 
     public func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?) async throws -> AgentForkLaunch {
+        try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: targetProviderID, locatingWith: nil)
+    }
+
+    public func commandForFork(
+        sessionID: String,
+        projectPath: String,
+        targetProviderID: String?,
+        locatingWith invocation: AgentResumeInvocation?
+    ) async throws -> AgentForkLaunch {
         guard UUID(uuidString: sessionID) != nil else { throw AgentForkError("Invalid Claude Code conversation ID.") }
         @Dependency(AgentForkHistoryClient.self) var history
         let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude").path
-        let roots = [defaultRoot] + [ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]].compactMap { $0 } + settings.additionalConfigFolders
-        let root = try await history.root(sessionID, roots, .claude)
-        let usesDefaultRoot = root == URL(fileURLWithPath: defaultRoot).resolvingSymlinksInPath().path
-        let provider = try await providerConfiguration(targetProviderID)
+        var candidateRoots: [String] = []
+        if let sourceDir = invocation?.configurationRoots["CLAUDE_CONFIG_DIR"], !sourceDir.isEmpty {
+            candidateRoots.append(sourceDir)
+        }
+        for path in claudeConfigRoots().map(\.path) where !candidateRoots.contains(path) {
+            candidateRoots.append(path)
+        }
+        let root = try await history.root(sessionID, candidateRoots, .claude)
+        try validateCrossSubscriptionFork(
+            sourceRoot: root,
+            defaultRoot: defaultRoot,
+            targetProviderID: targetProviderID,
+            sourceInvocation: invocation
+        )
+        let usesDefaultRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+            == URL(fileURLWithPath: defaultRoot).resolvingSymlinksInPath().path
+        let provider = try await providerConfiguration(targetProviderID, preservesConfigDir: true)
         var environment = provider.environment
         if !usesDefaultRoot {
             environment["CLAUDE_CONFIG_DIR"] = root
@@ -306,13 +425,67 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
             environment["ANTHROPIC_MODEL"] = try await forkDefaultModel(command: settings.commandPath, projectPath: projectPath, environment: environment, unsetEnvironment: unsetEnvironment)
         }
         return AgentForkLaunch(
-            command: LaunchCommand(
+            command: wrapVaultIfNeeded(LaunchCommand(
                 command: settings.commandPath,
                 args: ["--resume", sessionID, "--fork-session"] + provider.arguments + provider.modelPickerArguments,
-                env: environment
-            ),
+                env: environment,
+                unsetEnvironment: unsetEnvironment
+            ), vaultProxy: provider.vaultProxy),
             unsetEnvironment: unsetEnvironment
         )
+    }
+
+    /// Rejects native Fork when switching between different official Claude Code
+    /// subscription roots (`CLAUDE_CONFIG_DIR`), including managed directories
+    /// that were already removed from `accounts.json` without `--purge`.
+    /// Preserves unmanaged additional config folders switching back to built-in `anthropic`.
+    private func validateCrossSubscriptionFork(
+        sourceRoot: String,
+        defaultRoot _: String,
+        targetProviderID: String?,
+        sourceInvocation: AgentResumeInvocation?
+    ) throws {
+        guard let targetProviderID else { return }
+        let normalizedSource = URL(fileURLWithPath: sourceRoot).resolvingSymlinksInPath().path
+        #if os(macOS)
+            let accountsRoot = accountRegistry.accountsRootDirectory().resolvingSymlinksInPath().path
+            let accountsPrefix = accountsRoot.hasSuffix("/") ? accountsRoot : accountsRoot + "/"
+            let sourceUnderManagedRoot = normalizedSource.hasPrefix(accountsPrefix)
+            let sourceUsedManagedSubscription: Bool = {
+                guard let sourceProvider = sourceInvocation?.providerID else { return false }
+                if case .managed = ManagedSubscriptionProviderID.parse(sourceProvider, pluginID: Self.pluginID) {
+                    return true
+                }
+                return false
+            }()
+
+            if targetProviderID == ClaudeCodeSettings.builtInProviderID {
+                let managedPaths = Set(
+                    accountRegistry.allManagedRoots(Self.pluginID).map {
+                        $0.resolvingSymlinksInPath().path
+                    }
+                )
+                if managedPaths.contains(normalizedSource)
+                    || sourceUnderManagedRoot
+                    || sourceUsedManagedSubscription {
+                    throw AgentForkError(
+                        "Native Fork cannot switch between different official Claude Code subscription accounts because Claude Code binds login state to CLAUDE_CONFIG_DIR. Use Context Handoff (--context) to continue under Anthropic (Default)."
+                    )
+                }
+                return
+            }
+            if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(targetProviderID, pluginID: Self.pluginID) {
+                guard let account = accountRegistry.account(Self.pluginID, shortID) else {
+                    throw AgentProviderError("The selected Claude Code subscription account '\(targetProviderID)' no longer exists.")
+                }
+                let targetHome = URL(fileURLWithPath: account.path).resolvingSymlinksInPath().path
+                guard normalizedSource == targetHome else {
+                    throw AgentForkError(
+                        "Native Fork cannot switch between different official Claude Code subscription accounts because Claude Code binds login state to CLAUDE_CONFIG_DIR. Use Context Handoff (--context) to continue under 'Anthropic · \(account.alias)'."
+                    )
+                }
+            }
+        #endif
     }
 
     public func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String? {
@@ -325,7 +498,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         @Dependency(AgentForkHistoryClient.self) var history
         let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude").resolvingSymlinksInPath().path
         let roots = invocation.map { [$0.configurationRoots["CLAUDE_CONFIG_DIR"] ?? defaultRoot] }
-            ?? ([defaultRoot] + [ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]].compactMap { $0 } + settings.additionalConfigFolders)
+            ?? claudeConfigRoots().map(\.path)
         let root = try await history.root(sessionID, roots, .claude)
         let invocationArguments = invocation?.arguments ?? []
         let captured: (arguments: [String], settings: [String: Any]?)
@@ -372,7 +545,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
     }
 
     public func commandForLogoutAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
-        guard descriptor.providerID == nil || descriptor.providerID == ClaudeCodeSettings.builtInProviderID else {
+        guard Self.isOfficialSubscriptionProviderID(descriptor.providerID) else {
             throw AgentProviderError("Log Out and Log In is not supported for custom API Providers. Do not log out. Update the API key in Settings → Agents → Claude Code → Providers.")
         }
         return try await commandForResume(descriptor).loggingOutFirst(arguments: ["auth", "logout"])
@@ -403,7 +576,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         let arguments = try Self.resumeArguments(descriptor.arguments, selection: selection)
         @Dependency(AgentResumeExecutableClient.self) var executables
         let executable = try await executables.resolve(descriptor.executable, settings.commandPath)
-        let provider = try await providerConfiguration(descriptor.providerID)
+        let provider = try await providerConfiguration(descriptor.providerID, preservesConfigDir: true)
         var environment = provider.environment
         if isFork {
             environment.removeValue(forKey: "ANTHROPIC_MODEL")
@@ -411,32 +584,75 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         if !descriptor.usesDefaultConfiguration {
             environment["CLAUDE_CONFIG_DIR"] = root
         }
+        let unsetEnvironment = Self.unique(provider.unsetEnvironment + (descriptor.usesDefaultConfiguration ? ["CLAUDE_CONFIG_DIR"] : []))
         return AgentForkLaunch(
-            command: LaunchCommand(
+            command: wrapVaultIfNeeded(LaunchCommand(
                 command: executable,
                 args: ["--resume", descriptor.sessionID] + (isFork ? ["--fork-session"] : []) + arguments + provider.modelPickerArguments,
-                env: environment
-            ),
-            unsetEnvironment: Self.unique(provider.unsetEnvironment + (descriptor.usesDefaultConfiguration ? ["CLAUDE_CONFIG_DIR"] : []))
+                env: environment,
+                unsetEnvironment: unsetEnvironment
+            ), vaultProxy: provider.vaultProxy),
+            unsetEnvironment: unsetEnvironment
         )
+    }
+
+    private func wrapVaultIfNeeded(_ command: LaunchCommand, vaultProxy: ClaudeVaultProxySpec?) -> LaunchCommand {
+        #if os(macOS)
+            if let vaultProxy {
+                let proxyArgs = VaultLaunchSpec.buildProxyArguments(
+                    pluginID: Self.pluginID,
+                    providerID: vaultProxy.providerID,
+                    expectURL: vaultProxy.expectURL,
+                    envKey: vaultProxy.envKey,
+                    baseURLEnvKey: "ANTHROPIC_BASE_URL",
+                    unsetKeys: vaultProxy.unsetKeys,
+                    targetCommand: command.command,
+                    targetArguments: command.args
+                )
+                return LaunchCommand(
+                    command: vaultProxy.binaryPath,
+                    args: proxyArgs,
+                    env: command.env,
+                    unsetEnvironment: command.unsetEnvironment
+                )
+            }
+        #endif
+        return command
     }
 
     // MARK: - Provider launch configuration
 
-    private func providerConfiguration(_ requestedID: String?) async throws -> ClaudeProviderLaunch {
+    private func providerConfiguration(_ requestedID: String?, preservesConfigDir: Bool = false) async throws -> ClaudeProviderLaunch {
         guard let providerID = requestedID else {
             return ClaudeProviderLaunch(arguments: [], environment: [:], unsetEnvironment: [])
         }
-        guard settings.providerOptions.contains(where: { $0.id == providerID }) else {
+        guard await providerOptions().contains(where: { $0.id == providerID }) else {
             throw AgentProviderError("The selected Claude Code Provider no longer exists in Settings → Agents → Claude Code.")
         }
         if providerID == ClaudeCodeSettings.builtInProviderID {
+            let unset = Self.providerEnvironmentKeys + (preservesConfigDir ? [] : ["CLAUDE_CONFIG_DIR"])
             return ClaudeProviderLaunch(
                 arguments: [],
                 environment: [AgentProviderEnvironment.markerKey: providerID],
-                unsetEnvironment: Self.providerEnvironmentKeys
+                unsetEnvironment: unset
             )
         }
+        #if os(macOS)
+            if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(providerID, pluginID: Self.pluginID) {
+                guard let account = accountRegistry.account(Self.pluginID, shortID) else {
+                    throw AgentProviderError("The selected Claude Code subscription account '\(providerID)' no longer exists.")
+                }
+                var environment = [AgentProviderEnvironment.markerKey: providerID]
+                if !preservesConfigDir {
+                    environment["CLAUDE_CONFIG_DIR"] = account.path
+                }
+                return ClaudeProviderLaunch(
+                    arguments: [],
+                    environment: environment,
+                    unsetEnvironment: Self.providerEnvironmentKeys
+                )
+            }
+        #endif
         guard let profile = settings.providers.first(where: { $0.id == providerID }) else {
             throw AgentProviderError("The selected Claude Code Provider no longer exists in Settings → Agents → Claude Code.")
         }
@@ -451,6 +667,57 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         else {
             throw AgentProviderError("The selected Claude Code Provider has invalid settings. Edit it in Settings → Agents → Claude Code → Providers.")
         }
+
+        #if os(macOS)
+            let isVaultBacked = profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                || vaultMetadata.metadata(Self.pluginID, profile.id) != nil
+            if isVaultBacked {
+                if let meta = vaultMetadata.metadata(Self.pluginID, profile.id) {
+                    let matchesAuth: Bool = switch profile.authKind {
+                    case .apiKey:
+                        meta.authHeader == .xAPIKey
+                    case .authToken:
+                        meta.authHeader == .anthropicAuthToken || meta.authHeader == .authorizationBearer
+                    }
+                    guard matchesAuth else {
+                        throw AgentProviderError(
+                            "Claude Code Provider '\(profile.name)' auth type (\(profile.authKind.rawValue)) does not match its CtrlXVault binding (\(meta.authHeader.rawValue)). Re-save the API key in Settings → Agents → Claude Code → Providers."
+                        )
+                    }
+                }
+                let normalizedURL: String
+                do {
+                    normalizedURL = try VaultLaunchSpec.normalizedBaseURLString(profile.baseURL)
+                } catch {
+                    throw AgentProviderError(error.localizedDescription)
+                }
+                guard let vaultBinary = vaultHelper.resolveBinaryURL() else {
+                    throw AgentProviderError(VaultUnavailableReason.helperNotFound.message)
+                }
+                var environment = [
+                    "ANTHROPIC_MODEL": profile.model,
+                    AgentProviderEnvironment.markerKey: profile.id,
+                ]
+                if let contextWindowTokens = profile.contextWindowTokens {
+                    environment["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = String(contextWindowTokens)
+                }
+                let unset = ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+                return try ClaudeProviderLaunch(
+                    arguments: profile.reasoningEffort.map { ["--effort", $0.rawValue] } ?? [],
+                    environment: environment,
+                    unsetEnvironment: Self.providerEnvironmentKeys,
+                    modelPickerArguments: ["--settings", ClaudeProviderModelPicker.settings(for: profile)],
+                    vaultProxy: ClaudeVaultProxySpec(
+                        binaryPath: vaultBinary.path,
+                        providerID: profile.id,
+                        expectURL: normalizedURL,
+                        envKey: profile.environmentKey,
+                        unsetKeys: unset
+                    )
+                )
+            }
+        #endif
+
         let account = AgentProviderKeychainAccount.account(pluginID: Self.pluginID, providerID: profile.id)
         let apiKey: String?
         do {
@@ -458,12 +725,17 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         } catch {
             throw AgentProviderError("The API key for Claude Code Provider '\(profile.name)' could not be read from Keychain.")
         }
-        guard let apiKey, !apiKey.isEmpty else {
+        let resolvedKey: String
+        if let apiKey, !apiKey.isEmpty {
+            resolvedKey = apiKey
+        } else if profile.storageMode == "direct_loopback" {
+            resolvedKey = "local-loopback"
+        } else {
             throw AgentProviderError("Add an API key for Claude Code Provider '\(profile.name)' in Settings → Agents → Claude Code → Providers.")
         }
         var environment = [
             "ANTHROPIC_BASE_URL": profile.baseURL,
-            profile.environmentKey: apiKey,
+            profile.environmentKey: resolvedKey,
             "ANTHROPIC_MODEL": profile.model,
             AgentProviderEnvironment.markerKey: profile.id,
         ]
@@ -517,8 +789,15 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
 
     public func applySettings(_ raw: Data) async -> SettingsResult {
         let decoded = ClaudeCodeSettings.decode(from: raw)
+        let foldersChanged = decoded.additionalConfigFolders != settings.additionalConfigFolders
         settings = decoded
         command = decoded.commandPath
+        #if os(macOS)
+            if foldersChanged {
+                stopWatchers()
+                startWatchers()
+            }
+        #endif
         return .applied
     }
 
@@ -532,22 +811,51 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
         )
     }
 
-    private func startWatcher() {
+    func claudeConfigRoots() -> [URL] {
+        let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+        var candidates: [URL] = [defaultRoot]
+        if let envDir = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"], !envDir.isEmpty {
+            candidates.append(URL(fileURLWithPath: envDir))
+        }
         #if os(macOS)
-            guard watcher == nil else { return }
-            let projectsPath = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".claude")
-                .appendingPathComponent("projects")
-                .path
-            let created = ClaudeCodeProjectsWatcher(path: projectsPath) { [weak self] in
-                Task { [weak self] in
-                    await self?.refreshProjects()
-                }
-            }
-            created.start()
-            watcher = created
+            candidates += accountRegistry.allManagedRoots(Self.pluginID)
         #endif
+        candidates += settings.additionalConfigFolders.map { URL(fileURLWithPath: $0) }
+        var seen = Set<String>()
+        return candidates.map(\.standardizedFileURL).filter { seen.insert($0.path).inserted }
     }
+
+    private func claudeExtraConfigFolderPaths() -> [String] {
+        var extra: [String] = []
+        #if os(macOS)
+            extra += accountRegistry.allManagedRoots(Self.pluginID).map(\.path)
+        #endif
+        extra += settings.additionalConfigFolders
+        return Self.unique(extra)
+    }
+
+    #if os(macOS)
+        private func startWatchers() {
+            guard watchers.isEmpty else { return }
+            for root in claudeConfigRoots() {
+                let projectsPath = root.appendingPathComponent("projects").path
+                let created = ClaudeCodeProjectsWatcher(path: projectsPath) { [weak self] in
+                    Task { [weak self] in
+                        await self?.refreshProjects()
+                    }
+                }
+                created.start()
+                watchers.append(created)
+            }
+        }
+
+        private func stopWatchers() {
+            for watcher in watchers {
+                watcher.stop()
+            }
+            watchers = []
+        }
+    #endif
 
     private func log(_ level: LogLevel, _ message: String) async {
         // Honor the per-plugin "Log level" setting (Settings → Agents): drop lines
@@ -557,9 +865,18 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentProviderForking,
     }
 }
 
+private struct ClaudeVaultProxySpec {
+    let binaryPath: String
+    let providerID: String
+    let expectURL: String
+    let envKey: String
+    let unsetKeys: [String]
+}
+
 private struct ClaudeProviderLaunch {
     let arguments: [String]
     let environment: [String: String]
     let unsetEnvironment: [String]
     var modelPickerArguments: [String] = []
+    var vaultProxy: ClaudeVaultProxySpec?
 }

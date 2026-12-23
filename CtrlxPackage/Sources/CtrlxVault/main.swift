@@ -1,0 +1,484 @@
+import ApplicationServices
+import CtrlxVaultCore
+import CtrlxVaultProtocol
+import Darwin
+import Dispatch
+import Foundation
+import LocalAuthentication
+
+/// Minimal standalone security helper bundled at
+/// `CtrlX.app/Contents/Helpers/CtrlXVault.app/Contents/MacOS/CtrlXVault`.
+///
+/// Security invariants:
+/// - Never accepts API keys on argv (stdin or non-echoing TTY only).
+/// - Never implements `get`, `export`, or plaintext printing.
+/// - Requires macOS Data Protection Keychain + `.userPresence` (Touch ID /
+///   password) for every store, overwrite, delete, and proxy launch.
+@main
+enum CtrlxVaultMain {
+    static func main() async {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard let subcommand = args.first else {
+            writeError(code: "usage", message: usageText)
+            Darwin.exit(64)
+        }
+        let rest = Array(args.dropFirst())
+        let errorFormat = extractPreDelimiterFlag("--error-format", from: rest)
+        let statusFilePath = extractPreDelimiterFlag("--status-file", from: rest)
+        let launchState = AtomicLaunchFlag()
+
+        do {
+            switch subcommand {
+            case "status":
+                try runStatus(rest)
+            case "preflight":
+                try runPreflight(rest)
+            case "exists":
+                try runExists(rest)
+            case "set":
+                try await runSet(rest)
+            case "rm":
+                try await runRemove(rest)
+            case "serve-session":
+                try await runServeSession(rest)
+            case "exec-session":
+                let code = try await runExecSession(rest)
+                Darwin.exit(code)
+            case "proxy":
+                let code = try await runProxy(rest, statusFilePath: statusFilePath) {
+                    launchState.markLaunched()
+                }
+                Darwin.exit(code)
+            case "-h",
+                 "--help",
+                 "help":
+                print(usageText)
+            default:
+                writeError(code: "usage", message: "Unknown subcommand '\(subcommand)'.\n\(usageText)", format: errorFormat)
+                Darwin.exit(64)
+            }
+        } catch let error as VaultError {
+            let launchedChild = launchState.hasLaunched
+            if !launchedChild, let statusFilePath {
+                writeLaunchStatus(
+                    VaultLaunchStatusEvent(state: "error", code: error.errorCode, message: error.localizedDescription),
+                    to: statusFilePath
+                )
+            }
+            writeError(code: error.errorCode, message: error.localizedDescription, format: launchedChild ? nil : errorFormat)
+            Darwin.exit(error == .userCancelled ? 130 : 1)
+        } catch {
+            let launchedChild = launchState.hasLaunched
+            if !launchedChild, let statusFilePath {
+                writeLaunchStatus(
+                    VaultLaunchStatusEvent(state: "error", code: "vault_error", message: error.localizedDescription),
+                    to: statusFilePath
+                )
+            }
+            writeError(code: "vault_error", message: error.localizedDescription, format: launchedChild ? nil : errorFormat)
+            Darwin.exit(1)
+        }
+    }
+
+    private static let usageText = """
+    CtrlXVault — Isolated credential vault and ephemeral proxy for CtrlX
+    Usage:
+      CtrlXVault status [--json]
+      CtrlXVault preflight --plugin <codex|claude-code> --provider <id> --expect-url <https://...>
+      CtrlXVault exists --plugin <codex|claude-code> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token> [--expect-revision <rev>]
+      CtrlXVault set --plugin <codex|claude-code> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token> [--secret-stdin] [--if-absent] [--json]
+      CtrlXVault rm --plugin <codex|claude-code> --provider <id> [--if-revision <rev>]
+      CtrlXVault serve-session --plugin <codex|claude-code> --provider <id> --expect-url <https://...>
+      CtrlXVault exec-session --socket <path> -- <cmd> [args...]
+      CtrlXVault proxy --plugin <codex|claude-code> --provider <id> --expect-url <https://...> --env-key <KEY> [--base-url-env <KEY>] [--unset <K1,K2>] [--status-file <path>] [--error-format <text|json>] -- <cmd> [args...]
+    """
+
+    /// Non-prompting existence + binding consistency check used by `vault migrate`
+    /// resume paths so stale or conflicting metadata is never mistaken for a
+    /// completed migration.
+    private static func runExists(_ args: [String]) throws {
+        let parsed = parseFlags(args)
+        guard
+            let pluginID = parsed.values["--plugin"], ManagedAccountPlugin(rawValue: pluginID) != nil,
+            let providerID = parsed.values["--provider"], !providerID.isEmpty,
+            let rawURL = parsed.values["--url"],
+            let rawAuth = parsed.values["--auth"],
+            let expectedAuth = VaultAuthHeader.fromCLIFlag(rawAuth) else {
+            throw VaultError.processFailure("Missing or invalid arguments for `exists`. Expected --plugin, --provider, --url, --auth.")
+        }
+        let capability = VaultKeychainClient.liveValue.capabilityStatus()
+        if case let .unavailable(reason) = capability {
+            throw VaultError.unavailable(reason)
+        }
+        let normalizedExpected = try VaultLaunchSpec.normalizedBaseURLString(rawURL)
+        let expectedRevision = parsed.values["--expect-revision"]
+        let keychainExists = try VaultKeychainClient.liveValue.existsThrowing(pluginID, providerID)
+        let metadataMatches: Bool
+        if let meta = try VaultMetadataStore().metadataThrowing(pluginID: pluginID, providerID: providerID),
+           let normalizedBound = try? VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl) {
+            let revisionMatches = expectedRevision == nil || (meta.revision != nil && meta.revision == expectedRevision)
+            metadataMatches = normalizedBound == normalizedExpected && meta.authHeader == expectedAuth && revisionMatches
+        } else {
+            metadataMatches = false
+        }
+        struct Reply: Encodable {
+            let exists: Bool
+            let metadata_matches: Bool
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(Reply(exists: keychainExists, metadata_matches: metadataMatches))
+        print(String(decoding: data, as: UTF8.self))
+    }
+
+    /// Authorizes a single Vault proxy session (one Touch ID prompt) before the
+    /// Host terminates an existing Agent on restart, prints ONLY loopback URL +
+    /// placeholder token + one-shot lifecycle socket path, and keeps the proxy
+    /// alive strictly until `exec-session` (the restarted Agent wrapper) exits.
+    private static func runServeSession(_ args: [String]) async throws {
+        let parsed = parseFlags(args)
+        guard
+            let pluginID = parsed.values["--plugin"], ManagedAccountPlugin(rawValue: pluginID) != nil,
+            let providerID = parsed.values["--provider"], !providerID.isEmpty,
+            let expectURL = parsed.values["--expect-url"], !expectURL.isEmpty else {
+            throw VaultError.processFailure("Missing required serve-session options (--plugin, --provider, --expect-url).")
+        }
+        let promptReason = "Unlock \(pluginID) API key '\(providerID)' for \(expectURL)"
+        let record = try await VaultKeychainClient.liveValue.load(pluginID, providerID, promptReason)
+        try VaultProcessSupervisor.verifyOriginBinding(expectURL: expectURL, record: record)
+
+        let lifecycle = try VaultSessionLifecycleServer()
+        let proxy = try EphemeralSecretProxy(
+            configuration: .init(
+                allowedBaseURL: record.allowedBaseUrl,
+                authHeader: record.authHeader
+            ),
+            secret: record.secret
+        )
+        do {
+            _ = try await proxy.start()
+        } catch {
+            lifecycle.cleanup()
+            throw error
+        }
+        let localURL = await proxy.localBaseURL
+
+        struct ReadyPayload: Encodable {
+            let local_base_url: String
+            let placeholder_token: String
+            let session_socket: String
+            let state: String
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let readyData = try encoder.encode(ReadyPayload(
+            local_base_url: localURL,
+            placeholder_token: proxy.placeholderToken,
+            session_socket: lifecycle.socketPath,
+            state: "ready"
+        ))
+        FileHandle.standardOutput.write(readyData)
+        FileHandle.standardOutput.write(Data("\n".utf8))
+
+        await lifecycle.waitForLifecycleEnd(
+            stdinFD: STDIN_FILENO,
+            watchSignals: true,
+            attachTimeout: .seconds(15),
+            onAttached: { spawned in
+                let reply = spawned ? "{\"state\":\"attached\"}\n" : "{\"state\":\"spawn_failed\"}\n"
+                FileHandle.standardOutput.write(Data(reply.utf8))
+            }
+        )
+        await proxy.stop()
+    }
+
+    /// Lightweight, non-prompting foreground wrapper used by `agent restart` to
+    /// tie `serve-session` strictly to the restarted Agent process rather than
+    /// the persistent tmux pane shell.
+    private static func runExecSession(_ args: [String]) async throws -> Int32 {
+        guard let delimiter = args.firstIndex(of: "--"), delimiter + 1 < args.count else {
+            throw VaultError.processFailure("Expected `-- <command> [args...]` after exec-session options.")
+        }
+        let optionArgs = Array(args[..<delimiter])
+        let targetCommand = args[delimiter + 1]
+        let targetArgs = Array(args[(delimiter + 2)...])
+        let parsed = parseFlags(optionArgs)
+        guard let socketPath = parsed.values["--socket"], !socketPath.isEmpty else {
+            throw VaultError.processFailure("Missing required --socket option for exec-session.")
+        }
+        return try await VaultSessionLifecycleClient.runAndWait(
+            socketPath: socketPath,
+            command: targetCommand,
+            arguments: targetArgs,
+            environment: ProcessInfo.processInfo.environment
+        )
+    }
+
+    /// Non-interactive preflight check run before destructive operations (such
+    /// as `agent restart`) so locked-screen / missing-profile / URL-mismatch
+    /// errors fail immediately without killing the running agent or triggering
+    /// a duplicate Touch ID prompt.
+    private static func runPreflight(_ args: [String]) throws {
+        let parsed = parseFlags(args)
+        guard
+            let pluginID = parsed.values["--plugin"], ManagedAccountPlugin(rawValue: pluginID) != nil,
+            let providerID = parsed.values["--provider"], !providerID.isEmpty,
+            let expectURL = parsed.values["--expect-url"], !expectURL.isEmpty else {
+            throw VaultError.processFailure("Missing required preflight options (--plugin, --provider, --expect-url).")
+        }
+        let capability = VaultKeychainClient.liveValue.capabilityStatus()
+        if case let .unavailable(reason) = capability {
+            throw VaultError.unavailable(reason)
+        }
+        let normalizedExpected = try VaultLaunchSpec.normalizedBaseURLString(expectURL)
+        if let meta = VaultMetadataStore().metadata(pluginID: pluginID, providerID: providerID) {
+            let normalizedBound = try VaultLaunchSpec.normalizedBaseURLString(meta.allowedBaseUrl)
+            guard normalizedExpected == normalizedBound else {
+                throw VaultError.urlMismatch(expected: normalizedExpected, bound: normalizedBound)
+            }
+        }
+        if !(try VaultKeychainClient.liveValue.existsThrowing(pluginID, providerID)) {
+            throw VaultError.notFound("No CtrlXVault credential stored for \(pluginID)/\(providerID).")
+        }
+        if isScreenLockedOrHeadless() {
+            throw VaultError.touchIDRequired(
+                "Mac is locked or non-interactive. Unlock the Mac and approve Touch ID for CtrlXVault."
+            )
+        }
+        let context = LAContext()
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+            throw VaultError.touchIDRequired(
+                "Touch ID or macOS password authentication is currently unavailable on this Mac (\(authError?.localizedDescription ?? "interaction disallowed")). Unlock the Mac and retry."
+            )
+        }
+        print("ready")
+    }
+
+    private static func isScreenLockedOrHeadless() -> Bool {
+        guard let sessionInfo = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return true
+        }
+        if let locked = sessionInfo["CGSSessionScreenIsLocked"] as? Bool, locked {
+            return true
+        }
+        if let lockedNum = sessionInfo["CGSSessionScreenIsLocked"] as? NSNumber, lockedNum.boolValue {
+            return true
+        }
+        if let onConsole = sessionInfo["kCGSSessionOnConsoleKey"] as? Bool, !onConsole {
+            return true
+        }
+        if let onConsoleNum = sessionInfo["kCGSSessionOnConsoleKey"] as? NSNumber, !onConsoleNum.boolValue {
+            return true
+        }
+        return false
+    }
+
+    private static func runStatus(_ args: [String]) throws {
+        let wantsJSON = args.contains("--json")
+        let status = VaultKeychainClient.liveValue.capabilityStatus()
+        if wantsJSON {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(status)
+            print(String(decoding: data, as: UTF8.self))
+        } else {
+            switch status {
+            case let .available(accessGroup, teamID):
+                print("CtrlXVault available (team: \(teamID), access group: \(accessGroup))")
+            case let .unavailable(reason):
+                print("CtrlXVault unavailable: \(reason.message)")
+            }
+        }
+    }
+
+    private static func runSet(_ args: [String]) async throws {
+        let parsed = parseFlags(args)
+        guard
+            let pluginID = parsed.values["--plugin"], ManagedAccountPlugin(rawValue: pluginID) != nil,
+            let providerID = parsed.values["--provider"], !providerID.isEmpty,
+            !ManagedSubscriptionProviderID.isReservedCustomProviderID(providerID, pluginID: pluginID),
+            let rawURL = parsed.values["--url"],
+            let rawAuth = parsed.values["--auth"],
+            let authHeader = VaultAuthHeader.fromCLIFlag(rawAuth) else {
+            throw VaultError.processFailure("Missing or invalid arguments for `set`. Expected --plugin, --provider, --url (https://...), --auth.")
+        }
+        let normalizedURL = try VaultLaunchSpec.normalizedBaseURLString(rawURL)
+
+        let secret: String
+        if parsed.flags.contains("--secret-stdin") || isatty(STDIN_FILENO) == 0 {
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            secret = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            secret = try readSecretFromTTY(prompt: "API key for \(pluginID)/\(providerID) (\(normalizedURL)): ")
+        }
+        guard !secret.isEmpty, secret.utf8.count <= 8_192, !secret.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw VaultError.processFailure("API key must be non-empty, <= 8192 bytes, and contain no control characters.")
+        }
+
+        let record = VaultProviderSecretRecord(
+            pluginID: pluginID,
+            providerID: providerID,
+            allowedBaseUrl: normalizedURL,
+            authHeader: authHeader,
+            secret: secret
+        )
+        let reason = "Save API key for \(pluginID) provider '\(providerID)' bound to \(normalizedURL)"
+        let metadata = try await VaultMetadataStore().storeSecretAtomically(
+            record: record,
+            reason: reason,
+            keychain: .liveValue,
+            ifAbsent: parsed.flags.contains("--if-absent")
+        )
+        if parsed.flags.contains("--json") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(metadata)
+            print(String(decoding: data, as: UTF8.self))
+        } else {
+            print("Stored \(pluginID)/\(providerID) bound to \(normalizedURL) in CtrlXVault.")
+        }
+    }
+
+    private static func runRemove(_ args: [String]) async throws {
+        let parsed = parseFlags(args)
+        guard
+            let pluginID = parsed.values["--plugin"], ManagedAccountPlugin(rawValue: pluginID) != nil,
+            let providerID = parsed.values["--provider"], !providerID.isEmpty else {
+            throw VaultError.processFailure("Missing --plugin or --provider for `rm`.")
+        }
+        let expectedRevision = parsed.values["--if-revision"]
+        let reason = "Delete API key for \(pluginID) provider '\(providerID)' from CtrlXVault"
+        try await VaultMetadataStore().removeSecretAtomically(
+            pluginID: pluginID,
+            providerID: providerID,
+            reason: reason,
+            keychain: .liveValue,
+            expectedRevision: expectedRevision
+        )
+        print("Removed \(pluginID)/\(providerID) from CtrlXVault.")
+    }
+
+    private static func runProxy(
+        _ args: [String],
+        statusFilePath: String?,
+        onChildReady: @escaping @Sendable () -> Void
+    ) async throws -> Int32 {
+        guard let delimiter = args.firstIndex(of: "--"), delimiter + 1 < args.count else {
+            throw VaultError.processFailure("Expected `-- <command> [args...]` after proxy options.")
+        }
+        let optionArgs = Array(args[..<delimiter])
+        let targetCommand = args[delimiter + 1]
+        let targetArgs = Array(args[(delimiter + 2)...])
+
+        let parsed = parseFlags(optionArgs)
+        guard
+            let pluginID = parsed.values["--plugin"], ManagedAccountPlugin(rawValue: pluginID) != nil,
+            let providerID = parsed.values["--provider"], !providerID.isEmpty,
+            let expectURL = parsed.values["--expect-url"], !expectURL.isEmpty,
+            let envKey = parsed.values["--env-key"], !envKey.isEmpty else {
+            throw VaultError.processFailure("Missing required proxy options (--plugin, --provider, --expect-url, --env-key).")
+        }
+        let unsetKeys = (parsed.values["--unset"] ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        let request = VaultProcessSupervisor.ProxyLaunchRequest(
+            pluginID: pluginID,
+            providerID: providerID,
+            expectURL: expectURL,
+            envKey: envKey,
+            baseURLEnvKey: parsed.values["--base-url-env"],
+            unsetKeys: unsetKeys,
+            targetCommand: targetCommand,
+            targetArguments: targetArgs
+        )
+        return try await VaultProcessSupervisor().run(
+            request,
+            keychain: .liveValue,
+            beforeSpawn: {
+                if let statusFilePath {
+                    try VaultLaunchHandshake.verifyActive(statusFilePath: statusFilePath)
+                }
+            },
+            onReady: { childPID in
+                if let statusFilePath {
+                    try VaultLaunchHandshake.writeStatusStrict(
+                        VaultLaunchStatusEvent(state: "ready", childPID: childPID),
+                        to: statusFilePath
+                    )
+                }
+                onChildReady()
+            }
+        )
+    }
+
+    private static func extractPreDelimiterFlag(_ name: String, from args: [String]) -> String? {
+        let prefix = args.firstIndex(of: "--").map { Array(args[..<$0]) } ?? args
+        guard let idx = prefix.firstIndex(of: name), idx + 1 < prefix.count else {
+            return nil
+        }
+        return prefix[idx + 1]
+    }
+
+    private static func writeLaunchStatus(_ event: VaultLaunchStatusEvent, to path: String) {
+        try? VaultLaunchHandshake.writeStatusStrict(event, to: path)
+    }
+
+    private static func parseFlags(_ args: [String]) -> (values: [String: String], flags: Set<String>) {
+        VaultHelperClient.parseHelperFlags(args)
+    }
+
+    private static func readSecretFromTTY(prompt: String) throws -> String {
+        guard let cString = getpass(prompt) else {
+            throw VaultError.processFailure("Failed to read secret from TTY.")
+        }
+        defer {
+            let length = strlen(cString)
+            if length > 0 {
+                _ = memset_s(cString, length, 0, length)
+            }
+        }
+        return String(cString: cString).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private struct JSONErrorEnvelope: Encodable {
+        struct Detail: Encodable {
+            let code: String
+            let message: String
+        }
+
+        let id: String
+        let ok: Bool
+        let error: Detail
+    }
+
+    private static func writeError(code: String, message: String, format: String? = nil) {
+        if format?.lowercased() == "json" {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let data = try? encoder.encode(JSONErrorEnvelope(id: UUID().uuidString, ok: false, error: .init(code: code, message: message))) {
+                FileHandle.standardOutput.write(data)
+                FileHandle.standardOutput.write(Data("\n".utf8))
+                return
+            }
+        }
+        let line = "[\(code)] \(message)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+}
+
+private final class AtomicLaunchFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var launched = false
+
+    func markLaunched() {
+        lock.withLock { launched = true }
+    }
+
+    var hasLaunched: Bool {
+        lock.withLock { launched }
+    }
+}

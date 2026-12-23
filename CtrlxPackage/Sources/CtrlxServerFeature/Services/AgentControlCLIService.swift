@@ -2,6 +2,7 @@
     import CtrlxCommon
     import CtrlxNetworking
     import CtrlxPluginProtocol
+    import CtrlxVaultProtocol
     import Dependencies
     import Foundation
 
@@ -43,6 +44,8 @@
                 case .invalidParams: "invalid_params"
                 }
                 return .init(id: request.id, error: .init(code: code, message: error.localizedDescription))
+            } catch let error as VaultError {
+                return .init(id: request.id, error: .init(code: error.errorCode, message: error.localizedDescription))
             } catch {
                 return .init(id: request.id, error: .init(code: "agent_control_failed", message: error.localizedDescription))
             }
@@ -589,6 +592,7 @@
                 "revision": shortcutPrefs.revision.map { .int(Int($0)) } ?? .null,
             ])
             let liveTarget = coordinator.windowManager.liveAgentControlTarget(forPane: paneID) ?? state?.agentControlTarget
+            let accountIdentity = coordinator.resolvePaneAccountIdentity(paneID: paneID)
             return [
                 "pane_id": .string(paneID),
                 "room": .string(paneInfo.sessionName),
@@ -598,6 +602,8 @@
                 "command": .string(paneInfo.command),
                 "has_agent_session": .bool(state?.agentSession != nil),
                 "plugin_id": state?.agentSession.map { .string($0.pluginID) } ?? .null,
+                "provider_id": accountIdentity.providerID.map(JSONValue.string) ?? .null,
+                "account_alias": accountIdentity.accountAlias.map(JSONValue.string) ?? .null,
                 "agent_state": APIPaneInfo.cliStateName(for: state?.agentSession).map(JSONValue.string) ?? .null,
                 "runtime_id": state?.agentSession?.processRuntimeID.map(JSONValue.string) ?? .null,
                 "claude_session_id": state?.claudeSessionID.map(JSONValue.string) ?? .null,
@@ -777,6 +783,7 @@
 
         func makeAPIPaneInfo(pane: PaneInfo) -> APIPaneInfo {
             let state = windowManager.paneStates[pane.paneId]
+            let accountIdentity = resolvePaneAccountIdentity(paneID: pane.paneId)
             return APIPaneInfo(
                 id: pane.paneId,
                 index: pane.paneIndex,
@@ -794,7 +801,9 @@
                 yoloMode: state?.agentSession != nil ? state?.yoloMode : nil,
                 permissionMode: state?.permissionMode,
                 hasOpenForm: state?.agentSession?.state.openForm != nil,
-                progress: state?.progress
+                progress: state?.progress,
+                providerID: accountIdentity.providerID,
+                accountAlias: accountIdentity.accountAlias
             )
         }
     }
