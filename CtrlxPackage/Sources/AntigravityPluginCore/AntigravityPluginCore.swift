@@ -312,6 +312,10 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         }
     }
 
+    public nonisolated var serializesConfigRoots: Bool {
+        true
+    }
+
     public func install(configRoot: String?) async throws -> InstallResult {
         let (_, changed) = try await synchronizePlugin(configRoot: configRoot, reinstall: false)
         return changed ? .installed(message: "Antigravity CtrlX plugin installed.") : .alreadyInstalled
@@ -337,8 +341,10 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     private func synchronizePlugin(configRoot: String?, reinstall: Bool) async throws -> (PluginInstallStatus, Bool) {
+        try Task.checkCancellation()
         let target = try await bundledPluginVersion()
         let before = await sidecar.installStatus(configRoot: configRoot)
+        try Task.checkCancellation()
         if case let .installed(version) = before, version == nil || !AgentPluginResourceClient.isVersion(version ?? "") {
             throw AgentPluginInstallError("Cannot verify the installed Antigravity plugin version. Check the native plugin before retrying.")
         }
@@ -351,7 +357,9 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         // The sidecar validates ownership and replaces its native cached plugin.
         // Do not uninstall first: a failed install should retain the old plugin.
         _ = try await sidecar.install(configRoot: configRoot)
+        try Task.checkCancellation()
         let after = await sidecar.installStatus(configRoot: configRoot)
+        try Task.checkCancellation()
         guard
             case let .installed(version) = after, let version,
             AgentPluginResourceClient.isVersion(version),

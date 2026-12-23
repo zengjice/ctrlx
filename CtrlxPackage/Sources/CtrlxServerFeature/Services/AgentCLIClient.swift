@@ -21,6 +21,10 @@
             case .antigravity: "Antigravity CLI" }
         }
 
+        var cliDisplayName: String {
+            name.hasSuffix(" CLI") ? name : "\(name) CLI"
+        }
+
         var command: String {
             switch self { case .codex: "codex"
             case .claudeCode: "claude"

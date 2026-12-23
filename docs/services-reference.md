@@ -956,10 +956,17 @@ change signing, or automate Keychain, privacy, or administrator permission promp
 
 `AgentCLIProcess` streams bounded logs from private temporary files, supplies no
 interactive stdin, and stops its owned process group on cancellation or timeout.
-Closing the setup window continues the job; quitting CtrlX cancels it. Logs are
-kept in memory for this launch and can be copied. Cancellation is not rollback:
-the remaining installation is rechecked. Install, update and repair share the
-same serial job, cancellation and activity log. Each successful install verifies the
+Closing the setup window continues the job; quitting CtrlX cancels all active
+jobs. Logs are kept in memory for this launch and can be copied. Cancellation is
+not rollback: the remaining installation is rechecked. Batch **Install Selected**
+runs missing agents sequentially, while per-agent CLI **Update** and **Repair
+Launch** operations run in parallel across agents. For managed Homebrew or
+native installations, **Update** can be triggered directly from the CLI update
+banner (unmanaged installs link to **Review in Settings…** instead), while
+**Repair Launch** is triggered from **Agent Setup**. `AgentMaintenanceCoordinator`
+serializes CLI changes against plugin maintenance for the same agent and
+serializes Homebrew updates sharing the same prefix, while independent agents
+proceed concurrently. Each successful install verifies the
 native launcher and writes its absolute path to the plugin settings, preserving
 other fields and refusing to replace a command changed during installation.
 Existing launchers found only in known fallback locations outside the cached GUI
@@ -980,10 +987,18 @@ capability. It reads the **Agent-side** manifest shipped in this app
 (`plugin/codex/ctrlx/.codex-plugin/plugin.json` or
 `plugin/ctrlx/.claude-plugin/plugin.json`), not the sidecar manifest version.
 After startup, `AgentPluginInstallations` checks enabled local agents and their
-configured roots asynchronously. Known older installed versions produce a
-dismissible banner linking to that agent's settings. The check runs once per
-launch; unknown versions and query failures are not classified as up to date.
-No remote Host or Agent process is changed by checking.
+configured roots asynchronously (deduplicated by canonical physical config
+directory). Known older installed versions produce a dismissible banner that
+supports clicking **Update** directly in the background (with **Settings…** and
+post-update retry/dismissal states) when a bundled version is available and the
+agent is usable, or **Review in Settings…** otherwise. Independent plugins and distinct config roots of native-installer agents update
+in parallel while `AgentMaintenanceCoordinator` serializes updates targeting the
+same canonical config directory and coordinates with same-agent CLI updates.
+Because Antigravity shares a single-threaded sidecar, its config roots serialize
+plugin updates and status checks per plugin rather than sharing overlapping RPC
+timeouts. The check runs once per launch; unknown versions
+and query failures are not classified as up to date. No remote Host or Agent
+process is changed by checking.
 
 Shared skill changes must bump both Agent-side plugin manifest versions so
 existing installations can discover the update. Rebuilding the app includes the

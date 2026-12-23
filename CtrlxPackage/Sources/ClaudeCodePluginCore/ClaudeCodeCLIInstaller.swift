@@ -20,7 +20,8 @@ struct ClaudeCodeCLIInstaller {
     }
 
     private func run(_ args: [String], configRoot: String?, timeout: TimeInterval = 120) async throws -> ProcessResult {
-        try await processRunner.run("/usr/bin/env", [command] + args, env(for: configRoot), timeout)
+        try Task.checkCancellation()
+        return try await processRunner.runCancellable("/usr/bin/env", [command] + args, env(for: configRoot), timeout)
     }
 
     func install(configRoot: String?) async throws -> InstallResult {
@@ -49,10 +50,12 @@ struct ClaudeCodeCLIInstaller {
     }
 
     private func synchronize(configRoot: String?, reinstallSkills: Bool = false) async throws -> (PluginInstallStatus, Bool) {
+        try Task.checkCancellation()
         let targets = try await bundledVersions()
         // An already registered marketplace may reject add. Verify its actual
         // source before modifying either cached plugin.
         _ = try? await run(["plugin", "marketplace", "add", marketplaceSource.path], configRoot: configRoot, timeout: 60)
+        try Task.checkCancellation()
         try await verifyMarketplace(configRoot: configRoot)
         try await checked(["plugin", "marketplace", "update", "ctrlx"], configRoot: configRoot)
         let before = try await installedComponents(configRoot: configRoot)
@@ -60,6 +63,7 @@ struct ClaudeCodeCLIInstaller {
         // Update the former monolithic plugin first, removing its hooks before
         // installing the separate bridge. Retry repairs a partial installation.
         for (ref, target) in targets {
+            try Task.checkCancellation()
             let status = before[ref] ?? .notInstalled
             switch status {
             case let .installed(version):
@@ -85,6 +89,7 @@ struct ClaudeCodeCLIInstaller {
             }
             changed = true
         }
+        try Task.checkCancellation()
         let after = try await installedComponents(configRoot: configRoot)
         for (ref, target) in targets {
             guard
@@ -100,6 +105,7 @@ struct ClaudeCodeCLIInstaller {
     func uninstall(configRoot: String?) async throws {
         let installed = try await installedComponents(configRoot: configRoot)
         for ref in [Self.hooksRef, Self.pluginRef] {
+            try Task.checkCancellation()
             if case .installed = installed[ref] {
                 try await checked(["plugin", "uninstall", ref, "--scope", "user", "--keep-data"], configRoot: configRoot)
             }

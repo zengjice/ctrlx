@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import sqlite3
 from unittest.mock import patch
 import unittest
@@ -534,6 +535,81 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(process.returncode,0)
         self.assertIn(b'"result": null',process.stdout)
         self.assertIn(b'method_not_found',process.stdout)
+
+    def test_sigterm_cancels_active_cli_subprocess_and_skips_follow_up_commands(self):
+        skills = ROOT.parents[1]/'plugin/ctrlx/skills'
+        for operation in ('install', 'uninstall'):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                stage_tmp = root/'tmp'
+                stage_tmp.mkdir()
+                installed = root/'installed-ctrlx'
+                (installed/'scripts').mkdir(parents=True)
+                (installed/'scripts/hook.py').write_text('# CtrlX Antigravity hook\n', encoding='utf-8')
+                (root/'session-skills-root').write_text(str(skills), encoding='utf-8')
+                calls_log = root/'calls.log'
+                entered = root/'entered'
+                fake_agy = root/'fake-agy'
+                installed_json = json.dumps([dict(name='ctrlx', version='0.1.0', enabled=True, path=str(installed))])
+                block_on = 'validate' if operation == 'install' else 'list'
+                fake_agy.write_text(
+                    '#!/bin/sh\n'
+                    f'printf "%s\\n" "$*" >> "{calls_log}"\n'
+                    f'if [ "$1" = "plugin" ] && [ "$2" = "{block_on}" ]; then\n'
+                    f'  touch "{entered}"\n'
+                    '  sleep 0.75\n'
+                    'fi\n'
+                    'if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then\n'
+                    f"  printf '%s\\n' '{installed_json}'\n"
+                    'fi\n'
+                    'exit 0\n',
+                    encoding='utf-8',
+                )
+                fake_agy.chmod(0o700)
+
+                env = dict(
+                    os.environ,
+                    TMPDIR=str(stage_tmp),
+                    CTRLX_PLUGIN_ROOT=str(ROOT),
+                    CTRLX_INGRESS_SOCK=str(root/'ingress.sock'),
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, str(ROOT/'bin/sidecar')],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                try:
+                    def send(message):
+                        encoded = json.dumps(message).encode('utf-8')
+                        proc.stdin.write(b'Content-Length: ' + str(len(encoded)).encode() + b'\r\n\r\n' + encoded)
+                        proc.stdin.flush()
+
+                    send(dict(id=1, method='initialize', params=dict(settings=dict(command_path=str(fake_agy)))))
+                    send(dict(id=2, method=operation, params=dict(configRoot=str(root/'gemini'))))
+
+                    deadline = time.monotonic() + 5.0
+                    while not entered.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(entered.exists(), f'{operation} did not reach blocked CLI stage')
+
+                    proc.terminate()
+                    returncode = proc.wait(timeout=5)
+                    self.assertEqual(returncode, 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            stream.close()
+
+                time.sleep(0.9)
+                calls = calls_log.read_text(encoding='utf-8').splitlines() if calls_log.exists() else []
+                self.assertFalse(any('plugin install' in line for line in calls), calls)
+                self.assertFalse(any('plugin uninstall' in line for line in calls), calls)
+                self.assertEqual(list(stage_tmp.glob('ctrlx-agy-*')), [])
 
     def test_bundle_matches_canonical_plugin(self):
         bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'

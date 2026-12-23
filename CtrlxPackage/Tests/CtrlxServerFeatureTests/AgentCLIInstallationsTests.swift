@@ -374,7 +374,7 @@
             #expect(state.entries[.codex]?.error?.contains("changed") == true)
         }
 
-        @Test("Maintenance shares the serial queue and supports cancellation")
+        @Test("Same-agent maintenance serializes overlapping clicks and supports cancellation")
         func cancelMaintenance() async {
             let fixture = Fixture()
             await fixture.setTarget(managedCodex)
@@ -386,13 +386,552 @@
             var iterator = fixture.started.stream.makeAsyncIterator()
             _ = await iterator.next()
             state.maintain(.codex, action: .repair)
-            state.install([.claudeCode])
+            state.refresh(.codex)
             state.cancel()
             await state.waitForOperation()
             #expect(await fixture.maintained == [.update])
             #expect(await fixture.installed.isEmpty)
             #expect(!state.isBusy)
             #expect(state.entries[.codex]?.error?.contains("cancelled") == true)
+        }
+
+        @Test("CLI banner display name never duplicates CLI suffix")
+        func cliDisplayNames() {
+            #expect(InstallableAgentCLI.codex.cliDisplayName == "Codex CLI")
+            #expect(InstallableAgentCLI.claudeCode.cliDisplayName == "Claude Code CLI")
+            #expect(InstallableAgentCLI.antigravity.cliDisplayName == "Antigravity CLI")
+        }
+
+        private actor ParallelMaintenanceGate {
+            var active: Set<InstallableAgentCLI> = []
+            var maxConcurrent = 0
+            var activeHomebrew = 0
+            var maxConcurrentHomebrew = 0
+            var failAgents: Set<InstallableAgentCLI> = []
+            var unchangedAgents: Set<InstallableAgentCLI> = []
+            var holdAgents: Set<InstallableAgentCLI> = []
+            var releases: [InstallableAgentCLI: CheckedContinuation<Void, Error>] = [:]
+            var enteredOrder: [InstallableAgentCLI] = []
+            var statuses: [InstallableAgentCLI: AgentCLIAvailability] = [:]
+            var targets: [InstallableAgentCLI: AgentCLIManagedInstallation] = [:]
+            var latestVersions: [InstallableAgentCLI: String] = [:]
+
+            func setup(
+                agent: InstallableAgentCLI,
+                installedVersion: String,
+                latestVersion: String,
+                target: AgentCLIManagedInstallation
+            ) {
+                statuses[agent] = .available(path: target.launcherPath, version: installedVersion)
+                targets[agent] = target
+                latestVersions[agent] = latestVersion
+            }
+
+            func configure(
+                hold: Set<InstallableAgentCLI> = [],
+                fail: Set<InstallableAgentCLI> = [],
+                unchanged: Set<InstallableAgentCLI> = []
+            ) {
+                holdAgents = hold
+                failAgents = fail
+                unchangedAgents = unchanged
+            }
+
+            func inspect(_ agent: InstallableAgentCLI) -> AgentCLIAvailability {
+                statuses[agent] ?? .missing
+            }
+
+            func target(_ agent: InstallableAgentCLI) -> AgentCLIManagedInstallation? {
+                targets[agent]
+            }
+
+            func latest(_ agent: InstallableAgentCLI) -> String {
+                latestVersions[agent] ?? "0.0.0"
+            }
+
+            func release(_ agent: InstallableAgentCLI) {
+                holdAgents.remove(agent)
+                releases.removeValue(forKey: agent)?.resume()
+            }
+
+            func releaseAll() {
+                holdAgents.removeAll()
+                let pending = releases
+                releases.removeAll()
+                for continuation in pending.values {
+                    continuation.resume()
+                }
+            }
+
+            func isActive(_ agent: InstallableAgentCLI) -> Bool {
+                active.contains(agent)
+            }
+
+            func maintain(
+                _ target: AgentCLIManagedInstallation,
+                event: @Sendable (AgentCLIInstallEvent) async -> Void
+            ) async throws {
+                let agent = target.agent
+                active.insert(agent)
+                enteredOrder.append(agent)
+                maxConcurrent = max(maxConcurrent, active.count)
+                let isHomebrew = if case .homebrew = target.source {
+                    true
+                } else {
+                    false
+                }
+                if isHomebrew {
+                    activeHomebrew += 1
+                    maxConcurrentHomebrew = max(maxConcurrentHomebrew, activeHomebrew)
+                }
+                defer {
+                    active.remove(agent)
+                    if isHomebrew {
+                        activeHomebrew -= 1
+                    }
+                }
+                await event(.phase("Updating \(agent.name)"))
+                if holdAgents.contains(agent) {
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                            if Task.isCancelled {
+                                continuation.resume(throwing: CancellationError())
+                                return
+                            }
+                            if !holdAgents.contains(agent) {
+                                continuation.resume()
+                                return
+                            }
+                            releases[agent] = continuation
+                        }
+                    } onCancel: {
+                        Task { await self.cancelHeld(agent) }
+                    }
+                }
+                if failAgents.contains(agent) {
+                    throw AgentCLIError(message: "\(agent.id) download failed")
+                }
+                if !unchangedAgents.contains(agent), let latest = latestVersions[agent] {
+                    statuses[agent] = .available(path: target.launcherPath, version: latest)
+                }
+            }
+
+            private func cancelHeld(_ agent: InstallableAgentCLI) {
+                releases.removeValue(forKey: agent)?.resume(throwing: CancellationError())
+            }
+        }
+
+        private func makeParallel(
+            _ gate: ParallelMaintenanceGate,
+            coordinator: AgentMaintenanceCoordinator = AgentMaintenanceCoordinator(),
+            preferences: PreferencesService = .inMemory()
+        ) -> AgentCLIInstallations {
+            withDependencies {
+                $0[PreferencesService.self] = preferences
+                $0[AgentCLIClient.self] = .init(
+                    inspect: { agent, _ in await gate.inspect(agent) },
+                    install: { _, _ in },
+                    managedInstallation: { agent, _ in await gate.target(agent) },
+                    maintain: { _, target, event in try await gate.maintain(target, event: event) },
+                    latestVersion: { agent in await gate.latest(agent) }
+                )
+            } operation: {
+                AgentCLIInstallations(
+                    reminders: AgentUpdateReminderStore(channel: .cli, preferences: preferences),
+                    coordinator: coordinator,
+                    command: { $0.command },
+                    useInstalledCommand: { _, _, _ in }
+                )
+            }
+        }
+
+        private func nativeTarget(_ agent: InstallableAgentCLI) -> AgentCLIManagedInstallation {
+            let source: AgentCLIManagedInstallation.Source = switch agent {
+            case .codex: .nativeCodex(home: "/native/codex")
+            case .claudeCode: .nativeClaude(home: "/native/claude")
+            case .antigravity: .nativeAntigravity(home: "/native/agy")
+            }
+            return .init(agent: agent, launcherPath: agent.nativePath(), binaryPath: "/native/bin/\(agent.command)", source: source)
+        }
+
+        @Test("Clicking Update across multiple native CLIs runs all upgrades in parallel in the background")
+        func parallelBannerCLIUpdates() async throws {
+            let gate = ParallelMaintenanceGate()
+            for agent in InstallableAgentCLI.allCases {
+                await gate.setup(agent: agent, installedVersion: "1.0.0", latestVersion: "1.1.0", target: nativeTarget(agent))
+            }
+            await gate.configure(hold: Set(InstallableAgentCLI.allCases))
+            let state = makeParallel(gate)
+            state.start()
+            await state.waitForOperation()
+            #expect(state.updates.count == 3)
+
+            // Clicking Update on the first pending banner immediately surfaces the next one.
+            let first = try #require(state.updates.first)
+            state.startBannerUpdate(first)
+            #expect(state.updates.count == 2)
+            #expect(!state.updates.contains(where: { $0.agent == first.agent }))
+
+            let second = try #require(state.updates.first)
+            state.startBannerUpdate(second)
+            #expect(state.updates.count == 1)
+
+            let third = try #require(state.updates.first)
+            state.startBannerUpdate(third)
+            #expect(state.updates.isEmpty)
+            #expect(state.activeUpdates.count == 3)
+
+            for _ in 0..<100 where await gate.active.count < 3 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(await gate.maxConcurrent == 3)
+
+            await gate.releaseAll()
+            await state.waitForOperation()
+
+            #expect(!state.isBusy)
+            #expect(state.activeUpdates.isEmpty)
+            #expect(state.updates.isEmpty)
+            #expect(state.bannerOutcomeItems.count == 3)
+            for item in state.bannerOutcomeItems {
+                #expect(item.outcome == .succeeded(installedVersion: "1.1.0"))
+            }
+            state.dismissSucceededBannerOutcomes()
+            #expect(state.bannerOutcomeItems.isEmpty)
+        }
+
+        @Test("Same-prefix Homebrew CLI updates serialize while native CLI updates run in parallel")
+        func homebrewUpdatesSerializeWhileNativeRunsInParallel() async throws {
+            let gate = ParallelMaintenanceGate()
+            let brewCodex = AgentCLIManagedInstallation(
+                agent: .codex, launcherPath: "/opt/homebrew/bin/codex",
+                binaryPath: "/opt/homebrew/Caskroom/codex/1/bin/codex",
+                source: .homebrew(prefix: "/opt/homebrew", cask: "codex")
+            )
+            let brewClaude = AgentCLIManagedInstallation(
+                agent: .claudeCode, launcherPath: "/opt/homebrew/bin/claude",
+                binaryPath: "/opt/homebrew/Caskroom/claude-code/1/claude",
+                source: .homebrew(prefix: "/opt/homebrew", cask: "claude-code")
+            )
+            await gate.setup(agent: .codex, installedVersion: "1.0.0", latestVersion: "1.1.0", target: brewCodex)
+            await gate.setup(agent: .claudeCode, installedVersion: "2.0.0", latestVersion: "2.1.0", target: brewClaude)
+            await gate.setup(agent: .antigravity, installedVersion: "1.6.1", latestVersion: "1.6.2", target: nativeTarget(.antigravity))
+            await gate.configure(hold: [.codex, .antigravity])
+
+            let state = makeParallel(gate)
+            state.start()
+            await state.waitForOperation()
+
+            let codexUpdate = try #require(state.updates.first(where: { $0.agent == .codex }))
+            state.startBannerUpdate(codexUpdate)
+            for _ in 0..<100 where await !gate.isActive(.codex) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            let claudeUpdate = try #require(state.updates.first(where: { $0.agent == .claudeCode }))
+            let agyUpdate = try #require(state.updates.first(where: { $0.agent == .antigravity }))
+            state.startBannerUpdate(claudeUpdate)
+            state.startBannerUpdate(agyUpdate)
+
+            for _ in 0..<100 {
+                if await gate.isActive(.antigravity), state.entries[.claudeCode]?.phase == "Waiting for Homebrew" {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(await gate.isActive(.codex))
+            #expect(await gate.isActive(.antigravity))
+            #expect(await !gate.isActive(.claudeCode))
+            #expect(state.entries[.claudeCode]?.phase == "Waiting for Homebrew")
+
+            await gate.releaseAll()
+            await state.waitForOperation()
+
+            #expect(await gate.maxConcurrentHomebrew == 1)
+            #expect(await gate.maxConcurrent >= 2)
+            #expect(state.updates.isEmpty)
+            #expect(state.bannerOutcomeItems.count == 3)
+            for item in state.bannerOutcomeItems {
+                if case .succeeded = item.outcome {
+                    continue
+                }
+                Issue.record("Expected succeeded outcome for \(item.agent), got \(item.outcome)")
+            }
+        }
+
+        @Test("Banner failures support retry, dismissal, unchanged-version detection, and update-only cancellation")
+        func bannerFailureRetryAndCancelUpdates() async throws {
+            let gate = ParallelMaintenanceGate()
+            await gate.setup(agent: .codex, installedVersion: "1.0.0", latestVersion: "1.1.0", target: nativeTarget(.codex))
+            await gate.setup(agent: .claudeCode, installedVersion: "2.0.0", latestVersion: "2.1.0", target: nativeTarget(.claudeCode))
+            await gate.setup(agent: .antigravity, installedVersion: "1.6.1", latestVersion: "1.6.2", target: nativeTarget(.antigravity))
+            await gate.configure(fail: [.codex], unchanged: [.claudeCode])
+
+            let state = makeParallel(gate)
+            state.start()
+            await state.waitForOperation()
+
+            let codexUpdate = try #require(state.updates.first(where: { $0.agent == .codex }))
+            let claudeUpdate = try #require(state.updates.first(where: { $0.agent == .claudeCode }))
+            let agyUpdate = try #require(state.updates.first(where: { $0.agent == .antigravity }))
+            state.startBannerUpdate(codexUpdate)
+            state.startBannerUpdate(claudeUpdate)
+            state.startBannerUpdate(agyUpdate)
+            await state.waitForOperation()
+
+            #expect(state.bannerOutcomes[.antigravity] == .succeeded(installedVersion: "1.6.2"))
+            if case let .failed(version, message) = state.bannerOutcomes[.codex] {
+                #expect(version == "1.1.0")
+                #expect(message.contains("download failed"))
+            } else {
+                Issue.record("Expected failed outcome for codex")
+            }
+            if case let .failed(version, message) = state.bannerOutcomes[.claudeCode] {
+                #expect(version == "2.1.0")
+                #expect(message.contains("still on v2.0.0"))
+            } else {
+                Issue.record("Expected unchanged-version failure for claude-code")
+            }
+
+            // Dismissing a failed outcome suppresses re-prompting that version.
+            state.dismissBannerOutcome(.claudeCode)
+            #expect(state.bannerOutcomes[.claudeCode] == nil)
+            #expect(!state.updates.contains(where: { $0.agent == .claudeCode }))
+
+            // Retrying a failed banner update clears the failure and succeeds once fixed.
+            await gate.configure()
+            state.retryBannerUpdate(.codex)
+            await state.waitForOperation()
+            #expect(state.bannerOutcomes[.codex] == .succeeded(installedVersion: "1.1.0"))
+
+            // cancelUpdates() cancels only active .update operations, leaving independent .repair untouched.
+            await gate.setup(agent: .codex, installedVersion: "1.1.0", latestVersion: "1.2.0", target: nativeTarget(.codex))
+            state.refresh(.codex)
+            await state.waitForOperation()
+            await gate.configure(hold: [.codex, .antigravity])
+            let nextCodex = try #require(state.updates.first(where: { $0.agent == .codex }))
+            state.startBannerUpdate(nextCodex)
+            state.maintain(.antigravity, action: .repair)
+            for _ in 0..<100 {
+                if await gate.isActive(.codex), await gate.isActive(.antigravity) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            state.cancelUpdates()
+            for _ in 0..<100 where state.isBusy(.codex) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(!state.isBusy(.codex))
+            #expect(state.isBusy(.antigravity))
+            await gate.release(.antigravity)
+            await state.waitForOperation()
+            #expect(state.entries[.antigravity]?.error == nil)
+        }
+
+        @Test("Banner retry preserves original target version and rejects unparseable installed versions")
+        func retryPreservesTargetVersionAndRejectsUnparseableInstalledVersion() async throws {
+            actor RetryGate {
+                var status: AgentCLIAvailability = .available(path: "/native/bin/codex", version: "codex-cli 1.0.0")
+                var target: AgentCLIManagedInstallation?
+                var latest = "1.1.0"
+                var attempt = 0
+                var postFailureStatus: AgentCLIAvailability = .unavailable("temporary --version error")
+                var retryResultStatus: AgentCLIAvailability = .available(path: "/native/bin/codex", version: "codex-cli 1.0.0")
+
+                func setTarget(_ value: AgentCLIManagedInstallation) {
+                    target = value
+                }
+
+                func setRetryResult(_ value: AgentCLIAvailability) {
+                    retryResultStatus = value
+                }
+
+                func inspect() -> AgentCLIAvailability {
+                    status
+                }
+
+                func managed() -> AgentCLIManagedInstallation? {
+                    target
+                }
+
+                func latestVersion() -> String {
+                    latest
+                }
+
+                func maintain() throws {
+                    attempt += 1
+                    if attempt == 1 {
+                        status = postFailureStatus
+                        throw AgentCLIError(message: "temporary installer failure")
+                    }
+                    status = retryResultStatus
+                }
+            }
+
+            let gate = RetryGate()
+            await gate.setTarget(nativeTarget(.codex))
+            let state = withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[AgentCLIClient.self] = .init(
+                    inspect: { agent, _ in agent == .codex ? await gate.inspect() : .missing },
+                    install: { _, _ in },
+                    managedInstallation: { agent, _ in agent == .codex ? await gate.managed() : nil },
+                    maintain: { _, _, _ in try await gate.maintain() },
+                    latestVersion: { agent in agent == .codex ? await gate.latestVersion() : "0.0.0" }
+                )
+            } operation: {
+                AgentCLIInstallations(
+                    reminders: .inMemory(channel: .cli),
+                    command: { $0.command },
+                    useInstalledCommand: { _, _, _ in }
+                )
+            }
+            state.start()
+            await state.waitForOperation()
+
+            let update = try #require(state.updates.first(where: { $0.agent == .codex }))
+            #expect(update.latestVersion == "1.1.0")
+
+            // 1. First attempt fails and post-failure check temporarily clears latestVersion.
+            state.startBannerUpdate(update)
+            await state.waitForOperation()
+            #expect(state.entries[.codex]?.latestVersion == nil)
+            #expect(state.entries[.codex]?.managedInstallation != nil)
+            if case let .failed(version, _) = state.bannerOutcomes[.codex] {
+                #expect(version == "1.1.0")
+            } else {
+                Issue.record("Expected failed banner outcome preserving target 1.1.0")
+            }
+
+            // 2. Retrying when the CLI still reports 1.0.0 must NOT mark succeeded.
+            state.retryBannerUpdate(.codex)
+            await state.waitForOperation()
+            if case let .failed(version, message) = state.bannerOutcomes[.codex] {
+                #expect(version == "1.1.0")
+                #expect(message.contains("still on v1.0.0"))
+            } else {
+                Issue.record("Expected failed outcome when retry remains on 1.0.0, got \(String(describing: state.bannerOutcomes[.codex]))")
+            }
+
+            // 3. Retrying when inspect reports an unparseable version string must NOT mark succeeded.
+            await gate.setRetryResult(.available(path: "/native/bin/codex", version: "codex-cli (unknown)"))
+            state.retryBannerUpdate(.codex)
+            await state.waitForOperation()
+            if case let .failed(version, message) = state.bannerOutcomes[.codex] {
+                #expect(version == "1.1.0")
+                #expect(message.contains("could not be verified"))
+            } else {
+                Issue.record("Expected unverified failure for unparseable version, got \(String(describing: state.bannerOutcomes[.codex]))")
+            }
+
+            // 4. Retrying once the CLI actually upgrades to 1.1.0 succeeds cleanly.
+            await gate.setRetryResult(.available(path: "/native/bin/codex", version: "codex-cli 1.1.0"))
+            state.retryBannerUpdate(.codex)
+            await state.waitForOperation()
+            #expect(state.bannerOutcomes[.codex] == .succeeded(installedVersion: "1.1.0"))
+        }
+
+        @Test("Finishing an earlier install batch does not clear state of an active retry for a previously failed agent")
+        func oldInstallBatchCompletionPreservesRetriedAgentState() async throws {
+            actor BatchInstallGate {
+                var statuses: [InstallableAgentCLI: AgentCLIAvailability] = [
+                    .codex: .missing,
+                    .claudeCode: .missing,
+                    .antigravity: .available(path: "/native/agy", version: "1.6.2"),
+                ]
+                var codexAttempts = 0
+                var active: Set<InstallableAgentCLI> = []
+                var continuations: [InstallableAgentCLI: CheckedContinuation<Void, Never>] = [:]
+
+                func inspect(_ agent: InstallableAgentCLI) -> AgentCLIAvailability {
+                    statuses[agent] ?? .missing
+                }
+
+                func isActive(_ agent: InstallableAgentCLI) -> Bool {
+                    active.contains(agent)
+                }
+
+                func release(_ agent: InstallableAgentCLI) {
+                    continuations.removeValue(forKey: agent)?.resume()
+                }
+
+                func install(_ agent: InstallableAgentCLI, event: @Sendable (AgentCLIInstallEvent) async -> Void) async throws {
+                    if agent == .codex {
+                        codexAttempts += 1
+                        if codexAttempts == 1 {
+                            throw AgentCLIError(message: "first attempt failed")
+                        }
+                    }
+                    active.insert(agent)
+                    defer { active.remove(agent) }
+                    await event(.phase("Running official installer"))
+                    await withCheckedContinuation { continuations[agent] = $0 }
+                    statuses[agent] = .available(path: agent.nativePath(), version: "1.2.3")
+                }
+            }
+
+            let gate = BatchInstallGate()
+            let state = withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[AgentCLIClient.self] = .init(
+                    inspect: { agent, _ in await gate.inspect(agent) },
+                    install: { agent, event in try await gate.install(agent, event: event) },
+                    managedInstallation: { _, _ in nil },
+                    maintain: { _, _, _ in },
+                    latestVersion: { _ in "0.0.0" }
+                )
+            } operation: {
+                AgentCLIInstallations(
+                    reminders: .inMemory(channel: .cli),
+                    command: { $0.command },
+                    useInstalledCommand: { _, _, _ in }
+                )
+            }
+            state.start()
+            await state.waitForOperation()
+
+            // Batch 1 installs [codex, claudeCode]: codex fails immediately, claudeCode holds.
+            state.install([.codex, .claudeCode])
+            for _ in 0..<100 {
+                if !state.isBusy(.codex), await gate.isActive(.claudeCode) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(!state.isBusy(.codex))
+            #expect(state.entries[.codex]?.error == "first attempt failed")
+            #expect(state.isBusy(.claudeCode))
+
+            // Batch 2 retries codex while Batch 1 is still finishing claudeCode.
+            state.install([.codex])
+            for _ in 0..<100 {
+                if await gate.isActive(.codex), state.entries[.codex]?.phase == "Running official installer" {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(state.isBusy(.codex))
+            #expect(state.isPerformingOperation)
+
+            // Let Batch 1 finish claudeCode and run its defer block.
+            await gate.release(.claudeCode)
+            for _ in 0..<100 where state.isBusy(.claudeCode) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+
+            // Batch 2 for codex MUST still report busy, performing operation, phase, and startedAt.
+            #expect(await gate.isActive(.codex))
+            #expect(state.isBusy(.codex))
+            #expect(state.isPerformingOperation)
+            #expect(state.entries[.codex]?.phase == "Running official installer")
+            #expect(state.entries[.codex]?.startedAt != nil)
+
+            await gate.release(.codex)
+            await state.waitForOperation()
+            #expect(!state.isBusy)
+            #expect(state.entries[.codex]?.error == nil)
+            #expect(state.entries[.codex]?.availability == .available(path: InstallableAgentCLI.codex.nativePath(), version: "1.2.3"))
         }
     }
 #endif
