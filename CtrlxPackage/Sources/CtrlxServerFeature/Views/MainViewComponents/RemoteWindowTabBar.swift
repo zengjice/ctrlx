@@ -311,26 +311,37 @@ struct RemoteWindowTabBar: View {
         let payload = TabDragPayload.file(tab.id)
         let onRight = isOnRight(payload)
         let selected = onRight ? selectedRight == payload : sessionTabs?.selectedFileTabId == tab.id
+        let title = tab.title
         return HStack(spacing: 0) {
             Button { onSelectFileTab?(tab.id) } label: {
-                Label(tab.title, symbol: .folder)
-                    .font(.system(.body, design: .monospaced))
-                    .lineLimit(1).padding(.horizontal, 10).padding(.vertical, 6)
-            }.buttonStyle(.plain)
-            TabReturnToMainButton(tab: payload, name: tab.title)
+                HStack(spacing: 4) {
+                    Symbols.folder.image
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    TabStripTitleText(title)
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(title)
+            .accessibilityLabel(title)
+            TabReturnToMainButton(tab: payload, name: title)
 
             TabSplitToggleButton(
                 isSplit: isSplit,
                 isOnRight: onRight,
                 tabKind: "file tab",
-                tabName: tab.title,
+                tabName: title,
                 action: { onToggleSplit(payload) }
             )
-            TabCloseButton(isVisible: true, accessibilityLabel: "Close \(tab.title)", action: { onCloseFileTab?(tab.id) })
+            TabCloseButton(isVisible: true, accessibilityLabel: "Close \(title)", action: { onCloseFileTab?(tab.id) })
                 .padding(.trailing, 6)
         }
         .tabStripItemStyle(isSelected: selected, isOnRightSplit: onRight, isSplit: isSplit)
-        .workbenchDraggable(payload, label: tab.title) { TabDragPreview(label: tab.title, symbol: .folder) }
+        .workbenchDraggable(payload, label: title) { TabDragPreview(label: title, symbol: .folder) }
     }
 
     private func windowTab(_ window: TmuxWindow) -> some View {
@@ -361,6 +372,7 @@ struct RemoteWindowTabBar: View {
                 )
             }
             .buttonStyle(.plain)
+            .help(windowName)
             .accessibilityLabel("\(window.id) \(windowName)")
             .accessibilityValue(
                 windowTabAccessibilityValue(isSelected: isSelected, attention: attention, progress: progress)

@@ -63,6 +63,33 @@ struct BrowserTab: Identifiable, Equatable {
         return isViewerLocal ? "\(label) · Local" : label
     }
 
+    /// Tooltip shown when hovering the browser or simulator tab title.
+    /// Simulators omit their placeholder URL; browsers show full title and URL
+    /// without duplicating identical text.
+    var tabStripHelpText: String {
+        if isSimulator {
+            return tabLabel
+        }
+        let urlText = url.absoluteString
+        guard !urlText.isEmpty else {
+            return tabLabel
+        }
+        if let title = displayTitle, !title.isEmpty {
+            let fullTitle = isViewerLocal ? "\(title) · Local" : title
+            if title == urlText || (!isViewerLocal && title == "\(urlText) · Host") {
+                return fullTitle
+            }
+            return "\(fullTitle)\n\(urlText)"
+        }
+        if isViewerLocal {
+            if let host = url.host, !host.isEmpty, host != urlText {
+                return "\(host) · Local\n\(urlText)"
+            }
+            return "\(urlText) · Local"
+        }
+        return urlText
+    }
+
     private var baseTabLabel: String {
         if let title = displayTitle, !title.isEmpty {
             return title

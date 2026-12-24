@@ -61,6 +61,58 @@ struct WindowTabDragSource: NSViewRepresentable {
         return CGRect(x: windowFrame.minX, y: tabFrame.minY, width: windowFrame.width, height: tabFrame.height)
     }
 
+    /// Keep self-contained so standalone AppKit drag tests can compile this file directly.
+    static let maxTabPreviewTextWidth: CGFloat = 140
+
+    static func dragPreviewTextRect(for size: CGSize, lineHeight: CGFloat) -> CGRect {
+        let leading = min(8, size.width / 4)
+        let trailing = min(4, size.width / 6)
+        let availableWidth = max(0, size.width - leading - trailing)
+        let width = min(availableWidth, maxTabPreviewTextWidth)
+        let height = min(size.height, lineHeight)
+        let y = max(0, floor((size.height - height) / 2))
+        return CGRect(x: leading, y: y, width: width, height: height)
+    }
+
+    static func dragPreview(label: String, size: CGSize, truncatesTail: Bool) -> NSImage {
+        guard size.width > 0, size.height > 0 else {
+            return NSImage(size: size)
+        }
+        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let background = CGRect(origin: .zero, size: size)
+        if !truncatesTail {
+            return NSImage(size: size, flipped: false) { _ in
+                NSColor.windowBackgroundColor.setFill()
+                NSBezierPath(roundedRect: background, xRadius: 5, yRadius: 5).fill()
+                (label as NSString).draw(at: NSPoint(x: 8, y: 5), withAttributes: [
+                    .font: font,
+                    .foregroundColor: NSColor.labelColor,
+                ])
+                return true
+            }
+        }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: style,
+        ]
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        let textRect = dragPreviewTextRect(for: size, lineHeight: lineHeight)
+        return NSImage(size: size, flipped: true) { _ in
+            NSColor.windowBackgroundColor.setFill()
+            NSBezierPath(roundedRect: background, xRadius: 5, yRadius: 5).fill()
+            (label as NSString).draw(
+                with: textRect,
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: attributes,
+                context: nil
+            )
+            return true
+        }
+    }
+
     static func screenPoint(for event: NSEvent) -> CGPoint {
         let point = event.locationInWindow
         // Windowless mouse events already carry screen coordinates.
@@ -170,15 +222,11 @@ struct WindowTabDragSource: NSViewRepresentable {
                 assertionFailure("Cannot encode a workbench tab: \(error)")
                 return
             }
-            let preview = NSImage(size: bounds.size)
-            preview.lockFocus()
-            NSColor.windowBackgroundColor.setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
-            (label as NSString).draw(at: NSPoint(x: 8, y: 5), withAttributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
-                .foregroundColor: NSColor.labelColor,
-            ])
-            preview.unlockFocus()
+            let preview = WindowTabDragSource.dragPreview(
+                label: label,
+                size: bounds.size,
+                truncatesTail: sessionName == nil
+            )
             let draggingItem = NSDraggingItem(pasteboardWriter: item)
             draggingItem.setDraggingFrame(bounds, contents: preview)
             tabStripFrame = WindowTabDragSource.tabStripFrame(

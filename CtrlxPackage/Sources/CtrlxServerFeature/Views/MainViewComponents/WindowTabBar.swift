@@ -480,6 +480,7 @@ struct WindowTabBar: View {
                 TerminalWindowTabLabel(name: windowName, hasAgent: hasClaude, attention: attention, progress: progress)
             }
             .buttonStyle(.plain)
+            .help(windowName)
             .accessibilityLabel("\(window.id) \(windowName)")
             .accessibilityValue(windowTabAccessibilityValue(isSelected: isSelected, attention: attention, progress: progress))
             .background(WindowTabDragSource(windowID: window.stableId, label: windowName) { point in
@@ -523,6 +524,7 @@ struct WindowTabBar: View {
             ? selectedRight == payload
             : tab.id == selectedFileTabId
         let isHovered = hoveredFileTabId == tab.id
+        let title = sessionTabs.directoryTabs[tab.id]?.title ?? tab.name
 
         HStack(spacing: 0) {
             Button {
@@ -533,11 +535,7 @@ struct WindowTabBar: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
-                    Text(sessionTabs.directoryTabs[tab.id]?.title ?? tab.name)
-                        .font(.system(.body, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 180, alignment: .leading)
+                    TabStripTitleText(title)
                         .strikethrough(tab.isDeleted, color: .secondary)
                 }
                 .padding(.leading, 12)
@@ -546,22 +544,23 @@ struct WindowTabBar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("File tab: \(tab.name)")
+            .help(title)
+            .accessibilityLabel("File tab: \(title)")
             .accessibilityValue(isSelected ? "selected" : "")
 
-            TabReturnToMainButton(tab: payload, name: tab.name)
+            TabReturnToMainButton(tab: payload, name: title)
 
             TabSplitToggleButton(
                 isSplit: isSplit,
                 isOnRight: tabIsOnRight,
                 tabKind: "file tab",
-                tabName: tab.name,
+                tabName: title,
                 action: { onToggleSplit(payload) }
             )
 
             TabCloseButton(
                 isVisible: isSelected || isHovered,
-                accessibilityLabel: "Close file tab: \(tab.name)",
+                accessibilityLabel: "Close file tab: \(title)",
                 action: { onCloseFileTab(tab.id) }
             )
             .padding(.trailing, 6)
@@ -570,8 +569,8 @@ struct WindowTabBar: View {
         .onHover { hovering in
             hoveredFileTabId = hovering ? tab.id : nil
         }
-        .workbenchDraggable(payload, label: tab.name) {
-            TabDragPreview(label: tab.name, symbol: .docPlaintextFill)
+        .workbenchDraggable(payload, label: title) {
+            TabDragPreview(label: title, symbol: tab.isDirectory ? .folder : .docPlaintextFill)
         }
     }
 
