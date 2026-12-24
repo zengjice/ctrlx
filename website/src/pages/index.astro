@@ -105,8 +105,8 @@ const faqs = [
   {
     qEn: "How do I install on iOS outside the US App Store?",
     aEn: "The initial iOS and iPadOS App Store release is listed on the US App Store. In other regions, you can build and sign the open-source app with Xcode or install a device-signed IPA from the Mac app via File > Install IPA on iPhone.",
-    qZh: "非美区如何安装 iOS / iPadOS 客户端？",
-    aZh: "当前 iOS / iPadOS 客户端首发上架于美区 App Store。其他地区或需要本地调试时，可直接用 Xcode 编译签名开源工程，或通过 Mac 端 File > Install IPA on iPhone 直接安装签名 IPA。",
+    qZh: "其他地区如何安装 iOS / iPadOS 客户端？",
+    aZh: "当前 iOS / iPadOS 客户端首发上架于美国 App Store。其他地区或需要本地调试时，可直接用 Xcode 编译签名开源工程，或通过 Mac 端 File > Install IPA on iPhone 直接安装签名 IPA。",
   },
 ];
 ---
@@ -1059,19 +1059,21 @@ const faqs = [
                     type="button"
                     class="copy-btn"
                     data-copy="ctrlx doctor --json
-ctrlx new-room --name api --dir ~/projects/api
-ctrlx browser action open http://127.0.0.1:3000
-ctrlx agent fork start --to claude-code --worktree
-ctrlx notify --push &quot;Build passed on main&quot;"
+ctrlx new-room --name api --path ~/projects/api
+ctrlx browser action open --url http://127.0.0.1:3000
+ctrlx agent fork start --request-id REQUEST_UUID --conversation CONVERSATION_ID --target-agent claude-code
+ctrlx notify --title &quot;Build&quot; --body &quot;Passed on main&quot; --push"
                     data-i18n-en="Copy"
                     data-i18n-zh="复制"
                   >Copy</button>
                 </div>
                 <pre class="code-body"><code><span class="tok-dim">$</span> ctrlx doctor --json
-<span class="tok-dim">$</span> ctrlx new-room --name api --dir ~/projects/api
-<span class="tok-dim">$</span> ctrlx browser action open http://127.0.0.1:3000
-<span class="tok-dim">$</span> ctrlx agent fork start --to claude-code --worktree
-<span class="tok-dim">$</span> ctrlx notify --push "Build passed on main"</code></pre>
+<span class="tok-dim">$</span> ctrlx new-room --name api --path ~/projects/api
+<span class="tok-dim">$</span> ctrlx browser action open --url http://127.0.0.1:3000
+<span class="tok-dim">$</span> ctrlx agent fork start \
+  --request-id REQUEST_UUID --conversation CONVERSATION_ID \
+  --target-agent claude-code
+<span class="tok-dim">$</span> ctrlx notify --title "Build" --body "Passed on main" --push</code></pre>
               </div>
             </div>
           </div>
@@ -1234,7 +1236,7 @@ ctrlx notify --push &quot;Build passed on main&quot;"
                   rel="noopener noreferrer"
                   class="btn-primary"
                   data-i18n-en="Download on US App Store"
-                  data-i18n-zh="前往美区 App Store 下载"
+                  data-i18n-zh="前往美国 App Store 下载"
                 >Download on US App Store</a>
               </div>
               <p
