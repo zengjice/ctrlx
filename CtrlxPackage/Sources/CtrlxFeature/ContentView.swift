@@ -184,9 +184,7 @@
             // High-frequency per-session state updates drive the sidebar badges.
             // The `AgentState` carries the open response form (no separate channel).
             connectionManager.onAgentSessionStatus = { [roomStore] status in
-                Task { @MainActor in
-                    roomStore.handleAgentStatus(status)
-                }
+                roomStore.handleAgentStatus(status)
             }
 
             // The complete enabled-plugin presentation set (icons/names/colors).

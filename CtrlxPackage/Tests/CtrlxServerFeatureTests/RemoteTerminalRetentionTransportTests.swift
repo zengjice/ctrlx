@@ -17,7 +17,7 @@ struct RemoteTerminalRetentionTransportTests {
     func returningToLiveTerminal(retaining: Bool) async throws {
         _ = NSApplication.shared
         let version = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.1.37"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = version }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)

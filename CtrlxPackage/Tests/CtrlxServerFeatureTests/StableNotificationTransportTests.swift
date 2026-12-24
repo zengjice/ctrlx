@@ -52,7 +52,7 @@ struct StableNotificationTransportTests {
                 try await waitUntil { host.state.isConnected }
             }
             func hello(_ supports: Bool?, using encryption: E2EEService) async throws {
-                let message = WebSocketMessage.peerHello(.init(appVersion: "3.1.0", minRequiredPartnerVersion: "", supportsStableAgentNotifications: supports))
+                let message = WebSocketMessage.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "", supportsStableAgentNotifications: supports))
                 let encrypted = try await message.encrypt(using: encryption)
                 try await relay.sendToHost(encrypted)
                 try await waitUntil { host.isViewerConnected }

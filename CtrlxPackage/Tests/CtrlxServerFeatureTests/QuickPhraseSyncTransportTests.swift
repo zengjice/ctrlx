@@ -16,7 +16,7 @@ struct QuickPhraseSyncTransportTests {
         // SPM's test runner has no CFBundleShortVersionString. Use the existing
         // E2E override so the real clients' compatibility gate remains enabled.
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.24"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)

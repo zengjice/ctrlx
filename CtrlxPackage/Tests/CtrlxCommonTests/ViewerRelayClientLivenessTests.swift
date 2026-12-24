@@ -45,7 +45,7 @@ struct ViewerRelayClientLivenessTests {
         try await connection.connect(serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")), deviceId: "context-viewer", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId)
         defer { Task { await connection.disconnect() } }
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
-        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
         try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsAgentHandoff: true)))
         try #require(await waitUntil { client.isHostConnected && client.hostSupportsAgentHandoff })
         let source = try #require(AgentForkSource(pane: .init(paneId: "%1", sessionName: "work", currentPath: "/repo", agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString)))
@@ -81,7 +81,7 @@ struct ViewerRelayClientLivenessTests {
         defer { Task { await client.disconnect() } }
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
         #expect(!client.hasReceivedSessionState)
-        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
         try #require(await waitUntil { client.isHostConnected })
         #expect(!client.hasReceivedSessionState && client.hostAgentWorkflowVersion == nil)
         try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:])))
@@ -93,7 +93,7 @@ struct ViewerRelayClientLivenessTests {
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hasReceivedSessionState)
         #expect(client.diagnosticSessionState?.pairId == "workflow-pair" && client.diagnosticSessionStateAt == diagnosticDate, "Offline diagnostics retain the old snapshot while freshness is false")
-        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
         try #require(await waitUntil { client.isHostConnected })
         #expect(!client.hasReceivedSessionState)
         try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:], agentWorkflowVersion: AgentWorkflowWire.version - 1)))
@@ -122,7 +122,7 @@ struct ViewerRelayClientLivenessTests {
         try await connection.connect(serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")), deviceId: "notes-viewer", deviceName: "Viewer", publicKey: e2ee.publicKey.base64EncodedString(), publicKeyId: e2ee.keyId)
         defer { Task { await connection.disconnect() } }
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
-        try await upgrades.send(.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
         try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:])))
         try #require(await waitUntil { client.isHostConnected })
         try #require(await waitUntil { upgrades.inboundFrames >= 2 })
@@ -223,7 +223,7 @@ struct ViewerRelayClientLivenessTests {
         pane.tmuxWindowId = "@1"
         let store = RoomStore()
         let command = MarkHandled(expectedInstance: instance, expectedCompletion: pane.agentSession?.completionTurn)
-        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: ""))
+        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: ""))
         try await upgrades.send(hello)
         for support in [nil, false, true, nil] as [Bool?] {
             let state = SessionStateMessage(pairId: connection.id, paneStates: [pane.paneId: pane], workspaceIdentity: .init(hostID: instance.hostID, serverID: instance.workspacePane.serverID), supportsWorkspaceInputIdentity: true, supportsConditionalMarkHandled: support)
@@ -366,7 +366,7 @@ struct ViewerRelayClientLivenessTests {
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
 
         let pane = PaneState(paneId: "%1", sessionName: "work", windowIndex: 1)
-        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: ""))
+        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: ""))
         let state = WebSocketMessage.sessionState(.init(pairId: pairID, paneStates: [pane.paneId: pane]))
         try await upgrades.send(hello)
         try await upgrades.send(state)
@@ -432,7 +432,7 @@ struct ViewerRelayClientLivenessTests {
 
         let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
         let pane = PaneState(paneId: "%1", sessionName: "work", windowIndex: 0, tmuxWindowId: "@1", workspaceIdentity: workspace)
-        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: ""))
+        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: ""))
         // Old Host omits `agentControlProtocolVersion`.
         let oldHostState = WebSocketMessage.sessionState(.init(
             pairId: pairID,
@@ -494,7 +494,7 @@ struct ViewerRelayClientLivenessTests {
         )
         defer { Task { await client.disconnect() } }
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
-        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.0.127", minRequiredPartnerVersion: ""))
+        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: ""))
         try await upgrades.send(hello)
         try #require(await waitUntil { client.isHostConnected })
         let quota = RelayQuotaStatus(accountID: "account", accountName: "test", enabled: true, period: "2026-11", resetsAt: .distantFuture, baseBytes: 100, extraBytes: 0, usedBytes: 100, revision: 1)
@@ -547,7 +547,7 @@ struct ViewerRelayClientLivenessTests {
         )
         defer { Task { await connection.disconnect() } }
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
-        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
 
         let resourceID = UUID()
         let resourceRoom = ResourceRoom(id: resourceID, name: "notes-only", directory: "/tmp")
@@ -637,7 +637,7 @@ struct ViewerRelayClientLivenessTests {
         )
         defer { Task { await connection.disconnect() } }
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
-        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
 
         let hostID = UUID()
         let oldResourceID = UUID()
@@ -801,7 +801,7 @@ struct ViewerRelayClientLivenessTests {
 
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
         try await upgrades.send(.viewerRegistered(.init(success: true, hostDeviceName: "Host")))
-        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
         try #require(await waitUntil { client.isHostConnected })
 
         let framesBeforeProbe = upgrades.inboundFrames
@@ -838,7 +838,7 @@ struct ViewerRelayClientLivenessTests {
 
         try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
         try await upgrades.send(.viewerRegistered(.init(success: true, hostDeviceName: "Host")))
-        try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
+        try await upgrades.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
         try #require(await waitUntil { client.isHostConnected })
 
         await client.reconnectImmediately()
@@ -875,7 +875,7 @@ struct ViewerRelayClientLivenessTests {
 
         try #require(await waitUntil { server.upgradeCount == 1 && client.state.isConnected })
         try server.send(.viewerRegistered(.init(success: true, hostDeviceName: "Host")), onConnection: 1)
-        try server.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")), onConnection: 1)
+        try server.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")), onConnection: 1)
         try #require(await waitUntil { client.isHostConnected })
 
         // Fill the loopback send/receive buffers while the server stops reading
@@ -909,7 +909,7 @@ struct ViewerRelayClientLivenessTests {
         // Bring connection #2 up to Host-ready, then drain/close stale connection #1
         // so any late write errors or completions on socket #1 cannot disrupt socket #2.
         try server.send(.viewerRegistered(.init(success: true, hostDeviceName: "Host")), onConnection: 2)
-        try server.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")), onConnection: 2)
+        try server.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")), onConnection: 2)
         try #require(await waitUntil { client.isHostConnected })
 
         server.drainAndClose(connection: 1)

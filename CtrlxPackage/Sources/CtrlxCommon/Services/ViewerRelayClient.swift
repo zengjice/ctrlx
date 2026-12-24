@@ -88,19 +88,7 @@ final public class ViewerRelayClient {
     public private(set) var state: ConnectionState = .disconnected
 
     /// Whether the host is currently connected to the relay
-    public private(set) var isHostConnected = false {
-        didSet {
-            if !isHostConnected {
-                hasInFlightStateRequest = false
-                preemptedStateRequestPaneIDs.removeAll()
-            }
-        }
-    }
-
-    @ObservationIgnored
-    private var hasInFlightStateRequest = false
-    @ObservationIgnored
-    private var preemptedStateRequestPaneIDs: Set<String> = []
+    public private(set) var isHostConnected = false
 
     public private(set) var hasReceivedSessionState = false
     /// Last received workspace for local read-only diagnostics. Connection flags
@@ -137,12 +125,7 @@ final public class ViewerRelayClient {
     public private(set) var negotiatedTransportConfig: RelayTransportConfig = .legacyDefault
     public private(set) var hostSupportsFileUploads = false
     public private(set) var hostSupportsMarkdownEditing = false
-    public private(set) var hostConnectionEpoch = UUID() {
-        didSet {
-            hasInFlightStateRequest = false
-            preemptedStateRequestPaneIDs.removeAll()
-        }
-    }
+    public private(set) var hostConnectionEpoch = UUID()
 
     public var fileTransferEpoch: UUID {
         hostConnectionEpoch
@@ -342,7 +325,7 @@ final public class ViewerRelayClient {
     // MARK: - Callbacks
 
     /// Called when a per-session state update arrives (carries the open form).
-    public var onAgentSessionStatus: (@Sendable (AgentSessionStatusMessage) -> Void)?
+    public var onAgentSessionStatus: (@MainActor @Sendable (AgentSessionStatusMessage) -> Void)?
 
     /// Called when the host pushes the complete enabled-plugin presentation set.
     public var onPluginPresentations: (@Sendable (PluginPresentationsMessage) -> Void)?
@@ -1284,18 +1267,7 @@ final public class ViewerRelayClient {
             return false
         }
 
-        let epoch = hostConnectionEpoch
-        let hadInFlight = hasInFlightStateRequest
-        let armedInFlight = isHostConnected
-        if armedInFlight {
-            hasInFlightStateRequest = true
-        }
-        let sent = await send(.requestSessionState)
-        if !sent, armedInFlight, hostConnectionEpoch == epoch, !hadInFlight {
-            hasInFlightStateRequest = false
-            preemptedStateRequestPaneIDs.removeAll()
-        }
-        return sent
+        return await send(.requestSessionState)
     }
 
     /// Send this viewer's peerHello to the host once the E2EE session is up.
@@ -1711,9 +1683,6 @@ final public class ViewerRelayClient {
 
         case let .agentSessionStatus(status):
             logger.trace("Received agent session status from host")
-            if hasInFlightStateRequest {
-                preemptedStateRequestPaneIDs.insert(status.sessionId)
-            }
             onAgentSessionStatus?(status)
 
         case let .pluginPresentations(presentations):
@@ -1725,16 +1694,10 @@ final public class ViewerRelayClient {
             onAgentNotification?(notification)
 
         case let .sessionState(sessionState):
-            var annotatedSessionState = sessionState
-            if !preemptedStateRequestPaneIDs.isEmpty {
-                annotatedSessionState.mayPredateRecentStatusPaneIDs = preemptedStateRequestPaneIDs
-            }
-            hasInFlightStateRequest = false
-            preemptedStateRequestPaneIDs.removeAll()
-            diagnosticSessionState = annotatedSessionState
+            diagnosticSessionState = sessionState
             diagnosticSessionStateAt = Date()
             logger.info("Received session state from host")
-            workspaceInputState.update(annotatedSessionState)
+            workspaceInputState.update(sessionState)
             hostSupportsTerminalPaste = sessionState.supportsTerminalPaste == true
             hostSupportsCodexQuestionAcknowledgement = sessionState.supportsCodexQuestionAcknowledgement == true
             hostSupportsDirectoryCreation = sessionState.supportsDirectoryCreation == true
@@ -1796,7 +1759,7 @@ final public class ViewerRelayClient {
             hostSupportsCtrlXAppUpdateCheck = sessionState.supportsCtrlXAppUpdateCheck == true
             ctrlXAppUpdateState = sessionState.ctrlXAppUpdate
             hasReceivedSessionState = true
-            onSessionState?(annotatedSessionState)
+            onSessionState?(sessionState)
 
         case let .commandResponse(response):
             logger.info("Received command response from host")

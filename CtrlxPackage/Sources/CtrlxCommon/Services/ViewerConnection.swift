@@ -187,7 +187,7 @@ final public class ViewerConnection: Identifiable {
     ///   - onHostDisconnected: Called when the host device disconnects (pairing still active)
     ///   - onUnpaired: Called when the pairing was removed by the other side
     public func setupCallbacks(
-        onAgentSessionStatus: (@Sendable (AgentSessionStatusMessage) -> Void)? = nil,
+        onAgentSessionStatus: (@MainActor @Sendable (AgentSessionStatusMessage) -> Void)? = nil,
         onPluginPresentations: (@Sendable (PluginPresentationsMessage) -> Void)? = nil,
         onAgentNotification: (@Sendable (AgentNotificationMessage) -> Void)? = nil,
         onSessionState: (@MainActor @Sendable (SessionStateMessage) -> Void)? = nil,

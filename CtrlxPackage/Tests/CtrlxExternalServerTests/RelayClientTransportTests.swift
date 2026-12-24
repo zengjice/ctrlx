@@ -45,7 +45,7 @@
             @Test("Actual clients negotiate E2EE chunks, prioritize interaction, restore conditional reads/state patches and reconnect")
             func endToEnd() async throws {
                 let previousVersion = VersionCompatibility.appVersionOverride
-                VersionCompatibility.appVersionOverride = "3.1.0"
+                VersionCompatibility.appVersionOverride = "3.1.51"
                 defer { VersionCompatibility.appVersionOverride = previousVersion }
                 let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-peer-transport-\(UUID())")
                 defer { try? FileManager.default.removeItem(at: directory) }

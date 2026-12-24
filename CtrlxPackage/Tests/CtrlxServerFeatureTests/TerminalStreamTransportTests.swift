@@ -16,7 +16,7 @@
         @Test("Concurrent fan-out preserves Shell redraw bytes for every viewer", arguments: [1, 2, 7, 8_192], [false, true])
         func shellRedrawRemainsOrdered(fragmentSize: Int, backgroundRuntime: Bool) async throws {
             let oldVersion = VersionCompatibility.appVersionOverride
-            VersionCompatibility.appVersionOverride = "3.0.50"
+            VersionCompatibility.appVersionOverride = "3.1.51"
             defer { VersionCompatibility.appVersionOverride = oldVersion }
 
             try await withDependencies {

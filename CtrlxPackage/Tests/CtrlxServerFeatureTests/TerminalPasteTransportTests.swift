@@ -15,7 +15,7 @@ struct TerminalPasteTransportTests {
     @Test("Acknowledged paste and question intents preserve Host input order", arguments: [false, true])
     func hostInputFIFO(questions: Bool) async throws {
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.43"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)
@@ -381,7 +381,7 @@ struct TerminalPasteTransportTests {
     )
     func legacyHost(capability: Bool?) async throws {
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.43"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)

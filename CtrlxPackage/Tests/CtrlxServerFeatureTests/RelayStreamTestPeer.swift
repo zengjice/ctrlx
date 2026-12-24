@@ -56,7 +56,7 @@
                 try await send(.hostRegistered(.init(success: true, relayTransportVersion: version)), to: socket)
                 try await send(.viewerConnected(.init(publicKey: crypto.publicKey.base64EncodedString(), publicKeyId: crypto.keyId)), to: socket)
             case .peerHello:
-                let hello = WebSocketMessage.peerHello(.init(appVersion: "3.1.0", minRequiredPartnerVersion: "", relayTransportVersion: version))
+                let hello = WebSocketMessage.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "", relayTransportVersion: version))
                 try await send(RelayPeerTransport.encryptLegacy(hello, using: crypto), to: socket)
                 helloExchanged = true
             case let .browserAudio(audio):

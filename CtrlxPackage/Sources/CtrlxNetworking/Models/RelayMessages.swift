@@ -165,11 +165,6 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsFileTabInitialDirectory: Bool?
     public let supportsWorkflowStartAttachmentMerge: Bool?
     public let supportsWorkflowStartNotify: Bool?
-    /// Client-local delivery annotation (never serialized on the wire): pane IDs
-    /// that received an `AgentSessionStatusMessage` while a Viewer-initiated
-    /// `.requestSessionState` was in flight, so this snapshot may predate that
-    /// status on older Hosts that do not rebuild stale snapshots.
-    public var mayPredateRecentStatusPaneIDs: Set<String> = []
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -358,8 +353,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsRepositoryFileQuery: Bool? = nil,
         supportsFileTabInitialDirectory: Bool? = nil,
         supportsWorkflowStartAttachmentMerge: Bool? = nil,
-        supportsWorkflowStartNotify: Bool? = nil,
-        mayPredateRecentStatusPaneIDs: Set<String> = []
+        supportsWorkflowStartNotify: Bool? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -446,7 +440,6 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsFileTabInitialDirectory = supportsFileTabInitialDirectory
         self.supportsWorkflowStartAttachmentMerge = supportsWorkflowStartAttachmentMerge
         self.supportsWorkflowStartNotify = supportsWorkflowStartNotify
-        self.mayPredateRecentStatusPaneIDs = mayPredateRecentStatusPaneIDs
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -538,8 +531,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsRepositoryFileQuery: supportsRepositoryFileQuery,
             supportsFileTabInitialDirectory: supportsFileTabInitialDirectory,
             supportsWorkflowStartAttachmentMerge: supportsWorkflowStartAttachmentMerge,
-            supportsWorkflowStartNotify: supportsWorkflowStartNotify,
-            mayPredateRecentStatusPaneIDs: mayPredateRecentStatusPaneIDs
+            supportsWorkflowStartNotify: supportsWorkflowStartNotify
         )
     }
 }

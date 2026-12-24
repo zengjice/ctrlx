@@ -32,7 +32,7 @@ final public class ViewerConnectionManager {
     // MARK: - Public Callbacks
 
     /// Called when a per-session state update is received from any host
-    public var onAgentSessionStatus: ((AgentSessionStatusMessage) -> Void)?
+    public var onAgentSessionStatus: (@MainActor (AgentSessionStatusMessage) -> Void)?
 
     /// Called when a host pushes its plugin presentation set
     public var onPluginPresentations: ((PluginPresentationsMessage) -> Void)?
@@ -386,9 +386,9 @@ final public class ViewerConnectionManager {
 
         connection.setupCallbacks(
             onAgentSessionStatus: { [weak self] status in
-                Task { @MainActor [weak self] in
-                    self?.onAgentSessionStatus?(status)
-                }
+                // Keep incremental status updates strictly ordered against
+                // full `sessionState` snapshots on the main actor.
+                self?.onAgentSessionStatus?(status)
             },
             onPluginPresentations: { [weak self] presentations in
                 Task { @MainActor [weak self] in

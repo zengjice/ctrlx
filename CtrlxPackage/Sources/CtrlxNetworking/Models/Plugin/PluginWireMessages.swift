@@ -13,7 +13,8 @@ public struct AgentSessionStatusMessage: Codable, Sendable, Equatable {
     public let timestamp: Date
     public let completionTurn: PluginWorkflowTurn?
     /// Native conversation ID for this pane's active session (matches
-    /// `PaneState.claudeSessionID`). Optional for compatibility with older Hosts.
+    /// `PaneState.claudeSessionID`). Optional because a pane may not yet have a
+    /// discovered native conversation ID.
     public let conversationID: String?
 
     public init(

@@ -24,7 +24,7 @@ struct FileBrowserConnectionTests {
     ])
     func retiredFilesOpen(operation: FileBrowserOperation) async throws {
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.75"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)
@@ -191,7 +191,7 @@ struct FileBrowserConnectionTests {
     @Test("Viewer can check for a Host update only after the Host advertises the command")
     func remoteAppUpdateCheckCapability() async throws {
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.106"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)
@@ -307,7 +307,7 @@ struct FileBrowserConnectionTests {
     @Test
     func browserCapabilitySlowFramesAndReconnect() async throws {
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.51"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         #expect(ConnectedViewer.canCaptureBrowserFrame(.empty))
         #expect(!ConnectedViewer.canCaptureBrowserFrame(.init(depth: 3, oldestWaitMilliseconds: 1)))
@@ -539,7 +539,7 @@ struct FileBrowserConnectionTests {
     @Test("Downloads and app updates leave keyboard input responsive", arguments: [false, true])
     func backgroundRequestsLeaveKeyboardCommandsResponsive(duringAppUpdate: Bool) async throws {
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.43"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)
@@ -669,7 +669,7 @@ struct FileBrowserConnectionTests {
     @Test("Fork preparation and creation leave the same Viewer's keyboard responsive", arguments: [false, true])
     func forkRequestsLeaveKeyboardCommandsResponsive(preparing: Bool) async throws {
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.75"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)
@@ -773,7 +773,7 @@ struct FileBrowserConnectionTests {
         defer { try? FileManager.default.removeItem(at: uploadRoot) }
         let uploadID = UUID()
         let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.0.43"
+        VersionCompatibility.appVersionOverride = "3.1.51"
         defer { VersionCompatibility.appVersionOverride = originalVersion }
         let relay = PhraseTestRelay()
         let app = try await Application.make(.testing)
@@ -965,7 +965,7 @@ struct FileBrowserConnectionTests {
         @Test("Markdown galleries share the connection budget with existing file I/O", arguments: [1, 2])
         func markdownGalleriesOverlapFileIO(previewCount: Int) async throws {
             let previousVersion = VersionCompatibility.appVersionOverride
-            VersionCompatibility.appVersionOverride = "3.1.14"
+            VersionCompatibility.appVersionOverride = "3.1.51"
             defer { VersionCompatibility.appVersionOverride = previousVersion }
             let relay = PhraseTestRelay()
             let app = try await Application.make(.testing)

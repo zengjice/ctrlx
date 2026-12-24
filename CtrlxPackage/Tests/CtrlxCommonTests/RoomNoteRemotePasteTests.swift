@@ -61,7 +61,7 @@ struct RoomNoteRemotePasteTests {
         defer { Task { await connection.disconnect() } }
 
         try #require(await waitUntil { relay.isConnected && client.state.isConnected })
-        try await relay.send(.peerHello(.init(appVersion: "3.1.50", minRequiredPartnerVersion: "")))
+        try await relay.send(.peerHello(.init(appVersion: "3.1.51", minRequiredPartnerVersion: "")))
         let hostID = UUID()
         let roomID = UUID()
         let serverID = "100:1"
