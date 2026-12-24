@@ -183,4 +183,60 @@ struct AgentWorkflowReorderingTests {
         #expect(throws: AgentWorkflowError.self) { try definition.moveStep(nodes[0].id, to: 2) }
         #expect(definition == branched)
     }
+
+    @Test(arguments: ["", " \t\u{3000} ", "  " + String(repeating: "a", count: AgentWorkflowWire.maximumNameBytes) + "  "])
+    func unnamedWhitespaceAndPaddedDraftsMatchNamedTemplateReordering(rawName: String) throws {
+        let hostID = UUID()
+        var templates = try AgentWorkflowScenario.allCases.map { try $0.definition(hostID: hostID) }
+        templates.append(reviewLoop())
+
+        var checkedValid = 0
+        var checkedInvalid = 0
+        for titled in templates where titled.nodes.count >= 2 {
+            var draft = titled
+            draft.name = rawName
+            for origin in titled.nodes.indices {
+                for destination in titled.nodes.indices where origin != destination {
+                    var expected = titled
+                    let titledAllowed: Bool
+                    do {
+                        try expected.moveStep(titled.nodes[origin].id, to: destination)
+                        titledAllowed = true
+                    } catch {
+                        titledAllowed = false
+                    }
+
+                    var actual = draft
+                    if titledAllowed {
+                        checkedValid += 1
+                        try actual.moveStep(draft.nodes[origin].id, to: destination)
+                        #expect(actual.name == rawName)
+                        #expect(actual.nodes == expected.nodes)
+                        #expect(Set(actual.edges) == Set(expected.edges))
+                        #expect(actual.entryNodeID == expected.entryNodeID)
+                        #expect(actual.loop == expected.loop)
+                        // Wire validation remains strict on raw untrimmed/empty draft names until saved.
+                        #expect(throws: AgentWorkflowError.self) { try AgentWorkflowWire.validate(actual) }
+                    } else {
+                        checkedInvalid += 1
+                        #expect(throws: AgentWorkflowError.self) { try actual.moveStep(draft.nodes[origin].id, to: destination) }
+                        #expect(actual == draft)
+                    }
+                }
+            }
+        }
+        #expect(checkedValid > 0 && checkedInvalid > 0)
+    }
+
+    @Test
+    func unnamedTemplateSupportsAppendingAndMovingANewStep() throws {
+        var definition = try AgentWorkflowScenario.feature.definition(hostID: UUID())
+        definition.name = ""
+        let added = AgentWorkflowNode(name: "New check", content: .init(text: "Verify edge cases"))
+        definition.appendStep(added)
+        try definition.moveStep(added.id, to: 1)
+        #expect(definition.name.isEmpty)
+        #expect(definition.nodes[1] == added)
+        #expect(throws: AgentWorkflowError.self) { try AgentWorkflowWire.validate(definition) }
+    }
 }

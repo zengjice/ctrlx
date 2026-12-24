@@ -96,7 +96,14 @@ struct AgentWorkflowEditor: View {
         NavigationStack {
             Form {
                 Section("Workflow") {
-                    TextField("Workflow name", text: $draft.name)
+                    TextField("Workflow name (required)", text: $draft.name)
+                        .accessibilityIdentifier("workflow-name-field")
+                    if isNameEmpty {
+                        Text("Required · enter a workflow name to save.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("workflow-name-required-hint")
+                    }
                     DisclosureGroup(isExpanded: expansion($showingInitialTask)) {
                         if let hint = scenario?.taskHint ?? draft.template?.taskHint, !hint.isEmpty {
                             Text(hint).font(.callout).foregroundStyle(.secondary)
@@ -144,9 +151,9 @@ struct AgentWorkflowEditor: View {
                             Text("Switching keeps your task, images and matching role assignments. Previous steps stay available as drafts until you save or close.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        ForEach(alternatives.map { $0.draft }) { item in
-                            Button("Restore draft – \(item.name)") {
-                                guard let index = alternatives.firstIndex(where: { $0.draft.id == item.id }) else { return }
+                        ForEach(alternatives, id: \.draft.id) { item in
+                            Button("Restore draft – \(alternativeTitle(for: item))") {
+                                guard let index = alternatives.firstIndex(where: { $0.draft.id == item.draft.id }) else { return }
                                 let previous = alternatives.remove(at: index)
                                 apply(previous.draft, previous.scenario, restoring: true)
                             }.disabled(importing)
@@ -629,13 +636,40 @@ struct AgentWorkflowEditor: View {
         .accessibilityIdentifier("workflow-editor")
     }
 
+    private var isNameEmpty: Bool {
+        draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var trimmedDraft: AgentWorkflowDefinition {
+        var copy = draft
+        copy.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return copy
+    }
+
     private var validationIssue: String? {
+        if isNameEmpty {
+            return "Enter a workflow name before saving."
+        }
         if draft.nodes.contains(where: { $0.kind == .agent && $0.agentInstanceID == nil }) {
             return "Choose a role for each Agent step before saving."
         }
-        do { try AgentWorkflowWire.validate(draft)
+        do { try AgentWorkflowWire.validate(trimmedDraft)
             return nil
         } catch { return error.localizedDescription }
+    }
+
+    private func alternativeTitle(for item: (draft: AgentWorkflowDefinition, scenario: AgentWorkflowScenario?)) -> String {
+        let trimmed = item.draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        if let title = item.scenario?.title {
+            return title
+        }
+        if item.draft.template?.scenarioID == "review-loop" {
+            return "Develop, review and repair"
+        }
+        return "Untitled draft"
     }
 
     private var inputSummary: String {
@@ -820,8 +854,7 @@ struct AgentWorkflowEditor: View {
         if !draft.nodes.isEmpty {
             alternatives.append((draft, scenario))
         }
-        let previousTemplateTitle = scenario?.title ?? (draft.template?.scenarioID == "review-loop" ? "Develop, review and repair" : nil)
-        if !restoring, !draft.name.isEmpty, draft.name != previousTemplateTitle {
+        if !restoring || copy.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             copy.name = draft.name
         }
         if !restoring, let previousTargets = draft.agentTargets, !previousTargets.isEmpty {
@@ -892,20 +925,21 @@ struct AgentWorkflowEditor: View {
     }
 
     private func save(start: Bool = false) {
-        guard !saving, !importing, createdAgent == nil else { return }
+        guard !saving, !importing, createdAgent == nil, validationIssue == nil else { return }
+        let payload = trimmedDraft
         saving = true
         Task {
             defer { saving = false }
             do {
-                let response = try await endpoint.request(.save(draft, expectedRevision: expectedRevision), hostID: draft.hostID)
+                let response = try await endpoint.request(.save(payload, expectedRevision: expectedRevision), hostID: payload.hostID)
                 if start {
-                    guard let saved = response.definition, saved.id == draft.id else {
+                    guard let saved = response.definition, saved.id == payload.id else {
                         throw AgentWorkflowError("The Host did not confirm the saved revision. Check the configuration before starting.")
                     }
                     onStart?(.init(saved))
                 }
-                let originals = draft.attachmentIDs.compactMap { attachments[$0]?.conversion?.sourceID }
-                let unused = importedIDs.subtracting(draft.attachmentIDs.union(originals))
+                let originals = payload.attachmentIDs.compactMap { attachments[$0]?.conversion?.sourceID }
+                let unused = importedIDs.subtracting(payload.attachmentIDs.union(originals))
                 importedIDs.removeAll()
                 await discardImports(unused)
                 dismiss()

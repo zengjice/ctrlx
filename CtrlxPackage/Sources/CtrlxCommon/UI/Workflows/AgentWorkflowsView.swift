@@ -759,7 +759,8 @@ private struct AgentWorkflowHostView: View {
 
     private func openQuickTemplate(_ scenario: AgentWorkflowScenario, hostID: UUID) {
         do {
-            let definition = try scenario.definition(hostID: hostID)
+            var definition = try scenario.definition(hostID: hostID)
+            definition.name = ""
             editing = EditorDraft(definition: definition, scenario: scenario, isBlank: false, expandRoles: true)
             error = nil
         } catch {

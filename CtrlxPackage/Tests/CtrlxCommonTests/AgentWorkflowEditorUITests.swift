@@ -47,6 +47,24 @@
             return unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(object, selector)
         }
 
+        private func isEnabled(_ object: NSObject) -> Bool {
+            let selector = NSSelectorFromString("isAccessibilityEnabled")
+            guard object.responds(to: selector), let method = object.method(for: selector) else { return false }
+            return unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(object, selector)
+        }
+
+        private func textField(_ id: String, in root: Any) -> NSTextField? {
+            AgentWorkflowUITestHelpers.textField(id, in: root)
+        }
+
+        private func setTextField(_ id: String, to value: String, in window: NSWindow) async throws {
+            try await wait("Missing text field: \(id)") { textField(id, in: window) != nil }
+            let field = try #require(textField(id, in: window))
+            field.stringValue = value
+            field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
         private func showsAgent(_ agent: AgentWorkflowInstance, in window: NSWindow) -> Bool {
             let text = "\(agent.displayName) · \(agent.readiness.title)"
             return ["accessibilityLabel", "accessibilityValue"].contains {
@@ -175,14 +193,216 @@
             try await click("workflow-apply-scenario", in: library)
             try await wait { window.sheets.isEmpty }
             #expect(saved == nil && start == nil)
+            // Applying a template to a new workflow keeps name empty and required.
+            try await wait("Required name hint must show when workflow name is empty") {
+                element("workflow-name-required-hint", in: window) != nil
+            }
+            let nameField = try #require(textField("workflow-name-field", in: window))
+            #expect(nameField.stringValue.isEmpty)
+            let saveButton = try #require(element("workflow-editor-save", in: window))
+            let saveAndRunButton = try #require(element("workflow-save-and-run", in: window))
+            #expect(!isEnabled(saveButton) && !isEnabled(saveAndRunButton))
+
+            try await setTextField("workflow-name-field", to: "   ", in: window)
+            #expect(!isEnabled(saveButton) && !isEnabled(saveAndRunButton))
+
+            try await setTextField("workflow-name-field", to: "  Bugfix rollout  ", in: window)
+            try await wait("Save and run unlocks once a non-empty name is entered") {
+                element("workflow-name-required-hint", in: window) == nil
+                    && element("workflow-save-and-run", in: window).map(isEnabled) == true
+            }
             try await click("workflow-save-and-run", in: window)
             try await wait { start != nil }
             let definition = try #require(saved)
             #expect(definition.initialInput == task)
-            #expect(definition.name == AgentWorkflowScenario.bugfix.title && definition.loop?.maximumRounds == 5)
+            #expect(definition.name == "Bugfix rollout" && definition.loop?.maximumRounds == 5)
             #expect(definition.template?.scenarioID == AgentWorkflowScenario.bugfix.id)
             #expect(definition.tags == [AgentWorkflowScenario.bugfix.id])
             #expect(start?.id == definition.id && start?.revision == 7 && start?.scenarioID == AgentWorkflowScenario.bugfix.id)
+        }
+
+        @Test
+        func newWorkflowFromTemplateStartsEmptyRequiredAndPreservesCustomNameAcrossSwitches() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            var saved: AgentWorkflowDefinition?
+            let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
+                case .attachments: response.attachments = []
+                case let .save(definition, expectedRevision):
+                    #expect(expectedRevision == nil)
+                    try AgentWorkflowWire.validate(definition)
+                    saved = definition
+                    response.definition = definition
+                default: Issue.record("Unexpected request")
+                }
+                return response
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 1_200), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: AgentWorkflowCreationSheet(
+                endpoint: endpoint,
+                hostID: hostID,
+                createAgent: nil,
+                existingConfigurations: [],
+                initialActiveRuns: [],
+                navigation: AgentWorkflowNavigation(),
+                openAgent: { _ in }
+            ))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            // Creating from a template opens the editor with an empty, required name.
+            try await click("workflow-scenario-feature", in: window)
+            try await click("workflow-apply-scenario", in: window)
+            try await wait("Editor opens with empty required name") {
+                element("workflow-name-required-hint", in: window) != nil && textField("workflow-name-field", in: window)?.stringValue == ""
+            }
+            #expect(try !isEnabled(#require(element("workflow-editor-save", in: window))))
+
+            // Switching templates keeps name empty and labels the saved draft using the template title.
+            try await click("workflow-scenarios", in: window)
+            try await wait { !window.sheets.isEmpty }
+            let firstLibrary = try #require(window.sheets.first)
+            try await click("workflow-scenario-bugfix", in: firstLibrary)
+            try await click("workflow-apply-scenario", in: firstLibrary)
+            try await wait { window.sheets.isEmpty }
+            #expect(textField("workflow-name-field", in: window)?.stringValue == "")
+            try await wait("Alternative draft uses template title fallback") {
+                element("Restore draft – Feature", in: window, attributeName: "accessibilityLabel") != nil
+                    || element("Restore draft – Feature", in: window, attributeName: "accessibilityTitle") != nil
+            }
+            #expect(try !isEnabled(#require(element("workflow-editor-save", in: window))))
+
+            // Entering a custom name persists across template switches and restoring an unnamed earlier draft.
+            try await setTextField("workflow-name-field", to: "Custom workflow", in: window)
+            try await wait("Save unlocks after entering name") {
+                element("workflow-editor-save", in: window).map(isEnabled) == true
+            }
+            try await click("workflow-scenarios", in: window)
+            try await wait { !window.sheets.isEmpty }
+            let secondLibrary = try #require(window.sheets.first)
+            try await click("workflow-scenario-hotfix", in: secondLibrary)
+            try await click("workflow-apply-scenario", in: secondLibrary)
+            try await wait { window.sheets.isEmpty }
+            #expect(textField("workflow-name-field", in: window)?.stringValue == "Custom workflow")
+
+            let restoreLabel = "Restore draft – Feature"
+            let restoreButton = element(restoreLabel, in: window, attributeName: "accessibilityLabel")
+                ?? element(restoreLabel, in: window, attributeName: "accessibilityTitle")
+            _ = try press(#require(restoreButton))
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(textField("workflow-name-field", in: window)?.stringValue == "Custom workflow")
+
+            try await click("workflow-editor-save", in: window)
+            try await wait { saved != nil }
+            let definition = try #require(saved)
+            #expect(definition.name == "Custom workflow")
+            #expect(definition.template?.scenarioID == AgentWorkflowScenario.feature.id)
+        }
+
+        @Test
+        func unnamedTemplateAllowsReorderingStepsWhileKeepingSaveDisabled() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            var draft = try AgentWorkflowScenario.feature.definition(hostID: hostID)
+            draft.name = ""
+            let firstStep = draft.nodes[0]
+            let secondStep = draft.nodes[1]
+            var saved: AgentWorkflowDefinition?
+            let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
+                case .attachments: response.attachments = []
+                case let .save(definition, _):
+                    try AgentWorkflowWire.validate(definition)
+                    saved = definition
+                    response.definition = definition
+                default: Issue.record("Unexpected request")
+                }
+                return response
+            }
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 800, height: 1_400), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: AgentWorkflowEditor(
+                endpoint: endpoint,
+                definition: draft,
+                isNew: true,
+                createAgent: nil,
+                onStart: { _ in },
+                initialScenario: .feature
+            ))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            try await wait("Unnamed editor ready with reorder control") {
+                element("workflow-name-required-hint", in: window) != nil
+                    && element("workflow-step-toggle-\(firstStep.id)-reorder", in: window) != nil
+                    && element("workflow-step-toggle-\(secondStep.id)", in: window) != nil
+            }
+            #expect(try !isEnabled(#require(element("workflow-editor-save", in: window))))
+            #expect(try !isEnabled(#require(element("workflow-save-and-run", in: window))))
+            let initialFirstY = try frame(#require(element("workflow-step-toggle-\(firstStep.id)", in: window))).midY
+            let initialSecondY = try frame(#require(element("workflow-step-toggle-\(secondStep.id)", in: window))).midY
+            #expect(initialFirstY > initialSecondY)
+
+            @MainActor
+            final class ReorderMenuSelector: NSObject {
+                var selected = false
+                @objc
+                func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    if let index = menu.items.firstIndex(where: { $0.title == "Move later" }) {
+                        selected = true
+                        menu.performActionForItem(at: index)
+                    }
+                    menu.cancelTracking()
+                }
+            }
+            let menuSelector = ReorderMenuSelector()
+            NotificationCenter.default.addObserver(
+                menuSelector,
+                selector: #selector(ReorderMenuSelector.opened(_:)),
+                name: NSMenu.didBeginTrackingNotification,
+                object: nil
+            )
+            defer { NotificationCenter.default.removeObserver(menuSelector) }
+
+            try await click("workflow-step-toggle-\(firstStep.id)-reorder", in: window)
+            #expect(menuSelector.selected)
+
+            try await wait("First two steps swap without error alert") {
+                guard
+                    let firstNode = element("workflow-step-toggle-\(firstStep.id)", in: window),
+                    let secondNode = element("workflow-step-toggle-\(secondStep.id)", in: window),
+                    let firstY = try? frame(firstNode).midY,
+                    let secondY = try? frame(secondNode).midY
+                else { return false }
+                return secondY > firstY
+            }
+            #expect(window.sheets.isEmpty)
+            #expect(textField("workflow-name-field", in: window)?.stringValue == "")
+            #expect(element("workflow-name-required-hint", in: window) != nil)
+            #expect(try !isEnabled(#require(element("workflow-editor-save", in: window))))
+            #expect(try !isEnabled(#require(element("workflow-save-and-run", in: window))))
+
+            try await setTextField("workflow-name-field", to: "Reordered feature", in: window)
+            try await wait("Save unlocks after naming") {
+                element("workflow-editor-save", in: window).map(isEnabled) == true
+                    && element("workflow-save-and-run", in: window).map(isEnabled) == true
+            }
+            try await click("workflow-editor-save", in: window)
+            try await wait { saved != nil }
+            let persisted = try #require(saved)
+            #expect(persisted.name == "Reordered feature")
+            #expect(persisted.nodes.prefix(2).map(\.id) == [secondStep.id, firstStep.id])
         }
 
         @Test
