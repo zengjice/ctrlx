@@ -653,7 +653,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
 
         // Configure auto-focus before starting (must be set before viewDidMoveToWindow fires).
         coordinator.terminalView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
-        coordinator.updateVisibility(isPresented: agentChatTerminalVisible)
+        coordinator.updateVisibility(isPresented: agentChatTerminalVisible, deferInViewUpdate: false)
         coordinator.terminalView.showsFocusIndicator = showsFocusIndicator
         coordinator.terminalView.scrollingPluginID = scrollingPluginID
         coordinator.terminalView.codexQuestionID = codexQuestionID
@@ -703,10 +703,10 @@ struct RemoteTerminalNSView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: InteractiveTerminalView, context: Context) {
-        let wasHidden = nsView.isHidden
+        let wasHidden = nsView.isTerminalHidden
         nsView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
-        context.coordinator.updateVisibility(isPresented: agentChatTerminalVisible)
-        if wasHidden, !nsView.isHidden, autoFocus, nsView.window?.isKeyWindow == true {
+        context.coordinator.updateVisibility(isPresented: agentChatTerminalVisible, deferInViewUpdate: true)
+        if wasHidden, !nsView.isTerminalHidden, autoFocus, nsView.window?.isKeyWindow == true {
             nsView.restoreFocusAfterViewUpdate(requiresAutoFocus: true)
         }
         let coordinator = context.coordinator
@@ -750,7 +750,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
         // responder to the terminal so typing resumes without a manual click.
         let wasEditorActive = nsView.isEditorActive
         nsView.isEditorActive = isEditorActive
-        if wasEditorActive, !isEditorActive, !nsView.isHidden {
+        if wasEditorActive, !isEditorActive, !nsView.isTerminalHidden {
             nsView.restoreFocusAfterViewUpdate(requiresAutoFocus: false)
         }
         quickActions?.applyRequestedFocus(to: nsView, hostID: connection.id, paneID: paneId, autoFocus: autoFocus && agentChatTerminalVisible)
@@ -836,7 +836,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
             terminalView.customBlockGlyphs = false
             terminalView.applyTheme(.defaultDark)
             updateScrollbackLineLimit(TerminalScrollbackPolicy.defaultLineLimit)
-            terminalView.isHidden = true
+            terminalView.setTerminalHidden(true)
         }
 
         func start(
@@ -860,7 +860,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
                 isVisible: { [weak self] in
                     guard let self, ownsStreamLease else { return false }
                     let view = terminalView
-                    return view.window != nil && !view.isHiddenOrHasHiddenAncestor
+                    return view.window != nil && !view.isEffectivelyHidden
                 },
                 terminalText: { [weak self] in
                     guard let self else { return nil }
@@ -955,7 +955,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
 
             guard connectionChanged || retryRequested else { return }
             guard isHostConnected else {
-                prepareForReconnect()
+                prepareForReconnect(deferVisibilityChange: true)
                 return
             }
 
@@ -974,9 +974,9 @@ struct RemoteTerminalNSView: NSViewRepresentable {
             }
         }
 
-        func updateVisibility(isPresented: Bool) {
+        func updateVisibility(isPresented: Bool, deferInViewUpdate: Bool = false) {
             isTerminalPresented = isPresented
-            terminalView.isHidden = !isPresented || streamState != .streaming
+            terminalView.setTerminalHidden(!isPresented || streamState != .streaming, deferInViewUpdate: deferInViewUpdate)
         }
 
         func canReuse(for key: RemoteTerminalRetentionKey) -> Bool {
@@ -986,7 +986,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
         }
 
         func detachPresentation() {
-            updateVisibility(isPresented: false)
+            updateVisibility(isPresented: false, deferInViewUpdate: true)
             terminalView.autoFocusEnabled = false
             onStateChange = nil
             onTitleChange = nil
@@ -1158,7 +1158,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
             cancelPendingReset()
             feedCoalescer.discardPending()
             terminalView.preserveUserScroll = false
-            terminalView.isHidden = true
+            terminalView.setTerminalHidden(true)
             terminalView.getTerminal().resetToInitialState()
 
             let id = UUID()
@@ -1168,7 +1168,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
             return id
         }
 
-        private func prepareForReconnect() {
+        private func prepareForReconnect(deferVisibilityChange: Bool = false) {
             streamTask?.cancel()
             streamTask = nil
             streamAttemptId = nil
@@ -1178,7 +1178,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
             cancelPendingReset()
             feedCoalescer.discardPending()
             terminalView.preserveUserScroll = false
-            terminalView.isHidden = true
+            terminalView.setTerminalHidden(true, deferInViewUpdate: deferVisibilityChange)
             keystrokeDebouncer?.cancelAll()
             keystrokeDebouncer = nil
             keyCoalescer.reset()
@@ -1438,7 +1438,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
             }
             terminalView.scroll(toPosition: 1)
             terminalView.preserveUserScroll = true
-            terminalView.isHidden = !isTerminalPresented
+            terminalView.setTerminalHidden(!isTerminalPresented)
             terminalView.needsDisplay = true
             notifyStateChange()
         }
@@ -1471,7 +1471,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
 
             terminalView.scroll(toPosition: 1)
             terminalView.preserveUserScroll = true
-            terminalView.isHidden = !isTerminalPresented
+            terminalView.setTerminalHidden(!isTerminalPresented)
             terminalView.needsDisplay = true
             updateState(.streaming)
             terminalView.completePendingFocusRestoration()
@@ -1486,7 +1486,7 @@ struct RemoteTerminalNSView: NSViewRepresentable {
         /// Sets the system clipboard if this terminal's window is the key window
         /// and the app is active.
         private func applyClipboardIfFocused(_ content: String) {
-            guard ownsStreamLease, isTerminalPresented, !terminalView.isHiddenOrHasHiddenAncestor, NSApp.isActive else { return }
+            guard ownsStreamLease, isTerminalPresented, !terminalView.isEffectivelyHidden, NSApp.isActive else { return }
             // Check if the terminal view's window is key
             guard terminalView.window?.isKeyWindow == true else { return }
             clipboard.setString(content)

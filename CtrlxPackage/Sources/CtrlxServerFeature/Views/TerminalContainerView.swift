@@ -89,6 +89,7 @@ struct TerminalContainerView: NSViewRepresentable {
         // session is already active on that pane (e.g., tab switch), viewDidMoveToWindow
         // would otherwise auto-grab focus before updateNSView flips the flag.
         coordinator.terminalView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
+        coordinator.terminalView.setTerminalHidden(!agentChatTerminalVisible, deferInViewUpdate: false)
         coordinator.terminalView.showsFocusIndicator = showsFocusIndicator
         coordinator.terminalView.isEditorActive =
             editorSessionManager.session(for: paneState.paneId) != nil
@@ -121,9 +122,9 @@ struct TerminalContainerView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: InteractiveTerminalView, context: Context) {
-        let wasHidden = nsView.isHidden
+        let wasHidden = nsView.isTerminalHidden
         nsView.autoFocusEnabled = autoFocus && agentChatTerminalVisible
-        nsView.isHidden = !agentChatTerminalVisible
+        nsView.setTerminalHidden(!agentChatTerminalVisible, deferInViewUpdate: true)
         if wasHidden, agentChatTerminalVisible, autoFocus, nsView.window?.isKeyWindow == true {
             nsView.restoreFocusAfterViewUpdate(requiresAutoFocus: true)
         }
@@ -319,7 +320,7 @@ struct TerminalContainerView: NSViewRepresentable {
                 hostID: nil, paneID: paneState.paneId,
                 isVisible: { [weak self] in
                     guard let view = self?.terminalView else { return false }
-                    return view.window != nil && !view.isHiddenOrHasHiddenAncestor
+                    return view.window != nil && !view.isEffectivelyHidden
                 },
                 terminalText: { [weak self] in
                     guard let self else { return nil }

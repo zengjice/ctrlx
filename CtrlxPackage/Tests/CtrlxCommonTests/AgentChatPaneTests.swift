@@ -3025,6 +3025,105 @@
             }
         }
 
+        @MainActor @Observable
+        final class ComposerFocusBox {
+            var text = ""
+            var focusID: String? = "chat-1"
+        }
+
+        @Test
+        func composerDefersFocusAndBlurOutOfUpdateNSView() async throws {
+            @MainActor
+            final class KeyTestWindow: NSWindow {
+                var keyForTesting = true
+                override var isKeyWindow: Bool {
+                    keyForTesting
+                }
+            }
+            struct Harness: View {
+                @Bindable var box: ComposerFocusBox
+                let onFocus: () -> Void
+                let onBlur: () -> Void
+
+                var body: some View {
+                    ChatTextComposer(
+                        text: $box.text,
+                        autoFocus: true,
+                        focusID: box.focusID,
+                        onFocus: onFocus,
+                        onBlur: onBlur,
+                        send: { },
+                        dismiss: { }
+                    )
+                }
+            }
+
+            _ = NSApplication.shared
+            let box = ComposerFocusBox()
+            var inLayout = false
+            var focusCount = 0
+            var blurCount = 0
+            let host = NSHostingView(rootView: Harness(
+                box: box,
+                onFocus: {
+                    #expect(!inLayout)
+                    focusCount += 1
+                },
+                onBlur: {
+                    #expect(!inLayout)
+                    blurCount += 1
+                }
+            ))
+            let window = KeyTestWindow(
+                contentRect: .init(x: -10_000, y: -10_000, width: 480, height: 120),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            inLayout = true
+            host.layoutSubtreeIfNeeded()
+            inLayout = false
+            let editor = try #require(editor(in: host))
+            #expect(focusCount == 0)
+            try await wait("deferred autoFocus") { window.firstResponder === editor && focusCount == 1 }
+
+            // Clearing focusID must not call makeFirstResponder(nil) synchronously inside updateNSView.
+            box.focusID = nil
+            inLayout = true
+            host.layoutSubtreeIfNeeded()
+            inLayout = false
+            #expect(blurCount == 0)
+            try await wait("deferred blur") { window.firstResponder !== editor && blurCount == 1 }
+
+            // Re-focusing after blur runs outside updateNSView as well.
+            box.focusID = "chat-2"
+            inLayout = true
+            host.layoutSubtreeIfNeeded()
+            inLayout = false
+            #expect(focusCount == 1)
+            try await wait("deferred refocus") { window.firstResponder === editor && focusCount == 2 }
+
+            // Rapid focusID -> nil -> same ID before yielding cancels the stale blur task.
+            box.focusID = nil
+            inLayout = true
+            host.layoutSubtreeIfNeeded()
+            box.focusID = "chat-2"
+            host.layoutSubtreeIfNeeded()
+            inLayout = false
+            await Task.megaYield()
+            try await Task.sleep(for: .milliseconds(30))
+            #expect(window.firstResponder === editor)
+            #expect(blurCount == 1)
+        }
+
         private func mount(_ host: NSView) -> NSWindow {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))

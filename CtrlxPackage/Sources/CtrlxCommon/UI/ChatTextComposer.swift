@@ -85,13 +85,8 @@
             view.send = send
             view.dismiss = dismiss
             if view.focusID != focusID {
-                if focusID == nil, view.window?.firstResponder === view {
-                    view.window?.makeFirstResponder(nil)
-                }
                 view.focusID = focusID
-                if autoFocus, focusID != nil, view.window?.isKeyWindow == true {
-                    view.window?.makeFirstResponder(view)
-                }
+                view.scheduleFocusSync()
             }
         }
 
@@ -243,11 +238,36 @@
             public var focusID: String?
             public var send: (() -> Void)?
             public var dismiss: (() -> Void)?
+            private var focusSyncGeneration: UInt64 = 0
+
+            /// Responder transitions invoke `onFocus`/`onBlur` (which mutate SwiftUI
+            /// `@State`), so they must run after `updateNSView`/`viewDidMoveToWindow`.
+            func scheduleFocusSync() {
+                focusSyncGeneration &+= 1
+                let generation = focusSyncGeneration
+                let targetFocusID = focusID
+                let shouldAutoFocus = autoFocus
+                guard targetFocusID == nil || shouldAutoFocus else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.focusSyncGeneration == generation, self.focusID == targetFocusID else { return }
+                    guard let window = self.window else { return }
+                    if targetFocusID == nil {
+                        if window.firstResponder === self {
+                            window.makeFirstResponder(nil)
+                        }
+                        return
+                    }
+                    guard self.autoFocus, window.isKeyWindow, !self.isHiddenOrHasHiddenAncestor else { return }
+                    if window.firstResponder !== self {
+                        window.makeFirstResponder(self)
+                    }
+                }
+            }
 
             public override func viewDidMoveToWindow() {
                 super.viewDidMoveToWindow()
                 if autoFocus, focusID != nil, window?.isKeyWindow == true {
-                    window?.makeFirstResponder(self)
+                    scheduleFocusSync()
                 }
             }
 

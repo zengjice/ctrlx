@@ -584,7 +584,7 @@
                     let interactive, let window,
                     interactive.window === window, window.isKeyWindow, !window.inLiveResize,
                     window.firstResponder === interactive.terminalView,
-                    !interactive.isHiddenOrHasHiddenAncestor, !interactive.isEditorActive,
+                    !interactive.isEffectivelyHidden, !interactive.isEditorActive,
                     !interactive.terminalView.hasMarkedText(),
                     interactive.terminalView.getSelection()?.isEmpty != false,
                     interactive.bounds.size == size else { return }
@@ -1066,13 +1066,72 @@
             case mouse
         }
 
+        /// Logical hidden state requested for this terminal container.
+        /// Hiding is deferred out of SwiftUI's `NSViewRepresentable.updateNSView`
+        /// pass when attached to a window so AppKit never re-enters
+        /// `NSHostingView`'s `AttributeGraph` update stack while recomputing the
+        /// key-view loop.
+        private(set) var isTerminalHidden = false
+        private var visibilityGeneration: UInt64 = 0
+
+        var isEffectivelyHidden: Bool {
+            isTerminalHidden || isHiddenOrHasHiddenAncestor
+        }
+
+        private var containsFirstResponder: Bool {
+            guard let responder = window?.firstResponder as? NSView else { return false }
+            return responder === self || responder.isDescendant(of: self)
+        }
+
+        /// Applies terminal visibility without triggering AppKit key-view-loop
+        /// recomputation inside SwiftUI's `updateNSView` / `dismantleNSView`.
+        func setTerminalHidden(_ hidden: Bool, deferInViewUpdate: Bool = false) {
+            isTerminalHidden = hidden
+            visibilityGeneration &+= 1
+            let generation = visibilityGeneration
+
+            if !hidden {
+                if isHidden {
+                    isHidden = false
+                }
+                return
+            }
+
+            pendingFocusRestoration = false
+            isFocused = false
+            scrollOverlay?.cancelContentClick()
+            cancelQuestionCheck()
+
+            if isHidden {
+                return
+            }
+
+            if deferInViewUpdate, window != nil {
+                Task { @MainActor [weak self] in
+                    guard let self, self.visibilityGeneration == generation, self.isTerminalHidden else { return }
+                    self.resignFirstResponderAndHide()
+                }
+            } else {
+                resignFirstResponderAndHide()
+            }
+        }
+
+        private func resignFirstResponderAndHide() {
+            if containsFirstResponder {
+                window?.makeFirstResponder(nil)
+            }
+            if !isHidden {
+                isHidden = true
+            }
+        }
+
         /// Responder callbacks update SwiftUI selection and automatic Fit state.
         /// They must run after, not inside, NSViewRepresentable.updateNSView.
         func restoreFocusAfterViewUpdate(requiresAutoFocus: Bool) {
             Task { @MainActor [weak self] in
                 guard
                     let self, self.window?.isKeyWindow == true,
-                    !self.isHiddenOrHasHiddenAncestor, !self.isEditorActive,
+                    !self.isEffectivelyHidden, !self.isEditorActive,
                     !requiresAutoFocus || self.autoFocusEnabled else { return }
                 self.focusTerminal()
             }
@@ -1106,7 +1165,7 @@
                 pendingFocusRestoration = false
                 return
             }
-            guard !isHiddenOrHasHiddenAncestor else { return }
+            guard !isEffectivelyHidden else { return }
             pendingFocusRestoration = false
             onFocusRestored?()
         }
@@ -1122,6 +1181,7 @@
 
         func interceptTerminalKeyDown(_ event: NSEvent) -> Bool {
             guard
+                !isEffectivelyHidden,
                 !isEditorActive,
                 event.window === window,
                 window?.firstResponder === terminalView
@@ -1204,7 +1264,7 @@
             // and when the prompt editor overlay is active)
             if autoFocusEnabled, !isEditorActive {
                 Task { [weak self] in
-                    guard let self, self.autoFocusEnabled, !self.isEditorActive, !self.isHiddenOrHasHiddenAncestor else { return }
+                    guard let self, self.autoFocusEnabled, !self.isEditorActive, !self.isEffectivelyHidden else { return }
                     self.focusTerminal()
                 }
             }
@@ -1217,7 +1277,7 @@
             ) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, let window = self.window else { return }
-                    if self.autoFocusEnabled, !self.isEditorActive, !self.isHiddenOrHasHiddenAncestor {
+                    if self.autoFocusEnabled, !self.isEditorActive, !self.isEffectivelyHidden {
                         // In a multi-pane window every pane registers this
                         // observer; if a sibling terminal already holds first
                         // responder we must not steal it. The observers run
@@ -1233,7 +1293,7 @@
                         }
                     }
                     // If we're already first responder, restore cursor appearance
-                    if window.firstResponder === self.terminalView {
+                    if window.firstResponder === self.terminalView, !self.isEffectivelyHidden {
                         self.terminalView.hasFocus = true
                         self.isFocused = true
                         self.scheduleQuestionCheck()
@@ -2431,7 +2491,7 @@
             guard NSApp.isActive else { return "app-inactive" }
             guard let window, window.isKeyWindow else { return "window-not-key" }
             guard window.firstResponder === terminalView else { return "terminal-not-focused" }
-            guard !isHiddenOrHasHiddenAncestor, !isEditorActive else { return "terminal-hidden-or-editor" }
+            guard !isEffectivelyHidden, !isEditorActive else { return "terminal-hidden-or-editor" }
             guard !terminalView.hasMarkedText() else { return "composing-text" }
             guard NSEvent.pressedMouseButtons == 0 else { return "mouse-down" }
             guard terminalView.getSelection()?.isEmpty != false else { return "text-selected" }

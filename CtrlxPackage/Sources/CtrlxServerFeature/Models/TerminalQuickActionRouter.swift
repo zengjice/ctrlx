@@ -115,7 +115,7 @@ final class TerminalQuickActionRouter {
             // Set its responder now so activation cannot retain a sibling terminal.
             guard
                 self?.requestedFocus == request, let view, view.window != nil,
-                !view.isHiddenOrHasHiddenAncestor, !view.isEditorActive else { return }
+                !view.isEffectivelyHidden, !view.isEditorActive else { return }
             view.focusTerminal()
         }
     }
