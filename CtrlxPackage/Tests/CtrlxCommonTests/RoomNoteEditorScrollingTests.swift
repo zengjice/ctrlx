@@ -107,6 +107,243 @@
             }
         }
 
+        @Test("Saving or closing a focused iOS note editor does not re-enter AttributeGraph", arguments: [false, true])
+        func savingOrClosingFocusedNoteEditorDoesNotHang(hasContent: Bool) async throws {
+            var saved: RoomNoteContent?
+            var closed = false
+            var saveAttempts = 0
+            var registeredClose: ((Bool) async -> Bool)?
+            try await withDependencies {
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+                $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { _ in })
+            } operation: {
+                let access = RoomNotesAccess(revision: { nil }) { operation in
+                    if case let .save(_, text, _) = operation {
+                        saveAttempts += 1
+                        try await Task.sleep(for: .milliseconds(30))
+                        saved = .init(text: text)
+                    }
+                    return []
+                }
+                let presentation = SheetPresentation()
+                let host = UIHostingController(rootView: SheetFixture(
+                    presentation: presentation,
+                    access: access,
+                    registerClose: { registeredClose = $0 },
+                    close: { closed = true }
+                ))
+                let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+                let previousWindow = scene.keyWindow
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = host
+                window.makeKeyAndVisible()
+                defer {
+                    window.endEditing(true)
+                    host.dismiss(animated: false)
+                    window.isHidden = true
+                    window.rootViewController = nil
+                    previousWindow?.makeKeyAndVisible()
+                }
+                presentation.isPresented = true
+                try await wait("The presented sheet has no Note editor") { host.presentedViewController.map { editor(in: $0.view) != nil } == true }
+                let sheet = try #require(host.presentedViewController)
+                let text = try #require(editor(in: sheet.view))
+                try await wait("The note editor did not become first responder") { text.isFirstResponder }
+                if hasContent {
+                    text.insertText("Focused save check")
+                    try await wait { text.text == "Focused save check" }
+                }
+                let closeHandler = try #require(registeredClose)
+                #expect(text.isFirstResponder)
+                let finished = await closeHandler(true)
+                #expect(finished)
+                try await wait("Sheet remained presented after closing focused note editor") { closed && host.presentedViewController == nil }
+                #expect(saveAttempts == (hasContent ? 1 : 0))
+                if hasContent {
+                    #expect(saved?.plainText == "Focused save check")
+                } else {
+                    #expect(saved == nil)
+                }
+            }
+        }
+
+        @Test("Save failure restores iOS note editor editability so the user can edit and retry")
+        func saveFailureRestoresFocusedNoteEditorEditability() async throws {
+            var saved: RoomNoteContent?
+            var closed = false
+            var saveAttempts = 0
+            var registeredClose: ((Bool) async -> Bool)?
+            try await withDependencies {
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+                $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { _ in })
+            } operation: {
+                let access = RoomNotesAccess(revision: { nil }) { operation in
+                    if case let .save(_, text, _) = operation {
+                        saveAttempts += 1
+                        try await Task.sleep(for: .milliseconds(30))
+                        if saveAttempts == 1 {
+                            throw RoomNotesWire.Failure("Isolated save failure")
+                        }
+                        saved = .init(text: text)
+                    }
+                    return []
+                }
+                let presentation = SheetPresentation()
+                let host = UIHostingController(rootView: SheetFixture(
+                    presentation: presentation,
+                    access: access,
+                    registerClose: { registeredClose = $0 },
+                    close: { closed = true }
+                ))
+                let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+                let previousWindow = scene.keyWindow
+                let window = UIWindow(windowScene: scene)
+                window.rootViewController = host
+                window.makeKeyAndVisible()
+                defer {
+                    window.endEditing(true)
+                    host.dismiss(animated: false)
+                    window.isHidden = true
+                    window.rootViewController = nil
+                    previousWindow?.makeKeyAndVisible()
+                }
+                presentation.isPresented = true
+                try await wait("The presented sheet has no Note editor") { host.presentedViewController.map { editor(in: $0.view) != nil } == true }
+                let sheet = try #require(host.presentedViewController)
+                let text = try #require(editor(in: sheet.view))
+                try await wait("The note editor did not become first responder") { text.isFirstResponder }
+                text.insertText("Retry after failure")
+                try await wait { text.text == "Retry after failure" }
+                let closeHandler = try #require(registeredClose)
+                let firstFinished = await closeHandler(true)
+                #expect(!firstFinished)
+                try await wait("Editor was not re-enabled after save failure") { text.isEditable && text.requestedEditable }
+                #expect(!closed && presentation.isPresented && saved == nil)
+                #expect(text.becomeFirstResponder())
+                text.insertText(" + second edit")
+                try await wait { text.text == "Retry after failure + second edit" }
+                let secondFinished = await closeHandler(true)
+                #expect(secondFinished)
+                try await wait("Sheet remained presented after retry save") { closed && host.presentedViewController == nil }
+                #expect(saveAttempts == 2)
+                #expect(saved?.plainText == "Retry after failure + second edit")
+            }
+        }
+
+        @Test("AgentNoteNativeTextView defers disabling a mounted first responder and cancels on quick re-enable")
+        func noteEditorDefersDisablingFirstResponder() async throws {
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let previousWindow = scene.keyWindow
+            let window = UIWindow(windowScene: scene)
+            let controller = UIViewController()
+            let editor = AgentNoteNativeTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+            controller.view.addSubview(editor)
+            window.rootViewController = controller
+            window.makeKeyAndVisible()
+            defer {
+                editor.cancelPendingTasks()
+                window.endEditing(true)
+                window.isHidden = true
+                window.rootViewController = nil
+                previousWindow?.makeKeyAndVisible()
+            }
+            try await wait("Note editor did not focus after moving to window") { editor.isFirstResponder }
+            editor.updateEditable(false)
+            #expect(editor.isFirstResponder, "updateUIView must not synchronously resign first responder")
+            #expect(editor.isEditable, "updateUIView must not synchronously call setEditable(false) on a mounted first responder")
+            #expect(!editor.requestedEditable)
+            #expect(!editor.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+            #expect(!editor.canPerformAction(#selector(UIResponderStandardEditActions.cut(_:)), withSender: nil))
+
+            // Quick re-enable before the deferred task runs must cancel it cleanly.
+            editor.updateEditable(true)
+            await Task.yield()
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(editor.isFirstResponder && editor.isEditable && editor.requestedEditable)
+
+            editor.updateEditable(false)
+            try await wait("Deferred disable did not resign and disable the note editor") { !editor.isFirstResponder && !editor.isEditable }
+            editor.updateEditable(true)
+            #expect(editor.isEditable && editor.requestedEditable)
+        }
+
+        @Test("AgentWorkflowTextInput defers resigning and disabling a mounted first responder out of updateUIView")
+        func workflowTextInputDefersResignAndDisable() async throws {
+            let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNQaPjQAMIMMAYARzIIQdQEEEMAAAAASUVORK5CYII="))
+            let note = try RoomNoteContent(blocks: [.text("Injected"), .image(RoomNoteRichText.image(png))])
+            let encoded = try JSONEncoder().encode(note)
+            try await withDependencies {
+                $0[ClipboardClient.self].getData = { $0 == RoomNoteClipboardClient.contentType ? encoded : nil }
+            } operation: {
+                let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+                let previousWindow = scene.keyWindow
+                let window = UIWindow(windowScene: scene)
+                let controller = UIViewController()
+                var text = "Keep hidden draft"
+                var pastedImages: [AgentWorkflowImageSource] = []
+                let representable = AgentWorkflowTextInput(
+                    title: "Draft",
+                    text: .init(get: { text }, set: { text = $0 }),
+                    isEditable: true,
+                    receive: { pastedImages = $0 }
+                )
+                let coordinator = representable.makeCoordinator()
+                let input = AgentWorkflowTextInput.TextView(frame: CGRect(x: 0, y: 0, width: 320, height: 120))
+                input.text = text
+                input.delegate = coordinator
+                input.receive = { pastedImages = $0 }
+                controller.view.addSubview(input)
+                window.rootViewController = controller
+                window.makeKeyAndVisible()
+                defer {
+                    input.cancelPendingInteraction()
+                    window.endEditing(true)
+                    window.isHidden = true
+                    window.rootViewController = nil
+                    previousWindow?.makeKeyAndVisible()
+                }
+                #expect(input.becomeFirstResponder())
+                input.selectedRange = NSRange(location: 0, length: 4)
+                input.updateInteraction(isVisible: false, isEditable: true)
+                #expect(input.isFirstResponder, "Hiding must not synchronously resign first responder inside updateUIView")
+                #expect(!input.acceptsEditing)
+                #expect(!coordinator.textView(input, shouldChangeTextIn: NSRange(location: 0, length: 0), replacementText: "x"))
+                #expect(!input.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+                #expect(!input.canPerformAction(#selector(UIResponderStandardEditActions.cut(_:)), withSender: nil))
+                input.cut(nil)
+                input.paste(nil)
+                #expect(input.text == "Keep hidden draft" && pastedImages.isEmpty)
+                try await wait("Deferred hide did not resign first responder") { !input.isFirstResponder && input.isEditable }
+
+                // Preserved visible + editable path accepts typing, cut, and image paste again.
+                input.updateInteraction(isVisible: true, isEditable: true)
+                #expect(input.acceptsEditing)
+                #expect(input.becomeFirstResponder())
+                #expect(coordinator.textView(input, shouldChangeTextIn: NSRange(location: 0, length: 0), replacementText: "x"))
+                input.selectedRange = NSRange(location: 0, length: 4)
+                #expect(input.canPerformAction(#selector(UIResponderStandardEditActions.cut(_:)), withSender: nil))
+                input.paste(nil)
+                #expect(pastedImages.count == 1)
+
+                input.updateInteraction(isVisible: true, isEditable: false)
+                #expect(input.isFirstResponder && input.isEditable && !input.requestedEditable && !input.acceptsEditing)
+                #expect(!coordinator.textView(input, shouldChangeTextIn: NSRange(location: 0, length: 0), replacementText: "x"))
+                #expect(!input.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+                #expect(!input.canPerformAction(#selector(UIResponderStandardEditActions.cut(_:)), withSender: nil))
+
+                // Quick re-enable cancels the pending disable before it fires.
+                input.updateInteraction(isVisible: true, isEditable: true)
+                await Task.yield()
+                try await Task.sleep(for: .milliseconds(20))
+                #expect(input.isFirstResponder && input.isEditable && input.requestedEditable && input.acceptsEditing)
+
+                input.updateInteraction(isVisible: true, isEditable: false)
+                try await wait("Deferred disable did not resign and disable workflow text input") { !input.isFirstResponder && !input.isEditable }
+                input.updateInteraction(isVisible: true, isEditable: true)
+                #expect(input.isEditable && input.requestedEditable && input.acceptsEditing)
+            }
+        }
+
         @Observable
         final class SheetPresentation {
             var isPresented = false
@@ -120,12 +357,13 @@
         private struct SheetFixture: View {
             @Bindable var presentation: SheetPresentation
             let access: RoomNotesAccess
+            var registerClose: (@escaping (Bool) async -> Bool) -> Void = { _ in }
             let close: () -> Void
 
             var body: some View {
                 Color.clear
                     .sheet(isPresented: $presentation.isPresented) {
-                        RoomNotesView(access: access, title: "Isolated note", newNote: true) {
+                        RoomNotesView(access: access, title: "Isolated note", newNote: true, registerClose: registerClose) {
                             presentation.isPresented = false
                             close()
                         }

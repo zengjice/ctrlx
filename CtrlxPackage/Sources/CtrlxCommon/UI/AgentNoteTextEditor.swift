@@ -211,6 +211,7 @@ import SwiftUI
             editor.attributedText = RoomNoteRichText.attributed(content)
             editor.typingAttributes = RoomNoteRichText.textAttributes
             editor.delegate = context.coordinator
+            editor.updateEditable(isEnabled)
             return editor
         }
 
@@ -222,13 +223,17 @@ import SwiftUI
 
         func updateUIView(_ editor: AgentNoteNativeTextView, context: Context) {
             context.coordinator.parent = self
-            editor.isEditable = isEnabled
+            editor.updateEditable(isEnabled)
             if (try? RoomNoteRichText.content(editor.attributedText)) != content, editor.markedTextRange == nil {
                 editor.attributedText = RoomNoteRichText.attributed(content, width: editor.imageWidth)
             }
             editor.supportsImages = supportsImages
             editor.onError = onError
             editor.onCopyNote = onCopyNote
+        }
+
+        static func dismantleUIView(_ editor: AgentNoteNativeTextView, coordinator _: Coordinator) {
+            editor.cancelPendingTasks()
         }
 
         func makeCoordinator() -> Coordinator {
@@ -239,6 +244,11 @@ import SwiftUI
             var parent: AgentNoteTextEditor
             init(_ parent: AgentNoteTextEditor) {
                 self.parent = parent
+            }
+
+            func textView(_ textView: UITextView, shouldChangeTextIn _: NSRange, replacementText _: String) -> Bool {
+                guard let editor = textView as? AgentNoteNativeTextView else { return true }
+                return editor.requestedEditable
             }
 
             func textViewDidChange(_ editor: UITextView) {
@@ -257,13 +267,63 @@ import SwiftUI
         var supportsImages = true
         var onError: ((String) -> Void)?
         var onCopyNote: (() -> Void)?
+        private(set) var requestedEditable = true
         private var focusTask: Task<Void, Never>?
+        private var editabilityTask: Task<Void, Never>?
         var imageWidth: CGFloat {
             max(1, bounds.width - textContainerInset.left - textContainerInset.right - textContainer.lineFragmentPadding * 2)
         }
 
+        func updateEditable(_ editable: Bool) {
+            requestedEditable = editable
+            if editable {
+                editabilityTask?.cancel()
+                editabilityTask = nil
+                if !isEditable {
+                    isEditable = true
+                }
+                return
+            }
+            focusTask?.cancel()
+            focusTask = nil
+            guard isEditable else {
+                editabilityTask?.cancel()
+                editabilityTask = nil
+                return
+            }
+            if !isFirstResponder, window == nil {
+                editabilityTask?.cancel()
+                editabilityTask = nil
+                isEditable = false
+                return
+            }
+            guard editabilityTask == nil else { return }
+            // Defer disabling a mounted UITextView out of SwiftUI's updateUIView pass:
+            // setEditable(false) synchronously resigns first responder, which queries
+            // _UIHostingView.canBecomeFirstResponder and re-enters AttributeGraph.
+            editabilityTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard !Task.isCancelled, let self else { return }
+                editabilityTask = nil
+                guard !requestedEditable else { return }
+                if isFirstResponder {
+                    _ = resignFirstResponder()
+                }
+                if isEditable {
+                    isEditable = false
+                }
+            }
+        }
+
+        func cancelPendingTasks() {
+            focusTask?.cancel()
+            focusTask = nil
+            editabilityTask?.cancel()
+            editabilityTask = nil
+        }
+
         override func paste(_ sender: Any?) {
-            guard isEditable else { return }
+            guard requestedEditable, isEditable else { return }
             do {
                 if let content = try clipboard.read() {
                     guard content.images.isEmpty || supportsImages else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
@@ -283,7 +343,7 @@ import SwiftUI
         }
 
         override func cut(_: Any?) {
-            guard isEditable, copySelection() else { return }
+            guard requestedEditable, isEditable, copySelection() else { return }
             do { try replace(.init(), range: selectedRange) }
             catch { onError?(error.localizedDescription) }
         }
@@ -328,7 +388,10 @@ import SwiftUI
         }
 
         override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-            if action == #selector(paste(_:)), isEditable, clipboard.hasContent() {
+            if !requestedEditable, action == #selector(paste(_:)) || action == #selector(cut(_:)) {
+                return false
+            }
+            if action == #selector(paste(_:)), requestedEditable, isEditable, clipboard.hasContent() {
                 return true
             }
             if action == #selector(copy(_:)), attributedText.length > 0 {
@@ -347,10 +410,12 @@ import SwiftUI
         override func didMoveToWindow() {
             super.didMoveToWindow()
             focusTask?.cancel()
-            guard window != nil else { return }
+            focusTask = nil
+            guard window != nil, requestedEditable else { return }
             focusTask = Task { @MainActor [weak self] in
                 await Task.yield()
-                guard !Task.isCancelled, let self, window != nil else { return }
+                guard !Task.isCancelled, let self, window != nil, requestedEditable, isEditable else { return }
+                focusTask = nil
                 becomeFirstResponder()
                 if selectOnFocus {
                     selectAll(nil)
