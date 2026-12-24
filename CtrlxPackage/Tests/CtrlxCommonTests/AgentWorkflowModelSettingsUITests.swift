@@ -202,7 +202,7 @@
             )
 
             // Part 1 (R16): Step model settings for an auto-create role.
-            var selection: AgentModelSelection? = nil
+            var selection: AgentModelSelection?
             let modelEndpoint = AgentWorkflowEndpoint(id: "r16-model", name: "Host", connected: { true }, supported: { true }) { _ in
                 var response = AgentWorkflowResponse(hostID: hostID)
                 response.launchCatalog = .init(

@@ -86,7 +86,7 @@ actor RelayAccountRateLimiter {
                 let bitsPerSecond = callRate
                 guard bitsPerSecond > 0 else { throw RelaySQLite.Failure(description: "Invalid account rate limit") }
 
-                let bytesPerSecond = Double(bitsPerSecond) / 8.0
+                let bytesPerSecond = Double(bitsPerSecond) / 8
                 let burstCap = min(Self.maximumBurstBytes, Self.maximumSliceSeconds * bytesPerSecond)
                 let refillNow = clock.now
                 var bucket = self.buckets[account] ?? Bucket(lastRefillAt: refillNow)
@@ -98,7 +98,7 @@ actor RelayAccountRateLimiter {
                     bucket.tokens = burstCap
                 }
 
-                let immediate = min(remaining, max(0.0, bucket.tokens))
+                let immediate = min(remaining, max(0, bucket.tokens))
                 if immediate > 0 {
                     bucket.tokens -= immediate
                     remaining -= immediate
@@ -119,7 +119,7 @@ actor RelayAccountRateLimiter {
                 var updated = self.buckets[account] ?? Bucket(lastRefillAt: wokeAt)
                 let applied = min(remaining, earned)
                 remaining -= applied
-                let surplus = max(0.0, earned - applied)
+                let surplus = max(0, earned - applied)
                 updated.tokens = min(burstCap, updated.tokens + surplus)
                 updated.lastRefillAt = wokeAt
                 self.buckets[account] = updated
@@ -180,6 +180,6 @@ actor RelayAccountRateLimiter {
 
     private static func seconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Double {
         let components = start.duration(to: end).components
-        return max(0.0, Double(components.seconds) + Double(components.attoseconds) / 1E18)
+        return max(0, Double(components.seconds) + Double(components.attoseconds) / 1E18)
     }
 }

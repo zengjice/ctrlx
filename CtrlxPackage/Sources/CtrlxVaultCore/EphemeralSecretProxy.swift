@@ -180,7 +180,7 @@ public actor EphemeralSecretProxy {
 
     private func currentSecretString() -> String? {
         guard !stopped, !secretBytes.isEmpty else { return nil }
-        return String(decoding: secretBytes, as: UTF8.self)
+        return String(bytes: secretBytes, encoding: .utf8)
     }
 
     private func handleClientConnection(_ client: NWConnection) {
@@ -714,6 +714,7 @@ struct ChunkedTransferTracker: Sendable {
                    lineBuffer[lineBuffer.endIndex - 1] == 0x0A {
                     let lineData = lineBuffer.dropLast(2)
                     lineBuffer.removeAll(keepingCapacity: true)
+                    // swiftlint:disable:next optional_data_string_conversion - Decode the size even if an ignored chunk extension contains non-UTF-8 bytes.
                     let lineString = String(decoding: lineData, as: UTF8.self)
                     let hexPart = lineString.split(separator: ";", maxSplits: 1).first?
                         .trimmingCharacters(in: .whitespaces) ?? ""

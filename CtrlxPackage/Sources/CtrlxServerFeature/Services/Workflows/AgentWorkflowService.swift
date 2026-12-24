@@ -126,8 +126,9 @@ actor AgentWorkflowService {
             try await store.update(runID: run.id) { $0.pause(reason: "Workflow authorization expired. No further tasks will be sent.") }
         }
         let instances: [AgentWorkflowInstance]
-        do { instances = monitored.contains(where: { !$0.instances.isEmpty || $0.provisionedRoles?.isEmpty == false }) ? try await refreshInstancesCatalog() : [] }
-        catch {
+        do {
+            instances = monitored.contains(where: { !$0.instances.isEmpty || $0.provisionedRoles?.isEmpty == false }) ? try await refreshInstancesCatalog() : []
+        } catch {
             idleSince.removeAll()
             throw error
         }

@@ -659,7 +659,9 @@ extension VaultHelperClient: DependencyKey {
     }
 
     private static func parseHelperError(stderr: Data, stdout: Data, exitCode: Int32) -> VaultError {
+        // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
         let message = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
         let fallback = String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         let text = message.isEmpty ? fallback : message
         if text.contains("vault_touch_id_required") || text.contains("-25308") {

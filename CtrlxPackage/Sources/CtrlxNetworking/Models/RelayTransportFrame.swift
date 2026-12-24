@@ -60,7 +60,7 @@ public struct RelayTransportConfig: Codable, Sendable, Equatable {
         guard bps > 2_500_000 else {
             return .legacyDefault
         }
-        let bytesPerSecond = Double(bps) / 8.0
+        let bytesPerSecond = Double(bps) / 8
         let chunkBytes = bps >= 20_000_000 ? maximumChunkBytes : defaultChunkBytes
         // ~170 ms BDP reaches 2 MiB (32 × 64 KiB) at 100 Mbps while staying
         // strictly below the 8 MiB per-account Relay ingress budget.

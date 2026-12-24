@@ -35,7 +35,7 @@ final class FileBrowserTransfer {
         maximumWindowChunks: Int
     ) -> Int {
         guard measuredBytesPerSecond > 0, chunkSize > 0 else { return 1 }
-        let targetBytes = measuredBytesPerSecond * 12.0
+        let targetBytes = measuredBytesPerSecond * 12
         let rateWindow = max(1, Int((targetBytes / Double(chunkSize)).rounded(.down)))
         return max(1, min(maximumWindowChunks, rateWindow))
     }

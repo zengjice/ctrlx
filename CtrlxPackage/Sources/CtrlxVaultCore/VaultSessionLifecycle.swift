@@ -268,7 +268,7 @@ public final class VaultSessionLifecycleServer: @unchecked Sendable {
                             break
                         }
                         if byte == 10 {
-                            let text = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                            let text = String(bytes: line, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
                             line.removeAll(keepingCapacity: true)
                             if text == "attach" {
                                 sawAttachCommand = true

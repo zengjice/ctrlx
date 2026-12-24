@@ -5186,9 +5186,13 @@
                 }
                 if case let .forkAgentSession(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
-                    do { return try .success(for: command.id, paneId: await forkAgentSession(spec, expectedWorkspacePane: command.expectedWorkspacePane)) }
-                    catch let error as VaultError { return .failure(for: command.id, error: "[\(error.errorCode)] \(error.localizedDescription)") }
-                    catch { return .failure(for: command.id, error: error.localizedDescription) }
+                    do {
+                        return try .success(for: command.id, paneId: await forkAgentSession(spec, expectedWorkspacePane: command.expectedWorkspacePane))
+                    } catch let error as VaultError {
+                        return .failure(for: command.id, error: "[\(error.errorCode)] \(error.localizedDescription)")
+                    } catch {
+                        return .failure(for: command.id, error: error.localizedDescription)
+                    }
                 }
                 if case let .retryAgentHandoffDelivery(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }

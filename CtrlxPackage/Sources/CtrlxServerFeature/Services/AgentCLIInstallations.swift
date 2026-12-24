@@ -311,12 +311,10 @@
             }
             let task = Task {
                 defer {
-                    for agent in agents {
-                        if releaseTask(for: agent, id: batchID) {
-                            entries[agent]?.activeOperation = nil
-                            entries[agent]?.phase = nil
-                            entries[agent]?.startedAt = nil
-                        }
+                    for agent in agents where releaseTask(for: agent, id: batchID) {
+                        entries[agent]?.activeOperation = nil
+                        entries[agent]?.phase = nil
+                        entries[agent]?.startedAt = nil
                     }
                 }
                 for agent in agents {

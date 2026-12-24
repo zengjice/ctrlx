@@ -591,9 +591,7 @@ func probeAccountIdentity(
 
     case .claudeCode:
         let out = runCapturedProcess(command: command, arguments: ["auth", "status"], environment: env, timeout: 10)
-        if
-            let data = out.stdout.data(using: .utf8),
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let json = try? JSONSerialization.jsonObject(with: Data(out.stdout.utf8)) as? [String: Any] {
             let loggedIn = json["loggedIn"] as? Bool ?? false
             let email = json["email"] as? String
             let orgID = json["orgId"] as? String
@@ -695,7 +693,9 @@ private func runCapturedProcess(
         process.terminate()
     }
     process.waitUntilExit()
+    // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
     let stdout = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
     let stderr = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     return (process.terminationStatus, stdout, stderr)
 }

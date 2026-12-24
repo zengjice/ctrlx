@@ -410,7 +410,7 @@ extension EnvSerializedSuites {
                 #expect(adaptiveHostFrames.hostRegistered()?.relayTransportConfig == .legacyDefault)
                 #expect(adaptiveViewerFrames.viewerRegistered()?.relayTransportConfig == .legacyDefault)
 
-                // Same-tier rate change (2.5 -> 1.0 Mbps, both .legacyDefault) must not emit duplicate config pushes.
+                // Same-tier rate change (2.5 -> 1 Mbps, both .legacyDefault) must not emit duplicate config pushes.
                 try await service.setAccount(account: "dynamic", rateLimitBitsPerSecond: 1_000_000)
                 try await Task.sleep(for: .milliseconds(50))
                 #expect(adaptiveHostFrames.transportConfigUpdates().isEmpty)

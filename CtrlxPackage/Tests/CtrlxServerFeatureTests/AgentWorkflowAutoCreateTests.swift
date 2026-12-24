@@ -1197,6 +1197,7 @@ struct AgentWorkflowAutoCreateTests {
                 list: { _ in throw CancellationError() },
                 create: { _ in throw CancellationError() }
             )
+            // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
             $0[AgentCLIClient.self].inspect = { _, _ in .available(path: "/usr/local/bin/codex", version: "codex-cli 0.165.0") }
         } operation: {
             let coordinator = AppCoordinator()

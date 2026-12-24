@@ -653,6 +653,7 @@
                 if let chunk { response.append(chunk) }
                 if complete || (chunk?.isEmpty ?? true) { break }
             }
+            // swiftlint:disable:next optional_data_string_conversion - Preserve partial or malformed wire text in the fixture.
             return String(decoding: response, as: UTF8.self)
         }
 
@@ -687,6 +688,7 @@
             }
             // Client abruptly closes while upstream holds the socket open.
             conn.cancel()
+            // swiftlint:disable:next optional_data_string_conversion - Preserve partial or malformed wire text in the fixture.
             return String(decoding: firstChunk ?? Data(), as: UTF8.self)
         }
 
@@ -2199,6 +2201,7 @@
                 }
                 if let chunk { raw.append(chunk) }
                 if expectedTotalBytes == nil, let range = raw.range(of: Data("\r\n\r\n".utf8)) {
+                    // swiftlint:disable:next optional_data_string_conversion - Preserve partial or malformed wire text in the fixture.
                     let head = String(decoding: raw[..<range.lowerBound], as: UTF8.self)
                     var contentLength = 0
                     var isChunked = false
@@ -2219,11 +2222,13 @@
                     }
                 }
                 if let expectedTotalBytes, raw.count >= expectedTotalBytes { break }
+                // swiftlint:disable:next optional_data_string_conversion - Preserve partial or malformed wire text in the fixture.
                 if raw.range(of: Data("0\r\n\r\n".utf8)) != nil, String(decoding: raw, as: UTF8.self).lowercased().contains("transfer-encoding: chunked") {
                     break
                 }
                 if isComplete || (chunk?.isEmpty ?? true) { break }
             }
+            // swiftlint:disable:next optional_data_string_conversion - Preserve partial or malformed wire text in the fixture.
             let text = String(decoding: raw, as: UTF8.self)
             receivedRequests.append(text)
 

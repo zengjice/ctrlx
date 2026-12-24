@@ -21,7 +21,7 @@ struct Connection: Sendable {
     var relayTransportVersion: Int? = nil
     var maxTransportChunkBytes: Int = RelayTransportFrame.chunkBytes
     var advertisedAdaptiveTransport = false
-    var lastSentTransportConfig: RelayTransportConfig? = nil
+    var lastSentTransportConfig: RelayTransportConfig?
     var principal: RelayPrincipal? = nil
 
     /// Stop and discard the old inbound FIFO when a reconnect replaces it.

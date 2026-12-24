@@ -347,6 +347,7 @@
             pipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
                 guard !data.isEmpty else { return }
+                // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
                 let chunk = String(decoding: data, as: UTF8.self)
                 Task { @MainActor in
                     outputLog += chunk
@@ -367,6 +368,7 @@
                     pipe.fileHandleForReading.readabilityHandler = nil
                     let remaining = pipe.fileHandleForReading.readDataToEndOfFile()
                     if !remaining.isEmpty {
+                        // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
                         let tail = String(decoding: remaining, as: UTF8.self)
                         Task { @MainActor in
                             outputLog += tail
@@ -445,7 +447,9 @@
                 do {
                     try proc.run()
                     proc.waitUntilExit()
+                    // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
                     let stdout = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                    // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
                     let stderr = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                     let combined = (stderr + "\n" + stdout).trimmingCharacters(in: .whitespacesAndNewlines)
                     let loggedIn = proc.terminationStatus == 0 && combined.localizedCaseInsensitiveContains("logged in")

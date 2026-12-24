@@ -2452,6 +2452,7 @@
                 $0[AgentPluginResourceClient.self] = .liveValue
                 $0[AgentCLIClient.self] = .init(
                     inspect: { agent, _ in
+                        // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
                         agent == .codex ? .available(path: codexTarget.launcherPath, version: "0.161.0") : .missing
                     },
                     install: { _, _ in },
@@ -2531,6 +2532,7 @@
             // Part B (Control): when CLI update completes normally, the queued local RPC succeeds.
             actor CLIGate {
                 var entered = false
+                // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
                 var version = "0.161.0"
                 var release: CheckedContinuation<Void, Never>?
 

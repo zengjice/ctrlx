@@ -128,6 +128,7 @@ enum CtrlxVaultMain {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(Reply(exists: keychainExists, metadata_matches: metadataMatches))
+        // swiftlint:disable:next optional_data_string_conversion - JSONEncoder always emits UTF-8.
         print(String(decoding: data, as: UTF8.self))
     }
 
@@ -281,6 +282,7 @@ enum CtrlxVaultMain {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             let data = try encoder.encode(status)
+            // swiftlint:disable:next optional_data_string_conversion - JSONEncoder always emits UTF-8.
             print(String(decoding: data, as: UTF8.self))
         } else {
             switch status {
@@ -308,6 +310,7 @@ enum CtrlxVaultMain {
         let secret: String
         if parsed.flags.contains("--secret-stdin") || isatty(STDIN_FILENO) == 0 {
             let data = FileHandle.standardInput.readDataToEndOfFile()
+            // swiftlint:disable:next optional_data_string_conversion - Preserve replacement decoding for arbitrary stdin bytes.
             secret = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
             secret = try readSecretFromTTY(prompt: "API key for \(pluginID)/\(providerID) (\(normalizedURL)): ")
@@ -335,6 +338,7 @@ enum CtrlxVaultMain {
             encoder.outputFormatting = [.sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(metadata)
+            // swiftlint:disable:next optional_data_string_conversion - JSONEncoder always emits UTF-8.
             print(String(decoding: data, as: UTF8.self))
         } else {
             print("Stored \(pluginID)/\(providerID) bound to \(normalizedURL) in CtrlXVault.")

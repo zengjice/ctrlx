@@ -196,7 +196,7 @@ public enum CodexAppServerProbe {
             guard session.send(#"{"id":\#(limitsID),"method":"account/rateLimits/read","params":{}}"#) else {
                 return nil
             }
-            let limitsDeadline = includeQuotas ? deadline : min(deadline, Date().addingTimeInterval(5.0))
+            let limitsDeadline = includeQuotas ? deadline : min(deadline, Date().addingTimeInterval(5))
             let limitsResponse = session.readResponse(id: limitsID, deadline: limitsDeadline)
 
             switch limitsResponse {

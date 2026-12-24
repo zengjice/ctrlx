@@ -549,7 +549,7 @@ struct AgentRunCommand: AsyncParsableCommand {
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
             return nil
         }
-        return String(decoding: data, as: UTF8.self)
+        return String(bytes: data, encoding: .utf8)
     }
 
     /// Preserves the CtrlX Codex native control plane (`native_chat.py launch`)

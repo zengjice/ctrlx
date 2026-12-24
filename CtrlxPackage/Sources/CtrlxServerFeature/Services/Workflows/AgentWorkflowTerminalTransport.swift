@@ -152,8 +152,9 @@ final class AgentWorkflowTerminalTransport {
                 onFailure("Could not save the workflow continuation outcome: \(error.localizedDescription)")
             }
         }
-        do { try await files.remove(file) }
-        catch {
+        do {
+            try await files.remove(file)
+        } catch {
             onFailure("Could not remove a workflow continuation input: \(error.localizedDescription)")
         }
         if let failure {
@@ -547,14 +548,16 @@ final class AgentWorkflowTerminalTransport {
             failure = error
         }
         if let authorization {
-            do { try await store.finishCheckIn(invocation, authorization: authorization, written: written) }
-            catch {
+            do {
+                try await store.finishCheckIn(invocation, authorization: authorization, written: written)
+            } catch {
                 failure = error
                 onFailure("Could not save the workflow check-in outcome: \(error.localizedDescription)")
             }
         }
-        do { try await files.remove(file) }
-        catch {
+        do {
+            try await files.remove(file)
+        } catch {
             onFailure("Could not remove a workflow check-in input: \(error.localizedDescription)")
         }
         if let failure {

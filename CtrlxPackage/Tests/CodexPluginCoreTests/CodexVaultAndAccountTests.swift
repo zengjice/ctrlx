@@ -77,6 +77,7 @@ import Testing
                     configurationRoot: c1Path,
                     usesDefaultConfiguration: false,
                     executable: "/opt/homebrew/bin/codex",
+                    // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
                     cliVersion: "codex-cli 0.146.0",
                     arguments: [],
                     providerID: "openai:c1"
@@ -592,6 +593,7 @@ import Testing
                     executable: "codex",
                     arguments: [],
                     configurationRoots: ["CODEX_HOME": sourceRolloutRoot],
+                    // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
                     version: "0.179.0"
                 )
                 let fork = try await core.commandForFork(

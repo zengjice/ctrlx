@@ -1264,7 +1264,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                    arg == "--model" || arg == "-m" || arg.hasPrefix("--model=") || arg.hasPrefix("-m=") || (arg.hasPrefix("-m") && arg.count > 2) {
                     return true
                 }
-                if (arg == "--config" || arg == "-c"), idx + 1 < arguments.count {
+                if arg == "--config" || arg == "-c", idx + 1 < arguments.count {
                     let trimmed = arguments[idx + 1].trimmingCharacters(in: .whitespaces)
                     if trimmed.hasPrefix(name), trimmed.dropFirst(name.count).drop(while: { $0 == " " || $0 == "\t" }).first == "=" {
                         return true

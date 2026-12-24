@@ -1778,7 +1778,7 @@
             } else {
                 candidate = formDefaultProviderID
             }
-            if (pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID),
+            if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID,
                ManagedSubscriptionProviderID.isOfficialSubscription(candidate, pluginID: pluginID) {
                 return nil
             }

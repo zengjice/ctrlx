@@ -152,6 +152,7 @@ struct VaultSetCommand: AsyncParsableCommand {
         let secret: String
         if isatty(STDIN_FILENO) == 0 {
             let data = FileHandle.standardInput.readDataToEndOfFile()
+            // swiftlint:disable:next optional_data_string_conversion - Preserve replacement decoding for arbitrary stdin bytes.
             secret = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
             guard let cStr = getpass("API key for \(plugin)/\(provider) (\(normalizedURL)): ") else {
@@ -427,7 +428,7 @@ struct VaultMigrationEngine: Sendable {
     let storeVaultSecret: @Sendable (String, String, String, VaultAuthHeader, String) async throws -> VaultProviderMetadata
     let removeVaultSecretIfRevision: @Sendable (String, String, String) async throws -> Bool
     let readLegacySecret: @Sendable (String) -> String?
-    var readLegacySecretResult: (@Sendable (String) -> LegacyLoginKeychain.ReadResult)? = nil
+    var readLegacySecretResult: (@Sendable (String) -> LegacyLoginKeychain.ReadResult)?
     let deleteLegacySecret: @Sendable (String) -> OSStatus
     let checkpointFileURL: URL?
     let logProgress: @Sendable (String) -> Void

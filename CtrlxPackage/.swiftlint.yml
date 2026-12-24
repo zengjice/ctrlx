@@ -1,5 +1,8 @@
 # Last updated for SwiftLint 0.45.0
 
+# Existing violations from v3.1.52, generated with SwiftLint 0.65.1.
+baseline: .swiftlint-baseline.json
+
 analyzer_rules:
     - unused_import
 

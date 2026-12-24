@@ -27,7 +27,7 @@ public enum CodexPassthroughArguments {
                 || (arg.hasPrefix("-m") && arg.count > 2) {
                 return true
             }
-            if (arg == "-c" || arg == "--config"), idx + 1 < arguments.count {
+            if arg == "-c" || arg == "--config", idx + 1 < arguments.count {
                 if matchesConfigKey(arguments[idx + 1], key: "model") {
                     return true
                 }
@@ -47,7 +47,7 @@ public enum CodexPassthroughArguments {
         while idx < arguments.count {
             let arg = arguments[idx]
             if arg == "--" { break }
-            if (arg == "-c" || arg == "--config"), idx + 1 < arguments.count {
+            if arg == "-c" || arg == "--config", idx + 1 < arguments.count {
                 if matchesConfigKey(arguments[idx + 1], key: key) {
                     return true
                 }
@@ -395,6 +395,7 @@ public enum CodexProviderModelCatalogBuilder {
 
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
+            // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
             let diagnostic = String(decoding: stderrData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw CatalogError.commandFailed(diagnostic.isEmpty ? "exit code \(process.terminationStatus)" : diagnostic)
         }
