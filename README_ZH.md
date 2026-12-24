@@ -6,9 +6,9 @@
 
 **把终端、浏览器和 iOS 模拟器装进同一个 AI Agent 工作台——Mac 全力跑，手机随时接手。**
 
-原生 Swift · **基于 `tmux` 的跨 Agent 控制协议** · **跨 Agent 上下文交接** · 开放 `ctrlx` CLI · 端到端加密 · 开源（AGPL-3.0）
+原生 Swift · **一台起步，多机/团队无界扩展** · 基于 `tmux` 的跨 Agent 控制协议 · **跨 Agent 交接** · 开放 `ctrlx` CLI · 端到端加密 · AGPL-3.0
 
-[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [跨 Agent 交接](#2-跨-agent-自由接力告别绑定单一模型上下文无缝交接) · [控制协议与 CLI](#6-基于-tmux-的跨-agent-控制协议与开放-ctrlx-cli) · [支持的 Agent](#支持的-agent-与能力一览) · [自托管 Relay](docs/self-hosting.md) · [English](README.md)
+[快速安装 Mac](#第一步在-mac-上跑起来无需手机也能用) · [iPhone / iPad（美国 App Store）](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66 秒演示](#66-秒看懂-ctrlx) · [协作架构](#一台起步无界扩展协作架构) · [跨 Agent 交接](#2-跨-agent-自由接力告别绑定单一模型上下文无缝交接) · [控制协议与 CLI](#6-基于-tmux-的跨-agent-控制协议与开放-ctrlx-cli) · [支持的 Agent](#支持的-agent-与能力一览) · [English](README.md)
 
 <sub>**系统要求**：Mac（Host）需 **Apple Silicon · macOS 26+ · tmux** ｜ 移动端（Viewer）需 **iOS / iPadOS 18+**。使用你已有的 CLI 账号或模型服务，单台 Mac 即可完整使用。</sub>
 
@@ -36,6 +36,38 @@
 - 本版主片尚未包含 Orbie 自动委派或 Workflow 完整交接；更多成片、字幕与补拍计划见 [产品演示说明](docs/product-demo-scripts.md)。
 
 </details>
+
+---
+
+## 一台起步，无界扩展：协作架构
+
+**每台 Mac 既是 Host 也是 Viewer。** 你可以从单台 Mac 起步，也可以把多台个人 Mac 连成无界算力网，或为团队搭建集中治理的共享 Host 节点池——全程经 `X25519 + ChaCha20-Poly1305` 全出站端到端加密，不牺牲原生 Swift 的本地级效率：
+
+<p align="center">
+  <img src="docs/assets/ctrlx-topology-zh.svg" alt="CtrlX 双形态协作架构：上方展示个人多台 Mac（Mac Studio / MacBook Pro / Mac mini 及扩展节点）全互联对等网络与 iPhone/iPad Viewer；下方展示团队共享 Mac Studio Host 节点池集中治理与原生 Swift Viewer 横向扩容" width="100%" />
+</p>
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<strong>个人 · 多机互联无界扩展（Peer Mesh）</strong>
+<ul>
+<li><strong>多机全互联，随时切换</strong>：书房 Mac Studio、随身 MacBook Pro 与常开 Mac mini 互为 Host 与 Viewer，坐到哪台前都能直连全网任务，零 SSH 隧道。</li>
+<li><strong>突破单机算力天花板</strong>：每并入一台闲置或主力 Mac，就叠加一层 Agent、构建、浏览器与模拟器并行算力，无单机上限。</li>
+<li><strong>跨时空延展到手机/平板</strong>：配对 iPhone / iPad 随身接管，离席也能实时审批、圈红标注并调度全网任意 Host。</li>
+</ul>
+</td>
+<td width="50%" valign="top">
+<strong>团队 · 共享治理与横向扩容</strong>
+<ul>
+<li><strong>共享治理底座，一次配置全员复用</strong>：把 CLI 账号、API Provider、MCP、Skill、Workflow 与热代码库统一沉淀在共享 Mac Host 池（支持自建加密 Relay），告别凭证散落与环境漂移。</li>
+<li><strong>主机与成员双向横向扩容</strong>：并发增长直接追加 Mac Host，团队扩编新成员秒级配对原生客户端接入。</li>
+<li><strong>统一治理，保留本地级效率</strong>：成员通过原生 Swift Mac / iOS Viewer 直连，保留真实 PTY、快捷键、分屏与浏览器操控——告别卡顿网页 VDI。</li>
+<li><strong>单 Host 权限与互信边界</strong>：配对按单台 Mac Host 授权（当前无按成员或按 Room 的 ACL），已配对成员会共享该 Host 全部 Room 的会话快照以及终端、文件、浏览器与模拟器操作权限；单台共享 Host 仅面向内部互信团队，不同项目或权限域请拆分到独立的 Mac Host 隔离。</li>
+</ul>
+</td>
+</tr>
+</table>
 
 ---
 
@@ -113,7 +145,7 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 <ul>
 <li><strong>发挥各自长处 + 8 套场景模板</strong>：角色与步骤解耦，可从 <strong>8 套内置工程场景模板</strong>快速起步（如 <strong>Codex</strong> 开发/修复 + <strong>Claude Code</strong> 只读评审），同一角色复用原对话连续完成判断与修复。</li>
 <li><strong>多 Provider 混搭 + 按步控模型，把成本降下来</strong>：不同角色可绑定官方订阅或高性价比第三方兼容 API Provider（Keychain 进程级隔离），每步独立设置 <code>Model / Effort</code>，多路汇合转发交给零 Token 的<strong>内容节点</strong>。</li>
-<li><strong>可靠流转与人工审批门禁</strong>：Host 核验原生回执与最终回复后再推进，支持受保护操作的<strong>人工审批门禁</strong>、分发/汇合/有界循环、<strong>按规则重试上限</strong>、登录过期自动恢复与 <strong>Host 重启断点续跑</strong>。</li>
+<li><strong>可靠流转与人工审批门禁</strong>：Host 核验原生回执与最终回复后再推进，支持受保护操作的<strong>人工审批门禁</strong>、<strong>运行中直接切换被占用 Agent 的模型</strong>、分发/汇合/有界循环、<strong>按规则重试上限</strong>、登录过期自动恢复与 <strong>Host 重启断点续跑</strong>。</li>
 </ul>
 <p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>查看「开发 → 评审 → 判断 → 修复」模板详解 →</strong></a> · <a href="docs/workflow-scenario-templates-design.md">8 套场景模板说明</a></p>
 </td>
@@ -132,7 +164,7 @@ Agent 不只输出一段“我改好了”的文字——它可以直接驱动 C
 
 - **三端同一对话（Mac / iOS / 飞书私聊）**：在 Mac 任意 App 按快捷键、iOS 或**飞书私聊机器人**共用同一段对话（飞书卡片实时显示阶段、耗时与委派结果），内联预览工作区 Markdown / Mermaid 与**沙盒彩色 HTML 报告**。
 - **主动调度而非纯聊天**：支持搜索过往工作、翻查 Agent 对话、就地委派项目 Agent 并自动执行只读评审，也可按次为 Workflow 选配/Fork Agent 并把经核验的结果直接回传原对话。
-- **支线与定时 Orbiter**：临时调研可新建或从空闲会话 Fork 独立支线；周期性职责可经确认保存为**定时运行**的轻量 Orbiter，Mac / iOS 统一启停、归档或删除；内置 **Vocabulary Orbiter** 整理语音词库。
+- **支线与定时 Orbiter**：临时调研可新建或从空闲会话 Fork 独立支线；周期性职责可经确认保存为**定时运行**的轻量 Orbiter，Mac / iOS 统一支持**立即运行（Run Now）**、启停、归档或删除；内置 **Vocabulary Orbiter** 整理语音词库。
 
 <table>
 <tr>
@@ -250,8 +282,9 @@ CtrlX 直接复用你 Mac 上现有的 CLI 账号与模型服务配置，目前�
 | **pi** | Core + Sidecar | 扩展桥 · OTLP 遥测 | 文本 | 原生模型与思考强度 | 原生 Fork / Resume | [配置说明](plugins/pi/README.md) |
 | **Antigravity (`agy`)** | Core + Sidecar | 原生 Hook · 提问/权限表单 · Token 遥测 | 文本 + 图片 | 独立 Model / Effort · 原生 / Gemini Key / ADC 认证 | `⌘F` · Worktree · 跨/同 Agent 交接 · Resume | [配置说明](plugins/antigravity/README.md) |
 | **omp** | Sidecar | 扩展桥 · 审批/提问表单 · OTLP | 状态监控与交互 | 原生终端控制 | 原生终端管理 | [配置说明](plugins/omp/README.md) |
+| **任意 `tmux` CLI** | 原生 `tmux` | 完整 PTY 流式渲染与跨端镜像 | 标准终端交互 | 原生终端控制 | Room、分屏与开放 Sidecar 协议 | [插件规范](docs/plugins/sidecar-authoring.md) |
 
-> **不止这 7 个**：任何运行在 `tmux` 里的命令行工具都可以直接在 CtrlX Room 中作为普通终端工作区使用；你也可以基于 [Sidecar 插件规范](docs/plugins/sidecar-authoring.md) 接入自定义 Agent。其中 **Codex、Claude Code、Traex、Antigravity** 还支持在外观设置中按需开启实验性 **Agent Chat（终端 / 结构化对话双视图）**。Orbie 对话与各单项功能的具体版本要求请以上表对应指南为准。
+> **说明**：**Codex、Claude Code、Traex、Antigravity** 均支持在外观设置中按需开启实验性 **Agent Chat（终端 / 结构化对话双视图）**；Orbie 对话与各单项功能的具体版本要求请以上表对应指南为准。
 
 ---
 
@@ -284,6 +317,19 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 > 开发者调试或已有适用于设备的签名 IPA 时，也可通过 Xcode 本地构建，或使用 Mac 菜单 **File → Install IPA on iPhone…** 安装。[本地构建与安装指南](RELEASE.md#local-overwrite-installation)
 
+<details>
+<summary><strong>自建个人或团队加密 Relay（可选，Docker Compose 一键启动）</strong></summary>
+
+```bash
+git clone https://github.com/zengjice/ctrlx
+cd ctrlx
+./sbin/auto-env.sh && ./sbin/start_server.sh
+```
+
+<sub>单个轻量 Swift Vapor 服务即可在自有域名上完成配对、在线状态与密文路由；详细配置、域名反代、访问密钥与 APNs 推送见 <a href="docs/self-hosting.md">自托管 Relay 指南</a>。</sub>
+
+</details>
+
 ### 第三步（进阶）：试用多 Agent Workflow 与全局助理 Orbie
 
 - **一键试用开发 + 评审 Workflow**：在 Workflow 界面选择 **Quick start → Develop, review and repair…**，为 Developer、Reviewer 角色绑定已有或新建的 Agent（可按角色选择不同兼容 API Provider 与模型档位），填写任务并确认步骤即可运行（模板里的提交/合并步骤可按需编辑或删减）。[查看模板详情](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
@@ -291,13 +337,11 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 ---
 
-## 架构与路线图
+## 单台 Host 内部架构与演进路线
 
-**当前已支持**：所有 Agent、Orbie、Workflow 与内置工作台运行在你的 **Host Mac** 上；配对的 iPhone、iPad 和另一台 Mac **Viewer** 通过端到端加密 **Relay** 接入，Host 无需开放任何入站端口。
+上方展示了多台 Mac 互联与团队共享节点池的外部拓扑；在**单台 Host Mac 内部**，Orbie、Workflow、基于 `tmux` 的跨 Agent 控制协议与内置工作台工具按如下分层协作，并经由全出站 E2EE Relay 向多端同步（底部虚线标示规划中的**跨用户联邦 Room** 与 **Android Viewer**）：
 
-**后续路线图（规划中）**：跨用户 **Room**（邀请同事各自 Host Mac 上的 Agent 加入协作）与 **Android Viewer**，下图中以虚线标示。
-
-![CtrlX 架构：Host Mac 上的 Orbie、Workflow 与 Room 工作台；经端到端加密 Relay 接入的 iPhone、iPad 与另一台 Mac Viewer；底部标示规划中的跨用户 Room 与 Android Viewer。](docs/assets/ctrlx-architecture-zh.svg)
+![CtrlX 单台 Host 内部架构：Host Mac 上的 Orbie、Workflow 与 Room 工作台；经端到端加密 Relay 接入的 iPhone、iPad 与另一台 Mac Viewer；底部标示规划中的跨用户 Room 与 Android Viewer。](docs/assets/ctrlx-architecture-zh.svg)
 
 ---
 
@@ -313,7 +357,7 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | 项目终端、分屏与跨 Room 拖移 | 在项目目录新建终端或接管已有 `tmux`；标签分组分屏对照结果；Mac 支持拖出独立原生窗口，或直接将运行中 Agent 拖进同 Host 另一个 Room 不断线。 |
 | 统一对话视图 & 可选 Agent Chat（实验性） | Orbie、Orbiter 与实验性 Agent Chat 共用统一对话视图（按设备开启后，Codex / Claude Code / Traex / Antigravity 默认以 Chat 展示并保留底层 `tmux`）；支持增量历史索引、重开记住阅读位置、内联预览 Markdown / Mermaid / HTML、Codex 原生发送/提问/导航、Skill 卡片、忙碌追发与 iOS 防误触/滑动切标签。 |
 | 多 Host 活跃度视图与跨设备置顶 | 在「活跃度优先（Active / Recent / 折叠 Host）」与「按 Host」间切换，Room 置顶跨端同步（含 `ctrlx set-pinned`），Recent 按真实用户交互排序不被终端刷屏打乱；全局关注按钮跨 Host 直达待处理标签。 |
-| 工作区恢复与连接稳定性 | 兼容 `tmux 3.8` 分屏/Fit 与停驻窗格重启恢复；Mac Viewer 复用近期远程终端并跳过无变化 Fit；重启后无损重建布局与草稿（局部恢复保留存活窗口）；支持单设备独立重连、Relay 握手恢复与 Codex / Claude Code / Antigravity（含 CLI 1.6）保模 **Resume**。 |
+| 工作区恢复与连接稳定性 | 兼容 `tmux 3.8` 分屏/Fit 与停驻窗格重启恢复；Mac Viewer 复用近期远程终端并跳过无变化 Fit，远程输入与 Room Notes 低延迟优化；重启后无损重建布局与草稿（局部恢复保留存活窗口）；支持单设备独立重连、Relay 握手恢复与 Codex / Claude Code / Antigravity（含 CLI 1.6）保模 **Resume**。 |
 | 防休眠、明暗主题与快捷键 | 保持 Host 唤醒不断线；统一浅/深主题预设；支持 `⌘⇧T` 新建标签、`⌘N` 新建便签、`⌘J` 开关便签栏、`⌘⇧N` 新建 Room 及自定义冲突检测。 |
 
 </details>
@@ -325,7 +369,7 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 | --- | --- |
 | 跨 Agent 交接 & 同 Agent 上下文 Fork | 在统一 Fork 面板（或 `ctrlx agent fork`）中于 Codex / Claude Code / Antigravity 间 3×3 交接，或同类型勾选 **Use Context Fork** 开启精选新会话；保留源会话，支持切回旧 Agent 仅发增量（Delta）、大体积原生日志导出、保守容量预算、预览置顶、多跳去重与 `ctrlx context read` 补读。 |
 | 快速 Fork（`⌘F`）+ Git Worktree | 从空闲对话保留上下文与实时模型/推理强度原生 Fork，并直接在面板创建 Git Worktree 隔离改动。 |
-| 多 API Provider、Yolo 与插件维护 | 为 Codex / Claude Code / Traex 配置多套兼容 Provider，为 Antigravity 选择原生 / Gemini Key / ADC 认证（Keychain 进程级隔离）；状态栏快切模型；Codex / Antigravity 通过原生 Hook 执行单标签 Yolo 自动审批；Mac 设置及 `ctrlx agent-plugin` 维护 CLI 与原生插件。 |
+| 多 API Provider、会话控制面与插件维护 | 为 Codex / Claude Code / Traex 配置多套兼容 Provider，为 Antigravity 选择原生 / Gemini Key / ADC 认证（Keychain 进程级隔离）；统一 Agent 会话控制面支持强身份核验的跨端重命名与模型切换（含 Workflow 占用中的 Agent）；Codex / Antigravity 通过原生 Hook 执行单标签 Yolo 自动审批；Mac 设置及 `ctrlx agent-plugin` 维护 CLI 与原生插件。 |
 | Dashboard 资源与额度监控 | 跨 Mac / iOS 一览 Host 资源、OTLP 会话 Token/耗时，以及多机去重的 Codex / Claude Code 账号额度与 Antigravity 订阅额度池。 |
 
 </details>
@@ -335,10 +379,10 @@ curl -fsSL https://ctrlx-1256844776.cos.ap-guangzhou.myqcloud.com/macos/mac.sh |
 
 | 功能 | 你能做什么 |
 | --- | --- |
-| Workflow 编排与 8 套场景模板 | 内置 **8 套可复用工程场景模板**；角色与步骤分离，支持不同角色混搭官方/第三方兼容 Provider、按步配置 `Model / Effort` 与零 Token 内容节点，以及分发、汇合、循环和统一可视化流程图。 |
+| Workflow 编排与 8 套场景模板 | 内置 **8 套可复用工程场景模板**与精简的分屏/创建运行界面；角色与步骤分离，支持不同角色混搭官方/第三方兼容 Provider、按步配置 `Model / Effort`（运行中亦可切换被占用 Agent 模型）与零 Token 内容节点，以及分发、汇合、循环和统一可视化流程图。 |
 | 人工审批门禁、重试与断点续跑 | 受保护操作支持**人工审批/验收门禁**，不确定后台步骤可先复核已保存回复再继续；支持按规则配置重试上限、登录过期自动恢复原对话重试、Stop Hook 丢失找回已接受结果、中途插话及 Host 重启断点续跑。 |
 | 全局助理 Orbie 与飞书私聊通道 | Mac 全局快捷键、iOS 与可选**飞书私聊通道**（实时阶段/耗时卡片）共享同一对话；支持角色文件指令、搜索过往工作、翻查 Agent 对话、就地委派项目 Agent 并自动只读评审、按次为 Workflow 选配/Fork Agent 并回传核验结果，认证失败自动续接重试。[飞书接入说明](docs/orbie-feishu-channel-design.md) |
-| 任务分身与定时 Orbiter | 支持独立支线/Fork 调研，也可经确认将周期性职责保存为**定时运行**的轻量 Orbiter，Mac / iOS 统一禁用、归档、恢复或删除（保留原终端与历史回执）。 |
+| 任务分身与定时 Orbiter | 支持独立支线/Fork 调研，也可经确认将周期性职责保存为**定时运行**的轻量 Orbiter，Mac / iOS 统一支持**立即运行（Run Now）**、禁用（带 Disabled 徽章）、归档、恢复或删除（保留原终端与历史回执）。 |
 | 精准推送通知 | 仅在需要审批、提问或任务完成时推通知，点开 iPhone 锁屏通知直达对应标签。 |
 
 </details>

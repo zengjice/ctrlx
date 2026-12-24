@@ -6,9 +6,9 @@
 
 **One AI Agent Workbench for your terminal, browser, and iOS Simulator — run on Mac, take over from anywhere.**
 
-Native Swift · **tmux-backed Cross-Agent Control Protocol** · **Cross-Agent Handoff** · Open `ctrlx` CLI · End-to-end encrypted · Open source (AGPL-3.0)
+Native Swift · **Start on one Mac, scale to personal mesh or team pools** · tmux-backed Cross-Agent Control Protocol · **Cross-Agent Handoff** · Open `ctrlx` CLI · E2EE · AGPL-3.0
 
-[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Protocol & CLI](#6-tmux-backed-cross-agent-control-protocol--open-ctrlx-cli) · [Agents](#supported-agents--capabilities) · [Self-Host Relay](docs/self-hosting.md) · [简体中文](README_ZH.md)
+[Install on Mac](#step-1-get-running-on-mac-no-phone-required) · [iPhone / iPad (US App Store)](https://apps.apple.com/us/app/ctrlx-ai-agent-workbench/id6841834552) · [66s Demo](#ctrlx-in-66-seconds) · [Topology](#start-on-one-mac-scale-without-boundaries) · [Handoff](#2-hand-off-context-across-agents-never-get-locked-into-one-cli) · [Protocol & CLI](#6-tmux-backed-cross-agent-control-protocol--open-ctrlx-cli) · [Agents](#supported-agents--capabilities) · [简体中文](README_ZH.md)
 
 <sub>**Requirements:** Mac Host needs **Apple Silicon · macOS 26+ · tmux** ｜ Mobile Viewer needs **iOS / iPadOS 18+**. Uses your existing CLI logins or model providers — works completely standalone on a single Mac.</sub>
 
@@ -36,6 +36,38 @@ Whether you start from a project terminal, a multi-agent Workflow, or Orbie acro
 - This cut does not yet include Orbie automatic delegation or a completed multi-agent Workflow handoff. See [product demo scripts and notes](docs/product-demo-scripts.md) for clip details and upcoming captures.
 
 </details>
+
+---
+
+## Start on one Mac. Scale without boundaries.
+
+**Every Mac acts as Host, Viewer, or both.** Start standalone on one Mac, interconnect personal Macs into a boundless compute mesh, or run a centrally governed shared Host pool for your team — all over outbound-only `X25519 + ChaCha20-Poly1305` E2EE at native Swift speed:
+
+<p align="center">
+  <img src="docs/assets/ctrlx-topology-en.svg" alt="CtrlX dual collaboration topology: top panel shows Personal Boundless Peer Mesh interconnecting Mac Studio, MacBook Pro, Mac mini, and elastic extra Macs with iPhone and iPad Viewers; bottom panel shows Team Shared Governance Pool scaling Hosts and native Swift Viewers horizontally" width="100%" />
+</p>
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<strong>Personal · Boundless Peer Mesh</strong>
+<ul>
+<li><strong>Interconnect every Mac, switch freely:</strong> Mac Studio, MacBook Pro, and Mac mini act as Host + Viewer at once — sit at any machine and jump into any room, browser, or simulator with zero SSH tunnels.</li>
+<li><strong>Expand compute without ceilings:</strong> Every extra Mac adds parallel capacity for agents, builds, browsers, and simulators — turning separate machines into one elastic workspace.</li>
+<li><strong>Extend reach to iPhone &amp; iPad:</strong> Pair mobile Viewers to all your Hosts so approvals, annotations, and task steering follow you beyond every desk.</li>
+</ul>
+</td>
+<td width="50%" valign="top">
+<strong>Team · Governed &amp; Elastic</strong>
+<ul>
+<li><strong>Shared governance at the core:</strong> Centralize CLI logins, API providers, MCPs, Skills, Workflows, and warm repos on shared Mac Hosts (with optional self-hosted Relay) — no credential sprawl or laptop drift.</li>
+<li><strong>Scale Hosts &amp; teammates horizontally:</strong> Add another Mac Host whenever concurrency grows; pair new teammates’ Mac and mobile Viewers in seconds.</li>
+<li><strong>Governance without losing velocity:</strong> Everyone connects via native Swift Mac and iOS Viewers — full PTY speed, keyboard ergonomics, splits, and live browser control instead of sluggish web VDI.</li>
+<li><strong>Host-scoped trust boundary:</strong> Pairing authorizes access at the Mac Host level (no per-member or per-Room ACL today) — every paired Viewer shares that Host’s full Room session snapshot along with terminal, file, browser, and simulator controls. Share a single Host only among mutually trusted teammates, and isolate distinct projects or trust boundaries onto separate Mac Hosts.</li>
+</ul>
+</td>
+</tr>
+</table>
 
 ---
 
@@ -113,7 +145,7 @@ Instead of relying on one agent to both write and judge its own code, save repea
 <ul>
 <li><strong>Play to each agent’s strengths + 8 scenario templates:</strong> Decouple roles from steps and start fast from <strong>8 built-in engineering templates</strong> (such as <strong>Codex</strong> for dev/fixes + <strong>Claude Code</strong> for read-only review), reusing one conversation across triage and repair.</li>
 <li><strong>Mix API Providers &amp; per-step models to cut costs:</strong> Bind roles to official subscriptions or cost-effective compatible API Providers (Keychain per-process isolation), configure <code>Model / Effort</code> per step, and use zero-token <strong>content nodes</strong> for pure fan-in forwarding.</li>
-<li><strong>Reliable handoffs &amp; human approval gates:</strong> The Host verifies native receipts and final replies before advancing — supporting <strong>human approval gates</strong> for protected actions, fan-out/join/bounded loops, <strong>per-rule retry limits</strong>, login-expiry recovery, and <strong>Host-restart resume</strong>.</li>
+<li><strong>Reliable handoffs &amp; human approval gates:</strong> The Host verifies native receipts and final replies before advancing — supporting <strong>human approval gates</strong> for protected actions, <strong>live model switching on workflow-reserved agents</strong>, fan-out/join/bounded loops, <strong>per-rule retry limits</strong>, login-expiry recovery, and <strong>Host-restart resume</strong>.</li>
 </ul>
 <p><a href="docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复"><strong>Explore the Develop → Review → Triage → Repair template →</strong></a> · <a href="docs/workflow-scenario-templates-design.md">8 scenario templates</a></p>
 </td>
@@ -132,7 +164,7 @@ Once you’re running multiple Rooms, agents, and Workflows in parallel, **Orbie
 
 - **One thread across Mac, iOS & Feishu direct chat:** Summon Orbie via Mac hotkey, iOS, or an owner-bound **Feishu bot** (with live stage, elapsed-time, and delegation cards), previewing workspace Markdown/Mermaid and **sandboxed HTML reports** inline.
 - **Active orchestration, not plain chat:** Search prior work, inspect agent conversations, delegate in place to project agents with automatic read-only review, and select or fork agents per Workflow run with verified results returned straight back to Orbie.
-- **Side-task & scheduled Orbiters:** Spin up or fork focused side threads, or save recurring responsibilities as user-confirmed **scheduled Orbiters** managed across Mac and iOS (disable/archive/restore/delete); includes **Vocabulary Orbiter** for voice glossaries.
+- **Side-task & scheduled Orbiters:** Spin up or fork focused side threads, or save recurring responsibilities as user-confirmed **scheduled Orbiters** managed across Mac and iOS (**Run Now**, disable/archive/restore/delete); includes **Vocabulary Orbiter** for voice glossaries.
 
 <table>
 <tr>
@@ -250,8 +282,9 @@ CtrlX reuses your existing CLI logins and model provider setups on Mac and ships
 | **pi** | Core + Sidecar | Extension bridge · OTLP telemetry | Text | Native model & thinking levels | Native Fork / Resume | [Setup](plugins/pi/README.md) |
 | **Antigravity (`agy`)** | Core + Sidecar | Native hooks · Question/permission forms · Token telemetry | Text + images | Separate Model & Effort · Native / Gemini Key / ADC auth | `⌘F` · Worktree · Cross/Same-Agent Handoff · Resume | [Setup](plugins/antigravity/README.md) |
 | **omp** | Sidecar | Extension bridge · Approval/question forms · OTLP | Monitoring & forms | Native terminal control | Native terminal management | [Setup](plugins/omp/README.md) |
+| **Any `tmux` CLI** | Plain `tmux` | Full PTY streaming & live mirroring | Standard terminal I/O | Native terminal control | Rooms, splits & open sidecar contract | [Sidecar spec](docs/plugins/sidecar-authoring.md) |
 
-> **Beyond these 7:** Any CLI running in `tmux` works as a plain terminal workspace in CtrlX Rooms, and you can build custom integrations using the [sidecar plugin contract](docs/plugins/sidecar-authoring.md). **Codex, Claude Code, Traex, and Antigravity** also support the opt-in experimental **Agent Chat** (Terminal / structured Chat dual view) in Appearance settings. Check each guide above for supported CLI versions and Orbie compatibility.
+> **Note:** **Codex, Claude Code, Traex, and Antigravity** support the opt-in experimental **Agent Chat** (Terminal / structured Chat dual view) in Appearance settings. Check each guide above for supported CLI versions and Orbie compatibility.
 
 ---
 
@@ -284,6 +317,19 @@ The Mac running your agents is the **Host**; any paired iPhone, iPad, or second 
 
 > For local development or an IPA already signed for your device, Xcode builds and **File → Install IPA on iPhone…** on Mac are supported. [Local build & installation](RELEASE.md#local-overwrite-installation)
 
+<details>
+<summary><strong>Self-host a personal or team encrypted Relay (optional, Docker Compose)</strong></summary>
+
+```bash
+git clone https://github.com/zengjice/ctrlx
+cd ctrlx
+./sbin/auto-env.sh && ./sbin/start_server.sh
+```
+
+<sub>One lightweight Swift Vapor server handles pairing, presence, and ciphertext routing on your own domain. See the <a href="docs/self-hosting.md">self-hosting guide</a> for TLS, access keys, and APNs push setup.</sub>
+
+</details>
+
 ### Step 3 (next): Try a Multi-Agent Workflow and go further with Orbie
 
 - **Try the Dev + Review Workflow:** In Workflows, pick **Quick start → Develop, review and repair…**, bind existing or newly launched agents to the Developer and Reviewer roles (choosing different compatible API Providers and model tiers per role if you like), fill in your task, and inspect or edit the steps before running (including optional commit/merge steps). [Template details](docs/multi-agent-design.md#developer--reviewer先开发再评审判断修复)
@@ -291,13 +337,11 @@ The Mac running your agents is the **Host**; any paired iPhone, iPad, or second 
 
 ---
 
-## Architecture & roadmap
+## Single-Host internals & roadmap
 
-**Available today:** Agents, Orbie, Workflows, and workbench tools run on your **Host Mac**; paired iPhone, iPad, and Mac **Viewers** connect over an end-to-end encrypted **Relay** with zero inbound ports on the Host.
+The topology above covers multi-Mac peer mesh and team Host pools. Inside each **Host Mac**, Orbie, Workflows, the tmux-backed Cross-Agent Control Protocol, and built-in workbench tools collaborate in layers and sync over an outbound-only E2EE Relay (planned **Cross-User Rooms** and **Android Viewer** are marked with dashed lines at the bottom):
 
-**Planned roadmap:** **Cross-User Rooms** (inviting teammates’ agents from their own Host Macs into one shared Room) and an **Android Viewer**, marked with dashed lines at the bottom of the diagram.
-
-![CtrlX architecture: Orbie, Workflows, and Room workbench on your Host Mac; paired iPhone, iPad, and Mac Viewers over an E2EE Relay; planned Cross-User Rooms and Android Viewer at the bottom.](docs/assets/ctrlx-architecture-en.svg)
+![CtrlX single-Host architecture: Orbie, Workflows, and Room workbench on your Host Mac; paired iPhone, iPad, and Mac Viewers over an E2EE Relay; planned Cross-User Rooms and Android Viewer at the bottom.](docs/assets/ctrlx-architecture-en.svg)
 
 ---
 
@@ -313,7 +357,7 @@ Expand any area below for the complete capability checklist:
 | Project terminals, splits &amp; tab moves | Launch terminals in a project directory or pick up existing `tmux` sessions; group and split agents beside live tools; drag tabs or Rooms into detached native Mac windows, or drag a live Agent tab onto another Room on the same Host without dropping its session. |
 | Unified Chat UI &amp; opt-in Agent Chat (Experimental) | Orbie, Orbiters, and experimental Agent Chat share one conversation UI (off by default per device; when enabled, Codex, Claude Code, Traex, and Antigravity panes default to Chat while keeping `tmux` mounted) — with incremental history indexing, preserved scroll positions, inline Markdown/Mermaid/HTML previews, verified full replies, native Codex runtime sending/navigation &amp; in-Chat questions, skill cards, busy follow-ups, and iOS Home-swipe protection &amp; tab swipes. |
 | Activity-first multi-Host Rooms &amp; pinning | Switch between Activity-First (Active / Recent / collapsible Hosts) and By-Host layouts on Mac and iOS; persist Room pins across devices (also via `ctrlx set-pinned`), sort Recent by real cross-device user actions so passive terminal output never scrambles your list, and jump across Hosts from Needs Attention. |
-| Workspace &amp; connection recovery | Compatible with `tmux 3.8` splits, Fit, and stopped-pane restarts; reuses recent remote terminals on Mac Viewer and skips unchanged Fit refreshes; restores layouts and drafts after reboot while preserving live partial windows; supports individual paired-device reconnect, stalled Relay recovery, and Codex/Claude Code/Antigravity (including CLI 1.6) **Resume** preserving live model and effort. |
+| Workspace &amp; connection recovery | Compatible with `tmux 3.8` splits, Fit, and stopped-pane restarts; reuses recent remote terminals on Mac Viewer and skips unchanged Fit refreshes, with lower-latency remote input and Room Notes sync; restores layouts and drafts after reboot while preserving live partial windows; supports individual paired-device reconnect, stalled Relay recovery, and Codex/Claude Code/Antigravity (including CLI 1.6) **Resume** preserving live model and effort. |
 | Keep awake, themes &amp; shortcuts | Prevent Host idle sleep; matched light/dark app &amp; terminal presets; `⌘⇧T` new Room tab, `⌘N` new note, `⌘J` toggle Room notes, `⌘⇧N` New Room picker, and customizable shortcuts with conflict detection. |
 
 </details>
@@ -325,7 +369,7 @@ Expand any area below for the complete capability checklist:
 | --- | --- |
 | Cross-Agent handoff &amp; same-Agent Context Fork | Hand off verified context 3×3 across Codex, Claude Code, and Antigravity inside the unified Fork panel (or `ctrlx agent fork`), or opt into **Use Context Fork** on the same agent type for a fresh curated thread: keeps source alive, supports delta-only return to previous agents, large native transcripts, conservative target-model budgeting, preview pinning, multi-hop deduplication, and `ctrlx context read`. |
 | Quick Fork (`⌘F`) + Git worktrees | Fork an idle conversation natively with context and live model/effort preserved, and optionally create an isolated Git worktree right from the Fork menu. |
-| Custom Providers, Yolo &amp; plugin updates | Configure compatible API Providers for Codex, Claude Code, and Traex or native / Gemini Key / ADC auth for Antigravity (Keychain per-process isolation); status-bar model bar; Codex and Antigravity native-hook Yolo auto-approvals; manage CLIs and bundled native plugins from Mac settings or `ctrlx agent-plugin`. |
+| Custom Providers, session control plane &amp; plugins | Configure compatible API Providers for Codex, Claude Code, and Traex or native / Gemini Key / ADC auth for Antigravity (Keychain per-process isolation); unified Agent session control plane for verified cross-device rename and model switching (including workflow-reserved agents); Codex and Antigravity native-hook Yolo auto-approvals; manage CLIs and bundled native plugins from Mac settings or `ctrlx agent-plugin`. |
 | Dashboard resources &amp; quotas | Inspect Host CPU/memory/disk, OTLP session tokens/latency, deduplicated Codex / Claude Code account quotas, and Antigravity subscription quota pools across Mac and iOS. |
 
 </details>
@@ -335,10 +379,10 @@ Expand any area below for the complete capability checklist:
 
 | Feature | What you can do |
 | --- | --- |
-| Visual Workflows &amp; 8 scenario templates | Start from **8 built-in engineering scenario templates** or custom flows; decouple roles from steps, mix official and compatible API Providers per role, set `Model / Effort` per step, use zero-token content nodes, and share one visual map across setup, live runs, and history. |
+| Visual Workflows &amp; 8 scenario templates | Start from **8 built-in engineering scenario templates** with streamlined split creation &amp; run views; decouple roles from steps, mix official and compatible API Providers per role, set `Model / Effort` per step (with live model switching on reserved agents), use zero-token content nodes, and share one visual map across setup, live runs, and history. |
 | Approval gates, retries &amp; resume | Pause protected actions at **human approval &amp; acceptance gates**, review saved replies from uncertain background steps before continuing, configure per-rule retry limits, auto-resume on login expiry, recover accepted results even when Stop hooks are missed, step in mid-run, and recover after Host restarts. |
 | Global assistant Orbie &amp; Feishu channel | Share one Orbie conversation across Mac global hotkey, iOS, and an optional owner-bound **Feishu direct-chat bot** (live stage/elapsed-time cards); customize role files, search prior work, inspect agent chats, delegate in place to project agents with automatic read-only review, select/fork agents per Workflow run with verified results returned to Orbie, and auto-resume once after auth failures. [Feishu setup](docs/orbie-feishu-channel-design.md) |
-| Side-task &amp; scheduled Orbiters | Spin up or fork focused side threads, or save recurring responsibilities as user-confirmed **scheduled Orbiters** with shared Mac/iOS disable, archive, restore, and delete controls (keeping original terminals and receipts intact). |
+| Side-task &amp; scheduled Orbiters | Spin up or fork focused side threads, or save recurring responsibilities as user-confirmed **scheduled Orbiters** with shared Mac/iOS **Run Now**, disable (with Disabled badge), archive, restore, and delete controls (keeping original terminals and receipts intact). |
 | Actionable push notifications | Notify only on approvals, questions, or completion; tap an iPhone lock-screen notification to land straight on that agent tab. |
 
 </details>

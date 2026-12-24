@@ -1,0 +1,267 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="790" viewBox="0 0 1160 790" role="img" aria-labelledby="title desc">
+  <title id="title">CtrlX 双形态协作架构：一台起步，无界扩展</title>
+  <desc id="desc">上半部分展示模式一「个人多机互联无界扩展」：Mac Studio、MacBook Pro、Mac mini 均同时作为 Host 与 Viewer 组成全互联对等网络，支持随时并入更多 Mac 叠加算力且无单机上限，并搭配 iPhone 与 iPad Viewer 经 X25519 + ChaCha20-Poly1305 全出站端到端加密中继随时接管。下半部分展示模式二「团队共享治理与横向扩容」：共享 Mac Studio Host 节点池集中治理 CLI 账号、API Provider、MCP、Skill、Workflow 与热代码库，支持横向追加主机扩容算力；团队成员经托管或自建加密 Relay 用原生 Swift Mac 与移动 Viewer 秒级接入，兼顾统一治理与本地级原生效率。</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E1520"/>
+      <stop offset="100%" stop-color="#090E16"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="38%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#6EE2B4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="botGlow" cx="62%" cy="78%" r="48%">
+      <stop offset="0%" stop-color="#9CC4FF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#9CC4FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="archGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.8"/>
+      <stop offset="50%" stop-color="#9CC4FF" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#6EE2B4" stop-opacity="0.8"/>
+    </linearGradient>
+    <linearGradient id="busGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.48"/>
+      <stop offset="50%" stop-color="#9CC4FF" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#6EE2B4" stop-opacity="0.48"/>
+    </linearGradient>
+    <linearGradient id="dualStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.52"/>
+      <stop offset="60%" stop-color="#9CC4FF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.1"/>
+    </linearGradient>
+    <linearGradient id="hostStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6EE2B4" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1158.5" height="788.5" rx="20" fill="url(#bg)" stroke="#223042" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1158" height="788" rx="20" fill="url(#topGlow)"/>
+  <rect x="1" y="1" width="1158" height="788" rx="20" fill="url(#botGlow)"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', sans-serif" fill="#F2F6FC">
+
+    <!-- Header -->
+    <text x="28" y="38" font-size="21.5" font-weight="700" letter-spacing="0.2">一台起步，无界扩展：双形态协作架构</text>
+    <text x="28" y="60" font-size="12.8" fill="#8FA5BC">每台 Mac 既是 Host 也是 Viewer · 个人多机全互联叠加算力 · 团队共享节点池集中治理</text>
+
+    <!-- Legend pills -->
+    <g transform="translate(722 20)">
+      <rect width="202" height="26" rx="13" fill="#122723" stroke="#2D6655" stroke-width="1.1"/>
+      <circle cx="15" cy="13" r="3.5" fill="#6EE2B4"/>
+      <text x="26" y="17.2" font-size="11.5" font-weight="600" fill="#9EEFD0">Host：运行 tmux 与 Agent</text>
+    </g>
+    <g transform="translate(932 20)">
+      <rect width="200" height="26" rx="13" fill="#132234" stroke="#365C82" stroke-width="1.1"/>
+      <circle cx="15" cy="13" r="3.5" fill="#9CC4FF"/>
+      <text x="26" y="17.2" font-size="11.5" font-weight="600" fill="#BBD8FF">Viewer：操控已配对 Host</text>
+    </g>
+
+    <!-- ================================================================= -->
+    <!-- PANEL 1: PERSONAL · BOUNDLESS PEER MESH (y=78..418, h=340)        -->
+    <!-- ================================================================= -->
+    <g id="personal-mesh">
+      <rect x="28" y="78" width="1104" height="340" rx="16" fill="#111824" stroke="#2B3E53" stroke-width="1.3"/>
+
+      <!-- Panel 1 Header -->
+      <rect x="44" y="92" width="222" height="24" rx="12" fill="#132B25" stroke="#2F6D5A"/>
+      <text x="155" y="108" text-anchor="middle" font-size="11.8" font-weight="700" fill="#8CEBC4">模式一 · 个人多机互联无界扩展</text>
+      <text x="1116" y="108" text-anchor="end" font-size="11.8" fill="#8FA6BD">坐到哪台 Mac 前都能一窗直连全网，零 SSH 隧道</text>
+
+      <!-- Overhead Peer Mesh Arch: Mac Studio (168) <-> Mac mini (788) -->
+      <path d="M 168 152 L 168 138 Q 168 130 176 130 L 780 130 Q 788 130 788 138 L 788 152" fill="none" stroke="url(#archGrad)" stroke-width="1.5"/>
+      <path d="M 163 146 L 168 152 L 173 146" fill="none" stroke="#6EE2B4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 783 146 L 788 152 L 793 146" fill="none" stroke="#6EE2B4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <rect x="296" y="119" width="364" height="22" rx="11" fill="#0D141F" stroke="#366B5B"/>
+      <text x="478" y="134" text-anchor="middle" font-size="11" font-weight="700" fill="#7CE8BA">全互联对等网络 · 自由切换，持续拓宽个人算力边界</text>
+
+      <!-- Horizontal Peer Arrows -->
+      <!-- Studio <-> MBP -->
+      <path d="M 296 200 H 348" stroke="#9CC4FF" stroke-opacity="0.65" stroke-width="1.5"/>
+      <path d="M 342 195 L 349 200 L 342 205" fill="none" stroke="#9CC4FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 348 216 H 296" stroke="#9CC4FF" stroke-opacity="0.65" stroke-width="1.5"/>
+      <path d="M 302 211 L 295 216 L 302 221" fill="none" stroke="#9CC4FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- MBP <-> mini -->
+      <path d="M 606 200 H 658" stroke="#9CC4FF" stroke-opacity="0.65" stroke-width="1.5"/>
+      <path d="M 652 195 L 659 200 L 652 205" fill="none" stroke="#9CC4FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 658 216 H 606" stroke="#9CC4FF" stroke-opacity="0.65" stroke-width="1.5"/>
+      <path d="M 612 211 L 605 216 L 612 221" fill="none" stroke="#9CC4FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- mini -> + Add any Mac -->
+      <path d="M 916 208 H 944" stroke="#6EE2B4" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="3 3"/>
+      <path d="M 938 203 L 945 208 L 938 213" fill="none" stroke="#6EE2B4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Drops to Transport Bus -->
+      <path d="M 168 262 V 286" stroke="#6EE2B4" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="3 3"/>
+      <circle cx="168" cy="274" r="2.8" fill="#6EE2B4"/>
+      <path d="M 478 262 V 286" stroke="#6EE2B4" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="3 3"/>
+      <circle cx="478" cy="274" r="2.8" fill="#6EE2B4"/>
+      <path d="M 788 262 V 286" stroke="#6EE2B4" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="3 3"/>
+      <circle cx="788" cy="274" r="2.8" fill="#6EE2B4"/>
+      <path d="M 1032 262 V 286" stroke="#6EE2B4" stroke-opacity="0.35" stroke-width="1.2" stroke-dasharray="3 4"/>
+
+      <!-- Mac Studio Card -->
+      <rect x="44" y="154" width="248" height="108" rx="12" fill="#151E2C" stroke="url(#dualStroke)" stroke-width="1.2"/>
+      <text x="60" y="179" font-size="14.5" font-weight="700">Mac Studio</text>
+      <rect x="180" y="164" width="98" height="20" rx="5.5" fill="#152E28" stroke="#36705D"/>
+      <text x="229" y="178" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#6EE2B4">HOST + VIEWER</text>
+      <line x1="60" y1="193" x2="276" y2="193" stroke="#243346"/>
+      <text x="60" y="213" font-size="12.2" fill="#D5E2F0">重负载 Agent 与 iOS 模拟器</text>
+      <text x="60" y="232" font-size="11.3" fill="#92A8BF">随时自由切换全网任意节点</text>
+      <text x="60" y="251" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600" fill="#9CC4FF">⇄ 对等互联可被直连操控</text>
+
+      <!-- MacBook Pro Card (Highlighted Active Desk) -->
+      <rect x="354" y="154" width="248" height="108" rx="12" fill="#172432" stroke="#5BCFA4" stroke-width="1.5"/>
+      <text x="370" y="179" font-size="14.5" font-weight="700">MacBook Pro</text>
+      <rect x="490" y="164" width="98" height="20" rx="5.5" fill="#16352C" stroke="#47947A"/>
+      <text x="539" y="178" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#7AEBBF">HOST + VIEWER</text>
+      <line x1="370" y1="193" x2="586" y2="193" stroke="#2A4054"/>
+      <text x="370" y="213" font-size="12.2" fill="#E3EFFA">随身主机与本地开发</text>
+      <text x="370" y="232" font-size="11.3" fill="#9BB4CC">一窗直连操控全网所有 Mac</text>
+      <text x="370" y="251" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#6EE2B4">● 当前操作端 · 托管本地会话</text>
+
+      <!-- Mac mini Card -->
+      <rect x="664" y="154" width="248" height="108" rx="12" fill="#151E2C" stroke="url(#dualStroke)" stroke-width="1.2"/>
+      <text x="680" y="179" font-size="14.5" font-weight="700">Mac mini</text>
+      <rect x="800" y="164" width="98" height="20" rx="5.5" fill="#152E28" stroke="#36705D"/>
+      <text x="849" y="178" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#6EE2B4">HOST + VIEWER</text>
+      <line x1="680" y1="193" x2="896" y2="193" stroke="#243346"/>
+      <text x="680" y="213" font-size="12.2" fill="#D5E2F0">常驻构建与多 Agent Workflow</text>
+      <text x="680" y="232" font-size="11.3" fill="#92A8BF">7×24 在线，随时切入接管</text>
+      <text x="680" y="251" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600" fill="#9CC4FF">⇄ 对等互联可被直连操控</text>
+
+      <!-- Elastic + Add Any Mac Slot -->
+      <rect x="948" y="154" width="168" height="108" rx="12" fill="#111F24" stroke="#397562" stroke-width="1.2" stroke-dasharray="5 4"/>
+      <circle cx="1032" cy="183" r="13" fill="#17342C" stroke="#468B74"/>
+      <text x="1032" y="188.5" text-anchor="middle" font-size="17" font-weight="700" fill="#6EE2B4">+</text>
+      <text x="1032" y="215" text-anchor="middle" font-size="13" font-weight="700" fill="#EEF6FC">并入更多 Mac</text>
+      <text x="1032" y="233" text-anchor="middle" font-size="11" fill="#92A8BF">无缝叠加并行算力</text>
+      <text x="1032" y="250" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="600" fill="#6EE2B4">无单机上限</text>
+
+      <!-- Encrypted Transport Relay Bar -->
+      <rect x="44" y="286" width="1072" height="32" rx="9" fill="#0F1824" stroke="url(#busGrad)" stroke-width="1.1"/>
+      <text x="580" y="306.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.4" font-weight="600" fill="#D2E2F2">端到端加密传输中继  ·  X25519 + ChaCha20-Poly1305  ·  全出站连接，零入站端口</text>
+
+      <!-- Mobile Viewer Uplinks -->
+      <path d="M 380 338 V 320" stroke="#9CC4FF" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="4 3"/>
+      <path d="M 375 325 L 380 319 L 385 325" fill="none" stroke="#9CC4FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 780 338 V 320" stroke="#9CC4FF" stroke-opacity="0.7" stroke-width="1.5" stroke-dasharray="4 3"/>
+      <path d="M 775 325 L 780 319 L 785 325" fill="none" stroke="#9CC4FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- iPhone Viewer -->
+      <rect x="210" y="338" width="340" height="66" rx="12" fill="#141D2B" stroke="#365578" stroke-width="1.1"/>
+      <text x="228" y="363" font-size="14.5" font-weight="700">iPhone</text>
+      <rect x="472" y="348" width="62" height="20" rx="5.5" fill="#162840" stroke="#426D9A"/>
+      <text x="503" y="362" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#9CC4FF">VIEWER</text>
+      <text x="228" y="388" font-size="11.8" fill="#9BB2C9">锁屏精准审批、语音输入、圈红标注，调度全网 Host</text>
+
+      <!-- iPad Viewer -->
+      <rect x="610" y="338" width="340" height="66" rx="12" fill="#141D2B" stroke="#365578" stroke-width="1.1"/>
+      <text x="628" y="363" font-size="14.5" font-weight="700">iPad</text>
+      <rect x="872" y="348" width="62" height="20" rx="5.5" fill="#162840" stroke="#426D9A"/>
+      <text x="903" y="362" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#9CC4FF">VIEWER</text>
+      <text x="628" y="388" font-size="11.8" fill="#9BB2C9">大屏分屏终端、Git Diff、可视化 Workflow 与便签</text>
+    </g>
+
+    <!-- ================================================================= -->
+    <!-- PANEL 2: TEAM · SHARED GOVERNANCE & ELASTIC SCALING (y=434..766)  -->
+    <!-- ================================================================= -->
+    <g id="team-governance">
+      <rect x="28" y="434" width="1104" height="332" rx="16" fill="#111824" stroke="#2B3E53" stroke-width="1.3"/>
+
+      <!-- Panel 2 Header -->
+      <rect x="44" y="448" width="222" height="24" rx="12" fill="#132638" stroke="#39668F"/>
+      <text x="155" y="464" text-anchor="middle" font-size="11.8" font-weight="700" fill="#A6D0FF">模式二 · 团队共享治理与横向扩容</text>
+      <text x="1116" y="464" text-anchor="end" font-size="11.8" fill="#8FA6BD">纵向上收账号与配置治理，主机与成员双向横向扩容，保留本地级原生效率</text>
+
+      <!-- Shared Governance Host Pool Enclosure -->
+      <rect x="44" y="482" width="1072" height="118" rx="13" fill="#0F1C21" stroke="#306053" stroke-width="1.2" stroke-dasharray="6 4"/>
+      <text x="60" y="503" font-size="11.4" font-weight="700" fill="#7CE8BA">共享治理节点池 · 统一维护 CLI 账号、API Provider、MCP、Skill、Workflow 与热代码库</text>
+
+      <!-- Host A -->
+      <rect x="60" y="514" width="404" height="74" rx="11" fill="#15212B" stroke="url(#hostStroke)" stroke-width="1.2"/>
+      <text x="76" y="538" font-size="14" font-weight="700">共享主机 A · Mac Studio</text>
+      <rect x="394" y="523" width="56" height="20" rx="5.5" fill="#152E28" stroke="#36705D"/>
+      <text x="422" y="537" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#6EE2B4">HOST</text>
+      <text x="76" y="559" font-size="11.8" fill="#D5E2F0">集中维护账号、Provider、MCP、Skill 与标准 Workflow</text>
+      <text x="76" y="577" font-size="11.2" fill="#8FA6BD">统一沉淀热代码库与原生上下文，告别凭证散落</text>
+
+      <!-- Host B -->
+      <rect x="484" y="514" width="404" height="74" rx="11" fill="#15212B" stroke="url(#hostStroke)" stroke-width="1.2"/>
+      <text x="500" y="538" font-size="14" font-weight="700">共享主机 B · Mac Studio</text>
+      <rect x="818" y="523" width="56" height="20" rx="5.5" fill="#152E28" stroke="#36705D"/>
+      <text x="846" y="537" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#6EE2B4">HOST</text>
+      <text x="500" y="559" font-size="11.8" fill="#D5E2F0">承接并发构建、内置 Chromium 浏览器与私有 iOS 模拟器</text>
+      <text x="500" y="577" font-size="11.2" fill="#8FA6BD">一次治理配置，告别成员电脑环境漂移</text>
+
+      <!-- Pool -> + Scale Hosts arrow -->
+      <path d="M 892 551 H 916" stroke="#6EE2B4" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="3 3"/>
+      <path d="M 910 546 L 917 551 L 910 556" fill="none" stroke="#6EE2B4" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Elastic + Scale Hosts Slot -->
+      <rect x="920" y="514" width="180" height="74" rx="11" fill="#111F24" stroke="#397562" stroke-width="1.2" stroke-dasharray="5 4"/>
+      <text x="1010" y="539" text-anchor="middle" font-size="15" font-weight="700" fill="#6EE2B4">+</text>
+      <text x="1010" y="559" text-anchor="middle" font-size="12.5" font-weight="700" fill="#EEF6FC">横向扩主机</text>
+      <text x="1010" y="577" text-anchor="middle" font-size="11" fill="#92A8BF">按需追加 Mac 叠加算力</text>
+
+      <!-- Connectors: Host Pool -> Team Relay -->
+      <path d="M 262 600 V 622" stroke="#6EE2B4" stroke-opacity="0.72" stroke-width="1.5"/>
+      <circle cx="262" cy="611" r="2.8" fill="#6EE2B4"/>
+      <path d="M 686 600 V 622" stroke="#6EE2B4" stroke-opacity="0.72" stroke-width="1.5"/>
+      <circle cx="686" cy="611" r="2.8" fill="#6EE2B4"/>
+      <path d="M 1010 600 V 622" stroke="#6EE2B4" stroke-opacity="0.35" stroke-width="1.2" stroke-dasharray="3 4"/>
+
+      <!-- Team Encrypted Relay Bar -->
+      <rect x="44" y="622" width="1072" height="42" rx="10" fill="#111A28" stroke="url(#busGrad)" stroke-width="1.2"/>
+      <text x="580" y="640" text-anchor="middle" font-size="12.8" font-weight="700" fill="#F2F6FC">团队端到端加密中继  ·  支持自有服务器 Docker Compose 一键自建</text>
+      <text x="580" y="656" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" fill="#9CC4FF">纵向上收治理底座  ·  原生 Swift Mac / iOS 流畅体验  ·  告别卡顿网页 VDI / 远程桌面</text>
+
+      <!-- Connectors: Team Relay -> Members -->
+      <path d="M 176 664 V 684" stroke="#9CC4FF" stroke-opacity="0.72" stroke-width="1.5"/>
+      <circle cx="176" cy="674" r="2.8" fill="#9CC4FF"/>
+      <path d="M 466 664 V 684" stroke="#9CC4FF" stroke-opacity="0.72" stroke-width="1.5"/>
+      <circle cx="466" cy="674" r="2.8" fill="#9CC4FF"/>
+      <path d="M 756 664 V 684" stroke="#9CC4FF" stroke-opacity="0.72" stroke-width="1.5"/>
+      <circle cx="756" cy="674" r="2.8" fill="#9CC4FF"/>
+      <path d="M 1018 664 V 684" stroke="#9CC4FF" stroke-opacity="0.38" stroke-width="1.2" stroke-dasharray="3 4"/>
+
+      <!-- Member 1 -->
+      <rect x="44" y="684" width="264" height="68" rx="12" fill="#141D2B" stroke="#365578" stroke-width="1.1"/>
+      <text x="60" y="707" font-size="14" font-weight="700">成员 A</text>
+      <rect x="234" y="693" width="60" height="20" rx="5.5" fill="#162840" stroke="#426D9A"/>
+      <text x="264" y="707" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#9CC4FF">VIEWER</text>
+      <text x="60" y="727" font-size="11.6" fill="#D2E0EE">Mac Viewer + iPhone</text>
+      <text x="60" y="743" font-size="11" fill="#8EA5BC">原生分屏、快捷键与内置浏览器</text>
+
+      <!-- Member 2 -->
+      <rect x="334" y="684" width="264" height="68" rx="12" fill="#141D2B" stroke="#365578" stroke-width="1.1"/>
+      <text x="350" y="707" font-size="14" font-weight="700">成员 B</text>
+      <rect x="524" y="693" width="60" height="20" rx="5.5" fill="#162840" stroke="#426D9A"/>
+      <text x="554" y="707" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#9CC4FF">VIEWER</text>
+      <text x="350" y="727" font-size="11.6" fill="#D2E0EE">Mac Viewer + iPad</text>
+      <text x="350" y="743" font-size="11" fill="#8EA5BC">开箱复用团队上下文、MCP 与 Skill</text>
+
+      <!-- Member 3 -->
+      <rect x="624" y="684" width="264" height="68" rx="12" fill="#141D2B" stroke="#365578" stroke-width="1.1"/>
+      <text x="640" y="707" font-size="14" font-weight="700">研发负责人</text>
+      <rect x="814" y="693" width="60" height="20" rx="5.5" fill="#162840" stroke="#426D9A"/>
+      <text x="844" y="707" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#9CC4FF">VIEWER</text>
+      <text x="640" y="727" font-size="11.6" fill="#D2E0EE">Mac Viewer + iPhone</text>
+      <text x="640" y="743" font-size="11" fill="#8EA5BC">随时评审、审批门禁与介入排障</text>
+
+      <!-- Member -> + Scale Team arrow -->
+      <path d="M 892 718 H 916" stroke="#9CC4FF" stroke-opacity="0.65" stroke-width="1.5" stroke-dasharray="3 3"/>
+      <path d="M 910 713 L 917 718 L 910 723" fill="none" stroke="#9CC4FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Elastic + Scale Team Slot -->
+      <rect x="920" y="684" width="196" height="68" rx="12" fill="#111B29" stroke="#426D9A" stroke-width="1.2" stroke-dasharray="5 4"/>
+      <text x="1018" y="707" text-anchor="middle" font-size="15" font-weight="700" fill="#9CC4FF">+</text>
+      <text x="1018" y="726" text-anchor="middle" font-size="12.5" font-weight="700" fill="#EEF6FC">成员即插即用</text>
+      <text x="1018" y="743" text-anchor="middle" font-size="11" fill="#92A8BF">原生客户端秒级配对接入</text>
+    </g>
+  </g>
+</svg>
