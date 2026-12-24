@@ -111,8 +111,12 @@ import SwiftUI
         }
 
         override func copy(_: Any?) {
-            if selectedRange().length > 0 {
-                _ = copySelection()
+            let selection = selectedRange()
+            if selection.length > 0 {
+                let copiedFullNote = selection.location == 0 && selection.length == attributedString().length
+                if copySelection(), copiedFullNote {
+                    onCopyNote?()
+                }
             } else if copyWholeNote() {
                 onCopyNote?()
             }
@@ -335,8 +339,12 @@ import SwiftUI
         }
 
         override func copy(_: Any?) {
-            if selectedRange.length > 0 {
-                _ = copySelection()
+            let selection = selectedRange
+            if selection.length > 0 {
+                let copiedFullNote = selection.location == 0 && selection.length == attributedText.length
+                if copySelection(), copiedFullNote {
+                    onCopyNote?()
+                }
             } else if copyWholeNote() {
                 onCopyNote?()
             }

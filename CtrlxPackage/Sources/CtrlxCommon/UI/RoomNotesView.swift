@@ -619,7 +619,7 @@ public struct RoomNotesView: View {
                     .frame(width: 32, height: 4).padding(.horizontal, 14).padding(.top, 12)
                 AgentNoteTextEditor(
                     content: $draft,
-                    selectAll: false,
+                    selectAll: noteID != nil,
                     supportsImages: access.supportsImages(),
                     onError: { error = $0 },
                     onEscape: { Task { _ = await finish(animated: true) } },
@@ -937,7 +937,7 @@ public struct RoomNotesView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Note \(index + 1): \(String(note.preview.prefix(100)))")
-        .accessibilityHint("Open note")
+        .accessibilityHint("Open and select all text")
         .accessibilityValue(noteAccessibilityValue(note, selected: isSelected))
         .accessibilityIdentifier("agent-note-open-\(note.id)")
         .accessibilityActions {

@@ -344,6 +344,67 @@
             }
         }
 
+        @Test("Opening an existing iOS note selects all without auto-copying; Copy handles full, empty, and partial selections")
+        func openingExistingNoteSelectsAllAndSupportsCopy() async throws {
+            var copied: RoomNoteContent?
+            var copyNotified = 0
+            try await withDependencies {
+                $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+                $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { copied = $0 })
+            } operation: {
+                let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+                let previousWindow = scene.keyWindow
+                let window = UIWindow(windowScene: scene)
+                let controller = UIViewController()
+                let existing = AgentNoteNativeTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+                let text = "Hello 中文 note"
+                existing.attributedText = RoomNoteRichText.attributed(.init(text: text))
+                existing.selectOnFocus = true
+                existing.onCopyNote = { copyNotified += 1 }
+                controller.view.addSubview(existing)
+                window.rootViewController = controller
+                window.makeKeyAndVisible()
+                defer {
+                    existing.cancelPendingTasks()
+                    window.endEditing(true)
+                    window.isHidden = true
+                    window.rootViewController = nil
+                    previousWindow?.makeKeyAndVisible()
+                }
+                let fullLength = (text as NSString).length
+                try await wait("Existing iOS note did not auto-select all on focus") {
+                    existing.isFirstResponder && existing.selectedRange == NSRange(location: 0, length: fullLength)
+                }
+                #expect(copied == nil)
+
+                // Copy on auto-selected full note writes the whole note and triggers feedback.
+                existing.copy(nil)
+                #expect(copied?.plainText == text && copyNotified == 1)
+
+                // Empty-selection copy still copies the whole note and triggers feedback.
+                copied = nil
+                existing.selectedRange = NSRange(location: fullLength, length: 0)
+                existing.copy(nil)
+                #expect(copied?.plainText == text && copyNotified == 2)
+
+                // Partial selection copies only that range without whole-note feedback.
+                copied = nil
+                existing.selectedRange = NSRange(location: 0, length: 5)
+                existing.copy(nil)
+                #expect(copied?.plainText == "Hello" && copyNotified == 2)
+
+                // New note editor keeps selectOnFocus disabled and places caret at end.
+                let newDraft = AgentNoteNativeTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+                newDraft.attributedText = RoomNoteRichText.attributed(.init(text: text))
+                newDraft.selectOnFocus = false
+                controller.view.addSubview(newDraft)
+                defer { newDraft.cancelPendingTasks() }
+                try await wait("New iOS note editor did not focus with caret at end") {
+                    newDraft.isFirstResponder && newDraft.selectedRange == NSRange(location: fullLength, length: 0)
+                }
+            }
+        }
+
         @Observable
         final class SheetPresentation {
             var isPresented = false
