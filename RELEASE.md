@@ -415,6 +415,24 @@ scan another worktree; `system-temp` has a separate current-user scope and lock.
 | `deep` | Known worktree build/cache directories, including built apps and downloaded build dependencies | `dist/`, signing config, installed apps, browser profiles and `.build-local/cef-sdk/` |
 | `system-temp` | Allowlisted stale macOS signing clones, legacy E2E compilation caches and old empty updater directories | Active/recent clones, two inactive clones per bundle ID, products and nonempty updater data |
 
+### Registered external build storage
+
+A verified local migration can retain old paths as bridges to an external APFS
+volume. Its private, ignored `.build-local/storage-migration.json` binds the
+worktree, mounted volume UUID, storage root and exact migrated paths. Keep this
+registration local to that worktree. Unregistered links, changed targets and
+links encountered inside the external target remain rejected. A missing or
+changed volume fails validation rather than creating a replacement on the
+internal disk.
+
+Cleanup resolves registered bridges, including children of a selected directory.
+When removing a cache whose root is a bridge, it recreates an empty external
+directory so future builds continue writing there. Package replacement stages
+files and recovery backups beside each physical destination, preserving rollback
+when a package and its sidecars span filesystems. If rollback fails, retain every
+reported recovery directory; migrated packages may have recovery files outside
+`dist/`. These rules do not migrate new, unregistered output paths automatically.
+
 ### Packaging and test cleanup
 
 Without `--app-only`, local scripts create the package and its integrity sidecars

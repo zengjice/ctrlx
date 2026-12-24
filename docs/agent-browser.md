@@ -1104,7 +1104,7 @@ full-source SDK can be selected with `CTRLX_CEF_SDK_ROOT` or the ignored
 and required SDK layout before building.
 Changing the selected SDK's framework, including its libraries and resources,
 or either bundled notice invalidates the native build so CMake copies the
-updated files.
+updated files. Developer ID builds verify the cached output before reusing it.
 `tests/prepare_upstream_probe.sh` also accepts `CTRLX_CEF_SDK_ROOT` for its
 isolated signed copy. `tests/resource_resume.py <app> <engine> <codex-fixture>`
 checks process replacement, original-page preservation through both engines,
