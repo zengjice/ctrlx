@@ -580,7 +580,7 @@
                     install: { _, _ in },
                     managedInstallation: { agent, _ in await cliGate.target(agent) },
                     maintain: { _, target, _ in try await cliGate.maintain(target) },
-                    latestVersion: { agent in await cliGate.latestVersion(agent) }
+                    latestVersion: { agent, _ in await cliGate.latestVersion(agent) }
                 )
             } operation: {
                 AgentCLIInstallations(
@@ -1053,7 +1053,7 @@
                     maintain: { _, _, _ in
                         _ = try await AgentCLIProcess.run(executable: fakeCLI.path, arguments: [], timeout: 60, output: { _ in })
                     },
-                    latestVersion: { agent in agent == .antigravity ? "1.6.2" : "0.0.0" }
+                    latestVersion: { agent, _ in agent == .antigravity ? "1.6.2" : "0.0.0" }
                 )
             } operation: {
                 let cliService = AgentCLIInstallations(
@@ -2460,7 +2460,7 @@
                     maintain: { _, _, _ in
                         _ = try await AgentCLIProcess.run(executable: fakeCLI.path, arguments: [], timeout: 60, output: { _ in })
                     },
-                    latestVersion: { agent in agent == .codex ? "0.162.1" : "0.0.0" }
+                    latestVersion: { agent, _ in agent == .codex ? "0.162.1" : "0.0.0" }
                 )
             } operation: {
                 let cliService = AgentCLIInstallations(
@@ -2566,7 +2566,7 @@
                     maintain: { _, _, _ in
                         await cliGate.wait()
                     },
-                    latestVersion: { agent in agent == .codex ? "0.162.1" : "0.0.0" }
+                    latestVersion: { agent, _ in agent == .codex ? "0.162.1" : "0.0.0" }
                 )
             } operation: {
                 let cliService = AgentCLIInstallations(

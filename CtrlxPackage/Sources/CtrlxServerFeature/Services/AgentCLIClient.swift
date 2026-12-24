@@ -61,6 +61,16 @@
         }
     }
 
+    struct AgentCLIReleaseSource: Equatable, Sendable {
+        enum Format: Equatable, Sendable {
+            case jsonVersion
+            case plainText
+        }
+
+        let url: URL
+        let format: Format
+    }
+
     enum AgentCLIVersion {
         static func number(in value: String) -> String? {
             value.range(of: #"\d+(?:\.\d+)+"#, options: .regularExpression).map { String(value[$0]) }
@@ -106,8 +116,55 @@
         var install: @Sendable (InstallableAgentCLI, _ event: @Sendable (AgentCLIInstallEvent) async -> Void) async throws -> Void
         var managedInstallation: @Sendable (InstallableAgentCLI, _ command: String) async -> AgentCLIManagedInstallation? = { _, _ in nil }
         var maintain: @Sendable (AgentCLIMaintenanceAction, AgentCLIManagedInstallation, _ event: @Sendable (AgentCLIInstallEvent) async -> Void) async throws -> Void
-        var latestVersion: @Sendable (InstallableAgentCLI) async throws -> String = { _ in
+        var latestVersion: @Sendable (InstallableAgentCLI, AgentCLIManagedInstallation?) async throws -> String = { _, _ in
             throw AgentCLIError(message: "Update checks are not configured.")
+        }
+
+        var releaseSource: @Sendable (InstallableAgentCLI, AgentCLIManagedInstallation?) -> AgentCLIReleaseSource? = { agent, installation in
+            AgentCLIClient.releaseSource(for: agent, installation: installation)
+        }
+
+        var latestVersionForSource: (@Sendable (InstallableAgentCLI, AgentCLIReleaseSource) async throws -> String)?
+    }
+
+    extension AgentCLIClient {
+        init(
+            inspect: @escaping @Sendable (InstallableAgentCLI, _ command: String) async -> AgentCLIAvailability,
+            install: @escaping @Sendable (InstallableAgentCLI, _ event: @Sendable (AgentCLIInstallEvent) async -> Void) async throws -> Void,
+            managedInstallation: @escaping @Sendable (InstallableAgentCLI, _ command: String) async -> AgentCLIManagedInstallation?,
+            maintain: @escaping @Sendable (AgentCLIMaintenanceAction, AgentCLIManagedInstallation, _ event: @Sendable (AgentCLIInstallEvent) async -> Void) async throws -> Void,
+            latestVersion: @escaping @Sendable (InstallableAgentCLI, AgentCLIManagedInstallation?) async throws -> String
+        ) {
+            self.init(
+                inspect: inspect,
+                install: install,
+                managedInstallation: managedInstallation,
+                maintain: maintain,
+                latestVersion: latestVersion,
+                releaseSource: { agent, installation in
+                    Self.releaseSource(for: agent, installation: installation)
+                },
+                latestVersionForSource: nil
+            )
+        }
+
+        init(
+            inspect: @escaping @Sendable (InstallableAgentCLI, _ command: String) async -> AgentCLIAvailability,
+            install: @escaping @Sendable (InstallableAgentCLI, _ event: @Sendable (AgentCLIInstallEvent) async -> Void) async throws -> Void,
+            managedInstallation: @escaping @Sendable (InstallableAgentCLI, _ command: String) async -> AgentCLIManagedInstallation?,
+            maintain: @escaping @Sendable (AgentCLIMaintenanceAction, AgentCLIManagedInstallation, _ event: @Sendable (AgentCLIInstallEvent) async -> Void) async throws -> Void,
+            latestVersion: @escaping @Sendable (InstallableAgentCLI, AgentCLIManagedInstallation?) async throws -> String,
+            releaseSource: @escaping @Sendable (InstallableAgentCLI, AgentCLIManagedInstallation?) -> AgentCLIReleaseSource?
+        ) {
+            self.init(
+                inspect: inspect,
+                install: install,
+                managedInstallation: managedInstallation,
+                maintain: maintain,
+                latestVersion: latestVersion,
+                releaseSource: releaseSource,
+                latestVersionForSource: nil
+            )
         }
     }
 
@@ -135,33 +192,242 @@
                 maintain: { action, installation, event in
                     try await AgentCLIMaintenance.perform(action, installation: installation, event: event)
                 },
-                latestVersion: { agent in
-                    try await latestVersion(for: agent)
+                latestVersion: { agent, installation in
+                    try await latestVersion(for: agent, installation: installation)
+                },
+                releaseSource: { agent, installation in
+                    releaseSource(for: agent, installation: installation)
+                },
+                latestVersionForSource: { agent, source in
+                    try await latestVersion(for: agent, source: source)
                 }
             )
         }
 
-        static func latestVersion(for agent: InstallableAgentCLI) async throws -> String {
-            guard let url = agent.latestVersionURL else {
-                throw AgentCLIError(message: "The release source for \(agent.name) is invalid.")
+        private static let claudeManagedControlKeys: Set = [
+            "managedSourcesBehavior",
+            "wslInheritsWindowsSettings",
+        ]
+
+        static func releaseSource(
+            for agent: InstallableAgentCLI,
+            installation: AgentCLIManagedInstallation? = nil,
+            environment: [String: String] = ProcessInfo.processInfo.environment,
+            managedSettingsDirectory: URL = URL(fileURLWithPath: "/Library/Application Support/ClaudeCode"),
+            managedPreferencesDirectory: URL = URL(fileURLWithPath: "/Library/Managed Preferences"),
+            userName: String = NSUserName()
+        ) -> AgentCLIReleaseSource? {
+            switch (agent, installation?.source) {
+            case (.claudeCode, .homebrew(_, "claude-code")):
+                return URL(string: "https://formulae.brew.sh/api/cask/claude-code.json")
+                    .map { .init(url: $0, format: .jsonVersion) }
+            case (.claudeCode, .homebrew(_, "claude-code@latest")):
+                return URL(string: "https://formulae.brew.sh/api/cask/claude-code@latest.json")
+                    .map { .init(url: $0, format: .jsonVersion) }
+            case (.codex, .homebrew(_, "codex")):
+                return URL(string: "https://formulae.brew.sh/api/cask/codex.json")
+                    .map { .init(url: $0, format: .jsonVersion) }
+            case let (.claudeCode, .nativeClaude(homePath)):
+                let channel = claudeAutoUpdatesChannel(
+                    home: URL(fileURLWithPath: homePath),
+                    environment: environment,
+                    managedSettingsDirectory: managedSettingsDirectory,
+                    managedPreferencesDirectory: managedPreferencesDirectory,
+                    userName: userName
+                )
+                let endpoint = channel == "stable"
+                    ? "https://downloads.claude.ai/claude-code-releases/stable"
+                    : "https://downloads.claude.ai/claude-code-releases/latest"
+                return URL(string: endpoint).map { .init(url: $0, format: .plainText) }
+            default:
+                return agent.latestVersionURL.map { .init(url: $0, format: .jsonVersion) }
             }
-            var request = URLRequest(url: url)
+        }
+
+        static func claudeAutoUpdatesChannel(
+            home: URL,
+            environment: [String: String] = ProcessInfo.processInfo.environment,
+            managedSettingsDirectory: URL = URL(fileURLWithPath: "/Library/Application Support/ClaudeCode"),
+            managedPreferencesDirectory: URL = URL(fileURLWithPath: "/Library/Managed Preferences"),
+            userName: String = NSUserName()
+        ) -> String? {
+            if let managedPrefs = readClaudeManagedPreferences(directory: managedPreferencesDirectory, userName: userName) {
+                let hasPolicyKey = managedPrefs.contains { key, value in
+                    !claudeManagedControlKeys.contains(key) && !(value is NSNull)
+                }
+                if let channel = normalizedClaudeChannel(managedPrefs["autoUpdatesChannel"]) {
+                    return channel
+                }
+                let behavior = (managedPrefs["managedSourcesBehavior"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if hasPolicyKey, behavior != "merge" {
+                    return readUserClaudeChannel(home: home, environment: environment)
+                }
+            }
+            if let managedFileChannel = readClaudeManagedSettingsChannel(directory: managedSettingsDirectory) {
+                return managedFileChannel
+            }
+            return readUserClaudeChannel(home: home, environment: environment)
+        }
+
+        private static func readUserClaudeChannel(home: URL, environment: [String: String]) -> String? {
+            let configDir: URL
+            if let configured = environment["CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !configured.isEmpty {
+                if configured == "~" {
+                    configDir = home
+                } else if configured.hasPrefix("~/") {
+                    configDir = home.appendingPathComponent(String(configured.dropFirst(2)))
+                } else {
+                    configDir = URL(fileURLWithPath: configured)
+                }
+            } else {
+                configDir = home.appendingPathComponent(".claude")
+            }
+            let settings = readJSONObject(at: configDir.appendingPathComponent("settings.json"))
+            return normalizedClaudeChannel(settings?["autoUpdatesChannel"])
+        }
+
+        private static func readClaudeManagedPreferences(directory: URL, userName: String) -> [String: Any]? {
+            var candidates = [directory.appendingPathComponent("com.anthropic.claudecode.plist")]
+            if !userName.isEmpty {
+                candidates.append(
+                    directory
+                        .appendingPathComponent(userName)
+                        .appendingPathComponent("com.anthropic.claudecode.plist")
+                )
+            }
+            var merged: [String: Any] = [:]
+            var loadedAny = false
+            for candidate in candidates {
+                guard let plist = readPropertyListDictionary(at: candidate) else { continue }
+                loadedAny = true
+                for (key, value) in plist {
+                    merged[key] = value
+                }
+            }
+            return loadedAny ? merged : nil
+        }
+
+        private static func readClaudeManagedSettingsChannel(directory: URL) -> String? {
+            var files = [directory.appendingPathComponent("managed-settings.json")]
+            let dropInDirectory = directory.appendingPathComponent("managed-settings.d")
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: dropInDirectory.path) {
+                let dropIns = names
+                    .filter { !$0.hasPrefix(".") && $0.hasSuffix(".json") }
+                    .sorted()
+                    .map { dropInDirectory.appendingPathComponent($0) }
+                files.append(contentsOf: dropIns)
+            }
+            var resolved: String?
+            for file in files {
+                guard
+                    let object = readJSONObject(at: file),
+                    let channel = normalizedClaudeChannel(object["autoUpdatesChannel"])
+                else { continue }
+                resolved = channel
+            }
+            return resolved
+        }
+
+        private static func normalizedClaudeChannel(_ raw: Any?) -> String? {
+            guard let value = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+                return nil
+            }
+            return (value == "stable" || value == "latest") ? value : nil
+        }
+
+        private static func readBoundedRegularFile(at url: URL, maxBytes: Int = 1_048_576) -> Data? {
+            let resolvedURL = url.resolvingSymlinksInPath()
+            guard
+                let attributes = try? FileManager.default.attributesOfItem(atPath: resolvedURL.path),
+                (attributes[.type] as? FileAttributeType) == .typeRegular,
+                let size = attributes[.size] as? NSNumber,
+                size.intValue <= maxBytes
+            else {
+                return nil
+            }
+            return try? Data(contentsOf: resolvedURL)
+        }
+
+        private static func readJSONObject(at url: URL) -> [String: Any]? {
+            guard
+                let data = readBoundedRegularFile(at: url),
+                let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                return nil
+            }
+            return object
+        }
+
+        private static func readPropertyListDictionary(at url: URL) -> [String: Any]? {
+            guard
+                let data = readBoundedRegularFile(at: url),
+                let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
+            else {
+                return nil
+            }
+            return plist
+        }
+
+        static func parseLatestVersion(
+            from data: Data,
+            format: AgentCLIReleaseSource.Format,
+            agent: InstallableAgentCLI
+        ) throws -> String {
+            let maxBytes = format == .jsonVersion ? 1_048_576 : 1_024
+            guard data.count <= maxBytes else {
+                throw AgentCLIError(message: "The \(agent.name) release response is unexpectedly large.")
+            }
+            switch format {
+            case .jsonVersion:
+                struct Release: Decodable { let version: String }
+                let release = try JSONDecoder().decode(Release.self, from: data)
+                guard let version = AgentCLIVersion.number(in: release.version) else {
+                    throw AgentCLIError(message: "The \(agent.name) release source returned an invalid version.")
+                }
+                return version
+            case .plainText:
+                guard let decoded = String(bytes: data, encoding: .utf8) else {
+                    throw AgentCLIError(message: "The \(agent.name) release source returned an invalid version.")
+                }
+                let raw = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard
+                    !raw.isEmpty,
+                    raw.count <= 64,
+                    raw.wholeMatch(of: /^v?\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?$/) != nil,
+                    let version = AgentCLIVersion.number(in: raw)
+                else {
+                    throw AgentCLIError(message: "The \(agent.name) release source returned an invalid version.")
+                }
+                return version
+            }
+        }
+
+        static func latestVersion(
+            for agent: InstallableAgentCLI,
+            source: AgentCLIReleaseSource
+        ) async throws -> String {
+            var request = URLRequest(url: source.url)
             request.timeoutInterval = 15
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue(source.format == .jsonVersion ? "application/json" : "text/plain", forHTTPHeaderField: "Accept")
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
                 throw AgentCLIError(message: "The \(agent.name) release source did not respond successfully.")
             }
-            guard data.count <= 64 * 1_024 else {
-                throw AgentCLIError(message: "The \(agent.name) release response is unexpectedly large.")
+            return try parseLatestVersion(from: data, format: source.format, agent: agent)
+        }
+
+        static func latestVersion(
+            for agent: InstallableAgentCLI,
+            installation: AgentCLIManagedInstallation? = nil,
+            environment: [String: String] = ProcessInfo.processInfo.environment
+        ) async throws -> String {
+            guard let source = releaseSource(for: agent, installation: installation, environment: environment) else {
+                throw AgentCLIError(message: "The release source for \(agent.name) is invalid.")
             }
-            struct Release: Decodable { let version: String }
-            let release = try JSONDecoder().decode(Release.self, from: data)
-            guard let version = AgentCLIVersion.number(in: release.version) else {
-                throw AgentCLIError(message: "The \(agent.name) release source returned an invalid version.")
-            }
-            return version
+            return try await latestVersion(for: agent, source: source)
         }
 
         /// An explicitly configured command is authoritative. A broken command is not a missing installation.

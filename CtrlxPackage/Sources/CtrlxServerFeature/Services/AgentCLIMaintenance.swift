@@ -142,7 +142,18 @@
             await event(.phase("Updating \(installation.agent.name)"))
             switch installation.source {
             case let .homebrew(prefix, cask):
-                try await run("\(prefix)/bin/brew", ["upgrade", "--cask", cask], environment: ["HOMEBREW_NO_INSTALL_CLEANUP": "1"], timeout: 20 * 60, event: event)
+                try await run(
+                    "\(prefix)/bin/brew",
+                    ["upgrade", "--cask", cask],
+                    environment: [
+                        "HOMEBREW_NO_INSTALL_CLEANUP": "1",
+                        "HOMEBREW_FORCE_API_AUTO_UPDATE": "1",
+                        "HOMEBREW_API_AUTO_UPDATE_SECS": "0",
+                        "HOMEBREW_API_UPDATED": "",
+                    ],
+                    timeout: 20 * 60,
+                    event: event
+                )
             case let .nativeCodex(home):
                 try await repair(installation, event: event)
                 try await installOfficial(.codex, environment: ["CODEX_HOME": home, "CODEX_INSTALL_DIR": URL(fileURLWithPath: installation.launcherPath).deletingLastPathComponent().path], event: event)

@@ -42,6 +42,7 @@
         var availability: AgentCLIAvailability?
         var managedInstallation: AgentCLIManagedInstallation?
         var latestVersion: String?
+        var latestVersionSource: AgentCLIReleaseSource?
         var latestCheckedAt: Date?
         var updateCheckError: String?
         var activeOperation: AgentCLIOperationKind?
@@ -145,6 +146,7 @@
         @ObservationIgnored @Dependency(PreferencesService.self) private var preferences
         @ObservationIgnored private var tasks: [InstallableAgentCLI: Task<Void, Never>] = [:]
         @ObservationIgnored private var taskIDs: [InstallableAgentCLI: UUID] = [:]
+        @ObservationIgnored private var bannerTargetSources: [InstallableAgentCLI: AgentCLIReleaseSource] = [:]
         @ObservationIgnored private var startupMonitorTask: Task<Void, Never>?
         @ObservationIgnored private var startupChecked = false
         @ObservationIgnored private var startupPromptSuppressed = false
@@ -253,11 +255,18 @@
         }
 
         func dismissBannerOutcome(_ agent: InstallableAgentCLI) {
+            let failedSource = bannerTargetSources.removeValue(forKey: agent)
             guard let outcome = bannerOutcomes.removeValue(forKey: agent) else { return }
+            let entry = entries[agent]
+            guard entry?.activeOperation != .check else { return }
+            let liveSource = client.releaseSource(agent, entry?.managedInstallation)
+                ?? entry?.latestVersionSource
+            let sameSource = failedSource == nil || liveSource == failedSource
             if
                 case let .failed(targetVersion, _) = outcome,
                 let targetVersion,
-                entries[agent]?.latestVersion == nil || entries[agent]?.latestVersion == targetVersion {
+                sameSource,
+                entry?.latestVersion == nil || entry?.latestVersion == targetVersion {
                 reminders.dismiss(.cli(agentID: agent.id, version: targetVersion))
             }
         }
@@ -278,17 +287,109 @@
                 entries[update.agent]?.latestVersion == update.latestVersion,
                 entries[update.agent]?.updateAvailable == true
             else { return }
-            maintain(update.agent, action: .update, trackInBanner: true, expectedTargetVersion: update.latestVersion)
+            maintain(
+                update.agent,
+                action: .update,
+                trackInBanner: true,
+                expectedTargetVersion: update.latestVersion,
+                expectedTargetSource: entries[update.agent]?.latestVersionSource
+            )
         }
 
         func retryBannerUpdate(_ agent: InstallableAgentCLI) {
             guard tasks[agent] == nil, entries[agent]?.managedInstallation != nil else { return }
+            if let entry = entries[agent], entry.installedVersion != nil, entry.latestVersion != nil, !entry.updateAvailable {
+                bannerOutcomes.removeValue(forKey: agent)
+                bannerTargetSources.removeValue(forKey: agent)
+                return
+            }
             let previousTarget: String? = if case let .failed(targetVersion, _) = bannerOutcomes[agent] {
                 targetVersion
             } else {
                 nil
             }
-            maintain(agent, action: .update, trackInBanner: true, expectedTargetVersion: entries[agent]?.latestVersion ?? previousTarget)
+            let expectedVersion = entries[agent]?.latestVersion ?? previousTarget
+            guard expectedVersion != nil else {
+                retryUnverifiedBannerUpdate(agent)
+                return
+            }
+            let expectedSource = entries[agent]?.latestVersion != nil
+                ? entries[agent]?.latestVersionSource
+                : bannerTargetSources[agent]
+            maintain(
+                agent,
+                action: .update,
+                trackInBanner: true,
+                expectedTargetVersion: expectedVersion,
+                expectedTargetSource: expectedSource
+            )
+        }
+
+        private func retryUnverifiedBannerUpdate(_ agent: InstallableAgentCLI) {
+            guard !isStopping, tasks[agent] == nil, entries[agent]?.managedInstallation != nil else { return }
+            startupPromptPending = false
+            startupPromptSuppressed = true
+            let taskID = UUID()
+            entries[agent, default: .init()].activeOperation = .maintain(.update)
+            entries[agent]?.error = nil
+            entries[agent]?.startedAt = Date()
+            entries[agent]?.phase = "Checking latest version"
+            bannerOutcomes.removeValue(forKey: agent)
+            bannerTargetSources.removeValue(forKey: agent)
+            taskIDs[agent] = taskID
+            tasks[agent] = Task {
+                defer {
+                    if releaseTask(for: agent, id: taskID) {
+                        entries[agent]?.activeOperation = nil
+                        entries[agent]?.phase = nil
+                        entries[agent]?.startedAt = nil
+                    }
+                }
+                await check(agent)
+                if Task.isCancelled {
+                    if !isStopping {
+                        let message = "Operation cancelled. Any completed files were kept."
+                        entries[agent]?.error = message
+                        recordFailedBannerOutcome(for: agent, targetVersion: nil, targetSource: nil, message: message)
+                    }
+                    return
+                }
+                guard !isStopping else { return }
+                let entry = entries[agent] ?? .init()
+                guard let installed = entry.installedVersion else {
+                    let message = "\(agent.cliDisplayName) could not be verified. Review in Settings."
+                    entries[agent]?.error = message
+                    recordFailedBannerOutcome(for: agent, targetVersion: nil, targetSource: nil, message: message)
+                    return
+                }
+                guard let latest = entry.latestVersion, let source = entry.latestVersionSource else {
+                    let detail = entry.updateCheckError.map { " (\($0))" } ?? ""
+                    let message = "\(agent.cliDisplayName) is now on v\(installed), but the current channel's latest version could not be checked\(detail). Retry later or review in Settings."
+                    entries[agent]?.error = message
+                    recordFailedBannerOutcome(for: agent, targetVersion: nil, targetSource: nil, message: message)
+                    return
+                }
+                guard let capturedTarget = entry.managedInstallation else {
+                    return
+                }
+                guard entry.updateAvailable else {
+                    bannerTargetSources.removeValue(forKey: agent)
+                    if !AgentCLIVersion.isNewer(installed, than: latest) {
+                        bannerOutcomes[agent] = .succeeded(installedVersion: installed)
+                    }
+                    return
+                }
+                entries[agent]?.log = ""
+                await performMaintenance(
+                    agent,
+                    action: .update,
+                    capturedTarget: capturedTarget,
+                    expectedCommand: command(agent),
+                    targetVersion: latest,
+                    targetReleaseSource: source,
+                    trackInBanner: true
+                )
+            }
         }
 
         func install(_ selected: Set<InstallableAgentCLI>) {
@@ -307,6 +408,7 @@
                 entries[agent]?.phase = "Waiting to install"
                 entries[agent]?.startedAt = nil
                 bannerOutcomes.removeValue(forKey: agent)
+                bannerTargetSources.removeValue(forKey: agent)
                 taskIDs[agent] = batchID
             }
             let task = Task {
@@ -336,13 +438,15 @@
             _ agent: InstallableAgentCLI,
             action: AgentCLIMaintenanceAction,
             trackInBanner: Bool = false,
-            expectedTargetVersion: String? = nil
+            expectedTargetVersion: String? = nil,
+            expectedTargetSource: AgentCLIReleaseSource? = nil
         ) {
             guard !isStopping, tasks[agent] == nil, let capturedTarget = entries[agent]?.managedInstallation else { return }
             startupPromptPending = false
             startupPromptSuppressed = true
             let expectedCommand = command(agent)
             let targetVersion = expectedTargetVersion ?? entries[agent]?.latestVersion
+            let targetReleaseSource = expectedTargetSource ?? entries[agent]?.latestVersionSource ?? client.releaseSource(agent, capturedTarget)
             let taskID = UUID()
             entries[agent, default: .init()].activeOperation = .maintain(action)
             entries[agent]?.error = nil
@@ -350,6 +454,7 @@
             entries[agent]?.startedAt = Date()
             entries[agent]?.phase = "Checking installation"
             bannerOutcomes.removeValue(forKey: agent)
+            bannerTargetSources.removeValue(forKey: agent)
             taskIDs[agent] = taskID
             tasks[agent] = Task {
                 defer {
@@ -365,6 +470,7 @@
                     capturedTarget: capturedTarget,
                     expectedCommand: expectedCommand,
                     targetVersion: targetVersion,
+                    targetReleaseSource: targetReleaseSource,
                     trackInBanner: trackInBanner
                 )
             }
@@ -488,12 +594,19 @@
             }
         }
 
+        private struct ReleaseChannelChangedError: LocalizedError, Sendable {
+            var errorDescription: String? {
+                "The agent release channel changed. Check again before retrying."
+            }
+        }
+
         private func performMaintenance(
             _ agent: InstallableAgentCLI,
             action: AgentCLIMaintenanceAction,
             capturedTarget: AgentCLIManagedInstallation,
             expectedCommand: String,
             targetVersion: String?,
+            targetReleaseSource: AgentCLIReleaseSource?,
             trackInBanner: Bool
         ) async {
             do {
@@ -516,6 +629,12 @@
                         let currentCommand = await MainActor.run { owner.command(agent) }
                         guard currentTarget == capturedTarget, currentCommand == expectedCommand else {
                             throw AgentCLIError(message: "The agent installation or command changed. Check again before retrying.")
+                        }
+                        if action == .update, let targetReleaseSource {
+                            let currentReleaseSource = client.releaseSource(agent, currentTarget)
+                            guard currentReleaseSource == targetReleaseSource else {
+                                throw ReleaseChannelChangedError()
+                            }
                         }
                         try await client.maintain(action, capturedTarget) { [weak owner] event in
                             await owner?.receive(event, for: agent)
@@ -545,21 +664,118 @@
                 }
                 entries[agent]?.availability = result
                 entries[agent]?.managedInstallation = updatedManaged
-                if trackInBanner, action == .update {
+                let currentSource = client.releaseSource(agent, updatedManaged)
+                let sourceChanged = targetReleaseSource != nil && currentSource != targetReleaseSource
+                if sourceChanged {
+                    entries[agent]?.latestVersion = nil
+                    entries[agent]?.latestVersionSource = nil
+                    entries[agent]?.latestCheckedAt = nil
+                }
+                let handlePostVerificationCancellation = {
+                    let commandChanged = self.command(agent) != expectedCommand
+                    let latestSource = commandChanged ? nil : self.client.releaseSource(agent, updatedManaged)
+                    let didSourceChange = sourceChanged
+                        || commandChanged
+                        || (targetReleaseSource != nil && latestSource != targetReleaseSource)
+                    if didSourceChange, latestSource == nil || self.entries[agent]?.latestVersionSource != latestSource {
+                        self.entries[agent]?.latestVersion = nil
+                        self.entries[agent]?.latestVersionSource = nil
+                        self.entries[agent]?.latestCheckedAt = nil
+                    }
+                    guard !self.isStopping else { return }
+                    let message = "Operation cancelled. Any completed files were kept."
+                    self.entries[agent]?.error = message
+                    if trackInBanner, action == .update {
+                        let cancelledTarget = didSourceChange ? nil : (self.entries[agent]?.latestVersion ?? targetVersion)
+                        let cancelledSource = self.entries[agent]?.latestVersion != nil
+                            ? self.entries[agent]?.latestVersionSource
+                            : (cancelledTarget == nil ? nil : latestSource)
+                        self.recordFailedBannerOutcome(
+                            for: agent,
+                            targetVersion: cancelledTarget,
+                            targetSource: cancelledSource,
+                            message: message
+                        )
+                    }
+                }
+                if Task.isCancelled {
+                    handlePostVerificationCancellation()
+                    return
+                }
+                var installationChangedAfterUpdate = false
+                if action == .update, !isStopping {
+                    let currentInstalled = entries[agent]?.installedVersion
+                    let staleTarget = sourceChanged ? nil : (entries[agent]?.latestVersion ?? targetVersion)
+                    let shouldRecheckLatest: Bool = if sourceChanged {
+                        true
+                    } else if let currentInstalled, let staleTarget {
+                        AgentCLIVersion.isNewer(staleTarget, than: currentInstalled)
+                    } else {
+                        trackInBanner && targetVersion == nil
+                    }
+                    if shouldRecheckLatest {
+                        entries[agent]?.phase = "Checking latest version"
+                        let checkResult = await checkLatestVersion(
+                            agent,
+                            installation: updatedManaged,
+                            expectedCommand: expectedCommand
+                        )
+                        if Task.isCancelled || checkResult == .cancelled {
+                            handlePostVerificationCancellation()
+                            return
+                        }
+                        if checkResult == .installationChanged {
+                            installationChangedAfterUpdate = true
+                            let liveCommand = command(agent)
+                            entries[agent]?.managedInstallation = liveCommand == expectedCommand
+                                ? await client.managedInstallation(agent, expectedCommand)
+                                : nil
+                            entries[agent]?.updateCheckError = "The \(agent.name) installation or command changed during verification. Check again."
+                        }
+                    }
+                }
+                let finalSource = installationChangedAfterUpdate ? nil : client.releaseSource(agent, updatedManaged)
+                let finalSourceChanged = sourceChanged
+                    || installationChangedAfterUpdate
+                    || (targetReleaseSource != nil && finalSource != targetReleaseSource)
+                if finalSourceChanged, finalSource == nil || entries[agent]?.latestVersionSource != finalSource {
+                    entries[agent]?.latestVersion = nil
+                    entries[agent]?.latestVersionSource = nil
+                    entries[agent]?.latestCheckedAt = nil
+                }
+                if trackInBanner, action == .update, !isStopping {
                     let entry = entries[agent] ?? .init()
-                    let effectiveTarget = entry.latestVersion ?? targetVersion
+                    let effectiveTarget = finalSourceChanged ? entry.latestVersion : (entry.latestVersion ?? targetVersion)
                     guard let installed = entry.installedVersion else {
                         let targetSuffix = effectiveTarget.map { " (expected v\($0))" } ?? ""
                         let message = "\(agent.cliDisplayName) update finished, but the installed version could not be verified\(targetSuffix). Review in Settings."
                         entries[agent]?.error = message
-                        bannerOutcomes[agent] = .failed(targetVersion: effectiveTarget, message: message)
+                        recordFailedBannerOutcome(
+                            for: agent,
+                            targetVersion: effectiveTarget,
+                            targetSource: effectiveTarget == nil ? nil : (entry.latestVersionSource ?? finalSource),
+                            message: message
+                        )
                         return
                     }
-                    if let effectiveTarget, AgentCLIVersion.isNewer(effectiveTarget, than: installed) {
+                    guard let effectiveTarget else {
+                        let detail = entry.updateCheckError.map { " (\($0))" } ?? ""
+                        let message = "\(agent.cliDisplayName) is now on v\(installed), but the current channel's latest version could not be checked\(detail). Retry later or review in Settings."
+                        entries[agent]?.error = message
+                        recordFailedBannerOutcome(for: agent, targetVersion: nil, targetSource: nil, message: message)
+                        return
+                    }
+                    if AgentCLIVersion.isNewer(effectiveTarget, than: installed) {
                         let message = "\(agent.cliDisplayName) is still on v\(installed) (latest v\(effectiveTarget)). Retry later or review in Settings."
                         entries[agent]?.error = message
-                        bannerOutcomes[agent] = .failed(targetVersion: effectiveTarget, message: message)
+                        recordFailedBannerOutcome(
+                            for: agent,
+                            targetVersion: effectiveTarget,
+                            targetSource: entry.latestVersionSource ?? finalSource,
+                            message: message
+                        )
                     } else {
+                        bannerTargetSources.removeValue(forKey: agent)
                         bannerOutcomes[agent] = .succeeded(installedVersion: installed)
                     }
                 }
@@ -570,37 +786,96 @@
                 }
                 let message = Task.isCancelled ? "Operation cancelled. Any completed files were kept." : error.localizedDescription
                 entries[agent]?.error = message
-                if trackInBanner, action == .update, !isStopping {
-                    bannerOutcomes[agent] = .failed(targetVersion: entries[agent]?.latestVersion ?? targetVersion, message: message)
+                if trackInBanner, action == .update, !isStopping, !(error is ReleaseChannelChangedError) {
+                    let currentSource = client.releaseSource(agent, entries[agent]?.managedInstallation)
+                    let sourceChanged = targetReleaseSource != nil && currentSource != targetReleaseSource
+                    let failedTarget = sourceChanged ? entries[agent]?.latestVersion : (entries[agent]?.latestVersion ?? targetVersion)
+                    let failedSource = entries[agent]?.latestVersion != nil
+                        ? entries[agent]?.latestVersionSource
+                        : (sourceChanged ? nil : targetReleaseSource)
+                    recordFailedBannerOutcome(for: agent, targetVersion: failedTarget, targetSource: failedSource, message: message)
                 }
             }
         }
 
-        private func check(_ agent: InstallableAgentCLI) async {
-            let expectedCommand = command(agent)
-            let result = await client.inspect(agent, expectedCommand)
-            let managedInstallation = await client.managedInstallation(agent, expectedCommand)
-            guard !Task.isCancelled else { return }
-            entries[agent, default: .init()].error = nil
-            guard command(agent) == expectedCommand else {
-                entries[agent]?.availability = .unavailable("Command settings changed. Check again.")
-                entries[agent]?.managedInstallation = nil
-                return
-            }
-            entries[agent, default: .init()].availability = result
-            entries[agent]?.managedInstallation = managedInstallation
-            if case .available = result {
-                await checkLatestVersion(agent)
+        private func recordFailedBannerOutcome(
+            for agent: InstallableAgentCLI,
+            targetVersion: String?,
+            targetSource: AgentCLIReleaseSource?,
+            message: String
+        ) {
+            bannerOutcomes[agent] = .failed(targetVersion: targetVersion, message: message)
+            if targetVersion != nil, let targetSource {
+                bannerTargetSources[agent] = targetSource
             } else {
-                entries[agent]?.latestVersion = nil
-                entries[agent]?.latestCheckedAt = nil
-                entries[agent]?.updateCheckError = nil
+                bannerTargetSources.removeValue(forKey: agent)
             }
-            reconcileBannerOutcomeAfterCheck(for: agent)
-            do {
-                try await repairCommandPathIfNeeded(result, for: agent, expectedCommand: expectedCommand)
-            } catch {
-                entries[agent]?.error = error.localizedDescription
+        }
+
+        private enum LatestVersionCheckResult: Equatable {
+            case completed
+            case installationChanged
+            case cancelled
+        }
+
+        private func check(_ agent: InstallableAgentCLI) async {
+            for attempt in 0..<2 {
+                let expectedCommand = command(agent)
+                let result = await client.inspect(agent, expectedCommand)
+                let managedInstallation = await client.managedInstallation(agent, expectedCommand)
+                guard !Task.isCancelled else { return }
+                entries[agent, default: .init()].error = nil
+                guard command(agent) == expectedCommand else {
+                    entries[agent]?.availability = .unavailable("Command settings changed. Check again.")
+                    entries[agent]?.managedInstallation = nil
+                    entries[agent]?.latestVersion = nil
+                    entries[agent]?.latestVersionSource = nil
+                    entries[agent]?.latestCheckedAt = nil
+                    reconcileBannerOutcomeAfterCheck(for: agent)
+                    return
+                }
+                entries[agent, default: .init()].availability = result
+                entries[agent]?.managedInstallation = managedInstallation
+                if case .available = result {
+                    let checkResult = await checkLatestVersion(
+                        agent,
+                        installation: managedInstallation,
+                        expectedCommand: expectedCommand
+                    )
+                    switch checkResult {
+                    case .cancelled:
+                        return
+                    case .installationChanged:
+                        if attempt == 0 {
+                            continue
+                        }
+                        entries[agent]?.latestVersion = nil
+                        entries[agent]?.latestVersionSource = nil
+                        entries[agent]?.latestCheckedAt = nil
+                        if command(agent) != expectedCommand {
+                            entries[agent]?.availability = .unavailable("Command settings changed. Check again.")
+                            entries[agent]?.managedInstallation = nil
+                        } else {
+                            entries[agent]?.updateCheckError = "The \(agent.name) installation changed during the check. Check again."
+                        }
+                        reconcileBannerOutcomeAfterCheck(for: agent)
+                        return
+                    case .completed:
+                        break
+                    }
+                } else {
+                    entries[agent]?.latestVersion = nil
+                    entries[agent]?.latestVersionSource = nil
+                    entries[agent]?.latestCheckedAt = nil
+                    entries[agent]?.updateCheckError = nil
+                }
+                reconcileBannerOutcomeAfterCheck(for: agent)
+                do {
+                    try await repairCommandPathIfNeeded(result, for: agent, expectedCommand: expectedCommand)
+                } catch {
+                    entries[agent]?.error = error.localizedDescription
+                }
+                return
             }
         }
 
@@ -610,25 +885,121 @@
             case .succeeded:
                 if entry.updateAvailable {
                     bannerOutcomes.removeValue(forKey: agent)
+                    bannerTargetSources.removeValue(forKey: agent)
                 }
             case let .failed(targetVersion, _):
-                if !entry.updateAvailable || entry.latestVersion != targetVersion {
+                let sourceMismatch = bannerTargetSources[agent] != nil && entry.latestVersionSource != bannerTargetSources[agent]
+                if !entry.updateAvailable || entry.latestVersion != targetVersion || sourceMismatch {
                     bannerOutcomes.removeValue(forKey: agent)
+                    bannerTargetSources.removeValue(forKey: agent)
                 }
             }
         }
 
-        private func checkLatestVersion(_ agent: InstallableAgentCLI) async {
-            do {
-                let latest = try await client.latestVersion(agent)
-                guard !Task.isCancelled else { return }
-                entries[agent]?.latestVersion = latest
-                entries[agent]?.latestCheckedAt = Date()
-                entries[agent]?.updateCheckError = nil
-            } catch {
-                guard !Task.isCancelled else { return }
-                entries[agent]?.updateCheckError = error.localizedDescription
+        private func checkLatestVersion(
+            _ agent: InstallableAgentCLI,
+            installation: AgentCLIManagedInstallation?,
+            expectedCommand: String
+        ) async -> LatestVersionCheckResult {
+            let clearIfStaleOnCancel = {
+                let commandChanged = self.command(agent) != expectedCommand
+                let liveSource = commandChanged ? nil : self.client.releaseSource(agent, installation)
+                if commandChanged || self.entries[agent]?.latestVersionSource != liveSource {
+                    self.entries[agent]?.latestVersion = nil
+                    self.entries[agent]?.latestVersionSource = nil
+                    self.entries[agent]?.latestCheckedAt = nil
+                }
             }
+            for attempt in 0..<2 {
+                let source = client.releaseSource(agent, installation)
+                if entries[agent]?.latestVersionSource != source {
+                    entries[agent]?.latestVersion = nil
+                    entries[agent]?.latestVersionSource = nil
+                    entries[agent]?.latestCheckedAt = nil
+                }
+                if let failedSource = bannerTargetSources[agent], failedSource != source {
+                    bannerOutcomes.removeValue(forKey: agent)
+                    bannerTargetSources.removeValue(forKey: agent)
+                }
+                do {
+                    let latest: String = if let source, let fetchForSource = client.latestVersionForSource {
+                        try await fetchForSource(agent, source)
+                    } else {
+                        try await client.latestVersion(agent, installation)
+                    }
+                    guard !Task.isCancelled else {
+                        clearIfStaleOnCancel()
+                        return .cancelled
+                    }
+                    guard command(agent) == expectedCommand else {
+                        entries[agent]?.latestVersion = nil
+                        entries[agent]?.latestVersionSource = nil
+                        entries[agent]?.latestCheckedAt = nil
+                        return .installationChanged
+                    }
+                    let liveInstallation = await client.managedInstallation(agent, expectedCommand)
+                    guard !Task.isCancelled else {
+                        clearIfStaleOnCancel()
+                        return .cancelled
+                    }
+                    guard command(agent) == expectedCommand, liveInstallation == installation else {
+                        entries[agent]?.latestVersion = nil
+                        entries[agent]?.latestVersionSource = nil
+                        entries[agent]?.latestCheckedAt = nil
+                        return .installationChanged
+                    }
+                    let currentSource = client.releaseSource(agent, liveInstallation)
+                    guard currentSource == source else {
+                        entries[agent]?.latestVersion = nil
+                        entries[agent]?.latestVersionSource = nil
+                        entries[agent]?.latestCheckedAt = nil
+                        if attempt == 0 {
+                            continue
+                        }
+                        entries[agent]?.updateCheckError = "The \(agent.name) release channel changed during the check. Check again."
+                        return .completed
+                    }
+                    entries[agent]?.latestVersion = latest
+                    entries[agent]?.latestVersionSource = source
+                    entries[agent]?.latestCheckedAt = Date()
+                    entries[agent]?.updateCheckError = nil
+                    return .completed
+                } catch {
+                    guard !Task.isCancelled else {
+                        clearIfStaleOnCancel()
+                        return .cancelled
+                    }
+                    guard command(agent) == expectedCommand else {
+                        entries[agent]?.latestVersion = nil
+                        entries[agent]?.latestVersionSource = nil
+                        entries[agent]?.latestCheckedAt = nil
+                        return .installationChanged
+                    }
+                    let liveInstallation = await client.managedInstallation(agent, expectedCommand)
+                    guard !Task.isCancelled else {
+                        clearIfStaleOnCancel()
+                        return .cancelled
+                    }
+                    guard command(agent) == expectedCommand, liveInstallation == installation else {
+                        entries[agent]?.latestVersion = nil
+                        entries[agent]?.latestVersionSource = nil
+                        entries[agent]?.latestCheckedAt = nil
+                        return .installationChanged
+                    }
+                    let currentSource = client.releaseSource(agent, liveInstallation)
+                    if currentSource != source {
+                        entries[agent]?.latestVersion = nil
+                        entries[agent]?.latestVersionSource = nil
+                        entries[agent]?.latestCheckedAt = nil
+                        if attempt == 0 {
+                            continue
+                        }
+                    }
+                    entries[agent]?.updateCheckError = error.localizedDescription
+                    return .completed
+                }
+            }
+            return .completed
         }
 
         private func adoptInstalledCommand(_ agent: InstallableAgentCLI, path: String, expectedCommand: String) async throws {

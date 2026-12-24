@@ -914,11 +914,18 @@ manage their own package verification and updates.
 Recognized Homebrew and official native installations also offer **Update** and
 **Repair Launch**. These are explicit actions, never startup side effects. Homebrew
 updates its existing cask (including Claude Code's `claude-code` versus
-`claude-code@latest`) with automatic cleanup disabled. Native Codex reuses the
-official installer with its original installation directory and `CODEX_HOME`;
-native Claude Code uses `claude update`, preserving its configured release channel.
-Startup and manual checks also compare the installed CLI with the current stable
-release published in the official npm package metadata. The check is also repeated
+`claude-code@latest`) with automatic cleanup disabled and forces a fresh Homebrew
+API metadata check. Native Codex reuses the official installer with its original
+installation directory and `CODEX_HOME`; native Claude Code uses `claude update`,
+preserving its configured release channel. Startup and manual checks compare each managed installation against its matching
+release source (Homebrew cask metadata for Homebrew installs, the effective
+`autoUpdatesChannel` on `downloads.claude.ai` for native Claude Code—checking
+local macOS managed preferences `com.anthropic.claudecode` and
+`/Library/Application Support/ClaudeCode/managed-settings.json` /
+`managed-settings.d/*.json` ahead of personal `CLAUDE_CONFIG_DIR` or
+`~/.claude/settings.json`, without fetching remote server-managed settings—and
+the default official release metadata for native Codex, native Antigravity, and
+unmanaged installs). The check is also repeated
 on the existing 24-hour plugin-update maintenance loop instead of adding a second
 timer. A newer version produces a workbench banner. On each agent's Settings page,
 **Status** contains peer **CtrlX Plugin** and **CLI** groups; CLI installed/latest
