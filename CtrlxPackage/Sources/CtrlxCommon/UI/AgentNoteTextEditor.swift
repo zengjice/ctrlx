@@ -11,6 +11,7 @@ import SwiftUI
         let supportsImages: Bool
         let onError: (String) -> Void
         let onEscape: () -> Void
+        var onCopyNote: (() -> Void)?
 
         func makeNSView(context: Context) -> NSScrollView {
             let scroll = NSScrollView()
@@ -42,6 +43,7 @@ import SwiftUI
             editor.supportsImages = supportsImages
             editor.onError = onError
             editor.onEscape = onEscape
+            editor.onCopyNote = onCopyNote
             editor.delegate = context.coordinator
             scroll.documentView = editor
             return scroll
@@ -57,6 +59,7 @@ import SwiftUI
             editor.supportsImages = supportsImages
             editor.onError = onError
             editor.onEscape = onEscape
+            editor.onCopyNote = onCopyNote
         }
 
         func makeCoordinator() -> Coordinator {
@@ -87,6 +90,7 @@ import SwiftUI
         var supportsImages = true
         var onError: ((String) -> Void)?
         var onEscape: (() -> Void)?
+        var onCopyNote: (() -> Void)?
         private var focusTask: Task<Void, Never>?
 
         var imageWidth: CGFloat {
@@ -107,7 +111,11 @@ import SwiftUI
         }
 
         override func copy(_: Any?) {
-            _ = copySelection()
+            if selectedRange().length > 0 {
+                _ = copySelection()
+            } else if copyWholeNote() {
+                onCopyNote?()
+            }
         }
 
         override func cut(_: Any?) {
@@ -125,8 +133,23 @@ import SwiftUI
             }
         }
 
+        private func copyWholeNote() -> Bool {
+            guard attributedString().length > 0 else { return false }
+            do {
+                let whole = try RoomNoteRichText.content(attributedString())
+                guard !whole.isEmpty else { return false }
+                try clipboard.write(whole)
+                return true
+            } catch { onError?(error.localizedDescription)
+                return false
+            }
+        }
+
         override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
             if item.action == #selector(paste(_:)), isEditable, clipboard.hasContent() {
+                return true
+            }
+            if item.action == #selector(copy(_:)), attributedString().length > 0 {
                 return true
             }
             return super.validateUserInterfaceItem(item)
@@ -149,6 +172,8 @@ import SwiftUI
                 window.makeFirstResponder(self)
                 if selectOnFocus {
                     selectAll(nil)
+                } else {
+                    setSelectedRange(.init(location: attributedString().length, length: 0))
                 }
             }
         }
@@ -167,12 +192,14 @@ import SwiftUI
         let supportsImages: Bool
         let onError: (String) -> Void
         let onEscape: () -> Void
+        var onCopyNote: (() -> Void)?
 
         func makeUIView(context: Context) -> AgentNoteNativeTextView {
             let editor = AgentNoteNativeTextView()
             editor.selectOnFocus = selectAll
             editor.supportsImages = supportsImages
             editor.onError = onError
+            editor.onCopyNote = onCopyNote
             editor.backgroundColor = .clear
             editor.isScrollEnabled = true
             editor.alwaysBounceVertical = true
@@ -201,6 +228,7 @@ import SwiftUI
             }
             editor.supportsImages = supportsImages
             editor.onError = onError
+            editor.onCopyNote = onCopyNote
         }
 
         func makeCoordinator() -> Coordinator {
@@ -228,6 +256,7 @@ import SwiftUI
         var selectOnFocus = false
         var supportsImages = true
         var onError: ((String) -> Void)?
+        var onCopyNote: (() -> Void)?
         private var focusTask: Task<Void, Never>?
         var imageWidth: CGFloat {
             max(1, bounds.width - textContainerInset.left - textContainerInset.right - textContainer.lineFragmentPadding * 2)
@@ -246,7 +275,11 @@ import SwiftUI
         }
 
         override func copy(_: Any?) {
-            _ = copySelection()
+            if selectedRange.length > 0 {
+                _ = copySelection()
+            } else if copyWholeNote() {
+                onCopyNote?()
+            }
         }
 
         override func cut(_: Any?) {
@@ -259,6 +292,18 @@ import SwiftUI
             guard selectedRange.length > 0 else { return false }
             do {
                 try clipboard.write(RoomNoteRichText.content(attributedText.attributedSubstring(from: selectedRange)))
+                return true
+            } catch { onError?(error.localizedDescription)
+                return false
+            }
+        }
+
+        private func copyWholeNote() -> Bool {
+            guard attributedText.length > 0 else { return false }
+            do {
+                let whole = try RoomNoteRichText.content(attributedText)
+                guard !whole.isEmpty else { return false }
+                try clipboard.write(whole)
                 return true
             } catch { onError?(error.localizedDescription)
                 return false
@@ -286,6 +331,9 @@ import SwiftUI
             if action == #selector(paste(_:)), isEditable, clipboard.hasContent() {
                 return true
             }
+            if action == #selector(copy(_:)), attributedText.length > 0 {
+                return true
+            }
             return super.canPerformAction(action, withSender: sender)
         }
 
@@ -306,6 +354,8 @@ import SwiftUI
                 becomeFirstResponder()
                 if selectOnFocus {
                     selectAll(nil)
+                } else {
+                    selectedRange = .init(location: attributedText.length, length: 0)
                 }
             }
         }

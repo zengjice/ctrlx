@@ -1307,8 +1307,9 @@ public struct MainView: View {
         let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && !isPresentingRoomPicker ? openRoomSwitcher : nil
         let voice: (@MainActor () -> Void)? = settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
             ? terminalQuickActions.toggleVoiceInput : nil
-        let newNote: (@MainActor () -> Void)? = roomNoteTarget == nil || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: true) }
-        let showNotes: (@MainActor () -> Void)? = roomNoteTarget == nil || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: false, toggle: true) }
+        let notesSupported = roomNoteTarget != nil && hostSupportsRoomNotes
+        let newNote: (@MainActor () -> Void)? = !notesSupported || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: true) }
+        let showNotes: (@MainActor () -> Void)? = !notesSupported || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: false, toggle: true) }
         return MenuCommandsModifier(
             onOpenContentSearch: { handleOpenContentSearch() },
             tabCount: navigableTabCount,
@@ -3479,7 +3480,8 @@ public struct MainView: View {
             isConnected: connected, showsTerminal: target != nil,
             canFit: hostID.map { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.hostSupportsTerminalFit == true } ?? true,
             sourceIsAgent: source?.agentSession != nil, revealSource: reveal,
-            showNotes: roomNoteTarget == nil ? nil : { showRoomNotes(newNote: $0) },
+            notesBadge: roomNotesBadge,
+            showNotes: (roomNoteTarget != nil && hostSupportsRoomNotes) ? { showRoomNotes(newNote: $0) } : nil,
             select: { payload in
                 tabs?.isRightPaneFocused = tabs?.rightSide.contains(payload) == true
                 if let remote = selectedRemoteRoom {
@@ -4377,12 +4379,159 @@ public struct MainView: View {
         return (.init(hostID: nil, roomID: roomID), room.sessionName)
     }
 
+    private var hostSupportsRoomNotes: Bool {
+        guard let hostID = selectedRemoteRoom?.hostId else { return true }
+        guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID), connection.isHostConnected else {
+            return false
+        }
+        return connection.relayClient.hostSupportsRoomNotes
+    }
+
+    private var roomNotesBadge: RoomNotesBadge? {
+        guard let target = roomNoteTarget else { return nil }
+        if let hostID = target.scope.hostID {
+            return coordinator.viewerConnectionManager?.connection(for: hostID)?
+                .relayClient.cachedRoomNotesBadge(roomID: target.scope.roomID)
+        }
+        // Observe `agentNotes.revision` so local Mac badge updates immediately on mutations.
+        _ = coordinator.agentNotes.revision
+        return RoomNotesBadge.from(notes: coordinator.agentNotes.notes(for: target.scope))
+    }
+
+    private func roomNoteTerminalSender(for scope: RoomNoteScope) -> RoomNoteTerminalSender {
+        RoomNoteTerminalSender(
+            canSendImages: {
+                guard let hostID = scope.hostID else { return true }
+                return coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient.hostSupportsRoomNoteImages == true
+            },
+            lockTarget: {
+                lockRoomNoteTerminalTarget(for: scope)
+            }
+        )
+    }
+
+    private func lockRoomNoteTerminalTarget(for scope: RoomNoteScope) -> RoomNoteTerminalTarget? {
+        guard roomNoteTarget?.scope == scope, let target = terminalSplitTarget, target.hostID == scope.hostID else {
+            return nil
+        }
+        if let hostID = scope.hostID {
+            guard
+                let connection = coordinator.viewerConnectionManager?.connection(for: hostID),
+                connection.isHostConnected else { return nil }
+            let client = connection.relayClient
+            guard client.hostSupportsTerminalPaste, client.workspaceInputState.supportsIdentity else { return nil }
+            let binding = client.workspaceInputState.binding(paneID: target.paneID)
+            guard case let .pane(_, _, identity) = binding, identity.sessionID == scope.roomID else { return nil }
+            let lockedPaneID = target.paneID
+            let lockedEpoch = client.hostConnectionEpoch
+            let canSendImages = client.hostSupportsRoomNoteImages
+            return RoomNoteTerminalTarget(canSendImages: canSendImages) { content in
+                let isTargetStillActive: @MainActor () -> Bool = {
+                    guard
+                        roomNoteTarget?.scope == scope,
+                        terminalSplitTarget?.hostID == hostID,
+                        terminalSplitTarget?.paneID == lockedPaneID,
+                        let liveConnection = coordinator.viewerConnectionManager?.connection(for: hostID),
+                        liveConnection.isHostConnected,
+                        liveConnection.relayClient === client,
+                        client.hostSupportsTerminalPaste,
+                        client.hostConnectionEpoch == lockedEpoch,
+                        client.workspaceInputState.binding(paneID: lockedPaneID) == binding else {
+                        return false
+                    }
+                    return true
+                }
+                guard isTargetStillActive() else {
+                    throw RoomNotesWire.Failure("The target terminal changed, disconnected, or closed. Try sending again.")
+                }
+                try await client.pasteRoomNote(
+                    content,
+                    paneID: lockedPaneID,
+                    binding: binding,
+                    expectedEpoch: lockedEpoch,
+                    validateTarget: isTargetStillActive
+                )
+            }
+        }
+
+        guard
+            let lockedIdentity = target.workspacePane,
+            lockedIdentity.sessionID == scope.roomID,
+            tmuxService.workflowInputGate?.canAcceptEdit(paneID: target.paneID) != false else { return nil }
+        let lockedPaneID = target.paneID
+        let lockedSessionName = target.sessionName
+        // Capture initiation timestamp once at target-lock time so an Agent restart completing
+        // during async saveDraft() or image preparation rejects this delayed batch.
+        let lockedAt = ContinuousClock.now
+        return RoomNoteTerminalTarget(canSendImages: true) { content in
+            @Dependency(RoomNotePasteClient.self) var pasteClient
+            guard
+                roomNoteTarget?.scope == scope,
+                terminalSplitTarget?.hostID == nil,
+                terminalSplitTarget?.paneID == lockedPaneID,
+                let pane = windowManager.paneStates[lockedPaneID],
+                pane.sessionName == lockedSessionName,
+                pane.workspaceIdentity?.isSamePane(as: lockedIdentity) == true,
+                tmuxService.workflowInputGate?.canAcceptEdit(paneID: lockedPaneID) != false else {
+                throw RoomNotesWire.Failure("The target terminal changed or closed. Switch back to the terminal and try sending again.")
+            }
+            let parts = try await pasteClient.localPastes(content)
+            var sentCount = 0
+            for part in parts {
+                try Task.checkCancellation()
+                guard
+                    roomNoteTarget?.scope == scope,
+                    terminalSplitTarget?.hostID == nil,
+                    terminalSplitTarget?.paneID == lockedPaneID,
+                    let livePane = windowManager.paneStates[lockedPaneID],
+                    livePane.sessionName == lockedSessionName,
+                    livePane.workspaceIdentity?.isSamePane(as: lockedIdentity) == true,
+                    tmuxService.workflowInputGate?.admitEdit(paneID: lockedPaneID, receivedAt: lockedAt) != false else {
+                    let changed = RoomNotesWire.Failure("The target terminal changed or closed.")
+                    if sentCount > 0 {
+                        throw RoomNotesWire.Failure(RoomNoteTerminalPaste.partialSendFailureMessage(underlying: changed))
+                    }
+                    throw changed
+                }
+                do {
+                    try await AgentWorkflowInputGate.$receivedAt.withValue(lockedAt) {
+                        try await tmuxService.loadAndPasteBuffer(
+                            target: lockedPaneID,
+                            content: part,
+                            bufferName: "ctrlx-note-\(UUID())",
+                            preserveLineFeeds: true,
+                            expectedWorkspacePane: lockedIdentity
+                        )
+                    }
+                    sentCount += 1
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if sentCount > 0 {
+                        throw RoomNotesWire.Failure(RoomNoteTerminalPaste.partialSendFailureMessage(underlying: error))
+                    }
+                    throw RoomNotesWire.Failure(RoomNoteTerminalPaste.uncertainSendFailureMessage(underlying: error))
+                }
+            }
+            coordinator.recordRoomUserInteraction(paneID: lockedPaneID, sessionName: lockedSessionName, sessionID: scope.roomID)
+        }
+    }
+
     private func showRoomNotes(newNote: Bool, toggle: Bool = false) {
-        guard let target = roomNoteTarget else { return }
+        guard let target = roomNoteTarget, hostSupportsRoomNotes else { return }
         let scope = target.scope
         let access = coordinator.roomNotesAccess(for: scope)
+        let sender = roomNoteTerminalSender(for: scope)
         Task {
-            await agentNotesPanel.show(scope: scope, access: access, title: target.title, newNote: newNote, toggle: toggle, shortcuts: settings.keyboardShortcuts)
+            await agentNotesPanel.show(
+                scope: scope,
+                access: access,
+                title: target.title,
+                newNote: newNote,
+                toggle: toggle,
+                shortcuts: settings.keyboardShortcuts,
+                terminalSender: sender
+            )
         }
     }
 

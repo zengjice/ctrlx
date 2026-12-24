@@ -1,57 +1,49 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import CtrlxCommon
 
 struct RoomNoteCardNavigationTests {
-    @Test("Horizontal swipes select one adjacent card and cross page boundaries", arguments: [1, 3, 7])
-    func adjacentCards(pageSize: Int) throws {
-        let count = pageSize * 2 + 2
-        var selection = RoomNoteCardNavigation.Selection(index: 0, page: 0)
-        let next = try #require(RoomNoteCardNavigation.startDirection(translation: .init(x: -12, y: 1), elapsed: 0.1))
-        #expect(next == .next)
-        #expect(RoomNoteCardNavigation.completes(translation: .init(x: -400, y: 8), startedDirection: next))
+    @Test("Grid navigation moves across rows and columns cleanly", arguments: [1, 2, 3])
+    func gridArrowMovement(columns: Int) throws {
+        let count = columns * 2 + 1
+        var index = 0
         for expected in 1..<count {
-            selection = try #require(RoomNoteCardNavigation.move(from: selection.index, by: next.rawValue, count: count, pageSize: pageSize))
-            #expect(selection.index == expected && selection.page == expected / pageSize)
+            index = try #require(RoomNoteCardNavigation.move(from: index, direction: .right, count: count, columns: columns))
+            #expect(index == expected)
         }
-        #expect(RoomNoteCardNavigation.move(from: selection.index, by: 1, count: count, pageSize: pageSize) == selection)
-        let previous = try #require(RoomNoteCardNavigation.startDirection(translation: .init(x: 12, y: 1), elapsed: 0.1))
-        #expect(previous == .previous)
+        // Clamped at the end.
+        #expect(RoomNoteCardNavigation.move(from: count - 1, direction: .right, count: count, columns: columns) == count - 1)
         for expected in (0..<(count - 1)).reversed() {
-            selection = try #require(RoomNoteCardNavigation.move(from: selection.index, by: previous.rawValue, count: count, pageSize: pageSize))
-            #expect(selection.index == expected && selection.page == expected / pageSize)
+            index = try #require(RoomNoteCardNavigation.move(from: index, direction: .left, count: count, columns: columns))
+            #expect(index == expected)
         }
-        #expect(RoomNoteCardNavigation.move(from: 0, by: -1, count: count, pageSize: pageSize) == selection)
+        #expect(RoomNoteCardNavigation.move(from: 0, direction: .left, count: count, columns: columns) == 0)
+
+        // Down from row 0 advances by `columns`; down from a full row into a partial final row lands on the last card.
+        #expect(RoomNoteCardNavigation.move(from: 0, direction: .down, count: count, columns: columns) == min(columns, count - 1))
+        if columns > 1 {
+            let secondRowEnd = columns * 2 - 1
+            #expect(RoomNoteCardNavigation.move(from: secondRowEnd, direction: .down, count: count, columns: columns) == count - 1)
+            #expect(RoomNoteCardNavigation.move(from: count - 1, direction: .up, count: count, columns: columns) == count - 1 - columns)
+        }
     }
 
-    @Test("Taps, vertical sheet drags and ambiguous diagonals do not start card navigation", arguments: [
-        CGPoint.zero, CGPoint(x: 1, y: 40), CGPoint(x: -2, y: -50), CGPoint(x: 20, y: 20), CGPoint(x: -30, y: 20),
-    ])
-    func preservesOtherGestures(translation: CGPoint) {
-        #expect(RoomNoteCardNavigation.startDirection(translation: translation, elapsed: 0.1) == nil)
+    @Test("Adaptive column counts match narrow iPhone, compact Mac, and wide Mac widths")
+    func adaptiveColumns() {
+        #expect(RoomNoteCardNavigation.columns(for: 375) == 1)
+        #expect(RoomNoteCardNavigation.columns(for: 520) == 2)
+        #expect(RoomNoteCardNavigation.columns(for: 760) == 3)
+        #expect(RoomNoteCardNavigation.columns(for: 120) == 1)
     }
 
-    @Test("Long-press menus keep their gestures", arguments: [0.3, 0.5, 1.0])
-    func preservesLongPress(elapsed: TimeInterval) {
-        #expect(RoomNoteCardNavigation.startDirection(translation: .init(x: -15, y: 1), elapsed: elapsed) == nil)
-    }
-
-    @Test("A short, reversed or vertical finish does not switch cards", arguments: [RoomNoteCardNavigation.Direction.previous, .next])
-    func deliberateFinish(direction: RoomNoteCardNavigation.Direction) {
-        let sign = CGFloat(-direction.rawValue)
-        #expect(!RoomNoteCardNavigation.completes(translation: .init(x: sign * 39, y: 0), startedDirection: direction))
-        #expect(RoomNoteCardNavigation.completes(translation: .init(x: sign * 40, y: 4), startedDirection: direction))
-        #expect(!RoomNoteCardNavigation.completes(translation: .init(x: sign * -80, y: 0), startedDirection: direction))
-        #expect(!RoomNoteCardNavigation.completes(translation: .init(x: sign * 40, y: 60), startedDirection: direction))
-    }
-
-    @Test("Empty and single-note lists stay bounded; the final page can be partial")
-    func smallLists() {
-        #expect(RoomNoteCardNavigation.move(from: 0, by: 1, count: 0, pageSize: 3) == nil)
-        #expect(RoomNoteCardNavigation.move(from: 0, by: 1, count: 1, pageSize: 3) == .init(index: 0, page: 0))
-        #expect(RoomNoteCardNavigation.move(from: 0, by: -1, count: 1, pageSize: 3) == .init(index: 0, page: 0))
-        #expect(RoomNoteCardNavigation.move(from: 2, by: 1, count: 4, pageSize: 3) == .init(index: 3, page: 1))
-        #expect(RoomNoteCardNavigation.move(from: 3, by: -1, count: 4, pageSize: 3) == .init(index: 2, page: 0))
-        #expect(RoomNoteCardNavigation.move(from: 0, by: 1, count: 4, pageSize: 0) == nil)
+    @Test("Empty, single-item, and invalid-column inputs stay bounded")
+    func boundaryLists() {
+        #expect(RoomNoteCardNavigation.move(from: 0, direction: .right, count: 0, columns: 2) == nil)
+        #expect(RoomNoteCardNavigation.move(from: 0, direction: .right, count: 4, columns: 0) == nil)
+        #expect(RoomNoteCardNavigation.move(from: 0, direction: .right, count: 1, columns: 2) == 0)
+        #expect(RoomNoteCardNavigation.move(from: 0, direction: .left, count: 1, columns: 2) == 0)
+        #expect(RoomNoteCardNavigation.move(from: 0, direction: .up, count: 1, columns: 2) == 0)
+        #expect(RoomNoteCardNavigation.move(from: 0, direction: .down, count: 1, columns: 2) == 0)
     }
 }

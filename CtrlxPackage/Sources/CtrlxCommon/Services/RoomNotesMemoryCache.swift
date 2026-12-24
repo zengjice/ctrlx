@@ -1,14 +1,20 @@
 import CtrlxNetworking
 import Dependencies
 import Foundation
+import Observation
 
 /// A bounded, connection-local cache, never a second persistent notes archive.
 @MainActor
+@Observable
 final public class RoomNotesMemoryCache {
-    private static let maximumBodies = 32
-    private static let maximumPreviews = 64
-    private static let maximumCatalogs = 32
-    private static let maximumConcurrentThumbnails = 2
+    /// Increments whenever cached Room note catalogs are written, invalidated, or reset
+    /// so toolbar badges refresh reactively without extra network requests.
+    public private(set) var catalogVersion = 0
+
+    @ObservationIgnored private static let maximumBodies = 32
+    @ObservationIgnored private static let maximumPreviews = 64
+    @ObservationIgnored private static let maximumCatalogs = 32
+    @ObservationIgnored private static let maximumConcurrentThumbnails = 2
     private struct Body {
         let roomID: UUID
         let note: RoomNote
@@ -36,15 +42,22 @@ final public class RoomNotesMemoryCache {
         let continuation: CheckedContinuation<Void, any Error>
     }
 
-    private var bodies: [Body] = []
-    private var previews: [Preview] = []
-    private var catalogs: [Catalog] = []
-    private var activeThumbnails: Set<UUID> = []
-    private var thumbnailWaiters: [ThumbnailWaiter] = []
-    private(set) var epoch = UUID()
-    @Dependency(RoomNoteThumbnailClient.self) private var thumbnails
+    @ObservationIgnored private var bodies: [Body] = []
+    @ObservationIgnored private var previews: [Preview] = []
+    @ObservationIgnored private var catalogs: [Catalog] = []
+    @ObservationIgnored private var activeThumbnails: Set<UUID> = []
+    @ObservationIgnored private var thumbnailWaiters: [ThumbnailWaiter] = []
+    @ObservationIgnored private(set) var epoch = UUID()
+    @ObservationIgnored @Dependency(RoomNoteThumbnailClient.self) private var thumbnails
 
     public init() { }
+
+    /// Non-mutating catalog lookup for reactive badge rendering.
+    public func peekCatalog(roomID: UUID, revision: UUID?) -> [RoomNoteSummary]? {
+        _ = catalogVersion
+        guard let revision else { return nil }
+        return catalogs.first(where: { $0.roomID == roomID && $0.revision == revision })?.summaries
+    }
 
     func catalog(roomID: UUID, revision: UUID?) -> [RoomNoteSummary]? {
         guard let revision, let index = catalogs.firstIndex(where: { $0.roomID == roomID && $0.revision == revision }) else {
@@ -62,10 +75,15 @@ final public class RoomNotesMemoryCache {
             catalogs.removeFirst()
         }
         catalogs.append(.init(roomID: roomID, revision: revision, summaries: summaries))
+        catalogVersion &+= 1
     }
 
     func invalidateCatalog(roomID: UUID) {
+        let before = catalogs.count
         catalogs.removeAll { $0.roomID == roomID }
+        if catalogs.count != before {
+            catalogVersion &+= 1
+        }
     }
 
     func withThumbnailSlot<T>(_ operation: @MainActor () async throws -> T) async throws -> T {
@@ -186,7 +204,11 @@ final public class RoomNotesMemoryCache {
         epoch = UUID()
         bodies.removeAll()
         previews.removeAll()
+        let hadCatalogs = !catalogs.isEmpty
         catalogs.removeAll()
+        if hadCatalogs {
+            catalogVersion &+= 1
+        }
         activeThumbnails.removeAll()
         let waiters = thumbnailWaiters
         thumbnailWaiters.removeAll()

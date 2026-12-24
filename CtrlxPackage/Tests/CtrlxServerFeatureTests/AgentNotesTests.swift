@@ -2061,39 +2061,48 @@ struct AgentNotesTests {
         }
     }
 
-    @Test("Fan cards are symmetric, bounded and remain finite at small counts", arguments: [1, 2, 5, 7])
-    func fan(count: Int) {
-        let positions = (0..<count).map { AgentNoteFanPosition(index: $0, count: count, width: 780) }
-        for (left, right) in zip(positions, positions.reversed()) {
-            #expect(abs(left.x + right.x) < 0.001)
-            #expect(left.y == right.y)
-            #expect(abs(left.angle + right.angle) < 0.001)
-            #expect(abs(left.x) + 120 <= 390)
-            #expect(left.y.isFinite && left.x.isFinite && abs(left.angle) <= 12)
-        }
-    }
-
-    @Test("The native note editor focuses and selects complete Unicode text; Escape stays local", arguments: [false, true])
-    func textSelection(existing: Bool) async {
+    @Test("The native note editor focuses at end by default, supports Cmd+C without selection, and keeps Escape local", arguments: [false, true])
+    func textSelection(selectOnFocus: Bool) async {
         await withMainSerialExecutor {
-            _ = NSApplication.shared
-            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 500, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            let editor = AgentNoteNativeTextView(frame: .init(x: 0, y: 0, width: 500, height: 300))
-            let text = "中文 👩🏽‍💻\nsecond line"
-            editor.string = existing ? text : ""
-            editor.selectOnFocus = existing
-            var escaped = false
-            editor.onEscape = { escaped = true }
-            window.contentView = editor
-            defer { window.contentView = nil
-                window.close()
+            var copied: RoomNoteContent?
+            var copyNotified = 0
+            await withDependencies {
+                $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { copied = $0 })
+            } operation: {
+                _ = NSApplication.shared
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 500, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                let editor = AgentNoteNativeTextView(frame: .init(x: 0, y: 0, width: 500, height: 300))
+                let text = "中文 👩🏽‍💻\nsecond line"
+                editor.string = text
+                editor.selectOnFocus = selectOnFocus
+                var escaped = false
+                editor.onEscape = { escaped = true }
+                editor.onCopyNote = { copyNotified += 1 }
+                window.contentView = editor
+                defer { window.contentView = nil
+                    window.close()
+                }
+                await Task.megaYield()
+                #expect(window.firstResponder === editor)
+                let length = (text as NSString).length
+                if selectOnFocus {
+                    #expect(editor.selectedRange() == NSRange(location: 0, length: length))
+                } else {
+                    #expect(editor.selectedRange() == NSRange(location: length, length: 0))
+                    // Cmd+C with empty selection copies the entire note and notifies feedback.
+                    editor.copy(nil)
+                    #expect(copied?.plainText == text)
+                    #expect(copyNotified == 1)
+                    // Selecting a substring copies only that substring.
+                    editor.setSelectedRange(NSRange(location: 0, length: 2))
+                    editor.copy(nil)
+                    #expect(copied?.plainText == "中文")
+                    #expect(copyNotified == 1)
+                }
+                editor.cancelOperation(nil)
+                #expect(escaped)
             }
-            await Task.megaYield()
-            #expect(window.firstResponder === editor)
-            #expect(editor.selectedRange() == NSRange(location: 0, length: existing ? (text as NSString).length : 0))
-            editor.cancelOperation(nil)
-            #expect(escaped)
         }
     }
 
@@ -2233,27 +2242,25 @@ struct AgentNotesTests {
         }
     }
 
-    @Test("Render the note-card fan in an isolated native view", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_AGENT_NOTES_PREVIEW"] != nil))
+    @Test("Render the note-card grid in an isolated native view", .enabled(if: ProcessInfo.processInfo.environment["CTRLX_AGENT_NOTES_PREVIEW"] != nil))
     func renderPreview() throws {
         _ = NSApplication.shared
-        let texts = ["接下来要做\n\n把交互再打磨一点。\n让记录一个想法像呼吸一样轻。", "常用命令\n\ngit status --short\nswift test", "一段灵感\n\n卡片沿弧线展开，\n像桌面上随手铺开的便签。", "下次继续\n\n记得检查保存后的反馈。", "给未来的自己\n\n保持简单。\n先把重要的一件事做好。"]
-        let preview = VStack(alignment: .leading, spacing: 20) {
+        let texts = ["接下来要做\n\n把交互再打磨一点。\n让记录一个想法像呼吸一样轻。", "常用命令\n\ngit status --short\nswift test", "一段灵感\n\n卡片在网格中清晰展开，\n无遮挡无翻页。", "下次继续\n\n记得检查保存后的反馈。", "给未来的自己\n\n保持简单。\n先把重要的一件事做好。"]
+        let preview = VStack(alignment: .leading, spacing: 16) {
             Text("Room Notes").font(.title2.bold()).padding(.horizontal, 24)
-            ZStack {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
                 ForEach(Array(texts.enumerated()), id: \.offset) { index, text in
-                    let position = AgentNoteFanPosition(index: index, count: texts.count, width: 840)
                     AgentNoteCard(note: .init(.init(id: UUID(), text: text, createdAt: .now, updatedAt: .now)), colorIndex: index, selected: index == 2, thumbnail: { _ in nil })
-                        .rotationEffect(.degrees(position.angle), anchor: .bottom)
-                        .offset(x: position.x, y: position.y)
-                        .zIndex(index == 2 ? 100 : Double(index))
                 }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            Text("⌘⇧N 新建便签    ⌘⌥N 打开列表    Esc 保存并关闭").font(.callout).foregroundStyle(.secondary).padding(.horizontal, 24)
+            }
+            .padding(.horizontal, 24)
+            Spacer()
+            Text("⌘N 新建便签    ⌘J 打开列表    Esc 保存并关闭").font(.callout).foregroundStyle(.secondary).padding(.horizontal, 24)
         }
-        .padding(.vertical, 28).frame(width: 880, height: 480)
+        .padding(.vertical, 24).frame(width: 880, height: 520)
         .background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, .light)
         let host = NSHostingView(rootView: preview)
-        host.frame = .init(x: 0, y: 0, width: 880, height: 480)
+        host.frame = .init(x: 0, y: 0, width: 880, height: 520)
         host.layoutSubtreeIfNeeded()
         let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)

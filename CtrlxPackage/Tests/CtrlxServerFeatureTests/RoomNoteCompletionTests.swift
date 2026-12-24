@@ -422,17 +422,19 @@ struct RoomNoteCompletionTests {
                         try await Task.sleep(for: .milliseconds(20))
                     }
                     #expect(store.notes(for: scope).first?.status == .pendingAcceptance)
-                    let button = try await waitFor("agent-note-done-\(id)", in: window)
-                    #expect(button.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Pending Acceptance")
-                    let bucket = try await waitFor("agent-notes-done-list", in: window)
-                    #expect(bucket.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "0 done notes")
-                    if entry == "card", let path = ProcessInfo.processInfo.environment["CTRLX_ROOM_NOTES_STATUS_PREVIEW"] {
-                        host.layoutSubtreeIfNeeded()
-                        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-                        host.cacheDisplay(in: host.bounds, to: bitmap)
-                        try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))
+                    if entry == "editor" {
+                        // In-place editor status update keeps the editor open and updates the status pill.
+                        let editorStatus = try await waitFor("agent-note-editor-done", in: window)
+                        #expect(editorStatus.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Pending Acceptance")
+                        #expect(element("agent-note-editor", in: window) != nil)
+                        try await press("agent-note-editor-done", in: window)
+                    } else {
+                        let button = try await waitFor("agent-note-done-\(id)", in: window)
+                        #expect(button.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Pending Acceptance")
+                        let bucket = try await waitFor("agent-notes-done-list", in: window)
+                        #expect(bucket.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "0 done notes")
+                        try await press("agent-note-done-\(id)", in: window)
                     }
-                    try await press("agent-note-done-\(id)", in: window)
                 }
                 for _ in 0..<100 where store.notes(for: scope).first?.isCompleted != true {
                     try await Task.sleep(for: .milliseconds(20))
@@ -440,11 +442,22 @@ struct RoomNoteCompletionTests {
                 let done = try #require(store.notes(for: scope).first)
                 #expect(store.notes(for: scope).count == 1 && done.isCompleted)
                 #expect(done.text == (entry == "editor" ? "Edited before Done" : "A note to finish"))
-                let bucket = try await waitFor("agent-notes-done-list", in: window)
-                #expect(bucket.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "1 done notes")
-                #expect(element("agent-note-editor", in: window) == nil)
-                try await press("agent-notes-done-list", in: window)
-                _ = try await waitFor("agent-note-open-\(id)", in: window)
+                if entry == "editor" {
+                    let editorStatus = try await waitFor("agent-note-editor-done", in: window)
+                    #expect(editorStatus.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Done")
+                    try await press("agent-note-back", in: window)
+                    // Returning from a Done note lands directly on the Done filter list.
+                    let bucket = try await waitFor("agent-notes-done-list", in: window)
+                    #expect(bucket.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "1 done notes")
+                    #expect(element("agent-note-editor", in: window) == nil)
+                    _ = try await waitFor("agent-note-open-\(id)", in: window)
+                } else {
+                    let bucket = try await waitFor("agent-notes-done-list", in: window)
+                    #expect(bucket.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "1 done notes")
+                    #expect(element("agent-note-editor", in: window) == nil)
+                    try await press("agent-notes-done-list", in: window)
+                    _ = try await waitFor("agent-note-open-\(id)", in: window)
+                }
                 try await press("agent-note-done-\(id)", in: window)
                 for _ in 0..<100 where store.notes(for: scope).first?.isCompleted == true {
                     try await Task.sleep(for: .milliseconds(20))
@@ -457,8 +470,8 @@ struct RoomNoteCompletionTests {
         }
     }
 
-    @Test("Mouse movement reaches the middle card from either side of the raised fan")
-    func nativeHoverReachesMiddleCard() async throws {
+    @Test("Adaptive grid exposes every note card and status control without overlap")
+    func adaptiveGridExposesEveryCardAndStatusButton() async throws {
         try await withMainSerialExecutor {
             try await withDependencies {
                 $0[PreferencesService.self] = .inMemory()
@@ -471,46 +484,24 @@ struct RoomNoteCompletionTests {
                     try store.save("Note \(index)", for: scope)
                 }
                 let notes = store.notes(for: scope)
-                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 780, height: 520), styleMask: .titled, backing: .buffered, defer: false)
+                let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 780, height: 640), styleMask: .titled, backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
-                window.acceptsMouseMovedEvents = true
-                let host = NSHostingView(rootView: RoomNotesView(access: store.access(for: scope), title: "Hover Fixture", newNote: false, close: { }).transaction { $0.disablesAnimations = true })
+                let host = NSHostingView(rootView: RoomNotesView(access: store.access(for: scope), title: "Grid Fixture", newNote: false, close: { }).transaction { $0.disablesAnimations = true })
                 window.contentView = host
                 window.orderBack(nil)
                 defer { window.contentView = nil
                     window.close()
                 }
-                _ = try await waitFor("agent-note-open-\(notes[0].id)", in: window)
-                @MainActor
-                func hover(_ point: NSPoint, selecting index: Int) async throws {
-                    let event = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
-                    let card = try await waitFor("agent-note-open-\(notes[index].id)", in: window)
-                    func selected() -> Bool {
-                        card.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "Active, Selected"
-                    }
-                    NSApp.sendEvent(event)
-                    try await Task.sleep(for: .milliseconds(20))
-                    for _ in 0..<50 where !selected() {
-                        NSApp.sendEvent(event)
-                        try await Task.sleep(for: .milliseconds(20))
-                    }
-                    #expect(selected(), "Hover should select card \(index) and keep its status button reachable")
-                }
-                for index in [6, 3, 0, 3, 2, 3, 4, 3] {
-                    let position = AgentNoteFanPosition(index: index, count: notes.count, width: 780)
-                    try await hover(.init(x: 390 + position.x, y: 180), selecting: index)
-                }
-                for index in [0, 6, 2, 4, 3] {
-                    let position = AgentNoteFanPosition(index: index, count: notes.count, width: 780)
-                    try await hover(.init(x: 390 + position.x, y: 180), selecting: index)
-                    let button = try await waitFor("agent-note-done-\(notes[index].id)", in: window)
-                    let selector = NSSelectorFromString("accessibilityFrame")
-                    let method = try #require(button.method(for: selector))
-                    let frame = unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(button, selector)
-                    #expect(!frame.isEmpty)
-                    let point = window.convertPoint(fromScreen: .init(x: frame.midX, y: frame.midY))
-                    #expect(host.bounds.contains(host.convert(point, from: nil)))
-                    try await hover(point, selecting: index)
+                for note in notes {
+                    let card = try await waitFor("agent-note-open-\(note.id)", in: window)
+                    let button = try await waitFor("agent-note-done-\(note.id)", in: window)
+                    let frameSelector = NSSelectorFromString("accessibilityFrame")
+                    let cardMethod = try #require(card.method(for: frameSelector))
+                    let cardFrame = unsafeBitCast(cardMethod, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(card, frameSelector)
+                    let buttonMethod = try #require(button.method(for: frameSelector))
+                    let buttonFrame = unsafeBitCast(buttonMethod, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(button, frameSelector)
+                    #expect(!cardFrame.isEmpty && !buttonFrame.isEmpty)
+                    #expect(buttonFrame.width >= 44 && buttonFrame.height >= 44)
                 }
                 try await press("agent-note-done-\(notes[3].id)", in: window)
                 for _ in 0..<50 where store.notes(for: scope).first(where: { $0.id == notes[3].id })?.status != .pendingAcceptance {

@@ -367,14 +367,14 @@ struct RoomNotesKeyboardTests {
         }
     }
 
-    private static func wait(_ predicate: () -> Bool) async throws {
+    private static func wait(sourceLocation: SourceLocation = #_sourceLocation, _ predicate: () -> Bool) async throws {
         for _ in 0..<150 {
             if predicate() {
                 return
             }
             try await Task.sleep(for: .milliseconds(20))
         }
-        try #require(predicate())
+        try #require(predicate(), sourceLocation: sourceLocation)
     }
 
     private static func editor(_ view: NSView?) -> AgentNoteNativeTextView? {

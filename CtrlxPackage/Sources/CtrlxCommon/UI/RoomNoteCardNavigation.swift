@@ -1,33 +1,46 @@
+import CoreGraphics
 import Foundation
 
+/// Keyboard selection navigation for the adaptive macOS note grid and iOS note list.
 enum RoomNoteCardNavigation {
-    enum Direction: Int, Equatable, Sendable {
-        case previous = -1
-        case next = 1
+    enum Direction: Equatable, Sendable {
+        case left
+        case right
+        case up
+        case down
     }
 
-    struct Selection: Equatable {
-        let index: Int
-        let page: Int
+    static func move(from selectedIndex: Int, direction: Direction, count: Int, columns: Int) -> Int? {
+        guard count > 0, columns > 0 else { return nil }
+        let clamped = min(max(0, selectedIndex), count - 1)
+        let delta = switch direction {
+        case .left: -1
+        case .right: 1
+        case .up: -columns
+        case .down: columns
+        }
+        let candidate = clamped + delta
+        guard candidate >= 0, candidate < count else {
+            if direction == .down {
+                let currentRow = clamped / columns
+                let lastRow = (count - 1) / columns
+                if currentRow < lastRow {
+                    return count - 1
+                }
+            }
+            return clamped
+        }
+        return candidate
     }
 
-    static func move(from selectedIndex: Int, by delta: Int, count: Int, pageSize: Int) -> Selection? {
-        guard count > 0, pageSize > 0 else { return nil }
-        let index = min(max(0, selectedIndex + delta), count - 1)
-        return .init(index: index, page: index / pageSize)
-    }
-
-    static func direction(translation: CGPoint) -> Direction? {
-        guard abs(translation.x) > abs(translation.y) * 1.5 else { return nil }
-        return translation.x < 0 ? .next : .previous
-    }
-
-    static func startDirection(translation: CGPoint, elapsed: TimeInterval) -> Direction? {
-        guard elapsed < 0.3 else { return nil }
-        return direction(translation: translation)
-    }
-
-    static func completes(translation: CGPoint, startedDirection: Direction) -> Bool {
-        abs(translation.x) >= 40 && direction(translation: translation) == startedDirection
+    static func columns(
+        for width: CGFloat,
+        minimumCardWidth: CGFloat = 220,
+        spacing: CGFloat = 12,
+        horizontalPadding: CGFloat = 20
+    ) -> Int {
+        let available = width - horizontalPadding * 2
+        guard available > minimumCardWidth else { return 1 }
+        return max(1, Int((available + spacing) / (minimumCardWidth + spacing)))
     }
 }

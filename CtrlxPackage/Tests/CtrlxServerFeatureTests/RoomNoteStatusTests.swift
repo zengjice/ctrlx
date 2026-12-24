@@ -84,32 +84,4 @@ struct RoomNoteStatusTests {
         #expect(RoomNoteStatus.pendingAcceptance.next == .done)
         #expect(RoomNoteStatus.done.next == .active)
     }
-
-    @Test("Fan hit selection reaches every stable card center, regardless of the previously raised card", arguments: [3, 5, 7])
-    func fanHitSelection(count: Int) {
-        for index in (0..<count).reversed() {
-            let position = AgentNoteFanPosition(index: index, count: count, width: 780)
-            #expect(AgentNoteFanPosition.index(atX: 390 + position.x, count: count, width: 780) == index)
-        }
-        #expect(AgentNoteFanPosition.index(atX: 0, count: 0, width: 780) == nil)
-    }
-
-    @Test("Status buttons keep priority over adjacent card centers, including rotated cards")
-    func statusButtonHitSelection() {
-        let size = CGSize(width: 780, height: 320)
-        let x = AgentNoteFanPosition.cardSize.width / 2 - AgentNoteFanPosition.statusButtonInset - AgentNoteFanPosition.statusButtonSize / 2
-        let y = -AgentNoteFanPosition.statusButtonInset - AgentNoteFanPosition.statusButtonSize / 2
-        for index in 0..<7 {
-            let position = AgentNoteFanPosition(index: index, count: 7, width: size.width)
-            let angle = position.angle * .pi / 180
-            let point = CGPoint(
-                x: size.width / 2 + position.x + x * cos(angle) - y * sin(angle),
-                y: size.height / 2 + position.y + AgentNoteFanPosition.cardSize.height / 2 + x * sin(angle) + y * cos(angle)
-            )
-            #expect(AgentNoteFanPosition.index(at: point, count: 7, size: size) == index)
-            if index == 3 {
-                #expect(AgentNoteFanPosition.index(atX: point.x, count: 7, width: size.width) == 4)
-            }
-        }
-    }
 }

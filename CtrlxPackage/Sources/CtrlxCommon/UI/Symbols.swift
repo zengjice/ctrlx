@@ -106,6 +106,7 @@ public enum Symbols: String {
     case minusCircleFill = "minus.circle.fill"
     case moonFill = "moon.fill"
     case noteText = "note.text"
+    case noteTextBadgePlus = "note.text.badge.plus"
     case number
     case paintpalette
     case paperclip

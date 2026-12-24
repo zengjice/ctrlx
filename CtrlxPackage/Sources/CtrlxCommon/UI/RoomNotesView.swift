@@ -12,13 +12,17 @@ import UniformTypeIdentifiers
 public struct RoomNotesView: View {
     public enum PresentationAction: Sendable { case newNote, showList, toggleList }
 
+    public static let confirmedMultilinePasteKey = "roomNotesConfirmedMultilinePaste"
+
     let access: RoomNotesAccess
     let title: String
+    let terminalSender: RoomNoteTerminalSender?
     let registerClose: (@escaping (Bool) async -> Bool) -> Void
     let registerPresentation: (@escaping @MainActor (PresentationAction) async -> Bool) -> Void
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Dependency(RoomNoteClipboardClient.self) private var clipboard
+    @Dependency(PreferencesService.self) private var preferences
     @Dependency(\.continuousClock) private var clock
     @Dependency(\.date.now) private var now
     @State private var notes: [RoomNoteSummary] = []
@@ -30,21 +34,49 @@ public struct RoomNotesView: View {
         let presented: Bool
     }
 
-    private struct CardPageID: Hashable {
-        let page: Int
-        let showingDone: Bool
-    }
-
-    @State private var loading = true
-    @State private var didLoad = false
     private struct ContentRequest: Identifiable {
+        enum Purpose {
+            case open
+            case copy
+            case sendToTerminal(RoomNoteTerminalTarget)
+        }
+
         let id = UUID()
         let note: RoomNoteSummary
-        var copy = false
+        let purpose: Purpose
     }
 
+    private struct ListFocusID: Equatable {
+        let showingDone: Bool
+        let presented: Bool
+        let hasNotes: Bool
+        let requestingContent: Bool
+    }
+
+    private struct PendingTerminalSend: Identifiable {
+        let id = UUID()
+        let content: RoomNoteContent
+        let target: RoomNoteTerminalTarget
+    }
+
+    private enum ActiveAlert: Identifiable {
+        case delete(RoomNoteSummary)
+        case multilinePaste(PendingTerminalSend)
+
+        var id: String {
+            switch self {
+            case let .delete(note): "delete-\(note.id.uuidString)"
+            case let .multilinePaste(pending): "multiline-\(pending.id.uuidString)"
+            }
+        }
+    }
+
+    @State private var loading: Bool
+    @State private var didLoad: Bool
+    @State private var didApplyInitialEmptyAutoNew: Bool
     @State private var contentRequest: ContentRequest?
-    @State private var deleting: RoomNoteSummary?
+    @State private var terminalSendRequest: PendingTerminalSend?
+    @State private var activeAlert: ActiveAlert?
     @State private var loadError: String?
     @State private var busy = false
     @State private var originalContent: RoomNoteContent?
@@ -57,11 +89,9 @@ public struct RoomNotesView: View {
     @State private var draft = RoomNoteContent()
     @State private var editorID = UUID()
     @State private var selectedIndex = 0
-    @State private var page = 0
-    @State private var expanded = false
+    @State private var gridColumns = 2
     @State private var closing = false
     @State private var presented = true
-    @State private var cardsPerPage = 1
     @State private var error: String?
     @State private var copyError: String?
     @State private var copyFeedbackID: UUID?
@@ -75,27 +105,48 @@ public struct RoomNotesView: View {
         access: RoomNotesAccess,
         title: String,
         newNote: Bool,
+        terminalSender: RoomNoteTerminalSender? = nil,
         registerClose: @escaping (@escaping (Bool) async -> Bool) -> Void = { _ in },
         registerPresentation: @escaping (@escaping @MainActor (PresentationAction) async -> Bool) -> Void = { _ in },
         close: @escaping () -> Void
     ) {
         self.access = access
         self.title = title
+        self.terminalSender = terminalSender
         self.registerClose = registerClose
         self.registerPresentation = registerPresentation
         self.close = close
-        _editing = State(initialValue: newNote)
         if let cached = access.cachedCatalog(), let currentRevision = access.revision(), cached.revision == currentRevision {
+            let hasActive = cached.notes.contains { !$0.isCompleted }
             _notes = State(initialValue: cached.notes)
             _snapshotRevision = State(initialValue: cached.revision)
             _refreshBaseRevision = State(initialValue: cached.revision)
             _didLoad = State(initialValue: true)
             _loading = State(initialValue: false)
+            _editing = State(initialValue: newNote || !hasActive)
+            _didApplyInitialEmptyAutoNew = State(initialValue: true)
+        } else {
+            _didLoad = State(initialValue: false)
+            _loading = State(initialValue: !newNote)
+            _editing = State(initialValue: newNote)
+            _didApplyInitialEmptyAutoNew = State(initialValue: newNote)
         }
     }
 
     private var hasContent: Bool {
         !draft.isEmpty
+    }
+
+    private var activeCount: Int {
+        notes.count { !$0.isCompleted }
+    }
+
+    private var doneCount: Int {
+        notes.count(where: \.isCompleted)
+    }
+
+    private var visibleNotes: [RoomNoteSummary] {
+        notes.filter { $0.isCompleted == showingDone }
     }
 
     private var noteColor: Color {
@@ -106,14 +157,6 @@ public struct RoomNotesView: View {
             return .gray
         }
         return AgentNotePalette.color(at: noteID.flatMap { id in notes.firstIndex { $0.id == id } } ?? 0)
-    }
-
-    private var visibleNotes: [RoomNoteSummary] {
-        notes.filter { $0.isCompleted == showingDone }
-    }
-
-    private var doneCount: Int {
-        notes.count(where: \.isCompleted)
     }
 
     private func nextStatus(for note: RoomNoteSummary?) -> RoomNoteStatus {
@@ -133,58 +176,23 @@ public struct RoomNotesView: View {
         showingImageFiles || showingPhotoLibrary
     }
 
+    private var sendingToTerminal: Bool {
+        terminalSendRequest != nil
+    }
+
+    private var canSendCurrentDraftToTerminal: Bool {
+        guard let terminalSender, hasContent, !busy, !sendingToTerminal, !importingImages, !choosingImages, terminalSender.isAvailable else { return false }
+        return draft.images.isEmpty || terminalSender.canSendImages()
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                if showingDone, !editing {
-                    Button { changeFilter(showingDone: false) } label: { Symbols.chevronLeft.image }
-                        .help("Show active notes").accessibilityLabel("Show Active Notes")
-                }
-                HStack(spacing: 10) {
-                    Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Room Notes")).font(.headline)
-                        Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-                #if os(macOS)
-                    .gesture(WindowDragGesture())
-                    .help("Drag to move Notes")
-                #endif
-                if editing {
-                    Button { Task { await showList() } } label: { Symbols.rectangleStack.image }
-                        .help("Show Notes").accessibilityLabel("Show Notes")
-                        .noteKeyboardShortcut(.showAgentNotes)
-                        .disabled(importingImages || choosingImages)
-                }
-                Button { Task { await beginNew() } } label: { Symbols.plus.image }
-                    .help("New Note").accessibilityLabel("New Note")
-                    .noteKeyboardShortcut(.newAgentNote)
-                    .disabled(!didLoad || importingImages || choosingImages)
-                Button { Task { _ = await finish(animated: true) } } label: { Symbols.xmark.image }
-                    .help("Save and close (Esc)").accessibilityLabel("Close Notes")
-                    .noteKeyboardShortcut(.closeTab)
-                    .disabled(importingImages || choosingImages)
+            headerBar
+            if !editing, didLoad {
+                filterBar
             }
-            .buttonStyle(.borderless)
-            .padding(20)
             if let issue = error ?? copyError ?? loadError {
-                VStack(spacing: 8) {
-                    Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled)
-                    Button("Refresh Notes") { Task { await reload(force: true) } }
-                    if editing, hasContent, error != nil {
-                        Button("Save as New Note") {
-                            noteID = nil
-                            originalContent = nil
-                            originalReminderDate = nil
-                            pendingID = UUID()
-                            Task { _ = await finish(animated: true) }
-                        }
-                    }
-                }
-                .padding(.horizontal, 20).padding(.bottom, 10)
+                errorBanner(issue)
             }
             if editing {
                 editor
@@ -193,31 +201,68 @@ public struct RoomNotesView: View {
             } else if !didLoad {
                 ContentUnavailableView("Notes unavailable", symbol: .exclamationmarkTriangle, description: "Connect to an updated Host to load this Room's notes.")
             } else {
-                cards.disabled(contentRequest != nil)
+                cardsList.disabled(contentRequest != nil)
             }
         }
         .background {
-            RoundedRectangle(cornerRadius: 22).fill(.regularMaterial)
-                .overlay {
-                    if editing, !loading {
-                        RoundedRectangle(cornerRadius: 22).fill(noteColor.opacity(0.08))
+            #if os(macOS)
+                RoundedRectangle(cornerRadius: 18).fill(.regularMaterial)
+                    .overlay {
+                        if editing {
+                            RoundedRectangle(cornerRadius: 18).fill(noteColor.opacity(0.08))
+                        }
+                    }
+            #else
+                Color(.systemBackground)
+                    .overlay {
+                        if editing {
+                            noteColor.opacity(0.06)
+                        }
+                    }
+                    .ignoresSafeArea()
+            #endif
+        }
+        #if os(macOS)
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.primary.opacity(0.1)))
+        #endif
+        .overlay {
+            if let request = contentRequest {
+                VStack(spacing: 12) {
+                    ProgressView(contentProgressTitle(for: request.purpose))
+                    Button { contentRequest = nil } label: {
+                        Text("Cancel")
+                            .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                            .contentShape(Rectangle())
                     }
                 }
-        }
-        .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(.primary.opacity(0.1)))
-        .overlay {
-            if contentRequest != nil {
-                VStack(spacing: 12) {
-                    ProgressView("Opening note…")
-                    Button("Cancel") { contentRequest = nil }
-                }
                 .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            } else if sendingToTerminal {
+                ProgressView("Sending to terminal…")
+                    .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
             }
         }
-        .alert(item: $deleting) { note in
-            Alert(title: Text("Delete Note?"), message: Text("This permanently deletes the note and its images from this Room on all devices."), primaryButton: .destructive(Text("Delete")) {
-                Task { await deleteNote(note) }
-            }, secondaryButton: .cancel())
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case let .delete(note):
+                Alert(
+                    title: Text("Delete Note?"),
+                    message: Text("This permanently deletes the note and its images from this Room on all devices."),
+                    primaryButton: .destructive(Text("Delete")) {
+                        Task { await deleteNote(note) }
+                    },
+                    secondaryButton: .cancel()
+                )
+            case let .multilinePaste(pending):
+                Alert(
+                    title: Text("Paste Multi-Line Note?"),
+                    message: Text("This note contains line breaks. Pasting it into a terminal may run commands immediately. CtrlX pastes the note as-is without adding Enter."),
+                    primaryButton: .default(Text("Paste to Terminal")) {
+                        preferences.setBool(true, Self.confirmedMultilinePasteKey)
+                        terminalSendRequest = pending
+                    },
+                    secondaryButton: .cancel()
+                )
+            }
         }
         .sheet(isPresented: $showingPhotoLibrary) {
             PhotoLibraryPicker(limit: AgentWorkflowWire.maximumAttachments) { photos in
@@ -235,9 +280,9 @@ public struct RoomNotesView: View {
         }
         .opacity(closing ? 0 : 1)
         .scaleEffect(closing && !reduceMotion ? 0.96 : 1, anchor: .bottom)
-        .disabled(busy || closing)
+        .disabled(busy || closing || sendingToTerminal)
         #if os(macOS)
-            .interactiveDismissDisabled(editing && hasContent || busy || importingImages || choosingImages)
+            .interactiveDismissDisabled(editing && hasContent || busy || sendingToTerminal || importingImages || choosingImages)
             .onExitCommand { Task { _ = await finish(animated: true) } }
             .background {
                 if editing {
@@ -245,9 +290,16 @@ public struct RoomNotesView: View {
                         .keyboardShortcut("s", modifiers: .command)
                         .hidden().accessibilityHidden(true)
                 } else {
+                    Button("Open Note") {
+                        guard !visibleNotes.isEmpty, activeAlert == nil, contentRequest == nil else { return }
+                        open(visibleNotes[min(selectedIndex, visibleNotes.count - 1)])
+                    }
+                    .keyboardShortcut(.return, modifiers: [])
+                    .disabled(visibleNotes.isEmpty || activeAlert != nil)
+                    .hidden().accessibilityHidden(true)
                     Button("Copy Note", action: copySelectedNote)
                         .keyboardShortcut("c", modifiers: .command)
-                        .disabled(visibleNotes.isEmpty || contentRequest != nil)
+                        .disabled(visibleNotes.isEmpty || contentRequest != nil || activeAlert != nil)
                         .hidden().accessibilityHidden(true)
                     Button("Hide Notes") { Task { _ = await finish(animated: true) } }
                         .noteKeyboardShortcut(.showAgentNotes)
@@ -256,7 +308,7 @@ public struct RoomNotesView: View {
             }
         #else
             .background {
-                RoomNotesSheetDismissal(saveBeforeDismiss: editing && hasContent || busy || importingImages || choosingImages) {
+                RoomNotesSheetDismissal(saveBeforeDismiss: editing && hasContent || busy || sendingToTerminal || importingImages || choosingImages) {
                     Task { _ = await finish(animated: false) }
                 }
                 .frame(width: 0, height: 0)
@@ -269,18 +321,34 @@ public struct RoomNotesView: View {
                         _ = await finish(animated: true)
                         return false
                     }
+                    let reopening = !presented || closing
                     closing = false
                     presented = true
                     switch action {
-                    case .newNote: await beginNew()
+                    case .newNote:
+                        await beginNew()
                     case .showList,
-                         .toggleList: await showList()
+                         .toggleList:
+                        if reopening {
+                            let revisionMatches = snapshotRevision != nil && (access.revision() == snapshotRevision || access.revision() == refreshBaseRevision)
+                            if didLoad, revisionMatches {
+                                if notes.isEmpty || (!showingDone && activeCount == 0) {
+                                    await beginNew()
+                                    return true
+                                }
+                            } else {
+                                didApplyInitialEmptyAutoNew = false
+                                await showList(suppressEmptyAutoNew: false)
+                                return true
+                            }
+                        }
+                        await showList()
                     }
                     return true
                 }
             }
-            .task(id: RefreshID(revision: access.revision(), busy: busy, presented: presented)) {
-                guard !busy, presented else { return }
+            .task(id: RefreshID(revision: access.revision(), busy: busy || sendingToTerminal, presented: presented)) {
+                guard !busy, !sendingToTerminal, presented else { return }
                 await reload()
             }
             .task(id: contentRequest?.id) {
@@ -289,17 +357,32 @@ public struct RoomNotesView: View {
                     let note = try await access.content(request.note)
                     try Task.checkCancellation()
                     guard contentRequest?.id == request.id, !closing else { return }
-                    if request.copy {
-                        copy(note.content)
-                    } else {
-                        openContent(note)
-                    }
                     contentRequest = nil
+                    switch request.purpose {
+                    case .open:
+                        openContent(note)
+                    case .copy:
+                        copy(note.content)
+                        if !editing, presented {
+                            listFocused = true
+                        }
+                    case let .sendToTerminal(target):
+                        prepareAndSendToTerminal(content: note.content, target: target)
+                    }
                 } catch {
                     guard !Task.isCancelled, contentRequest?.id == request.id else { return }
                     self.error = error.localizedDescription
                     contentRequest = nil
                 }
+            }
+            .task(id: terminalSendRequest?.id) {
+                guard let request = terminalSendRequest else { return }
+                defer {
+                    if terminalSendRequest?.id == request.id {
+                        terminalSendRequest = nil
+                    }
+                }
+                await executeLockedTerminalSend(content: request.content, target: request.target)
             }
             .task(id: imageImport?.id) {
                 guard let request = imageImport else { return }
@@ -347,97 +430,327 @@ public struct RoomNotesView: View {
             }
             .onChange(of: visibleNotes.count) { _, count in
                 selectedIndex = min(selectedIndex, max(0, count - 1))
-                page = selectedIndex / cardsPerPage
             }
     }
 
-    private var editor: some View {
-        VStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                RoundedRectangle(cornerRadius: 2).fill(noteColor.opacity(0.65))
-                    .frame(width: 32, height: 4).padding(.horizontal, 14).padding(.top, 14)
-                AgentNoteTextEditor(content: $draft, selectAll: noteID != nil, supportsImages: access.supportsImages(), onError: { error = $0 }, onEscape: { Task { _ = await finish(animated: true) } })
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .id(editorID)
-                    .disabled(importingImages)
-                    .overlay(alignment: .topLeading) {
-                        if draft.blocks.isEmpty {
-                            Text("Paste text or an image…").foregroundStyle(.tertiary).padding(14).allowsHitTesting(false)
-                        }
+    // MARK: - Header & Filter
+
+    private var headerBar: some View {
+        HStack(spacing: 8) {
+            if editing {
+                Button { Task { await showList() } } label: {
+                    HStack(spacing: 4) {
+                        Symbols.chevronLeft.image
+                        Text(activeCount == 0 && doneCount > 0 && noteID == nil && !hasContent ? "Done · \(doneCount)" : "Notes")
+                            .font(.subheadline.weight(.medium))
                     }
-                    .accessibilityIdentifier("agent-note-editor")
+                    .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                    .contentShape(Rectangle())
+                }
+                .help("Show Notes").accessibilityLabel("Show Notes")
+                .accessibilityIdentifier("agent-note-back")
+                .noteKeyboardShortcut(.showAgentNotes)
+                .disabled(importingImages || choosingImages)
+            }
+            HStack(spacing: 8) {
+                Symbols.noteText.image.foregroundStyle(editing ? noteColor : .secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(editing ? (noteID == nil ? "New Note" : "Note") : (showingDone ? "Done Notes" : "Room Notes"))
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+            #if os(macOS)
+                .gesture(WindowDragGesture())
+                .help("Drag to move Notes")
+            #endif
+            if editing, noteID == nil, hasContent {
+                Button("Discard", role: .destructive) {
+                    discardUnsavedDraft()
+                }
+                .font(.subheadline)
+                .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                .contentShape(Rectangle())
+                .help("Discard unsaved note")
+                .accessibilityIdentifier("agent-note-editor-discard")
+                .disabled(importingImages || choosingImages)
+            }
+            Button { Task { await beginNew() } } label: {
+                Symbols.plus.image
+                    .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                    .contentShape(Rectangle())
+            }
+            .help("New Note").accessibilityLabel("New Note")
+            .accessibilityIdentifier("agent-note-header-new")
+            .noteKeyboardShortcut(.newAgentNote)
+            .disabled(importingImages || choosingImages)
+            Button { Task { _ = await finish(animated: true) } } label: {
+                Symbols.xmark.image
+                    .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                    .contentShape(Rectangle())
+            }
+            .help("Save and close (Esc)").accessibilityLabel("Close Notes")
+            .accessibilityIdentifier("agent-note-close")
+            .noteKeyboardShortcut(.closeTab)
+            .disabled(importingImages || choosingImages)
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var headerButtonSize: CGFloat {
+        #if os(iOS)
+            44
+        #else
+            28
+        #endif
+    }
+
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            filterPill(
+                title: "Active",
+                count: activeCount,
+                symbol: .noteText,
+                selected: !showingDone,
+                accessibilityLabel: "Active Notes",
+                accessibilityValue: "\(activeCount) active notes",
+                identifier: "agent-notes-active-list"
+            ) {
+                changeFilter(showingDone: false)
+            }
+            filterPill(
+                title: "Done",
+                count: doneCount,
+                symbol: showingDone ? .checkmarkCircleFill : .checkmarkCircle,
+                selected: showingDone,
+                accessibilityLabel: "Done Notes",
+                accessibilityValue: "\(doneCount) done notes",
+                identifier: "agent-notes-done-list"
+            ) {
+                changeFilter(showingDone: !showingDone)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
+
+    private func filterPill(
+        title: String,
+        count: Int,
+        symbol: Symbols,
+        selected: Bool,
+        accessibilityLabel: String,
+        accessibilityValue: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                symbol.image.font(.caption.weight(.semibold))
+                Text("\(title) · \(count)")
+                    .font(.caption.weight(selected ? .semibold : .medium).monospacedDigit())
+            }
+            .padding(.horizontal, 12)
+            .frame(minWidth: headerButtonSize, minHeight: headerButtonSize == 44 ? 44 : 30)
+            .foregroundStyle(selected ? .primary : .secondary)
+            .background(selected ? Color.primary.opacity(0.1) : Color.primary.opacity(0.04), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(accessibilityValue)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func errorBanner(_ issue: String) -> some View {
+        VStack(spacing: 8) {
+            Text(issue).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            HStack(spacing: 12) {
+                Button { Task { await reload(force: true) } } label: {
+                    Text("Refresh Notes")
+                        .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                        .contentShape(Rectangle())
+                }
+                if editing, hasContent, error != nil {
+                    Button {
+                        noteID = nil
+                        originalContent = nil
+                        originalReminderDate = nil
+                        pendingID = UUID()
+                        Task { _ = await finish(animated: true) }
+                    } label: {
+                        Text("Save as New Note")
+                            .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                            .contentShape(Rectangle())
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16).padding(.bottom, 10)
+    }
+
+    private func contentProgressTitle(for purpose: ContentRequest.Purpose) -> String {
+        switch purpose {
+        case .open: "Opening note…"
+        case .copy: "Copying note…"
+        case .sendToTerminal: "Sending to terminal…"
+        }
+    }
+
+    // MARK: - Editor
+
+    private var editor: some View {
+        let note = notes.first(where: { $0.id == noteID })
+        return VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: 2).fill(noteColor.opacity(0.65))
+                    .frame(width: 32, height: 4).padding(.horizontal, 14).padding(.top, 12)
+                AgentNoteTextEditor(
+                    content: $draft,
+                    selectAll: false,
+                    supportsImages: access.supportsImages(),
+                    onError: { error = $0 },
+                    onEscape: { Task { _ = await finish(animated: true) } },
+                    onCopyNote: { copyFeedbackID = UUID() }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .id(editorID)
+                .disabled(importingImages)
+                .overlay(alignment: .topLeading) {
+                    if draft.blocks.isEmpty {
+                        Text("Paste text or an image…").foregroundStyle(.tertiary).padding(14).allowsHitTesting(false)
+                    }
+                }
+                .accessibilityIdentifier("agent-note-editor")
             }
             .background(AgentNotePaper(color: noteColor))
             .clipShape(RoundedRectangle(cornerRadius: 13))
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
-            RoomNoteReminderControl(date: $draftReminderDate, supported: access.supportsDates(), now: { now })
-                .disabled(!didLoad || loading || importingImages || choosingImages)
+
+            #if os(iOS)
+                HStack(spacing: 8) {
+                    RoomNoteReminderControl(date: $draftReminderDate, supported: access.supportsDates(), now: { now })
+                        .disabled(importingImages || choosingImages)
+                    statusButton(note)
+                }
+            #else
+                RoomNoteReminderControl(date: $draftReminderDate, supported: access.supportsDates(), now: { now })
+                    .disabled(importingImages || choosingImages)
+            #endif
+
             if importingImages {
                 HStack {
                     ProgressView("Adding images…")
                     Spacer()
-                    Button("Cancel") { imageImport = nil }
-                        .accessibilityIdentifier("agent-note-image-cancel")
-                }
-            }
-            HStack(spacing: 6) {
-                let note = notes.first(where: { $0.id == noteID })
-                Menu {
-                    Button("Photo Library…") { chooseImages(photos: true) }
-                    Button("Choose image files…") { chooseImages(photos: false) }
-                } label: {
-                    Label("Add images", symbol: .photoBadgePlus).labelStyle(.iconOnly)
-                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .help(access.supportsImages() ? "Add Images" : "Update the Host Mac to use images in Room notes.")
-                .accessibilityLabel("Add Images")
-                .accessibilityIdentifier("agent-note-add-images")
-                .disabled(!access.supportsImages() || !didLoad || loading || importingImages || choosingImages)
-                statusButton(note)
-                Button { copyFeedbackID = copy(draft) ? UUID() : nil } label: {
-                    Label("Copy", symbol: copyFeedbackID == nil ? .docOnDoc : .checkmark).labelStyle(.iconOnly)
-                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless).disabled(!hasContent)
-                .help(copyFeedbackID == nil ? "Copy Note" : "Copied").accessibilityLabel("Copy Note")
-                .accessibilityValue(copyFeedbackID == nil ? "" : "Copied")
-                .accessibilityIdentifier("agent-note-editor-copy")
-                .overlay(alignment: .top) {
-                    if copyFeedbackID != nil {
-                        Label("Copied", symbol: .checkmark)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(.regularMaterial, in: Capsule())
-                            .fixedSize().offset(y: -36)
-                            .allowsHitTesting(false)
-                            .accessibilityIdentifier("agent-note-copy-feedback")
-                            .transition(.opacity)
+                    Button { imageImport = nil } label: {
+                        Text("Cancel")
+                            .frame(minWidth: headerButtonSize, minHeight: headerButtonSize)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityIdentifier("agent-note-image-cancel")
                 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: copyFeedbackID)
-                Button(role: .destructive) { deleting = note } label: {
-                    Symbols.trash.image.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
+
+            editorActionBar(note: note)
+        }
+        .padding(.horizontal, 16).padding(.bottom, 16)
+    }
+
+    private func editorActionBar(note: RoomNoteSummary?) -> some View {
+        HStack(spacing: 4) {
+            Menu {
+                Button("Photo Library…") { chooseImages(photos: true) }
+                Button("Choose image files…") { chooseImages(photos: false) }
+            } label: {
+                Label("Add images", symbol: .photoBadgePlus).labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .help(access.supportsImages() ? "Add Images" : "Update the Host Mac to use images in Room notes.")
+            .accessibilityLabel("Add Images")
+            .accessibilityIdentifier("agent-note-add-images")
+            .disabled(!access.supportsImages() || importingImages || choosingImages)
+
+            #if os(macOS)
+                statusButton(note)
+            #endif
+
+            Button { copyFeedbackID = copy(draft) ? UUID() : nil } label: {
+                Label("Copy", symbol: copyFeedbackID == nil ? .docOnDoc : .checkmark).labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless).disabled(!hasContent)
+            .help(copyFeedbackID == nil ? "Copy Note" : "Copied").accessibilityLabel("Copy Note")
+            .accessibilityValue(copyFeedbackID == nil ? "" : "Copied")
+            .accessibilityIdentifier("agent-note-editor-copy")
+            .overlay(alignment: .top) {
+                if copyFeedbackID != nil {
+                    Label("Copied", symbol: .checkmark)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                        .fixedSize().offset(y: -36)
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("agent-note-copy-feedback")
+                        .transition(.opacity)
                 }
-                .buttonStyle(.borderless)
-                .help("Delete Note").accessibilityLabel("Delete Note")
-                .accessibilityIdentifier("agent-note-editor-delete")
-                .disabled(note == nil || importingImages)
-                Spacer()
-                #if os(macOS)
-                    Text("Esc saves and closes").font(.caption).foregroundStyle(.secondary)
-                #endif
-                Button { Task { _ = await finish(animated: true) } } label: {
-                    Label("Save & Close", symbol: .trayAndArrowDown).labelStyle(.iconOnly)
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: copyFeedbackID)
+
+            if let terminalSender {
+                let targetAvailable = terminalSender.isAvailable
+                Button { Task { await sendCurrentDraftToTerminal() } } label: {
+                    Label("Send to Terminal", symbol: .paperplaneFill).labelStyle(.iconOnly)
                         .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
-                .keyboardShortcut(.return, modifiers: .command).buttonStyle(.borderless)
-                .help("Save & Close").accessibilityLabel("Save & Close")
-                .accessibilityIdentifier("agent-note-editor-save")
-                .disabled(!hasContent || loading || importingImages || choosingImages)
+                .buttonStyle(.borderless)
+                .disabled(!canSendCurrentDraftToTerminal)
+                .help(
+                    !targetAvailable
+                        ? "Open or select an active terminal in this Room to paste notes."
+                        : !draft.images.isEmpty && !terminalSender.canSendImages()
+                        ? "Update the Host Mac to paste image notes into this terminal."
+                        : "Paste note into the active terminal (without Enter)"
+                )
+                .accessibilityLabel("Send to Terminal")
+                .accessibilityIdentifier("agent-note-editor-send")
             }
+
+            Button(role: .destructive) {
+                if let note {
+                    activeAlert = .delete(note)
+                }
+            } label: {
+                Symbols.trash.image.frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .help("Delete Note").accessibilityLabel("Delete Note")
+            .accessibilityIdentifier("agent-note-editor-delete")
+            .disabled(note == nil || importingImages)
+
+            Spacer(minLength: 4)
+
+            Button { Task { _ = await finish(animated: true) } } label: {
+                Text("Save & Close")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 44, minHeight: 36)
+            }
+            .keyboardShortcut(.return, modifiers: .command)
+            .buttonStyle(.borderedProminent)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .help("Save & Close").accessibilityLabel("Save & Close")
+            .accessibilityIdentifier("agent-note-editor-save")
+            .disabled(!hasContent || importingImages || choosingImages)
         }
-        .padding(.horizontal, 20).padding(.bottom, 20)
     }
 
     private func statusButton(_ note: RoomNoteSummary?) -> some View {
@@ -445,15 +758,227 @@ public struct RoomNotesView: View {
         let status = note?.status ?? .active
         let title = unavailable ? "Unavailable" : status.title
         let hint = unavailable ? "This note is no longer available. You can still copy your draft." : nextStatus(for: note).actionTitle
-        return Button { Task { await advanceStatus(note) } } label: { Label(title, symbol: unavailable ? .exclamationmarkTriangle : status.symbol) }
-            .buttonStyle(.bordered).tint(.secondary)
-            .disabled(unavailable || !canChangeStatus || !hasContent || loading || importingImages || choosingImages)
-            .help(hint)
-            .accessibilityLabel("Note Status")
-            .accessibilityValue(title)
-            .accessibilityHint(hint)
-            .accessibilityIdentifier("agent-note-editor-done")
+        return Button { Task { await advanceStatus(note) } } label: {
+            Label(title, symbol: unavailable ? .exclamationmarkTriangle : status.symbol)
+                .lineLimit(1)
+        }
+        .buttonStyle(.bordered).tint(.secondary)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+        .disabled(unavailable || !canChangeStatus || !hasContent || importingImages || choosingImages)
+        .help(hint)
+        .accessibilityLabel("Note Status")
+        .accessibilityValue(title)
+        .accessibilityHint(hint)
+        .accessibilityIdentifier("agent-note-editor-done")
     }
+
+    // MARK: - Cards List / Adaptive Grid
+
+    private var cardsList: some View {
+        GeometryReader { geometry in
+            let columns = RoomNoteCardNavigation.columns(for: geometry.size.width)
+            VStack(spacing: 0) {
+                if visibleNotes.isEmpty {
+                    emptyListView
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            #if os(macOS)
+                                LazyVGrid(
+                                    columns: Array(repeating: GridItem(.flexible(minimum: 180), spacing: 12, alignment: .top), count: columns),
+                                    spacing: 12
+                                ) {
+                                    ForEach(Array(visibleNotes.enumerated()), id: \.element.id) { index, note in
+                                        noteCardItem(note: note, index: index, compactList: false)
+                                            .id(note.id)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 6)
+                            #else
+                                LazyVStack(spacing: 10) {
+                                    ForEach(Array(visibleNotes.enumerated()), id: \.element.id) { index, note in
+                                        noteCardItem(note: note, index: index, compactList: true)
+                                            .id(note.id)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 6)
+                            #endif
+                        }
+                        .onChange(of: selectedIndex) { _, index in
+                            guard visibleNotes.indices.contains(index) else { return }
+                            let targetID = visibleNotes[index].id
+                            if reduceMotion {
+                                proxy.scrollTo(targetID)
+                            } else {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    proxy.scrollTo(targetID)
+                                }
+                            }
+                        }
+                    }
+                }
+                listFooterBar
+            }
+            .focusable().focused($listFocused).focusEffectDisabled()
+            .onKeyPress(.leftArrow) {
+                moveSelection(.left, columns: columns)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                moveSelection(.right, columns: columns)
+                return .handled
+            }
+            .onKeyPress(.upArrow) {
+                moveSelection(.up, columns: columns)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                moveSelection(.down, columns: columns)
+                return .handled
+            }
+            .onKeyPress(.return) {
+                guard !visibleNotes.isEmpty, activeAlert == nil, contentRequest == nil else { return .ignored }
+                open(visibleNotes[min(selectedIndex, visibleNotes.count - 1)])
+                return .handled
+            }
+            .onChange(of: columns, initial: true) { _, value in
+                gridColumns = value
+            }
+            .onAppear {
+                if !editing, presented, contentRequest == nil {
+                    listFocused = true
+                }
+            }
+            .task(id: ListFocusID(showingDone: showingDone, presented: presented, hasNotes: !visibleNotes.isEmpty, requestingContent: contentRequest != nil)) {
+                await Task.yield()
+                guard !Task.isCancelled, !editing, presented, contentRequest == nil else { return }
+                listFocused = true
+            }
+        }
+    }
+
+    private var emptyListView: some View {
+        VStack(spacing: 14) {
+            (showingDone ? Symbols.checkmarkCircle : Symbols.noteText).image
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(.secondary)
+            Text(showingDone ? "No done notes yet" : "No active notes for this Room")
+                .font(.headline)
+            Text(showingDone ? "Completed notes stay here until you restore them." : "Paste text or an image to keep with this Room.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                if !showingDone {
+                    Button { Task { await beginNew() } } label: {
+                        Label("New Note", symbol: .noteTextBadgePlus)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    if doneCount > 0 {
+                        Button("View \(doneCount) Done") {
+                            changeFilter(showingDone: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var listFooterBar: some View {
+        HStack(spacing: 10) {
+            Text(showingDone ? "\(visibleNotes.count) done notes" : "\(visibleNotes.count) notes")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Spacer()
+            Button { Task { await beginNew() } } label: {
+                Label("New Note", symbol: .noteTextBadgePlus)
+                    .font(.subheadline.weight(.medium))
+            }
+            .buttonStyle(.borderedProminent)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .accessibilityIdentifier("agent-notes-footer-new")
+            .disabled(importingImages || choosingImages)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func noteCardItem(note: RoomNoteSummary, index: Int, compactList: Bool) -> some View {
+        let isSelected = selectedIndex == index
+        return Button { open(note) } label: {
+            AgentNoteCard(
+                note: note,
+                colorIndex: notes.firstIndex(where: { $0.id == note.id }) ?? index,
+                selected: isSelected,
+                compactList: compactList,
+                thumbnail: access.thumbnail
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Note \(index + 1): \(String(note.preview.prefix(100)))")
+        .accessibilityHint("Open note")
+        .accessibilityValue(noteAccessibilityValue(note, selected: isSelected))
+        .accessibilityIdentifier("agent-note-open-\(note.id)")
+        .accessibilityActions {
+            if let terminalSender {
+                Button("Send to Terminal") {
+                    sendCardToTerminal(note)
+                }
+                .disabled(!terminalSender.isAvailable || (note.imageID != nil && !terminalSender.canSendImages()))
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            Button { Task { await advanceStatus(note) } } label: {
+                note.status.symbol.image
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .background(.background.opacity(0.85), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canChangeStatus)
+            .help(canChangeStatus ? nextStatus(for: note).actionTitle : "Update the Host Mac to change Room note status.")
+            .accessibilityLabel("Note Status")
+            .accessibilityValue(note.status.title)
+            .accessibilityHint(nextStatus(for: note).actionTitle)
+            .accessibilityIdentifier("agent-note-done-\(note.id)")
+            .padding(4)
+        }
+        #if os(macOS)
+        .onHover { hovering in
+            if hovering, selectedIndex != index {
+                selectedIndex = index
+            }
+        }
+        #endif
+        .contextMenu {
+            Button("Open") { open(note) }
+            Button("Copy") { contentRequest = .init(note: note, purpose: .copy) }
+            if let terminalSender {
+                Button { sendCardToTerminal(note) } label: {
+                    Label("Send to Terminal", symbol: .paperplaneFill)
+                }
+                .disabled(!terminalSender.isAvailable || (note.imageID != nil && !terminalSender.canSendImages()))
+            }
+            Divider()
+            Button(nextStatus(for: note).actionTitle) { Task { await advanceStatus(note) } }
+                .disabled(!canChangeStatus)
+            Button("Delete", role: .destructive) { activeAlert = .delete(note) }
+        }
+    }
+
+    // MARK: - Actions & Data Flow
 
     private func chooseImages(photos: Bool) {
         guard access.supportsImages(), !importingImages, !choosingImages else { return }
@@ -475,157 +1000,6 @@ public struct RoomNotesView: View {
         imageImport = .init(editorID: editorID, sources: sources)
     }
 
-    private var cards: some View {
-        GeometryReader { geometry in
-            let pageSize = max(1, min(7, Int((geometry.size.width - 80) / 100)))
-            let pageCount = max(1, (visibleNotes.count + pageSize - 1) / pageSize)
-            let currentPage = min(page, pageCount - 1)
-            let start = currentPage * pageSize
-            let visible = Array(visibleNotes.dropFirst(start).prefix(pageSize))
-            VStack(spacing: 0) {
-                GeometryReader { fan in
-                    ZStack {
-                        if visibleNotes.isEmpty {
-                            VStack(spacing: 14) {
-                                (showingDone ? Symbols.checkmarkCircle : Symbols.noteText).image.font(.system(size: 38, weight: .light)).foregroundStyle(.secondary)
-                                Text(showingDone ? "No done notes yet" : "No active notes for this Room").font(.headline)
-                                Text(showingDone ? "Completed notes stay here until you restore them." : "Paste text or an image to keep with this Room.").foregroundStyle(.secondary)
-                                if !showingDone {
-                                    Button("New Note") { Task { await beginNew() } }.buttonStyle(.borderedProminent)
-                                }
-                            }
-                            .padding(20)
-                        }
-                        ForEach(Array(visible.enumerated()), id: \.element.id) { index, note in
-                            let position = AgentNoteFanPosition(index: index, count: visible.count, width: geometry.size.width)
-                            let positioned = (expanded && !closing) || reduceMotion
-                            Button { open(note) } label: {
-                                AgentNoteCard(note: note, colorIndex: notes.firstIndex(where: { $0.id == note.id }) ?? 0, selected: selectedIndex == start + index, thumbnail: access.thumbnail)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Note \(start + index + 1): \(String(note.preview.prefix(100)))")
-                            .accessibilityHint("Open and select all text")
-                            .accessibilityValue(noteAccessibilityValue(note, selected: selectedIndex == start + index))
-                            .accessibilityIdentifier("agent-note-open-\(note.id)")
-                            .overlay(alignment: .bottomTrailing) {
-                                Button { Task { await advanceStatus(note) } } label: {
-                                    note.status.symbol.image
-                                        .font(.system(size: 25, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .background(.background.opacity(0.85), in: Circle())
-                                        .frame(width: AgentNoteFanPosition.statusButtonSize, height: AgentNoteFanPosition.statusButtonSize)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(!canChangeStatus)
-                                .help(canChangeStatus ? nextStatus(for: note).actionTitle : "Update the Host Mac to change Room note status.")
-                                .accessibilityLabel("Note Status")
-                                .accessibilityValue(note.status.title)
-                                .accessibilityHint(nextStatus(for: note).actionTitle)
-                                .accessibilityIdentifier("agent-note-done-\(note.id)")
-                                .padding(AgentNoteFanPosition.statusButtonInset)
-                            }
-                            .rotationEffect(.degrees(positioned ? position.angle : 0), anchor: .bottom)
-                            .scaleEffect(positioned ? 1 : 0.15, anchor: .bottom)
-                            .offset(
-                                x: positioned ? position.x : 0,
-                                y: positioned ? position.y : 220
-                            )
-                            .opacity(expanded && !closing ? 1 : 0)
-                            .zIndex(selectedIndex == start + index ? 100 : Double(index))
-                            .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(duration: 0.4, bounce: 0.18).delay(Double(index) * 0.018), value: expanded && !closing)
-                            .contextMenu {
-                                Button("Open") { open(note) }
-                                Button("Copy") { contentRequest = .init(note: note, copy: true) }
-                                Divider()
-                                Button(nextStatus(for: note).actionTitle) { Task { await advanceStatus(note) } }
-                                    .disabled(!canChangeStatus)
-                                Button("Delete", role: .destructive) { deleting = note }
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    #if os(iOS)
-                        .contentShape(Rectangle())
-                        .gesture(RoomNoteCardSwipe(isEnabled: !busy && !closing && contentRequest == nil && visibleNotes.count > 1) { delta in
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                                moveSelection(delta, pageSize: pageSize)
-                            }
-                        })
-                    #endif
-                        .onContinuousHover { phase in
-                            if
-                                case let .active(location) = phase,
-                                let index = AgentNoteFanPosition.index(at: location, count: visible.count, size: fan.size),
-                                selectedIndex != start + index {
-                                selectedIndex = start + index
-                            }
-                        }
-                }
-                HStack {
-                    Text(showingDone ? "\(visibleNotes.count) done notes" : "\(visibleNotes.count) notes · Select a card to copy or edit")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    Spacer()
-                    if pageCount > 1 {
-                        Button { page = max(0, currentPage - 1)
-                            selectedIndex = page * pageSize
-                        } label: { Symbols.chevronLeft.image }
-                            .disabled(currentPage == 0).accessibilityLabel("Previous Notes")
-                        Text("\(currentPage + 1) / \(pageCount)").font(.caption.monospacedDigit())
-                        Button { page = min(pageCount - 1, currentPage + 1)
-                            selectedIndex = page * pageSize
-                        } label: { Symbols.chevronRight.image }
-                            .disabled(currentPage == pageCount - 1).accessibilityLabel("Next Notes")
-                    }
-                    Button { changeFilter(showingDone: !showingDone) } label: {
-                        Symbols.trash.image
-                            .font(.system(size: 28, weight: .regular))
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(showingDone ? .primary : .secondary)
-                            .frame(width: 44, height: 44)
-                            .background(showingDone ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(alignment: .topTrailing) {
-                                Text("\(doneCount)").font(.caption2.bold().monospacedDigit())
-                                    .foregroundStyle(.white).padding(.horizontal, 5)
-                                    .frame(minWidth: 18, minHeight: 18)
-                                    .background(.tint, in: Capsule())
-                                    .accessibilityHidden(true)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .help(showingDone ? "Show active notes" : "View done notes")
-                    .accessibilityLabel("Done Notes")
-                    .accessibilityValue("\(doneCount) done notes")
-                    .accessibilityIdentifier("agent-notes-done-list")
-                }
-                .padding(20)
-            }
-            .focusable().focused($listFocused).focusEffectDisabled()
-            .onKeyPress(.leftArrow) { moveSelection(-1, pageSize: pageSize)
-                return .handled
-            }
-            .onKeyPress(.rightArrow) { moveSelection(1, pageSize: pageSize)
-                return .handled
-            }
-            .onKeyPress(.return) {
-                guard !visibleNotes.isEmpty else { return .ignored }
-                open(visibleNotes[min(selectedIndex, visibleNotes.count - 1)])
-                return .handled
-            }
-            .onChange(of: pageSize, initial: true) { _, size in
-                cardsPerPage = size
-                page = selectedIndex / size
-            }
-            .task(id: CardPageID(page: currentPage, showingDone: showingDone)) {
-                expanded = false
-                await Task.yield()
-                guard !Task.isCancelled else { return }
-                expanded = true
-                listFocused = true
-            }
-        }
-    }
-
     private func noteAccessibilityValue(_ note: RoomNoteSummary, selected: Bool) -> String {
         var value = note.status.title
         if let date = note.reminderDate {
@@ -645,7 +1019,7 @@ public struct RoomNotesView: View {
         }
         if force || error != nil || loadError != nil {
             access.invalidateCatalog()
-            if force, !didLoad {
+            if force, !didLoad, !editing {
                 loading = true
             }
             if force {
@@ -656,6 +1030,21 @@ public struct RoomNotesView: View {
             try await updateNotes(.list)
             didLoad = true
             loadError = nil
+            // Auto-enter New Note at most once when opening Notes on a Room with no notes or zero active notes.
+            if !editing, !didApplyInitialEmptyAutoNew {
+                didApplyInitialEmptyAutoNew = true
+                if notes.isEmpty || (!showingDone && activeCount == 0) {
+                    noteID = nil
+                    originalContent = nil
+                    originalReminderDate = nil
+                    draftReminderDate = nil
+                    pendingID = UUID()
+                    draft = RoomNoteContent()
+                    showingDone = false
+                    editing = true
+                    editorID = UUID()
+                }
+            }
         } catch {
             guard !Task.isCancelled else { return }
             loadError = error.localizedDescription
@@ -663,10 +1052,9 @@ public struct RoomNotesView: View {
         loading = false
     }
 
-    private func moveSelection(_ delta: Int, pageSize: Int) {
-        guard let selection = RoomNoteCardNavigation.move(from: selectedIndex, by: delta, count: visibleNotes.count, pageSize: pageSize) else { return }
-        selectedIndex = selection.index
-        page = selection.page
+    private func moveSelection(_ direction: RoomNoteCardNavigation.Direction, columns: Int) {
+        guard let next = RoomNoteCardNavigation.move(from: selectedIndex, direction: direction, count: visibleNotes.count, columns: columns) else { return }
+        selectedIndex = next
     }
 
     @discardableResult
@@ -682,14 +1070,88 @@ public struct RoomNotesView: View {
     }
 
     private func copySelectedNote() {
-        guard !editing, !visibleNotes.isEmpty, !busy, !closing, contentRequest == nil else { return }
-        contentRequest = .init(note: visibleNotes[min(selectedIndex, visibleNotes.count - 1)], copy: true)
+        guard !editing, !visibleNotes.isEmpty, !busy, !sendingToTerminal, !closing, contentRequest == nil else { return }
+        contentRequest = .init(note: visibleNotes[min(selectedIndex, visibleNotes.count - 1)], purpose: .copy)
+    }
+
+    private func sendCardToTerminal(_ note: RoomNoteSummary) {
+        guard !busy, !sendingToTerminal, !closing, contentRequest == nil else { return }
+        guard let target = terminalSender?.lockTarget() else {
+            error = "No active terminal is available in this Room."
+            return
+        }
+        if note.imageID != nil, !target.canSendImages {
+            error = "Update the Host Mac to paste image notes into this terminal."
+            return
+        }
+        error = nil
+        contentRequest = .init(note: note, purpose: .sendToTerminal(target))
+    }
+
+    private func sendCurrentDraftToTerminal() async {
+        guard editing, hasContent, !busy, !sendingToTerminal, !closing, !importingImages, !choosingImages else { return }
+        // Lock the target Host/Room/Pane/Epoch BEFORE async saveDraft() runs.
+        guard let lockedTarget = terminalSender?.lockTarget() else {
+            error = "No active terminal is available in this Room."
+            return
+        }
+        let contentToSend = draft
+        do {
+            try RoomNoteTerminalPaste.validate(contentToSend)
+            guard contentToSend.images.isEmpty || lockedTarget.canSendImages else {
+                throw RoomNotesWire.Failure("Update the Host Mac to paste image notes into this terminal.")
+            }
+        } catch {
+            self.error = error.localizedDescription
+            return
+        }
+
+        busy = true
+        let saved = await saveDraft()
+        busy = false
+        guard saved else { return }
+
+        prepareAndSendToTerminal(content: draft, target: lockedTarget)
+    }
+
+    private func prepareAndSendToTerminal(content: RoomNoteContent, target: RoomNoteTerminalTarget) {
+        do {
+            try RoomNoteTerminalPaste.validate(content)
+            guard content.images.isEmpty || target.canSendImages else {
+                throw RoomNotesWire.Failure("Update the Host Mac to paste image notes into this terminal.")
+            }
+        } catch {
+            self.error = error.localizedDescription
+            return
+        }
+
+        let pending = PendingTerminalSend(content: content, target: target)
+        if RoomNoteTerminalPaste.containsNewline(content), preferences.optionalBool(Self.confirmedMultilinePasteKey) != true {
+            activeAlert = .multilinePaste(pending)
+            return
+        }
+        terminalSendRequest = pending
+    }
+
+    private func executeLockedTerminalSend(content: RoomNoteContent, target: RoomNoteTerminalTarget) async {
+        guard !busy, !closing else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await target.send(content)
+            error = nil
+            withAnimation(.easeOut(duration: 0.18)) { closing = true }
+        } catch is CancellationError where Task.isCancelled {
+            return
+        } catch {
+            // Keep the editor/list open and retain the note untouched on send failure.
+            self.error = error.localizedDescription
+        }
     }
 
     private func changeFilter(showingDone: Bool) {
         self.showingDone = showingDone
         selectedIndex = 0
-        page = 0
     }
 
     private func updateNotes(_ operation: ManageRoomNotes.Operation) async throws {
@@ -703,14 +1165,15 @@ public struct RoomNotesView: View {
         } else {
             selectedIndex = min(selectedIndex, max(0, visibleNotes.count - 1))
         }
-        page = selectedIndex / cardsPerPage
         snapshotRevision = loaded.revision
         refreshBaseRevision = observedRevision
+        didLoad = true
     }
 
     private func saveDraft() async -> Bool {
         guard !importingImages, !choosingImages else { return false }
-        guard access.isAvailable() else { close()
+        guard access.isAvailable() else {
+            close()
             return false
         }
         guard editing, hasContent else { return true }
@@ -744,14 +1207,16 @@ public struct RoomNotesView: View {
             }
             error = nil
             return draft == content && dateUnchanged
-        } catch { self.error = error.localizedDescription
+        } catch {
+            self.error = error.localizedDescription
             return false
         }
     }
 
     private func finish(animated: Bool) async -> Bool {
-        guard !busy else { return false }
+        guard !busy, !sendingToTerminal else { return false }
         contentRequest = nil
+        activeAlert = nil
         busy = true
         defer { busy = false }
         if closing {
@@ -771,15 +1236,37 @@ public struct RoomNotesView: View {
     }
 
     private func saveInPlace() async {
-        guard !busy, !closing else { return }
+        guard !busy, !sendingToTerminal, !closing else { return }
         busy = true
         defer { busy = false }
         _ = await saveDraft()
     }
 
+    private func discardUnsavedDraft() {
+        guard editing, noteID == nil, !busy, !sendingToTerminal, !importingImages, !choosingImages else { return }
+        didApplyInitialEmptyAutoNew = true
+        draft = RoomNoteContent()
+        draftReminderDate = nil
+        originalContent = nil
+        originalReminderDate = nil
+        pendingID = UUID()
+        error = nil
+        if notes.isEmpty {
+            withAnimation(.easeOut(duration: 0.18)) { closing = true }
+        } else {
+            if activeCount == 0, doneCount > 0 {
+                showingDone = true
+            }
+            editing = false
+            listFocused = true
+        }
+    }
+
     private func beginNew() async {
-        guard !busy else { return }
+        guard !busy, !sendingToTerminal else { return }
         contentRequest = nil
+        activeAlert = nil
+        didApplyInitialEmptyAutoNew = true
         busy = true
         defer { busy = false }
         guard await saveDraft() else { return }
@@ -792,27 +1279,35 @@ public struct RoomNotesView: View {
         showingDone = false
         editing = true
         editorID = UUID()
+        error = nil
     }
 
-    private func showList() async {
-        guard !busy else { return }
+    private func showList(suppressEmptyAutoNew: Bool = true) async {
+        guard !busy, !sendingToTerminal else { return }
+        if suppressEmptyAutoNew {
+            didApplyInitialEmptyAutoNew = true
+        }
         busy = true
         defer { busy = false }
         guard await saveDraft() else { return }
         if editing, let note = notes.first(where: { $0.id == noteID }) {
             showingDone = note.isCompleted
             selectedIndex = visibleNotes.firstIndex(where: { $0.id == note.id }) ?? 0
-            page = selectedIndex / cardsPerPage
+        } else if editing, !hasContent, activeCount == 0, doneCount > 0 {
+            showingDone = true
+            selectedIndex = 0
         }
         editing = false
         listFocused = true
     }
 
     private func open(_ note: RoomNoteSummary) {
-        contentRequest = .init(note: note)
+        guard contentRequest == nil, !sendingToTerminal else { return }
+        contentRequest = .init(note: note, purpose: .open)
     }
 
     private func openContent(_ note: RoomNote) {
+        didApplyInitialEmptyAutoNew = true
         originalContent = note.content
         originalReminderDate = note.reminderDate
         draftReminderDate = note.reminderDate
@@ -823,12 +1318,13 @@ public struct RoomNotesView: View {
     }
 
     private func deleteNote(_ note: RoomNoteSummary) async {
-        guard !busy else { return }
+        guard !busy, !sendingToTerminal else { return }
         busy = true
         defer { busy = false }
         do {
             try await updateNotes(.delete(id: note.id))
             if noteID == note.id {
+                didApplyInitialEmptyAutoNew = true
                 noteID = nil
                 originalContent = nil
                 originalReminderDate = nil
@@ -838,11 +1334,13 @@ public struct RoomNotesView: View {
                 editing = false
             }
             error = nil
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 
     private func advanceStatus(_ selectedNote: RoomNoteSummary?) async {
-        guard !busy else { return }
+        guard !busy, !sendingToTerminal else { return }
         busy = true
         defer { busy = false }
         if editing {
@@ -854,15 +1352,16 @@ public struct RoomNotesView: View {
                 ? .setStatus(id: note.id, status: nextStatus(for: note))
                 : .setCompleted(id: note.id, completed: !note.isCompleted)
             try await updateNotes(operation)
-            noteID = nil
-            originalContent = nil
-            originalReminderDate = nil
-            draftReminderDate = nil
-            pendingID = UUID()
-            draft = RoomNoteContent()
-            editing = false
+            if editing {
+                // Keep the user in the editor with updated status and draft preserved.
+                noteID = note.id
+                originalReminderDate = notes.first(where: { $0.id == note.id })?.reminderDate
+                draftReminderDate = originalReminderDate
+            }
             error = nil
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 }
 
@@ -870,6 +1369,7 @@ struct AgentNoteCard: View {
     let note: RoomNoteSummary
     let colorIndex: Int
     var selected = false
+    var compactList = false
     let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
 
     @Environment(\.calendar) private var calendar
@@ -886,41 +1386,59 @@ struct AgentNoteCard: View {
         calendar.timeZone = timeZone
         let due = note.isReminderDue(at: now, calendar: calendar)
         let color: Color = due ? .red : note.status == .pendingAcceptance ? .gray : AgentNotePalette.color(at: colorIndex)
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                RoundedRectangle(cornerRadius: 2).fill(color.opacity(0.65)).frame(width: 32, height: 4)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 2).fill(color.opacity(0.65)).frame(width: 28, height: 4)
                 Spacer()
                 if note.status == .pendingAcceptance {
-                    Text(note.status.title).font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
+                    Text(note.status.title)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .lineLimit(1)
                 }
             }
             if note.imageID != nil {
-                AgentNotePreview(note: note, thumbnail: thumbnail).frame(maxWidth: .infinity, maxHeight: 90)
+                AgentNotePreview(note: note, thumbnail: thumbnail)
+                    .frame(maxWidth: .infinity, maxHeight: compactList ? 120 : 96)
             }
-            Text(note.preview).font(.system(size: 14)).foregroundStyle(.primary)
+            Text(note.preview)
+                .font(.system(size: 14))
+                .foregroundStyle(.primary)
                 .strikethrough(note.isCompleted)
-                .lineLimit(note.imageID == nil ? 9 : 4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            if let date = note.reminderDate {
-                HStack(spacing: 5) {
-                    Label(date.description, symbol: .calendar)
-                    if due {
-                        Text("Due").fontWeight(.semibold)
-                    }
-                }
-                .font(.caption2).foregroundStyle(due ? Color.primary : .secondary)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Reminder date: \(date.description)\(due ? ", Due" : "")")
-                .accessibilityIdentifier("agent-note-card-reminder")
+                .lineLimit(compactList ? (note.imageID == nil ? 5 : 3) : (note.imageID == nil ? 6 : 3))
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            if !compactList {
+                Spacer(minLength: 0)
             }
-            Text(note.updatedAt, style: .date).font(.caption2).foregroundStyle(.secondary)
-                .padding(.trailing, 34)
+            HStack(spacing: 8) {
+                if let date = note.reminderDate {
+                    HStack(spacing: 4) {
+                        Label(date.description, symbol: .calendar)
+                        if due {
+                            Text("Due").fontWeight(.semibold)
+                        }
+                    }
+                    .font(.caption2).foregroundStyle(due ? Color.primary : .secondary)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Reminder date: \(date.description)\(due ? ", Due" : "")")
+                    .accessibilityIdentifier("agent-note-card-reminder")
+                }
+                Text(note.updatedAt, style: .date).font(.caption2).foregroundStyle(.secondary)
+                Spacer(minLength: 36)
+            }
         }
-        .padding(18)
-        .frame(width: AgentNoteFanPosition.cardSize.width, height: AgentNoteFanPosition.cardSize.height)
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: compactList ? 92 : 168, alignment: .topLeading)
         .background(AgentNotePaper(color: color, highlighted: due))
         .clipShape(RoundedRectangle(cornerRadius: 13))
-        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(selected ? color.opacity(0.7) : due ? color.opacity(0.5) : .primary.opacity(0.1), lineWidth: selected ? 1.5 : 0.5))
-        .shadow(color: .black.opacity(selected ? 0.2 : 0.1), radius: selected ? 16 : 8, x: 0, y: 6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 13)
+                .strokeBorder(selected ? color.opacity(0.7) : due ? color.opacity(0.5) : .primary.opacity(0.1), lineWidth: selected ? 1.5 : 0.5)
+        )
+        .shadow(color: .black.opacity(selected ? 0.14 : 0.06), radius: selected ? 8 : 4, x: 0, y: 2)
     }
 }
 

@@ -643,7 +643,7 @@ struct RoomNotesCatalogTests {
             var note = RoomNote(id: UUID(), text: "Paper", createdAt: .distantPast, updatedAt: .distantPast)
             note.pendingAcceptanceAt = status == .pendingAcceptance ? .distantPast : nil
             let host = NSHostingView(rootView: AgentNoteCard(note: .init(note), colorIndex: 0, thumbnail: { _ in nil }).environment(\.colorScheme, .light))
-            host.frame = .init(origin: .zero, size: AgentNoteFanPosition.cardSize)
+            host.frame = .init(origin: .zero, size: .init(width: 240, height: 180))
             host.layoutSubtreeIfNeeded()
             let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)

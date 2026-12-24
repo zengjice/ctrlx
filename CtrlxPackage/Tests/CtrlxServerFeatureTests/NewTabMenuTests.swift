@@ -86,6 +86,7 @@
                 creationItems: NewTabMenuItem.creationItems(onNewAgent: { }, onNewTerminal: { }),
                 fork: .init(sources: [], unavailableReason: nil, open: { }),
                 isConnected: connected, showsTerminal: false,
+                notesBadge: RoomNotesBadge(activeCount: 3, hasDueReminder: true),
                 showNotes: { notes.append($0) },
                 select: { selected.append($0) }, fit: { }, close: { closes += 1 }
             )
@@ -95,7 +96,7 @@
             window.orderBack(nil)
             window.contentView?.layoutSubtreeIfNeeded()
             defer { window.close() }
-            for id in ["agent-notes-open", "workbench-new-tab", "workbench-open-files", "workbench-open-browser", "workbench-open-simulator"] {
+            for id in ["agent-notes-open", "agent-notes-new", "workbench-new-tab", "workbench-open-files", "workbench-open-browser", "workbench-open-simulator"] {
                 _ = try await element(id, in: window)
             }
             func press(_ button: NSObject) throws {
@@ -105,8 +106,11 @@
             }
             try press(await element("workbench-open-files", in: window))
             try press(await element("workbench-open-browser", in: window))
-            try press(await element("agent-notes-open", in: window))
-            #expect(notes == (connected ? [false] : []))
+            let notesButton = try await element("agent-notes-open", in: window)
+            #expect(notesButton.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String == "3 active notes, reminder due")
+            try press(notesButton)
+            try press(await element("agent-notes-new", in: window))
+            #expect(notes == (connected ? [false, true] : []))
             let expected: [TabDragPayload] = connected ? [.file(file), .browser(browser)] : []
             #expect(selected == expected)
             let close = try await element("workbench-close-tab", in: window)

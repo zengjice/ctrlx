@@ -17,7 +17,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
 
     init(makePanel: ((NSRect) -> NSPanel)? = nil) {
         self.makePanel = makePanel ?? { frame in
-            NotesPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            NotesPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
         }
         super.init()
     }
@@ -28,7 +28,15 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    func show(scope: RoomNoteScope, access: RoomNotesAccess, title: String, newNote: Bool, toggle: Bool = false, shortcuts: MacKeyboardShortcuts? = nil) async {
+    func show(
+        scope: RoomNoteScope,
+        access: RoomNotesAccess,
+        title: String,
+        newNote: Bool,
+        toggle: Bool = false,
+        shortcuts: MacKeyboardShortcuts? = nil,
+        terminalSender: RoomNoteTerminalSender? = nil
+    ) async {
         let requestID = UUID()
         presentationID = requestID
         guard
@@ -64,7 +72,11 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
             discarding = false
         }
         guard presentationID == requestID, parent.isKeyWindow else { return }
-        let panel = makePanel(.init(x: 0, y: 0, width: max(540, min(880, parent.frame.width - 32)), height: 480))
+        let visible = parent.screen?.visibleFrame ?? parent.frame
+        let defaultWidth = min(max(620, min(880, parent.frame.width - 32)), max(520, visible.width - 24))
+        let defaultHeight = min(max(480, min(600, parent.frame.height - 80)), max(400, visible.height - 32))
+        let panel = makePanel(.init(x: 0, y: 0, width: defaultWidth, height: defaultHeight))
+        panel.minSize = NSSize(width: 520, height: 400)
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -76,6 +88,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
         panel.setAccessibilityIdentifier("agent-notes-panel")
         panel.contentView = NSHostingView(rootView: RoomNotesView(
             access: access, title: title, newNote: newNote,
+            terminalSender: terminalSender,
             registerClose: { [weak self, weak panel] handler in
                 guard let self, self.window === panel else { return }
                 self.closeRequest = handler
@@ -90,10 +103,9 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
             },
             close: { [weak self, weak panel] in self?.close(panel) }
         ).environment(\.macKeyboardShortcuts, shortcuts))
-        let visible = parent.screen?.visibleFrame ?? parent.frame
         panel.setFrameOrigin(.init(
             x: min(max(parent.frame.midX - panel.frame.width / 2, visible.minX + 12), visible.maxX - panel.frame.width - 12),
-            y: max(visible.minY + 16, min(parent.frame.midY - 240, visible.maxY - 496))
+            y: max(visible.minY + 16, min(parent.frame.midY - panel.frame.height / 2, visible.maxY - panel.frame.height - 16))
         ))
         window = panel
         self.scope = scope

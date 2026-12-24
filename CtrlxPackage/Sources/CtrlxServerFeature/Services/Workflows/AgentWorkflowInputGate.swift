@@ -107,6 +107,11 @@ final class AgentWorkflowInputGate: Sendable {
         state.withLock { .init(paneID: paneID, generation: $0.generations[paneID, default: 0]) }
     }
 
+    /// Pure availability check that never mutates the pane's input generation.
+    func canAcceptEdit(paneID: String) -> Bool {
+        state.withLock { $0.restarts[paneID] != .exiting }
+    }
+
     /// Revoke a pending exit before the edit can be held behind an earlier
     /// event in the keyboard or Viewer queue. SIGTERM uses this same lock.
     func admitEdit(paneID: String, receivedAt: ContinuousClock.Instant = .now) -> Bool {

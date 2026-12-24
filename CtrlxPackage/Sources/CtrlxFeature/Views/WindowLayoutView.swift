@@ -540,11 +540,45 @@
                     .background(Color(.systemBackground))
                     .id(tab.id)
                 } else if displayedTerminalWindow == nil {
-                    ContentUnavailableView(
-                        "Window Not Found",
-                        symbol: .exclamationmarkTriangle,
-                        description: "This window may have been closed."
-                    )
+                    if sharedTabSessionID != nil, relayClient.isHostConnected {
+                        VStack(spacing: 16) {
+                            Symbols.noteText.image
+                                .font(.system(size: 40, weight: .light))
+                                .foregroundStyle(.secondary)
+                            Text("Room Notes")
+                                .font(.headline)
+                            Text("This Room currently has no open terminal or resource tabs.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            HStack(spacing: 12) {
+                                Button { showRoomNotes(newNote: false) } label: {
+                                    Label("Show Notes", symbol: .noteText)
+                                }
+                                .buttonStyle(.bordered)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                                .disabled(!relayClient.hostSupportsRoomNotes)
+                                .accessibilityIdentifier("note-only-room-show-notes")
+                                Button { showRoomNotes(newNote: true) } label: {
+                                    Label("New Note", symbol: .noteTextBadgePlus)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                                .disabled(!relayClient.hostSupportsRoomNotes)
+                                .accessibilityIdentifier("note-only-room-new-note")
+                            }
+                        }
+                        .padding(24)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView(
+                            "Window Not Found",
+                            symbol: .exclamationmarkTriangle,
+                            description: "This window may have been closed."
+                        )
+                    }
                 }
             }
             .defersSystemGestures(on: AgentInputPresentation.defersHomeGesture(
@@ -628,6 +662,8 @@
                     windowShortcutBar(window)
                 } else if let shortcuts = selectedLinkedTabShortcuts {
                     windowShortcutBar(shortcuts.window, scope: shortcuts.scope)
+                } else if sharedTabSessionID != nil {
+                    windowShortcutBar(nil, scope: .linkedTab(sourcePaneID: nil))
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -888,7 +924,9 @@
                 .sheet(item: $notesPresentation) { presentation in
                     RoomNotesView(
                         access: relayClient.roomNotesAccess(roomID: presentation.id),
-                        title: presentation.title, newNote: presentation.newNote,
+                        title: presentation.title,
+                        newNote: presentation.newNote,
+                        terminalSender: roomNoteTerminalSender(for: presentation.id),
                         close: { notesPresentation = nil }
                     )
                     .presentationDetents([.large])
@@ -1583,8 +1621,56 @@
             }
         }
 
+        private var roomNotesBadge: RoomNotesBadge? {
+            guard let roomID = sharedTabSessionID else { return nil }
+            return relayClient.cachedRoomNotesBadge(roomID: roomID)
+        }
+
+        private func roomNoteTerminalSender(for roomID: UUID) -> RoomNoteTerminalSender {
+            RoomNoteTerminalSender(
+                canSendImages: { relayClient.hostSupportsRoomNoteImages },
+                lockTarget: { lockRoomNoteTerminalTarget(for: roomID) }
+            )
+        }
+
+        private func lockRoomNoteTerminalTarget(for roomID: UUID) -> RoomNoteTerminalTarget? {
+            guard
+                sharedTabSessionID == roomID,
+                relayClient.isHostConnected,
+                relayClient.hostSupportsTerminalPaste,
+                relayClient.workspaceInputState.supportsIdentity,
+                terminalIsVisible,
+                let paneID = activePaneId ?? visibleTerminalWindow?.activePane?.paneId else { return nil }
+            let binding = relayClient.workspaceInputState.binding(paneID: paneID)
+            guard case let .pane(_, _, identity) = binding, identity.sessionID == roomID else { return nil }
+            let lockedEpoch = relayClient.hostConnectionEpoch
+            let canSendImages = relayClient.hostSupportsRoomNoteImages
+            return RoomNoteTerminalTarget(canSendImages: canSendImages) { content in
+                let isTargetStillActive: @MainActor () -> Bool = {
+                    sharedTabSessionID == roomID &&
+                        terminalIsVisible &&
+                        (activePaneId ?? visibleTerminalWindow?.activePane?.paneId) == paneID &&
+                        relayClient.isHostConnected &&
+                        relayClient.hostSupportsTerminalPaste &&
+                        relayClient.hostConnectionEpoch == lockedEpoch &&
+                        relayClient.workspaceInputState.binding(paneID: paneID) == binding
+                }
+                guard isTargetStillActive() else {
+                    throw RoomNotesWire.Failure("The target terminal changed, disconnected, or closed. Try sending again.")
+                }
+                try await relayClient.pasteRoomNote(
+                    content,
+                    paneID: paneID,
+                    binding: binding,
+                    expectedEpoch: lockedEpoch,
+                    validateTarget: isTargetStillActive
+                )
+            }
+        }
+
         private func legacyWindowShortcutButtons(_ window: TmuxWindow?, scope: WindowShortcutScope) -> some View {
-            HStack(spacing: 8) {
+            let notesEnabled = sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsRoomNotes
+            return HStack(spacing: 8) {
                 Group {
                     if case .linkedTab = scope, let selectedLinkedTab, let source = resourceReturnTarget(selectedLinkedTab) {
                         LinkedTabSourceButton(isAgentSource: roomStore.paneState(for: source.paneID, hostId: hostId)?.agentSession != nil) {
@@ -1592,9 +1678,12 @@
                         }
                         .disabled(!resourceNavigationEnabled)
                     }
-                    RoomNotesButton { showRoomNotes(newNote: false) }
-                        .disabled(sharedTabSessionID == nil || !relayClient.isHostConnected)
+                    RoomNotesButton(badge: roomNotesBadge) { showRoomNotes(newNote: false) }
+                        .disabled(!notesEnabled)
                         .accessibilityIdentifier("agent-notes-open")
+                    NewRoomNoteButton { showRoomNotes(newNote: true) }
+                        .disabled(!notesEnabled)
+                        .accessibilityIdentifier("agent-notes-new")
                     if window != nil || relayClient.hostSupportsIndependentResources {
                         windowActions(window, scope: scope)
                     }
@@ -1646,7 +1735,7 @@
                 isCreatingWindow: isCreatingWindow,
                 forkUnavailableReason: agentForkUnavailableReason(),
                 hostSupportsAgentHandoff: roomStore.hostsSupportingAgentHandoff.contains(hostId),
-                onNewNote: sharedTabSessionID == nil ? nil : { showRoomNotes(newNote: true) },
+                onNewNote: (sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsRoomNotes) ? { showRoomNotes(newNote: true) } : nil,
                 includesWindowManagement: includesWindowManagement,
                 includesFork: scope.includesFork,
                 restartUnavailableReason: roomStore.agentRestartUnavailableReason(hostID: hostId, isConnected: relayClient.isHostConnected),
@@ -1663,7 +1752,7 @@
         }
 
         private func showRoomNotes(newNote: Bool) {
-            guard let id = sharedTabSessionID, relayClient.isHostConnected else { return }
+            guard let id = sharedTabSessionID, relayClient.isHostConnected, relayClient.hostSupportsRoomNotes else { return }
             notesPresentation = .init(id: id, title: sessionName, newNote: newNote)
         }
 
