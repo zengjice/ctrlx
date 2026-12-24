@@ -1278,9 +1278,11 @@ final class AgentNotesStore {
             var notes = notes(for: scope)
             guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
             guard notes[index].status != status else { return nil }
-            notes[index].completedAt = status == .done ? now : nil
-            notes[index].pendingAcceptanceAt = status == .pendingAcceptance ? now : nil
-            notes[index].updatedAt = now
+            var note = notes.remove(at: index)
+            note.completedAt = status == .done ? now : nil
+            note.pendingAcceptanceAt = status == .pendingAcceptance ? now : nil
+            note.updatedAt = now
+            notes.insert(note, at: 0)
             var updated = collections
             updated[scope] = notes
             return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)

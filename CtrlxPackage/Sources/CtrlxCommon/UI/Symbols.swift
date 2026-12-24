@@ -26,6 +26,7 @@ public enum Symbols: String {
     case arrowUpCircleFill = "arrow.up.circle.fill"
     case arrowUpLeftAndArrowDownRight = "arrow.up.left.and.arrow.down.right"
     case arrowUpRightSquare = "arrow.up.right.square"
+    case arrowUturnBackwardCircle = "arrow.uturn.backward.circle"
     case bellBadgeFill = "bell.badge.fill"
     case bellFill = "bell.fill"
     case bolt

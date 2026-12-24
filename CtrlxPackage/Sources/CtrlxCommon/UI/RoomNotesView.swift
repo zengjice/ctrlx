@@ -28,6 +28,7 @@ public struct RoomNotesView: View {
     @State private var notes: [RoomNoteSummary] = []
     @State private var snapshotRevision: UUID?
     @State private var refreshBaseRevision: UUID?
+    @State private var acknowledgedWriteRevisions: [UUID] = []
     private struct RefreshID: Equatable {
         let revision: UUID?
         let busy: Bool
@@ -162,6 +163,11 @@ public struct RoomNotesView: View {
     private func nextStatus(for note: RoomNoteSummary?) -> RoomNoteStatus {
         let status = note?.status ?? .active
         return access.supportsStatus() ? status.next : status == .done ? .active : .done
+    }
+
+    private func previousStatus(for note: RoomNoteSummary?) -> RoomNoteStatus? {
+        guard access.supportsStatus(), let note else { return nil }
+        return note.status.previous
     }
 
     private var canChangeStatus: Bool {
@@ -330,7 +336,7 @@ public struct RoomNotesView: View {
                     case .showList,
                          .toggleList:
                         if reopening {
-                            let revisionMatches = snapshotRevision != nil && (access.revision() == snapshotRevision || access.revision() == refreshBaseRevision)
+                            let revisionMatches = matchesCurrentRevision(access.revision())
                             if didLoad, revisionMatches {
                                 if notes.isEmpty || (!showingDone && activeCount == 0) {
                                     await beginNew()
@@ -634,10 +640,13 @@ public struct RoomNotesView: View {
             .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(noteColor.opacity(0.3), lineWidth: 0.5).allowsHitTesting(false))
 
             #if os(iOS)
-                HStack(spacing: 8) {
-                    RoomNoteReminderControl(date: $draftReminderDate, supported: access.supportsDates(), now: { now })
-                        .disabled(importingImages || choosingImages)
-                    statusButton(note)
+                RoomNoteEditorStatusReminderRow(
+                    reminderDate: $draftReminderDate,
+                    supportsDates: access.supportsDates(),
+                    now: { now },
+                    reminderDisabled: importingImages || choosingImages
+                ) { allowsMultiline in
+                    statusControls(note, flexiblePill: true, allowsMultilineStatus: allowsMultiline)
                 }
             #else
                 RoomNoteReminderControl(date: $draftReminderDate, supported: access.supportsDates(), now: { now })
@@ -678,7 +687,7 @@ public struct RoomNotesView: View {
             .disabled(!access.supportsImages() || importingImages || choosingImages)
 
             #if os(macOS)
-                statusButton(note)
+                statusControls(note)
             #endif
 
             Button { copyFeedbackID = copy(draft) ? UUID() : nil } label: {
@@ -753,24 +762,24 @@ public struct RoomNotesView: View {
         }
     }
 
-    private func statusButton(_ note: RoomNoteSummary?) -> some View {
+    @ViewBuilder
+    private func statusControls(
+        _ note: RoomNoteSummary?,
+        flexiblePill: Bool = false,
+        allowsMultilineStatus: Bool = false
+    ) -> some View {
         let unavailable = noteID != nil && note == nil
-        let status = note?.status ?? .active
-        let title = unavailable ? "Unavailable" : status.title
-        let hint = unavailable ? "This note is no longer available. You can still copy your draft." : nextStatus(for: note).actionTitle
-        return Button { Task { await advanceStatus(note) } } label: {
-            Label(title, symbol: unavailable ? .exclamationmarkTriangle : status.symbol)
-                .lineLimit(1)
-        }
-        .buttonStyle(.bordered).tint(.secondary)
-        .frame(minWidth: 44, minHeight: 44)
-        .contentShape(Rectangle())
-        .disabled(unavailable || !canChangeStatus || !hasContent || importingImages || choosingImages)
-        .help(hint)
-        .accessibilityLabel("Note Status")
-        .accessibilityValue(title)
-        .accessibilityHint(hint)
-        .accessibilityIdentifier("agent-note-editor-done")
+        RoomNoteEditorStatusControls(
+            status: note?.status ?? .active,
+            nextActionTitle: nextStatus(for: note).actionTitle,
+            previousStatus: previousStatus(for: note),
+            unavailable: unavailable,
+            disabled: unavailable || !canChangeStatus || !hasContent || importingImages || choosingImages,
+            flexibleStatusPill: flexiblePill,
+            allowsMultilineStatus: allowsMultilineStatus,
+            onRevert: { Task { await revertStatus(note) } },
+            onAdvance: { Task { await advanceStatus(note) } }
+        )
     }
 
     // MARK: - Cards List / Adaptive Grid
@@ -915,12 +924,14 @@ public struct RoomNotesView: View {
 
     private func noteCardItem(note: RoomNoteSummary, index: Int, compactList: Bool) -> some View {
         let isSelected = selectedIndex == index
+        let previous = previousStatus(for: note)
         return Button { open(note) } label: {
             AgentNoteCard(
                 note: note,
                 colorIndex: notes.firstIndex(where: { $0.id == note.id }) ?? index,
                 selected: isSelected,
                 compactList: compactList,
+                hasRevertAction: previous != nil,
                 thumbnail: access.thumbnail
             )
         }
@@ -930,6 +941,11 @@ public struct RoomNotesView: View {
         .accessibilityValue(noteAccessibilityValue(note, selected: isSelected))
         .accessibilityIdentifier("agent-note-open-\(note.id)")
         .accessibilityActions {
+            if let previous {
+                Button(previous.revertActionTitle) {
+                    Task { await revertStatus(note) }
+                }
+            }
             if let terminalSender {
                 Button("Send to Terminal") {
                     sendCardToTerminal(note)
@@ -938,22 +954,15 @@ public struct RoomNotesView: View {
             }
         }
         .overlay(alignment: .bottomTrailing) {
-            Button { Task { await advanceStatus(note) } } label: {
-                note.status.symbol.image
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .background(.background.opacity(0.85), in: Circle())
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canChangeStatus)
-            .help(canChangeStatus ? nextStatus(for: note).actionTitle : "Update the Host Mac to change Room note status.")
-            .accessibilityLabel("Note Status")
-            .accessibilityValue(note.status.title)
-            .accessibilityHint(nextStatus(for: note).actionTitle)
-            .accessibilityIdentifier("agent-note-done-\(note.id)")
-            .padding(4)
+            RoomNoteCardStatusOverlay(
+                status: note.status,
+                nextActionTitle: nextStatus(for: note).actionTitle,
+                previousStatus: previous,
+                noteID: note.id,
+                canChangeStatus: canChangeStatus,
+                onRevert: { Task { await revertStatus(note) } },
+                onAdvance: { Task { await advanceStatus(note) } }
+            )
         }
         #if os(macOS)
         .onHover { hovering in
@@ -974,6 +983,11 @@ public struct RoomNotesView: View {
             Divider()
             Button(nextStatus(for: note).actionTitle) { Task { await advanceStatus(note) } }
                 .disabled(!canChangeStatus)
+            if let previous {
+                Button { Task { await revertStatus(note) } } label: {
+                    Label(previous.revertActionTitle, symbol: .annotationUndo)
+                }
+            }
             Button("Delete", role: .destructive) { activeAlert = .delete(note) }
         }
     }
@@ -1011,10 +1025,20 @@ public struct RoomNotesView: View {
         return value
     }
 
+    private func matchesCurrentRevision(_ revision: UUID?) -> Bool {
+        guard let revision, snapshotRevision != nil else { return false }
+        return revision == snapshotRevision
+            || revision == refreshBaseRevision
+            || acknowledgedWriteRevisions.contains(revision)
+    }
+
     private func reload(force: Bool = false) async {
-        if
-            !force, didLoad, snapshotRevision != nil, error == nil, loadError == nil,
-            access.revision() == snapshotRevision || access.revision() == refreshBaseRevision {
+        let currentRevision = access.revision()
+        if !force, didLoad, error == nil, loadError == nil, matchesCurrentRevision(currentRevision) {
+            if currentRevision == snapshotRevision {
+                acknowledgedWriteRevisions.removeAll()
+                refreshBaseRevision = snapshotRevision
+            }
             return
         }
         if force || error != nil || loadError != nil {
@@ -1164,6 +1188,19 @@ public struct RoomNotesView: View {
             selectedIndex = index
         } else {
             selectedIndex = min(selectedIndex, max(0, visibleNotes.count - 1))
+        }
+        if operation.isMutation {
+            if let previous = snapshotRevision, previous != loaded.revision, !acknowledgedWriteRevisions.contains(previous) {
+                acknowledgedWriteRevisions.append(previous)
+                if acknowledgedWriteRevisions.count > 16 {
+                    acknowledgedWriteRevisions.removeFirst(acknowledgedWriteRevisions.count - 16)
+                }
+            }
+            if let revision = loaded.revision {
+                acknowledgedWriteRevisions.removeAll { $0 == revision }
+            }
+        } else {
+            acknowledgedWriteRevisions.removeAll()
         }
         snapshotRevision = loaded.revision
         refreshBaseRevision = observedRevision
@@ -1340,23 +1377,64 @@ public struct RoomNotesView: View {
     }
 
     private func advanceStatus(_ selectedNote: RoomNoteSummary?) async {
-        guard !busy, !sendingToTerminal else { return }
+        guard canChangeStatus else { return }
+        let expectedStatus = selectedNote?.status ?? .active
+        let targetStatus = nextStatus(for: selectedNote)
+        await applyStatusTransition(
+            selectedNote: selectedNote,
+            expectedStatus: expectedStatus,
+            targetStatus: targetStatus,
+            useStatusOperation: access.supportsStatus()
+        )
+    }
+
+    private func revertStatus(_ selectedNote: RoomNoteSummary?) async {
+        guard let selectedNote, let targetStatus = previousStatus(for: selectedNote) else { return }
+        await applyStatusTransition(
+            selectedNote: selectedNote,
+            expectedStatus: selectedNote.status,
+            targetStatus: targetStatus,
+            useStatusOperation: true
+        )
+    }
+
+    private func applyStatusTransition(
+        selectedNote: RoomNoteSummary?,
+        expectedStatus: RoomNoteStatus,
+        targetStatus: RoomNoteStatus,
+        useStatusOperation: Bool
+    ) async {
+        guard !busy, !sendingToTerminal, !closing, !importingImages, !choosingImages, contentRequest == nil else { return }
         busy = true
         defer { busy = false }
         if editing {
             guard await saveDraft() else { return }
         }
-        guard let note = selectedNote ?? notes.first(where: { $0.id == noteID }) else { return }
+        let targetID = selectedNote?.id ?? noteID
+        guard let targetID, let note = notes.first(where: { $0.id == targetID }) else { return }
+        // Stop if another device already reached the target or moved the note to a conflicting state.
+        guard note.status == expectedStatus else {
+            if editing {
+                noteID = note.id
+                originalReminderDate = note.reminderDate
+                draftReminderDate = note.reminderDate
+                error = nil
+            }
+            return
+        }
+        guard useStatusOperation ? access.supportsStatus() : access.supportsCompletion() else { return }
+        let operation: ManageRoomNotes.Operation = useStatusOperation
+            ? .setStatus(id: note.id, status: targetStatus)
+            : .setCompleted(id: note.id, completed: targetStatus == .done)
         do {
-            let operation: ManageRoomNotes.Operation = access.supportsStatus()
-                ? .setStatus(id: note.id, status: nextStatus(for: note))
-                : .setCompleted(id: note.id, completed: !note.isCompleted)
             try await updateNotes(operation)
             if editing {
                 // Keep the user in the editor with updated status and draft preserved.
                 noteID = note.id
                 originalReminderDate = notes.first(where: { $0.id == note.id })?.reminderDate
                 draftReminderDate = originalReminderDate
+            } else if presented {
+                listFocused = true
             }
             error = nil
         } catch {
@@ -1365,11 +1443,166 @@ public struct RoomNotesView: View {
     }
 }
 
+@MainActor
+struct RoomNoteEditorStatusReminderRow<StatusControls: View>: View {
+    @Binding var reminderDate: RoomNoteDate?
+    let supportsDates: Bool
+    let now: () -> Date
+    let reminderDisabled: Bool
+    @ViewBuilder let statusControls: (_ allowsMultilineStatus: Bool) -> StatusControls
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                RoomNoteReminderControl(date: $reminderDate, supported: supportsDates, now: now)
+                    .disabled(reminderDisabled)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    statusControls(false)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .trailing, spacing: 6) {
+                RoomNoteReminderControl(date: $reminderDate, supported: supportsDates, now: now)
+                    .disabled(reminderDisabled)
+                HStack(spacing: 6) {
+                    Spacer(minLength: 0)
+                    statusControls(true)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+struct RoomNoteEditorStatusControls: View {
+    let status: RoomNoteStatus
+    let nextActionTitle: String
+    let previousStatus: RoomNoteStatus?
+    let unavailable: Bool
+    let disabled: Bool
+    var flexibleStatusPill = false
+    var allowsMultilineStatus = false
+    let onRevert: () -> Void
+    let onAdvance: () -> Void
+
+    var body: some View {
+        if let previousStatus {
+            Button(action: onRevert) {
+                Label(previousStatus.revertActionTitle, symbol: .annotationUndo).labelStyle(.iconOnly)
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 30, minHeight: 26)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(disabled ? 0.45 : 1)
+            .disabled(disabled)
+            .help(previousStatus.revertActionTitle)
+            .accessibilityLabel("Previous Status")
+            .accessibilityValue(previousStatus.title)
+            .accessibilityHint(previousStatus.revertActionTitle)
+            .accessibilityIdentifier("agent-note-editor-revert-status")
+        }
+        let title = unavailable ? "Unavailable" : status.title
+        let hint = unavailable ? "This note is no longer available. You can still copy your draft." : nextActionTitle
+        if flexibleStatusPill {
+            Button(action: onAdvance) {
+                Label(title, symbol: unavailable ? .exclamationmarkTriangle : status.symbol)
+                    .lineLimit(allowsMultilineStatus ? nil : 1)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: !allowsMultilineStatus, vertical: true)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.primary.opacity(0.12), lineWidth: 0.5))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(disabled ? 0.45 : 1)
+            .disabled(disabled)
+            .help(hint)
+            .accessibilityLabel("Note Status")
+            .accessibilityValue(title)
+            .accessibilityHint(hint)
+            .accessibilityIdentifier("agent-note-editor-done")
+        } else {
+            Button(action: onAdvance) {
+                Label(title, symbol: unavailable ? .exclamationmarkTriangle : status.symbol)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.bordered).tint(.secondary)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .disabled(disabled)
+            .help(hint)
+            .accessibilityLabel("Note Status")
+            .accessibilityValue(title)
+            .accessibilityHint(hint)
+            .accessibilityIdentifier("agent-note-editor-done")
+        }
+    }
+}
+
+@MainActor
+struct RoomNoteCardStatusOverlay: View {
+    let status: RoomNoteStatus
+    let nextActionTitle: String
+    let previousStatus: RoomNoteStatus?
+    let noteID: UUID
+    let canChangeStatus: Bool
+    let onRevert: () -> Void
+    let onAdvance: () -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            if let previousStatus {
+                Button(action: onRevert) {
+                    Symbols.arrowUturnBackwardCircle.image
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .background(.background.opacity(0.85), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(previousStatus.revertActionTitle)
+                .accessibilityLabel("Previous Status")
+                .accessibilityValue(previousStatus.title)
+                .accessibilityHint(previousStatus.revertActionTitle)
+                .accessibilityIdentifier("agent-note-revert-\(noteID)")
+            }
+            Button(action: onAdvance) {
+                status.symbol.image
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .background(.background.opacity(0.85), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canChangeStatus)
+            .help(canChangeStatus ? nextActionTitle : "Update the Host Mac to change Room note status.")
+            .accessibilityLabel("Note Status")
+            .accessibilityValue(status.title)
+            .accessibilityHint(nextActionTitle)
+            .accessibilityIdentifier("agent-note-done-\(noteID)")
+        }
+        .padding(4)
+    }
+}
+
 struct AgentNoteCard: View {
     let note: RoomNoteSummary
     let colorIndex: Int
     var selected = false
     var compactList = false
+    var hasRevertAction = false
     let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
 
     @Environment(\.calendar) private var calendar
@@ -1422,12 +1655,13 @@ struct AgentNoteCard: View {
                         }
                     }
                     .font(.caption2).foregroundStyle(due ? Color.primary : .secondary)
+                    .lineLimit(1)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Reminder date: \(date.description)\(due ? ", Due" : "")")
                     .accessibilityIdentifier("agent-note-card-reminder")
                 }
-                Text(note.updatedAt, style: .date).font(.caption2).foregroundStyle(.secondary)
-                Spacer(minLength: 36)
+                Text(note.updatedAt, style: .date).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: hasRevertAction ? 86 : 36)
             }
         }
         .padding(14)
@@ -1492,6 +1726,14 @@ private extension RoomNoteStatus {
         switch self {
         case .active: "Restore Note"
         case .pendingAcceptance: "Mark as Pending Acceptance"
+        case .done: "Mark as Done"
+        }
+    }
+
+    var revertActionTitle: String {
+        switch self {
+        case .active: "Back to Active"
+        case .pendingAcceptance: "Back to Pending Acceptance"
         case .done: "Mark as Done"
         }
     }

@@ -12,6 +12,15 @@ public enum RoomNoteStatus: String, Codable, CaseIterable, Sendable {
         case .done: .active
         }
     }
+
+    /// Only `.pendingAcceptance` reverts to `.active`; `.done` already restores to `.active` via `.next`.
+    public var previous: Self? {
+        switch self {
+        case .pendingAcceptance: .active
+        case .active,
+             .done: nil
+        }
+    }
 }
 
 public struct RoomNote: Codable, Equatable, Identifiable, Sendable {
