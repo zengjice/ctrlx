@@ -2157,12 +2157,17 @@
             }
         }
 
-        private func agentForkUnavailableReason(requiresDirectory: Bool = false, requiresHandoff: Bool = false) -> String? {
+        private func agentForkUnavailableReason(
+            requiresDirectory: Bool = false,
+            requiresHandoff: Bool = false,
+            requiresModelCustomization: Bool = false
+        ) -> String? {
             roomStore.agentForkUnavailableReason(
                 hostID: hostId,
                 isConnected: relayClient.isHostConnected,
                 requiresDirectory: requiresDirectory,
-                requiresHandoff: requiresHandoff
+                requiresHandoff: requiresHandoff,
+                requiresModelCustomization: requiresModelCustomization
             )
         }
 
@@ -2183,6 +2188,7 @@
                 directorySource: directorySource,
                 hostSupportsHandoff: supportsHandoff,
                 hostSupportsSameAgentContextFork: roomStore.hostsSupportingSameAgentContextFork.contains(hostId),
+                hostSupportsForkModelCustomization: roomStore.hostsSupportingAgentForkModelCustomization.contains(hostId),
                 prepare: { source in
                     if let reason = agentForkUnavailableReason() {
                         throw AgentForkError(reason)
@@ -2204,7 +2210,8 @@
             if
                 let reason = agentForkUnavailableReason(
                     requiresDirectory: request.workingDirectory != nil,
-                    requiresHandoff: request.isCrossAgentHandoff
+                    requiresHandoff: request.isCrossAgentHandoff,
+                    requiresModelCustomization: request.usesForkModelCustomization
                 ) {
                 throw AgentForkError(reason)
             }

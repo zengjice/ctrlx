@@ -686,6 +686,119 @@ struct AgentForkConfigurationTests {
         #expect(!store.hostsSupportingSameAgentContextFork.contains("mac"))
     }
 
+    @Test("D04: Fork model customization is gated by Host capability across AgentForkConfiguration and RoomStore")
+    func forkModelCustomizationHostCapabilityGate() throws {
+        let codex = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%1", sessionName: "work", tmuxWindowId: "@1", currentPath: "/repo",
+            agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString
+        )))
+        let prepared = AgentForkPreparation(
+            source: codex,
+            worktree: nil,
+            providers: [
+                .init(id: "openai", name: "OpenAI", kind: .officialSubscription),
+                .init(id: "openai:c1", name: "OpenAI · Work", kind: .officialSubscription),
+            ],
+            sourceSettings: .init(
+                providerID: "openai",
+                modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                modelName: "GPT-5.4",
+                modelSource: .live
+            )
+        )
+
+        // Old Host (hostSupportsForkModelCustomization == false): rejects explicit model policy/custom overrides,
+        // and standard Fork omits new fields cleanly.
+        let oldHostConfig = AgentForkConfiguration(
+            sources: [codex],
+            hostSupportsForkModelCustomization: false,
+            prepare: { _ in prepared },
+            fork: { _ in }
+        )
+        #expect(throws: AgentForkError.self) {
+            _ = try oldHostConfig.forkRequest(
+                source: codex,
+                preparation: prepared,
+                name: "cross",
+                allowUncommittedChanges: false,
+                targetProviderID: "openai:c1",
+                modelPolicy: .custom,
+                modelSelection: .init(model: "gpt-5.4", effort: "high")
+            )
+        }
+        let oldHostReq = try oldHostConfig.forkRequest(
+            source: codex,
+            preparation: prepared,
+            name: "cross",
+            allowUncommittedChanges: false,
+            targetProviderID: "openai:c1"
+        )
+        #expect(!oldHostReq.usesForkModelCustomization)
+        #expect(oldHostReq.targetProviderID == "openai:c1")
+
+        // New Host (hostSupportsForkModelCustomization == true): emits all 3 model policies,
+        // while unchanged same-provider inherit preserves Quick/Inherited Fork semantics.
+        let newHostConfig = AgentForkConfiguration(
+            sources: [codex],
+            hostSupportsForkModelCustomization: true,
+            prepare: { _ in prepared },
+            fork: { _ in }
+        )
+        let sameUnchanged = try newHostConfig.forkRequest(
+            source: codex,
+            preparation: prepared,
+            name: "same",
+            allowUncommittedChanges: false,
+            targetProviderID: "openai",
+            modelPolicy: .inheritSource
+        )
+        #expect(sameUnchanged.inheritsSourceConfiguration == true)
+        #expect(sameUnchanged.targetProviderID == nil)
+        #expect(!sameUnchanged.usesForkModelCustomization)
+
+        let sameTargetDefault = try newHostConfig.forkRequest(
+            source: codex,
+            preparation: prepared,
+            name: "same-def",
+            allowUncommittedChanges: false,
+            targetProviderID: "openai",
+            modelPolicy: .targetDefault
+        )
+        #expect(sameTargetDefault.inheritsSourceConfiguration == nil)
+        #expect(sameTargetDefault.targetProviderID == "openai")
+        #expect(sameTargetDefault.modelPolicy == .targetDefault)
+
+        let crossCustom = try newHostConfig.forkRequest(
+            source: codex,
+            preparation: prepared,
+            name: "cross-custom",
+            allowUncommittedChanges: false,
+            targetProviderID: "openai:c1",
+            modelPolicy: .custom,
+            modelSelection: .init(model: "o3-pro", effort: "high")
+        )
+        #expect(crossCustom.targetProviderID == "openai:c1")
+        #expect(crossCustom.modelPolicy == .custom)
+        #expect(crossCustom.modelSelection == .init(model: "o3-pro", effort: "high"))
+
+        // RoomStore gates model customization separately and clears on downgrade/disconnect.
+        let store = RoomStore()
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true))
+        #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresModelCustomization: true)?.contains("Update") == true)
+
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true, supportsAgentForkModelCustomization: true))
+        #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresModelCustomization: true) == nil)
+        #expect(store.hostsSupportingAgentForkModelCustomization.contains("mac"))
+
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentFork: true))
+        #expect(store.agentForkUnavailableReason(hostID: "mac", isConnected: true, requiresModelCustomization: true)?.contains("Update") == true)
+        #expect(!store.hostsSupportingAgentForkModelCustomization.contains("mac"))
+
+        store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentForkModelCustomization: true))
+        store.clearRooms(for: "mac")
+        #expect(!store.hostsSupportingAgentForkModelCustomization.contains("mac"))
+    }
+
     #if os(macOS)
         @Test("AgentHandoffDeliveryBanner renders cleanly across all delivery statuses")
         func deliveryBannerRendersAllStatuses() {

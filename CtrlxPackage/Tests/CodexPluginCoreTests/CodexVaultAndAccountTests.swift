@@ -1,3 +1,4 @@
+import Clocks
 import CtrlxCommon
 import CtrlxEncryption
 import CtrlxNetworking
@@ -9,6 +10,7 @@ import Testing
 #if os(macOS)
     import CtrlxVaultCore
     import CtrlxVaultProtocol
+    import Darwin
 #endif
 
 #if os(macOS)
@@ -354,57 +356,184 @@ import Testing
         }
 
         @Test
-        func nativeForkRejectsCrossOfficialSubscriptionSwitchAndAllowsSameAccount() async throws {
-            let root = try makeTempDir("cx-r06")
+        func nativeForkSupportsCrossOfficialSubscriptionSwitchWithModelPoliciesErrorClassificationAndTraexIsolation() async throws {
+            let root = try makeTempDir("cx-cross-sub-fork")
             defer { try? FileManager.default.removeItem(at: root) }
             let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
             let c1 = try registry.allocateAccount(pluginID: "codex", alias: "Work")
             try registry.registerAccount(c1)
             let c2 = try registry.allocateAccount(pluginID: "codex", alias: "Personal")
             try registry.registerAccount(c2)
-            let sessionID = UUID().uuidString
+            let sessionID = UUID().uuidString.lowercased()
+            let forkedID = UUID().uuidString.lowercased()
+            let rolloutPath = "\(c1.path)/sessions/2026/12/24/rollout-2026-12-24T12-00-00-\(sessionID).jsonl"
+            let receivedRequests = LockIsolated<[CodexForkRequest]>([])
 
             try await withDependencies {
                 $0[AccountRegistryClient.self] = .backed(by: registry)
                 $0[AgentForkHistoryClient.self].root = { _, _, _ in c1.path }
+                $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: c1.path, filePath: rolloutPath) }
+                $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+                $0[CodexForkClient.self].forkThread = { req in
+                    receivedRequests.withValue { $0.append(req) }
+                    return forkedID
+                }
             } operation: {
                 let core = CodexPluginCore(distribution: .codex)
-                // Cross-subscription c1 -> c2 MUST fail before launch.
-                await #expect(throws: AgentForkError.self) {
-                    _ = try await core.commandForFork(sessionID: sessionID, projectPath: "/tmp/proj", targetProviderID: "openai:c2")
-                }
-                // Cross-subscription c1 -> default openai MUST fail before launch.
-                await #expect(throws: AgentForkError.self) {
-                    _ = try await core.commandForFork(sessionID: sessionID, projectPath: "/tmp/proj", targetProviderID: "openai")
-                }
-                // Same subscription account c1 -> c1 succeeds.
-                let same = try await core.commandForFork(sessionID: sessionID, projectPath: "/tmp/proj", targetProviderID: "openai:c1")
-                #expect(same.command.env["CODEX_HOME"] == c1.path)
-                #expect(same.command.env[AgentProviderEnvironment.markerKey] == "openai:c1")
+                let traexCore = CodexPluginCore(distribution: .traex)
 
-                // R06: Remove c1 from accounts.json WITHOUT purging directory -> Fork to built-in `openai` MUST STILL fail!
-                _ = try registry.removeAccount(pluginID: "codex", id: c1.id, expectedPath: c1.path, purgeDirectory: false)
-                await #expect(throws: AgentForkError.self) {
+                // D03: Side-effect awareness isolates Codex official subscriptions from
+                // inherited Fork, custom API Providers, nil target, and Traex.
+                #expect(await core.forkHasSideEffects(for: "openai:c2", inheriting: false) == true)
+                #expect(await core.forkHasSideEffects(for: "openai", inheriting: false) == true)
+                #expect(await core.forkHasSideEffects(for: "openai:c2", inheriting: true) == false)
+                #expect(await core.forkHasSideEffects(for: nil, inheriting: false) == false)
+                #expect(await core.forkHasSideEffects(for: "openrouter", inheriting: false) == false)
+                #expect(await traexCore.forkHasSideEffects(for: "openai", inheriting: false) == false)
+
+                let liveInvocation = AgentResumeInvocation(
+                    executable: "/opt/homebrew/bin/codex",
+                    arguments: ["-c", #"model="gpt-5.3""#, "-c", #"model_reasoning_effort="low""#],
+                    configurationRoots: ["CODEX_HOME": c1.path],
+                    providerID: "openai:c1",
+                    modelSelection: .init(model: "gpt-5.4", effort: "high")
+                )
+
+                // 1. Cross-subscription c1 -> c2 with inheritSource uses live model over startup args.
+                let cross = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: "/tmp/proj",
+                    targetProviderID: "openai:c2",
+                    locatingWith: liveInvocation,
+                    modelOptions: .init(policy: .inheritSource)
+                )
+                #expect(cross.command.env["CODEX_HOME"] == URL(fileURLWithPath: c2.path).resolvingSymlinksInPath().path)
+                #expect(cross.command.env[AgentProviderEnvironment.markerKey] == "openai:c2")
+                #expect(cross.command.args.contains("resume"))
+                #expect(cross.command.args.contains(forkedID))
+                #expect(cross.command.args.contains(#"model="gpt-5.4""#))
+                #expect(cross.command.args.contains(#"model_reasoning_effort="high""#))
+                #expect(cross.createdSession?.targetAccountLabel == "OpenAI · Personal")
+                #expect(cross.createdSession?.sessionID == forkedID)
+                #expect(cross.createdSession?.recoveryCommand.contains(forkedID) == true)
+                let firstReq = try #require(receivedRequests.value.last)
+                #expect(firstReq.model == "gpt-5.4")
+                #expect(firstReq.effort == "high")
+                #expect(firstReq.sourceRolloutPath == rolloutPath)
+
+                // 2. Startup-arg fallback when live model is unavailable.
+                let startupOnlyInvocation = AgentResumeInvocation(
+                    executable: "/opt/homebrew/bin/codex",
+                    arguments: ["-m", "gpt-5.3", "-c", #"model_reasoning_effort="medium""#],
+                    configurationRoots: ["CODEX_HOME": c1.path],
+                    providerID: "openai:c1",
+                    modelSelection: nil
+                )
+                _ = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: "/tmp/proj",
+                    targetProviderID: "openai:c2",
+                    locatingWith: startupOnlyInvocation,
+                    modelOptions: .init(policy: .inheritSource)
+                )
+                #expect(receivedRequests.value.last?.model == "gpt-5.3")
+                #expect(receivedRequests.value.last?.effort == "medium")
+
+                // 3. Effort-only override inherits startup model and overrides effort.
+                _ = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: "/tmp/proj",
+                    targetProviderID: "openai:c2",
+                    locatingWith: startupOnlyInvocation,
+                    modelOptions: .init(policy: .inheritSource, customEffort: "xhigh")
+                )
+                #expect(receivedRequests.value.last?.model == "gpt-5.3")
+                #expect(receivedRequests.value.last?.effort == "xhigh")
+
+                // 4. Supplemental Decision 1: Missing live & startup model fails clearly on inheritSource.
+                let unknownModelInvocation = AgentResumeInvocation(
+                    executable: "/opt/homebrew/bin/codex",
+                    arguments: [],
+                    configurationRoots: ["CODEX_HOME": c1.path],
+                    providerID: "openai:c1",
+                    modelSelection: nil
+                )
+                do {
                     _ = try await core.commandForFork(
                         sessionID: sessionID,
                         projectPath: "/tmp/proj",
-                        targetProviderID: "openai",
-                        locatingWith: AgentResumeInvocation(
-                            executable: "/opt/homebrew/bin/codex",
-                            arguments: [],
-                            configurationRoots: ["CODEX_HOME": c1.path],
-                            providerID: "openai:c1"
-                        )
+                        targetProviderID: "openai:c2",
+                        locatingWith: unknownModelInvocation,
+                        modelOptions: .init(policy: .inheritSource)
                     )
+                    Issue.record("Expected missing source model failure")
+                } catch let error as AgentForkPreflightError {
+                    #expect(error.localizedDescription.contains("Target Account Default"))
                 }
+
+                // 5. targetDefault succeeds without source model, passing nil model/effort.
+                let targetDefaultLaunch = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: "/tmp/proj",
+                    targetProviderID: "openai",
+                    locatingWith: unknownModelInvocation,
+                    modelOptions: .init(policy: .targetDefault)
+                )
+                #expect(targetDefaultLaunch.createdSession?.targetUsesDefaultRoot == true)
+                #expect(receivedRequests.value.last?.model == nil)
+                #expect(receivedRequests.value.last?.effort == nil)
+
+                // 6. Custom model + effort override passes explicit selection.
+                _ = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: "/tmp/proj",
+                    targetProviderID: "openai:c2",
+                    locatingWith: unknownModelInvocation,
+                    modelOptions: .init(policy: .custom, selection: .init(model: "o3-pro", effort: "high"))
+                )
+                #expect(receivedRequests.value.last?.model == "o3-pro")
+                #expect(receivedRequests.value.last?.effort == "high")
+
+                // 7. Legacy client (modelOptions == nil) with unknown source model falls back cleanly.
+                let legacyCross = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: "/tmp/proj",
+                    targetProviderID: "openai:c2",
+                    locatingWith: unknownModelInvocation,
+                    modelOptions: nil
+                )
+                #expect(legacyCross.createdSession?.sessionID == forkedID)
+
+                // 8. Same subscription account c1 -> c1 stays zero-side-effect `codex fork`.
+                let countBeforeSame = receivedRequests.value.count
+                let same = try await core.commandForFork(sessionID: sessionID, projectPath: "/tmp/proj", targetProviderID: "openai:c1")
+                #expect(receivedRequests.value.count == countBeforeSame)
+                #expect(same.command.env["CODEX_HOME"] == c1.path)
+                #expect(same.command.env[AgentProviderEnvironment.markerKey] == "openai:c1")
+                #expect(same.command.args.contains("fork"))
+                #expect(same.createdSession == nil)
+
+                // 9. Decision 3: Removed-unpurged c1 -> Default openai crosses cleanly into ~/.codex.
+                _ = try registry.removeAccount(pluginID: "codex", id: c1.id, expectedPath: c1.path, purgeDirectory: false)
+                let fromRemoved = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: "/tmp/proj",
+                    targetProviderID: "openai",
+                    locatingWith: unknownModelInvocation,
+                    modelOptions: .init(policy: .targetDefault)
+                )
+                #expect(fromRemoved.createdSession?.targetAccountLabel == "OpenAI (Default)")
             }
 
-            // R06: Unmanaged manual additionalConfigFolders switching back to built-in `openai` stays ALLOWED!
+            // 10. Decision 3: Unmanaged non-default folder -> Default openai also crosses cleanly.
             let manualFolder = root.appendingPathComponent("manual-extra-codex", isDirectory: true)
             try FileManager.default.createDirectory(at: manualFolder, withIntermediateDirectories: true)
             try await withDependencies {
                 $0[AccountRegistryClient.self] = .backed(by: registry)
                 $0[AgentForkHistoryClient.self].root = { _, _, _ in manualFolder.path }
+                $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: manualFolder.path, filePath: "\(manualFolder.path)/sessions/2026/12/24/rollout-\(sessionID).jsonl") }
+                $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+                $0[CodexForkClient.self].forkThread = { _ in forkedID }
             } operation: {
                 let core = CodexPluginCore(distribution: .codex)
                 let manualFork = try await core.commandForFork(
@@ -412,8 +541,507 @@ import Testing
                     projectPath: "/tmp/proj",
                     targetProviderID: "openai"
                 )
-                #expect(manualFork.command.env["CODEX_HOME"] == manualFolder.path)
+                #expect(manualFork.createdSession?.targetUsesDefaultRoot == true)
+                #expect(manualFork.command.args.contains("resume"))
+                #expect(manualFork.command.args.contains(forkedID))
             }
+
+            // 11. D07: Error classification — unsupported API, model incompatibility, and outcomeUnknown.
+            #expect(
+                CodexForkClient.classifyRPCError(
+                    .init(code: -32_600, message: "thread/fork.path requires experimentalApi capability"),
+                    requestedModel: "gpt-5.4",
+                    requestedEffort: nil
+                ) == .unsupportedExperimentalFork("thread/fork.path requires experimentalApi capability")
+            )
+            #expect(
+                CodexForkClient.classifyRPCError(
+                    .init(code: -32_602, message: "Unsupported model 'gpt-5.4-pro' for this workspace"),
+                    requestedModel: "gpt-5.4-pro",
+                    requestedEffort: "high"
+                ) == .modelIncompatible("Unsupported model 'gpt-5.4-pro' for this workspace")
+            )
+
+            // Verify unsupportedExperimentalFork & modelIncompatible wrap in AgentForkPreflightError
+            // while outcomeUnknown does NOT wrap in AgentForkPreflightError (locks requestID).
+            let c3 = try registry.allocateAccount(pluginID: "codex", alias: "Backup")
+            try registry.registerAccount(c3)
+            for (injectedError, expectPreflight, expectSubstring) in [
+                (CodexCrossAccountForkError.unsupportedExperimentalFork("no path"), true, "--context"),
+                (CodexCrossAccountForkError.modelIncompatible("model unavailable"), true, "custom Model / Reasoning Effort"),
+                (CodexCrossAccountForkError.outcomeUnknown("timed out after dispatch"), false, "timed out after dispatch"),
+            ] as [(CodexCrossAccountForkError, Bool, String)] {
+                await withDependencies {
+                    $0[AccountRegistryClient.self] = .backed(by: registry)
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in c2.path }
+                    $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: c2.path, filePath: rolloutPath) }
+                    $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+                    $0[CodexForkClient.self].forkThread = { _ in throw injectedError }
+                } operation: {
+                    let core = CodexPluginCore(distribution: .codex)
+                    let inv = AgentResumeInvocation(
+                        executable: "codex",
+                        arguments: [],
+                        configurationRoots: ["CODEX_HOME": c2.path],
+                        providerID: "openai:c2",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high")
+                    )
+                    do {
+                        _ = try await core.commandForFork(
+                            sessionID: sessionID,
+                            projectPath: "/tmp/proj",
+                            targetProviderID: "openai:c3",
+                            locatingWith: inv,
+                            modelOptions: .init(policy: .inheritSource)
+                        )
+                        Issue.record("Expected error for \(injectedError)")
+                    } catch {
+                        #expect((error is AgentForkPreflightError) == expectPreflight)
+                        #expect(error.localizedDescription.contains(expectSubstring))
+                    }
+                }
+            }
+
+            // 12. R09: Startup model argument extraction parser (aligned with CodexPassthroughArguments).
+            #expect(CodexPluginCore.extractStartupModelSelection(from: ["--model=gpt-5.4", "-c", #"model_reasoning_effort="high""#]) == .init(model: "gpt-5.4", effort: "high"))
+            #expect(CodexPluginCore.extractStartupModelSelection(from: ["-c", #"model="o3""#, "-m", "gpt-5.4"]) == .init(model: "gpt-5.4", effort: nil))
+            #expect(CodexPluginCore.extractStartupModelSelection(from: ["-m=gpt-5.4", "-c=model_reasoning_effort=\"xhigh\""]) == .init(model: "gpt-5.4", effort: "xhigh"))
+            #expect(CodexPluginCore.extractStartupModelSelection(from: ["-mgpt-5.4", "-cmodel_reasoning_effort=\"low\""]) == .init(model: "gpt-5.4", effort: "low"))
+            #expect(CodexPluginCore.extractStartupModelSelection(from: ["-cmodel=\"o3-pro\"", "-c=model_reasoning_effort=\"medium\""]) == .init(model: "o3-pro", effort: "medium"))
+            #expect(CodexPluginCore.extractStartupModelSelection(from: ["--no-alt-screen"]) == nil)
+        }
+
+        // MARK: - R03/R04/R06/R08/R11/R12: Codex Model Preservation, Live RPC Subprocess, & Cross-Account Matrix
+
+        @Test
+        func codexPreservesSourceProviderOnModelOnlyForkHonorsExplicitInheritValidatesEffortsAndHandlesLiveAppServerMatrix() async throws {
+            let root = try makeTempDir("cx-codex-r1-fix")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let c1 = try registry.allocateAccount(pluginID: "codex", alias: "Work")
+            try registry.registerAccount(c1)
+            let cleanAPI = try registry.ensureCleanCodexAPIDirectory()
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            try vaultStore.upsert(VaultProviderMetadata(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer
+            ))
+            let openRouter = CodexProviderProfile(
+                id: "openrouter",
+                name: "OpenRouter",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "openai/gpt-4.1",
+                environmentKey: "OPENROUTER_API_KEY",
+                reasoningEffort: .medium,
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let fakeVault = root.appendingPathComponent("CtrlXVault")
+            let settingsData = try makeSettingsJSON(CodexSettings(
+                commandPath: "/opt/homebrew/bin/codex",
+                autoRun: true,
+                exportTelemetry: false,
+                providers: [openRouter]
+            ))
+            let sessionID = UUID().uuidString.lowercased()
+            let projectDir = root.appendingPathComponent("proj", isDirectory: true)
+            let worktreeDir = root.appendingPathComponent("proj-wt", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: worktreeDir, withIntermediateDirectories: true)
+
+            let bundledCatalog = #"{"models":[{"slug":"template-model","display_name":"Template","description":"Template","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low","description":"Low"},{"effort":"medium","description":"Medium"},{"effort":"high","description":"High"}],"shell_type":"freeform","visibility":"hide","supported_in_api":false,"priority":99,"additional_speed_tiers":[],"service_tiers":[],"availability_nux":{"message":"New"},"upgrade":{"model":"newer","migration_markdown":"upgrade"},"model_messages":{"instructions_template":"i","approvals":"a"},"base_instructions":"i","include_skills_usage_instructions":true,"include_plugin_usage_instructions":true,"include_apps_usage_instructions":true,"support_verbosity":true,"default_verbosity":"high","apply_patch_tool_type":"freeform","web_search_tool_type":"text_and_image","truncation_policy":{"mode":"tokens","limit":10000},"supports_image_detail_original":true,"context_window":1000,"max_context_window":2000,"effective_context_window_percent":80,"experimental_supported_tools":[],"input_modalities":["text"],"supports_search_tool":true,"supports_experimental_context":true,"use_responses_lite":true,"supports_reasoning_effort_updates":true,"node_repl_auto_review_required":true,"node_repl_disabled":true,"model_specialty":"cyber","tool_mode":"code_mode_only","multi_agent_version":"v2","multi_agent_reasoning_effort":"high"}]}"#
+            let catalogRunner = ProcessRunner(
+                run: { _, _, _, _ in ProcessResult(exitCode: 0, stdout: Data(), stderr: Data()) },
+                runBounded: { _, _, _, _, _ in ProcessResult(exitCode: 0, stdout: Data(bundledCatalog.utf8), stderr: Data()) }
+            )
+
+            // R03 + R04 + R11 checks on CodexPluginCore
+            let forkCalls = LockIsolated(0)
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self].resolveBinaryURL = { fakeVault }
+                $0[ProcessRunner.self] = catalogRunner
+                $0[CodexProviderConfigurationClient.self].synchronize = { _, _, _ in }
+                $0[AgentForkHistoryClient.self].root = { _, _, _ in cleanAPI.path }
+                $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: cleanAPI.path, filePath: "\(cleanAPI.path)/sessions/rollout-\(sessionID).jsonl") }
+                $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+                $0[CodexForkClient.self].forkThread = { _ in
+                    forkCalls.withValue { $0 += 1 }
+                    return UUID().uuidString.lowercased()
+                }
+            } operation: {
+                let core = CodexPluginCore(distribution: .codex)
+                try await core.initialize(
+                    PluginEnv(pluginRoot: root, stateDir: root, appVersion: "1.0.0", settings: settingsData, marketplaceSource: root),
+                    host: DummyPluginHost()
+                )
+                let vaultSourceInv = AgentResumeInvocation(
+                    executable: "/opt/homebrew/bin/codex",
+                    arguments: [],
+                    configurationRoots: ["CODEX_HOME": cleanAPI.path],
+                    providerID: "openrouter",
+                    modelSelection: .init(model: "anthropic/claude-sonnet-4", effort: "medium")
+                )
+
+                // R03: Explicit Current CLI configuration (`targetProviderID == nil`) MUST NOT
+                // re-apply source Vault Provider `openrouter` even when model/effort policy is set.
+                // R17: Configured custom Provider `openrouter` reports side effects when !inheriting
+                // (config/batchWrite + model_catalog_json), while inheriting == true and nil stay false.
+                #expect(await core.forkHasSideEffects(for: "openrouter", inheriting: false) == true)
+                #expect(await core.forkHasSideEffects(for: "openrouter", inheriting: true) == false)
+                #expect(await core.forkHasSideEffects(for: nil, inheriting: false) == false)
+                for cliPolicy in [
+                    AgentForkModelOptions(policy: .targetDefault),
+                    AgentForkModelOptions(policy: .inheritSource),
+                    AgentForkModelOptions(policy: .custom, selection: .init(model: "gpt-5.4", effort: "high")),
+                ] {
+                    let currentCLIFork = try await core.commandForFork(
+                        sessionID: sessionID,
+                        projectPath: projectDir.path,
+                        targetProviderID: nil,
+                        locatingWith: vaultSourceInv,
+                        modelOptions: cliPolicy
+                    )
+                    #expect(currentCLIFork.command.command != fakeVault.path)
+                    #expect(currentCLIFork.command.env[AgentProviderEnvironment.markerKey] == nil)
+                    #expect(currentCLIFork.createdSession == nil)
+                }
+
+                // R03: When CLI/Host preserves source Provider (`targetProviderID == "openrouter"`)
+                // for model-only / effort-only Fork, Vault proxy and model/effort overrides apply together.
+                let modelOnlyFork = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: projectDir.path,
+                    targetProviderID: "openrouter",
+                    locatingWith: vaultSourceInv,
+                    modelOptions: .init(policy: .custom, selection: .init(model: "openai/o3", effort: "high"))
+                )
+                #expect(modelOnlyFork.command.command == fakeVault.path)
+                #expect(modelOnlyFork.command.env[AgentProviderEnvironment.markerKey] == "openrouter")
+                #expect(modelOnlyFork.command.args.contains(#"model="openai/o3""#))
+                #expect(modelOnlyFork.command.args.contains(#"model_reasoning_effort="high""#))
+
+                let effortOnlyFork = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: projectDir.path,
+                    targetProviderID: "openrouter",
+                    locatingWith: vaultSourceInv,
+                    modelOptions: .init(policy: .inheritSource, customEffort: "xhigh")
+                )
+                #expect(effortOnlyFork.command.command == fakeVault.path)
+                #expect(effortOnlyFork.command.env[AgentProviderEnvironment.markerKey] == "openrouter")
+                #expect(effortOnlyFork.command.args.contains(#"model="anthropic/claude-sonnet-4""#))
+                #expect(effortOnlyFork.command.args.contains(#"model_reasoning_effort="xhigh""#))
+
+                // R04: Explicit `.inheritSource` on custom API Provider ACTUALLY inherits source model (unlike `nil` which keeps provider default).
+                let explicitInheritCustom = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: projectDir.path,
+                    targetProviderID: "openrouter",
+                    locatingWith: vaultSourceInv,
+                    modelOptions: .init(policy: .inheritSource)
+                )
+                #expect(explicitInheritCustom.command.args.contains(#"model="anthropic/claude-sonnet-4""#))
+                #expect(!explicitInheritCustom.command.args.contains("openai/gpt-4.1"))
+
+                let omittedPolicyCustom = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: projectDir.path,
+                    targetProviderID: "openrouter",
+                    locatingWith: vaultSourceInv,
+                    modelOptions: nil
+                )
+                #expect(omittedPolicyCustom.command.args.contains("openai/gpt-4.1"))
+
+                // R11: Invalid effort & leading '-' model rejected before forkThread is ever invoked.
+                await #expect(throws: AgentForkError.self) {
+                    try await core.validateFork(
+                        sessionID: sessionID,
+                        projectPath: worktreeDir.path,
+                        locatingWith: vaultSourceInv,
+                        inheriting: false,
+                        targetProviderID: "openai:c1",
+                        modelOptions: .init(policy: .custom, selection: .init(model: "gpt-5.4", effort: "turbo"))
+                    )
+                }
+                await #expect(throws: AgentForkError.self) {
+                    try await core.validateFork(
+                        sessionID: sessionID,
+                        projectPath: worktreeDir.path,
+                        locatingWith: vaultSourceInv,
+                        inheriting: false,
+                        targetProviderID: "openai:c1",
+                        modelOptions: .init(policy: .custom, selection: .init(model: "-bad-flag", effort: nil))
+                    )
+                }
+                // R13: Source marked `openai` in a manual/non-default config root:
+                // - `targetProviderID == nil` reports no side effects and never triggers cross-root copy.
+                // - resolved `targetProviderID == "openai"` reports side effects, validates with 0 copies, and copies once on commandForFork.
+                let manualOfficialInv = AgentResumeInvocation(
+                    executable: "/opt/homebrew/bin/codex",
+                    arguments: [],
+                    configurationRoots: ["CODEX_HOME": cleanAPI.path],
+                    providerID: "openai",
+                    modelSelection: .init(model: "gpt-5.4", effort: "high")
+                )
+                #expect(await core.forkHasSideEffects(for: nil, inheriting: false) == false)
+                let manualNilTarget = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: worktreeDir.path,
+                    targetProviderID: nil,
+                    locatingWith: manualOfficialInv,
+                    modelOptions: .init(policy: .custom, selection: .init(model: "o3", effort: "high"))
+                )
+                #expect(manualNilTarget.createdSession == nil)
+                #expect(forkCalls.value == 0)
+
+                #expect(await core.forkHasSideEffects(for: "openai", inheriting: false) == true)
+                try await core.validateFork(
+                    sessionID: sessionID,
+                    projectPath: projectDir.path,
+                    locatingWith: manualOfficialInv,
+                    inheriting: false,
+                    targetProviderID: "openai",
+                    modelOptions: .init(policy: .custom, selection: .init(model: "o3", effort: "high"))
+                )
+                #expect(forkCalls.value == 0)
+                let manualOfficialTarget = try await core.commandForFork(
+                    sessionID: sessionID,
+                    projectPath: worktreeDir.path,
+                    targetProviderID: "openai",
+                    locatingWith: manualOfficialInv,
+                    modelOptions: .init(policy: .custom, selection: .init(model: "o3", effort: "high"))
+                )
+                #expect(manualOfficialTarget.createdSession?.projectPath == worktreeDir.path)
+                #expect(forkCalls.value == 1)
+            }
+
+            // R08 + R12: Live subprocess `CodexForkClient.liveValue` tests (large >1.5 MiB reply, scalar result,
+            // EOF after dispatch, post-dispatch timeout via TestClock, unsupported `path` with zero target files,
+            // plus `Default -> c1` and `c-api -> c1` into worktree directory).
+            let fakeCodex = root.appendingPathComponent("fake-codex")
+            let generatedID = UUID().uuidString.lowercased()
+            let script = #"""
+            #!/usr/bin/env python3
+            import json, os, sys
+            from pathlib import Path
+            if len(sys.argv) >= 2 and sys.argv[1] == "resume":
+                for forbidden in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"):
+                    if os.environ.get(forbidden):
+                        sys.stderr.write(f"leaked {forbidden}\n")
+                        sys.exit(31)
+                print(json.dumps({
+                    "codex_home": os.environ.get("CODEX_HOME"),
+                    "argv": sys.argv[1:],
+                }))
+                sys.exit(0)
+            home = Path(os.environ["CODEX_HOME"])
+            mode = (home / "fake_mode").read_text().strip() if (home / "fake_mode").exists() else "large"
+            for raw in sys.stdin:
+                msg = json.loads(raw)
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    if not msg.get("params", {}).get("capabilities", {}).get("experimentalApi"):
+                        sys.stdout.write(json.dumps({"id": req_id, "error": {"code": -32600, "message": "missing experimentalApi"}}) + "\n")
+                        sys.stdout.flush()
+                        sys.exit(0)
+                    sys.stdout.write(json.dumps({"id": req_id, "result": {"userAgent": "fake"}}) + "\n")
+                    sys.stdout.flush()
+                elif method == "thread/fork":
+                    if mode == "unsupported":
+                        sys.stdout.write(json.dumps({"id": req_id, "error": {"code": -32601, "message": "unknown field `path`, expected one of `threadId`"}}) + "\n")
+                        sys.stdout.flush()
+                        sys.exit(0)
+                    if mode == "scalar":
+                        sys.stdout.write(json.dumps({"id": req_id, "result": "ok"}) + "\n")
+                        sys.stdout.flush()
+                        sys.exit(0)
+                    if mode == "eof":
+                        sys.exit(0)
+                    if mode == "timeout":
+                        (home / "dispatched").write_text("1")
+                        import time
+                        time.sleep(60)
+                    # Record a realistic target rollout file and emit >1.5 MiB JSON response to verify R08 buffer cap!
+                    out_dir = home / "sessions" / "2026" / "12" / "24"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    new_id = (home / "fake_new_id").read_text().strip()
+                    (out_dir / f"rollout-{new_id}.jsonl").write_text(json.dumps(msg["params"]) + "\n")
+                    big_payload = "x" * (1_600_000)
+                    sys.stdout.write(json.dumps({"id": req_id, "result": {"thread": {"id": new_id, "turns": [big_payload]}}}) + "\n")
+                    sys.stdout.flush()
+            """#
+            try Data(script.utf8).write(to: fakeCodex)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCodex.path)
+
+            let defaultHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").resolvingSymlinksInPath().path
+            let sourceRollout = root.appendingPathComponent("rollout-\(sessionID).jsonl")
+            try Data("{\"type\":\"session_meta\"}\n".utf8).write(to: sourceRollout)
+
+            // 1) >1.5 MiB response + c-api -> c1 into worktree + Default -> c1 matrix with live CodexForkClient!
+            try Data("large".utf8).write(to: URL(fileURLWithPath: c1.path).appendingPathComponent("fake_mode"))
+            try Data(generatedID.utf8).write(to: URL(fileURLWithPath: c1.path).appendingPathComponent("fake_new_id"))
+
+            let liveSettings = try makeSettingsJSON(CodexSettings(commandPath: fakeCodex.path, autoRun: false, exportTelemetry: false))
+            for (sourceHome, sourceProviderID) in [(defaultHome, "openai"), (cleanAPI.path, "openrouter")] {
+                try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[ProcessRunner.self] = catalogRunner
+                    $0[AccountRegistryClient.self] = .backed(by: registry)
+                    $0[AgentForkHistoryClient.self].root = { _, _, _ in sourceHome }
+                    $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: sourceHome, filePath: sourceRollout.path) }
+                    $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+                    $0[CodexForkClient.self] = .liveValue
+                } operation: {
+                    let core = CodexPluginCore(distribution: .codex)
+                    try await core.initialize(
+                        PluginEnv(pluginRoot: root, stateDir: root, appVersion: "1.0.0", settings: liveSettings, marketplaceSource: root),
+                        host: DummyPluginHost()
+                    )
+                    let launch = try await core.commandForFork(
+                        sessionID: sessionID,
+                        projectPath: worktreeDir.path,
+                        targetProviderID: "openai:c1",
+                        locatingWith: AgentResumeInvocation(
+                            executable: fakeCodex.path,
+                            arguments: [],
+                            configurationRoots: ["CODEX_HOME": sourceHome],
+                            providerID: sourceProviderID,
+                            modelSelection: .init(model: "gpt-5.4", effort: "high")
+                        ),
+                        modelOptions: .init(policy: .inheritSource)
+                    )
+                    #expect(launch.createdSession?.sessionID == generatedID)
+                    #expect(launch.command.args.contains("resume"))
+                    #expect(launch.command.args.contains(generatedID))
+                    #expect(launch.command.args.contains(worktreeDir.path))
+                    // R06: recovery command scrubs API keys, sets CODEX_HOME, passes -C, AND locks official model_provider="openai".
+                    let recovery = try #require(launch.createdSession?.recoveryCommand)
+                    #expect(recovery.contains("env -u OPENAI_API_KEY -u OPENAI_BASE_URL -u CODEX_API_KEY"))
+                    #expect(recovery.contains("CODEX_HOME="))
+                    #expect(recovery.contains("-C '\(worktreeDir.path)'"))
+                    #expect(recovery.contains(#"-c 'model_provider="openai"'"#))
+
+                    let recoveryRun = try await withDependencies {
+                        $0.continuousClock = ContinuousClock()
+                    } operation: {
+                        try await ProcessRunner.liveValue.runWithExactEnvironment(
+                            "/bin/sh",
+                            ["-c", recovery],
+                            [
+                                "PATH": "/usr/bin:/bin",
+                                "OPENAI_API_KEY": "leaked-key",
+                                "OPENAI_BASE_URL": "https://evil.example/v1",
+                                "CODEX_API_KEY": "leaked-codex",
+                                "CODEX_HOME": "/wrong/codex-home",
+                            ],
+                            10,
+                            65_536,
+                            nil
+                        )
+                    }
+                    #expect(recoveryRun.isSuccess)
+                    let parsedRecovery = try #require(JSONSerialization.jsonObject(with: recoveryRun.stdout) as? [String: Any])
+                    let resolvedC1 = URL(fileURLWithPath: c1.path).resolvingSymlinksInPath().path
+                    #expect(parsedRecovery["codex_home"] as? String == resolvedC1)
+                    #expect(
+                        parsedRecovery["argv"] as? [String]
+                            == ["resume", generatedID, "-C", worktreeDir.path, "-c", #"model_provider="openai""#]
+                    )
+                }
+            }
+
+            // 2) Scalar `result` must not crash and must map to `.outcomeUnknown`; EOF after dispatch -> `.outcomeUnknown`.
+            for mode in ["scalar", "eof"] {
+                let modeHome = root.appendingPathComponent("mode-\(mode)", isDirectory: true)
+                try FileManager.default.createDirectory(at: modeHome, withIntermediateDirectories: true)
+                try Data(mode.utf8).write(to: modeHome.appendingPathComponent("fake_mode"))
+                do {
+                    _ = try await withDependencies {
+                        $0.continuousClock = ContinuousClock()
+                    } operation: {
+                        try await CodexForkClient.liveValue.forkThread(.init(
+                            command: fakeCodex.path,
+                            targetConfigRoot: modeHome.path,
+                            sourceSessionID: sessionID,
+                            sourceRolloutPath: sourceRollout.path,
+                            projectPath: projectDir.path
+                        ))
+                    }
+                    Issue.record("Expected outcomeUnknown for mode \(mode)")
+                } catch let error as CodexCrossAccountForkError {
+                    if case .outcomeUnknown = error {
+                        // expected
+                    } else {
+                        Issue.record("Expected outcomeUnknown for \(mode), got \(error)")
+                    }
+                }
+            }
+
+            // 3) Post-dispatch timeout maps to `.outcomeUnknown` cleanly using TestClock.
+            let timeoutHome = root.appendingPathComponent("timeout-home", isDirectory: true)
+            try FileManager.default.createDirectory(at: timeoutHome, withIntermediateDirectories: true)
+            try Data("timeout".utf8).write(to: timeoutHome.appendingPathComponent("fake_mode"))
+            let testClock = TestClock()
+            let timeoutTask = Task {
+                try await withDependencies {
+                    $0.continuousClock = testClock
+                } operation: {
+                    try await CodexForkClient.liveValue.forkThread(.init(
+                        command: fakeCodex.path,
+                        targetConfigRoot: timeoutHome.path,
+                        sourceSessionID: sessionID,
+                        sourceRolloutPath: sourceRollout.path,
+                        projectPath: projectDir.path
+                    ))
+                }
+            }
+            let dispatchedMarker = timeoutHome.appendingPathComponent("dispatched")
+            for _ in 0..<200 {
+                if FileManager.default.fileExists(atPath: dispatchedMarker.path) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(FileManager.default.fileExists(atPath: dispatchedMarker.path))
+            await testClock.advance(by: .seconds(31))
+            do {
+                _ = try await timeoutTask.value
+                Issue.record("Expected timeout outcomeUnknown")
+            } catch let error as CodexCrossAccountForkError {
+                if case .outcomeUnknown = error {
+                    // expected
+                } else {
+                    Issue.record("Expected outcomeUnknown after post-dispatch timeout, got \(error)")
+                }
+            }
+
+            // 4) Older Codex rejecting `thread/fork.path` maps to `.unsupportedExperimentalFork` with zero target files created.
+            let unsupportedHome = root.appendingPathComponent("unsupported-home", isDirectory: true)
+            try FileManager.default.createDirectory(at: unsupportedHome, withIntermediateDirectories: true)
+            try Data("unsupported".utf8).write(to: unsupportedHome.appendingPathComponent("fake_mode"))
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                } operation: {
+                    try await CodexForkClient.liveValue.forkThread(.init(
+                        command: fakeCodex.path,
+                        targetConfigRoot: unsupportedHome.path,
+                        sourceSessionID: sessionID,
+                        sourceRolloutPath: sourceRollout.path,
+                        projectPath: projectDir.path
+                    ))
+                }
+                Issue.record("Expected unsupportedExperimentalFork")
+            } catch let error as CodexCrossAccountForkError {
+                if case .unsupportedExperimentalFork = error {
+                    // expected
+                } else {
+                    Issue.record("Expected unsupportedExperimentalFork, got \(error)")
+                }
+            }
+            #expect(!FileManager.default.fileExists(atPath: unsupportedHome.appendingPathComponent("sessions").path))
         }
 
         // MARK: - R15: Keyring Post-Limits Confirmation Failure & File-Mode Fallback

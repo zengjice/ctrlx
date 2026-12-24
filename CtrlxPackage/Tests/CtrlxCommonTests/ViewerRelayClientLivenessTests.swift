@@ -61,13 +61,33 @@ struct ViewerRelayClientLivenessTests {
         #expect(upgrades.inboundFrames == before)
         try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsAgentHandoff: true, supportsSameAgentContextFork: true)))
         try #require(await waitUntil { client.hostSupportsSameAgentContextFork })
+
+        // D04: Fork model customization is refused before transmission to an older Host.
+        let customModelFork = ForkAgentSession(
+            source: source,
+            targetProviderID: "openai:c2",
+            modelPolicy: .custom,
+            modelSelection: .init(model: "gpt-5.4", effort: "high")
+        )
+        let beforeCustom = upgrades.inboundFrames
+        if
+            case let .failure(error as ViewerRelayClientError) = await client.sendCommand(customModelFork, paneId: "", timeout: 0.2),
+            case let .commandFailed(message) = error {
+            #expect(message.contains("Model and Reasoning Effort"))
+        } else {
+            Issue.record("Custom Fork model options must be refused before transmission to an older Host")
+        }
+        #expect(upgrades.inboundFrames == beforeCustom)
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsAgentHandoff: true, supportsSameAgentContextFork: true, supportsAgentForkModelCustomization: true)))
+        try #require(await waitUntil { client.hostSupportsAgentForkModelCustomization })
         try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsAgentHandoff: true)))
-        try #require(await waitUntil { !client.hostSupportsSameAgentContextFork })
-        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsSameAgentContextFork: true)))
-        try #require(await waitUntil { client.hostSupportsSameAgentContextFork })
+        try #require(await waitUntil { !client.hostSupportsSameAgentContextFork && !client.hostSupportsAgentForkModelCustomization })
+        try await upgrades.send(.sessionState(.init(pairId: connection.id, paneStates: [:], supportsSameAgentContextFork: true, supportsAgentForkModelCustomization: true)))
+        try #require(await waitUntil { client.hostSupportsSameAgentContextFork && client.hostSupportsAgentForkModelCustomization })
         try await upgrades.send(.hostDisconnected)
         try #require(await waitUntil { !client.isHostConnected })
         #expect(!client.hostSupportsSameAgentContextFork)
+        #expect(!client.hostSupportsAgentForkModelCustomization)
     }
 
     @Test("Workflow capabilities remain unknown until the current Host snapshot arrives")

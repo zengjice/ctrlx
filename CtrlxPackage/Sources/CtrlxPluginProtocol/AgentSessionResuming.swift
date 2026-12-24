@@ -71,6 +71,8 @@ public struct AgentResumeInvocation: Sendable {
     /// Verified live model selection for native Fork or Resume. Plugins encode
     /// only supported model/effort options into the recovery descriptor.
     public var modelSelection: AgentModelSelection?
+    /// Verified live working directory of the source Agent pane when available.
+    public var workingDirectory: String?
 
     public init(
         executable: String,
@@ -79,7 +81,8 @@ public struct AgentResumeInvocation: Sendable {
         providerID: String? = nil,
         version: String? = nil,
         processVersion: String? = nil,
-        modelSelection: AgentModelSelection? = nil
+        modelSelection: AgentModelSelection? = nil,
+        workingDirectory: String? = nil
     ) {
         self.executable = executable
         self.arguments = arguments
@@ -88,6 +91,7 @@ public struct AgentResumeInvocation: Sendable {
         self.version = version
         self.processVersion = processVersion
         self.modelSelection = modelSelection
+        self.workingDirectory = workingDirectory
     }
 }
 

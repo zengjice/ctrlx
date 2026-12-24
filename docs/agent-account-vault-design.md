@@ -203,7 +203,9 @@ flowchart LR
   - `CodexNativeChatLaunch.executable(_:)` 同步支持先剥离外层 `CtrlXVault proxy ... --` 再解析内层 `native_chat.py` / `codex` 可执行路径。
 - **Codex CLI 启动细节（新建 vs Fork/Resume 区分目录！）**：
   - 复用 `CodexPluginCore.swift` 现有的 `-c model_providers.<id>.*` 注入与默认 `--no-daemon`、`--dangerously-bypass-hook-trust`，将 `base_url` 参数写为占位令牌 `-c model_providers.<id>.base_url="__CTRLX_VAULT_BASE_URL__"`（由 `CtrlXVault` 替换为 `http://127.0.0.1:<port>`），外层包 `CtrlXVault`，内层保留 `native_chat.py` 控制面；
-  - **目录规则**：**新建**按量 API 会话将 `CODEX_HOME` 设为不含 `auth.json` 的 `~/.ctrlx/a/c-api`；**Fork / Resume** 既有会话切到自定义 API Provider 时，**必须保留源会话的 `configurationRoot`（`CODEX_HOME`）**，否则 `codex fork` / `codex resume` 找不到源 rollout 文件（已有 `requires_openai_auth=false` + `model_provider=<id>` 隔离官方登录态）；
+  - **目录规则**：**新建**按量 API 会话将 `CODEX_HOME` 设为不含 `auth.json` 的 `~/.ctrlx/a/c-api`；**同账号 Fork / Resume** 或从官方订阅 Fork 切到自定义 API Provider 时保留源会话的 `configurationRoot`（`CODEX_HOME`）；**跨官方订阅号原生 Fork**（源与目标 `CODEX_HOME` 不同，含 `Default ↔ cN`、`c1 ↔ c2`、`c-api → Default/cN`）则在目标 `CODEX_HOME` 下经 `codex app-server`（`capabilities: {"experimentalApi": true}`）调用 `thread/fork(path: <源 rollout>, cwd, modelProvider: "openai", model?, config?)` 在目标目录生成全新 UUID 分叉会话，源目录全程只读、目标目录不残留源 `sessionID`，随后以 `codex resume <newID>` 启动；旧版 Codex 不支持 `thread/fork.path` 时清晰报错提示升级或改用 Context Fork（`--context`）。
+  - **Claude Code 跨官方订阅号原生 Fork**：源与目标 `CLAUDE_CONFIG_DIR` 不同时，按 Claude 路径编码规则（含符号规范化与 >200 字符哈希后缀）原子克隆源 `.jsonl`（重写顶层 `sessionId` 为新 UUID、兼容源会话实时追加未换行尾行、同步克隆可选 `<sourceSessionID>/` 伴随目录并在失败时完整回滚），随后在目标 `CLAUDE_CONFIG_DIR`（Default 目标照旧 `unset CLAUDE_CONFIG_DIR`）下以 `claude --resume <newID>` 启动。
+  - **Fork 模型与推理强度策略及失败保护**：原生 Fork 支持三档模型策略（`inherit_source` 优先实时模型、其次可确认启动模型；`target_default` 目标账号默认；`custom` 自定义模型与推理强度），经 `SessionStateMessage.supportsAgentForkModelCustomization` 做新旧 Host 能力门控；默认继承策略下若无法确定源模型或目标拒绝模型/推理强度，报错引导用户切换目标默认或自定义后重试；若目标新会话已完整创建但后续打开 tmux 窗口失败，保留目标完整会话并向用户汇报目标账号、新会话 ID 及恢复命令，且锁定 `requestID` 不重复复制。
   - `CodexProviderConfigurationClient.synchronize` **绝不**将临时 `127.0.0.1` 端口写入任何 `config.toml`；
   - 向子进程注入 `profile.environmentKey=<placeholder>` 与 `CTRLX_AGENT_PROVIDER_ID=<providerID>`。
 - **Claude Code 启动细节**：

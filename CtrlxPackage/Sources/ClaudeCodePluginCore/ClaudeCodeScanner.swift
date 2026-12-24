@@ -165,17 +165,28 @@ struct ClaudeCodeScanner {
     /// The mtime of the most recent `.jsonl` transcript for the project, or `nil`
     /// when no session directory / transcripts exist.
     private func lastUsedTimestamp(projectPath: String, sessionBasePath: URL) -> Date? {
-        // Claude Code encodes the project path by replacing "/" with "-".
-        let folderName = projectPath.replacingOccurrences(of: "/", with: "-")
-        let projectSessionDir = sessionBasePath.appendingPathComponent(folderName)
-
-        var isDirectory: ObjCBool = false
-        guard
-            fileManager.fileExists(atPath: projectSessionDir.path, isDirectory: &isDirectory),
-            isDirectory.boolValue
-        else { return nil }
-
-        return mostRecentSessionDate(in: projectSessionDir)
+        let candidates = [
+            ClaudeProjectPathEncoder.encode(projectPath),
+            projectPath.replacingOccurrences(of: "/", with: "-"),
+        ]
+        var seen = Set<String>()
+        var latest: Date?
+        for folderName in candidates where seen.insert(folderName).inserted {
+            let projectSessionDir = sessionBasePath.appendingPathComponent(folderName)
+            var isDirectory: ObjCBool = false
+            guard
+                fileManager.fileExists(atPath: projectSessionDir.path, isDirectory: &isDirectory),
+                isDirectory.boolValue
+            else { continue }
+            if let date = mostRecentSessionDate(in: projectSessionDir) {
+                if let current = latest {
+                    latest = max(current, date)
+                } else {
+                    latest = date
+                }
+            }
+        }
+        return latest
     }
 
     private func mostRecentSessionDate(in directory: URL) -> Date? {

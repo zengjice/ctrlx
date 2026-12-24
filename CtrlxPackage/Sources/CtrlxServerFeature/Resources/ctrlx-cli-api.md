@@ -1309,12 +1309,16 @@ the same verified source, Provider/worktree inspection and context preview as th
 Mac/iOS panel. `agent fork start` uses `agent.fork`; required params are
 `request_id` (stable UUID) and `conversation_id` (source sessionID from prepare).
 Optional params: `name`, `target_agent`, `context`, `provider`,
-`inherit_configuration`, `directory`, `worktree`, `expected_head`,
+`inherit_configuration`, `default_configuration`, `model_policy` (`inherit_source` | `target_default` | `custom`),
+`model`, `effort`, `directory`, `worktree`, `expected_head`,
 `allow_uncommitted`, `prompt`, `pinned_items`, `return_to`. Worktree requires its
 prepared HEAD and excludes directory; dirty files require explicit confirmation.
 Context forks use portable history for the same Agent; another target Agent uses
-handoff. Native forks inherit live model/effort/Provider unless CLI defaults or
-another Provider are selected. Return requires the prepared target Agent and
+handoff. Native forks (including cross-subscription Codex and Claude Code forks)
+inherit verified live or startup model/effort by default unless
+`--default-configuration` (`model_policy: target_default`) or `--model`/`--effort`
+are supplied; specifying only `--effort` inherits the verified source model and
+overrides its reasoning effort. Return requires the prepared target Agent and
 handoff UUID, retaining that target's tab/configuration. All launch validation,
 request-ID deduplication, native history and context delivery reuse
 `AgentForkService`/`AgentHandoffService`. Retry an unchanged request ID after a

@@ -144,6 +144,7 @@ final public class RoomStore {
     public private(set) var hostsSupportingAgentFork: Set<String> = []
     public private(set) var hostsSupportingAgentHandoff: Set<String> = []
     public private(set) var hostsSupportingSameAgentContextFork: Set<String> = []
+    public private(set) var hostsSupportingAgentForkModelCustomization: Set<String> = []
     public private(set) var hostsSupportingAgentRestart: Set<String> = []
     public private(set) var hostsSupportingAgentLogout: Set<String> = []
     public private(set) var hostsSupportingAgentForkDirectory: Set<String> = []
@@ -809,6 +810,7 @@ final public class RoomStore {
         }
         setCapability(\.hostsSupportingAgentFork, hostId: hostId, supported: state.supportsAgentFork == true)
         setCapability(\.hostsSupportingSameAgentContextFork, hostId: hostId, supported: state.supportsSameAgentContextFork == true)
+        setCapability(\.hostsSupportingAgentForkModelCustomization, hostId: hostId, supported: state.supportsAgentForkModelCustomization == true)
         setCapability(\.hostsSupportingAgentHandoff, hostId: hostId, supported: state.supportsAgentHandoff == true)
         setCapability(\.hostsSupportingAgentRestart, hostId: hostId, supported: state.supportsAgentRestart == true)
         setCapability(\.hostsSupportingAgentLogout, hostId: hostId, supported: state.supportsAgentLogout == true)
@@ -919,6 +921,7 @@ final public class RoomStore {
         setCapability(\.hostsSupportingAgentFork, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingAgentHandoff, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingSameAgentContextFork, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingAgentForkModelCustomization, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingAgentRestart, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingAgentLogout, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingAgentForkDirectory, hostId: hostId, supported: false)
@@ -1454,7 +1457,8 @@ final public class RoomStore {
         hostID: String,
         isConnected: Bool,
         requiresDirectory: Bool = false,
-        requiresHandoff: Bool = false
+        requiresHandoff: Bool = false,
+        requiresModelCustomization: Bool = false
     ) -> String? {
         guard isConnected else { return "Host is offline. Reconnect before forking an Agent." }
         guard hostsSupportingAgentFork.contains(hostID) else { return "Update this Host to fork Agent conversations." }
@@ -1463,6 +1467,9 @@ final public class RoomStore {
         }
         if requiresHandoff, !hostsSupportingAgentHandoff.contains(hostID) {
             return "Update this Host to hand off conversations across Agents."
+        }
+        if requiresModelCustomization, !hostsSupportingAgentForkModelCustomization.contains(hostID) {
+            return "Update this Host to customize Model and Reasoning Effort when Forking."
         }
         return nil
     }

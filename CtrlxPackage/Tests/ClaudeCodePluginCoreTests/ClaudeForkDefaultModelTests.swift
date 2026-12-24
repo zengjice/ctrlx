@@ -26,7 +26,8 @@ struct ClaudeForkDefaultModelTests {
     @Test("Fork reads the target CLI model without a prompt or conversation", arguments: [false, true])
     func defaultModel(official: Bool) async throws {
         let id = UUID().uuidString
-        let root = "/source/claude"
+        let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude").resolvingSymlinksInPath().path
+        let root = official ? defaultRoot : "/source/claude"
         try await withDependencies {
             $0[AgentForkHistoryClient.self].root = { _, _, _ in root }
             $0[ProcessRunner.self].runWithExactEnvironment = { executable, arguments, _, timeout, limit, input in
@@ -39,11 +40,13 @@ struct ClaudeForkDefaultModelTests {
                 #expect(script.contains("{\"disableAllHooks\":true}"))
                 #expect(script.contains("--strict-mcp-config") && script.contains("{\"mcpServers\":{}}"))
                 #expect(!script.contains("--resume") && !script.contains(id))
-                #expect(script.contains("export CLAUDE_CONFIG_DIR='/source/claude'"))
-                #expect(script.contains("unset CLAUDECODE"))
                 if official {
+                    #expect(script.contains("unset 'CLAUDE_CONFIG_DIR'"))
                     #expect(script.contains("unset 'ANTHROPIC_MODEL'") && script.contains("unset 'ANTHROPIC_API_KEY'"))
+                } else {
+                    #expect(script.contains("export CLAUDE_CONFIG_DIR='/source/claude'"))
                 }
+                #expect(script.contains("unset CLAUDECODE"))
                 #expect(timeout == 15 && limit == 2 * 1_024 * 1_024)
                 let requests = try #require(input).split(separator: 10).map { try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
                 #expect(requests.count == 2)
@@ -56,7 +59,12 @@ struct ClaudeForkDefaultModelTests {
             )
             #expect(launch.command.args == ["--resume", id, "--fork-session"])
             #expect(launch.command.env["ANTHROPIC_MODEL"] == "target-model")
-            #expect(launch.command.env["CLAUDE_CONFIG_DIR"] == root)
+            if official {
+                #expect(launch.command.env["CLAUDE_CONFIG_DIR"] == nil)
+                #expect(launch.unsetEnvironment.contains("CLAUDE_CONFIG_DIR"))
+            } else {
+                #expect(launch.command.env["CLAUDE_CONFIG_DIR"] == root)
+            }
         }
     }
 
@@ -121,8 +129,10 @@ struct ClaudeForkDefaultModelTests {
         let response = try Self.response(model: nil, appliedModel: model)
         #expect(try ClaudeForkDefaultModel.parse(response) == model)
         let id = UUID().uuidString
+        let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude").resolvingSymlinksInPath().path
+        let root = official ? defaultRoot : "/source/claude"
         let launch = try await withDependencies {
-            $0[AgentForkHistoryClient.self].root = { _, _, _ in "/source/claude" }
+            $0[AgentForkHistoryClient.self].root = { _, _, _ in root }
             $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
                 ProcessResult(exitCode: 0, stdout: response, stderr: Data())
             }

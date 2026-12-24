@@ -208,6 +208,10 @@
                 guard let self else { throw AgentForkError("Host is shutting down.") }
                 return try await self.prepareAgentFork(source, expectedWorkspacePane: source.workspaceIdentity)
             },
+            sourceProviderID: { [weak self] source in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.agentForkSourceInvocation(source).providerID
+            },
             fork: { [weak self] request in
                 guard let self else { throw AgentForkError("Host is shutting down.") }
                 return try await self.forkAgentSession(request, expectedWorkspacePane: request.source.workspaceIdentity)
@@ -299,6 +303,25 @@
                         return await selecting.providerOptions()
                     }
                     return []
+                },
+                providerModelOptions: { [weak self] pluginID in
+                    guard let self, let core = pluginRegistry?.core(pluginID) else { return [:] }
+                    let options = agentProviderPresentation(id: pluginID).options
+                    var catalog: [String: [AgentModelOption]] = [:]
+                    if let codex = core as? CodexPluginCore {
+                        for option in options where option.kind == .customAPI {
+                            if let models = await codex.customProviderModelOptions(providerID: option.id), !models.isEmpty {
+                                catalog[option.id] = models
+                            }
+                        }
+                    } else if let claude = core as? ClaudeCodePluginCore {
+                        for option in options where option.kind == .customAPI {
+                            if let models = await claude.customProviderModelOptions(providerID: option.id), !models.isEmpty {
+                                catalog[option.id] = models
+                            }
+                        }
+                    }
+                    return catalog
                 },
                 launch: { [weak self] source, windowName, prepared, providerID, creationID, inheritsSource in
                     guard let self else { throw OrbieSessionPlacement.NotStarted(reason: "Host is shutting down.") }
@@ -5361,6 +5384,7 @@
                     supportsAgentForkInheritance: true,
                     supportsAgentHandoff: true,
                     supportsSameAgentContextFork: true,
+                    supportsAgentForkModelCustomization: true,
                     supportsAgentRestart: true,
                     supportsAgentLogout: true,
                     supportsAgentForkDirectory: true,

@@ -112,17 +112,46 @@ public struct AgentForkWorktree: Codable, Sendable, Equatable {
     }
 }
 
+public enum AgentForkModelPolicy: String, Codable, Sendable, Equatable {
+    /// Inherit the source session's verified model and reasoning effort
+    /// (live model first, then confirmable startup model).
+    case inheritSource = "inherit_source"
+    /// Use the target account/Provider's own default model and reasoning effort.
+    case targetDefault = "target_default"
+    /// Use the caller's explicit `modelSelection`.
+    case custom
+}
+
 public struct AgentForkPreparation: Codable, Sendable, Equatable {
     public struct SourceSettings: Codable, Sendable, Equatable {
+        public enum ModelSource: String, Codable, Sendable, Equatable {
+            case live
+            case startup
+        }
+
         public let providerID: String?
         public let modelSelection: AgentModelSelection?
         /// Native catalog name for display; the selection retains its canonical ID.
         public let modelName: String?
+        /// Indicates whether `modelSelection` came from live runtime reporting or
+        /// confirmable startup arguments. Older Hosts omit this field.
+        public let modelSource: ModelSource?
+        /// Native model catalog observed from the source session for Fork model
+        /// customization. Older Hosts omit this field.
+        public let modelOptions: [AgentModelOption]?
 
-        public init(providerID: String?, modelSelection: AgentModelSelection?, modelName: String? = nil) {
+        public init(
+            providerID: String?,
+            modelSelection: AgentModelSelection?,
+            modelName: String? = nil,
+            modelSource: ModelSource? = nil,
+            modelOptions: [AgentModelOption]? = nil
+        ) {
             self.providerID = providerID
             self.modelSelection = modelSelection
             self.modelName = modelName
+            self.modelSource = modelSource
+            self.modelOptions = modelOptions
         }
     }
 
@@ -137,6 +166,9 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
     public let handoffPreview: AgentHandoffPreview?
     public let handoffUnavailableReason: String?
     public let handoffReturnTargets: [AgentHandoffReturnTarget]?
+    /// Optional per-Provider static model catalogs (e.g. configured custom API Providers)
+    /// collected without invoking CtrlXVault or Touch ID. Older Hosts omit this field.
+    public let providerModelOptions: [String: [AgentModelOption]]?
 
     public init(
         source: AgentForkSource,
@@ -147,7 +179,8 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
         handoffTargets: [AgentHandoffTargetOption]? = nil,
         handoffPreview: AgentHandoffPreview? = nil,
         handoffUnavailableReason: String? = nil,
-        handoffReturnTargets: [AgentHandoffReturnTarget]? = nil
+        handoffReturnTargets: [AgentHandoffReturnTarget]? = nil,
+        providerModelOptions: [String: [AgentModelOption]]? = nil
     ) {
         self.source = source
         self.worktree = worktree
@@ -158,6 +191,7 @@ public struct AgentForkPreparation: Codable, Sendable, Equatable {
         self.handoffPreview = handoffPreview
         self.handoffUnavailableReason = handoffUnavailableReason
         self.handoffReturnTargets = handoffReturnTargets
+        self.providerModelOptions = providerModelOptions
     }
 }
 
@@ -213,6 +247,18 @@ public struct ForkAgentSession: CommandSpec, Equatable {
     /// Historical item IDs explicitly pinned by the user into the handoff budget.
     public let pinnedItemIDs: [String]?
     public let returnToHandoffID: UUID?
+    /// Native Fork model policy (inherit source, target account default, or custom).
+    /// Older Hosts ignore this field; Viewers gate it behind `supportsAgentForkModelCustomization`.
+    public let modelPolicy: AgentForkModelPolicy?
+    /// Explicit model + optional reasoning effort used when `modelPolicy == .custom`.
+    public let modelSelection: AgentModelSelection?
+    /// Reasoning effort override combined with the inherited source model when
+    /// `modelPolicy == .inheritSource` (e.g. CLI `--effort high` without `--model`).
+    public let customEffort: String?
+
+    public var usesForkModelCustomization: Bool {
+        modelPolicy != nil || modelSelection != nil || customEffort != nil
+    }
 
     public var isCrossAgentHandoff: Bool {
         guard let targetPluginID else { return false }
@@ -231,7 +277,10 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         useContextFork: Bool? = nil,
         continuationPrompt: String? = nil,
         pinnedItemIDs: [String]? = nil,
-        returnToHandoffID: UUID? = nil
+        returnToHandoffID: UUID? = nil,
+        modelPolicy: AgentForkModelPolicy? = nil,
+        modelSelection: AgentModelSelection? = nil,
+        customEffort: String? = nil
     ) {
         self.requestID = requestID
         self.source = source
@@ -245,6 +294,16 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         self.continuationPrompt = continuationPrompt
         self.pinnedItemIDs = pinnedItemIDs
         self.returnToHandoffID = returnToHandoffID
+        self.modelPolicy = modelPolicy
+        self.modelSelection = modelSelection
+        self.customEffort = customEffort
+    }
+
+    private static func isValidModelToken(_ value: String, maxBytes: Int) -> Bool {
+        !value.isEmpty
+            && !value.hasPrefix("-")
+            && value.utf8.count <= maxBytes
+            && !value.unicodeScalars.contains { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }
     }
 
     public func validateName() throws {
@@ -256,13 +315,16 @@ public struct ForkAgentSession: CommandSpec, Equatable {
         if returnToHandoffID != nil {
             guard
                 targetPluginID != nil, windowName == nil, worktree == nil, workingDirectory == nil,
-                targetProviderID == nil, inheritsSourceConfiguration != true else {
+                targetProviderID == nil, inheritsSourceConfiguration != true, !usesForkModelCustomization else {
                 throw AgentForkError("Continuing a previous Agent keeps its tab, directory and configuration.")
             }
         }
         if isCrossAgentHandoff {
             if inheritsSourceConfiguration == true {
                 throw AgentForkError("Cross-Agent handoff cannot inherit the source Agent's runtime configuration.")
+            }
+            if usesForkModelCustomization {
+                throw AgentForkError("Custom Fork model and reasoning effort options are only supported for native Fork.")
             }
             guard let targetPluginID, AgentForkSource.handoffSupportedPluginIDs.contains(targetPluginID) else {
                 throw AgentForkError("Choose a supported target Agent for context handoff.")
@@ -291,6 +353,47 @@ public struct ForkAgentSession: CommandSpec, Equatable {
             }
             if inheritsSourceConfiguration == true, targetProviderID != nil {
                 throw AgentForkError("An inherited Fork must keep its source Provider.")
+            }
+            if inheritsSourceConfiguration == true {
+                if modelPolicy == .targetDefault || modelPolicy == .custom || modelSelection != nil || customEffort != nil {
+                    throw AgentForkError("An inherited Fork cannot override model policy or custom model settings.")
+                }
+            }
+            if let modelSelection {
+                guard Self.isValidModelToken(modelSelection.model, maxBytes: 199) else {
+                    throw AgentForkError("Choose a valid custom model ID without spaces or control characters.")
+                }
+                if let effort = modelSelection.effort {
+                    guard Self.isValidModelToken(effort, maxBytes: 64) else {
+                        throw AgentForkError("Choose a valid reasoning effort without spaces or control characters.")
+                    }
+                }
+            }
+            if let customEffort {
+                guard Self.isValidModelToken(customEffort, maxBytes: 64) else {
+                    throw AgentForkError("Choose a valid reasoning effort without spaces or control characters.")
+                }
+                guard modelSelection == nil else {
+                    throw AgentForkError("Specify reasoning effort inside the custom model selection instead of customEffort.")
+                }
+            }
+            switch modelPolicy {
+            case .custom:
+                guard modelSelection != nil, customEffort == nil else {
+                    throw AgentForkError("Custom Fork model policy requires a custom model ID.")
+                }
+            case .targetDefault:
+                guard modelSelection == nil, customEffort == nil else {
+                    throw AgentForkError("Target default model policy cannot be combined with custom model or reasoning effort overrides.")
+                }
+            case .inheritSource:
+                guard modelSelection == nil else {
+                    throw AgentForkError("Inherit source model policy cannot be combined with a custom model selection.")
+                }
+            case nil:
+                guard modelSelection == nil else {
+                    throw AgentForkError("Custom model selection requires modelPolicy = custom.")
+                }
             }
         }
         if let windowName {

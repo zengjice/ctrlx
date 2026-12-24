@@ -14,6 +14,7 @@ public struct AgentForkConfiguration: Identifiable {
     let directorySource: RoomDirectorySource?
     let hostSupportsHandoff: Bool
     let hostSupportsSameAgentContextFork: Bool
+    let hostSupportsForkModelCustomization: Bool
     let prepare: @MainActor (AgentForkSource) async throws -> AgentForkPreparation
     let fork: @MainActor (ForkAgentSession) async throws -> Void
 
@@ -22,6 +23,7 @@ public struct AgentForkConfiguration: Identifiable {
         directorySource: RoomDirectorySource? = nil,
         hostSupportsHandoff: Bool = false,
         hostSupportsSameAgentContextFork: Bool = false,
+        hostSupportsForkModelCustomization: Bool = false,
         prepare: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation,
         fork: @escaping @MainActor (ForkAgentSession) async throws -> Void
     ) {
@@ -29,6 +31,7 @@ public struct AgentForkConfiguration: Identifiable {
         self.directorySource = directorySource
         self.hostSupportsHandoff = hostSupportsHandoff
         self.hostSupportsSameAgentContextFork = hostSupportsSameAgentContextFork
+        self.hostSupportsForkModelCustomization = hostSupportsForkModelCustomization
         self.prepare = prepare
         self.fork = fork
     }
@@ -88,7 +91,10 @@ public struct AgentForkConfiguration: Identifiable {
         useContextFork: Bool = false,
         continuationPrompt: String? = nil,
         pinnedItemIDs: [String] = [],
-        returnToHandoffID: UUID? = nil
+        returnToHandoffID: UUID? = nil,
+        modelPolicy: AgentForkModelPolicy? = nil,
+        modelSelection: AgentModelSelection? = nil,
+        customEffort: String? = nil
     ) throws -> ForkAgentSession {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if useContextFork {
@@ -96,6 +102,12 @@ public struct AgentForkConfiguration: Identifiable {
                 hostSupportsHandoff, hostSupportsSameAgentContextFork,
                 source.supportsHandoff, targetPluginID == source.pluginID, returnToHandoffID == nil else {
                 throw AgentForkError("Context Fork for this Agent is unavailable on this Host.")
+            }
+        }
+        let hasModelCustomization = modelPolicy != nil || modelSelection != nil || customEffort != nil
+        if hasModelCustomization {
+            guard hostSupportsForkModelCustomization else {
+                throw AgentForkError("Update this Host to customize Model and Reasoning Effort when Forking.")
             }
         }
         if let returnToHandoffID {
@@ -184,14 +196,24 @@ public struct AgentForkConfiguration: Identifiable {
         }
 
         let sourceSettings = preparation?.source == source ? preparation?.sourceSettings : nil
-        let inheritsSource = sourceSettings.map { $0.providerID == targetProviderID } ?? false
+        let overridesModelAwayFromSource = modelPolicy == .targetDefault
+            || modelPolicy == .custom
+            || modelSelection != nil
+            || customEffort != nil
+        let inheritsSource = (sourceSettings.map { $0.providerID == targetProviderID } ?? false) && !overridesModelAwayFromSource
+        let effectiveModelPolicy: AgentForkModelPolicy? = inheritsSource ? nil : (hostSupportsForkModelCustomization ? modelPolicy : nil)
+        let effectiveModelSelection: AgentModelSelection? = inheritsSource ? nil : (hostSupportsForkModelCustomization ? modelSelection : nil)
+        let effectiveCustomEffort: String? = inheritsSource ? nil : (hostSupportsForkModelCustomization ? customEffort : nil)
         let request = ForkAgentSession(
             source: source,
             windowName: name,
             worktree: worktree,
             workingDirectory: targetDirectory,
             targetProviderID: inheritsSource ? nil : targetProviderID,
-            inheritsSourceConfiguration: inheritsSource ? true : nil
+            inheritsSourceConfiguration: inheritsSource ? true : nil,
+            modelPolicy: effectiveModelPolicy,
+            modelSelection: effectiveModelSelection,
+            customEffort: effectiveCustomEffort
         )
         try request.validateName()
         return request
@@ -252,6 +274,10 @@ public struct AgentForkPanel: View {
     @State private var destination = AgentForkDestination.currentDirectory
     @State private var draftDirectory = ""
     @State private var targetProviderID: String?
+    @State private var modelPolicy: AgentForkModelPolicy = .inheritSource
+    @State private var selectedCustomModelID = ""
+    @State private var manualModelID = ""
+    @State private var customEffort = ""
     @State private var continuationPrompt = ""
     @State private var pinnedItemIDs: Set<String> = []
     @State private var showsContextPreview = false
@@ -377,6 +403,10 @@ public struct AgentForkPanel: View {
             showsDirectoryBrowser = false
             isCreatingDirectory = false
             targetProviderID = nil
+            modelPolicy = .inheritSource
+            selectedCustomModelID = ""
+            manualModelID = ""
+            customEffort = ""
             useContextFork = false
             returnToHandoffID = nil
             continuationPrompt = ""
@@ -429,7 +459,24 @@ public struct AgentForkPanel: View {
             errorMessage = nil
             request = nil
         }
-        .onChange(of: targetProviderID) { request = nil }
+        .onChange(of: targetProviderID) { _, next in
+            request = nil
+            if !isLoading, supportsModelCustomization {
+                applyDefaultModelPolicy(for: next)
+            }
+        }
+        .onChange(of: modelPolicy) { _, next in
+            request = nil
+            if next == .custom {
+                seedCustomModelDefaultsIfNeeded()
+            }
+        }
+        .onChange(of: selectedCustomModelID) { _, _ in
+            request = nil
+            reconcileCustomEffort()
+        }
+        .onChange(of: manualModelID) { request = nil }
+        .onChange(of: customEffort) { request = nil }
         .onChange(of: continuationPrompt) { request = nil }
         .onChange(of: pinnedItemIDs) { request = nil }
         .onChange(of: returnToHandoffID) {
@@ -456,6 +503,119 @@ public struct AgentForkPanel: View {
             targetProviderID = option?.defaultProviderID
         } else {
             targetProviderID = preparation.sourceSettings?.providerID
+            applyDefaultModelPolicy(for: targetProviderID, preparation: preparation)
+        }
+    }
+
+    private static let manualModelSentinel = "__ctrlx_manual_model__"
+
+    private var supportsModelCustomization: Bool {
+        guard configuration.hostSupportsForkModelCustomization, !isCrossAgentHandoff, let source else { return false }
+        return source.pluginID == "codex" || source.pluginID == "claude-code"
+    }
+
+    static func resolvedModelOptions(
+        for targetProviderID: String?,
+        preparation: AgentForkPreparation
+    ) -> (options: [AgentModelOption], compatibleWithSourceCatalog: Bool) {
+        if let targetProviderID,
+           let catalog = preparation.providerModelOptions?[targetProviderID],
+           !catalog.isEmpty {
+            return (catalog, targetProviderID == preparation.sourceSettings?.providerID)
+        }
+        let targetKind = targetProviderID.flatMap { id in preparation.providers?.first { $0.id == id }?.kind }
+        let sourceProviderID = preparation.sourceSettings?.providerID
+        let sourceKind = sourceProviderID.flatMap { id in preparation.providers?.first { $0.id == id }?.kind }
+        let compatibleWithSourceCatalog: Bool = if targetKind == .customAPI {
+            targetProviderID == sourceProviderID
+        } else {
+            sourceKind != .customAPI
+        }
+        if compatibleWithSourceCatalog {
+            return (preparation.sourceSettings?.modelOptions ?? [], true)
+        }
+        return ([], false)
+    }
+
+    private var resolvedModelCatalog: (options: [AgentModelOption], compatibleWithSourceCatalog: Bool) {
+        guard let source, let preparation, preparation.source == source else { return ([], false) }
+        return Self.resolvedModelOptions(for: targetProviderID, preparation: preparation)
+    }
+
+    private var availableModelOptions: [AgentModelOption] {
+        resolvedModelCatalog.options
+    }
+
+    private var resolvedCustomModelID: String {
+        if selectedCustomModelID == Self.manualModelSentinel || availableModelOptions.isEmpty {
+            return manualModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return selectedCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var availableEffortOptions: [String] {
+        if let option = availableModelOptions.first(where: { $0.id == resolvedCustomModelID }), !option.efforts.isEmpty {
+            return option.efforts
+        }
+        if source?.pluginID == "claude-code" {
+            return ["low", "medium", "high", "xhigh", "max"]
+        }
+        return ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    }
+
+    static func defaultModelPolicy(
+        for providerID: String?,
+        preparation: AgentForkPreparation?
+    ) -> AgentForkModelPolicy {
+        let sourceProviderID = preparation?.sourceSettings?.providerID
+        let isSameAsSourceProvider = providerID == sourceProviderID
+        if isSameAsSourceProvider {
+            return .inheritSource
+        }
+        let providerOption = preparation?.providers?.first { $0.id == providerID }
+        if providerOption?.kind == .customAPI || providerID == nil {
+            return .targetDefault
+        }
+        return .inheritSource
+    }
+
+    private func applyDefaultModelPolicy(for providerID: String?, preparation explicitPreparation: AgentForkPreparation? = nil) {
+        let activePrep = explicitPreparation ?? preparation
+        modelPolicy = Self.defaultModelPolicy(for: providerID, preparation: activePrep)
+        selectedCustomModelID = ""
+        manualModelID = ""
+        customEffort = ""
+    }
+
+    private func seedCustomModelDefaultsIfNeeded() {
+        let current = preparation?.sourceSettings?.modelSelection
+        let resolved = resolvedModelCatalog
+        if selectedCustomModelID.isEmpty && manualModelID.isEmpty {
+            if let sourceModel = current?.model, !sourceModel.isEmpty, resolved.compatibleWithSourceCatalog {
+                if resolved.options.contains(where: { $0.id == sourceModel }) {
+                    selectedCustomModelID = sourceModel
+                } else if !resolved.options.isEmpty {
+                    selectedCustomModelID = Self.manualModelSentinel
+                    manualModelID = sourceModel
+                } else {
+                    manualModelID = sourceModel
+                }
+            } else if let first = resolved.options.first {
+                selectedCustomModelID = first.id
+            } else {
+                selectedCustomModelID = Self.manualModelSentinel
+            }
+        }
+        if customEffort.isEmpty, resolved.compatibleWithSourceCatalog, let sourceEffort = current?.effort, !sourceEffort.isEmpty {
+            if availableEffortOptions.contains(sourceEffort) {
+                customEffort = sourceEffort
+            }
+        }
+    }
+
+    private func reconcileCustomEffort() {
+        if !customEffort.isEmpty, !availableEffortOptions.contains(customEffort) {
+            customEffort = ""
         }
     }
 
@@ -837,7 +997,67 @@ public struct AgentForkPanel: View {
                     .disabled(isLaunching)
                     .accessibilityIdentifier("agentFork.provider")
                 }
-                if let settings, settings.providerID == targetProviderID {
+                if supportsModelCustomization {
+                    Picker("Model Policy", selection: $modelPolicy) {
+                        Text("Inherit Source").tag(AgentForkModelPolicy.inheritSource)
+                        Text("Target Account Default").tag(AgentForkModelPolicy.targetDefault)
+                        Text("Custom").tag(AgentForkModelPolicy.custom)
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(isLaunching)
+                    .accessibilityIdentifier("agentFork.modelPolicy")
+
+                    switch modelPolicy {
+                    case .inheritSource:
+                        if let selection = settings?.modelSelection {
+                            let originSuffix: String = switch settings?.modelSource {
+                            case .live: " (Live)"
+                            case .startup: " (Startup)"
+                            case nil: ""
+                            }
+                            LabeledContent("Model", value: (settings?.modelName ?? selection.model) + originSuffix)
+                            LabeledContent("Reasoning Effort", value: selection.effort ?? "Model default")
+                        } else if settings?.providerID != targetProviderID {
+                            Text("Source model could not be determined. Choose Target Account Default or Custom to continue.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            LabeledContent("Model", value: "Source settings")
+                            LabeledContent("Reasoning Effort", value: "Source settings")
+                        }
+                    case .targetDefault:
+                        Text("Uses the target account or Provider's default model and reasoning effort.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    case .custom:
+                        if !availableModelOptions.isEmpty {
+                            Picker("Model", selection: $selectedCustomModelID) {
+                                ForEach(availableModelOptions) { option in
+                                    Text(option.name).tag(option.id)
+                                }
+                                Text("Custom model ID…").tag(Self.manualModelSentinel)
+                            }
+                            .pickerStyle(.menu)
+                            .disabled(isLaunching)
+                            .accessibilityIdentifier("agentFork.customModelPicker")
+                        }
+                        if selectedCustomModelID == Self.manualModelSentinel || availableModelOptions.isEmpty {
+                            TextField("Model ID (e.g. gpt-5.4)", text: $manualModelID)
+                                .textFieldStyle(.roundedBorder)
+                                .disabled(isLaunching)
+                                .accessibilityIdentifier("agentFork.customModelField")
+                        }
+                        Picker("Reasoning Effort", selection: $customEffort) {
+                            Text("Model default").tag("")
+                            ForEach(availableEffortOptions, id: \.self) { effort in
+                                Text(effort).tag(effort)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .disabled(isLaunching)
+                        .accessibilityIdentifier("agentFork.customEffortPicker")
+                    }
+                } else if let settings, settings.providerID == targetProviderID {
                     LabeledContent("Model", value: settings.modelName ?? settings.modelSelection?.model ?? "Source settings")
                     LabeledContent("Reasoning Effort", value: settings.modelSelection?.effort ?? "Source settings")
                 }
@@ -875,6 +1095,31 @@ public struct AgentForkPanel: View {
         let orderedPinned = (preparation?.handoffPreview?.recentItems ?? [])
             .map(\.id)
             .filter { pinnedItemIDs.contains($0) }
+        let requestedPolicy: AgentForkModelPolicy?
+        let requestedSelection: AgentModelSelection?
+        if supportsModelCustomization {
+            let sourceSettings = preparation?.source == source ? preparation?.sourceSettings : nil
+            let sameProviderInherit = sourceSettings?.providerID == targetProviderID && modelPolicy == .inheritSource
+            if sameProviderInherit {
+                requestedPolicy = nil
+                requestedSelection = nil
+            } else {
+                requestedPolicy = modelPolicy
+                if modelPolicy == .custom {
+                    let trimmedModel = resolvedCustomModelID
+                    let trimmedEffort = customEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+                    requestedSelection = AgentModelSelection(
+                        model: trimmedModel,
+                        effort: trimmedEffort.isEmpty ? nil : trimmedEffort
+                    )
+                } else {
+                    requestedSelection = nil
+                }
+            }
+        } else {
+            requestedPolicy = nil
+            requestedSelection = nil
+        }
         return try configuration.forkRequest(
             source: source,
             preparation: preparation,
@@ -886,7 +1131,9 @@ public struct AgentForkPanel: View {
             useContextFork: useContextFork,
             continuationPrompt: isCrossAgentHandoff ? continuationPrompt : nil,
             pinnedItemIDs: isCrossAgentHandoff ? orderedPinned : [],
-            returnToHandoffID: returnToHandoffID
+            returnToHandoffID: returnToHandoffID,
+            modelPolicy: requestedPolicy,
+            modelSelection: requestedSelection
         )
     }
 

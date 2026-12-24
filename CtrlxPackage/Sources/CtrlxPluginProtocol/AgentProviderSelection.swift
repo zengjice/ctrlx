@@ -44,11 +44,37 @@ public protocol AgentProviderForking: AgentSessionForking {
     ) async throws -> AgentForkLaunch
 
     func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?, locatingWith invocation: AgentResumeInvocation?) async throws -> AgentForkLaunch
+
+    func commandForFork(
+        sessionID: String,
+        projectPath: String,
+        targetProviderID: String?,
+        locatingWith invocation: AgentResumeInvocation?,
+        modelOptions: AgentForkModelOptions?
+    ) async throws -> AgentForkLaunch
 }
 
 public extension AgentProviderForking {
     func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?, locatingWith _: AgentResumeInvocation?) async throws -> AgentForkLaunch {
         try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: targetProviderID)
+    }
+
+    func commandForFork(
+        sessionID: String,
+        projectPath: String,
+        targetProviderID: String?,
+        locatingWith invocation: AgentResumeInvocation?,
+        modelOptions: AgentForkModelOptions?
+    ) async throws -> AgentForkLaunch {
+        if modelOptions?.hasExplicitCustomization == true {
+            throw AgentForkError("This Agent does not support customizing Model and Reasoning Effort when Forking.")
+        }
+        return try await commandForFork(
+            sessionID: sessionID,
+            projectPath: projectPath,
+            targetProviderID: targetProviderID,
+            locatingWith: invocation
+        )
     }
 }
 

@@ -373,4 +373,95 @@ struct AgentForkTests {
         #expect(retryCommand.command.usesFileRequestQueue)
         #expect(try JSONDecoder().decode(CommandMessage.self, from: JSONEncoder().encode(retryCommand)).command == retry.commandType)
     }
+
+    @Test("Cross-subscription Fork model policy wire compatibility and validation")
+    func forkModelPolicyWireCompatibilityAndValidation() throws {
+        let codex = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%1", sessionName: "work", tmuxWindowId: "@1", currentPath: "/repo",
+            agentSession: .init(paneId: "%1", pluginID: "codex"), claudeSessionID: UUID().uuidString
+        )))
+
+        // 1. New Viewer -> New Host round-trip for all 3 model policies + effort-only.
+        let customReq = ForkAgentSession(
+            source: codex,
+            targetProviderID: "openai:c2",
+            modelPolicy: .custom,
+            modelSelection: .init(model: "gpt-5.4", effort: "high")
+        )
+        try customReq.validateName()
+        #expect(customReq.usesForkModelCustomization)
+        #expect(try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(customReq)) == customReq)
+
+        let targetDefReq = ForkAgentSession(
+            source: codex,
+            targetProviderID: "openai:c2",
+            modelPolicy: .targetDefault
+        )
+        try targetDefReq.validateName()
+        #expect(try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(targetDefReq)) == targetDefReq)
+
+        let effortOnlyReq = ForkAgentSession(
+            source: codex,
+            targetProviderID: "openai:c2",
+            modelPolicy: .inheritSource,
+            customEffort: "xhigh"
+        )
+        try effortOnlyReq.validateName()
+        #expect(try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(effortOnlyReq)) == effortOnlyReq)
+
+        // 2. Legacy Viewer JSON (omitting new modelPolicy/modelSelection/customEffort) decodes cleanly on new Host.
+        let legacyReq = ForkAgentSession(source: codex, targetProviderID: "openai:c2")
+        #expect(!legacyReq.usesForkModelCustomization)
+        let decodedLegacy = try JSONDecoder().decode(ForkAgentSession.self, from: JSONEncoder().encode(legacyReq))
+        #expect(decodedLegacy.modelPolicy == nil && decodedLegacy.modelSelection == nil && decodedLegacy.customEffort == nil)
+
+        // 3. Invalid combinations rejected.
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: codex, targetProviderID: "openai:c2", modelPolicy: .custom).validateName()
+        }
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: codex, targetProviderID: "openai:c2", modelPolicy: .targetDefault, customEffort: "high").validateName()
+        }
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: codex, inheritsSourceConfiguration: true, modelPolicy: .targetDefault).validateName()
+        }
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: codex, targetProviderID: "openai:c2", modelPolicy: .custom, modelSelection: .init(model: "bad model", effort: nil)).validateName()
+        }
+        // R11: Reject leading '-' tokens on model and effort to block CLI flag injection, while keeping valid custom IDs.
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: codex, targetProviderID: "openai:c2", modelPolicy: .custom, modelSelection: .init(model: "--dangerously-skip-permissions", effort: nil)).validateName()
+        }
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: codex, targetProviderID: "openai:c2", modelPolicy: .custom, modelSelection: .init(model: "gpt-5.4", effort: "-high")).validateName()
+        }
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: codex, targetProviderID: "openai:c2", modelPolicy: .inheritSource, customEffort: "--xhigh").validateName()
+        }
+        try ForkAgentSession(source: codex, targetProviderID: "openrouter", modelPolicy: .custom, modelSelection: .init(model: "openrouter/anthropic/claude-opus-4.6", effort: "high")).validateName()
+        try ForkAgentSession(source: codex, targetProviderID: "anthropic:k1", modelPolicy: .custom, modelSelection: .init(model: "opusplan[1m]", effort: "max")).validateName()
+        #expect(throws: AgentForkError.self) {
+            try ForkAgentSession(source: codex, targetPluginID: "claude-code", modelPolicy: .targetDefault).validateName()
+        }
+
+        // 4. SourceSettings modelSource, modelOptions & providerModelOptions (R10) round-trip, and SessionStateMessage capability forwards via withPairId.
+        let prep = AgentForkPreparation(
+            source: codex,
+            worktree: nil,
+            sourceSettings: .init(
+                providerID: "openai:c1",
+                modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                modelName: "GPT-5.4",
+                modelSource: .startup,
+                modelOptions: [.init(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "high"], defaultEffort: "high")]
+            ),
+            providerModelOptions: [
+                "deepseek": [.init(id: "deepseek-chat", name: "deepseek-chat", efforts: ["low", "high"], defaultEffort: "high")],
+            ]
+        )
+        #expect(try JSONDecoder().decode(AgentForkPreparation.self, from: JSONEncoder().encode(prep)) == prep)
+
+        let state = SessionStateMessage(pairId: "a", paneStates: [:], supportsAgentForkModelCustomization: true)
+        #expect(state.withPairId("b").supportsAgentForkModelCustomization == true)
+    }
 }
