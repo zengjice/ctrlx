@@ -743,8 +743,8 @@ changes developer-account settings, uploads or submits. Local export is availabl
 while license review is pending; `scripts/testflight.sh` remains blocked. The
 Store result stays separate from Development / Ad Hoc device packages.
 
-Store copy and review preparation live in `docs/app-store/metadata/` and
-`docs/app-store/REVIEW_NOTES.md`. They are drafts until applied to the actual
+Store copy lives in `docs/app-store/metadata/`.
+These files are drafts until applied to the actual
 App Store Connect record and checked against the final build. The license
 review packet is `docs/app-store/LICENSE_REVIEW.md`.
 

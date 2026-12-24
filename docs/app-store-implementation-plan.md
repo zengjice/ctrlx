@@ -4,7 +4,7 @@
 
 状态：**iOS 本地 Store 签名与 IPA 导出已验证，尚未满足正式上传及审核条件；Mac 商店版按用户决定取消。** 制定于 2026-12-02，首轮检查依据 `b9504bb9893a8ec8acd527005c46a427704ebd20`，实现从 `db29e39d` 开始，已提交为 `5447b093`，复审修复已提交为 `f9128acb`。Room 命名、通信优化和折叠标签组进度也已合入主分支；独立 Mac 3.1.12 (128) 与 Relay 3.1.12 已发布，审核 HomeServer 已更新。iOS 商店条目仍为 3.1.11 草稿，历史候选包须按最终源码重建。实际结果及未完成门槛见第 6–8 节。
 
-**2026-12-03 后续决定与进展：** 维护者要求推进 App Store 审查，不等待 Gustavo；本次先提交美国，大陆待材料齐备后开放，TestFlight 不在本次范围内。后台版本已保存为 3.1.13，当前源码 `78a7ec40` 的 3.1.13 (129) Store 归档与签名导出已通过。HomeServer 3.1.13、两个样例会话与 AC 防休眠已重新确认。已授权隔离模拟器截图；真实设备当前不可用，真机验收仍放最后。尚未上传或提交审核，不把维护者的推进决定记为法律审查通过。以下首轮记录保留为历史，最新状态见 [Review Notes](app-store/REVIEW_NOTES.md) 与 [许可证材料](app-store/LICENSE_REVIEW.md)。
+**2026-12-03 后续决定与进展：** 维护者要求推进 App Store 审查，不等待 Gustavo；本次先提交美国，大陆待材料齐备后开放，TestFlight 不在本次范围内。后台版本已保存为 3.1.13，当前源码 `78a7ec40` 的 3.1.13 (129) Store 归档与签名导出已通过。HomeServer 3.1.13、两个样例会话与 AC 防休眠已重新确认。已授权隔离模拟器截图；真实设备当前不可用，真机验收仍放最后。尚未上传或提交审核，不把维护者的推进决定记为法律审查通过。以下首轮记录仅保留为历史；当前版本及审核状态以 App Store Connect 为准，许可证材料见[许可证材料](app-store/LICENSE_REVIEW.md)。
 
 首轮使用 `app-store-compliance` 提交 `d48a5e16b556d0f8b6cc41bca851fb9d1579c978`，规则包 v2.5.6。原始扫描为 6 Critical、6 High、6 Medium；实验代码、Relay 管理接口和压缩库关键词产生了多项误报。以下工作按源码核验结果安排，不以扫描器等级直接决定改动。
 
@@ -234,8 +234,8 @@ Monitor 成功取回公告并生成 42 条模板结果，本次没有 `mock.inva
 - 实际执行本地导出成功：先复制归档，再签名及 `xcodebuild -exportArchive`；最终核对三个 bundle 的签名、具体 profile、权限、版本及共享政策。导出选项固定本地 `destination=export`，不允许自动改版本或改成上传。原始 archive 保留。
 - 审核邀请改动前已验证归档 `.build-local/DerivedData/iOS-AppStore/Archives/CtrlX-20261202-071654.xcarchive`；对应 IPA 位于 `.build-local/DerivedData/iOS-AppStore/Exports/CtrlX-20261202-Store-Final/package/CtrlX.ipa`，SHA-256 `6f017ddaadb5df1dc90b8af857e6f8b8404501be0fd50f740d3ff9a05d3826f9`。加入邀请后须重新归档，不能把此包当作新功能的验证。本地签名和资源通过不等于 Apple 上传／审核通过。
 - 第一轮复审修复前最后验证的归档 `.build-local/DerivedData/iOS-AppStore/Archives/CtrlX-20261202-100739.xcarchive` 已完成本地 Store 签名导出；IPA 位于 `.build-local/DerivedData/iOS-AppStore/Exports/CtrlX-20261202-ReviewInvitation-Final/package/CtrlX.ipa`，SHA-256 `d3926dc1292413903bffeea871a57119a36088327b4e64123158b394665bede4`，源码指纹 `ee23d4020993d2a0bd69dc77d99b5adf8d5be36db0c1c4269473ee7d23774f84`。该包的 `uploaded=false`、`distributionReady=false`；复审修复已使源码指纹变化，审查通过后须按最终源码重建，现有包仅保留为历史验证证据。
-- 首先移除未经核验的固定加密豁免声明，随后实际检查 iPhoneOS 的 swift-crypto 编译条件、链接输入及三个 bundle 的符号，确认使用系统 CryptoKit，而非 Linux 使用的 BoringSSL。按 Apple 的 OS-only 文档规则保留 `ITSAppUsesNonExemptEncryption = NO`；技术依据见 Review Notes，没有上传加密文档或添加虚构分类／合规代码。该判断不替代地区材料和政府许可。
-- [中英文商店字段](app-store/metadata/)、[Review Notes、截图与真机步骤](app-store/REVIEW_NOTES.md)、[许可证审查与询问信草稿](app-store/LICENSE_REVIEW.md) 已准备。没有向他人发送咨询或授权请求。
+- 首先移除未经核验的固定加密豁免声明，随后实际检查 iPhoneOS 的 swift-crypto 编译条件、链接输入及三个 bundle 的符号，确认使用系统 CryptoKit，而非 Linux 使用的 BoringSSL。按 Apple 的 OS-only 文档规则保留 `ITSAppUsesNonExemptEncryption = NO`；没有上传加密文档或添加虚构分类／合规代码。该判断不替代地区材料和政府许可。
+- [中英文商店字段](app-store/metadata/)与[许可证审查与询问信草稿](app-store/LICENSE_REVIEW.md)已准备。没有向他人发送咨询或授权请求。
 - 已创建 iOS App Store Connect 条目 `6841834552`（`com.gravtice.ctrlx`，SKU `ctrlx-ios`），展示名 `CtrlX-Control Agents Workspace`，版本 3.1.11，Prepare for Submission。保存中英文介绍、Developer Tools 主分类、免费定价、中国大陆／美国可用地区和手动发布；关闭 iOS App 的 Apple Silicon Mac／Vision Pro 分发。
 - 年龄问卷已按实际能力保存并回读：无限制 Host 网页访问为 Yes；无内置成人、暴力、医疗或博彩主题，无公共社区和用户间聊天。Apple 计算为 16+（173 个地区），韩国 15+；版本 26 之前系统显示全球 17+ 并有地区例外。没有人为降低或提高分级；这不代表已获审核批准。
 - 按用户授权直接复用 HomeServer 现有 Host 3.1.11 和当前 Relay，旧会话已关闭，保留普通终端与 Codex 示例各一会话，使用专用文本／图片。终端输入读取通过；当前 Relay 已启用访问密钥认证；Host 的 AC 防睡眠配置已确认。未另建系统用户，现有文件访问范围仍须在向审核员开放前检查。
