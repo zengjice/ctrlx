@@ -78,12 +78,18 @@ extension AppCoordinator {
                     let launch = try tmuxService.agentLaunch(prepared)
                 #endif
                 do {
+                    let promptLaunch: TmuxService.AgentPromptLaunchContext? = if launch != nil, let directory = prepared.workingDirectory {
+                        .init(pluginID: pluginID, mode: .fresh, directory: directory)
+                    } else {
+                        nil
+                    }
                     let created = try await tmuxService.createSession(
                         baseName: request.sessionName, width: 120, height: 40,
                         workingDirectory: prepared.workingDirectory,
                         runCommand: launch?.command, launchPayload: launch?.payload,
                         firstWindowName: firstWindowName ?? (creationID == nil ? (pluginRegistry?.manifest(pluginID)?.shortName ?? pluginID) : "Orbie"),
-                        creationID: creationID, sessionOptions: sessionOptions
+                        creationID: creationID, sessionOptions: sessionOptions,
+                        promptLaunch: promptLaunch
                     )
                     #if os(macOS)
                         try await vaultLaunch.awaitReady()
@@ -299,7 +305,28 @@ extension AppCoordinator {
             break
         }
 
+        var trustLease: AgentPromptFolderTrustLease?
+        defer {
+            trustLease?.revoke()
+        }
+
         if targetPaneID == nil {
+            guard let store = agentWorkflowStore else {
+                throw AgentWorkflowError("Workflow store is unavailable while launching \(roleName).")
+            }
+            try await verifyBeforeLaunch()
+            let writeAuthorization = try await store.authorizeProvisioningFolderTrust(
+                runID: run.id,
+                roleID: roleID,
+                creationID: record.creationID,
+                expectedControlRevision: run.controlRevision ?? 0
+            )
+            let launchTrustLease = AgentPromptFolderTrustLease(
+                deadline: ContinuousClock.now.advanced(by: .seconds(45)),
+                verify: verifyBeforeLaunch,
+                writeAuthorization: writeAuthorization
+            )
+            trustLease = launchTrustLease
             let validatedModel: AgentModelSelection? = if let selection = spec.modelSelection {
                 try await validateOrbieLaunchModel(pluginID: spec.pluginID, providerID: spec.providerID, selection: selection)
             } else {
@@ -337,6 +364,7 @@ extension AppCoordinator {
                     windowName: roleName,
                     creationID: record.creationID,
                     extraLaunchEnvironment: workflowLaunchEnv,
+                    trustLease: launchTrustLease,
                     beforeCreate: verifyBeforeLaunch
                 )
                 createdServerID = session.identity.serverID
@@ -352,6 +380,11 @@ extension AppCoordinator {
                 ).addingLaunchEnvironment(workflowLaunchEnv)
                 try await verifyBeforeLaunch()
                 let launch = try tmuxService.agentLaunch(prepared)
+                let promptLaunch: TmuxService.AgentPromptLaunchContext? = if launch != nil, let directory = prepared.workingDirectory {
+                    .init(pluginID: spec.pluginID, mode: .fresh, directory: directory, trustLease: launchTrustLease)
+                } else {
+                    nil
+                }
                 let created = try await tmuxService.createSession(
                     baseName: resolved.roomName,
                     width: 120,
@@ -361,6 +394,7 @@ extension AppCoordinator {
                     launchPayload: launch?.payload,
                     firstWindowName: roleName,
                     creationID: record.creationID,
+                    promptLaunch: promptLaunch,
                     beforeCreate: verifyBeforeLaunch
                 )
                 createdPaneID = created.paneId
@@ -388,6 +422,7 @@ extension AppCoordinator {
         var lastIssue: String?
         while Date() < deadline {
             try Task.checkCancellation()
+            try await verifyBeforeLaunch()
             let catalog = try await service.refreshInstancesCatalog()
             if let match = catalog.first(where: { expected.matches($0) }) {
                 if let issue = match.capabilityIssue {

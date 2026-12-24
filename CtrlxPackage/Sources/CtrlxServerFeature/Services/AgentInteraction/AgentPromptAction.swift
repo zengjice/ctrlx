@@ -2,6 +2,147 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+import os
+
+/// Caller-scoped lease tying automatic folder-trust eligibility to an earlier
+/// deadline or active launch operation (e.g. Handoff 20s, Workflow provision 45s).
+final public class AgentPromptFolderTrustLease: Sendable {
+    public typealias Verify = @Sendable () async throws -> Void
+
+    private let revoked = OSAllocatedUnfairLock(initialState: false)
+    public let deadline: ContinuousClock.Instant?
+    public let verify: Verify?
+    let writeAuthorization: AgentWorkflowWriteAuthorization?
+
+    public init(deadline: ContinuousClock.Instant? = nil, verify: Verify? = nil) {
+        self.deadline = deadline
+        self.verify = verify
+        self.writeAuthorization = nil
+    }
+
+    init(
+        deadline: ContinuousClock.Instant? = nil,
+        verify: Verify? = nil,
+        writeAuthorization: AgentWorkflowWriteAuthorization?
+    ) {
+        self.deadline = deadline
+        self.verify = verify
+        self.writeAuthorization = writeAuthorization
+    }
+
+    public var isValid: Bool {
+        guard !revoked.withLock({ $0 }) else { return false }
+        if let deadline, ContinuousClock.now >= deadline {
+            return false
+        }
+        if let writeAuthorization, !writeAuthorization.isUnused {
+            return false
+        }
+        return true
+    }
+
+    public func validate() async throws {
+        guard isValid else { throw AgentPromptTrustRevokedError() }
+        if let verify {
+            do {
+                try await verify()
+            } catch {
+                revoke()
+                throw AgentPromptTrustRevokedError()
+            }
+        }
+        guard isValid else { throw AgentPromptTrustRevokedError() }
+    }
+
+    public func revoke() {
+        revoked.withLock { $0 = true }
+        writeAuthorization?.revoke()
+    }
+}
+
+/// Sentinel thrown by a folder-trust pre-write check when trust eligibility is
+/// revoked without necessarily cancelling unrelated startup prompt actions.
+struct AgentPromptTrustRevokedError: Error { }
+
+/// Shared per-recovery prompt guard bringing automatic Exit & Resume into parity
+/// with `AgentPromptMonitor`: pins the first recognized resumed process, stops
+/// once a composer becomes available, and permanently revokes `.trustFolder` on
+/// any screen/process/directory/copy-mode/authorization mismatch.
+@MainActor
+final class AgentResumePromptGuard {
+    private var pinnedProcess: (processID: String, runtimeID: String)?
+    private var revoked: Set<AgentPromptAction> = []
+    private var ended = false
+    private let onRevoke: (@MainActor @Sendable (AgentPromptAction) async -> Void)?
+
+    init(onRevoke: (@MainActor @Sendable (AgentPromptAction) async -> Void)? = nil) {
+        self.onRevoke = onRevoke
+    }
+
+    private func revoke(_ action: AgentPromptAction) async {
+        guard revoked.insert(action).inserted else { return }
+        await onRevoke?(action)
+    }
+
+    func handleIfPresent(
+        original: AgentWorkflowInstance,
+        provider: any AgentPromptProviding,
+        pending: Set<AgentPromptAction>,
+        folderTrustMode: AgentFolderTrustLaunchMode? = nil,
+        authorizeFolder: AgentPromptAction.AuthorizeFolder? = nil,
+        verifyFolder: AgentPromptAction.AuthorizeFolder? = nil,
+        authorize: @escaping @MainActor @Sendable (AgentPromptAction) async throws -> AgentWorkflowWriteAuthorization? = { _ in nil },
+        gate: AgentWorkflowInputGate,
+        claim: AgentWorkflowInputGate.Claim,
+        validate: @escaping @MainActor @Sendable () async throws -> Void,
+        capture: @escaping @MainActor @Sendable () async throws -> AgentPromptAction.Snapshot?,
+        send: @escaping @MainActor @Sendable (AgentPromptAction, AgentPromptAction.Snapshot, AgentWorkflowInputGate.Claim, AgentWorkflowWriteAuthorization?) async throws -> Void
+    ) async throws -> AgentPromptAction? {
+        let active = pending.subtracting(revoked)
+        guard !ended, !active.isEmpty else { return nil }
+        guard let initial = try await capture() else { return nil }
+        if AgentPromptAction.isComposerAvailable(initial.terminal, provider: provider) {
+            ended = true
+            await revoke(.trustFolder)
+            return nil
+        }
+        guard initial.matches(original, resuming: true) else {
+            if pinnedProcess != nil {
+                await revoke(.trustFolder)
+            }
+            return nil
+        }
+        let observed = (initial.binding.processID, initial.binding.runtimeID)
+        if let pinnedProcess {
+            guard pinnedProcess == observed else {
+                ended = true
+                await revoke(.trustFolder)
+                return nil
+            }
+        } else {
+            pinnedProcess = observed
+        }
+        return try await AgentPromptAction.handleIfPresent(
+            original: original,
+            provider: provider,
+            pending: active,
+            resuming: true,
+            folderTrustMode: folderTrustMode,
+            initial: initial,
+            authorizeFolder: authorizeFolder,
+            verifyFolder: verifyFolder,
+            authorize: authorize,
+            onRevoke: { [weak self] action in
+                await self?.revoke(action)
+            },
+            gate: gate,
+            claim: claim,
+            validate: validate,
+            capture: capture,
+            send: send
+        )
+    }
+}
 
 /// Menus may precede conversation discovery. Their keys never submit a message.
 extension AgentPromptAction {
@@ -19,18 +160,30 @@ extension AgentPromptAction {
             return binding.paneID == original.paneID && binding.workspacePane.isSamePane(as: original.workspacePane)
                 && binding.pluginID == original.pluginID && !binding.runtimeID.isEmpty
                 && (resuming ? binding.runtimeID != original.processRuntimeID : binding.matches(original))
-                && directory.utf8.elementsEqual(original.workingDirectory.utf8) && !screen.inCopyMode
+                && AgentFolderTrustPath.matches(directory, original.workingDirectory) && !screen.inCopyMode
                 && (20...4_096).contains(screen.width) && (1...512).contains(screen.height)
-                && (0..<screen.width).contains(screen.cursorX) && (0..<screen.height).contains(screen.cursorY)
+                // Allow `cursorX == screen.width` for VT100 deferred-wrap right-margin
+                // status rows (e.g. agy 1.6.x model footer); composer checks still require `< width`.
+                && (0...screen.width).contains(screen.cursorX) && (0..<screen.height).contains(screen.cursorY)
         }
+    }
+
+    @MainActor
+    static func isComposerAvailable(_ terminal: AgentWorkflowTerminalCapture, provider: any AgentPromptProviding) -> Bool {
+        guard let workflow = provider as? any AgentWorkflowProviding else { return false }
+        let state = AgentWorkflowComposerInspection.inspect(terminal, composer: workflow.workflowComposer).readiness
+        return [.ready, .draft, .awaitingHuman].contains(state)
     }
 
     @MainActor
     static func handleIfPresent(
         original: AgentWorkflowInstance, provider: any AgentPromptProviding, pending: Set<Self>, resuming: Bool = true,
+        folderTrustMode: AgentFolderTrustLaunchMode? = nil,
         initial: Snapshot? = nil,
         authorizeFolder: AuthorizeFolder? = nil,
+        verifyFolder: AuthorizeFolder? = nil,
         authorize: @escaping @MainActor @Sendable (Self) async throws -> AgentWorkflowWriteAuthorization? = { _ in nil },
+        onRevoke: (@MainActor @Sendable (Self) async -> Void)? = nil,
         gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
         validate: @escaping @MainActor @Sendable () async throws -> Void,
         capture: @escaping @MainActor @Sendable () async throws -> Snapshot?,
@@ -46,6 +199,7 @@ extension AgentPromptAction {
             captured = try await capture()
         }
         guard let first = captured, first.matches(original, resuming: resuming) else { return nil }
+        guard !isComposerAvailable(first.terminal, provider: provider) else { return nil }
         let lines = first.terminal.plainLines
         guard lines.count >= first.terminal.height else { return nil }
         let visible = Array(lines.prefix(first.terminal.height))
@@ -58,29 +212,73 @@ extension AgentPromptAction {
         } else {
             guard !first.terminal.cursorVisible else { return nil }
         }
+        let matchesFirst: @MainActor (Snapshot?) -> Bool = { candidate in
+            guard
+                let candidate, candidate.matches(original, resuming: resuming),
+                candidate.binding.processID == first.binding.processID,
+                candidate.binding.runtimeID == first.binding.runtimeID,
+                candidate.terminal == first.terminal,
+                !isComposerAvailable(candidate.terminal, provider: provider) else { return false }
+            return true
+        }
         if action == .trustFolder {
             guard
                 pending.contains(.trustFolder), authorizeFolder != nil,
                 let recognizer = provider as? any AgentStartupFolderTrustProviding,
                 recognizer.isStartupFolderTrust(visible, directory: first.directory) else { return nil }
-            @Dependency(WorkspaceAgentProcessClient.self) var processes
-            let invocation = try await processes.invocation(first.binding.processID, first.binding.runtimeID)
-            guard recognizer.isFolderTrustResume(invocation, conversationID: original.conversationID, directory: first.directory) else { return nil }
+            let mode = folderTrustMode ?? (resuming || !original.conversationID.isEmpty ? .resume(conversationID: original.conversationID) : .fresh)
+            // Once the full folder-trust menu is recognized, any failure during invocation inspection,
+            // input-gate queueing/claim validation, authorization, re-capture, or send permanently revokes trust.
+            do {
+                @Dependency(WorkspaceAgentProcessClient.self) var processes
+                let invocation = try await processes.invocation(first.binding.processID, first.binding.runtimeID)
+                guard recognizer.isFolderTrustLaunch(invocation, mode: mode, directory: first.directory) else {
+                    await onRevoke?(.trustFolder)
+                    return nil
+                }
+                return try await gate.workflow(claim) { @MainActor in
+                    try await validate()
+                    let authorization = try await authorize(action)
+                    try await validate()
+                    // Slow readiness checks finish before folder authorization and final screen comparison.
+                    guard let current = try await capture(), matchesFirst(current) else {
+                        await onRevoke?(.trustFolder)
+                        return nil
+                    }
+                    guard try await authorizeFolder?(current.binding) == true else {
+                        await onRevoke?(.trustFolder)
+                        return nil
+                    }
+                    try await validate()
+                    if let verifyFolder {
+                        guard try await verifyFolder(current.binding) else {
+                            await onRevoke?(.trustFolder)
+                            return nil
+                        }
+                    }
+                    // Capture the final screen AFTER all async authorization/validation checks so no
+                    // async suspension remains between final visible-text verification and dispatch.
+                    // Directory ownership/ACL/inode safety is re-verified synchronously at dispatch inside `gate.perform`.
+                    guard let final = try await capture(), matchesFirst(final) else {
+                        await onRevoke?(.trustFolder)
+                        return nil
+                    }
+                    try Task.checkCancellation()
+                    try gate.validate(claim)
+                    try await send(action, final, claim, authorization)
+                    return action
+                }
+            } catch {
+                await onRevoke?(.trustFolder)
+                throw error
+            }
         }
         return try await gate.workflow(claim) { @MainActor in
             try await validate()
             let authorization = try await authorize(action)
             try await validate()
             // Slow readiness checks finish before the final menu comparison.
-            guard
-                let current = try await capture(), current.matches(original, resuming: resuming),
-                current.binding.processID == first.binding.processID, current.binding.runtimeID == first.binding.runtimeID,
-                current.terminal == first.terminal else { return nil }
-            if action == .trustFolder {
-                guard try await authorizeFolder?(current.binding) == true else { return nil }
-                // Capture and directory inspection can suspend while the caller changes.
-                try await validate()
-            }
+            guard let current = try await capture(), matchesFirst(current) else { return nil }
             try Task.checkCancellation()
             try gate.validate(claim)
             try await send(action, current, claim, authorization)

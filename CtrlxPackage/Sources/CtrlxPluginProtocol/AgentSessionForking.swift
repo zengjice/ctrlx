@@ -44,9 +44,11 @@ public protocol AgentSourceSessionForking: AgentSessionForking {
 public struct AgentForkLaunch: Sendable {
     public let command: LaunchCommand
     public let unsetEnvironment: [String]
+    public let expectedConversationID: String?
 
-    public init(command: LaunchCommand, unsetEnvironment: [String] = []) {
+    public init(command: LaunchCommand, unsetEnvironment: [String] = [], expectedConversationID: String? = nil) {
         self.command = command
         self.unsetEnvironment = unsetEnvironment
+        self.expectedConversationID = expectedConversationID
     }
 }

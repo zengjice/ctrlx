@@ -190,7 +190,7 @@ struct OrbieManualResumeTrustTests {
             await monitor.wait(paneID: original.paneID)
             await monitor.shutdown()
         }
-        let sent = ["resume", "empty-role-conversation", "refreshed-role", "changed-screen", "copy-mode", "lost-receipt"].contains(scenario)
+        let sent = ["resume", "empty-role-conversation", "refreshed-role", "lost-receipt"].contains(scenario)
         #expect(sends.value == (sent ? 1 : 0))
         #expect(failures == (["human-input", "lost-receipt"].contains(scenario) ? 1 : 0))
         try await f.cleanup()

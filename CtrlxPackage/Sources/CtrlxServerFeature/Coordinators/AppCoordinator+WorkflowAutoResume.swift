@@ -1,5 +1,6 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 
 extension AppCoordinator {
@@ -43,27 +44,52 @@ extension AppCoordinator {
             throw AgentRestartError("The workflow Agent's original terminal is unavailable.")
         }
         let request = RestartAgentSession(requestID: invocation.id, source: source, runtimeID: instance.processRuntimeID)
+        @Dependency(RoomDirectoryClient.self) var directories
+        let pinnedFolder = await directories.folderTrustIdentity(instance.workingDirectory)
         let authorizeFolder = await AgentWorkflowAutoResume.folderAuthorization(for: invocation, original: instance, source: source)
+        let checkFolder: AgentPromptAction.CheckWrite = {
+            guard let pinnedFolder, RoomDirectoryResolver.verifyFolderTrustIdentity(instance.workingDirectory) == pinnedFolder else {
+                throw AgentPromptTrustRevokedError()
+            }
+        }
         try await makeAgentRestartService(inputClaim: claim, validate: validateIdle).restart(request, expectedWorkspacePane: instance.workspacePane)
+        let readyDeadline = ContinuousClock.now.advanced(by: .seconds(60))
         let validateResumed: @MainActor @Sendable () async throws -> Void = { [weak self] in
             guard let self, tmuxService.workflowInputGate === gate else { throw CancellationError() }
+            guard ContinuousClock.now < readyDeadline else {
+                throw AgentRestartError(AgentMessageAutoResume.startupTimeout)
+            }
             try await validate()
             try gate.validate(claim)
             try await checkAgentMessageOccupancy(instance.agentID)
         }
-        let prompts: Set<AgentPromptAction> = authorizeFolder == nil ? [.skipUpdate, .skipFeedback] : [.skipUpdate, .skipFeedback, .trustFolder]
-        return try await AgentMessageAutoResume.waitForReady(instance, validate: validateResumed, startupPrompts: prompts, handleStartup: { [weak self] pending in
-            guard let self else { throw CancellationError() }
-            return try await handleAutomaticResumePrompt(
-                instance, pending: pending, gate: gate, claim: claim, validate: validateResumed,
-                authorizeFolder: authorizeFolder, authorizeTrust: authorizeTrust
-            )
-        }, snapshot: { [weak self] in
-            guard let self else { throw CancellationError() }
-            return try await agentRuntimeCatalog?.snapshot(refresh: true) ?? []
-        }, inspect: { [weak self] candidate in
-            guard let self else { throw CancellationError() }
-            return try await inspectWorkflowInput(candidate)
-        })
+        let prompts: Set<AgentPromptAction> = (authorizeFolder == nil || pinnedFolder == nil) ? [.skipUpdate, .skipFeedback] : [.skipUpdate, .skipFeedback, .trustFolder]
+        let promptGuard = AgentResumePromptGuard()
+        return try await AgentMessageAutoResume.waitForReady(
+            instance,
+            deadline: readyDeadline,
+            validate: validateResumed,
+            startupPrompts: prompts,
+            handleStartup: { [weak self] pending in
+                guard let self else { throw CancellationError() }
+                return try await handleAutomaticResumePrompt(
+                    instance, pending: pending, gate: gate, claim: claim, deadline: readyDeadline,
+                    validate: validateResumed,
+                    authorizeFolder: authorizeFolder,
+                    verifyFolder: authorizeFolder,
+                    checkFolder: checkFolder,
+                    authorizeTrust: authorizeTrust,
+                    promptGuard: promptGuard
+                )
+            },
+            snapshot: { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await agentRuntimeCatalog?.snapshot(refresh: true) ?? []
+            },
+            inspect: { [weak self] candidate in
+                guard let self else { throw CancellationError() }
+                return try await inspectWorkflowInput(candidate)
+            }
+        )
     }
 }

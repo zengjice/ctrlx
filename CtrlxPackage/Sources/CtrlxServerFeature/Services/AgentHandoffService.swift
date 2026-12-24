@@ -50,6 +50,7 @@ final class AgentHandoffService {
     private let inspectSource: @MainActor (AgentForkSource, WorkspacePaneIdentity?, String?) async throws -> SourceInspection
     private let targetPlugins: @MainActor () async -> [TargetPluginInfo]
     private let launchTarget: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?) async throws -> LaunchedTarget
+    private let launchTargetWithLease: (@MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?, AgentPromptFolderTrustLease?) async throws -> LaunchedTarget)?
     private let paneExists: @MainActor (String, WorkspacePaneIdentity?) async -> Bool
     private let discoverTarget: @MainActor (String, WorkspacePaneIdentity?, String) async throws -> TargetDiscovery
     private let sendMessage: @Sendable (AgentMessage, @escaping @Sendable () async throws -> Void) async throws -> AgentMessage?
@@ -64,6 +65,7 @@ final class AgentHandoffService {
 
     private var inFlightExecutions: [UUID: (token: UUID, request: ForkAgentSession, task: Task<String, Error>)] = [:]
     private var deliveryTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var folderTrustLeases: [UUID: AgentPromptFolderTrustLease] = [:]
     private var retryInFlight: Set<UUID> = []
     private var stopped = false
 
@@ -72,6 +74,7 @@ final class AgentHandoffService {
         inspectSource: @escaping @MainActor (AgentForkSource, WorkspacePaneIdentity?, String?) async throws -> SourceInspection,
         targetPlugins: @escaping @MainActor () async -> [TargetPluginInfo],
         launchTarget: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?) async throws -> LaunchedTarget,
+        launchTargetWithLease: (@MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?, AgentPromptFolderTrustLease?) async throws -> LaunchedTarget)? = nil,
         paneExists: @escaping @MainActor (String, WorkspacePaneIdentity?) async -> Bool,
         discoverTarget: @escaping @MainActor (String, WorkspacePaneIdentity?, String) async throws -> TargetDiscovery,
         sendMessage: @escaping @Sendable (AgentMessage, @escaping @Sendable () async throws -> Void) async throws -> AgentMessage?,
@@ -87,6 +90,7 @@ final class AgentHandoffService {
         self.inspectSource = inspectSource
         self.targetPlugins = targetPlugins
         self.launchTarget = launchTarget
+        self.launchTargetWithLease = launchTargetWithLease
         self.paneExists = paneExists
         self.discoverTarget = discoverTarget
         self.readContext = readContext
@@ -106,6 +110,10 @@ final class AgentHandoffService {
 
     func shutdown() async {
         stopped = true
+        for lease in folderTrustLeases.values {
+            lease.revoke()
+        }
+        folderTrustLeases.removeAll()
         let tasks = deliveryTasks.values.map(\.task)
         deliveryTasks.removeAll()
         for task in tasks {
@@ -591,14 +599,28 @@ final class AgentHandoffService {
             _ = try await store.updateRecord(handoffID) {
                 $0.stage = .launchingTarget
             }
-            launched = try await launchTarget(
-                inspection.identity.source,
-                windowName,
-                prepared,
-                targetPluginID,
-                request.targetProviderID
-            )
+            let trustLease = AgentPromptFolderTrustLease(deadline: ContinuousClock.now.advanced(by: readinessTimeout))
+            folderTrustLeases[handoffID] = trustLease
+            if let launchTargetWithLease {
+                launched = try await launchTargetWithLease(
+                    inspection.identity.source,
+                    windowName,
+                    prepared,
+                    targetPluginID,
+                    request.targetProviderID,
+                    trustLease
+                )
+            } else {
+                launched = try await launchTarget(
+                    inspection.identity.source,
+                    windowName,
+                    prepared,
+                    targetPluginID,
+                    request.targetProviderID
+                )
+            }
         } catch {
+            folderTrustLeases.removeValue(forKey: handoffID)?.revoke()
             let message = prepared.failureDescription(error)
             _ = try? await store.updateRecord(handoffID) {
                 $0.stage = .failed
@@ -607,11 +629,16 @@ final class AgentHandoffService {
             throw AgentForkError(message)
         }
 
-        _ = try await store.updateRecord(handoffID) {
-            $0.targetPaneID = launched.paneID
-            $0.targetWorkspacePane = launched.workspacePane
-            $0.stage = .launchingTarget
-            $0.errorMessage = nil
+        do {
+            _ = try await store.updateRecord(handoffID) {
+                $0.targetPaneID = launched.paneID
+                $0.targetWorkspacePane = launched.workspacePane
+                $0.stage = .launchingTarget
+                $0.errorMessage = nil
+            }
+        } catch {
+            folderTrustLeases.removeValue(forKey: handoffID)?.revoke()
+            throw error
         }
 
         scheduleDelivery(handoffID: handoffID)
@@ -690,6 +717,9 @@ final class AgentHandoffService {
     }
 
     private func deliver(handoffID: UUID) async {
+        defer {
+            folderTrustLeases.removeValue(forKey: handoffID)?.revoke()
+        }
         do {
             guard let record = try await store.record(id: handoffID), let paneID = record.targetPaneID else { return }
             let clock = ContinuousClock()
@@ -699,6 +729,7 @@ final class AgentHandoffService {
 
             while !Task.isCancelled && !stopped {
                 guard await paneExists(paneID, record.targetWorkspacePane) else {
+                    folderTrustLeases.removeValue(forKey: handoffID)?.revoke()
                     _ = try? await store.updateRecord(handoffID) {
                         $0.stage = .failed
                         $0.errorMessage = "The target tab was closed before handoff context could be delivered."
@@ -731,6 +762,7 @@ final class AgentHandoffService {
                 try await Task.sleep(for: readinessPollInterval)
             }
 
+            folderTrustLeases.removeValue(forKey: handoffID)?.revoke()
             guard !Task.isCancelled, !stopped else { return }
 
             guard let instance = readyInstance else {

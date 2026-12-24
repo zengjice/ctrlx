@@ -59,10 +59,10 @@ actor AgentWorkflowAutoResume {
         @Dependency(RoomDirectoryClient.self) var directories
         let identify = directories.folderTrustIdentity
         guard
-            original.pluginID == "codex", authenticationFailed(call, on: original),
+            OrbieResumeFolderTrust.supportedPluginIDs.contains(original.pluginID), authenticationFailed(call, on: original),
             source.pluginID == original.pluginID, source.sessionID == original.conversationID,
             source.paneID == original.paneID, original.workspacePane.isSamePane(as: source.workspaceIdentity),
-            source.workingDirectory.utf8.elementsEqual(original.workingDirectory.utf8),
+            AgentFolderTrustPath.matches(source.workingDirectory, original.workingDirectory),
             let folder = await identify(original.workingDirectory) else { return nil }
         return { process in
             guard

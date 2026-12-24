@@ -448,8 +448,28 @@ final public class TmuxService {
         }
     }
 
+    public struct AgentPromptLaunchContext: Sendable {
+        public let pluginID: String
+        public let mode: AgentFolderTrustLaunchMode
+        public let directory: String
+        public let trustLease: AgentPromptFolderTrustLease?
+
+        public init(
+            pluginID: String,
+            mode: AgentFolderTrustLaunchMode = .fresh,
+            directory: String,
+            trustLease: AgentPromptFolderTrustLease? = nil
+        ) {
+            self.pluginID = pluginID
+            self.mode = mode
+            self.directory = directory
+            self.trustLease = trustLease
+        }
+    }
+
     @ObservationIgnored var workspaceCloseHandler: WorkspaceRecoveryCloseHandler?
-    @ObservationIgnored var onAgentPromptLaunch: (@MainActor (WorkspacePaneIdentity, String, AgentWorkflowInputGate.Claim, String?, String?) -> Void)?
+    @ObservationIgnored var preparePromptFolderTrust: (@MainActor (AgentPromptLaunchContext, WorkspacePaneIdentity, String) async -> AgentPromptMonitor.FolderTrust?)?
+    @ObservationIgnored var onAgentPromptLaunch: (@MainActor (WorkspacePaneIdentity, String, AgentWorkflowInputGate.Claim, String?, String?, AgentPromptMonitor.FolderTrust?) -> Void)?
     @ObservationIgnored private var restartedAgentSessions: [String: AgentSessionIdentity] = [:]
 
     func shouldCloseAgentPane(after context: AgentSessionEndContext, eligible: Bool) -> Bool {
@@ -464,18 +484,19 @@ final public class TmuxService {
 
     func restartAgent(
         _ proof: AgentSessionIdentity, command: AgentRestartLaunch, inputClaim: AgentWorkflowInputGate.Claim? = nil,
+        extraEnvironment: [String: String] = [:],
         handleStartupPrompts: (@MainActor @Sendable (AgentWorkflowInputGate.Claim) -> Void)? = nil,
         validate: @escaping @MainActor @Sendable () async throws -> Void
     ) async throws {
         guard let gate = workflowInputGate else { throw AgentRestartError("The terminal input queue is not ready.") }
-        let launch = try await prepareAgentRestart(command, source: proof.source)
+        let launch = try await prepareAgentRestart(command, source: proof.source, extraEnvironment: extraEnvironment)
         do {
             try await gate.restart(paneID: proof.source.paneID, inputClaim: inputClaim) { @MainActor claim in
                 try await self.performAgentRestart(proof, launch: launch, gate: gate, claim: claim, validate: validate)
                 if let handleStartupPrompts {
                     handleStartupPrompts(claim)
                 } else if inputClaim == nil, let workspace = proof.source.workspaceIdentity {
-                    self.onAgentPromptLaunch?(workspace, proof.source.workingDirectory, claim, proof.runtimeID, proof.source.pluginID)
+                    self.onAgentPromptLaunch?(workspace, proof.source.workingDirectory, claim, proof.runtimeID, proof.source.pluginID, nil)
                 }
             }
         } catch {
@@ -495,7 +516,11 @@ final public class TmuxService {
         #endif
     }
 
-    private func prepareAgentRestart(_ restart: AgentRestartLaunch, source: AgentForkSource) async throws -> PreparedAgentRestart {
+    private func prepareAgentRestart(
+        _ restart: AgentRestartLaunch,
+        source: AgentForkSource,
+        extraEnvironment: [String: String] = [:]
+    ) async throws -> PreparedAgentRestart {
         let shell = await recoveryShell()
         var prefix = overrideCommandPrefix()
         var command = restart.resume
@@ -580,8 +605,27 @@ final public class TmuxService {
                 }
                 prepared.merge(command.command.env) { _, scoped in scoped }
                 try await checkReadiness(prepared)
+                if extraEnvironment[AgentMessageAutoResume.launchTokenEnvKey] == nil {
+                    prepared.removeValue(forKey: AgentMessageAutoResume.launchTokenEnvKey)
+                }
+                prepared.merge(extraEnvironment) { _, added in added }
                 command = AgentForkLaunch(command: LaunchCommand(command: command.command.command, args: command.command.args, env: prepared))
                 prefix = "umask \(login.fileCreationMask)"
+            } else {
+                var env = command.command.env
+                var unset = command.command.unsetEnvironment
+                if
+                    extraEnvironment[AgentMessageAutoResume.launchTokenEnvKey] == nil,
+                    RoomLaunchPreparation.supportsPayloadShell(loginShellPath),
+                    !unset.contains(AgentMessageAutoResume.launchTokenEnvKey) {
+                    unset.append(AgentMessageAutoResume.launchTokenEnvKey)
+                }
+                env.merge(extraEnvironment) { _, added in added }
+                command = AgentForkLaunch(
+                    command: LaunchCommand(command: command.command.command, args: command.command.args, env: env, unsetEnvironment: unset),
+                    unsetEnvironment: command.unsetEnvironment,
+                    expectedConversationID: command.expectedConversationID
+                )
             }
             let exactEnvironment = restart.checkReadiness != nil
             let preparation = RoomLaunchPreparation(workingDirectory: source.workingDirectory, fork: command)
@@ -643,19 +687,24 @@ final public class TmuxService {
 
     /// Called after explicit confirmation to replace a stopped Agent's shell.
     /// Uses the same identity guard, launch payload and input queue as Exit and Resume.
-    func resumeStoppedRole(_ pane: PaneInfo, directory: String, command: AgentForkLaunch, intentID: UUID) async throws {
+    func resumeStoppedRole(
+        _ pane: PaneInfo, directory: String, command: AgentForkLaunch, intentID: UUID,
+        promptLaunch: AgentPromptLaunchContext? = nil
+    ) async throws {
         guard let identity = pane.workspaceIdentity, let gate = workflowInputGate else {
             throw AgentRoleRecovery.NotLaunched(reason: "The terminal identity or input queue is unavailable.")
         }
         try await gate.human(paneID: pane.paneId) { @MainActor in
             let arguments: [String]
+            let resolvedDirectory: String
+            var folderTrust: AgentPromptMonitor.FolderTrust?
             #if os(macOS)
                 var vaultLaunch: PreparedVaultLaunch?
             #endif
             do {
                 @Dependency(RoomDirectoryClient.self) var directories
-                let directory = try await directories.resolve(directory)
-                let preparation = RoomLaunchPreparation(workingDirectory: directory, fork: command)
+                resolvedDirectory = try await directories.resolve(directory)
+                let preparation = RoomLaunchPreparation(workingDirectory: resolvedDirectory, fork: command)
                 #if os(macOS)
                     let preparedVault = try await self.prepareVaultLaunch(preparation)
                     guard let launch = preparedVault.agentLaunch else {
@@ -671,8 +720,17 @@ final public class TmuxService {
                 let shell = await self.recoveryShell()
                 let snapshot = try await self.stoppedRoleSnapshot(pane)
                 let process = AgentRestartTerminal.process(loginShell: self.loginShellPath, invocation: launch.command, prefix: self.overrideCommandPrefix(), shellCommand: shell.command)
-                let commands = try AgentRestartTerminal.launchCommands(paneID: pane.paneId, original: snapshot, ready: snapshot, directory: directory, process: process, environment: shell.environment, payload: launch.payload, roleResumeID: intentID)
+                let commands = try AgentRestartTerminal.launchCommands(paneID: pane.paneId, original: snapshot, ready: snapshot, directory: resolvedDirectory, process: process, environment: shell.environment, payload: launch.payload, roleResumeID: intentID)
                 arguments = try WorkspaceTerminalInputGuard.arguments(target: pane.paneId, identity: identity, commands: commands)
+                if let promptLaunch {
+                    let context = AgentPromptLaunchContext(
+                        pluginID: promptLaunch.pluginID,
+                        mode: promptLaunch.mode,
+                        directory: resolvedDirectory,
+                        trustLease: promptLaunch.trustLease
+                    )
+                    folderTrust = await self.preparePromptFolderTrust?(context, identity, pane.paneId)
+                }
             } catch {
                 #if os(macOS)
                     vaultLaunch?.cleanup()
@@ -685,6 +743,7 @@ final public class TmuxService {
             }
             let script = arguments.map(\.posixSingleQuoted).joined(separator: " ") + "\n"
             do {
+                let claim = gate.claim(paneID: pane.paneId)
                 let result = try await self.processRunner.runWithInput(executable: self.tmuxPath, arguments: input, environment: ["TMUX": "", "TMUX_PANE": ""], timeout: nil, input: Data(script.utf8))
                 let output = result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
                 if result.isSuccess, [AgentRestartTerminal.rejection, WorkspaceTerminalInputGuard.rejection].contains(output) {
@@ -696,6 +755,9 @@ final public class TmuxService {
                 #if os(macOS)
                     try await vaultLaunch?.awaitReady()
                 #endif
+                if let promptLaunch {
+                    self.onAgentPromptLaunch?(identity, resolvedDirectory, claim, nil, promptLaunch.pluginID, folderTrust)
+                }
             } catch {
                 #if os(macOS)
                     vaultLaunch?.cleanup()
@@ -3466,6 +3528,7 @@ final public class TmuxService {
         expectedSourceIdentity: WorkspacePaneIdentity? = nil,
         resourceSessionID: UUID? = nil,
         creationID: UUID? = nil,
+        promptLaunch: AgentPromptLaunchContext? = nil,
         beforeCreate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> String {
         let identity = expectedWorkspacePane ?? panes.first { $0.sessionName == sessionName }?.workspaceIdentity
@@ -3487,6 +3550,7 @@ final public class TmuxService {
                     firstWindowName: windowName ?? "terminal 1",
                     resourceSessionID: resource.id,
                     creationID: creationID,
+                    promptLaunch: promptLaunch,
                     beforeCreate: beforeCreate
                 )
                 return created.paneId
@@ -3569,6 +3633,7 @@ final public class TmuxService {
             try await runInitialCommand(
                 runCommand,
                 in: created,
+                promptLaunch: promptLaunch,
                 beforeLaunch: beforeCreate,
                 onBeforeSendKeys: { didAttemptLaunch.withLock { $0 = true } }
             )
@@ -4424,6 +4489,7 @@ final public class TmuxService {
         expectedSourcePaneID: String? = nil,
         expectedSourceIdentity: WorkspacePaneIdentity? = nil,
         reuseIfExists: Bool = false,
+        promptLaunch: AgentPromptLaunchContext? = nil,
         beforeCreate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> CreatedRoom {
         // Get existing session names
@@ -4564,6 +4630,7 @@ final public class TmuxService {
             try await runInitialCommand(
                 runCommand,
                 in: created,
+                promptLaunch: promptLaunch,
                 beforeLaunch: beforeCreate,
                 onBeforeSendKeys: { didAttemptLaunch.withLock { $0 = true } }
             )
@@ -4614,17 +4681,32 @@ final public class TmuxService {
     private func runInitialCommand(
         _ runCommand: String?,
         in created: TmuxCreatedPane,
+        promptLaunch: AgentPromptLaunchContext? = nil,
         beforeLaunch: (@Sendable () async throws -> Void)? = nil,
         onBeforeSendKeys: (@Sendable () -> Void)? = nil
     ) async throws {
         let paneId = created.paneID
         if let runCommand, !runCommand.isEmpty {
-            var promptScope: (workspace: WorkspacePaneIdentity, directory: String, claim: AgentWorkflowInputGate.Claim)?
+            var promptScope: (
+                workspace: WorkspacePaneIdentity,
+                directory: String,
+                claim: AgentWorkflowInputGate.Claim,
+                pluginID: String?,
+                folderTrust: AgentPromptMonitor.FolderTrust?
+            )?
             if onAgentPromptLaunch != nil, let gate = workflowInputGate {
                 let claim = gate.claim(paneID: paneId)
                 do {
                     let pane = try await captureWorkspacePane(target: paneId, expectedServerID: created.serverID)
-                    promptScope = (pane.identity, pane.info.currentPath, claim)
+                    // Bind directory authorization to the authoritative launch intent, never
+                    // to `pane.info.currentPath` which shell rc scripts can change.
+                    let directory = promptLaunch?.directory ?? pane.info.currentPath
+                    let folderTrust: AgentPromptMonitor.FolderTrust? = if let promptLaunch {
+                        await preparePromptFolderTrust?(promptLaunch, pane.identity, paneId)
+                    } else {
+                        nil
+                    }
+                    promptScope = (pane.identity, directory, claim, promptLaunch?.pluginID, folderTrust)
                 } catch {
                     logger.notice("Could not watch startup prompts for the new terminal: \(error.localizedDescription)")
                 }
@@ -4644,7 +4726,14 @@ final public class TmuxService {
                 onBeforeSpawn: onBeforeSendKeys
             )
             if let promptScope {
-                onAgentPromptLaunch?(promptScope.workspace, promptScope.directory, promptScope.claim, nil, nil)
+                onAgentPromptLaunch?(
+                    promptScope.workspace,
+                    promptScope.directory,
+                    promptScope.claim,
+                    nil,
+                    promptScope.pluginID,
+                    promptScope.folderTrust
+                )
             }
             // The override is now asserted on this pane's command line; mark it so
             // the new-pane injector never also types into it.

@@ -726,7 +726,8 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 env: environment,
                 unsetEnvironment: provider.unsetEnvironment
             ), vaultProxy: provider.vaultProxy),
-            unsetEnvironment: provider.unsetEnvironment
+            unsetEnvironment: provider.unsetEnvironment,
+            expectedConversationID: sessionID
         )
     }
 
@@ -942,7 +943,8 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 env: provider.environment.merging([distribution.homeVariable: root]) { _, root in root },
                 unsetEnvironment: provider.unsetEnvironment
             ), vaultProxy: provider.vaultProxy),
-            unsetEnvironment: provider.unsetEnvironment
+            unsetEnvironment: provider.unsetEnvironment,
+            expectedConversationID: descriptor.sessionID
         )
     }
 

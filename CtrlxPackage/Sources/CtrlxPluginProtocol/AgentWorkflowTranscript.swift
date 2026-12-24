@@ -204,10 +204,52 @@ public protocol AgentWorkflowProviding: Actor {
     ) -> any AgentWorkflowTranscriptParser
 }
 
+/// Distinguishes fresh CtrlX launches, Native Forks, and session Resumes so
+/// each plugin verifies the exact expected startup invocation before confirming
+/// a persisted folder-trust prompt.
+public enum AgentFolderTrustLaunchMode: Equatable, Sendable {
+    case fresh
+    case fork(conversationID: String)
+    case resume(conversationID: String)
+}
+
+/// Exact directory comparison with macOS root system symlink aliases only
+/// (`/tmp`, `/var`, `/etc` <-> `/private/...`). Arbitrary symlinks are never expanded.
+public enum AgentFolderTrustPath {
+    public static func normalizeMacOSSystemAlias(_ path: String) -> String {
+        for prefix in ["/tmp", "/var", "/etc"] {
+            if path == prefix || path.hasPrefix(prefix + "/") {
+                return "/private" + path
+            }
+        }
+        return path
+    }
+
+    public static func matches(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs.utf8.elementsEqual(rhs.utf8) {
+            return true
+        }
+        return normalizeMacOSSystemAlias(lhs).utf8.elementsEqual(normalizeMacOSSystemAlias(rhs).utf8)
+    }
+}
+
 /// Recognition only. The Host must independently authorize the folder for this recovery.
 public protocol AgentStartupFolderTrustProviding: AgentPromptProviding {
     nonisolated func isStartupFolderTrust(_ lines: [String], directory: String) -> Bool
     nonisolated func isFolderTrustResume(_ invocation: AgentResumeInvocation, conversationID: String, directory: String) -> Bool
+    nonisolated func isFolderTrustLaunch(_ invocation: AgentResumeInvocation, mode: AgentFolderTrustLaunchMode, directory: String) -> Bool
+}
+
+public extension AgentStartupFolderTrustProviding {
+    nonisolated func isFolderTrustLaunch(_ invocation: AgentResumeInvocation, mode: AgentFolderTrustLaunchMode, directory: String) -> Bool {
+        switch mode {
+        case let .resume(conversationID):
+            isFolderTrustResume(invocation, conversationID: conversationID, directory: directory)
+        case .fresh,
+             .fork:
+            false
+        }
+    }
 }
 
 public extension AgentWorkflowProviding {

@@ -86,6 +86,9 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         // ACP owns the database mutation. No file copying or writes to the source.
         let child = try await acp.fork(plan.executable, plan.root, sessionID, directory)
         try await sessions.verify(plan.root, child)
-        return .init(command: .init(command: plan.executable, args: plan.command.args + ["--conversation", child], env: plan.command.env, unsetEnvironment: plan.command.unsetEnvironment))
+        return .init(
+            command: .init(command: plan.executable, args: plan.command.args + ["--conversation", child], env: plan.command.env, unsetEnvironment: plan.command.unsetEnvironment),
+            expectedConversationID: child
+        )
     }
 }

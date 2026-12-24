@@ -107,7 +107,7 @@ extension CodexPluginCore: AgentStartupFolderTrustProviding {
         // exact, allowing the warning to wrap only between words.
         let rows = lines.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard
-            rows.count >= 6, rows[0] == "Folder access", rows[1].utf8.elementsEqual(directory.utf8),
+            rows.count >= 6, rows[0] == "Folder access", AgentFolderTrustPath.matches(rows[1], directory),
             let selection = rows.firstIndex(of: "› 1. Trust and continue"), selection > 2 else { return false }
         return rows[2..<selection].joined(separator: " ") ==
             "Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved."
@@ -118,9 +118,93 @@ extension CodexPluginCore: AgentStartupFolderTrustProviding {
         // The Host removes only a verified local native Chat socket from argv.
         guard
             distribution == .codex, UUID(uuidString: conversationID) != nil,
-            invocation.arguments.starts(with: ["resume", conversationID, "-C", directory]) else { return false }
-        return !invocation.arguments.dropFirst(4).contains {
-            $0.hasPrefix("-C") || $0 == "--cd" || $0.hasPrefix("--cd=") || $0 == "--remote" || $0.hasPrefix("--remote=")
+            invocation.arguments.count >= 4,
+            invocation.arguments[0] == "resume",
+            invocation.arguments[1] == conversationID,
+            invocation.arguments[2] == "-C",
+            AgentFolderTrustPath.matches(invocation.arguments[3], directory) else { return false }
+        return Self.validatesCodexFolderTrustOptions(Array(invocation.arguments.dropFirst(4)), directory: directory, allowsDirectoryOption: false)
+    }
+
+    public nonisolated func isFolderTrustLaunch(_ invocation: AgentResumeInvocation, mode: AgentFolderTrustLaunchMode, directory: String) -> Bool {
+        guard distribution == .codex, directory.hasPrefix("/"), !directory.utf8.contains(0) else { return false }
+        switch mode {
+        case let .resume(conversationID):
+            return isFolderTrustResume(invocation, conversationID: conversationID, directory: directory)
+        case let .fork(conversationID):
+            guard
+                UUID(uuidString: conversationID) != nil,
+                invocation.arguments.count >= 4,
+                invocation.arguments[0] == "fork",
+                invocation.arguments[1] == conversationID,
+                invocation.arguments[2] == "-C",
+                AgentFolderTrustPath.matches(invocation.arguments[3], directory) else { return false }
+            return Self.validatesCodexFolderTrustOptions(Array(invocation.arguments.dropFirst(4)), directory: directory, allowsDirectoryOption: false)
+        case .fresh:
+            return Self.validatesCodexFolderTrustOptions(invocation.arguments, directory: directory, allowsDirectoryOption: true)
         }
+    }
+
+    /// Strict raw-argv option validator for Codex fresh/fork/resume launches.
+    /// Rejects `--remote`, `--cloud`, unknown flags, `--`, and any unexpected positional
+    /// subcommand or prompt. Allows actual provider/telemetry `-c` overrides and known flags.
+    private nonisolated static func validatesCodexFolderTrustOptions(
+        _ arguments: [String],
+        directory: String,
+        allowsDirectoryOption: Bool
+    ) -> Bool {
+        let aliases: [String: String] = [
+            "-c": "--config",
+            "-m": "--model",
+            "-p": "--profile",
+            "-s": "--sandbox",
+            "-a": "--ask-for-approval",
+            "-C": "--cd",
+            "-i": "--image",
+        ]
+        let valueOptions: Set = [
+            "--config", "--model", "--profile", "--sandbox", "--ask-for-approval",
+            "--add-dir", "--local-provider", "--image", "--enable", "--disable",
+        ]
+        let flagOptions: Set = [
+            "--oss", "--search", "--no-alt-screen", "--no-daemon", "--strict-config",
+            "--dangerously-bypass-approvals-and-sandbox", "--approve-for-me",
+            "--dangerously-bypass-hook-trust", "--full-auto", "--yolo",
+        ]
+        var index = 0
+        while index < arguments.count {
+            let raw = arguments[index]
+            index += 1
+            guard raw != "--", raw.hasPrefix("-"), raw != "-" else { return false }
+            let parts = raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = aliases[String(parts[0])] ?? String(parts[0])
+            let inline = parts.count == 2 ? String(parts[1]) : nil
+
+            func takeValue() -> String? {
+                if let inline {
+                    return inline.isEmpty || inline.hasPrefix("-") ? nil : inline
+                }
+                guard index < arguments.count else { return nil }
+                let next = arguments[index]
+                // Never allow a missing separated value to swallow the next option flag (e.g. `--model --remote=...`).
+                guard !next.isEmpty, !next.hasPrefix("-") else { return nil }
+                index += 1
+                return next
+            }
+
+            if key == "--cd" {
+                guard allowsDirectoryOption, let value = takeValue(), AgentFolderTrustPath.matches(value, directory) else { return false }
+            } else if key == "--config" {
+                guard let value = takeValue(), value.contains("=") else { return false }
+            } else if valueOptions.contains(key) {
+                guard let value = takeValue(), !value.isEmpty else { return false }
+            } else if flagOptions.contains(key) {
+                guard inline == nil else { return false }
+            } else {
+                // Rejects --remote, --cloud, short combined options like -C/other, and unknown flags.
+                return false
+            }
+        }
+        return true
     }
 }

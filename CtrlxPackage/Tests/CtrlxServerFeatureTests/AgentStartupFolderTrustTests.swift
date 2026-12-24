@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import CodexPluginCore
 import ConcurrencyExtras
 import CtrlxCommon
@@ -368,13 +369,42 @@ extension AgentStartupFolderTrustTests {
         }
         try await role.save(record)
         let file = f.paths.orbieStateRoot.appendingPathComponent("automatic-resume.json")
-        let attempt: [String: Any] = [
+        let pinnedFolders: [String: [String: Any]]? = await withDependencies {
+            $0[RoomDirectoryClient.self] = .liveValue
+        } operation: {
+            let paths = [f.paths.ctrlxRoot.path, f.paths.orbieDirectory.deletingLastPathComponent().path, directory]
+            var result: [String: [String: Any]] = [:]
+            for path in paths {
+                if let identity = await RoomDirectoryClient.liveValue.folderTrustIdentity(path) {
+                    result[path] = ["device": identity.device, "inode": identity.inode]
+                }
+            }
+            return result.count == paths.count ? result : nil
+        }
+        var attempt: [String: Any] = [
             "agentID": ["hostID": original.hostID.uuidString, "paneID": pane.paneID.uuidString],
             "pluginID": "codex", "conversationID": original.conversationID,
             "messageID": message.id.uuidString, "notStarted": kind == "preflight",
         ]
+        if kind != "missing-runtime-proof" {
+            attempt["originalProcessRuntimeID"] = original.processRuntimeID
+        }
+        if kind != "missing-directory-proof" {
+            attempt["workingDirectory"] = directory
+        }
+        if kind != "missing-folder-proof", let pinnedFolders {
+            attempt["folderIdentities"] = pinnedFolders
+        }
+        if kind != "missing-launch-token" {
+            attempt["launchToken"] = kind == "mismatched-launch-token" ? UUID().uuidString : retry.uuidString
+        }
         if kind != "no-intent" {
             try JSONSerialization.data(withJSONObject: kind == "duplicate" ? [attempt, attempt] : [attempt]).write(to: file)
+        }
+        if kind == "replaced-folder-across-boot" {
+            let moved = f.root.appendingPathComponent("moved-orbie")
+            try FileManager.default.moveItem(atPath: directory, toPath: moved.path)
+            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         }
         return StartupFixture(message: message, role: role, attempts: file, messages: messages)
     }
@@ -382,13 +412,30 @@ extension AgentStartupFolderTrustTests {
     @Test(arguments: [
         "timeout", "restarting", "resending", "interrupted", "different-error", "unknown-timeout", "no-receipt", "retry",
         "old", "late", "conflict", "pending", "original", "preflight", "no-intent", "duplicate",
+        "missing-runtime-proof", "missing-directory-proof", "missing-folder-proof", "replaced-folder-across-boot",
+        "missing-launch-token", "mismatched-launch-token", "missing-process-token", "wrong-process-token",
         "replaced", "new-message", "changed-notice", "retry-exists", "cleared-intent", "selected", "manual", "human", "occupied",
     ])
     func startupOnlyFinishesTheOriginalOrbieFolderPrompt(kind: String) async throws {
         let f = try await AgentInteractionTestSupport()
         let test = try await makeStartup(f, kind: kind)
+        let expectedToken = try #require(test.message.recovery?.retryMessageID.uuidString)
+        let processEnv: [String: String]? = switch kind {
+        case "missing-process-token",
+             "manual":
+            [:]
+        case "wrong-process-token":
+            [AgentMessageAutoResume.launchTokenEnvKey: UUID().uuidString]
+        default:
+            [AgentMessageAutoResume.launchTokenEnvKey: expectedToken]
+        }
         let host = test.host()
-        await host.prepareStartupFolderTrust(orbie: test.role)
+        await withDependencies {
+            $0[RoomDirectoryClient.self] = .liveValue
+            $0[WorkspaceAgentProcessClient.self].environment = { _, _ in processEnv }
+        } operation: {
+            await host.prepareStartupFolderTrust(orbie: test.role)
+        }
         try await test.messages.interruptAutomaticResumes()
         let candidate = await host.takeStartupFolderTrust()
         #expect(await host.takeStartupFolderTrust() == nil)
@@ -434,6 +481,8 @@ extension AgentStartupFolderTrustTests {
             let interaction = try #require(f.interaction)
             let saved = try await test.messages.message(test.message.id)
             try await withDependencies {
+                $0[RoomDirectoryClient.self] = .liveValue
+                $0[WorkspaceAgentProcessClient.self].environment = { _, _ in processEnv }
                 $0[CodexNativeChatClient.self].binding = { _, runtime in
                     .init(
                         runtimeID: runtime,
@@ -468,7 +517,12 @@ extension AgentStartupFolderTrustTests {
             #expect(try await test.messages.message(test.message.id) == saved)
             if expected {
                 let nextBoot = test.host()
-                await nextBoot.prepareStartupFolderTrust(orbie: test.role)
+                await withDependencies {
+                    $0[RoomDirectoryClient.self] = .liveValue
+                    $0[WorkspaceAgentProcessClient.self].environment = { _, _ in processEnv }
+                } operation: {
+                    await nextBoot.prepareStartupFolderTrust(orbie: test.role)
+                }
                 #expect(await nextBoot.takeStartupFolderTrust() == nil)
                 let retry = try #require(saved?.recovery?.retryMessageID)
                 #expect(try await test.messages.message(retry) == nil)
@@ -495,15 +549,24 @@ extension AgentStartupFolderTrustTests {
         let claim = gate.claim(paneID: resumed.paneID)
         let captures = LockIsolated(0), writes = LockIsolated(0)
         let screen = menu(resumed.workingDirectory)
+        let promptGuard = AgentResumePromptGuard(onRevoke: { action in
+            if action == .trustFolder {
+                await host.revokeFolderTrust(for: receipt)
+            }
+        })
+        let expectedToken = try #require(test.message.recovery?.retryMessageID.uuidString)
         try await withDependencies {
+            $0[RoomDirectoryClient.self] = .liveValue
+            $0[WorkspaceAgentProcessClient.self].environment = { _, _ in [AgentMessageAutoResume.launchTokenEnvKey: expectedToken] }
             $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
                 .init(executable: "/bin/codex", arguments: ["resume", receipt.instance.conversationID, "-C", resumed.workingDirectory])
             }
         } operation: {
+            var pending: Set<AgentPromptAction> = [.trustFolder]
             for attempt in 0..<3 {
                 do {
-                    let action = try await AgentPromptAction.handleIfPresent(
-                        original: receipt.instance, provider: CodexPluginCore(), pending: [.trustFolder], authorizeFolder: {
+                    let action = try await promptGuard.handleIfPresent(
+                        original: receipt.instance, provider: CodexPluginCore(), pending: pending, authorizeFolder: {
                             try await host.claimFolderTrust(for: receipt, process: $0, orbie: test.role)
                         }, gate: gate, claim: claim, validate: { }, capture: {
                             captures.withValue { $0 += 1 }
@@ -516,7 +579,7 @@ extension AgentStartupFolderTrustTests {
                                 try FileManager.default.setAttributes([.posixPermissions: 0o770], ofItemAtPath: resumed.workingDirectory)
                             }
                             let terminal = AgentWorkflowTerminalCapture(
-                                ansi: screen.ansi, width: scenario == "resize" && captures.value > 1 ? 220 : screen.width,
+                                ansi: screen.ansi, width: scenario == "resize" && captures.value == 2 ? 220 : screen.width,
                                 height: screen.height, cursorX: screen.cursorX, cursorY: screen.cursorY,
                                 cursorVisible: false, bracketedPaste: true, inCopyMode: false, foregroundCommand: screen.foregroundCommand
                             )
@@ -529,6 +592,9 @@ extension AgentStartupFolderTrustTests {
                             }
                         }
                     )
+                    if let action {
+                        pending.remove(action)
+                    }
                     if attempt == 0, scenario == "resize" {
                         #expect(action == nil && writes.value == 0)
                     }
@@ -537,10 +603,16 @@ extension AgentStartupFolderTrustTests {
                 }
             }
         }
-        #expect(writes.value == (["disabled", "shared"].contains(scenario) ? 0 : 1))
+        // D4 + R3: resize during re-check permanently revokes trust (including across Host restart).
+        #expect(writes.value == (["resize", "disabled", "shared"].contains(scenario) ? 0 : 1))
         let nextBoot = test.host()
-        await nextBoot.prepareStartupFolderTrust(orbie: test.role)
-        if writes.value == 1 {
+        await withDependencies {
+            $0[RoomDirectoryClient.self] = .liveValue
+            $0[WorkspaceAgentProcessClient.self].environment = { _, _ in [AgentMessageAutoResume.launchTokenEnvKey: expectedToken] }
+        } operation: {
+            await nextBoot.prepareStartupFolderTrust(orbie: test.role)
+        }
+        if writes.value == 1 || scenario == "resize" {
             #expect(await nextBoot.takeStartupFolderTrust() == nil)
         }
         try await f.cleanup()
@@ -562,7 +634,13 @@ extension AgentStartupFolderTrustTests {
         #expect(try await active.claimFolderTrust(for: original, process: process, orbie: test.role))
         #expect(try await active.claimFolderTrust(for: original, process: process, orbie: test.role) == false)
         let nextBoot = test.host()
-        await nextBoot.prepareStartupFolderTrust(orbie: test.role)
+        let expectedToken = try #require(test.message.recovery?.retryMessageID.uuidString)
+        await withDependencies {
+            $0[RoomDirectoryClient.self] = .liveValue
+            $0[WorkspaceAgentProcessClient.self].environment = { _, _ in [AgentMessageAutoResume.launchTokenEnvKey: expectedToken] }
+        } operation: {
+            await nextBoot.prepareStartupFolderTrust(orbie: test.role)
+        }
         #expect(await nextBoot.takeStartupFolderTrust() == nil)
         try await f.cleanup()
     }

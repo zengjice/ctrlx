@@ -274,6 +274,7 @@ extension AppCoordinator {
     func stopAgentWorkflows() async {
         await feishu?.shutdown()
         feishu = nil
+        tmuxService.preparePromptFolderTrust = nil
         tmuxService.onAgentPromptLaunch = nil
         await agentPromptMonitor?.shutdown()
         agentPromptMonitor = nil

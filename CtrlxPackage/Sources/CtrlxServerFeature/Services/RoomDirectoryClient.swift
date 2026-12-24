@@ -8,7 +8,7 @@ import Foundation
 
 @DependencyClient
 struct RoomDirectoryClient: Sendable {
-    struct FolderIdentity: Equatable, Sendable {
+    struct FolderIdentity: Codable, Equatable, Hashable, Sendable {
         let device: dev_t
         let inode: ino_t
     }
@@ -34,8 +34,15 @@ actor RoomDirectoryResolver {
     static let maximumResults = 200
     static let maximumEntryBytes = 128 * 1_024
 
-    /// A persistent trust decision must not follow a replacement or a shared writable folder.
+    /// A persistent trust decision must not follow a replacement, a shared writable folder,
+    /// or the user's home directory itself (under any path alias).
     func folderTrustIdentity(_ path: String) -> RoomDirectoryClient.FolderIdentity? {
+        Self.verifyFolderTrustIdentity(path)
+    }
+
+    /// Synchronous POSIX check usable both off-main-actor and inside the synchronous
+    /// `gate.perform(claim)` launch boundary to close TOCTOU directory changes before send.
+    nonisolated static func verifyFolderTrustIdentity(_ path: String) -> RoomDirectoryClient.FolderIdentity? {
         guard path.hasPrefix("/"), path != "/", !path.utf8.contains(0) else { return nil }
         let directory = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard directory >= 0 else { return nil }
@@ -44,10 +51,14 @@ actor RoomDirectoryResolver {
         guard
             fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
             Self.onlyOwnerCanModify(directory, owner: info.st_uid) else { return nil }
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        var homeInfo = stat()
+        guard stat(homePath, &homeInfo) == 0, homeInfo.st_mode & S_IFMT == S_IFDIR else { return nil }
+        guard info.st_dev != homeInfo.st_dev || info.st_ino != homeInfo.st_ino else { return nil }
         return .init(device: info.st_dev, inode: info.st_ino)
     }
 
-    static func onlyOwnerCanModify(_ descriptor: Int32, owner: uid_t) -> Bool {
+    nonisolated static func onlyOwnerCanModify(_ descriptor: Int32, owner: uid_t) -> Bool {
         // Darwin returns ENOENT for an open file with no extended ACL.
         guard let acl = acl_get_fd(descriptor) else { return errno == ENOENT }
         defer { acl_free(UnsafeMutableRawPointer(acl)) }

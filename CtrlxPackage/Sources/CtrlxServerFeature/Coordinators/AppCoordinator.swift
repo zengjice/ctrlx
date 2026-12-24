@@ -318,6 +318,14 @@
                         throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
                     }
                     let agentLaunch = vaultLaunch.agentLaunch
+                    let forkPromptLaunch: TmuxService.AgentPromptLaunchContext? = if
+                        agentLaunch != nil,
+                        let directory = prepared.workingDirectory,
+                        let forkConversationID = prepared.expectedConversationID {
+                        .init(pluginID: source.pluginID, mode: .fork(conversationID: forkConversationID), directory: directory)
+                    } else {
+                        nil
+                    }
                     let paneID: String
                     do {
                         if let creationID {
@@ -331,7 +339,8 @@
                                         sessionName: session.name, workingDirectory: prepared.workingDirectory,
                                         windowName: windowName, runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
                                         forceLoginShell: true, expectedWorkspacePane: session.identity,
-                                        expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity, creationID: creationID
+                                        expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity, creationID: creationID,
+                                        promptLaunch: forkPromptLaunch
                                     )
                                     serverID = session.identity.serverID
                                 } else {
@@ -339,7 +348,8 @@
                                         baseName: "Orbie", width: 120, height: 40, workingDirectory: prepared.workingDirectory,
                                         runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
                                         firstWindowName: windowName, creationID: creationID, sessionOptions: placement.sessionOptions,
-                                        expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity
+                                        expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity,
+                                        promptLaunch: forkPromptLaunch
                                     )
                                     created = new.paneId
                                     serverID = new.serverID
@@ -357,7 +367,8 @@
                                 sessionName: source.sessionName, workingDirectory: prepared.workingDirectory,
                                 windowName: windowName, runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
                                 forceLoginShell: true, expectedWorkspacePane: source.workspaceIdentity, expectedSourcePaneID: source.paneID,
-                                creationID: creationID
+                                creationID: creationID,
+                                promptLaunch: forkPromptLaunch
                             )
                             try await vaultLaunch.awaitReady()
                         }
@@ -3809,6 +3820,9 @@
                         let agentLaunch = try await MainActor.run { try tmux.agentLaunch(preparation) }
                     #endif
                     let runCommand = agentLaunch?.command ?? commandPath.posixSingleQuoted
+                    let promptLaunch: TmuxService.AgentPromptLaunchContext? = launch != nil
+                        ? .init(pluginID: pluginID, mode: .fresh, directory: url.path)
+                        : nil
                     let created: TmuxService.CreatedRoom
                     do {
                         created = try await tmux.createSession(
@@ -3817,7 +3831,8 @@
                             height: 50,
                             workingDirectory: url.path,
                             runCommand: runCommand,
-                            launchPayload: agentLaunch?.payload
+                            launchPayload: agentLaunch?.payload,
+                            promptLaunch: promptLaunch
                         )
                         #if os(macOS)
                             try await vaultLaunch.awaitReady()
@@ -3893,7 +3908,8 @@
                                 windowName: resolvedWindowName,
                                 runCommand: agentLaunch?.command,
                                 launchPayload: agentLaunch?.payload,
-                                expectedWorkspacePane: target.identity
+                                expectedWorkspacePane: target.identity,
+                                promptLaunch: agentLaunch != nil ? .init(pluginID: pluginID, mode: .fresh, directory: workingDir) : nil
                             )
                             #if os(macOS)
                                 try await vaultLaunch?.awaitReady()
@@ -3939,7 +3955,8 @@
                             workingDirectory: workingDir,
                             runCommand: agentLaunch?.command,
                             launchPayload: agentLaunch?.payload,
-                            firstWindowName: resolvedWindowName
+                            firstWindowName: resolvedWindowName,
+                            promptLaunch: agentLaunch != nil ? .init(pluginID: pluginID, mode: .fresh, directory: workingDir) : nil
                         )
                         #if os(macOS)
                             try await vaultLaunch.awaitReady()
@@ -5927,7 +5944,10 @@
                             runCommand: agentLaunch?.command,
                             launchPayload: agentLaunch?.payload,
                             firstWindowName: firstWindowName,
-                            reuseIfExists: ifMissing
+                            reuseIfExists: ifMissing,
+                            promptLaunch: (agentLaunch != nil && preparation.launch != nil)
+                                ? .init(pluginID: pluginID, mode: .fresh, directory: workingDirectory)
+                                : nil
                         )
                         if created.created {
                             try await vaultLaunch.awaitReady()
@@ -6075,7 +6095,10 @@
                     extraEnvironment: extraEnvironment,
                     launchPayload: agentLaunch?.payload,
                     firstWindowName: firstWindowName,
-                    reuseIfExists: spec.ifMissing == true
+                    reuseIfExists: spec.ifMissing == true,
+                    promptLaunch: (agentLaunch != nil && launch != nil)
+                        ? .init(pluginID: spec.pluginID, mode: .fresh, directory: workingDirectory)
+                        : nil
                 )
 
                 guard created.created else {

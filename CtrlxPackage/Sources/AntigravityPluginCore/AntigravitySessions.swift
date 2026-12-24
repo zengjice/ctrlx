@@ -122,6 +122,6 @@ extension AntigravityPluginCore: AgentSessionResuming {
         let version = try await verifiedCLIVersion(executable, environment: environment)
         let arguments = try Self.standaloneArguments(captured, version: version)
         let launch = try await authenticated(.init(command: executable, args: arguments + ["--conversation", descriptor.sessionID], env: environment), providerID: descriptor.providerID ?? "cli")
-        return .init(command: launch)
+        return .init(command: launch, expectedConversationID: descriptor.sessionID)
     }
 }
