@@ -567,7 +567,8 @@ Cancelling a turn or encountering an error such as an unsupported model can
 leave the CLI running without delivering a Stop hook. On its next agent
 reconciliation (normally within ten seconds), the Host returns Working to Idle
 when the live process's writable rollout confirms that the latest submitted turn
-ended with `turn_aborted` or a completion record carrying an error. The Host
+ended with `turn_aborted` or a completion record carrying a non-empty error
+(either an object `error.message` or a plain string `error`). The Host
 reads backward in chunks to verify the turn boundary, including for turns with
 large attachments or pasted text. The conversation remains open, and this state
 correction emits no completion notification.

@@ -174,6 +174,32 @@ struct CodexWorkflowTranscriptTests {
     }
 
     @Test
+    func failedCompletionSupportsObjectStringAndBlankErrorFallbacksWithoutTreatingStandaloneErrorAsTerminal() throws {
+        let disconnect = "stream disconnected before completion: response.failed event received"
+        var objectParser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        _ = try objectParser.consume(record("session_meta", ["id": "session"]))
+        #expect(try objectParser.consume(record("event_msg", ["type": "error", "turn_id": "turn", "message": disconnect])) == nil)
+        #expect(try objectParser.consume(record("event_msg", ["type": "task_complete", "turn_id": "turn", "last_agent_message": NSNull(), "error": ["message": disconnect]])) == .failed(disconnect))
+
+        var stringParser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        _ = try stringParser.consume(record("session_meta", ["id": "session"]))
+        #expect(try stringParser.consume(record("event_msg", ["type": "turn_complete", "turn_id": "turn", "last_agent_message": NSNull(), "error": disconnect])) == .failed(disconnect))
+
+        var blankStringParser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        _ = try blankStringParser.consume(record("session_meta", ["id": "session"]))
+        #expect(try blankStringParser.consume(record("event_msg", ["type": "task_complete", "turn_id": "turn", "last_agent_message": NSNull(), "error": "  \n "])) == .failed("The native Codex turn completed with an error."))
+
+        var blankObjectParser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        _ = try blankObjectParser.consume(record("session_meta", ["id": "session"]))
+        #expect(try blankObjectParser.consume(record("event_msg", ["type": "task_complete", "turn_id": "turn", "last_agent_message": NSNull(), "error": ["message": "   "]])) == .failed("The native Codex turn completed with an error."))
+
+        var recoveredAfterError = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        _ = try recoveredAfterError.consume(record("session_meta", ["id": "session"]))
+        #expect(try recoveredAfterError.consume(record("event_msg", ["type": "error", "turn_id": "turn", "message": disconnect])) == nil)
+        #expect(try recoveredAfterError.consume(record("event_msg", ["type": "task_complete", "turn_id": "turn", "last_agent_message": NSNull()])) == .failed("The native Codex turn has no final answer to hand off."))
+    }
+
+    @Test
     func abortIsInterruptionAndV2CompletionAliasIsAccepted() throws {
         var parser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
         _ = try parser.consume(record("session_meta", ["id": "session"]))

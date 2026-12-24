@@ -1857,13 +1857,13 @@ struct AgentWorkflowNativeEventsTests {
         }
     }
 
-    private func fixture(conversation: String = "conversation", imageCount: Int = 0, plugin: String = "codex", completion: AgentWorkflowNode.Completion = .replyEnded, allowsFinish: Bool = false, afterLoop: Bool = false) async throws -> Fixture {
+    private func fixture(conversation: String = "conversation", imageCount: Int = 0, plugin: String = "codex", completion: AgentWorkflowNode.Completion = .replyEnded, allowsFinish: Bool = false, afterLoop: Bool = false, inputGate: AgentWorkflowInputGate? = nil) async throws -> Fixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-events-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let transcript = directory.appendingPathComponent("native.jsonl")
         try Data().write(to: transcript)
         let hostID = UUID()
-        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID)
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID, inputGate: inputGate)
         let instance = try #require(await store.reconcile([.init(
             pluginID: plugin, processID: 10, processRuntimeID: "501:10:100:0",
             workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
@@ -6319,5 +6319,202 @@ struct AgentWorkflowNativeEventsTests {
         #expect(appendedOnce.value)
         await router.shutdown()
         await f.runner.shutdown()
+    }
+
+    @Test(
+        "Stream disconnect without Stop hook fails via rollout, clears Working, waits for readiness, and retries on backoff",
+        arguments: ["codex", "traex"], ["response-failed-object", "response-failed-string", "stream-closed-string"]
+    )
+    func streamDisconnectWithoutStopRecoversIdleAndRetriesAfterBackoff(plugin: String, mode: String) async throws {
+        let conversationID = UUID().uuidString
+        let turnID = UUID()
+        let otherTurnID = UUID()
+        let f = try await fixture(conversation: conversationID, plugin: plugin, inputGate: .init())
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+
+        let expectedReason = mode == "stream-closed-string"
+            ? AgentWorkflowRetryPolicyTests.streamClosedBeforeCompleted
+            : AgentWorkflowRetryPolicyTests.streamResponseFailed
+        let provider: any AgentWorkflowProviding = plugin == "traex" ? CodexPluginCore(distribution: .traex) : CodexPluginCore(distribution: .codex)
+
+        func appendJSON(_ object: [String: Any]) throws {
+            let handle = try FileHandle(forWritingTo: f.transcript)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: JSONSerialization.data(withJSONObject: object) + Data([10]))
+        }
+
+        // Write session header, an earlier unrelated failed turn, then the current turn's verified submission.
+        try appendJSON(["type": "session_meta", "payload": ["id": conversationID, "source": "cli"]])
+        try appendJSON(["type": "event_msg", "payload": ["type": "task_started", "turn_id": otherTurnID.uuidString]])
+        try appendJSON([
+            "type": "event_msg",
+            "payload": ["type": "task_complete", "turn_id": otherTurnID.uuidString, "last_agent_message": NSNull(), "error": expectedReason],
+        ])
+        try appendJSON(["type": "event_msg", "payload": ["type": "task_started", "turn_id": turnID.uuidString]])
+        try appendJSON([
+            "type": "response_item",
+            "payload": [
+                "type": "message",
+                "role": "user",
+                "content": [["type": "input_text", "text": f.invocation.submissionText(pluginID: plugin)]],
+            ],
+        ])
+
+        let submitEvent = PluginEvent(
+            pluginID: plugin,
+            sessionID: conversationID,
+            tmuxPane: "%1",
+            workflow: .init(
+                kind: .submitted,
+                nativeTurnID: turnID.uuidString,
+                transcriptPath: f.transcript.path,
+                text: f.invocation.submissionText(pluginID: plugin)
+            )
+        )
+        let router = AgentWorkflowEventRouter(store: f.store, runner: f.runner, inspect: { $0 }, provider: { _ in provider })
+        let monitor = AgentWorkflowCompletionMonitor(
+            store: f.store,
+            runner: f.runner,
+            inspect: { $0 },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+
+        let context = try #require(await router.receive(submitEvent, peer: f.peer))
+        await monitor.verify(context, provider: provider)
+
+        // Standalone non-terminal error on the current turn must not end the run or clear Working.
+        try appendJSON(["type": "event_msg", "payload": ["type": "error", "turn_id": turnID.uuidString, "message": expectedReason]])
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        let pendingBytes = try Data(contentsOf: f.transcript)
+        #expect(!CodexProcessSessionReader.lastTurnCompleted(pendingBytes, abortedOrFailedTurnID: turnID))
+        #expect(!CodexProcessSessionReader.lastTurnCompleted(pendingBytes, abortedOrFailedTurnID: otherTurnID))
+
+        // Terminal task_complete carrying stream disconnect error with NO Stop hook.
+        let errorPayload: Any = mode == "response-failed-object"
+            ? ["message": expectedReason, "codex_error_info": "stream_disconnected"]
+            : expectedReason
+        try appendJSON([
+            "type": "event_msg",
+            "payload": ["type": "task_complete", "turn_id": turnID.uuidString, "last_agent_message": NSNull(), "error": errorPayload],
+        ])
+
+        var pausedRun: AgentWorkflowRun?
+        for _ in 0..<100 {
+            let run = try await f.store.snapshot().runs[0]
+            if run.status == .paused, run.invocations[0].status == .failed {
+                pausedRun = run
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let failed = try #require(pausedRun)
+        #expect(failed.issue == expectedReason)
+        #expect(failed.invocations[0].nativeTurnID == turnID.uuidString)
+        #expect(failed.invocations[0].issue == expectedReason)
+
+        // Reconciliation reader confirms only the failed current turn can transition Working -> Idle.
+        let completedBytes = try Data(contentsOf: f.transcript)
+        #expect(CodexProcessSessionReader.lastTurnCompleted(completedBytes, abortedOrFailedTurnID: turnID))
+        #expect(!CodexProcessSessionReader.lastTurnCompleted(completedBytes, abortedOrFailedTurnID: otherTurnID))
+
+        // Backoff is earliest-retry time; while Agent is still busy, retry waits for readiness.
+        let clock = LockIsolated(Date())
+        let readiness = LockIsolated<AgentWorkflowReadiness>(.busy)
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(
+            store: f.store,
+            scan: { _ in
+                var obs = AgentWorkflowObservation(f.instance)
+                obs.readiness = readiness.value
+                return [obs]
+            },
+            schedule: { id in scheduled.withValue { $0.append(id) } },
+            now: { clock.value }
+        )
+
+        try await service.checkActiveRuns()
+        let waitingSummary = try #require(try await service.handle(.init(.run(f.run.id))).run?.summary)
+        #expect(waitingSummary.automaticRetry?.notBefore == clock.value.addingTimeInterval(10))
+
+        clock.withValue { $0 = $0.addingTimeInterval(10) }
+        try await service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .paused)
+        #expect(scheduled.value.isEmpty)
+        let blockedSummary = try #require(try await service.handle(.init(.run(f.run.id))).run?.summary)
+        #expect(blockedSummary.automaticRetry?.message.contains("finish working") == true)
+
+        readiness.setValue(.ready)
+        try await service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .running)
+        #expect(scheduled.value == [f.run.id])
+
+        await monitor.shutdown()
+        await router.shutdown()
+        await f.router.shutdown()
+        await f.runner.shutdown()
+    }
+
+    @Test(
+        "Stream disconnect never auto-retries after manual pause, under approval protection, or on unverified failure",
+        arguments: ["manual-pause", "pending-approval", "approved-action", "unverified-failure"]
+    )
+    func streamDisconnectHonorsSafetyGuards(scenario: String) async throws {
+        let now = Date()
+        let clock = LockIsolated(now)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-stream-guards-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("ledger.json"), hostID: hostID)
+        let observation = AgentWorkflowObservation(
+            pluginID: "codex", processID: 10, processRuntimeID: "501:10:100:0",
+            workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1", conversationID: UUID().uuidString, displayName: "Developer",
+            workingDirectory: root.path, capabilities: .init(maximumInputBytes: 10_000), readiness: .ready
+        )
+        let instance = try #require(await store.reconcile([observation]).first)
+        let action = AgentWorkflowNode(name: "Action", agentInstanceID: instance.id, input: .init(text: "Run step"))
+        var draft = AgentWorkflowDefinition(name: "Guarded", hostID: hostID, nodes: [action], edges: [], entryNodeID: action.id)
+        if scenario == "approved-action" || scenario == "pending-approval" {
+            try draft.insertApproval(before: action.id)
+        }
+        let definition = try await store.saveDefinition(draft, expectedRevision: nil)
+        let run = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: now, authorizationExpiresAt: now.addingTimeInterval(3_600))
+        let reason = AgentWorkflowRetryPolicyTests.streamResponseFailed
+
+        _ = try await store.update(runID: run.id) { execution in
+            if scenario == "pending-approval" {
+                let gateNode = try #require(definition.nodes.first { $0.kind == .approval })
+                _ = try execution.prepareInvocation(nodeID: gateNode.id, now: now)
+                return
+            }
+            if scenario == "approved-action" {
+                let gateNode = try #require(definition.nodes.first { $0.kind == .approval })
+                let gate = try execution.prepareInvocation(nodeID: gateNode.id, now: now)
+                try execution.decideApproval(id: gate.id, approve: true, live: instance, now: now)
+            }
+            let call = try execution.prepareInvocation(nodeID: action.id, now: now)
+            try execution.beginWriting(invocationID: call.id, instance: instance, now: now)
+            if scenario == "unverified-failure" {
+                try execution.writeUncertain(invocationID: call.id, reason: reason)
+            } else {
+                try execution.accept(invocationID: call.id, instance: instance, nativeTurnID: UUID().uuidString)
+                try execution.fail(invocationID: call.id, instance: instance, nativeTurnID: #require(execution.run.invocations.last?.nativeTurnID), reason: reason)
+                if scenario == "manual-pause" {
+                    execution.pause(reason: reason, operatorInitiated: true)
+                }
+            }
+        }
+
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(store: store, scan: { _ in [observation] }, schedule: { id in scheduled.withValue { $0.append(id) } }, now: { clock.value })
+        try await service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(120) }
+        try await service.checkActiveRuns()
+        #expect(try await store.snapshot().runs[0].status == .paused)
+        #expect(scheduled.value.isEmpty)
+        let latest = try await store.snapshot().runs[0]
+        #expect(AgentWorkflowRetryPolicy.candidate(in: latest) == nil)
     }
 }

@@ -71,16 +71,25 @@ enum AgentWorkflowRetryPolicy {
         let enabledRules = configuration.enabledRules(for: pluginID)
         let text = reason.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let permanent = [
-            "unauthorized", "forbidden", "authentication", "invalid api key", "incorrect api key", "token expired",
+            "unauthorized", "unauthenticated", "forbidden", "authentication", "invalid api key", "incorrect api key", "token expired",
             "quota", "usage limit", "usage_limit",
-            "billing", "credit balance", "payment required", "permission denied", "not configured", "model not found",
-            "context length", "token limit", "aborted by user", "user cancelled", "user canceled",
+            "billing", "credit balance", "payment required", "permission denied", "permission_denied", "not configured", "model not found",
+            "context length", "context_length", "context window", "context_window",
+            "invalid request", "invalid_request_error", "token limit",
+            "aborted by user", "user cancelled", "user canceled",
         ]
         guard !permanent.contains(where: text.contains) else { return nil }
-        let statusCodes = Set(text.matches(of: /\b(?:http(?:\s+status)?|status(?:\s+code)?|error(?:\s+code)?)\s*[:=]?\s*(\d{3})\b/).compactMap { Int($0.output.1) })
+        let codeScanText = text.replacing(#/https?://[^"'\s)>]+/#, with: " ")
+        let statusCodes = Set(codeScanText.matches(
+            of: /\b(?:http(?:\/\d(?:\.\d)?(?:\s+|\s*[:=]\s*)|(?:[\s_]+status(?:[\s_]+code)?)?"?\s*[:=]?\s*)|(?:status|error)(?:[\s_]+code)?"?\s*[:=]?\s*)"?(\d{3})\b/
+        ).compactMap { Int($0.output.1) })
+        let genericCodes = Set(codeScanText.matches(
+            of: /(?:\(\s*code\s*[:=]?\s*|\bcode"?\s*[:=]\s*)"?(\d{3})\b/
+        ).compactMap { Int($0.output.1) })
+        let exclusionCodes = statusCodes.union(genericCodes)
         let locationError = text.contains("failed_precondition (code 400): user location is not supported for the api use")
         let location = enabledRules.contains(.antigravityLocation) && locationError
-        guard !statusCodes.contains(where: { (400...499).contains($0) && $0 != 408 && $0 != 429 && !($0 == 400 && location) }) else { return nil }
+        guard !exclusionCodes.contains(where: { (400...499).contains($0) && $0 != 408 && $0 != 429 && !($0 == 400 && location) }) else { return nil }
         if locationError {
             return location ? .antigravityLocation : nil
         }
@@ -94,7 +103,12 @@ enum AgentWorkflowRetryPolicy {
             guard enabledRules.contains(rule) else { return false }
             return switch rule {
             case .connection:
-                ["connection failed", "error sending request", "connection reset", "connection refused", "connection closed", "network is unreachable", "network error"].contains(where: text.contains)
+                [
+                    "connection failed", "error sending request", "connection reset", "connection refused",
+                    "connection closed", "network is unreachable", "network error",
+                    "stream disconnected before completion: response.failed event received",
+                    "stream closed before response.completed",
+                ].contains(where: text.contains)
             case .timeout:
                 text.contains("timed out") || text.contains("timeout") || !statusCodes.isDisjoint(with: [408, 504])
             case .temporaryService:

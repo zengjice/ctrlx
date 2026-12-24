@@ -395,4 +395,38 @@ struct AgentWorkflowAutoResumeTests {
         #expect(f.backend.restarts == 0 && f.backend.scheduled.isEmpty)
         #expect(try await f.store.snapshot().runs[0].issue == "New operator pause")
     }
+
+    @Test(arguments: ["codex", "traex"], ["auth", "stream-response-failed", "stream-closed"])
+    func stringEncodedCodexErrorsFeedAuthRecoveryOnlyForLoginExpiry(pluginID: String, kind: String) async throws {
+        let f = try await fixture(pluginID: pluginID)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let rawError = switch kind {
+        case "auth":
+            pluginID == "traex"
+                ? "Your access token could not be refreshed. Please log out and sign in again."
+                : Self.codexError
+        case "stream-response-failed":
+            AgentWorkflowRetryPolicyTests.streamResponseFailed
+        default:
+            AgentWorkflowRetryPolicyTests.streamClosedBeforeCompleted
+        }
+        var parser = CodexWorkflowTranscript(conversationID: "conversation-0", nativeTurnID: "turn-string")
+        let header = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": "conversation-0"]])
+        let complete = try JSONSerialization.data(withJSONObject: [
+            "type": "event_msg",
+            "payload": ["type": "task_complete", "turn_id": "turn-string", "last_agent_message": NSNull(), "error": rawError],
+        ])
+        _ = try parser.consume(header)
+        let outcome = try parser.consume(complete)
+        guard case let .failed(reason)? = outcome else {
+            Issue.record("Expected failed transcript outcome")
+            return
+        }
+        #expect(reason == rawError)
+        try await fail(f, reason: reason)
+        try await f.recovery.check()
+        #expect(f.backend.restarts == (kind == "auth" ? 1 : 0))
+        #expect(f.backend.scheduled.count == (kind == "auth" ? 1 : 0))
+        #expect(try await f.store.snapshot().runs[0].status == (kind == "auth" ? .running : .paused))
+    }
 }

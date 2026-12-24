@@ -2159,11 +2159,18 @@ failed branch to remain eligible. The status shows the attempt and limit, or
 an infinity symbol for Unlimited; mixed parallel budgets show a step count.
 Unlimited retries still stop on manual Pause/End or authorization expiry.
 Manual pauses, uncertain submissions, authentication/permission
-failures and exhausted quotas remain excluded from these transient-error retries.
+failures, invalid requests, context-window/length overflows and exhausted quotas
+remain excluded from these transient-error retries (including `HTTP/1.1` / `HTTP/2`,
+`(code 4xx)` and `http_status_code` / `status_code` / `error_code` 4xx markers).
 The Antigravity network rule covers both its friendly warning and the raw
 `generating and executing: request failed: Post "https://…": EOF` Stop error,
 including `unexpected EOF`. The connection rule covers other such HTTP request
-errors. A bare EOF is insufficient. Once a retry is due, the Host can skip a
+errors as well as the specific mid-stream disconnections
+`stream disconnected before completion: response.failed event received` and
+`stream closed before response.completed` (including when prefixed with
+`stream disconnected before completion:`). A bare EOF, bare
+`stream disconnected before completion`, or bare `response.failed event received`
+is insufficient. Once a retry is due, the Host can skip a
 verified Antigravity rating menu with a single literal `0` and no Return. It
 checks the same process, conversation and unchanged terminal twice before the
 write, then requires a fresh empty composer before resuming. Human input after

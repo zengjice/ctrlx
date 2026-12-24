@@ -390,7 +390,7 @@ actor CodexProcessSessionReader {
     }
 
     private func readSplitRecord(_ fd: Int32, from start: off_t, to end: off_t) -> Data? {
-        var record = AgentWorkflowTranscriptRecord(turnMetadataOnly: true)
+        var record = AgentWorkflowTranscriptRecord(turnMetadataOnly: true, retainTurnErrorPresence: true)
         var offset = start
         do {
             while offset < end {
@@ -443,12 +443,29 @@ actor CodexProcessSessionReader {
             struct Payload: Decodable {
                 struct ErrorDetails: Decodable {
                     let message: String
+
+                    init(from decoder: any Decoder) throws {
+                        if let single = try? decoder.singleValueContainer(), let text = try? single.decode(String.self) {
+                            self.message = text
+                            return
+                        }
+                        let container = try decoder.container(keyedBy: CodingKeys.self)
+                        self.message = try container.decode(String.self, forKey: .message)
+                    }
+
+                    private enum CodingKeys: String, CodingKey {
+                        case message
+                    }
                 }
 
                 let error: ErrorDetails
             }
 
             let payload: Payload
+
+            var hasMessage: Bool {
+                !payload.error.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
         }
 
         let expectedTurnID: UUID?
@@ -472,7 +489,9 @@ actor CodexProcessSessionReader {
                 guard let id = record.payload.turn_id.flatMap(UUID.init(uuidString:)), completedTurn == nil || completedTurn == id else { return false }
                 if let expectedTurnID, completedTurn == nil {
                     guard id == expectedTurnID else { return false }
-                    if requireFailure, record.payload.type != "turn_aborted", (try? JSONDecoder().decode(FailedCompletion.self, from: line)) == nil {
+                    if
+                        requireFailure, record.payload.type != "turn_aborted",
+                        (try? JSONDecoder().decode(FailedCompletion.self, from: line))?.hasMessage != true {
                         return false
                     }
                 }

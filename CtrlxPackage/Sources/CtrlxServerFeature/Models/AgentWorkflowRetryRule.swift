@@ -31,7 +31,7 @@ enum AgentWorkflowRetryRule: String, CaseIterable, Identifiable, Sendable {
 
     var detail: String {
         switch self {
-        case .connection: "Connection failed, reset, refused or closed, network unavailable, request send failure, or HTTP request EOF."
+        case .connection: "Connection failed, reset, refused or closed, network unavailable, request send failure, HTTP request EOF, or stream disconnected before completion (response.failed or closed before response.completed)."
         case .timeout: "Timed out, timeout, HTTP 408 or HTTP 504."
         case .temporaryService: "Temporarily unavailable, service unavailable, server overloaded, HTTP 500, HTTP 502 or HTTP 503."
         case .rateLimit: "Rate limit, rate_limit, too many requests or HTTP 429."
