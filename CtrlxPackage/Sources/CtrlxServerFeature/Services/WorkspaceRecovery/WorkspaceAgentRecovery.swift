@@ -1,3 +1,4 @@
+import CodexPluginCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Foundation
@@ -206,7 +207,8 @@ final class WorkspaceAgentRecovery {
                     guard !matchingLaunch else { throw WorkspaceRecoveryError("The previous resume ended. Choose Resume to retry it explicitly.") }
                 }
                 let command = try await agent.commandForResume(descriptor)
-                if !manual, let reason = await agent.automaticResumeUnavailableReason(descriptor, currentVersion: version(command.command.command)) {
+                let cliExecutable = CodexNativeChatLaunch.unwrapped(command.command).command
+                if !manual, let reason = await agent.automaticResumeUnavailableReason(descriptor, currentVersion: version(cliExecutable)) {
                     throw WorkspaceRecoveryError(reason)
                 }
                 let next = WorkspaceRecoveryAgentLaunch(serverID: serverID, runtimePaneID: live.runtimeID, kind: .resume)

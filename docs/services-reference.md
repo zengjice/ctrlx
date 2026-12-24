@@ -2949,7 +2949,7 @@ navigation.
 
 Maintain built-in CLI ranges only in
 [`AgentCLIVersionPolicy`](../CtrlxPackage/Sources/CtrlxCommon/Constants/AgentCLIVersionPolicy.swift).
-Its three declarations define Codex `0.160.x–0.179.x`, Claude Code
+Its three declarations define Codex `0.160.x–0.299.x`, Claude Code
 `2.1.300–2.1.399`, and Traex `0.213.x–0.219.x`, all stable versions.
 The same numeric bounds generate the displayed support range; plugin cores no
 longer carry a separate range label or matching expression.

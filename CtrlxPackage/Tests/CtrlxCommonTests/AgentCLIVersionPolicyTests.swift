@@ -4,7 +4,8 @@ import Testing
 
 struct AgentCLIVersionPolicyTests {
     @Test(arguments: [
-        (AgentCLIVersionPolicy.codex, "codex-cli ", "", "0.170.0", "codex-cli 0.160.x–0.179.x (stable)"),
+        // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
+        (AgentCLIVersionPolicy.codex, "codex-cli ", "", "0.180.0", "codex-cli 0.160.x–0.299.x (stable)"),
         (.claudeCode, "", " (Claude Code)", "2.1.327", "Claude Code 2.1.300–2.1.399 (stable)"),
         (.traex, "traecli ", "", "0.213.1", "traecli 0.213.x–0.219.x (stable)"),
     ])

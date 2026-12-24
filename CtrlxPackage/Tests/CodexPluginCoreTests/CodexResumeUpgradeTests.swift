@@ -46,8 +46,13 @@ struct CodexResumeUpgradeTests {
             executable: "/removed/codex", cliVersion: "codex-cli 0.167.0",
             automaticResumeUnavailableReason: "Automatic resume has not been verified for Codex codex-cli 0.167.0."
         )
+        // swiftlint:disable custom_no_number_decimals - Keep all components of the version fixtures.
         #expect(await core.automaticResumeUnavailableReason(saved, currentVersion: "codex-cli 0.167.0") == nil)
+        #expect(await core.automaticResumeUnavailableReason(saved, currentVersion: "codex-cli 0.180.0") == nil)
+        #expect(await core.automaticResumeUnavailableReason(saved, currentVersion: "codex-cli 0.299.0") == nil)
+        #expect(await core.automaticResumeUnavailableReason(saved, currentVersion: "codex-cli 0.300.0") != nil)
         #expect(await core.automaticResumeUnavailableReason(saved, currentVersion: "codex-cli 0.999.0") != nil)
+        // swiftlint:enable custom_no_number_decimals
         #expect(await core.automaticResumeUnavailableReason(saved, currentVersion: nil) != nil)
         let incomplete = AgentResumeDescriptor(pluginID: "codex", sessionID: saved.sessionID, projectPath: saved.projectPath, configurationRoot: saved.configurationRoot, usesDefaultConfiguration: false)
         #expect(await core.automaticResumeUnavailableReason(incomplete, currentVersion: "codex-cli 0.167.0") != nil)
@@ -59,17 +64,19 @@ struct CodexResumeUpgradeTests {
             $0[AgentForkHistoryClient.self].root = { _, roots, _ in try #require(roots.first) }
         } operation: {
             let core = CodexPluginCore()
+            // swiftlint:disable custom_no_number_decimals - Keep all components of the version fixtures.
             for version: String? in [
-                nil, "", "codex-cli 0.159.99", "codex-cli 0.180.0", "codex-cli 1.160.0",
+                nil, "", "codex-cli 0.159.99", "codex-cli 0.300.0", "codex-cli 1.160.0",
                 "codex-cli 0.167.0-beta", "codex-cli 0.167.0+build", "codex-cli 0.167.01", "0.167.0",
-                "codex-cli 0.170.0-beta", "codex-cli 0.179.0+build", "codex-cli 0.170.01", "0.170.0",
+                "codex-cli 0.170.0-beta", "codex-cli 0.299.0+build", "codex-cli 0.170.01", "0.170.0",
             ] {
+                // swiftlint:enable custom_no_number_decimals
                 let descriptor = try await core.recoveryDescriptor(
                     sessionID: UUID().uuidString, projectPath: "/project",
                     invocation: .init(executable: "/tools/codex", arguments: [], version: version)
                 )
                 let reason = await core.automaticResumeUnavailableReason(descriptor, currentVersion: version)
-                #expect(reason?.contains("0.160.x–0.179.x") == true)
+                #expect(reason?.contains("0.160.x–0.299.x") == true)
                 #expect(descriptor.automaticResumeUnavailableReason == reason)
                 let command = try await core.commandForResume(descriptor).command
                 #expect(Array(command.nativeCodexInvocation.args.prefix(2)) == ["resume", descriptor.sessionID])

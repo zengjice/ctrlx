@@ -1,7 +1,11 @@
 import AntigravityPluginCore
+import CodexPluginCore
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 import Dependencies
 import Foundation
 import Synchronization
@@ -674,5 +678,133 @@ struct WorkspaceAgentRecoveryTests {
         #expect(fixture.launches.isEmpty)
         _ = try await fixture.run(.resume(fixture.pane.id))
         #expect(fixture.launches.count == 1)
+    }
+
+    @Test("Automatic resume checks the unwrapped CLI executable instead of native Chat or Vault wrappers", arguments: [false, true])
+    func unwrappedVersionCheckForWrappedResumeCommand(wrappedWithVault: Bool) async throws {
+        let sessionID = UUID().uuidString
+        let core = CodexPluginCore()
+        let fixture = Fixture(agentCore: core)
+        try await withDependencies {
+            $0[AgentForkHistoryClient.self].root = { _, roots, _ in try #require(roots.first) }
+            $0[AgentResumeExecutableClient.self].resolve = { executable, _ in try #require(executable) }
+        } operation: {
+            let invocation = AgentResumeInvocation(
+                executable: "/opt/homebrew/bin/codex",
+                arguments: [],
+                configurationRoots: ["CODEX_HOME": "/fixture/codex"],
+                // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
+                version: "codex-cli 0.180.0"
+            )
+            fixture.snapshot.sessions[0].windows[0].panes[0].agent = try await core.recoveryDescriptor(
+                sessionID: sessionID,
+                projectPath: "/project",
+                invocation: invocation
+            )
+            let wrappedCore: any AgentSessionResuming = wrappedWithVault ? VaultWrappedResumeCore(base: core) : core
+            var inspectedExecutables: [String] = []
+            var launchedCommands: [LaunchCommand] = []
+            let recovery = WorkspaceAgentRecovery(
+                core: { _ in wrappedCore },
+                mode: { .layoutAndAgents },
+                refresh: { },
+                version: { executable in
+                    inspectedExecutables.append(executable)
+                    // swiftlint:disable:next custom_no_number_decimals - Keep all components of the version fixture.
+                    return executable == "/opt/homebrew/bin/codex" ? "codex-cli 0.180.0" : "Python 3.9.6"
+                },
+                directoryExists: { _ in true },
+                inspect: { _ in fixture.state },
+                launch: { _, _, _, command in
+                    if let command {
+                        launchedCommands.append(command.command)
+                    }
+                }
+            )
+            let failures = try await fixture.run(.automatic, using: recovery)
+            #expect(inspectedExecutables == ["/opt/homebrew/bin/codex"])
+            #expect(failures.count == 1)
+            #expect(failures[0].reason == "Agent is starting; waiting to verify the original conversation.")
+            #expect(launchedCommands.count == 1)
+            #expect(launchedCommands[0].command == (wrappedWithVault ? "/fixture/CtrlXVault" : "/usr/bin/python3"))
+        }
+    }
+
+    private actor VaultWrappedResumeCore: AgentSessionResuming {
+        let base: CodexPluginCore
+
+        init(base: CodexPluginCore) {
+            self.base = base
+        }
+
+        func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String? {
+            await base.automaticResumeUnavailableReason(descriptor, currentVersion: currentVersion)
+        }
+
+        func recoveryDescriptor(sessionID: String, projectPath: String, invocation: AgentResumeInvocation?) async throws -> AgentResumeDescriptor {
+            try await base.recoveryDescriptor(sessionID: sessionID, projectPath: projectPath, invocation: invocation)
+        }
+
+        func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
+            let inner = try await base.commandForResume(descriptor)
+            #if os(macOS)
+                let args = VaultLaunchSpec.buildProxyArguments(
+                    pluginID: CodexPluginCore.pluginID,
+                    providerID: "custom:vault",
+                    expectURL: "https://api.example.com",
+                    envKey: "OPENAI_API_KEY",
+                    baseURLEnvKey: nil,
+                    unsetKeys: [],
+                    targetCommand: inner.command.command,
+                    targetArguments: inner.command.args
+                )
+                return AgentForkLaunch(
+                    command: LaunchCommand(
+                        command: "/fixture/CtrlXVault",
+                        args: args,
+                        env: inner.command.env,
+                        unsetEnvironment: inner.command.unsetEnvironment
+                    ),
+                    unsetEnvironment: inner.unsetEnvironment
+                )
+            #else
+                return inner
+            #endif
+        }
+
+        func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
+            try await base.initialize(env, host: host)
+        }
+
+        func handleIngress(_ frame: IngressFrame) async -> PluginEvent? {
+            await base.handleIngress(frame)
+        }
+
+        func deliverResponse(sessionID: String, requestID: String, _ response: AgentResponse) async {
+            await base.deliverResponse(sessionID: sessionID, requestID: requestID, response)
+        }
+
+        func refreshProjects() async {
+            await base.refreshProjects()
+        }
+
+        func commandForLaunch(projectPath: String) -> LaunchCommand? {
+            nil
+        }
+
+        func install(configRoot: String?) throws -> InstallResult {
+            throw WorkspaceRecoveryError("Not used")
+        }
+
+        func uninstall(configRoot: String?) { }
+        func installStatus(configRoot: String?) -> PluginInstallStatus {
+            .notInstalled
+        }
+
+        func applySettings(_ raw: Data) -> SettingsResult {
+            .applied
+        }
+
+        func shutdown() { }
     }
 }
