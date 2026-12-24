@@ -2,6 +2,54 @@ import CtrlxNetworking
 import Dependencies
 import SwiftUI
 
+enum WorkflowStatusIconBadge: Equatable {
+    case running
+    case paused
+    case attention
+    case completed
+    case ended
+}
+
+private struct WorkflowStatusBadgeIcon: View {
+    enum Scale {
+        case toolbar
+        case compact
+    }
+
+    let badge: WorkflowStatusIconBadge?
+    let scale: Scale
+
+    var body: some View {
+        Symbols.flowchart.image
+            .padding([.trailing, .bottom], scale == .toolbar ? 3 : 2)
+            .overlay(alignment: .bottomTrailing) {
+                if let badge {
+                    Group {
+                        switch badge {
+                        case .running:
+                            Circle().fill(.blue).frame(
+                                width: scale == .toolbar ? 7 : 5.5,
+                                height: scale == .toolbar ? 7 : 5.5
+                            )
+                        case .paused:
+                            Symbols.pauseCircleFill.image.foregroundStyle(.orange)
+                        case .attention:
+                            Symbols.exclamationmarkCircleFill.image.foregroundStyle(.orange)
+                        case .completed:
+                            Symbols.checkmarkCircleFill.image.foregroundStyle(.green)
+                        case .ended:
+                            Symbols.stopCircleFill.image.foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.system(size: scale == .toolbar ? 10 : 8))
+                    .padding(scale == .toolbar ? 1 : 0.5)
+                    .background(.background, in: .circle)
+                    .accessibilityHidden(true)
+                }
+            }
+    }
+}
+
 public struct WorkflowPaneStatusLabel: View {
     public let status: AgentWorkflowPaneStatus
 
@@ -9,23 +57,80 @@ public struct WorkflowPaneStatusLabel: View {
         self.status = status
     }
 
-    private var symbol: Symbols {
+    nonisolated static func attentionLabel(for status: AgentWorkflowPaneStatus) -> String? {
+        guard !status.status.isTerminal else { return nil }
+        if status.awaitingStepCompletion == true {
+            return "Waiting for reply"
+        }
+        if status.stalled == true {
+            return "May be stuck"
+        }
+        if status.needsAttention {
+            return "Needs attention"
+        }
+        return nil
+    }
+
+    nonisolated static func badge(for status: AgentWorkflowPaneStatus) -> WorkflowStatusIconBadge {
         switch status.status {
-        case .completed: .checkmarkCircleFill
-        case .ended: .stopCircleFill
-        case .paused: status.needsAttention ? .exclamationmarkTriangle : .pause
-        case .running where status.awaitingStepCompletion == true: .bubbleLeftAndExclamationmarkBubbleRight
+        case .completed:
+            .completed
+        case .ended:
+            .ended
+        case .paused:
+            attentionLabel(for: status) != nil ? .attention : .paused
         case .running,
-             .finishing: status.needsAttention ? .exclamationmarkTriangle : .flowchart
+             .finishing:
+            attentionLabel(for: status) != nil ? .attention : .running
+        }
+    }
+
+    nonisolated static func displayText(for status: AgentWorkflowPaneStatus) -> String {
+        var parts: [String] = []
+        if let attention = attentionLabel(for: status) {
+            parts.append(attention)
+        }
+        if !status.name.isEmpty {
+            parts.append(status.name)
+        }
+        parts.append("R\(status.round)")
+        if let nodeName = status.nodeName, !nodeName.isEmpty {
+            parts.append(nodeName)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    nonisolated static func accessibilityText(for status: AgentWorkflowPaneStatus) -> String {
+        let statusTitle = attentionLabel(for: status) ?? status.title
+        return "Workflow · \(statusTitle) · \(status.detail)"
+    }
+
+    nonisolated static func foregroundColor(for status: AgentWorkflowPaneStatus) -> Color {
+        switch badge(for: status) {
+        case .completed:
+            .green
+        case .attention:
+            .orange
+        case .running,
+             .paused,
+             .ended:
+            .secondary
         }
     }
 
     public var body: some View {
-        Label("Workflow · \(status.title) · \(status.detail)", symbol: symbol)
-            .font(.caption)
-            .foregroundStyle(status.status == .completed ? Color.green : (status.needsAttention ? Color.orange : .secondary))
-            .lineLimit(2)
-            .accessibilityIdentifier("workflow-pane-status")
+        Label {
+            Text(Self.displayText(for: status))
+        } icon: {
+            WorkflowStatusBadgeIcon(badge: Self.badge(for: status), scale: .compact)
+                .accessibilityHidden(true)
+        }
+        .font(.caption)
+        .foregroundStyle(Self.foregroundColor(for: status))
+        .lineLimit(2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Self.accessibilityText(for: status))
+        .accessibilityIdentifier("workflow-pane-status")
     }
 }
 
@@ -107,24 +212,10 @@ private struct WorkflowToolbarIcon: View {
     }
 
     var body: some View {
-        Symbols.flowchart.image
-            .padding([.trailing, .bottom], 3)
-            .overlay(alignment: .bottomTrailing) {
-                if let badge = WorkflowToolbarBadge(run: run, viewedCompletion: viewedCompletion) {
-                    Group {
-                        switch badge {
-                        case .running: Circle().fill(.blue).frame(width: 7, height: 7)
-                        case .paused: Symbols.pauseCircleFill.image.foregroundStyle(.orange)
-                        case .attention: Symbols.exclamationmarkCircleFill.image.foregroundStyle(.orange)
-                        case .completed: Symbols.checkmarkCircleFill.image.foregroundStyle(.green)
-                        }
-                    }
-                    .font(.system(size: 10))
-                    .padding(1)
-                    .background(.background, in: .circle)
-                    .accessibilityHidden(true)
-                }
-            }
+        WorkflowStatusBadgeIcon(
+            badge: WorkflowToolbarBadge(run: run, viewedCompletion: viewedCompletion)?.iconBadge,
+            scale: .toolbar
+        )
     }
 }
 
@@ -133,6 +224,15 @@ enum WorkflowToolbarBadge: Equatable {
     case paused
     case attention
     case completed
+
+    var iconBadge: WorkflowStatusIconBadge {
+        switch self {
+        case .running: .running
+        case .paused: .paused
+        case .attention: .attention
+        case .completed: .completed
+        }
+    }
 
     init?(run: AgentWorkflowRunState, viewedCompletion: Bool) {
         switch run.summary.status {

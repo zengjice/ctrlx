@@ -925,7 +925,7 @@
             // Real terminal progress wins across the session; a working agent
             // supplies an indeterminate fallback when no pane reports progress.
             let sessionProgress = panes.effectiveProgress
-            let workflows = panes.activeWorkflowStatuses
+            let workflows = RoomWorkflowPresentation.displayedStatuses(for: panes)
 
             NavigationLink(value: RoomNavigation(
                 sessionName: session.sessionName,
