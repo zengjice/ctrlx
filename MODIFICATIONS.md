@@ -7,6 +7,19 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.53 — Managed Agent accounts, Room notes, and Workflow recovery
+
+- Manage separate Codex and Claude Code subscription accounts and choose
+  accounts by project. CtrlXVault uses the macOS Keychain and user presence
+  to protect supported API credentials.
+- Create Room notes with one click, return notes awaiting acceptance to
+  active, and find pinned rooms in their own sidebar section.
+- Detect stalled Workflow steps with bounded progress check-ins, route
+  replies directly to the waiting Agent tab, and create Agent roles during
+  a run.
+- Run CLI and plugin updates in the background. Fix unexpected About CtrlX
+  windows and improve large file downloads over compatible Relay connections.
+
 ## 3.1.52 — Multi-host Orbie and Workflow approvals
 
 - Open Orbie for local and paired Hosts in one Mac panel. Choose a model and
