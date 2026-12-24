@@ -9,6 +9,8 @@ struct TerminalCloseConfirmation<Target>: Identifiable {
     let inputBinding: ViewerWorkspaceInputBinding
     var closesSession = false
     var resourceSessionID: UUID? = nil
+    var skipArchive = false
+    var archiveNote: String?
 
     var title: String {
         closesSession ? "Close Room?" : "Close Tab?"

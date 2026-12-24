@@ -25,6 +25,13 @@ extension AppCoordinator {
         hostFileTabs.updateResourceRooms(resourceRooms.sessions)
         agentBrowser.updateResourceRooms(resourceRooms.sessions)
         agentSimulator.updateResourceRooms(resourceRooms.sessions)
+        if tmuxService.hasAuthoritativePaneSnapshot {
+            reconcileDeferredNaturalExits(livePanes: panes)
+            if needsAuthoritativeArchiveReconciliation, !archivedAgentTracker.hasExplicitCloseInFlight {
+                needsAuthoritativeArchiveReconciliation = false
+                reconcilePendingArchivesAfterStartup()
+            }
+        }
     }
 
     func recordLocalRoomInteraction(_ session: LocalRoom) {
@@ -429,7 +436,7 @@ extension AppCoordinator {
                 return .init(simulator: tab)
             }
         case .closeSession:
-            try await closeResourceRoom(session)
+            try await closeResourceRoom(session, skipArchive: request.skipArchive == true)
             return .init()
         case let .sendPath(tabID, path, agentID):
             @Dependency(SimulatorSystemClient.self) var system
@@ -527,7 +534,7 @@ extension AppCoordinator {
         }
     }
 
-    func closeResourceRoom(_ session: ResourceRoom) async throws {
+    func closeResourceRoom(_ session: ResourceRoom, skipArchive: Bool = false) async throws {
         let sourcePanes = Set(tmuxService.panes.filter { $0.workspaceIdentity?.sessionID == session.id }.map(\.paneId))
         let browserIDs = Set(agentBrowser.sharedBrowserTabs.filter { $0.sourcePaneID.map(sourcePanes.contains) == true }.map(\.id))
         let simulatorIDs = Set(agentSimulator.sharedSimulatorTabs.filter { $0.sourcePaneID.map(sourcePanes.contains) == true }.map(\.id))
@@ -535,7 +542,11 @@ extension AppCoordinator {
         refreshResourceRooms()
         do {
             if let pane = tmuxService.panes.first(where: { $0.workspaceIdentity?.sessionID == session.id }) {
-                try await tmuxService.killSession(pane.sessionName, expectedWorkspacePane: pane.workspaceIdentity)
+                try await tmuxService.killSession(
+                    pane.sessionName,
+                    expectedWorkspacePane: pane.workspaceIdentity,
+                    skipArchive: skipArchive
+                )
             }
         } catch {
             resourceRooms.cancelClosing(session)

@@ -197,12 +197,47 @@ struct SharedTerminalLayoutObserversModifier: ViewModifier {
 /// Hosts the transient error alert and the close-confirmation alert. Editor
 /// launch failures are routed through here as well so the two alert
 /// affordances stay co-located.
+struct PendingArchiveNoteTarget: Identifiable {
+    let id = UUID()
+    let title: String
+    let onConfirm: (String?) -> Void
+}
+
+struct PendingArchiveCloseFailure: Identifiable {
+    let id = UUID()
+    let message: String
+    let target: CloseConfirmation.Target
+}
+
 struct AlertsModifier: ViewModifier {
     @Binding var attachError: String?
     @Binding var hookTrustMessage: String?
     @Binding var closeConfirmation: CloseConfirmation?
     @Binding var logoutConfirmation: AgentLogoutConfirmation?
-    let onPerformClose: (CloseConfirmation.Target) -> Void
+    @Binding var pendingArchiveNoteTarget: PendingArchiveNoteTarget?
+    @Binding var pendingArchiveCloseFailure: PendingArchiveCloseFailure?
+    let onPerformClose: (CloseConfirmation) -> Void
+    let onCloseWithoutArchiving: (CloseConfirmation.Target) -> Void
+
+    init(
+        attachError: Binding<String?>,
+        hookTrustMessage: Binding<String?>,
+        closeConfirmation: Binding<CloseConfirmation?>,
+        logoutConfirmation: Binding<AgentLogoutConfirmation?>,
+        pendingArchiveNoteTarget: Binding<PendingArchiveNoteTarget?> = .constant(nil),
+        pendingArchiveCloseFailure: Binding<PendingArchiveCloseFailure?> = .constant(nil),
+        onPerformClose: @escaping (CloseConfirmation) -> Void,
+        onCloseWithoutArchiving: @escaping (CloseConfirmation.Target) -> Void = { _ in }
+    ) {
+        self._attachError = attachError
+        self._hookTrustMessage = hookTrustMessage
+        self._closeConfirmation = closeConfirmation
+        self._logoutConfirmation = logoutConfirmation
+        self._pendingArchiveNoteTarget = pendingArchiveNoteTarget
+        self._pendingArchiveCloseFailure = pendingArchiveCloseFailure
+        self.onPerformClose = onPerformClose
+        self.onCloseWithoutArchiving = onCloseWithoutArchiving
+    }
 
     func body(content: Content) -> some View {
         content
@@ -249,9 +284,43 @@ struct AlertsModifier: ViewModifier {
                     title: Text(confirmation.title),
                     message: Text(confirmation.message),
                     primaryButton: .destructive(Text(confirmation.closesLastWindow ? "Close Room" : "Close Anyway")) {
-                        onPerformClose(confirmation.target)
+                        onPerformClose(confirmation)
                     },
                     secondaryButton: .cancel()
+                )
+            }
+            .alert(
+                "Could Not Archive Agent Tab",
+                isPresented: Binding(
+                    get: { pendingArchiveCloseFailure != nil },
+                    set: {
+                        if !$0 {
+                            pendingArchiveCloseFailure = nil
+                        }
+                    }
+                ),
+                presenting: pendingArchiveCloseFailure
+            ) { failure in
+                Button("Close without Archiving", role: .destructive) {
+                    pendingArchiveCloseFailure = nil
+                    onCloseWithoutArchiving(failure.target)
+                }
+                Button("Keep Open", role: .cancel) {
+                    pendingArchiveCloseFailure = nil
+                }
+            } message: { failure in
+                Text("\(failure.message)\n\nThe tab was kept open so no conversation is lost. You can close it without archiving.")
+            }
+            .sheet(item: $pendingArchiveNoteTarget) { request in
+                ArchiveWithNoteSheet(
+                    title: request.title,
+                    onConfirm: { note in
+                        pendingArchiveNoteTarget = nil
+                        request.onConfirm(note)
+                    },
+                    onCancel: {
+                        pendingArchiveNoteTarget = nil
+                    }
                 )
             }
             .agentLogoutConfirmation($logoutConfirmation)

@@ -23,6 +23,8 @@ enum WindowTabAction: Equatable, Sendable {
         case openNewSimulator
         case fork
         case rename
+        case archiveWithNote
+        case closeWithoutArchiving
         case close
     }
 

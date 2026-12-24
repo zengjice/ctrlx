@@ -19,6 +19,7 @@
         let isCreatingWindow: Bool
         let forkUnavailableReason: String?
         var hostSupportsAgentHandoff = false
+        var hostSupportsArchivedAgents = false
         var onNewNote: (() -> Void)?
         var includesWindowManagement = false
         var includesFork = true
@@ -41,6 +42,7 @@
             state.isCreatingWindow = isCreatingWindow
             state.forkUnavailableReason = forkUnavailableReason
             state.hostSupportsAgentHandoff = hostSupportsAgentHandoff
+            state.hostSupportsArchivedAgents = hostSupportsArchivedAgents
             state.includesWindowManagement = includesWindowManagement
             state.includesFork = includesFork
             state.restartUnavailableReason = restartUnavailableReason
@@ -65,6 +67,14 @@
 
         @ViewBuilder var closeTabAction: some View {
             if !resourcesOnly, includesWindowManagement, let window {
+                if hostSupportsArchivedAgents {
+                    Button { choose(.window(stableID: window.stableId, operation: .archiveWithNote)) } label: {
+                        Label("Archive with Note…", symbol: .archivebox)
+                    }.disabled(!isConnected)
+                    Button(role: .destructive) { choose(.window(stableID: window.stableId, operation: .closeWithoutArchiving)) } label: {
+                        Label("Close without Archiving", symbol: .xmark)
+                    }.disabled(!isConnected)
+                }
                 Button(role: .destructive) { choose(.window(stableID: window.stableId, operation: .close)) } label: {
                     Label("Close Tab", symbol: .rectangleBadgeMinus)
                 }.disabled(!isConnected)

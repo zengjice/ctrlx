@@ -24,7 +24,12 @@ public struct ProcessResult: Sendable {
         exitCode == 0
     }
 
-    public init(exitCode: Int32, stdout: Data, stderr: Data, outputTruncated: Bool = false) {
+    public init(
+        exitCode: Int32,
+        stdout: Data,
+        stderr: Data,
+        outputTruncated: Bool = false
+    ) {
         self.exitCode = exitCode
         self.stdout = stdout
         self.stderr = stderr
@@ -116,6 +121,19 @@ public struct ProcessRunner: Sendable {
         throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Cancellable bounded process execution is not configured")
     }
 
+    /// Streams stdout chunks in exact arrival order without buffering stdout in memory,
+    /// retains bounded stderr (`maximumStderrBytes`), and stops the owned process group on cancellation.
+    public var runStreamingCancellable: @Sendable (
+        _ executable: String,
+        _ arguments: [String],
+        _ environment: [String: String]?,
+        _ timeout: TimeInterval?,
+        _ maximumStderrBytes: Int,
+        _ onStdoutChunk: @escaping @Sendable (Data) -> Void
+    ) async throws -> ProcessResult = { _, _, _, _, _, _ in
+        throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Streaming process execution is not configured")
+    }
+
     /// Cancelling the task stops the owned command and its subprocesses, then waits for exit.
     public var runCancellable: @Sendable (
         _ executable: String,
@@ -157,6 +175,9 @@ public extension ProcessRunner {
         runBoundedCancellable: @Sendable @escaping (String, [String], [String: String]?, TimeInterval?, Int) async throws -> ProcessResult = { _, _, _, _, _ in
             throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Cancellable bounded process execution is not configured")
         },
+        runStreamingCancellable: @Sendable @escaping (String, [String], [String: String]?, TimeInterval?, Int, @escaping @Sendable (Data) -> Void) async throws -> ProcessResult = { _, _, _, _, _, _ in
+            throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Streaming process execution is not configured")
+        },
         runWithInput: @Sendable @escaping (String, [String], [String: String]?, TimeInterval?, Data) async throws -> ProcessResult = { _, _, _, _, _ in
             throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Process input is not configured")
         }
@@ -165,7 +186,7 @@ public extension ProcessRunner {
             throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Guarded process launch is not configured")
         }, runWithPreparedLaunch: { _, _, _, _, _, _ in
             throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Prepared guarded process launch is not configured")
-        }, runBounded: runBounded, runBoundedCancellable: runBoundedCancellable, runCancellable: run, runWithInput: runWithInput, runWithExactEnvironment: { _, _, _, _, _, _ in
+        }, runBounded: runBounded, runBoundedCancellable: runBoundedCancellable, runStreamingCancellable: runStreamingCancellable, runCancellable: run, runWithInput: runWithInput, runWithExactEnvironment: { _, _, _, _, _, _ in
             throw ProcessRunnerError.executionFailed(exitCode: -1, stderr: "Exact-environment process execution is not configured")
         })
     }
@@ -246,6 +267,18 @@ extension ProcessRunner: DependencyKey {
                     guard maximumBytes > 0 else { throw ProcessRunnerError.invalidOutputLimit }
                     return try await execute(executable, arguments, environment, timeout, maximumBytes: maximumBytes, cancelOnTaskCancellation: true)
                 },
+                runStreamingCancellable: { executable, arguments, environment, timeout, maximumStderrBytes, onStdoutChunk in
+                    guard maximumStderrBytes > 0 else { throw ProcessRunnerError.invalidOutputLimit }
+                    return try await execute(
+                        executable,
+                        arguments,
+                        environment,
+                        timeout,
+                        maximumBytes: maximumStderrBytes,
+                        cancelOnTaskCancellation: true,
+                        onStdoutChunk: onStdoutChunk
+                    )
+                },
                 runCancellable: { executable, arguments, environment, timeout in
                     try await execute(executable, arguments, environment, timeout, maximumBytes: nil, cancelOnTaskCancellation: true)
                 },
@@ -266,6 +299,9 @@ extension ProcessRunner: DependencyKey {
                     throw ProcessRunnerError.executableNotFound(path: executable)
                 },
                 runBounded: { executable, _, _, _, _ in
+                    throw ProcessRunnerError.executableNotFound(path: executable)
+                },
+                runStreamingCancellable: { executable, _, _, _, _, _ in
                     throw ProcessRunnerError.executableNotFound(path: executable)
                 }
             )
@@ -299,7 +335,8 @@ extension ProcessRunner: DependencyKey {
             input: Data? = nil,
             prepare: (@MainActor @Sendable () async throws -> (arguments: [String], timeout: TimeInterval?)?)? = nil,
             launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil,
-            inheritEnvironment: Bool = true
+            inheritEnvironment: Bool = true,
+            onStdoutChunk: (@Sendable (Data) -> Void)? = nil
         ) async throws -> ProcessResult {
             if cancelOnTaskCancellation {
                 try Task.checkCancellation()
@@ -342,7 +379,7 @@ extension ProcessRunner: DependencyKey {
             // Launch before entering the continuation so that ObjC exceptions
             // from NSTask (e.g. invalid launch path, already-launched task) are
             // caught by Swift's do/try/catch instead of crashing with SIGABRT.
-            let outputCollector = OutputCollector(maximumBytes: maximumBytes)
+            let outputCollector = OutputCollector(maximumBytes: maximumBytes, onStdoutChunk: onStdoutChunk)
 
             stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
                 outputCollector.collectStdout(from: handle)
@@ -433,7 +470,8 @@ extension ProcessRunner: DependencyKey {
                         let result = ProcessResult(
                             exitCode: process.terminationStatus,
                             stdout: outputCollector.stdout,
-                            stderr: outputCollector.stderr, outputTruncated: outputCollector.outputTruncated
+                            stderr: outputCollector.stderr,
+                            outputTruncated: outputCollector.outputTruncated
                         )
                         continuation.resume(returning: result)
                     }
@@ -466,11 +504,13 @@ extension ProcessRunner: DependencyKey {
         private var _stderr = Data()
         private var _timedOut = false
         private let maximumBytes: Int?
+        private let onStdoutChunk: (@Sendable (Data) -> Void)?
         private var stdoutTruncated = false
         private var stderrTruncated = false
 
-        init(maximumBytes: Int?) {
+        init(maximumBytes: Int?, onStdoutChunk: (@Sendable (Data) -> Void)? = nil) {
             self.maximumBytes = maximumBytes
+            self.onStdoutChunk = onStdoutChunk
         }
 
         var outputTruncated: Bool {
@@ -493,6 +533,14 @@ extension ProcessRunner: DependencyKey {
 
         func collectStdout(from handle: FileHandle, toEnd: Bool = false) {
             stdoutLock.withLock {
+                if let onStdoutChunk {
+                    repeat {
+                        let chunk = toEnd ? handle.readData(ofLength: 64 * 1_024) : handle.availableData
+                        guard !chunk.isEmpty else { return }
+                        onStdoutChunk(chunk)
+                    } while toEnd
+                    return
+                }
                 collect(from: handle, toEnd: toEnd, into: &_stdout, truncated: &stdoutTruncated)
             }
         }
@@ -503,7 +551,12 @@ extension ProcessRunner: DependencyKey {
             }
         }
 
-        private func collect(from handle: FileHandle, toEnd: Bool, into output: inout Data, truncated: inout Bool) {
+        private func collect(
+            from handle: FileHandle,
+            toEnd: Bool,
+            into output: inout Data,
+            truncated: inout Bool
+        ) {
             guard let maximumBytes else {
                 output.append(toEnd ? handle.readDataToEndOfFile() : handle.availableData)
                 return

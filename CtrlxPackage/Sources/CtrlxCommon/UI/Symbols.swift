@@ -13,6 +13,7 @@ public enum Symbols: String {
     case annotationUndo = "arrow.uturn.backward"
 
     case antenna2Bars = "antenna.radiowaves.left.and.right"
+    case archivebox = "archivebox"
     case arrowClockwise = "arrow.clockwise"
     case arrowDown = "arrow.down"
     case arrowDownCircle = "arrow.down.circle"

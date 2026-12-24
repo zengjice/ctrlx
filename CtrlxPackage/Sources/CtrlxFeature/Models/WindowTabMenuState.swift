@@ -65,6 +65,7 @@ struct WindowTabMenuState: Equatable, Sendable {
     var isCreatingWindow = false
     var forkUnavailableReason: String?
     var hostSupportsAgentHandoff = false
+    var hostSupportsArchivedAgents = false
     var includesWindowManagement = false
     var includesFork = true
     var restartUnavailableReason: String?

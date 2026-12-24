@@ -25,8 +25,17 @@
         @State private var creationError: String?
         @State private var roomActionError: String?
         @State private var selectedHostForNewRoom: PairedHost?
+        private struct PendingRoomArchiveCloseRecovery: Identifiable {
+            let id = UUID()
+            let message: String
+            let target: RoomNavigation
+            let inputBinding: ViewerWorkspaceInputBinding
+            let resourceSessionID: UUID?
+        }
+
         @State private var closeConfirmation: TerminalCloseConfirmation<RoomNavigation>?
         @State private var closeError: String?
+        @State private var pendingArchiveCloseRecovery: PendingRoomArchiveCloseRecovery?
         @State private var isClosingRoom = false
         @State private var attemptedNavigationRecovery = false
         @State private var searchText = ""
@@ -281,6 +290,33 @@
                 if let closeError {
                     Text(closeError)
                 }
+            }
+            .alert(
+                "Could Not Archive Room",
+                isPresented: Binding(
+                    get: { pendingArchiveCloseRecovery != nil },
+                    set: {
+                        if !$0 {
+                            pendingArchiveCloseRecovery = nil
+                        }
+                    }
+                ),
+                presenting: pendingArchiveCloseRecovery
+            ) { failure in
+                Button("Close without Archiving", role: .destructive) {
+                    pendingArchiveCloseRecovery = nil
+                    confirmCloseRoom(
+                        failure.target,
+                        inputBinding: failure.inputBinding,
+                        resourceSessionID: failure.resourceSessionID,
+                        skipArchive: true
+                    )
+                }
+                Button("Keep Open", role: .cancel) {
+                    pendingArchiveCloseRecovery = nil
+                }
+            } message: { failure in
+                Text("\(failure.message)\n\nYou can keep the room open or close it without saving to the archive.")
             }
             .sheet(item: $selectedHostForNewRoom, onDismiss: {
                 // Our success dismissal retains the pane while its snapshot is
@@ -741,31 +777,77 @@
             }
         }
 
-        private func confirmCloseRoom(_ target: RoomNavigation, inputBinding: ViewerWorkspaceInputBinding, resourceSessionID: UUID? = nil) {
+        private func confirmCloseRoom(
+            _ target: RoomNavigation,
+            inputBinding: ViewerWorkspaceInputBinding,
+            resourceSessionID: UUID? = nil,
+            skipArchive: Bool = false
+        ) {
             guard !isClosingRoom else { return }
             isClosingRoom = true
             closeConfirmation = nil
             Task {
                 defer { isClosingRoom = false }
                 if let resourceSessionID, let client = connectionManager.connection(for: target.hostId)?.relayClient {
-                    do { _ = try await ResourceTabClient.request(.init(sessionID: resourceSessionID, operation: .closeSession), client: client) }
-                    catch { closeError = error.localizedDescription }
+                    let supportsArchive = client.hostSupportsArchivedAgents
+                    do {
+                        _ = try await ResourceTabClient.request(
+                            .init(
+                                sessionID: resourceSessionID,
+                                operation: .closeSession,
+                                skipArchive: (supportsArchive && skipArchive) ? true : nil
+                            ),
+                            client: client
+                        )
+                    } catch {
+                        if !skipArchive, supportsArchive, Self.isArchivePersistenceError(error) {
+                            pendingArchiveCloseRecovery = PendingRoomArchiveCloseRecovery(
+                                message: error.localizedDescription,
+                                target: target,
+                                inputBinding: inputBinding,
+                                resourceSessionID: resourceSessionID
+                            )
+                        } else {
+                            closeError = error.localizedDescription
+                        }
+                    }
                 } else {
-                    await performCloseRoom(target, inputBinding: inputBinding)
+                    await performCloseRoom(target, inputBinding: inputBinding, skipArchive: skipArchive)
                 }
             }
         }
 
-        private func performCloseRoom(_ target: RoomNavigation, inputBinding: ViewerWorkspaceInputBinding) async {
+        private func performCloseRoom(
+            _ target: RoomNavigation,
+            inputBinding: ViewerWorkspaceInputBinding,
+            skipArchive: Bool = false
+        ) async {
+            let supportsArchive = connectionManager.connection(for: target.hostId)?.relayClient.hostSupportsArchivedAgents == true
             let result = await connectionManager.sendCommand(
-                KillTmuxSession(sessionName: target.sessionName),
+                KillTmuxSession(
+                    sessionName: target.sessionName,
+                    skipArchive: (supportsArchive && skipArchive) ? true : nil
+                ),
                 paneId: "",
                 hostId: target.hostId,
                 inputBinding: inputBinding
             )
             if case let .failure(error) = result {
-                closeError = error.localizedDescription
+                if !skipArchive, supportsArchive, Self.isArchivePersistenceError(error) {
+                    pendingArchiveCloseRecovery = PendingRoomArchiveCloseRecovery(
+                        message: error.localizedDescription,
+                        target: target,
+                        inputBinding: inputBinding,
+                        resourceSessionID: nil
+                    )
+                } else {
+                    closeError = error.localizedDescription
+                }
             }
+        }
+
+        private static func isArchivePersistenceError(_ error: Error) -> Bool {
+            ArchivedAgentsWire.isSkippableArchiveCloseError(message: error.localizedDescription)
         }
 
         // MARK: - Empty State

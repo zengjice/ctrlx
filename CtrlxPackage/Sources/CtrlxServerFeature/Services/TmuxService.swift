@@ -448,7 +448,10 @@ final public class TmuxService {
         }
     }
 
+    typealias TmuxArchiveCloseOperation = @MainActor (_ beforePhysicalClose: @escaping @MainActor () throws -> Void) async throws -> Void
+
     @ObservationIgnored var workspaceCloseHandler: WorkspaceRecoveryCloseHandler?
+    @ObservationIgnored var archiveCloseHandler: (@MainActor (TmuxCloseArchiveRequest, @escaping TmuxArchiveCloseOperation) async throws -> Void)?
     @ObservationIgnored var onAgentPromptLaunch: (@MainActor (WorkspacePaneIdentity, String, AgentWorkflowInputGate.Claim, String?, String?) -> Void)?
     @ObservationIgnored private var restartedAgentSessions: [String: AgentSessionIdentity] = [:]
 
@@ -3888,18 +3891,51 @@ final public class TmuxService {
     }
 
     /// Kills a tmux session by name.
-    public func killSession(_ sessionName: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
-        try await closeTarget(.session, target: Self.sessionTarget(sessionName), expected: expectedWorkspacePane)
+    public func killSession(
+        _ sessionName: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) async throws {
+        try await closeTarget(
+            .session,
+            target: Self.sessionTarget(sessionName),
+            expected: expectedWorkspacePane,
+            skipArchive: skipArchive,
+            archiveNote: archiveNote
+        )
     }
 
     /// Killing the last pane also closes its window/session.
-    public func killPane(_ paneId: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
-        try await closeTarget(.pane, target: paneId, expected: expectedWorkspacePane)
+    public func killPane(
+        _ paneId: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) async throws {
+        try await closeTarget(
+            .pane,
+            target: paneId,
+            expected: expectedWorkspacePane,
+            skipArchive: skipArchive,
+            archiveNote: archiveNote
+        )
     }
 
     /// Kills a physical window, including its links in other sessions.
-    public func killWindow(_ windowTarget: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
-        try await closeTarget(.window, target: windowTarget, expected: expectedWorkspacePane)
+    public func killWindow(
+        _ windowTarget: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) async throws {
+        try await closeTarget(
+            .window,
+            target: windowTarget,
+            expected: expectedWorkspacePane,
+            skipArchive: skipArchive,
+            archiveNote: archiveNote
+        )
     }
 
     func closeTerminalTab(
@@ -3910,12 +3946,24 @@ final public class TmuxService {
         let kind: WorkspaceRecoveryCloseRequest.Kind = spec.scope == .session ? .session : .window
         let target = Self.sessionTarget(spec.sessionName) + spec.windowID
         let request = try await workspaceCloseRequest(kind, target: target, expected: expectedWorkspacePane, tabWindowID: spec.windowID)
-        try await performWorkspaceClose { [self] in
-            let keepsResources = request.resourceSessionID.map(hasIndependentResources) == true
-            if spec.scope == .session, keepsResources {
-                throw WorkspaceRecoveryCloseRequest.scopeChanged
+        let archiveRequest = TmuxCloseArchiveRequest(
+            kind: kind,
+            target: target,
+            serverID: request.serverID,
+            runtimeID: request.runtimeID,
+            identity: request.identity,
+            skipArchive: spec.skipArchive == true,
+            archiveNote: spec.archiveNote
+        )
+        try await runArchiveGuardedClose(archiveRequest) { [self] beforePhysicalClose in
+            try await performWorkspaceClose { [self] in
+                let keepsResources = request.resourceSessionID.map(hasIndependentResources) == true
+                if spec.scope == .session, keepsResources {
+                    throw WorkspaceRecoveryCloseRequest.scopeChanged
+                }
+                try beforePhysicalClose()
+                return try await request.closedTarget(runTmuxCommand(request.arguments(keepingResourceRoom: keepsResources)))
             }
-            return try await request.closedTarget(runTmuxCommand(request.arguments(keepingResourceRoom: keepsResources)))
         }
         await refreshPanes()
     }
@@ -3929,17 +3977,46 @@ final public class TmuxService {
         return try WorkspaceRecoveryCloseRequest(kind: kind, output: identity.stdoutString, expected: expected, tabWindowID: tabWindowID)
     }
 
-    private func closeTarget(_ kind: WorkspaceRecoveryCloseRequest.Kind, target: String, expected: WorkspacePaneIdentity?) async throws {
-        if workspaceCloseHandler != nil || expected != nil {
+    private func closeTarget(
+        _ kind: WorkspaceRecoveryCloseRequest.Kind,
+        target: String,
+        expected: WorkspacePaneIdentity?,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) async throws {
+        if workspaceCloseHandler != nil || archiveCloseHandler != nil || expected != nil {
             let request = try await workspaceCloseRequest(kind, target: target, expected: expected)
-            try await performWorkspaceClose { [self] in
-                try await request.closedTarget(runTmuxCommand(request.arguments()))
+            let archiveRequest = TmuxCloseArchiveRequest(
+                kind: kind,
+                target: target,
+                serverID: request.serverID,
+                runtimeID: request.runtimeID,
+                identity: request.identity,
+                skipArchive: skipArchive,
+                archiveNote: archiveNote
+            )
+            try await runArchiveGuardedClose(archiveRequest) { [self] beforePhysicalClose in
+                try await performWorkspaceClose { [self] in
+                    try beforePhysicalClose()
+                    return try await request.closedTarget(runTmuxCommand(request.arguments()))
+                }
             }
         } else {
             let result = try await runTmuxCommand(["kill-\(kind.rawValue)", "-t", target])
             guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
         }
         await refreshPanes()
+    }
+
+    private func runArchiveGuardedClose(
+        _ request: TmuxCloseArchiveRequest,
+        closeOperation: @escaping TmuxArchiveCloseOperation
+    ) async throws {
+        if let archiveCloseHandler {
+            try await archiveCloseHandler(request, closeOperation)
+        } else {
+            try await closeOperation({})
+        }
     }
 
     private func performWorkspaceClose(_ operation: WorkspaceRecoveryCloseOperation) async throws {
@@ -4419,6 +4496,7 @@ final public class TmuxService {
         launchPayload: String? = nil,
         firstWindowName: String = "terminal 1",
         resourceSessionID: UUID? = nil,
+        restoredRoomID: UUID? = nil,
         creationID: UUID? = nil,
         sessionOptions: [String: String] = [:],
         expectedSourcePaneID: String? = nil,
@@ -4446,12 +4524,19 @@ final public class TmuxService {
         }
         // Find a unique name unless `reuseIfExists` requires atomic create-or-reuse
         // on the canonical name without auto-suffixing (R08).
+        // When restoring a hidden Room, also avoid names held by active resource-only
+        // Rooms with a different UUID so distinct Rooms are never merged.
+        let occupiedNames: Set<String> = if let restoredRoomID {
+            existingNames.union(resourceRooms.filter { $0.id != restoredRoomID }.map(\.name))
+        } else {
+            existingNames
+        }
         let sessionName: String = if resourceSessionID != nil {
             baseName
         } else if reuseIfExists {
             canonicalBase
         } else {
-            findUniqueSessionName(baseName: baseName, existingNames: existingNames)
+            findUniqueSessionName(baseName: baseName, existingNames: occupiedNames)
         }
 
         // Build command arguments
@@ -4504,6 +4589,10 @@ final public class TmuxService {
             if resource.isPinned == true, sessionOptions[Self.pinnedOptionKey] == nil {
                 commands.append(["set-option", "-t", Self.sessionTarget(sessionName), Self.pinnedOptionKey, "1"])
             }
+        } else if let restoredRoomID {
+            // Restore the hidden Room's original stable UUID even if another active Room
+            // now uses the same name (findUniqueSessionName avoids merging them).
+            commands.append(["set-option", "-t", Self.sessionTarget(sessionName), WorkspaceTmuxRecovery.sessionKey, restoredRoomID.uuidString])
         }
         if let creationID {
             commands.append(["set-option", "-p", "-t", Self.sessionTarget(sessionName), "@ctrlx-creation-id", creationID.uuidString])

@@ -15,20 +15,38 @@ struct CloseConfirmation: Identifiable {
     let target: Target
     let runningProcesses: [RunningProcessInfo]
     let closesLastWindow: Bool
+    let skipArchive: Bool
+    let archiveNote: String?
 
     /// Create from local TmuxService processes
-    init(target: Target, localProcesses: [TmuxService.RunningProcess], closesLastWindow: Bool = false) {
+    init(
+        target: Target,
+        localProcesses: [TmuxService.RunningProcess],
+        closesLastWindow: Bool = false,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) {
         self.target = target
         self.closesLastWindow = closesLastWindow
+        self.skipArchive = skipArchive
+        self.archiveNote = archiveNote
         self.runningProcesses = localProcesses.map {
             RunningProcessInfo(paneIndex: $0.paneIndex, name: $0.name, isForeground: $0.isForeground)
         }
     }
 
     /// Create from remote RunningProcessInfo (already in wire format)
-    init(target: Target, runningProcesses: [RunningProcessInfo], closesLastWindow: Bool = false) {
+    init(
+        target: Target,
+        runningProcesses: [RunningProcessInfo],
+        closesLastWindow: Bool = false,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) {
         self.target = target
         self.closesLastWindow = closesLastWindow
+        self.skipArchive = skipArchive
+        self.archiveNote = archiveNote
         self.runningProcesses = runningProcesses
     }
 

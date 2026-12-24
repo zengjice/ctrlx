@@ -77,7 +77,8 @@
                             if pendingMove == nil {
                                 pendingMove = request
                             }
-                        }
+                        },
+                        onOpenRoom: onMoved
                     )
                     .id(workspace.recoveryID)
                 } else {

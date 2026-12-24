@@ -79,6 +79,7 @@ public struct ResourceTabRequest: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
     public let sessionID: UUID
     public let operation: Operation
+    public let skipArchive: Bool?
 
     public enum Operation: Codable, Sendable, Equatable {
         case open(kind: ResourceTabKind, location: String?)
@@ -90,9 +91,10 @@ public struct ResourceTabRequest: CommandSpec, Equatable {
         case closeSession
     }
 
-    public init(sessionID: UUID, operation: Operation) {
+    public init(sessionID: UUID, operation: Operation, skipArchive: Bool? = nil) {
         self.sessionID = sessionID
         self.operation = operation
+        self.skipArchive = skipArchive
     }
 
     public var commandType: CommandType {

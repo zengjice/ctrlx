@@ -23,6 +23,11 @@ public struct MainView: View {
     private let detachedWorkspace: DetachedTerminalWorkspace?
     @State private var rejectedTabDropID: UUID?
     @State private var agentNotesPanel = AgentNotesPanelController()
+    @State private var archivedAgentsPanel = ArchivedAgentsPanelController()
+    @State private var pendingArchivedLaunchFocusTask: Task<Void, Never>?
+    @State private var pendingArchiveNoteTarget: PendingArchiveNoteTarget?
+    @State private var pendingArchiveCloseFailure: PendingArchiveCloseFailure?
+    @State private var pendingSwitcherArchivedPreview: RoomSwitcherArchivedResult?
 
     public init() {
         self.detachedWorkspace = nil
@@ -679,12 +684,22 @@ public struct MainView: View {
             toolbarContent
         }
         .modifier(WorkbenchTabDropNotice(presentationID: $rejectedTabDropID))
-        .sheet(isPresented: $showingRoomSwitcher) {
+        .sheet(isPresented: $showingRoomSwitcher, onDismiss: presentPendingSwitcherArchivedPreview) {
             let items = roomSwitcherItems(now: max(sidebarClockNow, Date()))
-            RoomSwitcherView(items: items, current: sidebarRoomSelection.wrappedValue) { selection in
-                guard items.contains(where: { $0.id == selection && $0.isAvailable }) else { return }
-                sidebarRoomSelection.wrappedValue = selection
-            }
+            RoomSwitcherView(
+                items: items,
+                current: sidebarRoomSelection.wrappedValue,
+                onSelect: { selection in
+                    guard items.contains(where: { $0.id == selection && $0.isAvailable }) else { return }
+                    sidebarRoomSelection.wrappedValue = selection
+                },
+                searchArchived: { query in
+                    await searchArchivedAgentsAcrossHosts(query: query)
+                },
+                onSelectArchived: { result in
+                    pendingSwitcherArchivedPreview = result
+                }
+            )
         }
         .task(id: showingRoomSwitcher) {
             guard showingRoomSwitcher else { return }
@@ -886,7 +901,14 @@ public struct MainView: View {
                 hookTrustMessage: $hookTrustMessage,
                 closeConfirmation: $closeConfirmation,
                 logoutConfirmation: $logoutConfirmation,
-                onPerformClose: { performClose($0) }
+                pendingArchiveNoteTarget: $pendingArchiveNoteTarget,
+                pendingArchiveCloseFailure: $pendingArchiveCloseFailure,
+                onPerformClose: {
+                    performClose($0.target, skipArchive: $0.skipArchive, archiveNote: $0.archiveNote)
+                },
+                onCloseWithoutArchiving: { target in
+                    performClose(target, skipArchive: true, archiveNote: nil)
+                }
             ))
             .overlay(alignment: .bottomTrailing) {
                 if let notice = renameSyncNotice {
@@ -1013,6 +1035,9 @@ public struct MainView: View {
                 // stale-session cleanup below can interpret the old key as deleted.
                 for rename in RoomRenameMapping.detect(from: oldPanes, to: newPanes) {
                     migrateLocalSessionState(rename)
+                    if let renamedID = newPanes.first(where: { $0.sessionName == rename.newName })?.workspaceIdentity?.sessionID {
+                        coordinator.archivedAgents.updateRoomName(rename.newName, for: renamedID)
+                    }
                 }
 
                 if tmuxService.hasAuthoritativePaneSnapshot {
@@ -1145,6 +1170,7 @@ public struct MainView: View {
         paneLifecycle
             .environment(\.macKeyboardShortcuts, settings.keyboardShortcuts)
             .background(AgentNotesWindowAnchor(controller: agentNotesPanel).frame(width: 0, height: 0))
+            .background(ArchivedAgentsWindowAnchor(controller: archivedAgentsPanel).frame(width: 0, height: 0))
             .modifier(RemoteRoomStructureModifier(
                 structure: RemoteRoomStructure(snapshot: coordinator.remoteRoomStore?.routingSnapshot ?? RemoteRoomRoutingSnapshot()),
                 browserCatalogs: remoteBrowserCatalogs,
@@ -1260,6 +1286,8 @@ public struct MainView: View {
                 onSelectPane: applyPendingPaneSelection,
                 onDisappear: {
                     sharedLayoutSyncTask?.cancel()
+                    pendingArchivedLaunchFocusTask?.cancel()
+                    pendingArchivedLaunchFocusTask = nil
                 }
             ))
             .onChange(of: Set(windowManager.sharedTerminalLayouts.keys).subtracting(windowManager.sharedLayoutsAwaitingFolder)) {
@@ -3482,6 +3510,8 @@ public struct MainView: View {
             sourceIsAgent: source?.agentSession != nil, revealSource: reveal,
             notesBadge: roomNotesBadge,
             showNotes: (roomNoteTarget != nil && hostSupportsRoomNotes) ? { showRoomNotes(newNote: $0) } : nil,
+            archivedAgentsCount: archivedAgentsCount,
+            showArchivedAgents: (roomNoteTarget != nil && hostSupportsArchivedAgents) ? { showArchivedAgents() } : nil,
             select: { payload in
                 tabs?.isRightPaneFocused = tabs?.rightSide.contains(payload) == true
                 if let remote = selectedRemoteRoom {
@@ -4046,6 +4076,9 @@ public struct MainView: View {
                 windowManager.updatePaneStates(from: newPanes)
                 for rename in RoomRenameMapping.detect(from: oldPanes, to: newPanes) {
                     migrateLocalSessionState(rename)
+                    if let renamedID = newPanes.first(where: { $0.sessionName == rename.newName })?.workspaceIdentity?.sessionID {
+                        coordinator.archivedAgents.updateRoomName(rename.newName, for: renamedID)
+                    }
                 }
                 await coordinator.paneStreamManager.updateMonitoring(panes: newPanes)
                 await coordinator.connectedViewerManager?.pushSessionStateToAll()
@@ -4153,7 +4186,11 @@ public struct MainView: View {
         }
     }
 
-    private func requestCloseWindow(_ window: LocalTmuxWindow) {
+    private func requestCloseWindow(
+        _ window: LocalTmuxWindow,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) {
         guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
         guard let identity = window.panes.first?.workspaceIdentity else {
             attachError = "The terminal is still being discovered. Try again shortly."
@@ -4166,12 +4203,14 @@ public struct MainView: View {
             let windows = tmuxService.windows.filter { $0.sessionName == window.sessionName }
             let closesSession = windows.count == 1 && windows.first?.stableId == window.stableId && !hasIndependentResources(hostID: nil, sessionName: window.sessionName)
             if processes.isEmpty, !closesSession {
-                performClose(target)
+                performClose(target, skipArchive: skipArchive, archiveNote: archiveNote)
             } else {
                 closeConfirmation = CloseConfirmation(
                     target: closesSession ? .session(window.sessionName, identity: identity) : target,
                     localProcesses: processes,
-                    closesLastWindow: closesSession
+                    closesLastWindow: closesSession,
+                    skipArchive: skipArchive,
+                    archiveNote: archiveNote
                 )
             }
         }
@@ -4387,6 +4426,28 @@ public struct MainView: View {
         return connection.relayClient.hostSupportsRoomNotes
     }
 
+    private var hostSupportsArchivedAgents: Bool {
+        hostSupportsArchivedAgents(hostID: selectedRemoteRoom?.hostId)
+    }
+
+    private func hostSupportsArchivedAgents(hostID: String?) -> Bool {
+        guard let hostID else { return true }
+        guard let connection = coordinator.viewerConnectionManager?.connection(for: hostID), connection.isHostConnected else {
+            return false
+        }
+        return connection.relayClient.hostSupportsArchivedAgents
+    }
+
+    private var archivedAgentsCount: Int? {
+        guard let target = roomNoteTarget, hostSupportsArchivedAgents else { return nil }
+        if let hostID = target.scope.hostID {
+            guard let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient else { return nil }
+            return client.archivedAgentsCache.peekCount(roomID: target.scope.roomID, revision: client.archivedAgentsRevision)
+        }
+        _ = coordinator.archivedAgents.revision
+        return coordinator.archivedAgents.count(for: target.scope.roomID)
+    }
+
     private var roomNotesBadge: RoomNotesBadge? {
         guard let target = roomNoteTarget else { return nil }
         if let hostID = target.scope.hostID {
@@ -4533,6 +4594,275 @@ public struct MainView: View {
                 terminalSender: sender
             )
         }
+    }
+
+    private func showArchivedAgents(
+        scope overrideScope: RoomNoteScope? = nil,
+        title overrideTitle: String? = nil,
+        isHiddenRoomPreview: Bool = false,
+        highlightedEntryID: UUID? = nil
+    ) {
+        let scope: RoomNoteScope
+        let title: String
+        if let overrideScope {
+            scope = overrideScope
+            title = overrideTitle ?? "Room"
+        } else {
+            guard let target = roomNoteTarget else { return }
+            scope = target.scope
+            title = target.title
+        }
+        guard hostSupportsArchivedAgents(hostID: scope.hostID) else { return }
+        let access = coordinator.archivedAgentsAccess(for: scope)
+        archivedAgentsPanel.show(
+            scope: scope,
+            access: access,
+            title: title,
+            isHiddenRoomPreview: isHiddenRoomPreview,
+            highlightedEntryID: highlightedEntryID,
+            onLaunched: { result in
+                handleArchivedAgentLaunched(result, hostID: scope.hostID)
+            }
+        )
+    }
+
+    private func handleArchivedAgentLaunched(_ result: ArchivedAgentLaunchResult, hostID: String?) {
+        pendingArchivedLaunchFocusTask?.cancel()
+        pendingArchivedLaunchFocusTask = nil
+
+        let expectedEpoch = hostID.flatMap { coordinator.viewerConnectionManager?.connection(for: $0)?.relayClient.hostConnectionEpoch }
+        let target = PendingArchivedLaunchTarget(
+            hostID: hostID,
+            roomID: result.roomID,
+            roomName: result.roomName,
+            windowID: result.windowID,
+            paneID: result.paneID,
+            hostConnectionEpoch: expectedEpoch
+        )
+
+        let pane = hostID.flatMap { coordinator.remoteRoomStore?.paneState(for: result.paneID, hostId: $0) }
+            ?? (hostID == nil ? windowManager.paneStates[result.paneID] : nil)
+
+        if let pane, target.matches(pane: pane, hostID: hostID) {
+            focusLaunchedArchivedPane(pane, hostID: hostID)
+            return
+        }
+
+        if result.paneID.isEmpty, !ownsTerminal(hostID: hostID, windowID: result.windowID) {
+            coordinator.detachedWindows.focus(hostID: hostID, windowID: result.windowID)
+            return
+        }
+
+        if let hostID {
+            let hostName = settings.pairedHosts.first { $0.id == hostID }?.displayName ?? hostID
+            if selectedRemoteRoom?.hostId != hostID || selectedRemoteRoom?.sessionName != result.roomName {
+                selectRemoteRoom(.init(hostId: hostID, hostName: hostName, sessionName: result.roomName))
+                selectedWindow = nil
+            }
+            if let window = remoteRoomWindows(hostId: hostID, sessionName: result.roomName).first(where: { target.matches(window: $0, hostID: hostID) }) {
+                if !result.paneID.isEmpty, let matchedPane = window.panes.first(where: { $0.paneId == result.paneID }) {
+                    focusLaunchedArchivedPane(matchedPane, hostID: hostID)
+                } else {
+                    selectTerminalWindow(stableId: window.stableId)
+                }
+            } else if let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
+                pendingArchivedLaunchFocusTask = Task {
+                    defer { pendingArchivedLaunchFocusTask = nil }
+                    await client.requestSessionState()
+                    for attempt in 0..<30 {
+                        guard !Task.isCancelled, client.isHostConnected, client.hostConnectionEpoch == target.hostConnectionEpoch else {
+                            return
+                        }
+                        guard
+                            sidebarRoomSelection.wrappedValue == .remote(hostID: hostID, sessionName: result.roomName)
+                            || !ownsTerminal(hostID: hostID, windowID: result.windowID) else {
+                            return
+                        }
+                        if
+                            let refreshedPane = coordinator.remoteRoomStore?.paneState(for: result.paneID, hostId: hostID),
+                            target.matches(pane: refreshedPane, hostID: hostID) {
+                            focusLaunchedArchivedPane(refreshedPane, hostID: hostID)
+                            return
+                        }
+                        if
+                            let window = remoteRoomWindows(hostId: hostID, sessionName: result.roomName)
+                            .first(where: { target.matches(window: $0, hostID: hostID) }) {
+                            if !result.paneID.isEmpty, let matchedPane = window.panes.first(where: { $0.paneId == result.paneID }) {
+                                focusLaunchedArchivedPane(matchedPane, hostID: hostID)
+                            } else {
+                                selectTerminalWindow(stableId: window.stableId)
+                            }
+                            return
+                        }
+                        if attempt == 10 {
+                            await client.requestSessionState()
+                        }
+                        try? await Task.sleep(for: .milliseconds(150))
+                    }
+                }
+            }
+        } else {
+            if let session = tmuxService.room(named: result.roomName) {
+                if selectedRemoteRoom != nil || currentLocalRoom()?.sessionName != result.roomName {
+                    selectLocalRoom(session)
+                }
+            } else {
+                sidebarRoomSelection.wrappedValue = .local(sessionName: result.roomName)
+                selectedLocalRoomName = result.roomName
+            }
+            if
+                let window = windows(forSession: result.roomName).first(where: { window in
+                    let matchedPane: PaneInfo? = if !result.paneID.isEmpty {
+                        window.panes.first(where: { $0.paneId == result.paneID })
+                    } else if window.stableId == result.windowID {
+                        window.panes.first
+                    } else {
+                        nil
+                    }
+                    guard let matchedPane else { return false }
+                    if let sessionID = matchedPane.workspaceIdentity?.sessionID ?? window.panes.first?.workspaceIdentity?.sessionID {
+                        return sessionID == result.roomID
+                    }
+                    return window.sessionName == result.roomName
+                }) {
+                if !result.paneID.isEmpty, let paneState = windowManager.paneStates[result.paneID] {
+                    focusLaunchedArchivedPane(paneState, hostID: nil)
+                } else {
+                    selectTerminalWindow(stableId: window.stableId)
+                }
+            }
+        }
+    }
+
+    private func focusLaunchedArchivedPane(_ pane: PaneState, hostID: String?) {
+        if !ownsTerminal(hostID: hostID, windowID: pane.stableWindowId) {
+            coordinator.detachedWindows.sourcePaneRequest = .init(hostID: hostID, pane: pane)
+            coordinator.detachedWindows.focusNativeWindow(
+                workspaceID: coordinator.detachedWindows.owner(hostID: hostID, windowID: pane.stableWindowId)
+            )
+            return
+        }
+        if detachedWorkspace != nil {
+            showSourcePane(pane, hostID: hostID)
+            return
+        }
+        if let hostID {
+            let hostName = settings.pairedHosts.first { $0.id == hostID }?.displayName ?? hostID
+            if selectedRemoteRoom?.hostId != hostID || selectedRemoteRoom?.sessionName != pane.sessionName {
+                selectRemoteRoom(.init(hostId: hostID, hostName: hostName, sessionName: pane.sessionName))
+                selectedWindow = nil
+            }
+        } else if selectedRemoteRoom != nil || currentLocalRoom()?.sessionName != pane.sessionName {
+            if let session = tmuxService.room(named: pane.sessionName) {
+                selectLocalRoom(session)
+            } else {
+                sidebarRoomSelection.wrappedValue = .local(sessionName: pane.sessionName)
+                selectedLocalRoomName = pane.sessionName
+            }
+        }
+        tabStore.requestPaneSelection(hostID: hostID, pane: pane)
+    }
+
+    private func searchArchivedAgentsAcrossHosts(query: String) async -> [RoomSwitcherArchivedResult] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let activeLocalRoomIDs = Set(
+            tmuxService.panes.compactMap { $0.workspaceIdentity?.sessionID }
+                + coordinator.resourceRooms.availableSessions.map(\.id)
+        )
+        var results = coordinator.searchLocalArchivedAgents(query: trimmed).map { summary in
+            RoomSwitcherArchivedResult(
+                hostID: nil,
+                hostName: "This Mac",
+                summary: summary,
+                isHiddenRoom: !activeLocalRoomIDs.contains(summary.roomID)
+            )
+        }
+
+        struct RemoteArchiveSearchTarget: Sendable {
+            let id: String
+            let name: String
+            let activeRoomIDs: Set<UUID>
+        }
+
+        let remoteHosts: [RemoteArchiveSearchTarget] = settings.pairedHosts.compactMap { host -> RemoteArchiveSearchTarget? in
+            guard
+                let connection = coordinator.viewerConnectionManager?.connection(for: host.id),
+                connection.isHostConnected,
+                connection.versionMismatch == nil,
+                connection.relayClient.hostSupportsArchivedAgents else {
+                return nil
+            }
+            let activeRemoteIDs = Set(
+                (coordinator.remoteRoomStore?.windows(for: host.id).flatMap(\.panes).compactMap { $0.workspaceIdentity?.sessionID } ?? [])
+                    + connection.relayClient.resourceRooms.map(\.id)
+            )
+            return RemoteArchiveSearchTarget(id: host.id, name: host.displayName, activeRoomIDs: activeRemoteIDs)
+        }
+
+        if !remoteHosts.isEmpty {
+            let coordinator = self.coordinator
+            let tasks = remoteHosts.map { remote in
+                Task { @MainActor () -> [RoomSwitcherArchivedResult] in
+                    guard !Task.isCancelled else { return [] }
+                    guard let client = coordinator.viewerConnectionManager?.connection(for: remote.id)?.relayClient else {
+                        return []
+                    }
+                    let found = (try? await client.searchArchivedAgents(query: trimmed)) ?? []
+                    guard !Task.isCancelled else { return [] }
+                    return found.map { summary in
+                        RoomSwitcherArchivedResult(
+                            hostID: remote.id,
+                            hostName: remote.name,
+                            summary: summary,
+                            isHiddenRoom: !remote.activeRoomIDs.contains(summary.roomID)
+                        )
+                    }
+                }
+            }
+            let remoteResults: [RoomSwitcherArchivedResult] = await withTaskCancellationHandler {
+                var collected: [RoomSwitcherArchivedResult] = []
+                for task in tasks {
+                    collected.append(contentsOf: await task.value)
+                }
+                return collected
+            } onCancel: {
+                for task in tasks {
+                    task.cancel()
+                }
+            }
+            results.append(contentsOf: remoteResults)
+        }
+
+        results.sort { lhs, rhs in
+            if lhs.summary.isPinned != rhs.summary.isPinned {
+                return lhs.summary.isPinned && !rhs.summary.isPinned
+            }
+            if lhs.summary.archivedAt != rhs.summary.archivedAt {
+                return lhs.summary.archivedAt > rhs.summary.archivedAt
+            }
+            return lhs.id < rhs.id
+        }
+        return results
+    }
+
+    private func presentPendingSwitcherArchivedPreview() {
+        guard let result = pendingSwitcherArchivedPreview else { return }
+        pendingSwitcherArchivedPreview = nil
+        if !result.isHiddenRoom {
+            if let hostID = result.hostID {
+                sidebarRoomSelection.wrappedValue = .remote(hostID: hostID, sessionName: result.summary.roomName)
+            } else {
+                sidebarRoomSelection.wrappedValue = .local(sessionName: result.summary.roomName)
+            }
+        }
+        showArchivedAgents(
+            scope: RoomNoteScope(hostID: result.hostID, roomID: result.summary.roomID),
+            title: result.summary.roomName,
+            isHiddenRoomPreview: result.isHiddenRoom,
+            highlightedEntryID: result.summary.id
+        )
     }
 
     private var newTerminalShortcutAction: (@MainActor () -> Void)? {
@@ -5172,6 +5502,30 @@ public struct MainView: View {
                 performOnAgent(pane) { roomInfoSheet = RoomInfoSheetTarget(paneID: pane.paneId, hostID: hostID) }
             })
         }
+        var closeItems: [ContextMenuItem] = []
+        if hostSupportsArchivedAgents(hostID: hostID) {
+            let tabTitle = panes.first?.windowName ?? target.sessionName
+            closeItems.append(.button(title: "Archive with Note…", symbol: .archivebox, isEnabled: available) {
+                performInWindow {
+                    pendingArchiveNoteTarget = PendingArchiveNoteTarget(title: tabTitle) { note in
+                        if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                            requestCloseRemoteWindow(window, hostId: hostID, skipArchive: false, archiveNote: note)
+                        } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                            requestCloseWindow(window, skipArchive: false, archiveNote: note)
+                        }
+                    }
+                }
+            })
+            closeItems.append(.destructive(.button(title: "Close without Archiving", symbol: .xmark, isEnabled: available) {
+                performInWindow {
+                    if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                        requestCloseRemoteWindow(window, hostId: hostID, skipArchive: true, archiveNote: nil)
+                    } else if hostID == nil, let window = windows(forSession: target.sessionName).first(where: { $0.stableId == target.windowID }) {
+                        requestCloseWindow(window, skipArchive: true, archiveNote: nil)
+                    }
+                }
+            }))
+        }
         let closeTab = ContextMenuItem.destructive(.button(title: "Close Tab", symbol: .rectangleBadgeMinus, isEnabled: available) {
             performInWindow {
                 if let hostID, let window = remoteRoomWindows(hostId: hostID, sessionName: target.sessionName).first(where: { $0.stableId == target.windowID }) {
@@ -5181,8 +5535,9 @@ public struct MainView: View {
                 }
             }
         })
+        closeItems.append(closeTab)
         return restart.contextMenuItems + logout.contextMenuItems + sessionItems + [.divider] + items
-            + terminalItems + (hooks.isEmpty ? [] : [.divider] + hooks) + [.divider, closeTab]
+            + terminalItems + (hooks.isEmpty ? [] : [.divider] + hooks) + [.divider] + closeItems
     }
 
     private func roomMoveOptions(for drag: WorkbenchTabDrag) -> AgentTabMoveOptions? {
@@ -8565,7 +8920,12 @@ public struct MainView: View {
 
     // MARK: - Remote Close
 
-    private func requestCloseRemoteWindow(_ window: TmuxWindow, hostId: String) {
+    private func requestCloseRemoteWindow(
+        _ window: TmuxWindow,
+        hostId: String,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) {
         guard ownsTerminal(hostID: hostId, windowID: window.stableId) else { return }
         guard let manager = coordinator.viewerConnectionManager else { return }
         let binding = manager.connection(for: hostId)?.relayClient.workspaceInputState.windowBinding(target: window.stableId) ?? .unavailable
@@ -8581,12 +8941,14 @@ public struct MainView: View {
                 let windows = remoteRoomWindows(hostId: hostId, sessionName: window.sessionName)
                 let closesSession = windows.count == 1 && windows.first?.stableId == window.stableId && !hasIndependentResources(hostID: hostId, sessionName: window.sessionName)
                 if processes.isEmpty, !closesSession {
-                    performClose(target)
+                    performClose(target, skipArchive: skipArchive, archiveNote: archiveNote)
                 } else {
                     closeConfirmation = CloseConfirmation(
                         target: closesSession ? .remoteSession(sessionName: window.sessionName, hostId: hostId, binding: sessionBinding) : target,
                         runningProcesses: processes,
-                        closesLastWindow: closesSession
+                        closesLastWindow: closesSession,
+                        skipArchive: skipArchive,
+                        archiveNote: archiveNote
                     )
                 }
             case let .failure(error):
@@ -8623,26 +8985,48 @@ public struct MainView: View {
         }
     }
 
-    private func performClose(_ target: CloseConfirmation.Target) {
+    private func performClose(
+        _ target: CloseConfirmation.Target,
+        skipArchive: Bool = false,
+        archiveNote: String? = nil
+    ) {
         Task {
             do {
                 switch target {
                 case let .resourceRoom(session, hostID):
                     if let hostID, let client = coordinator.viewerConnectionManager?.connection(for: hostID)?.relayClient {
-                        _ = try await ResourceTabClient.request(.init(sessionID: session.id, operation: .closeSession), client: client)
+                        let supportsArchive = hostSupportsArchivedAgents(hostID: hostID)
+                        _ = try await ResourceTabClient.request(
+                            .init(
+                                sessionID: session.id,
+                                operation: .closeSession,
+                                skipArchive: (supportsArchive && skipArchive) ? true : nil
+                            ),
+                            client: client
+                        )
                         await client.requestSessionState()
                     } else if hostID == nil {
-                        try await coordinator.closeResourceRoom(session)
+                        try await coordinator.closeResourceRoom(session, skipArchive: skipArchive)
                     }
                 case let .session(sessionName, identity):
-                    try await tmuxService.killSession(sessionName, expectedWorkspacePane: identity)
+                    try await tmuxService.killSession(
+                        sessionName,
+                        expectedWorkspacePane: identity,
+                        skipArchive: skipArchive,
+                        archiveNote: archiveNote
+                    )
                     if selectedRemoteRoom == nil, selectedLocalRoomName == sessionName {
                         selectedWindow = nil
                         selectedLocalRoomName = nil
                     }
                 case let .window(window, identity):
                     guard ownsTerminal(hostID: nil, windowID: window.stableId) else { return }
-                    try await tmuxService.killWindow(window.stableId, expectedWorkspacePane: identity)
+                    try await tmuxService.killWindow(
+                        window.stableId,
+                        expectedWorkspacePane: identity,
+                        skipArchive: skipArchive,
+                        archiveNote: archiveNote
+                    )
                     // If the closed window was selected, select another window in the session
                     if selectedWindow?.stableId == window.stableId {
                         repairLocalLeftSelection(sessionName: window.sessionName)
@@ -8650,8 +9034,13 @@ public struct MainView: View {
                 case let .remoteWindow(window, hostId, binding):
                     guard ownsTerminal(hostID: hostId, windowID: window.stableId) else { return }
                     guard let manager = coordinator.viewerConnectionManager else { return }
+                    let supportsArchive = hostSupportsArchivedAgents(hostID: hostId)
                     let result = await manager.sendCommand(
-                        KillTmuxWindow(windowId: window.stableId),
+                        KillTmuxWindow(
+                            windowId: window.stableId,
+                            skipArchive: (supportsArchive && skipArchive) ? true : nil,
+                            archiveNote: supportsArchive ? archiveNote : nil
+                        ),
                         paneId: "",
                         hostId: hostId,
                         inputBinding: binding
@@ -8666,27 +9055,51 @@ public struct MainView: View {
                             selectedRemoteWindowId = remaining.first?.id
                         }
                     } else if case let .failure(error) = result {
-                        attachError = error.localizedDescription
+                        if !skipArchive, Self.isArchivePersistenceError(error) {
+                            pendingArchiveCloseFailure = PendingArchiveCloseFailure(message: error.localizedDescription, target: target)
+                        } else {
+                            attachError = error.localizedDescription
+                        }
                     }
                 case let .remoteSession(sessionName, hostId, binding):
                     guard let manager = coordinator.viewerConnectionManager else { return }
+                    let supportsArchive = hostSupportsArchivedAgents(hostID: hostId)
                     let result = await manager.sendCommand(
-                        KillTmuxSession(sessionName: sessionName),
+                        KillTmuxSession(
+                            sessionName: sessionName,
+                            skipArchive: (supportsArchive && skipArchive) ? true : nil,
+                            archiveNote: supportsArchive ? archiveNote : nil
+                        ),
                         paneId: "",
                         hostId: hostId,
                         inputBinding: binding
                     )
                     if case let .failure(error) = result {
-                        attachError = error.localizedDescription
+                        if !skipArchive, Self.isArchivePersistenceError(error) {
+                            pendingArchiveCloseFailure = PendingArchiveCloseFailure(message: error.localizedDescription, target: target)
+                        } else {
+                            attachError = error.localizedDescription
+                        }
                     } else if selectedRemoteRoom?.hostId == hostId, selectedRemoteRoom?.sessionName == sessionName {
                         selectedRemoteWindowId = nil
                         selectedRemoteRoom = nil
                     }
                 }
             } catch {
-                attachError = error.localizedDescription
+                if !skipArchive, Self.isArchivePersistenceError(error) {
+                    pendingArchiveCloseFailure = PendingArchiveCloseFailure(message: error.localizedDescription, target: target)
+                } else {
+                    attachError = error.localizedDescription
+                }
             }
         }
+    }
+
+    private static func isArchivePersistenceError(_ error: Error) -> Bool {
+        if error is ArchivedAgentStore.StoreError {
+            return true
+        }
+        return ArchivedAgentsWire.isSkippableArchiveCloseError(message: error.localizedDescription)
     }
 
     private func openSettingsToRemoteAccess() {

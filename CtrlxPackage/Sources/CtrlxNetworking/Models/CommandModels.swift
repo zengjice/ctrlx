@@ -1287,9 +1287,15 @@ public struct KillTmuxWindow: CommandSpec, Equatable {
 
     /// The window target (e.g. "session:0")
     public let windowId: String
+    /// When true, skips automatic archiving of closed Agent tabs. Optional for older peers.
+    public let skipArchive: Bool?
+    /// Optional note attached when archiving closed Agent tabs. Optional for older peers.
+    public let archiveNote: String?
 
-    public init(windowId: String) {
+    public init(windowId: String, skipArchive: Bool? = nil, archiveNote: String? = nil) {
         self.windowId = windowId
+        self.skipArchive = skipArchive
+        self.archiveNote = archiveNote
     }
 
     public var commandType: CommandType {
@@ -1302,9 +1308,15 @@ public struct KillTmuxSession: CommandSpec, Equatable {
     public typealias Response = CommandResponseMessage
 
     public let sessionName: String
+    /// When true, skips automatic archiving of closed Agent tabs. Optional for older peers.
+    public let skipArchive: Bool?
+    /// Optional note attached when archiving closed Agent tabs. Optional for older peers.
+    public let archiveNote: String?
 
-    public init(sessionName: String) {
+    public init(sessionName: String, skipArchive: Bool? = nil, archiveNote: String? = nil) {
         self.sessionName = sessionName
+        self.skipArchive = skipArchive
+        self.archiveNote = archiveNote
     }
 
     public var commandType: CommandType {
@@ -1324,11 +1336,23 @@ public struct CloseTerminalTab: CommandSpec, Equatable {
     public let sessionName: String
     public let windowID: String
     public let scope: Scope
+    /// When true, skips automatic archiving of closed Agent tabs. Optional for older peers.
+    public let skipArchive: Bool?
+    /// Optional note attached when archiving closed Agent tabs. Optional for older peers.
+    public let archiveNote: String?
 
-    public init(sessionName: String, windowID: String, scope: Scope) {
+    public init(
+        sessionName: String,
+        windowID: String,
+        scope: Scope,
+        skipArchive: Bool? = nil,
+        archiveNote: String? = nil
+    ) {
         self.sessionName = sessionName
         self.windowID = windowID
         self.scope = scope
+        self.skipArchive = skipArchive
+        self.archiveNote = archiveNote
     }
 
     public var commandType: CommandType {
@@ -1426,6 +1450,7 @@ public enum CommandType: Codable, Sendable, Equatable {
     case browseSimulator(BrowseSimulator)
     case controlSimulator(ControlSimulator)
     case manageRoomNotes(ManageRoomNotes)
+    case manageArchivedAgents(ManageArchivedAgents)
     case resourceTab(ResourceTabRequest)
     case openPaneSimulator(OpenPaneSimulator)
     case closeSimulator(CloseSimulator)
@@ -1692,6 +1717,10 @@ public extension CommandType {
              .installCtrlXAppUpdate,
              .manageAgentWorkflows,
              .manageRoomNotes,
+             .manageArchivedAgents,
+             .killTmuxWindow,
+             .killTmuxSession,
+             .closeTerminalTab,
              .manageOrbieChat,
              .manageAgentChat,
              .browseFiles,
@@ -1816,6 +1845,7 @@ public struct CommandResponseMessage: Codable, Sendable {
     public let simulator: RemoteSimulatorResponse?
     public let simulatorControl: RemoteSimulatorControlResponse?
     public let roomNotes: RoomNotesReply?
+    public let archivedAgents: ArchivedAgentsReply?
     public let resourceTab: ResourceTabResponse?
     public let simulatorTab: RemoteSimulatorTab?
     public let dashboard: DashboardSnapshot?
@@ -1866,6 +1896,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         simulatorTab: RemoteSimulatorTab? = nil,
         resourceTab: ResourceTabResponse? = nil,
         roomNotes: RoomNotesReply? = nil,
+        archivedAgents: ArchivedAgentsReply? = nil,
         dashboard: DashboardSnapshot? = nil,
         ctrlXAppUpdate: CtrlXAppUpdateState? = nil,
         agentWorkflow: AgentWorkflowResponse? = nil,
@@ -1909,6 +1940,7 @@ public struct CommandResponseMessage: Codable, Sendable {
         self.simulatorControl = simulatorControl
         self.simulatorTab = simulatorTab
         self.roomNotes = roomNotes
+        self.archivedAgents = archivedAgents
         self.resourceTab = resourceTab
         self.dashboard = dashboard
         self.ctrlXAppUpdate = ctrlXAppUpdate

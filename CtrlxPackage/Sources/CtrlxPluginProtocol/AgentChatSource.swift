@@ -6,6 +6,24 @@ public protocol AgentChatHistoryProviding: AgentContextExporting {
     func chatSource(sessionID: String, invocation: AgentResumeInvocation?) async throws -> AgentChatSource
 }
 
+/// Lightweight native conversation preview and non-empty check used when archiving
+/// a tab whose plugin does not expose a full `AgentChatHistoryProviding` transcript.
+public struct AgentArchivePreview: Equatable, Sendable {
+    public let hasUserMessage: Bool
+    public let firstPrompt: String?
+    public let lastReply: String?
+
+    public init(hasUserMessage: Bool, firstPrompt: String?, lastReply: String?) {
+        self.hasUserMessage = hasUserMessage
+        self.firstPrompt = firstPrompt
+        self.lastReply = lastReply
+    }
+}
+
+public protocol AgentArchivePreviewProviding: PluginCore {
+    func archivePreview(sessionID: String, invocation: AgentResumeInvocation?) async throws -> AgentArchivePreview?
+}
+
 public struct AgentChatSource: Sendable {
     public let path: String
     public let root: String

@@ -1066,6 +1066,8 @@ extension CodexPluginCore: AgentChatHistoryProviding {
             located = try await history.locate(sessionID, roots, distribution.historyLayout)
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as AgentForkError {
+            throw AgentHandoffExportError(error.localizedDescription, reason: error.reason == .historyMissing ? .historyMissing : nil)
         } catch {
             throw AgentHandoffExportError(error.localizedDescription)
         }

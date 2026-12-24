@@ -194,6 +194,12 @@
         @ObservationIgnored let localOrbieDrafts = ChatDrafts(namespace: "orbie.local.chat.draft.")
         let agentModelPreferences: AgentModelPreferences
         let agentNotes = AgentNotesStore(loadsAsynchronously: true)
+        let archivedAgents = ArchivedAgentStore()
+        @ObservationIgnored let archivedAgentTracker = ArchivedAgentCaptureTracker()
+        @ObservationIgnored var archivedAgentCaptureKeys: Set<String> = []
+        @ObservationIgnored var needsAuthoritativeArchiveReconciliation = false
+        @ObservationIgnored var deferredNaturalExitPaneIDs: Set<UUID> = []
+        @ObservationIgnored lazy var archivedAgentLauncher: ArchivedAgentLaunchService = makeArchivedAgentLauncher()
         @ObservationIgnored private lazy var notesCLI = RoomNotesCLIService(store: agentNotes, rooms: { [weak self] in self?.resourceRooms.availableSessions ?? [] }, roomForPane: { [weak self] pane in self?.windowManager.paneStates[pane]?.workspaceIdentity?.sessionID })
         @ObservationIgnored private lazy var agentCLI = AgentCLIService(
             instances: { [weak self] in
@@ -380,6 +386,15 @@
                         if inheritsSource, let sourcePreferences {
                             agentModelPreferences.update(sourcePreferences.hidden, for: .init(hostID: "local", windowID: captured.identity.windowID))
                         }
+                        let sourcePane = windowManager.paneStates[source.paneID]
+                        let customTitle = sourcePane?.customDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let sourceTitle = (customTitle?.isEmpty == false ? customTitle : nil) ?? sourcePane?.windowName ?? source.sessionName
+                        archivedAgentTracker.recordForkLineage(
+                            paneID: captured.identity.paneID,
+                            runtimePaneID: paneID,
+                            sourceTitle: sourceTitle,
+                            sourceSessionID: source.sessionID
+                        )
                     }
                     await connectedViewerManager?.pushSessionStateToAll()
                     return paneID
@@ -754,9 +769,11 @@
             // HTTP `HookServerService` path is gone (spec §16).
             await initializeServices()
             await setupPluginRuntime()
+            setupArchivedAgents()
             await setupAPIServer()
             await setupWorkspaceRecovery()
             await setupConnectedViewerManager()
+            reconcilePendingArchivesAfterStartup()
             workspaceAgentDiscoveryComplete = true
             await handleOrbieStartupFolderTrust()
             // Start update triggers only now: setupConnectedViewerManager's
@@ -2772,6 +2789,14 @@
                 // from the store and the OTLP receiver (issue #597) — all before
                 // `endAgentSession` clears the pane's join key and telemetry.
                 await finalizeEndedSession(paneId: sessionID)
+                if let endingPane = windowManager.paneStates[sessionID] {
+                    observePaneForArchive(endingPane)
+                    if
+                        let paneUUID = endingPane.workspaceIdentity?.paneID,
+                        archivedAgentTracker.trackedSession(forPane: paneUUID)?.descriptor == nil {
+                        _ = await captureArchiveDescriptor(for: endingPane)
+                    }
+                }
                 guard await acceptsSessionEnd(context, peer: peer) else { return }
                 let shouldClosePane = tmuxService.shouldCloseAgentPane(after: context, eligible: closePaneEligible)
                 // Yolo is per-pane app state the core never sees — clear it here.
@@ -4614,6 +4639,12 @@
                         return try CommandResponseMessage(commandId: command.id, success: true, roomNotes: await self.handleRoomNotes(spec, senderID: viewerId))
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
+                if case let .manageArchivedAgents(spec) = command.command {
+                    guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
+                    do {
+                        return try CommandResponseMessage(commandId: command.id, success: true, archivedAgents: await self.handleArchivedAgents(spec, senderID: viewerId))
+                    } catch { return .failure(for: command.id, error: error.localizedDescription) }
+                }
                 if case let .resourceTab(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host unavailable.") }
                     do {
@@ -4962,6 +4993,9 @@
                     do {
                         try await tmux.renameSession(from: spec.sessionName, to: spec.newName, expectedWorkspacePane: command.expectedWorkspacePane)
                         let allPanes = await tmux.refreshPanes()
+                        if let renamedID = allPanes.first(where: { $0.sessionName == spec.newName })?.workspaceIdentity?.sessionID {
+                            self?.archivedAgents.updateRoomName(spec.newName, for: renamedID)
+                        }
                         self?.agentBrowser.updateBrowserRoutes(allPanes)
                         self?.hostFileTabs.updateRoutes(allPanes)
                         self?.agentSimulator.updateSimulatorRoutes(allPanes)
@@ -5431,7 +5465,9 @@
                     supportsRepositoryFileQuery: true,
                     supportsFileTabInitialDirectory: true,
                     supportsWorkflowStartAttachmentMerge: true,
-                    supportsWorkflowStartNotify: true
+                    supportsWorkflowStartNotify: true,
+                    supportsArchivedAgents: true,
+                    archivedAgentsRevision: await self?.archivedAgents.revision
                 )
             }
 
@@ -6311,7 +6347,12 @@
         ) async -> CommandResponseMessage {
             do {
                 // killWindow internally refreshes panes
-                try await tmuxService.killWindow(spec.windowId, expectedWorkspacePane: command.expectedWorkspacePane)
+                try await tmuxService.killWindow(
+                    spec.windowId,
+                    expectedWorkspacePane: command.expectedWorkspacePane,
+                    skipArchive: spec.skipArchive == true,
+                    archiveNote: spec.archiveNote
+                )
                 windowManager.updatePaneStates(from: tmuxService.panes)
                 await connectionManager?.pushSessionStateToAll()
                 return .success(for: command.id)
@@ -6331,7 +6372,12 @@
         ) async -> CommandResponseMessage {
             do {
                 // killSession internally refreshes panes
-                try await tmuxService.killSession(spec.sessionName, expectedWorkspacePane: command.expectedWorkspacePane)
+                try await tmuxService.killSession(
+                    spec.sessionName,
+                    expectedWorkspacePane: command.expectedWorkspacePane,
+                    skipArchive: spec.skipArchive == true,
+                    archiveNote: spec.archiveNote
+                )
                 windowManager.updatePaneStates(from: tmuxService.panes)
                 await connectionManager?.pushSessionStateToAll()
                 return .success(for: command.id)

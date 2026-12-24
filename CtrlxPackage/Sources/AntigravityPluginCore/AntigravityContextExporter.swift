@@ -160,8 +160,15 @@ public enum AntigravityContextExporter {
         guard transcript.path.hasPrefix(brainDir.path + "/"), transcript.path.hasPrefix(basePrefix) else {
             throw AgentHandoffExportError("Antigravity transcript path escapes its artifact directory.")
         }
-        guard FileManager.default.fileExists(atPath: transcript.path) else {
-            throw AgentHandoffExportError("The native Antigravity transcript file is unavailable for conversation \(sessionID).")
+        var transcriptStat = stat()
+        if stat(transcript.path, &transcriptStat) != 0 {
+            if errno == ENOENT {
+                throw AgentHandoffExportError("The native Antigravity transcript file is unavailable for conversation \(sessionID).", reason: .historyMissing)
+            }
+            throw AgentHandoffExportError("Could not inspect the native Antigravity transcript file for conversation \(sessionID).")
+        }
+        guard (transcriptStat.st_mode & S_IFMT) == S_IFREG else {
+            throw AgentHandoffExportError("Could not inspect the native Antigravity transcript file for conversation \(sessionID).")
         }
         return AntigravityVerifiedTranscript(
             transcriptPath: transcript.path,

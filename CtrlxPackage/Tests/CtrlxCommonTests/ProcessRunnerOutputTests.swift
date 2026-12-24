@@ -140,5 +140,32 @@ import Testing
                 }
             }
         }
+
+        @Test
+        func streamingOutputDeliversAllChunksInOrderWithoutBufferingStdoutAndBoundsStderr() async throws {
+            try await withDependencies {
+                $0[LoginShellPath.self] = LoginShellPath(resolve: { "/usr/bin:/bin" })
+                $0.continuousClock = ContinuousClock()
+            } operation: {
+                let script = "awk 'BEGIN { for (i=0; i<20000; i++) { print i; print i > \"/dev/stderr\" } }'"
+                let expected = Data((0..<20_000).map { "\($0)\n" }.joined().utf8)
+                let streamed = LockIsolated(Data())
+                let result = try await ProcessRunner.liveValue.runStreamingCancellable(
+                    "/bin/sh",
+                    ["-c", script],
+                    nil,
+                    10,
+                    1_024,
+                    { chunk in
+                        streamed.withValue { $0.append(chunk) }
+                    }
+                )
+                #expect(result.isSuccess)
+                #expect(result.stdout.isEmpty)
+                #expect(streamed.value == expected)
+                #expect(result.stderr == expected.suffix(1_024))
+                #expect(result.outputTruncated)
+            }
+        }
     }
 #endif

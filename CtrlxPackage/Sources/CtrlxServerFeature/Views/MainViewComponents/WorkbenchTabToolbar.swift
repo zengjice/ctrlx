@@ -15,6 +15,8 @@ struct WorkbenchTabToolbar: View {
     var revealSource: (() -> Void)?
     var notesBadge: RoomNotesBadge?
     var showNotes: ((Bool) -> Void)?
+    var archivedAgentsCount: Int?
+    var showArchivedAgents: (() -> Void)?
     let select: (TabDragPayload) -> Void
     let fit: () -> Void
     let close: () -> Void
@@ -35,6 +37,10 @@ struct WorkbenchTabToolbar: View {
                 .disabled(showNotes == nil)
                 .macShortcutHelp("New Note", action: .newAgentNote)
                 .accessibilityIdentifier("agent-notes-new")
+            ArchivedAgentsButton(count: archivedAgentsCount) { showArchivedAgents?() }
+                .disabled(showArchivedAgents == nil)
+                .help("Show this Room's archived Agent tabs")
+                .accessibilityIdentifier("archived-agents-open")
             Group {
                 if files.count > 1 {
                     Menu {

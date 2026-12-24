@@ -267,6 +267,7 @@ public actor TmuxCommandExecutor {
                  .controlSimulator,
                  .resourceTab,
                  .manageRoomNotes,
+                 .manageArchivedAgents,
                  .openPaneSimulator,
                  .closeSimulator,
                  .stopTerminalStream,

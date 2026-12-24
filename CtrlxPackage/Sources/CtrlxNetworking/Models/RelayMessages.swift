@@ -165,6 +165,8 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsFileTabInitialDirectory: Bool?
     public let supportsWorkflowStartAttachmentMerge: Bool?
     public let supportsWorkflowStartNotify: Bool?
+    public let supportsArchivedAgents: Bool?
+    public let archivedAgentsRevision: UUID?
 
     public var fileTabs: [HostFileTab]? {
         guard legacyFileTabs != nil || independentResources != nil else { return nil }
@@ -267,6 +269,8 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsFileTabInitialDirectory
         case supportsWorkflowStartAttachmentMerge
         case supportsWorkflowStartNotify
+        case supportsArchivedAgents
+        case archivedAgentsRevision
     }
 
     public init(
@@ -353,7 +357,9 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsRepositoryFileQuery: Bool? = nil,
         supportsFileTabInitialDirectory: Bool? = nil,
         supportsWorkflowStartAttachmentMerge: Bool? = nil,
-        supportsWorkflowStartNotify: Bool? = nil
+        supportsWorkflowStartNotify: Bool? = nil,
+        supportsArchivedAgents: Bool? = nil,
+        archivedAgentsRevision: UUID? = nil
     ) {
         self.independentResources = independentResources
         self.supportsResourceAuthorization = supportsResourceAuthorization
@@ -440,6 +446,8 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsFileTabInitialDirectory = supportsFileTabInitialDirectory
         self.supportsWorkflowStartAttachmentMerge = supportsWorkflowStartAttachmentMerge
         self.supportsWorkflowStartNotify = supportsWorkflowStartNotify
+        self.supportsArchivedAgents = supportsArchivedAgents
+        self.archivedAgentsRevision = archivedAgentsRevision
     }
 
     /// Returns a copy with the `pairId` replaced. Centralises the per-connection
@@ -531,7 +539,9 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsRepositoryFileQuery: supportsRepositoryFileQuery,
             supportsFileTabInitialDirectory: supportsFileTabInitialDirectory,
             supportsWorkflowStartAttachmentMerge: supportsWorkflowStartAttachmentMerge,
-            supportsWorkflowStartNotify: supportsWorkflowStartNotify
+            supportsWorkflowStartNotify: supportsWorkflowStartNotify,
+            supportsArchivedAgents: supportsArchivedAgents,
+            archivedAgentsRevision: archivedAgentsRevision
         )
     }
 }

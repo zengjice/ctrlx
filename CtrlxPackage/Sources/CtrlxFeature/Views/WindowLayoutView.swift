@@ -19,6 +19,7 @@
         let automaticallyFitOnEntry: Bool
         let restoresSelection: Bool
         let onMoveAgentTab: ((MoveAgentTab) -> Void)?
+        let onOpenRoom: ((RoomNavigation) -> Void)?
         @Binding private var initialPaneSelection: InitialPaneSelection
 
         @Environment(RoomStore.self) private var roomStore
@@ -37,7 +38,30 @@
             let newNote: Bool
         }
 
+        private struct ArchivedAgentsPresentation: Identifiable {
+            let id: UUID
+            let title: String
+        }
+
+        private struct PendingArchiveNoteWindow: Identifiable {
+            let id = UUID()
+            let window: TmuxWindow
+        }
+
+        private struct PendingArchiveCloseRecovery: Identifiable {
+            let id = UUID()
+            let message: String
+            let window: TmuxWindow
+            let inputBinding: ViewerWorkspaceInputBinding
+            let closesSession: Bool
+        }
+
         @State private var notesPresentation: NotesPresentation?
+        @State private var archivedAgentsPresentation: ArchivedAgentsPresentation?
+        @State private var pendingArchivedRoomNavigation: RoomNavigation?
+        @State private var pendingArchivedLaunchTarget: PendingArchivedLaunchTarget?
+        @State private var pendingArchiveNoteWindow: PendingArchiveNoteWindow?
+        @State private var pendingArchiveCloseRecovery: PendingArchiveCloseRecovery?
         @State private var artifactPreview: TerminalArtifactPreview?
         @State private var artifactPreviewIsPresented = false
         @State private var previewFilesLink: TerminalFileLinkRequest?
@@ -200,7 +224,8 @@
             automaticallyFitOnEntry: Bool = true,
             restoresSelection: Bool = false,
             initialPaneSelection: Binding<InitialPaneSelection> = .constant(.init(paneID: nil)),
-            onMoveAgentTab: ((MoveAgentTab) -> Void)? = nil
+            onMoveAgentTab: ((MoveAgentTab) -> Void)? = nil,
+            onOpenRoom: ((RoomNavigation) -> Void)? = nil
         ) {
             self.sessionName = sessionName
             self.hostId = hostId
@@ -214,6 +239,7 @@
             self.automaticallyFitOnEntry = automaticallyFitOnEntry
             self.restoresSelection = restoresSelection
             self.onMoveAgentTab = onMoveAgentTab
+            self.onOpenRoom = onOpenRoom
             self._initialPaneSelection = initialPaneSelection
             self._isKeyboardActive = State(initialValue: settings.showTerminalKeyboardOnEntry)
         }
@@ -429,7 +455,7 @@
 
         private var terminalInputSuspension: TerminalInputSuspension {
             .init(
-                external: !terminalIsVisible || artifactPreview != nil || notesPresentation != nil,
+                external: !terminalIsVisible || artifactPreview != nil || notesPresentation != nil || archivedAgentsPresentation != nil || pendingArchiveNoteWindow != nil,
                 quickActionEditor: quickActionPresentation.suspendsTerminalInput
             )
         }
@@ -450,7 +476,7 @@
         private var canAcknowledgeCompletion: Bool {
             isViewVisible && visibleTerminalWindow != nil && scenePhase == .active
                 && !showsTabPanel && copySnapshotPaneID == nil && !creationSheetIsPresented && roomInfoSource == nil
-                && notesPresentation == nil && !artifactPreviewIsPresented && pendingFileLink == nil && renamingWindow == nil
+                && notesPresentation == nil && archivedAgentsPresentation == nil && pendingArchiveNoteWindow == nil && pendingArchiveCloseRecovery == nil && !artifactPreviewIsPresented && pendingFileLink == nil && renamingWindow == nil
                 && closeConfirmation == nil && logoutConfirmation == nil && commandError == nil && hookTrustMessage == nil
                 && terminalLinkOrAlertPaneIDs.isEmpty && !attachmentPresentationIsActive && pendingBrowserLink == nil
         }
@@ -622,7 +648,7 @@
             }
             .modifier(TerminalVoiceInputOverlay(
                 session: voiceSession, context: activePhraseContext,
-                isSuspended: !terminalIsVisible || chatPaneIDs.contains(activePaneId ?? "") || artifactPreview != nil || notesPresentation != nil || quickActionPresentation.isPresented,
+                isSuspended: !terminalIsVisible || chatPaneIDs.contains(activePaneId ?? "") || artifactPreview != nil || notesPresentation != nil || archivedAgentsPresentation != nil || pendingArchiveNoteWindow != nil || quickActionPresentation.isPresented,
                 insert: insertVoiceTranscript
             ))
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -934,6 +960,40 @@
                     .presentationContentInteraction(.scrolls)
                     .preferredColorScheme(settings.appearanceMode.colorScheme)
                 }
+                .sheet(item: $archivedAgentsPresentation, onDismiss: {
+                    if let target = pendingArchivedRoomNavigation {
+                        pendingArchivedRoomNavigation = nil
+                        onOpenRoom?(target)
+                    }
+                }) { presentation in
+                    ArchivedAgentsView(
+                        access: relayClient.archivedAgentsAccess(roomID: presentation.id),
+                        title: presentation.title,
+                        onLaunched: { result in
+                            handleArchivedAgentLaunched(result)
+                        },
+                        close: { archivedAgentsPresentation = nil }
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationContentInteraction(.scrolls)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
+                .sheet(item: $pendingArchiveNoteWindow) { request in
+                    ArchiveWithNoteSheet(
+                        title: request.window.windowName,
+                        onConfirm: { note in
+                            pendingArchiveNoteWindow = nil
+                            requestCloseWindow(request.window, skipArchive: false, archiveNote: note)
+                        },
+                        onCancel: {
+                            pendingArchiveNoteWindow = nil
+                        }
+                    )
+                    .presentationDetents([.medium])
+                    .presentationDragIndicator(.visible)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                }
                 .sheet(item: $artifactPreview, onDismiss: artifactPreviewDidDismiss) { preview in
                     TerminalArtifactPreviewSheet(preview: preview) { request in
                         previewFilesLink = request
@@ -998,10 +1058,44 @@
                         title: Text(confirmation.title),
                         message: Text(confirmation.message),
                         primaryButton: .destructive(Text(confirmation.actionTitle)) {
-                            performCloseWindow(confirmation.target, inputBinding: confirmation.inputBinding, closesSession: confirmation.closesSession)
+                            performCloseWindow(
+                                confirmation.target,
+                                inputBinding: confirmation.inputBinding,
+                                closesSession: confirmation.closesSession,
+                                skipArchive: confirmation.skipArchive,
+                                archiveNote: confirmation.archiveNote
+                            )
                         },
                         secondaryButton: .cancel()
                     )
+                }
+                .alert(
+                    "Could Not Archive Agent Tab",
+                    isPresented: Binding(
+                        get: { pendingArchiveCloseRecovery != nil },
+                        set: {
+                            if !$0 {
+                                pendingArchiveCloseRecovery = nil
+                            }
+                        }
+                    ),
+                    presenting: pendingArchiveCloseRecovery
+                ) { failure in
+                    Button("Close without Archiving", role: .destructive) {
+                        pendingArchiveCloseRecovery = nil
+                        performCloseWindow(
+                            failure.window,
+                            inputBinding: failure.inputBinding,
+                            closesSession: failure.closesSession,
+                            skipArchive: true,
+                            archiveNote: nil
+                        )
+                    }
+                    Button("Keep Open", role: .cancel) {
+                        pendingArchiveCloseRecovery = nil
+                    }
+                } message: { failure in
+                    Text("\(failure.message)\n\nThe tab was kept open so no conversation is lost. You can close it without archiving.")
                 }
                 .agentLogoutConfirmation($logoutConfirmation)
                 .alert("Error", isPresented: .init(
@@ -1274,6 +1368,21 @@
                 }
                 .onChange(of: fileWorkspace.isResourceOnlyRoom) {
                     reconcileWindowSelection(candidates: windowSelectionCandidates)
+                }
+                .task(id: pendingArchivedLaunchTarget?.id) {
+                    guard let target = pendingArchivedLaunchTarget else { return }
+                    if applyPendingArchivedLaunchFocus(target) {
+                        return
+                    }
+                    await relayClient.requestSessionState()
+                    if applyPendingArchivedLaunchFocus(target) {
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(5))
+                    guard !Task.isCancelled else { return }
+                    if pendingArchivedLaunchTarget?.id == target.id {
+                        pendingArchivedLaunchTarget = nil
+                    }
                 }
                 .onChange(of: linkedTabs.topLevel(stored: fileWorkspace.topLevelTabOrder)) {
                     reconcileWindowSelection(candidates: windowSelectionCandidates)
@@ -1626,6 +1735,11 @@
             return relayClient.cachedRoomNotesBadge(roomID: roomID)
         }
 
+        private var archivedAgentsCount: Int? {
+            guard let roomID = sharedTabSessionID, relayClient.hostSupportsArchivedAgents else { return nil }
+            return relayClient.archivedAgentsCache.peekCount(roomID: roomID, revision: relayClient.archivedAgentsRevision)
+        }
+
         private func roomNoteTerminalSender(for roomID: UUID) -> RoomNoteTerminalSender {
             RoomNoteTerminalSender(
                 canSendImages: { relayClient.hostSupportsRoomNoteImages },
@@ -1670,6 +1784,7 @@
 
         private func legacyWindowShortcutButtons(_ window: TmuxWindow?, scope: WindowShortcutScope) -> some View {
             let notesEnabled = sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsRoomNotes
+            let archivedEnabled = sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsArchivedAgents
             return HStack(spacing: 8) {
                 Group {
                     if case .linkedTab = scope, let selectedLinkedTab, let source = resourceReturnTarget(selectedLinkedTab) {
@@ -1684,6 +1799,9 @@
                     NewRoomNoteButton { showRoomNotes(newNote: true) }
                         .disabled(!notesEnabled)
                         .accessibilityIdentifier("agent-notes-new")
+                    ArchivedAgentsButton(count: archivedAgentsCount) { showArchivedAgents() }
+                        .disabled(!archivedEnabled)
+                        .accessibilityIdentifier("archived-agents-open")
                     if window != nil || relayClient.hostSupportsIndependentResources {
                         windowActions(window, scope: scope)
                     }
@@ -1735,6 +1853,7 @@
                 isCreatingWindow: isCreatingWindow,
                 forkUnavailableReason: agentForkUnavailableReason(),
                 hostSupportsAgentHandoff: roomStore.hostsSupportingAgentHandoff.contains(hostId),
+                hostSupportsArchivedAgents: relayClient.hostSupportsArchivedAgents,
                 onNewNote: (sharedTabSessionID != nil && relayClient.isHostConnected && relayClient.hostSupportsRoomNotes) ? { showRoomNotes(newNote: true) } : nil,
                 includesWindowManagement: includesWindowManagement,
                 includesFork: scope.includesFork,
@@ -1754,6 +1873,61 @@
         private func showRoomNotes(newNote: Bool) {
             guard let id = sharedTabSessionID, relayClient.isHostConnected, relayClient.hostSupportsRoomNotes else { return }
             notesPresentation = .init(id: id, title: sessionName, newNote: newNote)
+        }
+
+        private func showArchivedAgents() {
+            guard let id = sharedTabSessionID, relayClient.isHostConnected, relayClient.hostSupportsArchivedAgents else { return }
+            archivedAgentsPresentation = .init(id: id, title: sessionName)
+        }
+
+        private func handleArchivedAgentLaunched(_ result: ArchivedAgentLaunchResult) {
+            let isDifferentRoom = result.roomName != sessionName
+                || (sharedTabSessionID != nil && result.roomID != sharedTabSessionID)
+            if isDifferentRoom {
+                if onOpenRoom != nil {
+                    let catalog = fileWorkspaces.catalogs[hostId] ?? relayClient.workspaceInputState.catalog
+                    let reference: ViewerWorkspaceReference? = catalog.flatMap { catalog in
+                        let candidate = ViewerWorkspaceReference(pairID: hostId, hostID: catalog.scope.hostID, sessionID: result.roomID)
+                        return catalog.sessionName(for: candidate) != nil ? candidate : nil
+                    }
+                    pendingArchivedRoomNavigation = RoomNavigation(
+                        sessionName: result.roomName,
+                        hostId: hostId,
+                        reference: reference,
+                        paneSelection: .init(paneID: result.paneID)
+                    )
+                } else {
+                    commandError = "This Agent conversation is already open in room \"\(result.roomName)\"."
+                }
+                return
+            }
+            let target = PendingArchivedLaunchTarget(
+                hostID: hostId,
+                roomID: result.roomID,
+                roomName: result.roomName,
+                windowID: result.windowID,
+                paneID: result.paneID,
+                hostConnectionEpoch: relayClient.hostConnectionEpoch
+            )
+            if let window = sessionWindows.first(where: { target.matches(window: $0, hostID: hostId) }) {
+                pendingArchivedLaunchTarget = nil
+                selectTerminalWindow(window, preferredPaneID: result.paneID)
+                return
+            }
+            pendingArchivedLaunchTarget = target
+        }
+
+        private func applyPendingArchivedLaunchFocus(_ target: PendingArchivedLaunchTarget) -> Bool {
+            guard
+                pendingArchivedLaunchTarget?.id == target.id,
+                relayClient.isHostConnected,
+                relayClient.hostConnectionEpoch == target.hostConnectionEpoch,
+                let window = sessionWindows.first(where: { target.matches(window: $0, hostID: hostId) }) else {
+                return false
+            }
+            pendingArchivedLaunchTarget = nil
+            selectTerminalWindow(window, preferredPaneID: target.paneID)
+            return true
         }
 
         private func openWindowTabs() {
@@ -1929,6 +2103,10 @@
                     let activeTargetPane = target.panes.first(where: \.isActive) ?? target.panes.first
                     renamingAgentTarget = activeTargetPane?.agentControlTarget
                     renamingWindow = target
+                case .archiveWithNote:
+                    pendingArchiveNoteWindow = PendingArchiveNoteWindow(window: closeSource ?? target)
+                case .closeWithoutArchiving:
+                    requestCloseWindow(closeSource ?? target, skipArchive: true)
                 case .close:
                     requestCloseWindow(closeSource ?? target)
                 }
@@ -2283,6 +2461,13 @@
             if !didPrepareEntrySelection {
                 didPrepareEntrySelection = true
                 fileWorkspaces.prepareForEntry(fileWorkspace, restoresSelection: restoresSelection)
+            }
+            if let target = pendingArchivedLaunchTarget {
+                if !relayClient.isHostConnected || relayClient.hostConnectionEpoch != target.hostConnectionEpoch {
+                    pendingArchivedLaunchTarget = nil
+                } else if applyPendingArchivedLaunchFocus(target) {
+                    return
+                }
             }
             if initialPaneSelection.isPending {
                 if case let .select(windowID, paneID) = initialPaneSelection.resolve(candidates: candidates) {
@@ -2700,6 +2885,7 @@
 
         private func cancelCreationFollowUp() {
             windowCreation.cancel()
+            pendingArchivedLaunchTarget = nil
             initialSessionFit?.cancel(hostID: hostId, sessionName: sessionName)
         }
 
@@ -3012,7 +3198,12 @@
 
         // MARK: - Close Window
 
-        private func requestCloseWindow(_ window: TmuxWindow, requiresConfirmation: Bool = false) {
+        private func requestCloseWindow(
+            _ window: TmuxWindow,
+            requiresConfirmation: Bool = false,
+            skipArchive: Bool = false,
+            archiveNote: String? = nil
+        ) {
             let binding = relayClient.workspaceInputState.windowBinding(target: window.stableId)
             Task {
                 guard validateCloseTarget(window) else { return }
@@ -3023,13 +3214,20 @@
                     let processes = response.runningProcesses ?? []
                     let closesSession = closesEntireRoom(window)
                     if processes.isEmpty, !closesSession, !requiresConfirmation {
-                        performCloseWindow(window, inputBinding: binding)
+                        performCloseWindow(
+                            window,
+                            inputBinding: binding,
+                            skipArchive: skipArchive,
+                            archiveNote: archiveNote
+                        )
                     } else {
                         closeConfirmation = TerminalCloseConfirmation(
                             target: window,
                             runningProcesses: processes,
                             inputBinding: binding,
-                            closesSession: closesSession
+                            closesSession: closesSession,
+                            skipArchive: skipArchive,
+                            archiveNote: archiveNote
                         )
                     }
                 } else if case let .failure(error) = result {
@@ -3038,21 +3236,52 @@
             }
         }
 
-        private func performCloseWindow(_ window: TmuxWindow, inputBinding: ViewerWorkspaceInputBinding, closesSession: Bool = false) {
+        private func performCloseWindow(
+            _ window: TmuxWindow,
+            inputBinding: ViewerWorkspaceInputBinding,
+            closesSession: Bool = false,
+            skipArchive: Bool = false,
+            archiveNote: String? = nil
+        ) {
             let previousCandidates = windowSelectionCandidates
             Task {
                 guard validateCloseTarget(window) else { return }
                 guard closesSession == closesEntireRoom(window) else {
-                    requestCloseWindow(window, requiresConfirmation: true)
+                    requestCloseWindow(
+                        window,
+                        requiresConfirmation: true,
+                        skipArchive: skipArchive,
+                        archiveNote: archiveNote
+                    )
                     return
                 }
-                let spec = CloseTerminalTab(sessionName: window.sessionName, windowID: window.stableId, scope: closesSession ? .session : .window)
+                let supportsArchive = relayClient.hostSupportsArchivedAgents
+                let spec = CloseTerminalTab(
+                    sessionName: window.sessionName,
+                    windowID: window.stableId,
+                    scope: closesSession ? .session : .window,
+                    skipArchive: (supportsArchive && skipArchive) ? true : nil,
+                    archiveNote: supportsArchive ? archiveNote : nil
+                )
                 let result = await relayClient.sendCommand(spec, paneId: "", inputBinding: inputBinding)
                 if case let .failure(error) = result {
-                    if visibleTerminalWindow?.matchesActionSource(window) == true, closesSession != closesEntireRoom(window) {
-                        requestCloseWindow(window, requiresConfirmation: true)
+                    let message = error.localizedDescription
+                    if !skipArchive, ArchivedAgentsWire.isSkippableArchiveCloseError(message: message) {
+                        pendingArchiveCloseRecovery = PendingArchiveCloseRecovery(
+                            message: message,
+                            window: window,
+                            inputBinding: inputBinding,
+                            closesSession: closesSession
+                        )
+                    } else if visibleTerminalWindow?.matchesActionSource(window) == true, closesSession != closesEntireRoom(window) {
+                        requestCloseWindow(
+                            window,
+                            requiresConfirmation: true,
+                            skipArchive: skipArchive,
+                            archiveNote: archiveNote
+                        )
                     } else {
-                        commandError = error.localizedDescription
+                        commandError = message
                     }
                     return
                 }

@@ -1,4 +1,5 @@
 import CtrlxCommon
+import CtrlxNetworking
 import SwiftUI
 
 struct RoomSwitcherItem: Identifiable, Equatable {
@@ -28,17 +29,64 @@ struct RoomSwitcherItem: Identifiable, Equatable {
     }
 }
 
+struct RoomSwitcherArchivedResult: Identifiable, Equatable, Sendable {
+    let hostID: String?
+    let hostName: String
+    let summary: ArchivedAgentTabSummary
+    let isHiddenRoom: Bool
+
+    var id: String {
+        "\(hostID ?? "local"):\(summary.id.uuidString)"
+    }
+
+    var accessibilityID: String {
+        "session-switcher-archived-\(hostID ?? "local")-\(summary.id.uuidString)"
+    }
+
+    var snippet: String? {
+        summary.note ?? summary.firstPromptPreview ?? summary.lastReplyPreview
+    }
+}
+
 struct RoomSwitcherView: View {
+    private enum SelectionTarget: Hashable {
+        case room(SidebarRoomSelection)
+        case archived(String)
+    }
+
     let items: [RoomSwitcherItem]
     let current: SidebarRoomSelection?
     let onSelect: (SidebarRoomSelection) -> Void
+    var searchArchived: (@MainActor (_ query: String) async -> [RoomSwitcherArchivedResult])?
+    var onSelectArchived: ((RoomSwitcherArchivedResult) -> Void)?
+    var archivedSearchDebounce: Duration = .milliseconds(150)
+
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
-    @State private var selection: SidebarRoomSelection?
+    @State private var selection: SelectionTarget?
+    @State private var archivedResults: [RoomSwitcherArchivedResult] = []
+    @State private var archivedResultsQuery = ""
+    @State private var isSearchingArchived = false
+    @State private var searchGeneration = 0
     @FocusState private var searchFocused: Bool
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private var matches: [RoomSwitcherItem] {
         RoomSwitcherItem.matching(items, query: query)
+    }
+
+    private var visibleArchivedResults: [RoomSwitcherArchivedResult] {
+        guard !trimmedQuery.isEmpty, archivedResultsQuery == trimmedQuery else { return [] }
+        return archivedResults
+    }
+
+    private var selectableTargets: [SelectionTarget] {
+        let rooms = matches.filter(\.isAvailable).map { SelectionTarget.room($0.id) }
+        let archived = visibleArchivedResults.map { SelectionTarget.archived($0.id) }
+        return rooms + archived
     }
 
     var body: some View {
@@ -48,7 +96,7 @@ struct RoomSwitcherView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            TextField("Search rooms or hosts…", text: $query)
+            TextField(searchArchived == nil ? "Search rooms or hosts…" : "Search rooms, hosts, or archived agents…", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .focused($searchFocused)
                 .accessibilityIdentifier("session-switcher-search")
@@ -63,57 +111,45 @@ struct RoomSwitcherView: View {
                 }
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(matches) { item in
-                            Button { open(item) } label: {
-                                HStack(spacing: 8) {
-                                    Group {
-                                        if let status = item.status {
-                                            RoomStatusIndicator(status: status)
-                                        } else {
-                                            Symbols.terminal.image
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .frame(width: 16, height: 16)
+                            roomRow(item)
+                        }
 
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 4) {
-                                            Text(item.title).lineLimit(1)
-                                            if item.isPinned {
-                                                Symbols.pinFill.image
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.orange)
-                                            }
-                                        }
-                                        Text(switcherSubtitle(for: item))
-                                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                    Spacer()
-                                    if item.id == current {
-                                        Symbols.checkmark.image
-                                    }
+                        if !trimmedQuery.isEmpty, searchArchived != nil, isSearchingArchived || !visibleArchivedResults.isEmpty {
+                            HStack(spacing: 6) {
+                                Symbols.archivebox.image
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text("Archived Agents")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                if isSearchingArchived {
+                                    ProgressView()
+                                        .controlSize(.mini)
                                 }
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(selection == item.id ? Color.accentColor.opacity(0.15) : .clear, in: .rect(cornerRadius: 6))
-                                .contentShape(Rectangle())
+                                Spacer()
                             }
-                            .buttonStyle(.plain)
-                            .disabled(!item.isAvailable)
-                            .id(item.id)
-                            .accessibilityIdentifier(item.accessibilityID)
+                            .padding(.horizontal, 8)
+                            .padding(.top, matches.isEmpty ? 2 : 10)
+                            .padding(.bottom, 4)
+                            .accessibilityIdentifier("session-switcher-archived-section")
+
+                            ForEach(visibleArchivedResults) { result in
+                                archivedRow(result)
+                            }
                         }
                     }
                 }
                 .overlay {
-                    if matches.isEmpty {
-                        Text("No matching rooms").foregroundStyle(.secondary)
+                    if matches.isEmpty, visibleArchivedResults.isEmpty, !isSearchingArchived {
+                        Text(trimmedQuery.isEmpty ? "No matching rooms" : "No matching rooms or archived agents")
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .onChange(of: selection) { _, id in
-                    if let id {
-                        proxy.scrollTo(id)
+                .onChange(of: selection) { _, target in
+                    if let target {
+                        proxy.scrollTo(target)
                     }
                 }
             }
@@ -121,45 +157,189 @@ struct RoomSwitcherView: View {
                 Text("↑ ↓ to choose · Esc to cancel")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Switch", action: openSelection)
+                Button(selectedArchivedResult != nil ? "Preview" : "Switch", action: openSelection)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!matches.contains { $0.id == selection && $0.isAvailable })
+                    .disabled(selection == nil || !selectableTargets.contains(selection!))
             }
         }
         .padding(16)
-        .frame(width: 440, height: 360)
+        .frame(width: 460, height: 380)
         .task {
-            selection = items.first { $0.id == current && $0.isAvailable }?.id
-                ?? matches.first(where: \.isAvailable)?.id
+            if let currentRoom = items.first(where: { $0.id == current && $0.isAvailable }) {
+                selection = .room(currentRoom.id)
+            } else if let first = matches.first(where: \.isAvailable) {
+                selection = .room(first.id)
+            }
             searchFocused = true
         }
-        .onChange(of: matches) {
-            if !matches.contains(where: { $0.id == selection && $0.isAvailable }) {
-                selection = matches.first(where: \.isAvailable)?.id
+        .task(id: trimmedQuery) {
+            await performArchivedSearch(for: trimmedQuery)
+        }
+        .onChange(of: selectableTargets) { _, targets in
+            if let selection, targets.contains(selection) {
+                return
             }
+            selection = targets.first
         }
     }
 
+    private var selectedArchivedResult: RoomSwitcherArchivedResult? {
+        guard case let .archived(id) = selection else { return nil }
+        return visibleArchivedResults.first { $0.id == id }
+    }
+
+    private func roomRow(_ item: RoomSwitcherItem) -> some View {
+        let target = SelectionTarget.room(item.id)
+        return Button { openRoom(item) } label: {
+            HStack(spacing: 8) {
+                Group {
+                    if let status = item.status {
+                        RoomStatusIndicator(status: status)
+                    } else {
+                        Symbols.terminal.image
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 16, height: 16)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text(item.title).lineLimit(1)
+                        if item.isPinned {
+                            Symbols.pinFill.image
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Text(switcherSubtitle(for: item))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                if item.id == current {
+                    Symbols.checkmark.image
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selection == target ? Color.accentColor.opacity(0.15) : .clear, in: .rect(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!item.isAvailable)
+        .id(target)
+        .accessibilityIdentifier(item.accessibilityID)
+    }
+
+    private func archivedRow(_ result: RoomSwitcherArchivedResult) -> some View {
+        let target = SelectionTarget.archived(result.id)
+        return Button { openArchived(result) } label: {
+            HStack(spacing: 8) {
+                Symbols.archivebox.image
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text(result.summary.title).lineLimit(1)
+                        if result.summary.isPinned {
+                            Symbols.pinFill.image
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                        if result.isHiddenRoom {
+                            Text("Hidden room")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(archivedSubtitle(for: result))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if let snippet = result.snippet, !snippet.isEmpty {
+                        Text(snippet)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selection == target ? Color.accentColor.opacity(0.15) : .clear, in: .rect(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(target)
+        .accessibilityIdentifier(result.accessibilityID)
+    }
+
+    private func performArchivedSearch(for currentQuery: String) async {
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        guard !currentQuery.isEmpty, let searchArchived else {
+            archivedResults = []
+            archivedResultsQuery = ""
+            isSearchingArchived = false
+            return
+        }
+        if archivedResultsQuery != currentQuery {
+            archivedResults = []
+            archivedResultsQuery = ""
+        }
+        isSearchingArchived = true
+        do {
+            try await Task.sleep(for: archivedSearchDebounce)
+        } catch {
+            if generation == searchGeneration {
+                isSearchingArchived = false
+            }
+            return
+        }
+        guard !Task.isCancelled, generation == searchGeneration else { return }
+        let results = await searchArchived(currentQuery)
+        guard !Task.isCancelled, generation == searchGeneration else { return }
+        archivedResultsQuery = currentQuery
+        archivedResults = results
+        isSearchingArchived = false
+    }
+
     private func moveSelection(_ direction: Int) {
-        let available = matches.filter(\.isAvailable)
+        let available = selectableTargets
         guard !available.isEmpty else {
             selection = nil
             return
         }
-        let index = selection.flatMap { id in available.firstIndex { $0.id == id } }
+        let index = selection.flatMap { available.firstIndex(of: $0) }
             ?? (direction > 0 ? -1 : available.count)
-        selection = available[(index + direction + available.count) % available.count].id
+        selection = available[(index + direction + available.count) % available.count]
     }
 
     private func openSelection() {
-        guard let item = matches.first(where: { $0.id == selection }) else { return }
-        open(item)
+        guard let selection else { return }
+        switch selection {
+        case let .room(roomID):
+            guard let item = matches.first(where: { $0.id == roomID }) else { return }
+            openRoom(item)
+        case let .archived(archivedID):
+            guard let result = visibleArchivedResults.first(where: { $0.id == archivedID }) else { return }
+            openArchived(result)
+        }
     }
 
-    private func open(_ item: RoomSwitcherItem) {
+    private func openRoom(_ item: RoomSwitcherItem) {
         guard item.isAvailable else { return }
         dismiss()
         onSelect(item.id)
+    }
+
+    private func openArchived(_ result: RoomSwitcherArchivedResult) {
+        dismiss()
+        onSelectArchived?(result)
     }
 
     private func switcherSubtitle(for item: RoomSwitcherItem) -> String {
@@ -169,6 +349,14 @@ struct RoomSwitcherView: View {
         }
         if !item.isAvailable {
             parts.append("Offline")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func archivedSubtitle(for result: RoomSwitcherArchivedResult) -> String {
+        var parts = [result.hostName, result.summary.roomName, ArchivedAgentsView.displayName(for: result.summary.pluginID)]
+        if let branch = result.summary.gitBranch, !branch.isEmpty {
+            parts.append(branch)
         }
         return parts.joined(separator: " · ")
     }

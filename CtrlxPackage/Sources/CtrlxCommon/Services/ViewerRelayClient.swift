@@ -116,6 +116,10 @@ final public class ViewerRelayClient {
         roomNotesRevision != nil
     }
 
+    public private(set) var hostSupportsArchivedAgents = false
+    public private(set) var archivedAgentsRevision: UUID?
+    public let archivedAgentsCache = ArchivedAgentsMemoryCache()
+
     public private(set) var hostSupportsIndependentResources = false
     public private(set) var hostSupportsResourceAuthorization = false
     public private(set) var fileTabs: [HostFileTab] = []
@@ -470,6 +474,9 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteSync = false
             hostSupportsRoomNoteCatalog = false
             roomNotesCache.reset()
+            hostSupportsArchivedAgents = false
+            archivedAgentsRevision = nil
+            archivedAgentsCache.reset()
             hostSupportsIndependentResources = false
             hostSupportsResourceAuthorization = false
         }
@@ -747,6 +754,16 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to pin this room."))
         case .manageRoomNotes where !hostSupportsRoomNotes:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host to use shared Room notes."))
+        case .manageArchivedAgents where !hostSupportsArchivedAgents:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use Archived Agent Tabs."))
+        case let .killTmuxWindow(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing tabs."))
+        case let .killTmuxSession(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing rooms."))
+        case let .resourceTab(spec) where spec.skipArchive == true && !hostSupportsArchivedAgents:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing rooms."))
+        case let .closeTerminalTab(spec) where (spec.skipArchive == true || spec.archiveNote != nil) && !hostSupportsArchivedAgents:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use archive options when closing tabs."))
         case let .manageRoomNotes(request):
             switch request.operation {
             case .catalog,
@@ -1126,6 +1143,8 @@ final public class ViewerRelayClient {
     public func send(_ command: CommandType, paneId: String, inputBinding: ViewerWorkspaceInputBinding? = nil) async -> Bool {
         switch command {
         case let .manageRoomNotes(spec):
+            return (try? await sendCommand(spec, paneId: "").get())?.success == true
+        case let .manageArchivedAgents(spec):
             return (try? await sendCommand(spec, paneId: "").get())?.success == true
         case let .resourceTab(spec):
             guard hostSupportsIndependentResources else { return false }
@@ -1713,6 +1732,8 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteDates = sessionState.supportsRoomNoteDates == true
             hostSupportsRoomNoteSync = sessionState.supportsRoomNoteSync == true
             hostSupportsRoomNoteCatalog = sessionState.supportsRoomNoteCatalog == true
+            hostSupportsArchivedAgents = sessionState.supportsArchivedAgents == true
+            archivedAgentsRevision = sessionState.archivedAgentsRevision
             hostSupportsIndependentResources = sessionState.independentResources != nil
             hostSupportsResourceAuthorization = sessionState.supportsResourceAuthorization == true
             hostSupportsRepositoryFileLinks = sessionState.supportsRepositoryFileLinks == true
@@ -2459,6 +2480,9 @@ final public class ViewerRelayClient {
             hostSupportsRoomNoteSync = false
             hostSupportsRoomNoteCatalog = false
             roomNotesCache.reset()
+            hostSupportsArchivedAgents = false
+            archivedAgentsRevision = nil
+            archivedAgentsCache.reset()
             sharedReads.reset()
             readCache.reset()
             let retiredTransport = peerTransport

@@ -49,6 +49,8 @@ final class ViewerFileRequestQueue {
             } else {
                 false
             }
+        case let .manageArchivedAgents(request):
+            !request.operation.isMutation
         case let .browseFiles(request):
             if case .download = request.operation {
                 true

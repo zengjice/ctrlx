@@ -74,6 +74,10 @@ public extension WebSocketMessage {
                 .file
             } else if case .thumbnail = response.roomNotes {
                 .background
+            } else if case .page = response.archivedAgents {
+                .background
+            } else if case .searchResults = response.archivedAgents {
+                .background
             } else if response.dashboard != nil || response.orbieChat != nil || response.agentChat != nil || response.agentWorkflow != nil {
                 .background
             } else {
@@ -95,6 +99,7 @@ public extension WebSocketMessage {
             case let .manageOrbieChat(request): request.operation.isMutation ? .interactive : .background
             case let .manageAgentChat(request): request.operation.isMutation ? .interactive : .background
             case let .manageAgentWorkflows(request): request.operation.isMutation ? .interactive : .background
+            case let .manageArchivedAgents(request): request.operation.isMutation ? .interactive : .background
             default: .interactive
             }
         default: .interactive
@@ -153,6 +158,18 @@ public extension WebSocketMessage {
                 request.operation.isMutation
                     ? "notes:" + request.roomID.uuidString
                     : "read:" + command.id.uuidString
+            case let .manageArchivedAgents(request):
+                switch request.operation {
+                case .list,
+                     .search:
+                    "read:" + command.id.uuidString
+                case let .setPinned(roomID, _, _),
+                     let .setNote(roomID, _, _),
+                     let .delete(roomID, _),
+                     let .resume(roomID, _, _),
+                     let .fork(roomID, _, _):
+                    "archived-agents:" + roomID.uuidString
+                }
             case let .browseBrowser(request):
                 request.operation == .frame || request.operation == .extensions(.frame)
                     ? "preview:" + command.id.uuidString : "browser:" + (request.tabID?.uuidString ?? request.sessionName)

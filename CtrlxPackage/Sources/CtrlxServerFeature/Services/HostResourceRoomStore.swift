@@ -187,6 +187,11 @@ final class HostResourceRoomStore {
         reservations.removeValue(forKey: id)
     }
 
+    /// Clears a Room UUID's closed tombstone when restoring a previously closed Room from archive.
+    func reopen(_ id: UUID) {
+        closedIDs.remove(id)
+    }
+
     private func prune() {
         sessions.removeAll { !terminalIDs.contains($0.id) && !resourceIDs.contains($0.id) && reservations[$0.id] == nil }
     }

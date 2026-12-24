@@ -24,6 +24,12 @@ final public class MirrorWindowManager {
     }
 
     @ObservationIgnored private var paneStateChangeListeners: [UUID: @MainActor ([String: PaneState]) -> Void] = [:]
+    /// Fired immediately BEFORE `clearAgentSessionState` drops `agentSession` / `claudeSessionID` / `recap`.
+    @ObservationIgnored var onAgentSessionWillClear: ((PaneState) -> Void)?
+    /// Fired immediately BEFORE `updatePaneStates` prunes panes that disappeared from tmux.
+    @ObservationIgnored var onPanesWillPrune: (([PaneState]) -> Void)?
+    /// Fired after `applyState` stamps a verified plugin session onto a pane.
+    @ObservationIgnored var onAgentSessionObserved: ((PaneState) -> Void)?
 
     func addPaneStateChangeListener(_ listener: @escaping @MainActor ([String: PaneState]) -> Void) -> UUID {
         let id = UUID()
@@ -548,6 +554,12 @@ final public class MirrorWindowManager {
         let closedWindowIDs = Set(stalePaneIds.compactMap { updatedStates[$0]?.workspaceIdentity?.windowID })
         var closedTargets: [ClosedPanePruneTarget] = []
         closedTargets.reserveCapacity(stalePaneIds.count)
+        if !stalePaneIds.isEmpty {
+            let pruningStates = stalePaneIds.compactMap { updatedStates[$0] }
+            if !pruningStates.isEmpty {
+                onPanesWillPrune?(pruningStates)
+            }
+        }
         for paneId in stalePaneIds {
             let state = updatedStates[paneId]
             let serverProcessID = ClosedPanePruneTarget.parseServerProcessID(state?.workspaceIdentity?.serverID)
@@ -1869,6 +1881,7 @@ final public class MirrorWindowManager {
 
     private func clearAgentSessionState(forPane paneId: String, retiringProcess: Bool = true) -> Bool {
         guard var pane = paneStates[paneId], pane.agentSession != nil else { return false }
+        onAgentSessionWillClear?(pane)
         if retiringProcess {
             removeApprovalRecovery(forPane: paneId, workspace: pane.workspaceIdentity)
             recoveredApprovalOwners.removeValue(forKey: paneId)
@@ -2142,6 +2155,9 @@ final public class MirrorWindowManager {
             paneStates[paneId] = paneState
 
             _ = refreshAgentControlTargets()
+            if let observed = paneStates[paneId] {
+                onAgentSessionObserved?(observed)
+            }
 
             // A definitive state wins over any CLI-driven override so subsequent
             // plugin activity is reflected.

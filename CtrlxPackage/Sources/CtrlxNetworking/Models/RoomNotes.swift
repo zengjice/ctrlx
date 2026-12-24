@@ -249,6 +249,29 @@ public extension CommandType {
             case .importChunk: "importChunk"
             }
             return "manageRoomNotes.\(operation) roomID=\(request.roomID.uuidString)"
+        case let .manageArchivedAgents(request):
+            switch request.operation {
+            case let .list(roomID, offset, limit):
+                return "manageArchivedAgents.list roomID=\(roomID.uuidString) offset=\(offset) limit=\(limit)"
+            case let .search(_, limit):
+                return "manageArchivedAgents.search limit=\(limit)"
+            case let .setPinned(roomID, id, pinned):
+                return "manageArchivedAgents.setPinned roomID=\(roomID.uuidString) id=\(id.uuidString) pinned=\(pinned)"
+            case let .setNote(roomID, id, note):
+                return "manageArchivedAgents.setNote roomID=\(roomID.uuidString) id=\(id.uuidString) hasNote=\(note?.isEmpty == false)"
+            case let .delete(roomID, id):
+                return "manageArchivedAgents.delete roomID=\(roomID.uuidString) id=\(id.uuidString)"
+            case let .resume(roomID, id, _):
+                return "manageArchivedAgents.resume roomID=\(roomID.uuidString) id=\(id.uuidString)"
+            case let .fork(roomID, id, _):
+                return "manageArchivedAgents.fork roomID=\(roomID.uuidString) id=\(id.uuidString)"
+            }
+        case let .killTmuxWindow(request):
+            return "killTmuxWindow windowId=\(request.windowId) skipArchive=\(request.skipArchive == true) hasNote=\(request.archiveNote?.isEmpty == false)"
+        case let .killTmuxSession(request):
+            return "killTmuxSession skipArchive=\(request.skipArchive == true) hasNote=\(request.archiveNote?.isEmpty == false)"
+        case let .closeTerminalTab(request):
+            return "closeTerminalTab scope=\(request.scope.rawValue) windowID=\(request.windowID) skipArchive=\(request.skipArchive == true) hasNote=\(request.archiveNote?.isEmpty == false)"
         case .pasteTerminalText: return "pasteTerminalText"
         case let .sendDroppedFiles(request): return "sendDroppedFiles count=\(request.files.count)"
         default: return String(describing: self)
