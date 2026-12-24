@@ -292,15 +292,36 @@ def cli(params, arguments):
     if STOPPING:
         raise SystemExit(0)
     env = dict(os.environ)
+    for key in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'AGY_ADC_AUTH'):
+        env.pop(key, None)
+    env['TMUX_PANE'] = ''
     root = (params or {}).get('configRoot')
+    prefix = []
     if root:
         if not os.path.isabs(root):
             raise ValueError('Choose an absolute Antigravity Gemini configuration directory.')
-        env['ANTIGRAVITY_GEMINI_DIR'] = root
+        default_root = os.path.realpath(str(Path.home()/'.gemini'))
+        if os.path.realpath(root) != default_root:
+            prefix = ['--gemini_dir', root]
+            env['ANTIGRAVITY_GEMINI_DIR'] = root
+            env['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] = '1'
+        else:
+            env.pop('ANTIGRAVITY_GEMINI_DIR', None)
+            env.pop('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', None)
+    else:
+        env.pop('ANTIGRAVITY_GEMINI_DIR', None)
+        env.pop('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', None)
+    override = (params or {}).get('commandPath')
+    if override is not None:
+        if not isinstance(override, str) or not os.path.isabs(override):
+            raise ValueError('Choose an absolute Antigravity CLI executable path.')
+        command = override
+    else:
+        command = agent_command()
     proc = None
     try:
         proc = subprocess.Popen(
-            [agent_command(), *arguments],
+            [command, *prefix, *arguments],
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -387,12 +408,27 @@ def handle_install_status(req_id, params):
         respond(req_id, {'agentUnavailable':{}})
 
 
+def _managed_account_roots():
+    try:
+        accounts_path = Path.home()/'.ctrlx/vault/accounts.json'
+        data = json.loads(accounts_path.read_text(encoding='utf-8'))
+        entries = (data.get('accounts') or {}).get('antigravity') or []
+        return [e['path'] for e in entries if isinstance(e, dict) and isinstance(e.get('path'), str) and os.path.isabs(e['path'])]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
 def refresh_native_projects():
-    roots = [str(Path.home()/'.gemini')] + SETTINGS.get('additional_config_folders', [])
+    roots = [str(Path.home()/'.gemini')] + _managed_account_roots() + SETTINGS.get('additional_config_folders', [])
+    seen = set()
     for root in roots:
         if not isinstance(root, str) or not os.path.isabs(root):
             continue
-        path = Path(root)/'antigravity-cli/conversation_summaries.db'
+        norm = os.path.normpath(root)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        path = Path(norm)/'antigravity-cli/conversation_summaries.db'
         try:
             connection = sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, timeout=0)
             try:

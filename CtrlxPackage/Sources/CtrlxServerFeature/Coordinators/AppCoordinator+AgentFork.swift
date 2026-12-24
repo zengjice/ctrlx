@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import ClaudeCodePluginCore
 import CodexPluginCore
 import CtrlxCommon
@@ -81,6 +82,8 @@ extension AppCoordinator {
                 CodexPluginCore.extractStartupModelSelection(from: invocation.arguments)
             case ClaudeCodePluginCore.pluginID:
                 ClaudeCodePluginCore.extractStartupModelSelection(from: invocation.arguments)
+            case AntigravityPluginCore.pluginID:
+                AntigravityPluginCore.extractStartupModelSelection(from: invocation.arguments)
             default:
                 nil
             }

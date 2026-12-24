@@ -1416,13 +1416,13 @@ These commands operate directly on the local Mac without requiring the CtrlX GUI
 socket and always reject `--host <pairID>`. All `--json` outputs and errors follow the
 standard `{"id","ok",...}` envelope (`--` separates passthrough args for `agent run`):
 
-- `ctrlx account add <codex|claude-code> <alias>` — Allocates an isolated directory (`~/.ctrlx/a/cN` or `kN`), runs native CLI login with scrubbed API environment variables, detects duplicate official accounts, and registers the alias in `~/.ctrlx/vault/accounts.json` (`0600`).
-- `ctrlx account ls [--plugin <codex|claude-code>] [--refresh] [--json]` — Lists default and managed subscription accounts with unified Provider IDs (`openai:c1`, `anthropic:k1`) and active directory resolution.
-- `ctrlx account use <codex|claude-code> <alias|id|provider_id|default> [--here]` — Sets the global default subscription account or binds it to the current working directory.
-- `ctrlx account rm <codex|claude-code> <alias|id|provider_id> [--purge-dir]` — Removes an account entry while preserving files on disk; `--purge-dir` requires an interactive TTY confirmation matching the alias.
+- `ctrlx account add <codex|claude-code|antigravity> <alias>` — Allocates an isolated directory (`~/.ctrlx/a/cN`, `kN`, or `gN`), verifies binary isolation for Antigravity, runs native CLI login with scrubbed API environment variables, detects duplicate official accounts, and registers the alias in `~/.ctrlx/vault/accounts.json` (`0600`).
+- `ctrlx account ls [--plugin <codex|claude-code|antigravity>] [--refresh] [--json]` — Lists default and managed subscription accounts with unified Provider IDs (`openai:c1`, `anthropic:k1`, `google:g1`) and active directory resolution.
+- `ctrlx account use <codex|claude-code|antigravity> <alias|id|provider_id|default> [--here]` — Sets the global default subscription account or binds it to the current working directory.
+- `ctrlx account rm <codex|claude-code|antigravity> <alias|id|provider_id> [--purge-dir]` — Removes an account entry while preserving files on disk; `--purge-dir` requires an interactive TTY confirmation matching the alias.
 - `ctrlx vault status [--json]` — Reports `CtrlXVault.app` Data Protection Keychain capability (or graceful degradation on unsigned/community builds without a provisioning profile).
-- `ctrlx vault set --plugin <codex|claude-code> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token>` — Stores an origin-bound API key in `CtrlXVault.app` via Touch ID (secret read from TTY/stdin, never argv; never provides `get`/`export`).
-- `ctrlx vault ls [--plugin <codex|claude-code>] [--json]` — Lists non-secret Vault provider bindings from `~/.ctrlx/vault/providers.json`.
-- `ctrlx vault rm --plugin <codex|claude-code> --provider <id>` — Deletes a Vault key after Touch ID verification.
-- `ctrlx vault migrate [--plugin <codex|claude-code>] [--delete-legacy]` — Interactively migrates legacy `login.keychain-db` custom Provider keys into `CtrlXVault`.
-- `ctrlx agent run <codex|claude-code> [-a <alias>] [--provider <id>] [-- <extra-args...>]` — Launches Codex or Claude Code locally with the selected subscription account or Tier-3 `CtrlXVault` loopback placeholder proxy, preserving `native_chat.py` inside CtrlX panes.
+- `ctrlx vault set --plugin <codex|claude-code|antigravity> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token|x-goog-api-key>` — Stores an origin-bound API key in `CtrlXVault.app` via Touch ID (secret read from TTY/stdin, never argv; never provides `get`/`export`).
+- `ctrlx vault ls [--plugin <codex|claude-code|antigravity>] [--json]` — Lists non-secret Vault provider bindings from `~/.ctrlx/vault/providers.json`.
+- `ctrlx vault rm --plugin <codex|claude-code|antigravity> --provider <id>` — Deletes a Vault key after Touch ID verification.
+- `ctrlx vault migrate [--plugin <codex|claude-code|antigravity>] [--delete-legacy]` — Interactively migrates legacy `login.keychain-db` custom Provider keys (including Antigravity's legacy single `gemini` key) into `CtrlXVault`.
+- `ctrlx agent run <codex|claude-code|antigravity> [-a <alias>] [--provider <id>] [-- <extra-args...>]` — Launches Codex, Claude Code, or Antigravity locally with the selected subscription account (`google:gN`, `adc`, etc.) or Tier-3 `CtrlXVault` loopback placeholder proxy, preserving `native_chat.py` inside CtrlX panes.

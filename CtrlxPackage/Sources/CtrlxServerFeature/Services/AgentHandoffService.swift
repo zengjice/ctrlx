@@ -1,5 +1,8 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 import Dependencies
 import Foundation
 import Logging
@@ -582,6 +585,14 @@ final class AgentHandoffService {
             try await store.saveSnapshot(snapshot)
             try await store.insertRecord(record)
         } catch {
+            #if os(macOS)
+                if let wrapped = error as? WorktreeVaultLaunchError {
+                    throw WorktreeVaultLaunchError(vaultError: wrapped.vaultError, descriptionText: prepared.failureDescription(wrapped))
+                }
+                if let vaultError = error as? VaultError {
+                    throw prepared.worktreeAwareError(vaultError)
+                }
+            #endif
             throw AgentForkError(prepared.failureDescription(error))
         }
 
@@ -604,6 +615,14 @@ final class AgentHandoffService {
                 $0.stage = .failed
                 $0.errorMessage = message
             }
+            #if os(macOS)
+                if let wrapped = error as? WorktreeVaultLaunchError {
+                    throw WorktreeVaultLaunchError(vaultError: wrapped.vaultError, descriptionText: message)
+                }
+                if let vaultError = error as? VaultError {
+                    throw WorktreeVaultLaunchError(vaultError: vaultError, descriptionText: message)
+                }
+            #endif
             throw AgentForkError(message)
         }
 

@@ -320,6 +320,12 @@
                                 catalog[option.id] = models
                             }
                         }
+                    } else if let agy = core as? AntigravityPluginCore {
+                        for option in options where option.kind == .customAPI {
+                            if let models = await agy.customProviderModelOptions(providerID: option.id), !models.isEmpty {
+                                catalog[option.id] = models
+                            }
+                        }
                     }
                     return catalog
                 },
@@ -2024,7 +2030,8 @@
         func agentProviderPresentation(id: String) -> (options: [AgentProviderOption], defaultProviderID: String?) {
             switch id {
             case CodexPluginCore.pluginID,
-                 ClaudeCodePluginCore.pluginID:
+                 ClaudeCodePluginCore.pluginID,
+                 AntigravityPluginCore.pluginID:
                 return enrichedProviderPresentation(id: id)
             case "traex":
                 let settings = CodexDistribution.traex.settings(from: pluginSettingsData(id: id))
@@ -2033,9 +2040,6 @@
                     options.contains { $0.id == value } ? value : nil
                 }
                 return (options, defaultID)
-            case AntigravityPluginCore.pluginID:
-                let settings = SidecarPluginSettings.decode(from: pluginSettingsData(id: id))
-                return (AntigravityAuthentication.options, settings.nativeAuthentication == "gemini" ? "gemini" : "cli")
             default:
                 return ([], nil)
             }
@@ -5210,6 +5214,7 @@
                 if case let .forkAgentSession(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
                     do { return try .success(for: command.id, paneId: await forkAgentSession(spec, expectedWorkspacePane: command.expectedWorkspacePane)) }
+                    catch let error as WorktreeVaultLaunchError { return .failure(for: command.id, error: "[\(error.vaultError.errorCode)] \(error.localizedDescription)") }
                     catch let error as VaultError { return .failure(for: command.id, error: "[\(error.errorCode)] \(error.localizedDescription)") }
                     catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }
@@ -5385,6 +5390,7 @@
                     supportsAgentHandoff: true,
                     supportsSameAgentContextFork: true,
                     supportsAgentForkModelCustomization: true,
+                    agentForkModelCustomizationPluginIDs: ["codex", "claude-code", "antigravity"],
                     supportsAgentRestart: true,
                     supportsAgentLogout: true,
                     supportsAgentForkDirectory: true,

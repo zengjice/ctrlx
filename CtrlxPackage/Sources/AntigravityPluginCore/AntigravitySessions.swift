@@ -3,6 +3,9 @@ import CtrlxPluginProtocol
 import Dependencies
 import DependenciesMacros
 import Foundation
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 
 @DependencyClient
 public struct AntigravitySessionClient: Sendable {
@@ -29,13 +32,17 @@ extension AntigravityPluginCore: AgentSessionResuming {
         if let reason = descriptor.automaticResumeUnavailableReason {
             return reason
         }
-        guard descriptor.executable != nil else {
+        guard let recordedExecutable = descriptor.executable else {
             return "The original process invocation was not recorded. Choose Resume to reopen it explicitly."
         }
-        guard let recorded = descriptor.cliVersion, supportsWorkflowCLI(recorded) else {
+        @Dependency(AgentResumeExecutableClient.self) var executables
+        let resolvedExecutable = (try? await executables.resolve(recordedExecutable, command)) ?? recordedExecutable
+        guard let recorded = descriptor.cliVersion,
+              await Self.supportsVerifiedRuntimeVersionAsync(recorded, executable: resolvedExecutable) else {
             return "The saved Antigravity CLI version is unknown or unsupported. Choose Resume to reopen it explicitly."
         }
-        guard let currentVersion, supportsWorkflowCLI(currentVersion) else {
+        guard let currentVersion,
+              await Self.supportsVerifiedRuntimeVersionAsync(currentVersion, executable: resolvedExecutable) else {
             return "Automatic resume supports \(Self.supportedCLIVersions); found \(currentVersion ?? "unknown version"). Choose Resume to reopen it explicitly."
         }
         do {
@@ -60,7 +67,7 @@ extension AntigravityPluginCore: AgentSessionResuming {
             if key == "--settings" {
                 // Native --settings takes the last override; an earlier false
                 // cannot establish the source mode after a later display override.
-                agentViewDisabled = safeInlineSettings(value)?["agentViewOnStart"] as? Bool == false
+                agentViewDisabled = safeInlineSettings(value, allowCustomModels: true)?["agentViewOnStart"] as? Bool == false
             }
         }
         guard noServer, agentViewDisabled else {
@@ -68,38 +75,95 @@ extension AntigravityPluginCore: AgentSessionResuming {
         }
     }
 
+    /// Captures safe startup arguments for Resume/Fork snapshots.
+    /// - Strips `--gemini_dir` (configurationRoot owns canonical isolation).
+    /// - Validates and strips `customModelsConfig` from inline `--settings` so
+    ///   ephemeral proxy URLs never enter durable recovery snapshots (D06).
     static func capture(_ arguments: [String]) throws -> [String] {
-        let captured = try AgentResumeArguments.capture(arguments, values: resumeValues, flags: resumeFlags, ignoredValues: ["--conversation", "--prompt-interactive", "--print", "--prompt"], ignoredFlags: ["--continue"], aliases: ["-r": "--conversation", "--resume": "--conversation", "-c": "--continue", "-p": "--print", "-i": "--prompt-interactive"], forbiddenPositionals: ["agentview", "server"])
+        let captured = try AgentResumeArguments.capture(
+            arguments,
+            values: resumeValues,
+            flags: resumeFlags,
+            ignoredValues: ["--conversation", "--prompt-interactive", "--print", "--prompt", "--gemini_dir"],
+            ignoredFlags: ["--continue"],
+            aliases: ["-r": "--conversation", "--resume": "--conversation", "-c": "--continue", "-p": "--print", "-i": "--prompt-interactive"],
+            forbiddenPositionals: ["agentview", "server"]
+        )
         var options = captured[...]
+        var sanitized: [String] = []
         var hasDisplayOverride = false
         while let key = options.popFirst() {
             if resumeFlags.contains(key) {
+                sanitized.append(key)
                 continue
             }
             guard let value = options.popFirst() else { break }
             if key == "--settings" {
-                // Persist only display/authentication selectors. Keys remain in
-                // Host Keychain; arbitrary settings can contain credentials.
-                guard
-                    let settings = Self.safeInlineSettings(value) else {
+                // Persist only display/authentication selectors. Keys, temporary
+                // proxy URLs, and customModelsConfig are rebuilt from live Host
+                // settings on Resume (D06).
+                guard let parsed = Self.safeInlineSettings(value, allowCustomModels: true) else {
                     throw AgentResumeConfigurationError("Custom Antigravity startup settings must be resumed in the terminal.")
                 }
-                hasDisplayOverride = hasDisplayOverride || settings["altScreenMode"] != nil
+                hasDisplayOverride = hasDisplayOverride || parsed["altScreenMode"] != nil
+                if parsed["customModelsConfig"] != nil {
+                    if let stripped = Self.strippingCustomModelsConfig(fromInlineSettings: value) {
+                        sanitized += ["--settings", stripped]
+                    }
+                } else {
+                    sanitized += ["--settings", value]
+                }
+            } else {
+                sanitized += [key, value]
             }
         }
-        return (hasDisplayOverride ? [] : terminalLaunchArguments) + captured
+        return (hasDisplayOverride ? [] : terminalLaunchArguments) + sanitized
+    }
+
+    func isManagedAPIProviderID(_ providerID: String?) -> Bool {
+        guard let providerID, !providerID.isEmpty else { return false }
+        if providerID == AntigravitySettings.legacyGeminiProviderID {
+            return true
+        }
+        return settings.providers.contains(where: { $0.id == providerID })
     }
 
     public func recoveryDescriptor(sessionID: String, projectPath: String, invocation: AgentResumeInvocation?) async throws -> AgentResumeDescriptor {
-        let root = invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
-        guard invocation?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else { throw AgentResumeConfigurationError("Custom Antigravity app-data directories must be resumed in the terminal.") }
+        let defaultRoot = defaultConfigRootPath()
+        let rawRoot = invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"]
+        let root = rawRoot.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? defaultRoot
+        guard invocation?.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else {
+            throw AgentResumeConfigurationError("Custom Antigravity app-data directories must be resumed in the terminal.")
+        }
         let arguments = try Self.capture(invocation?.arguments ?? [])
         if let invocation {
             try Self.validateStandaloneRecovery(arguments, processVersion: invocation.processVersion)
         }
-        let unmanagedKey = invocation?.providerID != "gemini" && arguments.contains(where: { Self.safeInlineSettings($0)?["modelProvider"] as? String == "gemini" })
-        let credentialLocations = invocation?.providerID == "adc" ? invocation?.configurationRoots.filter { ["GOOGLE_APPLICATION_CREDENTIALS", "XDG_CONFIG_HOME"].contains($0.key) } : nil
-        return .init(pluginID: Self.pluginID, sessionID: sessionID, projectPath: projectPath, configurationRoot: root, usesDefaultConfiguration: invocation?.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == nil, executable: invocation?.executable ?? command, cliVersion: invocation?.version, sourceProcessVersion: invocation?.processVersion, arguments: arguments, automaticResumeUnavailableReason: invocation == nil ? "The Antigravity CLI startup options have not been verified." : unmanagedKey ? "This Gemini API key was not configured by CtrlX. Resume it in its original terminal environment." : nil, providerID: invocation?.providerID, configurationRoots: credentialLocations)
+        let recognizedManagedAPI = isManagedAPIProviderID(invocation?.providerID)
+        let unmanagedKey = !recognizedManagedAPI && arguments.contains(where: {
+            Self.safeInlineSettings($0, allowCustomModels: true)?["modelProvider"] as? String == "gemini"
+        })
+        let credentialLocations = invocation?.providerID == AntigravitySettings.adcProviderID
+            ? invocation?.configurationRoots.filter { ["GOOGLE_APPLICATION_CREDENTIALS", "XDG_CONFIG_HOME"].contains($0.key) }
+            : nil
+        return .init(
+            pluginID: Self.pluginID,
+            sessionID: sessionID,
+            projectPath: projectPath,
+            configurationRoot: root,
+            usesDefaultConfiguration: root == defaultRoot,
+            executable: invocation?.executable ?? command,
+            cliVersion: invocation?.version,
+            sourceProcessVersion: invocation?.processVersion,
+            arguments: arguments,
+            automaticResumeUnavailableReason: invocation == nil
+                ? "The Antigravity CLI startup options have not been verified."
+                : unmanagedKey
+                ? "This Gemini API key was not configured by CtrlX. Resume it in its original terminal environment."
+                : nil,
+            providerID: invocation?.providerID,
+            configurationRoots: credentialLocations
+        )
     }
 
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
@@ -115,13 +179,66 @@ extension AntigravityPluginCore: AgentSessionResuming {
         try await sessions.verify(descriptor.configurationRoot, descriptor.sessionID)
         @Dependency(AgentResumeExecutableClient.self) var executables
         let executable = try await executables.resolve(descriptor.executable, command)
-        var environment = try Self.authenticationEnvironment(descriptor)
-        environment["ANTIGRAVITY_GEMINI_DIR"] = descriptor.configurationRoot
-        // Read-only native metadata verifies availability before the old terminal
-        // is stopped. The native CLI remains the owner of the SQLite history.
-        let version = try await verifiedCLIVersion(executable, environment: environment)
-        let arguments = try Self.standaloneArguments(captured, version: version)
-        let launch = try await authenticated(.init(command: executable, args: arguments + ["--conversation", descriptor.sessionID], env: environment), providerID: descriptor.providerID ?? "cli")
+
+        let standardizedRoot = URL(fileURLWithPath: descriptor.configurationRoot).standardizedFileURL.path
+        let isNonDefaultRoot = standardizedRoot != defaultConfigRootPath()
+        let isManagedRoot = isManagedConfigRoot(standardizedRoot)
+        let target = try resolveResumeTarget(descriptor: descriptor, standardizedRoot: standardizedRoot)
+        // R03: Verify managed account root consistency so a restored descriptor
+        // can never silently jump to a different account directory.
+        if case let .managedGoogle(_, _, targetRoot, _) = target, targetRoot != standardizedRoot {
+            throw AgentResumeConfigurationError("The recorded Antigravity account directory no longer matches the registered managed account.")
+        }
+
+        var probeEnv = try Self.authenticationEnvironment(descriptor)
+        probeEnv = Self.sanitizedProbeEnvironment(for: target, base: probeEnv)
+        if isNonDefaultRoot {
+            probeEnv["ANTIGRAVITY_GEMINI_DIR"] = standardizedRoot
+            if isManagedRoot || target.isManagedGoogle {
+                probeEnv["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+            }
+        }
+        let version = try await verifiedCLIVersion(
+            executable,
+            environment: probeEnv,
+            requireManagedIsolation: isManagedRoot || target.isManagedGoogle,
+            requireIsolationOn16: isNonDefaultRoot
+        )
+        let standaloneArgs = try Self.standaloneArguments(captured, version: version)
+        let baseEnv = try Self.authenticationEnvironment(descriptor)
+        let launch = try await buildAuthenticatedLaunch(
+            executable: executable,
+            arguments: standaloneArgs + ["--conversation", descriptor.sessionID],
+            baseEnvironment: baseEnv,
+            baseUnsetEnvironment: [],
+            target: target,
+            historyRootOverride: isNonDefaultRoot ? standardizedRoot : nil,
+            isNewLaunch: false,
+            allowCustomModelDefault: false,
+            usesStandalone16Mode: Self.usesStandalone16Mode(version)
+        )
         return .init(command: launch)
+    }
+
+    private func resolveResumeTarget(
+        descriptor: AgentResumeDescriptor,
+        standardizedRoot: String
+    ) throws -> ResolvedAuthTarget {
+        if let providerID = descriptor.providerID, !providerID.isEmpty {
+            return try resolveExplicitProviderTarget(providerID)
+        }
+        #if os(macOS)
+            if let managed = accountRegistry.accounts(Self.pluginID).first(where: {
+                URL(fileURLWithPath: $0.path).standardizedFileURL.path == standardizedRoot
+            }) {
+                return .managedGoogle(
+                    accountID: managed.id,
+                    alias: managed.alias,
+                    configRoot: standardizedRoot,
+                    providerID: managed.providerID
+                )
+            }
+        #endif
+        return .defaultGoogle(explicitMarker: nil, scrubAPIEnv: false)
     }
 }

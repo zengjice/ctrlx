@@ -1,4 +1,5 @@
 #if os(macOS)
+    import AntigravityPluginCore
     import ClaudeCodePluginCore
     import CodexPluginCore
     import CtrlxCommon
@@ -194,7 +195,11 @@
             guard let parsed = try? WorkspaceAgentProcessArguments.parse(Data(bytes.prefix(length))) else {
                 return (nil, nil)
             }
-            let rootKey = pluginID == ClaudeCodePluginCore.pluginID ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"
+            let rootKey: String = switch pluginID {
+            case ClaudeCodePluginCore.pluginID: "CLAUDE_CONFIG_DIR"
+            case AntigravityPluginCore.pluginID: "ANTIGRAVITY_GEMINI_DIR"
+            default: "CODEX_HOME"
+            }
             return (parsed.providerID, parsed.configurationRoots[rootKey])
         }
     }
@@ -328,6 +333,63 @@
                 )
                 return (options, resolvedDefault)
 
+            case AntigravityPluginCore.pluginID:
+                let settings = AntigravitySettings.decode(from: pluginSettingsData(id: id))
+                let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
+                let defaultQuota = quotaAnnotation(forRootPath: defaultRoot, in: cachedAccounts, at: now)
+                let builtIn = AgentProviderOption(
+                    id: AntigravitySettings.builtInProviderID,
+                    name: AntigravitySettings.builtInProvider.name,
+                    kind: .officialSubscription,
+                    subtitle: defaultQuota.subtitle,
+                    isLimitReached: defaultQuota.limitReached
+                )
+                let managed = registry.accounts(id).map { account -> AgentProviderOption in
+                    let quota = quotaAnnotation(forRootPath: account.path, in: cachedAccounts, at: now)
+                    return AgentProviderOption(
+                        id: account.providerID,
+                        name: "Google · \(account.alias)",
+                        kind: .officialSubscription,
+                        subtitle: quota.subtitle,
+                        isLimitReached: quota.limitReached
+                    )
+                }
+                let adc = AntigravitySettings.adcProvider
+                let custom = settings.providers.map { profile -> AgentProviderOption in
+                    let badge = customProviderStorageBadge(
+                        pluginID: id,
+                        providerID: profile.id,
+                        baseURL: profile.baseURL,
+                        storageMode: profile.storageMode,
+                        vaultMeta: vaultMeta
+                    )
+                    return AgentProviderOption(
+                        id: profile.id,
+                        name: profile.name,
+                        kind: .customAPI,
+                        storageBadge: badge
+                    )
+                }
+                var allOptions: [AgentProviderOption] = [builtIn] + managed + [adc] + custom
+                if !settings.providers.contains(where: { $0.id == AntigravitySettings.legacyGeminiProviderID }) {
+                    let hasVaultGemini = vaultMeta.metadata(id, AntigravitySettings.legacyGeminiProviderID) != nil
+                    allOptions.append(AgentProviderOption(
+                        id: AntigravitySettings.legacyGeminiProviderID,
+                        name: AntigravitySettings.legacyGeminiProvider.name,
+                        kind: .customAPI,
+                        storageBadge: hasVaultGemini ? "Vault · Touch ID" : "Legacy"
+                    ))
+                }
+                var seen = Set<String>()
+                let options = allOptions.filter { seen.insert($0.id).inserted }
+                let resolvedDefault = resolvedDefaultProvider(
+                    settingsDefault: settings.effectiveSettingsDefaultProviderID(),
+                    registryDefault: registry.defaultAccountID(id),
+                    plugin: .antigravity,
+                    options: options
+                )
+                return (options, resolvedDefault)
+
             default:
                 return ([], nil)
             }
@@ -377,9 +439,7 @@
                 || vaultMeta.metadata(pluginID, providerID) != nil {
                 return "Vault · Touch ID"
             }
-            if
-                storageMode == VaultProviderStorageMode.directLoopback.rawValue
-                || VaultLaunchSpec.isLoopbackBaseURL(baseURL) {
+            if VaultLaunchSpec.isLoopbackBaseURL(baseURL) {
                 return "Local"
             }
             return "Legacy"
@@ -517,7 +577,10 @@
                     case .defaultAccount:
                         try registry.setDefaultAccount(pluginID, AccountRegistry.defaultSlotID)
                     case let .managed(shortID):
-                        try registry.setDefaultAccount(pluginID, shortID)
+                        guard registry.accountByID(pluginID, shortID) != nil else {
+                            throw VaultError.notFound("Managed \(pluginID) account '\(trimmed)' was not found.")
+                        }
+                        try registry.setDefaultAccount(pluginID, trimmed)
                     }
                     // Keep official subscription defaults strictly in AccountRegistry
                     // so settings.defaultProviderID never diverges from CLI.
@@ -554,16 +617,25 @@
                 throw AgentProviderError("No legacy Keychain secret found for '\(providerID)'.")
             }
             let normalized = try VaultLaunchSpec.normalizedBaseURLString(baseURL)
+            let written: VaultProviderMetadata
             do {
-                _ = try await vaultHelper.setSecretIfAbsent(pluginID, providerID, normalized, authHeader, secret)
+                written = try await vaultHelper.setSecretIfAbsent(pluginID, providerID, normalized, authHeader, secret)
             } catch VaultError.entryAlreadyExists {
                 throw AgentProviderError(
                     "'\(providerID)' already has a CtrlXVault credential. Reload Settings to review it; neither CtrlXVault nor the legacy Keychain entry was modified."
                 )
             }
             // Persist storage_mode FIRST and verify it succeeded before touching
-            // the legacy Keychain entry.
-            try await markProviderStorageMode(pluginID: pluginID, providerID: providerID, mode: .vaultDataProtection)
+            // the legacy Keychain entry; on settings write failure, conditionally
+            // roll back our exact written revision so concurrent updates are safe (D04).
+            do {
+                try await markProviderStorageMode(pluginID: pluginID, providerID: providerID, mode: .vaultDataProtection)
+            } catch {
+                if let revision = written.revision {
+                    _ = try? await vaultHelper.removeSecretIfRevision(pluginID, providerID, revision)
+                }
+                throw error
+            }
             if deleteLegacy {
                 try await secrets.deleteSecret(legacyAccount)
             }
@@ -603,6 +675,8 @@
                     await codex.managedAccountRootsChanged()
                 } else if let claude = pluginRegistry?.core(pluginID) as? ClaudeCodePluginCore {
                     await claude.managedAccountRootsChanged()
+                } else if let agy = pluginRegistry?.core(pluginID) as? AntigravityPluginCore {
+                    await agy.managedAccountRootsChanged()
                 }
                 await reconcileManagedAccountHooks(for: pluginID)
             }
@@ -617,6 +691,8 @@
                 await codex.managedAccountRootsChanged()
             } else if let claude = pluginRegistry?.core(pluginID) as? ClaudeCodePluginCore {
                 await claude.managedAccountRootsChanged()
+            } else if let agy = pluginRegistry?.core(pluginID) as? AntigravityPluginCore {
+                await agy.managedAccountRootsChanged()
             }
             await reconcileManagedAccountHooks(for: pluginID)
             await bumpPluginSettingsAndRepublish()
@@ -704,7 +780,10 @@
                 return (nil, nil, nil)
             }
             let pluginID = session.pluginID
-            guard pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID else {
+            guard
+                pluginID == CodexPluginCore.pluginID
+                    || pluginID == ClaudeCodePluginCore.pluginID
+                    || pluginID == AntigravityPluginCore.pluginID else {
                 return (nil, nil, nil)
             }
             let cached: (providerID: String?, configRoot: String?)
@@ -729,7 +808,11 @@
                 if let parsed = ManagedSubscriptionProviderID.parse(providerID, pluginID: pluginID) {
                     switch parsed {
                     case .defaultAccount:
-                        let dir = pluginID == CodexPluginCore.pluginID ? "~/.codex" : "~/.claude"
+                        let dir: String = switch pluginID {
+                        case CodexPluginCore.pluginID: "~/.codex"
+                        case ClaudeCodePluginCore.pluginID: "~/.claude"
+                        default: "~/.gemini"
+                        }
                         return (
                             providerID,
                             "Default",
@@ -742,7 +825,7 @@
                             )
                         )
                     case let .managed(shortID):
-                        let acct = registry.account(pluginID, shortID)
+                        let acct = registry.accountByID(pluginID, shortID)
                         let alias = acct?.alias ?? shortID
                         let path = acct?.path ?? "~/.ctrlx/a/\(shortID)"
                         return (
@@ -764,6 +847,40 @@
                         .providers.first(where: { $0.id == providerID })
                     let name = profile?.name ?? providerID
                     let url = vaultMeta.metadata(pluginID, providerID)?.allowedBaseUrl ?? profile?.baseURL ?? ""
+                    let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                        || vaultMeta.metadata(pluginID, providerID) != nil
+                    let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(url)
+                    return (
+                        providerID,
+                        name,
+                        ActivePaneAccountBadge(
+                            label: name,
+                            detail: isVault ? "CtrlXVault (Touch ID) · \(url)" : (isLoopback ? "Local API · \(url)" : "Legacy API · \(url)"),
+                            isVault: isVault,
+                            isLegacyAPI: !isVault && !isLoopback,
+                            providerID: providerID
+                        )
+                    )
+                } else if pluginID == AntigravityPluginCore.pluginID {
+                    if providerID == AntigravitySettings.adcProviderID {
+                        return (
+                            providerID,
+                            "ADC",
+                            ActivePaneAccountBadge(
+                                label: "ADC",
+                                detail: "Google Application Default Credentials",
+                                isVault: false,
+                                isLegacyAPI: false,
+                                providerID: providerID
+                            )
+                        )
+                    }
+                    let profile = AntigravitySettings.decode(from: pluginSettingsData(id: pluginID))
+                        .providers.first(where: { $0.id == providerID })
+                    let name = profile?.name ?? (providerID == AntigravitySettings.legacyGeminiProviderID ? AntigravitySettings.legacyGeminiProvider.name : providerID)
+                    let url = vaultMeta.metadata(pluginID, providerID)?.allowedBaseUrl
+                        ?? profile?.baseURL
+                        ?? (providerID == AntigravitySettings.legacyGeminiProviderID ? AntigravitySettings.officialGeminiBaseURL : "")
                     let isVault = profile?.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
                         || vaultMeta.metadata(pluginID, providerID) != nil
                     let isLoopback = VaultLaunchSpec.isLoopbackBaseURL(url)
@@ -845,6 +962,16 @@
                 } catch {
                     return error.localizedDescription
                 }
+            case AntigravityPluginCore.pluginID:
+                var s = AntigravitySettings.decode(from: pluginSettingsData(id: pluginID))
+                s.defaultProviderID = providerID
+                s.nativeAuthentication = ""
+                do {
+                    let encoded = try encoder.encode(s)
+                    return await setPluginSettings(id: pluginID, encoded)
+                } catch {
+                    return error.localizedDescription
+                }
             default:
                 return nil
             }
@@ -859,6 +986,11 @@
                 }
             case ClaudeCodePluginCore.pluginID:
                 let s = ClaudeCodeSettings.decode(from: pluginSettingsData(id: pluginID))
+                if s.defaultProviderID == removedProviderID {
+                    _ = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: nil)
+                }
+            case AntigravityPluginCore.pluginID:
+                let s = AntigravitySettings.decode(from: pluginSettingsData(id: pluginID))
                 if s.defaultProviderID == removedProviderID {
                     _ = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: nil)
                 }
@@ -890,6 +1022,23 @@
                 let encoded = try encoder.encode(s)
                 if let error = await setPluginSettings(id: pluginID, encoded) {
                     throw AgentProviderError("Failed to save Claude Code settings after Vault write: \(error)")
+                }
+            case AntigravityPluginCore.pluginID:
+                var s = AntigravitySettings.decode(from: pluginSettingsData(id: pluginID))
+                if let idx = s.providers.firstIndex(where: { $0.id == providerID }) {
+                    s.providers[idx].storageMode = mode.rawValue
+                } else if providerID == AntigravitySettings.legacyGeminiProviderID {
+                    s.providers.append(AntigravitySettings.synthesizedOfficialGeminiProfile(storageMode: mode.rawValue))
+                    if s.defaultProviderID == nil, s.nativeAuthentication == AntigravitySettings.legacyGeminiProviderID {
+                        s.defaultProviderID = AntigravitySettings.legacyGeminiProviderID
+                        s.nativeAuthentication = ""
+                    }
+                } else {
+                    throw AgentProviderError("Provider '\(providerID)' was not found in Antigravity settings.")
+                }
+                let encoded = try encoder.encode(s)
+                if let error = await setPluginSettings(id: pluginID, encoded) {
+                    throw AgentProviderError("Failed to save Antigravity settings after Vault write: \(error)")
                 }
             default:
                 throw VaultError.unsupportedPlugin(pluginID)

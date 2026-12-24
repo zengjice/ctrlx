@@ -65,6 +65,15 @@ public protocol PluginCore: Actor {
     ) async
 }
 
+/// Opt-in capability for sidecar plugin cores that accept a verified absolute
+/// CLI executable path per maintenance request (`R02`), preventing concurrent
+/// global settings refreshes from redirecting maintenance to another binary.
+public protocol PluginMaintenanceExecutableOverriding: PluginCore {
+    func install(configRoot: String?, commandPath: String?) async throws -> InstallResult
+    func uninstall(configRoot: String?, commandPath: String?) async throws
+    func installStatus(configRoot: String?, commandPath: String?) async -> PluginInstallStatus
+}
+
 /// Identifies a tmux pane confirmed closed by the Host so plugins can evict
 /// stale state belonging to that closed instance while preserving concurrently
 /// starting or same-ID recycled panes (e.g., after a tmux server restart).

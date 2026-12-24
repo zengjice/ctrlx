@@ -712,10 +712,16 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
             throw AgentProviderError("The selected Claude Code Provider has invalid settings. Edit it in Settings → Agents → Claude Code → Providers.")
         }
         #if os(macOS)
+            let vaultMeta: VaultProviderMetadata?
+            do {
+                vaultMeta = try vaultMetadata.metadataThrowing(Self.pluginID, profile.id)
+            } catch {
+                throw AgentProviderError("Could not read CtrlXVault metadata index (~/.ctrlx/vault/providers.json): \(error.localizedDescription)")
+            }
             let isVaultBacked = profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                || vaultMetadata.metadata(Self.pluginID, profile.id) != nil
+                || vaultMeta != nil
             if isVaultBacked {
-                if let meta = vaultMetadata.metadata(Self.pluginID, profile.id) {
+                if let meta = vaultMeta {
                     let matchesAuth: Bool = switch profile.authKind {
                     case .apiKey:
                         meta.authHeader == .xAPIKey
@@ -753,7 +759,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
         }
         #if os(macOS)
             if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(targetProviderID, pluginID: Self.pluginID) {
-                guard let account = accountRegistry.account(Self.pluginID, shortID) else {
+                guard let account = accountRegistry.accountByID(Self.pluginID, shortID) else {
                     throw AgentProviderError("The selected Claude Code subscription account '\(targetProviderID)' no longer exists.")
                 }
                 let targetHome = URL(fileURLWithPath: account.path).resolvingSymlinksInPath().path
@@ -1070,7 +1076,7 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
         }
         #if os(macOS)
             if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(providerID, pluginID: Self.pluginID) {
-                guard let account = accountRegistry.account(Self.pluginID, shortID) else {
+                guard let account = accountRegistry.accountByID(Self.pluginID, shortID) else {
                     throw AgentProviderError("The selected Claude Code subscription account '\(providerID)' no longer exists.")
                 }
                 var environment = [AgentProviderEnvironment.markerKey: providerID]
@@ -1100,10 +1106,16 @@ public actor ClaudeCodePluginCore: AgentProviderSelecting, AgentSourceSessionFor
         }
 
         #if os(macOS)
+            let vaultMeta: VaultProviderMetadata?
+            do {
+                vaultMeta = try vaultMetadata.metadataThrowing(Self.pluginID, profile.id)
+            } catch {
+                throw AgentProviderError("Could not read CtrlXVault metadata index (~/.ctrlx/vault/providers.json): \(error.localizedDescription)")
+            }
             let isVaultBacked = profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                || vaultMetadata.metadata(Self.pluginID, profile.id) != nil
+                || vaultMeta != nil
             if isVaultBacked {
-                if let meta = vaultMetadata.metadata(Self.pluginID, profile.id) {
+                if let meta = vaultMeta {
                     let matchesAuth: Bool = switch profile.authKind {
                     case .apiKey:
                         meta.authHeader == .xAPIKey

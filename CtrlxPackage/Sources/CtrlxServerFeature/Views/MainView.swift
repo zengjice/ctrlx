@@ -8874,7 +8874,8 @@ public struct MainView: View {
         hostID: String,
         requiresDirectory: Bool = false,
         requiresHandoff: Bool = false,
-        requiresModelCustomization: Bool = false
+        requiresModelCustomization: Bool = false,
+        pluginID: String? = nil
     ) -> String? {
         let isConnected = coordinator.viewerConnectionManager?.connection(for: hostID)?.isHostConnected == true
         guard isConnected else {
@@ -8888,7 +8889,8 @@ public struct MainView: View {
             isConnected: isConnected,
             requiresDirectory: requiresDirectory,
             requiresHandoff: requiresHandoff,
-            requiresModelCustomization: requiresModelCustomization
+            requiresModelCustomization: requiresModelCustomization,
+            pluginID: pluginID
         )
     }
 
@@ -8918,6 +8920,7 @@ public struct MainView: View {
             hostSupportsHandoff: supportsHandoff,
             hostSupportsSameAgentContextFork: hostID.map { store?.hostsSupportingSameAgentContextFork.contains($0) == true } ?? true,
             hostSupportsForkModelCustomization: hostID.map { store?.hostsSupportingAgentForkModelCustomization.contains($0) == true } ?? true,
+            hostForkModelCustomizationPluginIDs: hostID.map { store?.forkModelCustomizationPluginIDs(for: $0) ?? [] } ?? ["codex", "claude-code", "antigravity"],
             prepare: { source in
                 if let hostID {
                     if let reason = agentForkUnavailableReason(hostID: hostID) {
@@ -8948,7 +8951,8 @@ public struct MainView: View {
                     hostID: hostID,
                     requiresDirectory: request.workingDirectory != nil,
                     requiresHandoff: request.isCrossAgentHandoff,
-                    requiresModelCustomization: request.usesForkModelCustomization
+                    requiresModelCustomization: request.usesForkModelCustomization,
+                    pluginID: request.source.pluginID
                 ) {
                 throw AgentForkError(reason)
             }

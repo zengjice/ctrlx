@@ -3,9 +3,54 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+#if os(macOS)
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
+#endif
 
 extension AntigravityPluginCore: AgentModelProviding {
-    static let effortOrder = ["low", "medium", "high", "xhigh", "max"]
+    public static let effortOrder = ["low", "medium", "high", "xhigh", "max"]
+
+    /// Extracts an explicit startup `--model` / `--effort` from `agy` argv when
+    /// live terminal model readout is unavailable (used by Fork `inherit_source`).
+    public static func extractStartupModelSelection(from arguments: [String]) -> AgentModelSelection? {
+        var model: String?
+        var effort: String?
+        var idx = 0
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" { break }
+            if arg == "--model", idx + 1 < arguments.count {
+                model = arguments[idx + 1]
+                idx += 2
+                continue
+            }
+            if arg.hasPrefix("--model=") {
+                model = String(arg.dropFirst("--model=".count))
+                idx += 1
+                continue
+            }
+            if arg == "--effort", idx + 1 < arguments.count {
+                effort = arguments[idx + 1]
+                idx += 2
+                continue
+            }
+            if arg.hasPrefix("--effort=") {
+                effort = String(arg.dropFirst("--effort=".count))
+                idx += 1
+                continue
+            }
+            idx += 1
+        }
+        guard let model, AgentProviderModels.isValidID(model), !model.hasPrefix("-") else {
+            return nil
+        }
+        let validEffort: String? = effort.flatMap { raw in
+            let lower = raw.lowercased()
+            return (effortOrder.contains(lower) || lower == "none") ? lower : nil
+        }
+        return AgentModelSelection(model: model, effort: validEffort)
+    }
 
     /// Resolves a grouped `AgentModelSelection` (whose `model` may be the family's
     /// canonical `-low` variant ID) into non-conflicting `agy` CLI flags.
@@ -41,13 +86,32 @@ extension AntigravityPluginCore: AgentModelProviding {
                 throw AgentModelError("Choose a valid Antigravity effort level.")
             }
         }
+        let modelFlags = Self.nativeModelArguments(for: selection).flatMap { [$0.0, $0.1] }
+        #if os(macOS)
+            // D03: When wrapped in `CtrlXVault proxy ... -- agy <args>`, apply
+            // `--model` and `--effort` to the inner `agy` command, never to CtrlXVault.
+            if VaultLaunchSpec.unwrapProxyInvocation(command: command.command, arguments: command.args) != nil,
+               let separator = command.args.firstIndex(of: "--"),
+               separator + 1 < command.args.count {
+                let outerPrefix = Array(command.args[...(separator + 1)])
+                let innerArgs = Array(command.args[(separator + 2)...])
+                let updatedInner = AgentLaunchModelArguments.stripping(
+                    valueFlags: ["--model", "--effort"],
+                    from: innerArgs
+                ) + modelFlags
+                return LaunchCommand(
+                    command: command.command,
+                    args: outerPrefix + updatedInner,
+                    env: command.env,
+                    unsetEnvironment: command.unsetEnvironment
+                )
+            }
+        #endif
         var args = AgentLaunchModelArguments.stripping(
             valueFlags: ["--model", "--effort"],
             from: command.args
         )
-        for (flag, value) in Self.nativeModelArguments(for: selection) {
-            args += [flag, value]
-        }
+        args += modelFlags
         return LaunchCommand(
             command: command.command,
             args: args,
@@ -57,23 +121,106 @@ extension AntigravityPluginCore: AgentModelProviding {
     }
 
     public nonisolated func modelRuntimeIssue(_ context: AgentModelContext) -> String? {
-        context.discoveryVersion.map(supportsWorkflowCLI) == true ? nil : "Model controls require \(Self.supportedCLIVersions). Refresh after updating Antigravity CLI."
+        guard let version = context.discoveryVersion else {
+            return "Model controls require \(Self.supportedCLIVersions). Refresh after updating Antigravity CLI."
+        }
+        let supported = Self.supportsVerifiedRuntimeVersionCached(
+            version,
+            executable: context.discoveryExecutable,
+            environment: context.environment
+        )
+        return supported ? nil : "Model controls require \(Self.supportedCLIVersions). Refresh after updating Antigravity CLI."
+    }
+
+    public func resolveModelRuntimeIssue(_ context: AgentModelContext) async -> String? {
+        guard let version = context.discoveryVersion else {
+            return "Model controls require \(Self.supportedCLIVersions). Refresh after updating Antigravity CLI."
+        }
+        let supported = await Self.supportsVerifiedRuntimeVersionAsync(
+            version,
+            executable: context.discoveryExecutable,
+            environment: context.environment
+        )
+        return supported ? nil : "Model controls require \(Self.supportedCLIVersions). Refresh after updating Antigravity CLI."
     }
 
     public func modelOptions(_ context: AgentModelContext) async throws -> [AgentModelOption] {
+        if context.discoveryVersion != nil, let issue = await resolveModelRuntimeIssue(context) {
+            throw AgentModelError(issue)
+        }
         @Dependency(ProcessRunner.self) var process
         var environment = context.environment
         environment["TMUX_PANE"] = ""
-        var arguments = ["models"]
-        if context.invocation.providerID == "gemini" {
-            guard environment["GEMINI_API_KEY"]?.isEmpty == false else {
+        let defaultRoot = defaultConfigRootPath()
+        let rootOverride: String? = context.invocation.configurationRoots["ANTIGRAVITY_GEMINI_DIR"].flatMap { raw in
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+            return std == defaultRoot ? nil : std
+        }
+        var arguments: [String] = []
+        if let rootOverride {
+            #if os(macOS)
+                if isManagedConfigRoot(rootOverride) {
+                    let verify = accountProbe.verifyManagedIsolation
+                    let executable = context.discoveryExecutable
+                    let probeEnv = environment
+                    try await Task.detached(priority: .userInitiated) {
+                        try verify(executable, probeEnv)
+                    }.value
+                    environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+                }
+            #endif
+            arguments += ["--gemini_dir", rootOverride]
+        } else {
+            environment.removeValue(forKey: "ANTIGRAVITY_GEMINI_DIR")
+            environment.removeValue(forKey: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        }
+        let providerID = context.invocation.providerID
+        let isCustomAPIProvider: Bool = if let providerID, !providerID.isEmpty {
+            providerID == AntigravitySettings.legacyGeminiProviderID
+                || (providerID != AntigravitySettings.adcProviderID
+                    && providerID != AntigravitySettings.legacyCLIProviderID
+                    && providerID != AntigravitySettings.builtInProviderID
+                    && !providerID.hasPrefix("\(AntigravitySettings.builtInProviderID):"))
+        } else {
+            false
+        }
+        if isCustomAPIProvider {
+            let profile = settings.providers.first(where: { $0.id == providerID })
+            let envKey = profile?.environmentKey ?? "GEMINI_API_KEY"
+            guard environment[envKey]?.isEmpty == false || environment["GEMINI_API_KEY"]?.isEmpty == false else {
                 throw AgentModelError("The active Agent's Gemini API key environment is unavailable. Use /model in its terminal.")
             }
-            arguments = ["--settings", #"{"modelProvider":"gemini"}"#, "models"]
-        } else if context.invocation.providerID == "adc" {
+            var settingsPayload: [String: Any] = ["modelProvider": "gemini"]
+            if let profile, profile.customModelsEnabled == true, !profile.modelIDs.isEmpty {
+                settingsPayload["customModelsConfig"] = Self.customModelsConfigObject(modelIDs: profile.modelIDs)
+            }
+            let encoded = (try? Self.encodeInlineSettings(settingsPayload)) ?? #"{"modelProvider":"gemini"}"#
+            arguments += ["--settings", encoded, "models"]
+        } else if providerID == AntigravitySettings.adcProviderID {
             environment["AGY_ADC_AUTH"] = "true"
             environment.removeValue(forKey: "GEMINI_API_KEY")
-            arguments = ["--settings", #"{"modelProvider":""}"#, "models"]
+            arguments += ["--settings", #"{"modelProvider":""}"#, "models"]
+        } else {
+            if let providerID, !providerID.isEmpty {
+                #if os(macOS)
+                    let isExplicitOfficial = ManagedSubscriptionProviderID.isOfficialSubscription(providerID, pluginID: Self.pluginID)
+                #else
+                    let isExplicitOfficial = providerID == AntigravitySettings.builtInProviderID
+                        || providerID.hasPrefix("\(AntigravitySettings.builtInProviderID):")
+                #endif
+                if isExplicitOfficial {
+                    #if os(macOS)
+                        for key in ManagedAccountPlugin.antigravity.unsetAPIEnvironmentKeys {
+                            environment.removeValue(forKey: key)
+                        }
+                    #endif
+                    // R16: Explicit official Google subscription queries must
+                    // override any persisted `"modelProvider":"gemini"` on disk,
+                    // while implicit native queries (`providerID == nil`) stay untouched.
+                    arguments += ["--settings", #"{"modelProvider":""}"#]
+                }
+            }
+            arguments.append("models")
         }
         let result = try await process.runWithExactEnvironment(context.discoveryExecutable, arguments, environment, 15, 2 * 1_024 * 1_024, nil)
         guard result.isSuccess, !result.outputTruncated else { throw AgentModelError("Antigravity could not list its models. Check its login in the terminal.") }

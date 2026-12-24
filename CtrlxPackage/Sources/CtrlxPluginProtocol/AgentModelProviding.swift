@@ -84,6 +84,10 @@ public protocol AgentModelProviding: PluginCore {
     nonisolated var modelDiscoveryCommand: String? { get }
     nonisolated var modelComposer: AgentWorkflowComposer { get }
     nonisolated func modelRuntimeIssue(_ context: AgentModelContext) -> String?
+    /// Async variant allowing plugins that perform empirical binary probes
+    /// (e.g., Antigravity newer releases, `R15`) to check compatibility off the
+    /// main thread without blocking `@MainActor` UI paths.
+    func resolveModelRuntimeIssue(_ context: AgentModelContext) async -> String?
     func modelOptions(_ context: AgentModelContext) async throws -> [AgentModelOption]
     nonisolated func modelSelection(lines: [String], models: [AgentModelOption]) -> AgentModelSelection?
     nonisolated func modelSwitchIssue(lines: [String], models: [AgentModelOption]) -> String?
@@ -145,6 +149,10 @@ public extension AgentModelProviding {
         beforeWrite _: @escaping AgentControlBeforeWrite
     ) async -> AgentControlWriteOutcome<AgentModelSelection> {
         .unsupported(reason: "Native model switching is not supported by this Agent.")
+    }
+
+    func resolveModelRuntimeIssue(_ context: AgentModelContext) async -> String? {
+        modelRuntimeIssue(context)
     }
 }
 

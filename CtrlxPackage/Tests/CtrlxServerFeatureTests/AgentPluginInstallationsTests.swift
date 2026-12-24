@@ -1244,6 +1244,9 @@
             let blockDuringList = operation == "uninstall" ? "1" : "0"
             let script = """
             #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then
+              shift 2
+            fi
             state="before_stop"
             if [ -f "\(stopMarker.path)" ]; then
               state="after_stop"
@@ -1376,7 +1379,12 @@
             let isUninstall = operation == "uninstall" ? "1" : "0"
             let script = """
             #!/bin/sh
-            root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            if [ "$1" = "--gemini_dir" ]; then
+              root="$2"
+              shift 2
+            else
+              root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            fi
             state="before_stop"
             if [ -f "\(stopMarker.path)" ]; then
               state="after_stop"
@@ -1546,7 +1554,12 @@
             let fakeAgy = tmp.appendingPathComponent("fake-agy")
             let script = """
             #!/bin/sh
-            root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            if [ "$1" = "--gemini_dir" ]; then
+              root="$2"
+              shift 2
+            else
+              root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            fi
             printf '%s|%s\\n' "$root" "$*" >> "\(callsLog.path)"
             if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
               ver="0.1.0"
@@ -1720,7 +1733,12 @@
             let fakeAgy = tmp.appendingPathComponent("fake-agy")
             let script = """
             #!/bin/sh
-            root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            if [ "$1" = "--gemini_dir" ]; then
+              root="$2"
+              shift 2
+            else
+              root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            fi
             printf '%s|%s\\n' "$root" "$*" >> "\(callsLog.path)"
             if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
               ver="0.1.0"
@@ -1887,7 +1905,12 @@
 
             let oldScript = """
             #!/bin/sh
-            root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            if [ "$1" = "--gemini_dir" ]; then
+              root="$2"
+              shift 2
+            else
+              root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            fi
             printf 'old|%s|%s\\n' "$root" "$*" >> "\(callsLog.path)"
             if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
               ver="0.1.0"
@@ -1923,7 +1946,12 @@
             """
             let newScript = """
             #!/bin/sh
-            root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            if [ "$1" = "--gemini_dir" ]; then
+              root="$2"
+              shift 2
+            else
+              root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            fi
             printf 'new|%s|%s\\n' "$root" "$*" >> "\(callsLog.path)"
             if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
               ver="0.1.0"
@@ -2071,6 +2099,9 @@
             let fakeAgy = tmp.appendingPathComponent("fake-agy")
             let script = """
             #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then
+              shift 2
+            fi
             printf '%s\\n' "$*" >> "\(callsLog.path)"
             if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
               ver="0.1.0"
@@ -2249,7 +2280,12 @@
             let fakeAgy = tmp.appendingPathComponent("fake-agy")
             let script = """
             #!/bin/sh
-            root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            if [ "$1" = "--gemini_dir" ]; then
+              root="$2"
+              shift 2
+            else
+              root="${ANTIGRAVITY_GEMINI_DIR:-default}"
+            fi
             printf '%s|%s\\n' "$root" "$*" >> "\(callsLog.path)"
             if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
               sleep 0.1

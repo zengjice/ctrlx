@@ -364,7 +364,7 @@ extension AppCoordinator {
             let catalogStart = ContinuousClock.now
             do {
                 let context = try await processes.modelContext(pid, runtime, resolved.info.currentPath, provider.modelDiscoveryCommand)
-                if let issue = provider.modelRuntimeIssue(context) {
+                if let issue = await provider.resolveModelRuntimeIssue(context) {
                     guard context.discoveryVersion?.isEmpty == false else {
                         throw AgentModelError(issue)
                     }

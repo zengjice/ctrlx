@@ -112,10 +112,10 @@ struct VaultSetCommand: AsyncParsableCommand {
         commandName: "set",
         abstract: "Store an HTTPS-bound API key in CtrlXVault (requires Touch ID; reads secret from TTY or stdin)"
     )
-    @Option(name: .long, help: "Plugin ID: codex or claude-code") var plugin: String
+    @Option(name: .long, help: "Plugin ID: codex, claude-code, or antigravity") var plugin: String
     @Option(name: .long, help: "Custom provider ID (must not use reserved subscription prefixes)") var provider: String
     @Option(name: .long, help: "Pinned upstream HTTPS base URL") var url: String
-    @Option(name: .long, help: "Auth header: bearer, api-key, or auth-token") var auth: String
+    @Option(name: .long, help: "Auth header: bearer, api-key, auth-token, or x-goog-api-key") var auth: String
     @OptionGroup var options: GlobalOptions
 
     func run() async throws {
@@ -127,7 +127,7 @@ struct VaultSetCommand: AsyncParsableCommand {
             throw ValidationError("Invalid custom provider ID '\(provider)'.")
         }
         guard let parsedAuth = VaultAuthHeader.fromCLIFlag(auth) else {
-            throw ValidationError("Unsupported --auth '\(auth)'. Use bearer, api-key, or auth-token.")
+            throw ValidationError("Unsupported --auth '\(auth)'. Use bearer, api-key, auth-token, or x-goog-api-key.")
         }
         let authHeader: VaultAuthHeader
         switch resolvedPlugin {
@@ -137,10 +137,18 @@ struct VaultSetCommand: AsyncParsableCommand {
             }
             authHeader = .authorizationBearer
         case .claudeCode:
+            guard parsedAuth != .xGoogAPIKey else {
+                throw ValidationError("Claude Code providers support --auth api-key or --auth auth-token.")
+            }
             // Normalize `--auth bearer` for Claude Code to `.anthropicAuthToken`
             // so `ANTHROPIC_AUTH_TOKEN` and the proxy's `Authorization: Bearer`
             // header always stay aligned.
             authHeader = parsedAuth == .xAPIKey ? .xAPIKey : .anthropicAuthToken
+        case .antigravity:
+            guard parsedAuth == .xGoogAPIKey else {
+                throw ValidationError("Antigravity providers only support --auth x-goog-api-key.")
+            }
+            authHeader = .xGoogAPIKey
         }
         let normalizedURL: String
         do {
@@ -192,7 +200,7 @@ struct VaultListCommand: AsyncParsableCommand {
         commandName: "ls",
         abstract: "List non-secret CtrlXVault provider bindings"
     )
-    @Option(name: .long, help: "Filter by plugin ID: codex or claude-code") var plugin: String?
+    @Option(name: .long, help: "Filter by plugin ID: codex, claude-code, or antigravity") var plugin: String?
     @OptionGroup var options: GlobalOptions
 
     func run() async throws {
@@ -227,7 +235,7 @@ struct VaultRemoveCommand: AsyncParsableCommand {
         commandName: "rm",
         abstract: "Delete a stored API key from CtrlXVault (requires Touch ID)"
     )
-    @Option(name: .long, help: "Plugin ID: codex or claude-code") var plugin: String
+    @Option(name: .long, help: "Plugin ID: codex, claude-code, or antigravity") var plugin: String
     @Option(name: .long, help: "Provider ID") var provider: String
     @OptionGroup var options: GlobalOptions
 
@@ -259,7 +267,7 @@ struct VaultMigrateCommand: AsyncParsableCommand {
         commandName: "migrate",
         abstract: "Interactively migrate legacy login.keychain-db provider API keys into CtrlXVault"
     )
-    @Option(name: .long, help: "Optional plugin filter: codex or claude-code") var plugin: String?
+    @Option(name: .long, help: "Optional plugin filter: codex, claude-code, or antigravity") var plugin: String?
     @Flag(name: .customLong("delete-legacy"), help: "Delete legacy login Keychain entry after confirmed Vault migration") var deleteLegacy = false
     @OptionGroup var options: GlobalOptions
 
@@ -467,17 +475,50 @@ struct VaultMigrationEngine: Sendable {
 
         for item in plugins {
             let settingsURL = settingsURLForPlugin(item.pluginID)
-            guard let initialProviders = readSettings(at: settingsURL)?.providers else {
+            let initialState = readSettingsState(at: settingsURL)
+            var candidateIDs: [String]
+            switch initialState {
+            case .invalid:
+                continue
+            case .missing:
+                candidateIDs = []
+            case let .loaded(_, providers):
+                candidateIDs = providers.compactMap { $0["id"] as? String }
+            }
+            // D04: Legacy single-key Antigravity configs have no `providers[]`
+            // entry yet; synthesize the official "gemini" candidate whenever a
+            // legacy Keychain item or pending checkpoint exists.
+            if item == .antigravity, !candidateIDs.contains(Self.legacyGeminiProviderID) {
+                let legacyAccount = VaultLaunchSpec.keychainAccount(
+                    pluginID: item.pluginID,
+                    providerID: Self.legacyGeminiProviderID
+                )
+                let hasCheckpoint = loadCheckpoint(
+                    pluginID: item.pluginID,
+                    providerID: Self.legacyGeminiProviderID
+                ) != nil
+                let shouldSynthesize: Bool = if hasCheckpoint {
+                    true
+                } else {
+                    switch readLegacy(legacyAccount) {
+                    case let .found(secret): !secret.isEmpty
+                    case .failed: true
+                    case .notFound: false
+                    }
+                }
+                if shouldSynthesize {
+                    candidateIDs.append(Self.legacyGeminiProviderID)
+                }
+            }
+            guard !candidateIDs.isEmpty else {
                 continue
             }
-            let candidateIDs = initialProviders.compactMap { $0["id"] as? String }
 
             for providerID in candidateIDs {
                 // Re-read fresh settings before each item so prior or concurrent
                 // edits are respected.
                 guard
-                    let current = readSettings(at: settingsURL),
-                    let profile = current.providers.first(where: { ($0["id"] as? String) == providerID }),
+                    let profile = resolveCandidateProfile(at: settingsURL, plugin: item, providerID: providerID),
                     let baseURL = profile["base_url"] as? String else {
                     skipped.append(.object([
                         "plugin_id": .string(item.pluginID),
@@ -1047,6 +1088,23 @@ struct VaultMigrationEngine: Sendable {
         return entry
     }
 
+    private static let legacyGeminiProviderID = "gemini"
+    private static let officialGeminiBaseURL = "https://generativelanguage.googleapis.com"
+
+    private static func synthesizedGeminiProfileDict(storageMode: String? = nil) -> [String: Any] {
+        var dict: [String: Any] = [
+            "id": legacyGeminiProviderID,
+            "name": "Gemini API",
+            "base_url": officialGeminiBaseURL,
+            "model": "",
+            "environment_key": "GEMINI_API_KEY",
+        ]
+        if let storageMode {
+            dict["storage_mode"] = storageMode
+        }
+        return dict
+    }
+
     private func isSettingsUnchanged(
         at url: URL,
         plugin: ManagedAccountPlugin,
@@ -1055,8 +1113,7 @@ struct VaultMigrationEngine: Sendable {
         expectedAuthHeader: VaultAuthHeader
     ) -> Bool {
         guard
-            let latest = readSettings(at: url),
-            let profile = latest.providers.first(where: { ($0["id"] as? String) == providerID }),
+            let profile = resolveCandidateProfile(at: url, plugin: plugin, providerID: providerID),
             let currentBaseURL = profile["base_url"] as? String,
             let currentNormalized = try? VaultLaunchSpec.normalizedBaseURLString(currentBaseURL) else {
             return false
@@ -1114,22 +1171,64 @@ struct VaultMigrationEngine: Sendable {
         case conflict
     }
 
-    private func readSettings(at url: URL) -> (root: [String: Any], providers: [[String: Any]])? {
+    private enum SettingsReadState {
+        case missing
+        case invalid
+        case loaded(root: [String: Any], providers: [[String: Any]])
+    }
+
+    private func readSettingsState(at url: URL) -> SettingsReadState {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .missing
+        }
         guard
             let data = try? Data(contentsOf: url),
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let providers = root["providers"] as? [[String: Any]] else {
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .invalid
+        }
+        if let rawProviders = root["providers"] {
+            guard let providers = rawProviders as? [[String: Any]] else {
+                return .invalid
+            }
+            return .loaded(root: root, providers: providers)
+        }
+        return .loaded(root: root, providers: [])
+    }
+
+    private func resolveCandidateProfile(
+        at url: URL,
+        plugin: ManagedAccountPlugin,
+        providerID: String
+    ) -> [String: Any]? {
+        switch readSettingsState(at: url) {
+        case .invalid:
+            return nil
+        case .missing:
+            if plugin == .antigravity && providerID == Self.legacyGeminiProviderID {
+                return Self.synthesizedGeminiProfileDict()
+            }
+            return nil
+        case let .loaded(_, providers):
+            if let existing = providers.first(where: { ($0["id"] as? String) == providerID }) {
+                return existing
+            }
+            if plugin == .antigravity && providerID == Self.legacyGeminiProviderID {
+                return Self.synthesizedGeminiProfileDict()
+            }
             return nil
         }
-        return (root, providers)
     }
 
     private func expectedAuthHeader(plugin: ManagedAccountPlugin, profile: [String: Any]) -> VaultAuthHeader {
-        if plugin == .claudeCode {
+        switch plugin {
+        case .claudeCode:
             let kind = profile["auth_kind"] as? String
             return kind == "auth_token" ? .anthropicAuthToken : .xAPIKey
+        case .antigravity:
+            return .xGoogAPIKey
+        case .codex:
+            return .authorizationBearer
         }
-        return .authorizationBearer
     }
 
     private func mergeStorageModeIfUnchanged(
@@ -1139,21 +1238,54 @@ struct VaultMigrationEngine: Sendable {
         expectedNormalizedURL: String,
         expectedAuthHeader: VaultAuthHeader
     ) throws -> MergeOutcome {
-        guard var latest = readSettings(at: url) else {
+        var root: [String: Any]
+        var providers: [[String: Any]]
+        switch readSettingsState(at: url) {
+        case .invalid:
+            return .conflict
+        case .missing:
+            guard plugin == .antigravity && providerID == Self.legacyGeminiProviderID else {
+                return .conflict
+            }
+            root = [:]
+            providers = []
+        case let .loaded(loadedRoot, loadedProviders):
+            root = loadedRoot
+            providers = loadedProviders
+        }
+
+        if let idx = providers.firstIndex(where: { ($0["id"] as? String) == providerID }) {
+            guard
+                let currentBaseURL = providers[idx]["base_url"] as? String,
+                let currentNormalized = try? VaultLaunchSpec.normalizedBaseURLString(currentBaseURL),
+                currentNormalized == expectedNormalizedURL,
+                self.expectedAuthHeader(plugin: plugin, profile: providers[idx]) == expectedAuthHeader else {
+                return .conflict
+            }
+            providers[idx]["storage_mode"] = VaultProviderStorageMode.vaultDataProtection.rawValue
+        } else if plugin == .antigravity && providerID == Self.legacyGeminiProviderID {
+            guard
+                expectedNormalizedURL == Self.officialGeminiBaseURL,
+                expectedAuthHeader == .xGoogAPIKey else {
+                return .conflict
+            }
+            providers.append(Self.synthesizedGeminiProfileDict(storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue))
+            if root["default_provider_id"] == nil,
+               (root["native_authentication"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == Self.legacyGeminiProviderID {
+                root["default_provider_id"] = Self.legacyGeminiProviderID
+                root.removeValue(forKey: "native_authentication")
+            }
+        } else {
             return .conflict
         }
-        guard
-            let idx = latest.providers.firstIndex(where: { ($0["id"] as? String) == providerID }),
-            let currentBaseURL = latest.providers[idx]["base_url"] as? String,
-            let currentNormalized = try? VaultLaunchSpec.normalizedBaseURLString(currentBaseURL),
-            currentNormalized == expectedNormalizedURL,
-            self.expectedAuthHeader(plugin: plugin, profile: latest.providers[idx]) == expectedAuthHeader else {
-            return .conflict
-        }
-        latest.providers[idx]["storage_mode"] = VaultProviderStorageMode.vaultDataProtection.rawValue
-        latest.root["providers"] = latest.providers
+        root["providers"] = providers
         do {
-            let encoded = try JSONSerialization.data(withJSONObject: latest.root, options: [.prettyPrinted, .sortedKeys])
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let encoded = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
             try encoded.write(to: url, options: .atomic)
             return .updated
         } catch {

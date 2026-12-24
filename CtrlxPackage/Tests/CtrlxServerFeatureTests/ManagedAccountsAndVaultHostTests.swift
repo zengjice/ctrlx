@@ -1,4 +1,5 @@
 #if os(macOS)
+    import AntigravityPluginCore
     import ClaudeCodePluginCore
     import CodexPluginCore
     @testable import CtrlxCommon
@@ -1934,6 +1935,247 @@
                 #expect(try await secrets.loadSecret(legacyAccount) == "sk-legacy-A")
             }
         }
+
+        // MARK: - Antigravity Host Managed Accounts, Legacy Gemini Migration (D02/D04/D08)
+
+        @Test("Antigravity Host enriched presentation, default clearing native_authentication, and legacy gemini migration synthesis")
+        func antigravityHostEnrichedPresentationDefaultSwitchAndLegacyMigration() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-agy-host-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            let agySettingsURL = root.appendingPathComponent("state/plugins/antigravity/settings.json")
+            try FileManager.default.createDirectory(at: agySettingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            // Legacy settings with NO providers[] and native_authentication == "gemini".
+            try Data(#"{"command_path":"agy","native_authentication":"gemini"}"#.utf8).write(to: agySettingsURL)
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let g1 = try registry.allocateAccount(pluginID: "antigravity", alias: "Work Google")
+            try registry.registerAccount(g1)
+
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            let secrets = SecretsService.inMemory()
+            try await secrets.storeSecret("AIza-HOST-LEGACY", AntigravityAuthentication.geminiKeychainAccount)
+
+            let capturedAuth = LockIsolated<VaultAuthHeader?>(nil)
+            let mockVault = VaultHelperClient(
+                resolveBinaryURL: { URL(fileURLWithPath: "/tmp/CtrlXVault") },
+                status: { .available(accessGroup: "TEAM.com.gravtice.ctrlx.vault", teamID: "TEAM") },
+                setSecret: { plugin, provider, url, auth, _ in
+                    capturedAuth.setValue(auth)
+                    return VaultProviderMetadata(pluginID: plugin, providerID: provider, allowedBaseUrl: url, authHeader: auth, revision: "rev-set")
+                },
+                setSecretIfAbsent: { plugin, provider, url, auth, _ in
+                    capturedAuth.setValue(auth)
+                    return VaultProviderMetadata(pluginID: plugin, providerID: provider, allowedBaseUrl: url, authHeader: auth, revision: "rev-mig")
+                },
+                removeSecret: { _, _ in },
+                removeSecretIfRevision: { _, _, _ in true },
+                preflight: { _, _, _ in },
+                exists: { _, _, _, _ in true },
+                existsWithRevision: { _, _, _, _, _ in true },
+                authorizeSession: { _, _, _, _ in throw VaultError.userCancelled }
+            )
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = secrets
+                $0[VaultHelperClient.self] = mockVault
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                // 1. Enriched presentation exposes google, google:g1, adc, and legacy gemini with legacy default resolved.
+                let initial = coordinator.enrichedProviderPresentation(id: "antigravity")
+                #expect(initial.options.contains(where: { $0.id == "google" && $0.kind == .officialSubscription }))
+                #expect(initial.options.contains(where: { $0.id == "google:g1" && $0.name == "Google · Work Google" }))
+                #expect(initial.options.contains(where: { $0.id == "adc" && $0.kind == nil }))
+                #expect(initial.options.contains(where: { $0.id == "gemini" && $0.kind == .customAPI }))
+                #expect(initial.defaultProviderID == "gemini")
+
+                // 2. D04: Migrating legacy "gemini" without providers[] synthesizes official Gemini profile with x-goog-api-key.
+                try await coordinator.migrateLegacyProviderToVault(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    baseURL: AntigravitySettings.officialGeminiBaseURL,
+                    authHeader: .xGoogAPIKey,
+                    deleteLegacy: false
+                )
+                #expect(capturedAuth.value == .xGoogAPIKey)
+                let afterMigrate = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: "antigravity"))
+                #expect(afterMigrate.providers.contains(where: {
+                    $0.id == "gemini"
+                        && $0.baseURL == AntigravitySettings.officialGeminiBaseURL
+                        && $0.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                }))
+                #expect(afterMigrate.defaultProviderID == "gemini")
+                #expect(afterMigrate.nativeAuthentication.isEmpty)
+
+                // 3. D02: Switching default to managed subscription clears both defaultProviderID & nativeAuthentication.
+                try await coordinator.setDefaultProviderSelection(pluginID: "antigravity", providerID: "google:g1")
+                let afterSwitch = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: "antigravity"))
+                #expect(afterSwitch.defaultProviderID == nil)
+                #expect(afterSwitch.nativeAuthentication.isEmpty)
+                #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "google:g1")
+
+                // 4. AgentProviderSaveWorkflow stores x-goog-api-key for new Antigravity Vault providers.
+                capturedAuth.setValue(nil)
+                var draft = AgentProviderDraft(pluginID: "antigravity")
+                draft.name = "Custom Gemini GW"
+                draft.baseURL = "https://custom-gemini.example"
+                draft.model = "gemini-2.5-pro"
+                let saveErr = await AgentProviderSaveWorkflow.commit(
+                    pluginID: "antigravity",
+                    original: nil,
+                    draft: draft,
+                    trimmedKey: "AIza-NEW-KEY",
+                    usesWriteOnlyVault: true,
+                    isExistingVaultManaged: false,
+                    isLoopback: false,
+                    isClaude: false,
+                    secrets: secrets,
+                    vaultHelper: mockVault,
+                    persistSettings: { _ in nil },
+                    rollbackSettings: { _, _ in }
+                )
+                #expect(saveErr == nil)
+                #expect(capturedAuth.value == .xGoogAPIKey)
+
+                // 5. R03: Removing g1 and adding g2 with alias "g1" must NOT let stale "google:g1" hijack g2!
+                _ = try registry.removeAccount(pluginID: "antigravity", id: g1.id, expectedPath: g1.path, purgeDirectory: true)
+                let g2 = try registry.allocateAccount(pluginID: "antigravity", alias: "g1")
+                try registry.registerAccount(g2)
+                await #expect(throws: VaultError.self) {
+                    try await coordinator.setDefaultProviderSelection(pluginID: "antigravity", providerID: "google:g1")
+                }
+            }
+        }
+
+        // MARK: - R15 & R16: Orbie / Provider Model Discovery Propagates Managed Config Root & Uses Async Version Probe
+
+        @Test
+        func orbieAndProviderModelDiscoveryPropagatesManagedConfigRootAndCachesSeparately() async throws {
+            let root = URL(fileURLWithPath: "/tmp/cx-r16-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let g1 = try registry.allocateAccount(pluginID: "antigravity", alias: "Enterprise")
+            try registry.registerAccount(g1)
+
+            // Unit check of root extraction from env + CLI flags across plugins.
+            let extracted = AppCoordinator.modelConfigurationRoots(
+                from: ["CODEX_HOME": "/tmp/c1", "CLAUDE_CONFIG_DIR": "/tmp/k1"],
+                arguments: ["--gemini_dir", g1.path, "--no-server"]
+            )
+            #expect(extracted["CODEX_HOME"] == "/tmp/c1")
+            #expect(extracted["CLAUDE_CONFIG_DIR"] == "/tmp/k1")
+            #expect(extracted["ANTIGRAVITY_GEMINI_DIR"] == g1.path)
+
+            // End-to-end AppCoordinator.cachedOrbieProviderModels / agentProviderModels:
+            // Default (`google`) vs managed (`google:g1`) query distinct config roots and return distinct catalogs!
+            let defaultCatalog = Data("gemini-default-pro\tDefault Pro\n".utf8)
+            let g1Catalog = Data("gemini-enterprise-ultra\tEnterprise Ultra\n".utf8)
+
+            let observedG1Env = LockIsolated<String?>(nil)
+            let observedDefaultArgs = LockIsolated<[String]>([])
+            let observedG1Args = LockIsolated<[String]>([])
+            let probeRanOffMainThread = LockIsolated<Bool>(false)
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[AgentCLIClient.self].inspect = { _, _ in
+                    .available(path: "/fixture/agy", version: "1.7.0")
+                }
+                $0[AgentResumeExecutableClient.self].resolve = { _, _ in "/fixture/agy" }
+                $0[WorkspaceAgentProcessClient.self].version = { _ in "1.7.0" }
+                $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                $0[AntigravityAccountProbeClient.self].verifyManagedIsolation = { _, _ in }
+                $0[AntigravityAccountProbeClient.self].isIsolatedNewerVersionCached = { _, _ in false }
+                $0[AntigravityAccountProbeClient.self].supportsIsolatedNewerVersion = { _, _ in
+                    if !Thread.isMainThread {
+                        probeRanOffMainThread.setValue(true)
+                    }
+                    return true
+                }
+                $0[ProcessRunner.self].run = { _, args, _, _ in
+                    if args == ["--version"] {
+                        return ProcessResult(exitCode: 0, stdout: Data("1.7.0\n".utf8), stderr: Data())
+                    }
+                    return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("unexpected run \(args)".utf8))
+                }
+                $0[ProcessRunner.self].runWithExactEnvironment = { _, args, env, _, _, _ in
+                    if args.contains("--gemini_dir"), args.contains(g1.path) {
+                        observedG1Args.setValue(args)
+                        observedG1Env.setValue(env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"])
+                        return ProcessResult(exitCode: 0, stdout: g1Catalog, stderr: Data())
+                    }
+                    observedDefaultArgs.setValue(args)
+                    return ProcessResult(exitCode: 0, stdout: defaultCatalog, stderr: Data())
+                }
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state"))
+                let pluginRegistry = PluginRegistry()
+                let agyCore = AntigravityPluginCore(sidecar: StubAntigravitySidecar())
+                pluginRegistry.installCoreForTesting("antigravity", core: agyCore)
+                coordinator.pluginRegistry = pluginRegistry
+
+                let g1Models = try await coordinator.cachedOrbieProviderModels(
+                    pluginID: "antigravity",
+                    providerID: "google:g1",
+                    refresh: true
+                )
+                #expect(g1Models.map(\.id) == ["gemini-enterprise-ultra"])
+                #expect(observedG1Args.value.contains("--gemini_dir"))
+                #expect(observedG1Args.value.contains(g1.path))
+                #expect(observedG1Args.value.contains("--settings"))
+                #expect(observedG1Args.value.contains(#"{"modelProvider":""}"#))
+                #expect(observedG1Env.value == "1")
+                #expect(probeRanOffMainThread.value)
+
+                let defaultModels = try await coordinator.cachedOrbieProviderModels(
+                    pluginID: "antigravity",
+                    providerID: "google",
+                    refresh: true
+                )
+                #expect(defaultModels.map(\.id) == ["gemini-default-pro"])
+                #expect(!observedDefaultArgs.value.contains("--gemini_dir"))
+                #expect(observedDefaultArgs.value.contains("--settings"))
+                #expect(observedDefaultArgs.value.contains(#"{"modelProvider":""}"#))
+
+                // Implicit CLI configuration (`providerID: nil`) must NOT inject modelProvider:"".
+                let implicitModels = try await coordinator.agentProviderModels(
+                    pluginID: "antigravity",
+                    providerID: nil
+                )
+                #expect(implicitModels.map(\.id) == ["gemini-default-pro"])
+                #expect(!observedDefaultArgs.value.contains("--settings"))
+            }
+        }
+    }
+
+    private actor StubAntigravitySidecar: PluginCore {
+        func initialize(_: PluginEnv, host _: any PluginHost) { }
+        func handleIngress(_: IngressFrame) -> PluginEvent? { nil }
+        func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) { }
+        func refreshProjects() { }
+        func commandForLaunch(projectPath _: String) -> LaunchCommand? {
+            LaunchCommand(command: "/fixture/agy", args: AntigravityPluginCore.terminalLaunchArguments, env: [:])
+        }
+        func install(configRoot _: String?) -> InstallResult { .alreadyInstalled }
+        func uninstall(configRoot _: String?) { }
+        func installStatus(configRoot _: String?) -> PluginInstallStatus { .installed(version: "0.2.17") }
+        func applySettings(_: Data) -> SettingsResult { .applied }
+        func shutdown() { }
     }
 
     private actor DummyHostForTests: PluginHost {

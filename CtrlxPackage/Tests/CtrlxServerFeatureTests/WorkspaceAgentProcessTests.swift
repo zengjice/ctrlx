@@ -328,6 +328,48 @@ struct WorkspaceAgentProcessTests {
         }
     }
 
+    @Test("D08: Antigravity --gemini_dir argv is parsed into configurationRoots and rejects conflicts with ANTIGRAVITY_GEMINI_DIR")
+    func antigravityGeminiDirArgvParsingAndConflictRejection() throws {
+        // 1. Flag-only (--gemini_dir /path and --gemini_dir=/path) populates ANTIGRAVITY_GEMINI_DIR.
+        let splitFlag = try WorkspaceAgentProcessArguments.parse(arguments(
+            ["agy", "--gemini_dir", "/Users/test/.ctrlx/a/g1", "--no-server"],
+            environment: ["PATH=/usr/bin"],
+            executable: "/tools/agy"
+        ))
+        #expect(splitFlag.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == "/Users/test/.ctrlx/a/g1")
+
+        let equalsFlag = try WorkspaceAgentProcessArguments.parse(arguments(
+            ["agy", "--gemini_dir=/Users/test/.ctrlx/a/g2"],
+            environment: ["PATH=/usr/bin"],
+            executable: "/tools/agy"
+        ))
+        #expect(equalsFlag.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == "/Users/test/.ctrlx/a/g2")
+
+        // 2. Matching flag + environment agrees cleanly.
+        let matching = try WorkspaceAgentProcessArguments.parse(arguments(
+            ["agy", "--gemini_dir", "/Users/test/.ctrlx/a/g1"],
+            environment: ["PATH=/usr/bin", "ANTIGRAVITY_GEMINI_DIR=/Users/test/.ctrlx/a/g1"],
+            executable: "/tools/agy"
+        ))
+        #expect(matching.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] == "/Users/test/.ctrlx/a/g1")
+
+        // 3. Conflicting flag vs environment or relative flag is rejected.
+        #expect(throws: WorkspaceRecoveryError.self) {
+            try WorkspaceAgentProcessArguments.parse(arguments(
+                ["agy", "--gemini_dir", "/Users/test/.ctrlx/a/g1"],
+                environment: ["PATH=/usr/bin", "ANTIGRAVITY_GEMINI_DIR=/Users/test/.ctrlx/a/g2"],
+                executable: "/tools/agy"
+            ))
+        }
+        #expect(throws: WorkspaceRecoveryError.self) {
+            try WorkspaceAgentProcessArguments.parse(arguments(
+                ["agy", "--gemini_dir", "relative/dir"],
+                environment: ["PATH=/usr/bin"],
+                executable: "/tools/agy"
+            ))
+        }
+    }
+
     @Test("In-place updater .old backups fall back to the original launch path across canonical dirs and symlinks")
     func resolvedExecutablePrefersOriginalOverUpdaterBackup() {
         let resolvePath: (String) -> String = { path in

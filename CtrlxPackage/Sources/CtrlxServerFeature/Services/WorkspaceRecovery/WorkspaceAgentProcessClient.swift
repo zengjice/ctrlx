@@ -416,7 +416,73 @@ enum WorkspaceAgentProcessArguments {
         // macOS may return only argv for protected processes. That is not
         // evidence that CODEX_HOME / CLAUDE_CONFIG_DIR was unset.
         guard hasEnvironment else { throw WorkspaceRecoveryError("The Agent process environment is unavailable; its configuration directory cannot be verified.") }
-        if providerID == "adc", URL(fileURLWithPath: executable).lastPathComponent == "agy" {
+        let execBase = URL(fileURLWithPath: executable).lastPathComponent
+        let isAntigravity = execBase == "agy"
+            || AgentResumeExecutableClient.updaterBackupBaseName(for: execBase) == "agy"
+            || arguments.first.map { URL(fileURLWithPath: $0).lastPathComponent == "agy" } == true
+        if isAntigravity {
+            // D08: Parse `--gemini_dir` and `--app_data_dir` from `agy` argv and
+            // reconcile with environment variables, rejecting conflicts unambiguously.
+            var argGeminiDir: String?
+            var argAppDataDir: String?
+            var argIndex = 1
+            while argIndex < arguments.count {
+                let arg = arguments[argIndex]
+                if arg == "--" { break }
+                if arg == "--gemini_dir" || arg == "--gemini-dir" {
+                    guard argIndex + 1 < arguments.count else {
+                        throw WorkspaceRecoveryError("The Antigravity --gemini_dir argument is incomplete.")
+                    }
+                    let val = arguments[argIndex + 1]
+                    guard val.hasPrefix("/"), !val.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                        throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
+                    }
+                    if let existing = argGeminiDir, URL(fileURLWithPath: existing).standardizedFileURL != URL(fileURLWithPath: val).standardizedFileURL {
+                        throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
+                    }
+                    argGeminiDir = val
+                    argIndex += 2
+                    continue
+                }
+                if arg.hasPrefix("--gemini_dir=") || arg.hasPrefix("--gemini-dir=") {
+                    let val = String(arg.dropFirst("--gemini_dir=".count))
+                    guard val.hasPrefix("/"), !val.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                        throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
+                    }
+                    if let existing = argGeminiDir, URL(fileURLWithPath: existing).standardizedFileURL != URL(fileURLWithPath: val).standardizedFileURL {
+                        throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
+                    }
+                    argGeminiDir = val
+                    argIndex += 1
+                    continue
+                }
+                if arg == "--app_data_dir" || arg == "--app-data-dir" {
+                    guard argIndex + 1 < arguments.count else {
+                        throw WorkspaceRecoveryError("The Antigravity --app_data_dir argument is incomplete.")
+                    }
+                    argAppDataDir = arguments[argIndex + 1]
+                    argIndex += 2
+                    continue
+                }
+                if arg.hasPrefix("--app_data_dir=") || arg.hasPrefix("--app-data-dir=") {
+                    argAppDataDir = String(arg.dropFirst("--app_data_dir=".count))
+                    argIndex += 1
+                    continue
+                }
+                argIndex += 1
+            }
+            if let argAppDataDir, !argAppDataDir.isEmpty {
+                roots["ANTIGRAVITY_APP_DATA_DIR"] = argAppDataDir
+            }
+            if let argGeminiDir {
+                if let envGeminiDir = roots["ANTIGRAVITY_GEMINI_DIR"],
+                   URL(fileURLWithPath: envGeminiDir).standardizedFileURL != URL(fileURLWithPath: argGeminiDir).standardizedFileURL {
+                    throw WorkspaceRecoveryError("The Agent configuration directory conflicts between --gemini_dir and ANTIGRAVITY_GEMINI_DIR.")
+                }
+                roots["ANTIGRAVITY_GEMINI_DIR"] = argGeminiDir
+            }
+        }
+        if providerID == "adc", isAntigravity {
             guard adcLocations.count <= 1 else { throw WorkspaceRecoveryError("The native ADC credential file is ambiguous.") }
             if let location = adcLocations.first, !location.isEmpty {
                 guard location.hasPrefix("/"), !location.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {

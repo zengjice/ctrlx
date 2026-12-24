@@ -1533,8 +1533,10 @@
             try registry.registerAccount(c1)
             let c2 = try registry.allocateAccount(pluginID: "codex", alias: "openai")
             try registry.registerAccount(c2)
-            let c3 = try registry.allocateAccount(pluginID: "codex", alias: "openai:c99")
+            let c3 = try registry.allocateAccount(pluginID: "codex", alias: "team:alpha")
             try registry.registerAccount(c3)
+            let c4 = try registry.allocateAccount(pluginID: "codex", alias: "openai:c99")
+            try registry.registerAccount(c4)
 
             let k1 = try registry.allocateAccount(pluginID: "claude-code", alias: "work")
             try registry.registerAccount(k1)
@@ -1551,12 +1553,31 @@
             )
             #expect(runAliasCodex.providerID == "openai:c2")
 
+            try registry.setDefaultAccount(pluginID: "codex", identifier: "team:alpha")
+            #expect(try registry.load().defaultAccountID["codex"] == c3.id)
             let runColonAlias = try registry.resolveLaunchTarget(
                 pluginID: "codex",
-                explicitSelector: "openai:c99",
+                explicitSelector: "team:alpha",
                 explicitSelectorKind: .accountIdentifier
             )
             #expect(runColonAlias.providerID == "openai:c3")
+
+            // R03: A valid scoped subscription Provider ID (`openai:c99`) strictly matches
+            // immutable short ID `c99` and NEVER falls back to an account aliased `openai:c99`
+            // across `setDefaultAccount`, `bindProject`, or `resolveLaunchTarget`.
+            #expect(throws: VaultError.self) {
+                try registry.setDefaultAccount(pluginID: "codex", identifier: "openai:c99")
+            }
+            #expect(throws: VaultError.self) {
+                try registry.bindProject(pluginID: "codex", directory: root.path, identifier: "openai:c99")
+            }
+            #expect(throws: VaultError.self) {
+                _ = try registry.resolveLaunchTarget(
+                    pluginID: "codex",
+                    explicitSelector: "openai:c99",
+                    explicitSelectorKind: .accountIdentifier
+                )
+            }
 
             let runAliasClaude = try registry.resolveLaunchTarget(
                 pluginID: "claude-code",
@@ -2128,6 +2149,317 @@
                 }
             }
             #expect(threwUnavailable)
+        }
+
+        // MARK: - Antigravity Vault, Registry & Isolation Probe Tests
+
+        @Test("Antigravity plugin IDs, presets, x-goog-api-key header, and legacy cli registry mapping")
+        func antigravityModelsRegistryAndPresets() throws {
+            let root = try makeTempDir("cx-vault-agy")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            #expect(ManagedAccountPlugin(rawValue: "antigravity") == .antigravity)
+            #expect(ManagedAccountPlugin.antigravity.shortIDPrefix == "g")
+            #expect(ManagedAccountPlugin.antigravity.builtInProviderID == "google")
+            #expect(VaultAuthHeader.fromCLIFlag("x-goog-api-key") == .xGoogAPIKey)
+            #expect(VaultAuthHeader.xGoogAPIKey.httpHeaderName == "x-goog-api-key")
+            #expect(VaultAuthHeader.xGoogAPIKey.usesBearerPrefix == false)
+
+            #expect(ManagedSubscriptionProviderID.parse("google", pluginID: "antigravity") == .defaultAccount)
+            #expect(ManagedSubscriptionProviderID.parse("cli", pluginID: "antigravity") == .defaultAccount)
+            #expect(ManagedSubscriptionProviderID.parse("google:g1", pluginID: "antigravity") == .managed(shortID: "g1"))
+            #expect(ManagedSubscriptionProviderID.isReservedCustomProviderID("google", pluginID: "antigravity"))
+            #expect(ManagedSubscriptionProviderID.isReservedCustomProviderID("cli", pluginID: "antigravity"))
+            #expect(ManagedSubscriptionProviderID.isReservedCustomProviderID("adc", pluginID: "antigravity"))
+            #expect(!ManagedSubscriptionProviderID.isReservedCustomProviderID("gemini", pluginID: "antigravity"))
+
+            let presets = VaultProviderPreset.presets(for: "antigravity")
+            #expect(presets.contains(where: { $0.id == "antigravity-gemini-api" && $0.authHeader == .xGoogAPIKey }))
+            #expect(presets.contains(where: { $0.id == "antigravity-loopback" && $0.isLoopbackDirect }))
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let g1 = try registry.allocateAccount(pluginID: "antigravity", alias: "Work")
+            #expect(g1.id == "g1")
+            #expect(g1.providerID == "google:g1")
+            try registry.registerAccount(g1)
+
+            // Legacy "cli" selector maps to default ~/.gemini slot.
+            let legacyResolved = try registry.resolveLaunchTarget(
+                pluginID: "antigravity",
+                explicitSelector: "cli",
+                explicitSelectorKind: .providerID
+            )
+            #expect(legacyResolved.usesDefaultDirectory)
+            #expect(legacyResolved.providerID == "google")
+
+            // Managed g1 resolves cleanly.
+            let managedResolved = try registry.resolveLaunchTarget(
+                pluginID: "antigravity",
+                explicitSelector: "google:g1",
+                explicitSelectorKind: .providerID
+            )
+            #expect(!managedResolved.usesDefaultDirectory)
+            #expect(managedResolved.configDirectory.path == g1.path)
+        }
+
+        @Test("EphemeralSecretProxy swaps x-goog-api-key, streams SSE, rejects wrong/missing token with 401 and blocks 302/traversal")
+        func ephemeralProxySupportsXGoogAPIKey() async throws {
+            let upstream = MockHTTPUpstream()
+            let upstreamPort = try await upstream.start()
+            defer { Task { await upstream.stop() } }
+
+            let proxy = try EphemeralSecretProxy(
+                configuration: .init(
+                    allowedBaseURL: "http://127.0.0.1:\(upstreamPort)/v1beta",
+                    authHeader: .xGoogAPIKey,
+                    allowLoopbackHTTPForTesting: true
+                ),
+                secret: "AIza-REAL-GEMINI-SECRET-123"
+            )
+            let proxyPort = try await proxy.start()
+            defer { Task { await proxy.stop() } }
+
+            let placeholder = proxy.placeholderToken
+            // 1. Valid x-goog-api-key placeholder -> swapped to real secret and SSE streamed back.
+            let okResp = try await sendRawHTTP(
+                port: proxyPort,
+                raw: "POST /models/gemini-3.1-pro-low:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: 127.0.0.1:\(proxyPort)\r\nx-goog-api-key: \(placeholder)\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            )
+            #expect(okResp.contains("200 OK"))
+            #expect(okResp.contains("data: chunk-1"))
+            let received = await upstream.receivedRequests
+            let forwarded = try #require(received.last)
+            #expect(forwarded.contains("POST /v1beta/models/gemini-3.1-pro-low:streamGenerateContent?alt=sse HTTP/1.1"))
+            #expect(forwarded.contains("x-goog-api-key: AIza-REAL-GEMINI-SECRET-123"))
+            #expect(!forwarded.contains(placeholder))
+
+            // 2. Wrong x-goog-api-key -> 401 Unauthorized.
+            let badResp = try await sendRawHTTP(
+                port: proxyPort,
+                raw: "POST /models/gemini:generateContent HTTP/1.1\r\nHost: 127.0.0.1:\(proxyPort)\r\nx-goog-api-key: wrong-token\r\nConnection: close\r\n\r\n"
+            )
+            #expect(badResp.contains("401 Unauthorized"))
+
+            // 3. Missing x-goog-api-key -> 401 Unauthorized.
+            let missingResp = try await sendRawHTTP(
+                port: proxyPort,
+                raw: "POST /models/gemini:generateContent HTTP/1.1\r\nHost: 127.0.0.1:\(proxyPort)\r\nConnection: close\r\n\r\n"
+            )
+            #expect(missingResp.contains("401 Unauthorized"))
+
+            // 4. Path traversal -> 400 Bad Request.
+            let traversalResp = try await sendRawHTTP(
+                port: proxyPort,
+                raw: "GET /../../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:\(proxyPort)\r\nx-goog-api-key: \(placeholder)\r\nConnection: close\r\n\r\n"
+            )
+            #expect(traversalResp.contains("400 Bad Request"))
+
+            // 5. Cross-origin 302 redirect -> 502 Bad Gateway.
+            let upstream2 = MockHTTPUpstream()
+            let upstream2Port = try await upstream2.start()
+            defer { Task { await upstream2.stop() } }
+            let proxy2 = try EphemeralSecretProxy(
+                configuration: .init(
+                    allowedBaseURL: "http://127.0.0.1:\(upstream2Port)/api/v1",
+                    authHeader: .xGoogAPIKey,
+                    allowLoopbackHTTPForTesting: true
+                ),
+                secret: "AIza-REDIRECT-SECRET"
+            )
+            let proxy2Port = try await proxy2.start()
+            defer { Task { await proxy2.stop() } }
+            let redirectResp = try await sendRawHTTP(
+                port: proxy2Port,
+                raw: "GET /evil-redirect HTTP/1.1\r\nHost: 127.0.0.1:\(proxy2Port)\r\nx-goog-api-key: \(proxy2.placeholderToken)\r\nConnection: close\r\n\r\n"
+            )
+            #expect(redirectResp.contains("502 Bad Gateway"))
+        }
+
+        @Test("AntigravityAccountProbe proves isolation empirically and rejects non-isolating binaries")
+        func antigravityAccountProbeEmpiricalIsolationAndIdentityParsing() throws {
+            let root = try makeTempDir("cx-agy-probe")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            // 1. Fake isolating agy binary honors --gemini_dir + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1.
+            let goodBin = root.appendingPathComponent("good-agy")
+            try Data("""
+            #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then
+              DIR="$2"
+              shift 2
+            fi
+            if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+              if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ -d "$DIR/antigravity-cli/antigravity-oauth-token-unified" ]; then
+                printf 'read %s/antigravity-cli/antigravity-oauth-token-unified: is a directory\\n' "$DIR" >&2
+                exit 1
+              fi
+              printf 'Logged in as work@example.test\\n'
+              exit 0
+            fi
+            exit 0
+            """.utf8).write(to: goodBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: goodBin.path)
+            try AntigravityAccountProbe.verifyManagedIsolation(executable: goodBin.path, environment: ["PATH": "/usr/bin:/bin"])
+
+            // 2. Fake non-isolating agy binary ignores --gemini_dir and returns generic status -> rejected!
+            let badBin = root.appendingPathComponent("bad-agy")
+            try Data("#!/bin/sh\nprintf 'Logged in as leaked@example.test\\n'\nexit 0\n".utf8).write(to: badBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: badBin.path)
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyManagedIsolation(executable: badBin.path, environment: ["PATH": "/usr/bin:/bin"])
+            }
+
+            // 2b. R01: Fake binary fails on unrelated settings.json under probe dir -> MUST be rejected!
+            let settingsErrBin = root.appendingPathComponent("settings-err-agy")
+            try Data("""
+            #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then DIR="$2"; fi
+            printf 'failed to read %s/antigravity-cli/settings.json: permission denied\\n' "$DIR" >&2
+            exit 1
+            """.utf8).write(to: settingsErrBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: settingsErrBin.path)
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyManagedIsolation(executable: settingsErrBin.path, environment: ["PATH": "/usr/bin:/bin"])
+            }
+
+            // 2c. R01: Fake hanging binary that echoes token path then times out -> MUST be rejected!
+            let hangBin = root.appendingPathComponent("hang-agy")
+            try Data("""
+            #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then DIR="$2"; fi
+            printf 'read %s/antigravity-cli/antigravity-oauth-token-unified: is a directory\\n' "$DIR" >&2
+            sleep 5
+            """.utf8).write(to: hangBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hangBin.path)
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyManagedIsolation(executable: hangBin.path, environment: ["PATH": "/usr/bin:/bin"], timeout: 0.2)
+            }
+
+            // 2c-2. R01: Compound unrelated log lines (token path on line 1, settings.json EISDIR on line 2)
+            // and prefix-extended token paths MUST be rejected; only a single line citing the exact
+            // planted token file with EISDIR/is a directory passes (and populates the non-blocking cache).
+            let compoundFakeAgy = root.appendingPathComponent("compound-fake-agy")
+            let compoundScript = """
+            #!/bin/sh
+            dir=""
+            while [ "$#" -gt 0 ]; do
+              case "$1" in
+                --gemini_dir) dir="$2"; shift 2 ;;
+                *) shift ;;
+              esac
+            done
+            echo "debug: checked $dir/antigravity-cli/antigravity-oauth-token-unified" >&2
+            echo "Error: ENOENT / EISDIR: $dir/settings.json is a directory" >&2
+            exit 1
+            """
+            try Data(compoundScript.utf8).write(to: compoundFakeAgy)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: compoundFakeAgy.path)
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyManagedIsolation(executable: compoundFakeAgy.path, environment: [:])
+            }
+            #expect(!AntigravityAccountProbe.isIsolationVerifiedCached(executable: compoundFakeAgy.path, environment: [:]))
+
+            let prefixFakeAgy = root.appendingPathComponent("prefix-fake-agy")
+            let prefixScript = """
+            #!/bin/sh
+            dir=""
+            while [ "$#" -gt 0 ]; do
+              case "$1" in
+                --gemini_dir) dir="$2"; shift 2 ;;
+                *) shift ;;
+              esac
+            done
+            echo "Error: $dir/antigravity-cli/antigravity-oauth-token-unified-session: is a directory" >&2
+            exit 1
+            """
+            try Data(prefixScript.utf8).write(to: prefixFakeAgy)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: prefixFakeAgy.path)
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyManagedIsolation(executable: prefixFakeAgy.path, environment: [:])
+            }
+
+            let validFakeAgy = root.appendingPathComponent("valid-fake-agy")
+            let validScript = """
+            #!/bin/sh
+            dir=""
+            while [ "$#" -gt 0 ]; do
+              case "$1" in
+                --gemini_dir) dir="$2"; shift 2 ;;
+                *) shift ;;
+              esac
+            done
+            echo "Error reading $dir/antigravity-cli/antigravity-oauth-token-unified: EISDIR: illegal operation on a directory, read" >&2
+            exit 1
+            """
+            try Data(validScript.utf8).write(to: validFakeAgy)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: validFakeAgy.path)
+            #expect(!AntigravityAccountProbe.isIsolationVerifiedCached(executable: validFakeAgy.path, environment: [:]))
+            try AntigravityAccountProbe.verifyManagedIsolation(executable: validFakeAgy.path, environment: [:])
+            #expect(AntigravityAccountProbe.isIsolationVerifiedCached(executable: validFakeAgy.path, environment: [:]))
+
+            // 2d. R03: Strict immutable ID lookup prevents deleted g1 from falling back to g2 aliased "g1" or g3 aliased "google:g1".
+            let reg = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx-r03"), homeDirectory: root)
+            let g1 = try reg.allocateAccount(pluginID: "antigravity", alias: "First")
+            try reg.registerAccount(g1)
+            _ = try reg.removeAccount(pluginID: "antigravity", id: g1.id, expectedPath: g1.path, purgeDirectory: true)
+            let g2 = try reg.allocateAccount(pluginID: "antigravity", alias: "g1")
+            try reg.registerAccount(g2)
+            let g3 = try reg.allocateAccount(pluginID: "antigravity", alias: "google:g1")
+            try reg.registerAccount(g3)
+            #expect(g2.id == "g2")
+            #expect(g3.id == "g3")
+            #expect(reg.accountByID(pluginID: "antigravity", id: "g1") == nil)
+            #expect(reg.accountByID(pluginID: "antigravity", id: "g2")?.alias == "g1")
+            #expect(reg.account(pluginID: "antigravity", matching: "g1")?.id == "g2") // plain alias lookup preserved
+            // Full scoped provider IDs (`google:g1`) NEVER fall back to alias across ANY registry operation!
+            #expect(reg.account(pluginID: "antigravity", matching: "google:g1") == nil)
+            #expect(throws: VaultError.self) {
+                try reg.setDefaultAccount(pluginID: "antigravity", identifier: "google:g1")
+            }
+            #expect(throws: VaultError.self) {
+                try reg.bindProject(pluginID: "antigravity", directory: root.path, identifier: "google:g1")
+            }
+            #expect(throws: VaultError.self) {
+                _ = try reg.resolveLaunchTarget(
+                    pluginID: "antigravity",
+                    explicitSelector: "google:g1",
+                    explicitSelectorKind: .accountIdentifier,
+                    workingDirectory: root.path
+                )
+            }
+            #expect(throws: VaultError.self) {
+                _ = try reg.removeAccount(pluginID: "antigravity", identifier: "google:g1", purgeDirectory: false)
+            }
+            // Plain alias still binds & resolves cleanly.
+            try reg.bindProject(pluginID: "antigravity", directory: root.path, identifier: "g1")
+            let bound = try reg.resolveLaunchTarget(pluginID: "antigravity", explicitSelector: nil, workingDirectory: root.path)
+            #expect(bound.accountID == "g2" && bound.matchedProjectBinding)
+
+            // 3. Parsing email & identity consistency.
+            let parsed = AntigravityAccountProbe.parseLoginStatus(stdout: "Authenticated as Alice@Example.Test (Google)\n", stderr: "", exitCode: 0)
+            #expect(parsed.loggedIn)
+            #expect(parsed.email == "alice@example.test")
+            #expect(parsed.identityKey == "google::alice@example.test")
+
+            let signedOut = AntigravityAccountProbe.parseLoginStatus(stdout: "Not logged in\n", stderr: "", exitCode: 0)
+            #expect(!signedOut.loggedIn)
+            #expect(signedOut.identityKey == nil)
+
+            // 4. Real local `agy` binary empirical check when installed (no network, temp probe dir only).
+            let realAgy = "/Users/zengjice/.local/bin/agy"
+            if FileManager.default.isExecutableFile(atPath: realAgy) {
+                try AntigravityAccountProbe.verifyManagedIsolation(executable: realAgy, environment: ["PATH": "/usr/bin:/bin"])
+                let emptyRoot = root.appendingPathComponent("empty-agy-root", isDirectory: true)
+                try FileManager.default.createDirectory(at: emptyRoot, withIntermediateDirectories: true)
+                let realEmpty = AntigravityAccountProbe.probe(
+                    command: realAgy,
+                    configRoot: emptyRoot.path,
+                    isDefault: false,
+                    includeQuotas: false,
+                    baseEnvironment: ["PATH": "/usr/bin:/bin", "HOME": root.path]
+                )
+                #expect(!realEmpty.loggedIn)
+            }
         }
     }
 

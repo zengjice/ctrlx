@@ -136,6 +136,43 @@ public struct VaultProviderPreset: Sendable, Identifiable, Equatable {
                     isLoopbackDirect: true
                 ),
             ]
+        case ManagedAccountPlugin.antigravity.pluginID:
+            [
+                VaultProviderPreset(
+                    id: "antigravity-gemini-api",
+                    pluginID: "antigravity",
+                    displayName: "Gemini API (Official)",
+                    defaultName: "Gemini API",
+                    baseURL: ManagedAccountPlugin.antigravityOfficialGeminiBaseURL,
+                    defaultModel: "gemini-3.1-pro-low",
+                    additionalModels: ["gemini-3.1-pro-high", "gemini-4-neon-medium", "gemini-4-carbon-medium"],
+                    authHeader: .xGoogAPIKey,
+                    environmentKey: "GEMINI_API_KEY"
+                ),
+                VaultProviderPreset(
+                    id: "antigravity-gemini-gateway",
+                    pluginID: "antigravity",
+                    displayName: "Custom Gemini Gateway (HTTPS)",
+                    defaultName: "Gemini Gateway",
+                    baseURL: "https://api.example.com",
+                    defaultModel: "gemini-3.1-pro-low",
+                    additionalModels: [],
+                    authHeader: .xGoogAPIKey,
+                    environmentKey: "GEMINI_API_KEY"
+                ),
+                VaultProviderPreset(
+                    id: "antigravity-loopback",
+                    pluginID: "antigravity",
+                    displayName: "Local Gemini Proxy (Direct)",
+                    defaultName: "Local Gemini Proxy",
+                    baseURL: "http://127.0.0.1:8080",
+                    defaultModel: "gemini-3.1-pro-low",
+                    additionalModels: [],
+                    authHeader: .xGoogAPIKey,
+                    environmentKey: "GEMINI_API_KEY",
+                    isLoopbackDirect: true
+                ),
+            ]
         default:
             []
         }

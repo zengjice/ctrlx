@@ -10,11 +10,11 @@
     import Foundation
     import SwiftUI
 
-    /// Guided one-click native subscription login wizard for Codex and Claude Code.
-    /// Allocates an isolated directory (`~/.ctrlx/a/cN` or `~/.ctrlx/a/kN`), runs
-    /// native `codex login` / `claude auth login` with scrubbed API env vars, streams
-    /// output live, rejects duplicate official accounts, auto-installs the CtrlX
-    /// Plugin Hook, and triggers an immediate quota refresh.
+    /// Guided one-click native subscription login wizard for Codex, Claude Code,
+    /// and Antigravity. Allocates an isolated directory (`~/.ctrlx/a/cN`, `kN`,
+    /// or `gN`), runs native CLI login with scrubbed API env vars, streams output
+    /// live, rejects duplicate official accounts, auto-installs the CtrlX Plugin
+    /// Hook, and triggers an immediate quota refresh.
     @MainActor
     struct ManagedAccountLoginSheet: View {
         let pluginID: String
@@ -211,6 +211,32 @@
             outputLog = ""
             phase = .loggingIn
 
+            let cliCommand = commandPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? plugin.defaultCommand
+                : commandPath
+            var env = ProcessInfo.processInfo.environment
+            let effectivePath = ProcessRunner.effectivePath(
+                resolved: loginShellPath.resolve(),
+                inherited: env["PATH"]
+            )
+            env["PATH"] = effectivePath
+
+            if plugin == .antigravity {
+                let verificationEnv = env
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try AntigravityAccountProbe.verifyManagedIsolation(
+                            executable: cliCommand,
+                            environment: verificationEnv
+                        )
+                    }.value
+                } catch {
+                    phase = .failed
+                    errorMessage = error.localizedDescription
+                    return
+                }
+            }
+
             let registry = AccountRegistry()
             var profile: ManagedAccountProfile
             do {
@@ -222,21 +248,15 @@
                 return
             }
 
-            let cliCommand = commandPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? plugin.defaultCommand
-                : commandPath
-            var env = ProcessInfo.processInfo.environment
-            let effectivePath = ProcessRunner.effectivePath(
-                resolved: loginShellPath.resolve(),
-                inherited: env["PATH"]
+            plugin.applySubscriptionEnvironment(
+                to: &env,
+                configDirectoryPath: profile.path,
+                usesDefaultDirectory: false
             )
-            env["PATH"] = effectivePath
-            for key in plugin.unsetAPIEnvironmentKeys {
-                env.removeValue(forKey: key)
-            }
-            env[plugin.homeEnvironmentVariable] = profile.path
+            let loginArguments = plugin.managedDirectoryPrefixArguments(configDirectoryPath: profile.path)
+                + plugin.loginArguments
 
-            let exitCode = await runStreamingLogin(command: cliCommand, arguments: plugin.loginArguments, environment: env)
+            let exitCode = await runStreamingLogin(command: cliCommand, arguments: loginArguments, environment: env)
             runningProcess = nil
 
             guard exitCode == 0 else {
@@ -394,14 +414,11 @@
             if let effectivePath, !effectivePath.isEmpty {
                 env["PATH"] = effectivePath
             }
-            for key in plugin.unsetAPIEnvironmentKeys {
-                env.removeValue(forKey: key)
-            }
-            if isDefault {
-                env.removeValue(forKey: plugin.homeEnvironmentVariable)
-            } else {
-                env[plugin.homeEnvironmentVariable] = configRoot
-            }
+            plugin.applySubscriptionEnvironment(
+                to: &env,
+                configDirectoryPath: configRoot,
+                usesDefaultDirectory: isDefault
+            )
             switch plugin {
             case .codex:
                 if let fileIdentity = CodexAppServerProbe.readAuthJSONIdentity(configRoot: configRoot) {
@@ -491,6 +508,21 @@
                     return IdentityProbe(loggedIn: false, hint: nil, identityKey: nil)
                 }
                 return IdentityProbe(loggedIn: false, hint: nil, identityKey: nil)
+
+            case .antigravity:
+                let probed = AntigravityAccountProbe.probe(
+                    command: command,
+                    configRoot: configRoot,
+                    isDefault: isDefault,
+                    includeQuotas: false,
+                    baseEnvironment: env,
+                    timeout: 15
+                )
+                return IdentityProbe(
+                    loggedIn: probed.loggedIn,
+                    hint: probed.hint,
+                    identityKey: probed.identityKey
+                )
             }
         }
     }

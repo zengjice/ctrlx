@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import ClaudeCodePluginCore
 import CodexPluginCore
 import CtrlxCommon
@@ -39,6 +40,8 @@ extension AppCoordinator {
             return settings.modelShortcutDefaults[(effectiveProviderID ?? settings.resolvedDefaultProviderID) ?? ""] ?? .init()
         case ClaudeCodePluginCore.pluginID:
             return ClaudeCodeSettings.decode(from: data).modelShortcuts(forProviderID: effectiveProviderID)
+        case AntigravityPluginCore.pluginID:
+            return AntigravitySettings.decode(from: data).modelShortcuts(forProviderID: effectiveProviderID)
         default:
             return .init()
         }
@@ -71,6 +74,8 @@ extension AppCoordinator {
                     CodexSettings.decode(from: data).defaultProviderID
                 case ClaudeCodePluginCore.pluginID:
                     ClaudeCodeSettings.decode(from: data).defaultProviderID
+                case AntigravityPluginCore.pluginID:
+                    AntigravitySettings.decode(from: data).effectiveSettingsDefaultProviderID()
                 default:
                     nil
                 }
@@ -108,6 +113,9 @@ extension AppCoordinator {
                 return custom
             }
             if let claude = core as? ClaudeCodePluginCore, let custom = await claude.customProviderModelOptions(providerID: providerID) {
+                return custom
+            }
+            if let agy = core as? AntigravityPluginCore, let custom = await agy.customProviderModelOptions(providerID: providerID) {
                 return custom
             }
         }
@@ -156,13 +164,93 @@ extension AppCoordinator {
             environment.removeValue(forKey: key)
         }
         environment.merge(launch.env) { _, override in override }
+        let configurationRoots = Self.modelConfigurationRoots(from: environment, arguments: launch.args)
         let context = AgentModelContext(
-            invocation: .init(executable: path, arguments: launch.args, providerID: launch.env[AgentProviderEnvironment.markerKey], version: version),
-            environment: environment, directory: directory
+            invocation: .init(
+                executable: path,
+                arguments: launch.args,
+                configurationRoots: configurationRoots,
+                providerID: launch.env[AgentProviderEnvironment.markerKey],
+                version: version
+            ),
+            environment: environment,
+            directory: directory
         )
-        if let issue = models.modelRuntimeIssue(context) {
+        if let issue = await models.resolveModelRuntimeIssue(context) {
             throw AgentModelError(issue)
         }
         return try await models.modelOptions(context)
+    }
+
+    private static let modelConfigurationRootKeys: Set<String> = [
+        "CODEX_HOME",
+        "TRAE_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_GEMINI_DIR",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG",
+        "OPENCODE_DB",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "PI_CODING_AGENT_DIR",
+        "PI_CODING_AGENT_SESSION_DIR",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ]
+
+    /// Extracts resolved configuration root overrides from a synthesized launch
+    /// command's environment and CLI directory flags so provider/Orbie model
+    /// discovery queries the selected account's root instead of Default (`R16`).
+    static func modelConfigurationRoots(
+        from environment: [String: String],
+        arguments: [String]
+    ) -> [String: String] {
+        var roots: [String: String] = [:]
+        for key in modelConfigurationRootKeys {
+            if let value = environment[key], value.hasPrefix("/") {
+                roots[key] = value
+            }
+        }
+        var idx = 0
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" { break }
+            if arg == "--gemini_dir" || arg == "--gemini-dir", idx + 1 < arguments.count {
+                let value = arguments[idx + 1]
+                if value.hasPrefix("/") {
+                    roots["ANTIGRAVITY_GEMINI_DIR"] = value
+                }
+                idx += 2
+                continue
+            }
+            if arg.hasPrefix("--gemini_dir=") || arg.hasPrefix("--gemini-dir=") {
+                let value = String(arg.dropFirst("--gemini_dir=".count))
+                if value.hasPrefix("/") {
+                    roots["ANTIGRAVITY_GEMINI_DIR"] = value
+                }
+                idx += 1
+                continue
+            }
+            if arg == "--app_data_dir" || arg == "--app-data-dir", idx + 1 < arguments.count {
+                let value = arguments[idx + 1]
+                if value.hasPrefix("/") {
+                    roots["ANTIGRAVITY_APP_DATA_DIR"] = value
+                }
+                idx += 2
+                continue
+            }
+            if arg.hasPrefix("--app_data_dir=") || arg.hasPrefix("--app-data-dir=") {
+                let value = String(arg.dropFirst("--app_data_dir=".count))
+                if value.hasPrefix("/") {
+                    roots["ANTIGRAVITY_APP_DATA_DIR"] = value
+                }
+                idx += 1
+                continue
+            }
+            idx += 1
+        }
+        return roots
     }
 }

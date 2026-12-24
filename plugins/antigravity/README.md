@@ -310,6 +310,13 @@ but still refuses arbitrary inline settings or settings files that may hold secr
   use the observed `write_file` menu. Denial interrupts the turn; no separate
   native denial-with-feedback input was found, so remote custom feedback stays hidden.
 
+## Managed Google Accounts, Tier-3 CtrlXVault & Same-Root Fork (plugin 0.2.17)
+
+- **Multi-account Google subscriptions**: `ctrlx account add antigravity <alias>` (and Settings → Agents → Antigravity → Subscription Accounts) allocates `~/.ctrlx/a/gN` (`google:gN`), verifies empirically that the target `agy` binary honors both `--gemini_dir` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` without touching `~/.gemini` or macOS Keychain, checks duplicate logins, installs CtrlX hooks into each managed root, and reports per-root quotas with before/after login identity verification. Default `~/.gemini` (`google`) remains untouched (macOS Keychain). Legacy `cli` selectors map automatically to `google`.
+- **Custom Gemini API Providers & Tier-3 CtrlXVault**: Supports multiple custom Gemini API providers (official `https://generativelanguage.googleapis.com`, custom HTTPS gateways, local loopback, optional `customModelsConfig`), preserving `adc` and migrating legacy single `agent-provider.antigravity.gemini` keys via `ctrlx vault migrate --plugin antigravity` or Settings. HTTPS API keys are protected by `CtrlXVault.app` (Data Protection Keychain + Touch ID) and injected through a loopback placeholder proxy (`GOOGLE_GEMINI_BASE_URL` + `x-goog-api-key`) so the Agent never sees plaintext keys. `customModelsConfig` is stripped from persisted Resume descriptors and rebuilt from live settings on Resume.
+- **Same-root native Fork & 3-tier model customization**: Native ACP Fork supports Default (`~/.gemini`) and managed Google roots (`g1 → g1`, `g1 → Gemini API/ADC` keeping `g1`), plus 3-tier model/effort policies (`Inherit Source`, `Target Account Default`, `Custom`). Cross-account native Fork (`Default ↔ gN`, `g1 ↔ g2`) is rejected before worktree or ACP side effects with explicit guidance to use Context Fork (`--context`).
+- **Offline local CLI**: `ctrlx account ... antigravity`, `ctrlx vault ... --plugin antigravity`, and `ctrlx agent run antigravity [-a <alias>] [--provider <id>] [-- <extra-args...>]` run locally without requiring the CtrlX GUI Host.
+
 ## Native boundaries
 
 - Google sign-in/account switching and Agent Platform credentials remain owned

@@ -1,5 +1,8 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 import Dependencies
 import Foundation
 
@@ -257,6 +260,17 @@ final class AgentForkService {
             preparing = false
             return try await launch(source, windowName, RoomLaunchPreparation(workingDirectory: directory, fork: forkCommand), request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
         } catch {
+            #if os(macOS)
+                let underlyingVaultError: VaultError? = if let wrapped = error as? WorktreeVaultLaunchError {
+                    wrapped.vaultError
+                } else if let wrapped = error as? VaultWrappedError {
+                    wrapped.vaultError
+                } else if let direct = error as? VaultError {
+                    direct
+                } else {
+                    nil
+                }
+            #endif
             if let created = createdSession {
                 var lines = [error.localizedDescription]
                 if let createdWorktree {
@@ -264,15 +278,35 @@ final class AgentForkService {
                 }
                 lines.append("The forked session was already created in \(created.targetAccountLabel) (session ID: \(created.sessionID)) and was preserved.")
                 lines.append("Resume it directly with: \(created.recoveryCommand)")
-                throw AgentForkError(lines.joined(separator: "\n"))
+                let combined = lines.joined(separator: "\n")
+                #if os(macOS)
+                    if let underlyingVaultError {
+                        throw WorktreeVaultLaunchError(vaultError: underlyingVaultError, descriptionText: combined)
+                    }
+                #endif
+                throw AgentForkError(combined)
             }
             let beforeCopy = !mayHaveCopied || (preparing && error is AgentForkPreflightError)
             if targetedFork && beforeCopy && (preparing || error is OrbieSessionPlacement.NotStarted) {
                 throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
             }
             if let createdWorktree {
-                throw AgentForkError(error.localizedDescription + "\nThe new worktree is kept at \(createdWorktree). Check it before retrying.")
+                let message = error.localizedDescription + "\nThe new worktree is kept at \(createdWorktree). Check it before retrying."
+                #if os(macOS)
+                    if let underlyingVaultError {
+                        throw WorktreeVaultLaunchError(vaultError: underlyingVaultError, descriptionText: message)
+                    }
+                #endif
+                throw AgentForkError(message)
             }
+            #if os(macOS)
+                if let wrapped = error as? VaultWrappedError {
+                    throw WorktreeVaultLaunchError(vaultError: wrapped.vaultError, descriptionText: wrapped.descriptionText)
+                }
+                if let underlyingVaultError {
+                    throw underlyingVaultError
+                }
+            #endif
             if !preparing || error is OrbieSessionPlacement.NotStarted {
                 throw AgentForkError(error.localizedDescription)
             }

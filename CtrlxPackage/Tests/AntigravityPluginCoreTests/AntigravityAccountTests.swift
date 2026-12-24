@@ -54,19 +54,36 @@ struct AntigravityAccountTests {
         let data = try usage()
         await withDependencies {
             $0.date.now = Date(timeIntervalSince1970: 100)
-            $0[ProcessRunner.self].run = { _, args, env, _ in
-                #expect(args == ["usage", "--json"])
-                #expect(env?["TMUX_PANE"] == "")
-                return .init(exitCode: 0, stdout: data, stderr: Data())
-            }
+            #if os(macOS)
+                $0[ProcessRunner.self].runWithExactEnvironment = { _, args, env, _, _, _ in
+                    #expect(args == ["usage", "--json"])
+                    #expect(env["TMUX_PANE"] == "")
+                    #expect(env["ANTIGRAVITY_GEMINI_DIR"] == nil)
+                    #expect(env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == nil)
+                    #expect(env["GEMINI_API_KEY"] == nil)
+                    return .init(exitCode: 0, stdout: data, stderr: Data())
+                }
+            #else
+                $0[ProcessRunner.self].run = { _, args, env, _ in
+                    #expect(args == ["usage", "--json"])
+                    #expect(env?["TMUX_PANE"] == "")
+                    return .init(exitCode: 0, stdout: data, stderr: Data())
+                }
+            #endif
         } operation: {
             #expect(await core.dashboardAccounts().first?.availability == .available)
         }
         await withDependencies {
             $0.date.now = Date(timeIntervalSince1970: 100)
-            $0[ProcessRunner.self].run = { _, _, _, _ in
-                .init(exitCode: 1, stdout: Data(), stderr: Data("private native error".utf8))
-            }
+            #if os(macOS)
+                $0[ProcessRunner.self].runWithExactEnvironment = { _, _, _, _, _, _ in
+                    .init(exitCode: 1, stdout: Data(), stderr: Data("private native error".utf8))
+                }
+            #else
+                $0[ProcessRunner.self].run = { _, _, _, _ in
+                    .init(exitCode: 1, stdout: Data(), stderr: Data("private native error".utf8))
+                }
+            #endif
         } operation: {
             let account = await core.dashboardAccounts().first
             #expect(account?.availability == .failed)

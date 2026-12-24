@@ -274,9 +274,7 @@
         @State private var nativeMode = ""
         @State private var nativeAgent = ""
         @State private var nativeAuthentication = ""
-        @State private var nativeAPIKey = ""
-        @State private var savingNativeKey = false
-        @State private var nativeKeyMessage: String?
+        @State private var hasLegacyAntigravityGeminiKey = false
         @State private var autoRun = true
         @State private var logLevel: LogLevel = .info
         @State private var closePaneOnSessionEnd = false
@@ -398,40 +396,18 @@
 
                 .settingsAnchor(.agentCommand)
 
-                // Subscription Accounts (Codex & Claude Code only)
-                if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID {
+                // Subscription Accounts (Codex, Claude Code & Antigravity)
+                if ManagedAccountPlugin(rawValue: pluginID) != nil {
                     managedAccountsSection
                 }
 
                 // Providers
-                if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID || pluginID == "traex" {
+                if ManagedAccountPlugin(rawValue: pluginID) != nil || pluginID == "traex" {
                     providerSettingsSection
                 }
 
-                if pluginID == "antigravity" {
+                if pluginID == AntigravityPluginCore.pluginID {
                     Section("Antigravity launch") {
-                        Picker("Authentication", selection: $nativeAuthentication) {
-                            Text("Current native CLI configuration").tag("")
-                            Text("Gemini API key").tag("gemini")
-                            Text("Application Default Credentials (ADC)").tag("adc")
-                        }
-                        .onChange(of: nativeAuthentication) { persist() }
-                        HStack {
-                            SecureField("Gemini API key (leave empty to keep saved key)", text: $nativeAPIKey)
-                            Button("Save key") { Task { await saveNativeKey(remove: false) } }
-                                .disabled(nativeAPIKey.isEmpty || savingNativeKey)
-                            Button("Remove saved key") { Task { await saveNativeKey(remove: true) } }
-                                .disabled(savingNativeKey)
-                        }
-                        if let nativeKeyMessage {
-                            Text(nativeKeyMessage).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Text("The key stays in this Host's Keychain. New Agent and cross-Agent handoff can choose the authentication method; Resume and Fork preserve the original choice. Native CLI configuration keeps your existing sign-in and settings.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if nativeAuthentication == "adc" {
-                            Text("Configure Google Application Default Credentials on this Host first. Google manages the credential file and renewal; CtrlX stores only its location. Native CLI configuration also supports Google OAuth and Google Cloud project sign-in in the terminal.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
                         Picker("Execution mode", selection: $nativeMode) {
                             Text("Current CLI configuration").tag("")
                             Text("Auto").tag("auto")
@@ -445,7 +421,7 @@
                         }
                         Text("Applies to new sessions, including those started from paired devices. Use the exact name shown by agy agents. Existing sessions keep their current mode and agent.")
                             .font(.caption).foregroundStyle(.secondary)
-                        Text("Sign in, switch the Google account or configure a Gemini / Agent Platform key in the native agy terminal. Use /logout there to sign out, then restart agy. Credentials remain owned by the native CLI.")
+                        Text("Application Default Credentials (ADC) uses Google credentials configured on this Host; CtrlX stores only their location. Default ~/.gemini sign-in remains owned by the native agy CLI.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -659,6 +635,13 @@
                     providers = ClaudeCodeSettings.decode(from: committedData).providers.map {
                         AgentProviderDraft(profile: $0, pluginID: pluginID)
                     }
+                    defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
+                } else if pluginID == AntigravityPluginCore.pluginID {
+                    let decoded = AntigravitySettings.decode(from: committedData)
+                    providers = decoded.providers.map {
+                        AgentProviderDraft(profile: $0, pluginID: pluginID)
+                    }
+                    nativeAuthentication = decoded.nativeAuthentication
                     defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
                 }
             }
@@ -879,13 +862,21 @@
         }
 
         private var providerSettingsSection: some View {
+            let subscriptionPrefix: String = switch pluginID {
+            case ClaudeCodePluginCore.pluginID: "Anthropic"
+            case AntigravityPluginCore.pluginID: "Google"
+            default: "OpenAI"
+            }
             let managedOptions = coordinator.managedAccounts(for: pluginID).map { acct in
                 AgentProviderOption(
                     id: acct.providerID,
-                    name: "\(pluginID == ClaudeCodePluginCore.pluginID ? "Anthropic" : "OpenAI") · \(acct.alias)",
+                    name: "\(subscriptionPrefix) · \(acct.alias)",
                     kind: .officialSubscription
                 )
             }
+            let showLegacyGeminiEntry = pluginID == AntigravityPluginCore.pluginID
+                && !providers.contains(where: { $0.providerID == AntigravitySettings.legacyGeminiProviderID })
+                && (hasLegacyAntigravityGeminiKey || defaultProviderID == AntigravitySettings.legacyGeminiProviderID)
             return Section {
                 Picker("Launch Default Provider", selection: $defaultProviderID) {
                     Text("Current CLI configuration").tag(String?.none)
@@ -895,14 +886,21 @@
                     ForEach(managedOptions) { option in
                         Text(option.name).tag(Optional(option.id))
                     }
+                    if pluginID == AntigravityPluginCore.pluginID {
+                        Text(AntigravitySettings.adcProvider.name).tag(Optional(AntigravitySettings.adcProviderID))
+                    }
                     ForEach(providers) { provider in
                         Text(provider.name.isEmpty ? "Unnamed Provider" : provider.name)
                             .tag(Optional(provider.providerID))
                     }
+                    if showLegacyGeminiEntry {
+                        Text(AntigravitySettings.legacyGeminiProvider.name)
+                            .tag(Optional(AntigravitySettings.legacyGeminiProviderID))
+                    }
                 }
                 .onChange(of: defaultProviderID) { _, newValue in
                     guard isLoaded else { return }
-                    if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID {
+                    if ManagedAccountPlugin(rawValue: pluginID) != nil {
                         guard coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID != newValue else { return }
                         let targetID = pluginID
                         Task {
@@ -928,6 +926,56 @@
                         HStack {
                             Text(builtInProvider.name)
                             modelShortcutsButton(providerID: builtInProvider.id, name: builtInProvider.name)
+                        }
+                    }
+                }
+
+                let vaultLegacyGemini = pluginID == AntigravityPluginCore.pluginID
+                    ? coordinator.vaultProviderMetadata(pluginID: AntigravityPluginCore.pluginID, providerID: AntigravitySettings.legacyGeminiProviderID)
+                    : nil
+                if pluginID == AntigravityPluginCore.pluginID
+                    && (hasLegacyAntigravityGeminiKey || vaultLegacyGemini != nil)
+                    && !providers.contains(where: { $0.providerID == AntigravitySettings.legacyGeminiProviderID }) {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(AntigravitySettings.legacyGeminiProvider.name)
+                                if vaultLegacyGemini != nil {
+                                    Label("Vault · Touch ID", symbol: .lockFill)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(.green.opacity(0.12), in: Capsule())
+                                } else {
+                                    Label("Legacy env (Agent visible)", symbol: .exclamationmarkTriangle)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(.orange.opacity(0.12), in: Capsule())
+                                }
+                            }
+                            Text(vaultLegacyGemini?.allowedBaseUrl ?? AntigravitySettings.officialGeminiBaseURL)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if vaultLegacyGemini == nil && vaultStatus.isAvailable {
+                            Button(migratingProviderID == AntigravitySettings.legacyGeminiProviderID ? "Migrating…" : "Migrate to Vault") {
+                                migrateLegacyAntigravityGemini()
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(migratingProviderID != nil)
+                        }
+                        if hasLegacyAntigravityGeminiKey {
+                            Button(role: .destructive) {
+                                Task { await removeLegacyAntigravityGeminiKey() }
+                            } label: {
+                                Symbols.minusCircleFill.image
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove legacy Gemini API key")
                         }
                     }
                 }
@@ -975,7 +1023,7 @@
                             }
                         }
                         Spacer()
-                        if !isVault && !isLoopback && vaultStatus.isAvailable && (pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID) {
+                        if !isVault && !isLoopback && vaultStatus.isAvailable && ManagedAccountPlugin(rawValue: pluginID) != nil {
                             Button(migratingProviderID == provider.providerID ? "Migrating…" : "Migrate to Vault") {
                                 migrateProvider(provider)
                             }
@@ -1014,7 +1062,7 @@
                 Text("Providers")
             } footer: {
                 Text("The launch default applies when no Provider is selected. New Agent and Fork can choose a Provider for that launch.")
-                if case let .unavailable(reason) = vaultStatus, pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID {
+                if case let .unavailable(reason) = vaultStatus, ManagedAccountPlugin(rawValue: pluginID) != nil {
                     Text("CtrlXVault (Touch ID isolation) unavailable on this build: \(reason.message)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1031,13 +1079,50 @@
                 || coordinator.vaultProviderMetadata(pluginID: pluginID, providerID: provider.providerID) != nil
         }
 
+        private func migrateLegacyAntigravityGemini() {
+            guard migratingProviderID == nil else { return }
+            let targetID = AntigravitySettings.legacyGeminiProviderID
+            migratingProviderID = targetID
+            writeError = nil
+            Task {
+                defer { migratingProviderID = nil }
+                do {
+                    try await coordinator.migrateLegacyProviderToVault(
+                        pluginID: AntigravityPluginCore.pluginID,
+                        providerID: targetID,
+                        baseURL: AntigravitySettings.officialGeminiBaseURL,
+                        authHeader: .xGoogAPIKey,
+                        deleteLegacy: false
+                    )
+                    let committed = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: AntigravityPluginCore.pluginID))
+                    providers = committed.providers.map { AgentProviderDraft(profile: $0, pluginID: AntigravityPluginCore.pluginID) }
+                    defaultProviderID = coordinator.enrichedProviderPresentation(id: AntigravityPluginCore.pluginID).defaultProviderID
+                } catch {
+                    writeError = error.localizedDescription
+                }
+            }
+        }
+
+        private func removeLegacyAntigravityGeminiKey() async {
+            writeError = nil
+            do {
+                try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
+                hasLegacyAntigravityGeminiKey = false
+            } catch {
+                writeError = "The legacy Gemini API key could not be removed from Keychain."
+            }
+        }
+
         private func migrateProvider(_ provider: AgentProviderDraft) {
             guard migratingProviderID == nil else { return }
             migratingProviderID = provider.providerID
             writeError = nil
-            let authHeader: VaultAuthHeader = if pluginID == ClaudeCodePluginCore.pluginID {
+            let authHeader: VaultAuthHeader = switch pluginID {
+            case ClaudeCodePluginCore.pluginID:
                 provider.authKind == .authToken ? .anthropicAuthToken : .xAPIKey
-            } else {
+            case AntigravityPluginCore.pluginID:
+                .xGoogAPIKey
+            default:
                 .authorizationBearer
             }
             Task {
@@ -1063,6 +1148,7 @@
             switch pluginID {
             case "codex": CodexSettings.builtInProvider
             case "claude-code": ClaudeCodeSettings.builtInProvider
+            case "antigravity": AntigravitySettings.builtInProvider
             default: nil
             }
         }
@@ -1083,11 +1169,14 @@
         private func providerSummary(_ provider: AgentProviderDraft) -> String {
             let effort = pluginID == ClaudeCodePluginCore.pluginID
                 ? provider.claudeReasoningEffort?.displayName
-                : provider.reasoningEffort?.displayName
+                : (pluginID == AntigravityPluginCore.pluginID ? nil : provider.reasoningEffort?.displayName)
             let contextWindow = pluginID == ClaudeCodePluginCore.pluginID
                 ? provider.contextWindowTokens.map { "\($0) tokens" }
                 : nil
-            return [provider.model, provider.modelIDs.count > 1 ? "\(provider.modelIDs.count) models" : nil, effort, contextWindow]
+            let customModelsTag = (pluginID == AntigravityPluginCore.pluginID && provider.customModelsEnabled)
+                ? "customModelsConfig"
+                : nil
+            return [provider.model, provider.modelIDs.count > 1 ? "\(provider.modelIDs.count) models" : nil, effort, contextWindow, customModelsTag]
                 .compactMap { value in
                     guard let value, !value.isEmpty else { return nil }
                     return value
@@ -1200,30 +1289,6 @@
                 if error == nil {
                     await coordinator.bumpPluginSettingsAndRepublish()
                 }
-            }
-        }
-
-        private func saveNativeKey(remove: Bool) async {
-            guard !savingNativeKey else { return }
-            savingNativeKey = true
-            defer { savingNativeKey = false }
-            writeError = nil
-            do {
-                if remove {
-                    try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
-                    nativeKeyMessage = "Saved Gemini API key removed."
-                } else {
-                    let key = nativeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !key.isEmpty, key.utf8.count <= 8_192, !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
-                        writeError = "Enter a valid Gemini API key."
-                        return
-                    }
-                    try await secrets.storeSecret(key, AntigravityAuthentication.geminiKeychainAccount)
-                    nativeKeyMessage = "Gemini API key saved in this Host's Keychain."
-                }
-                nativeAPIKey = ""
-            } catch {
-                writeError = "The Gemini API key could not be updated in Keychain."
             }
         }
 
@@ -1357,6 +1422,23 @@
                     defaultProviderID = s.resolvedDefaultProviderID(managedAccounts: [])
                 }
                 modelShortcutDefaults = s.modelShortcutDefaults
+            case "antigravity":
+                let s = AntigravitySettings.decode(from: data)
+                commandPath = s.commandPath
+                autoRun = s.autoRun
+                logLevel = s.logLevel
+                closePaneOnSessionEnd = s.closePaneOnSessionEnd
+                additionalConfigFolders = s.additionalConfigFolders
+                nativeMode = s.nativeMode
+                nativeAgent = s.nativeAgent
+                nativeAuthentication = s.nativeAuthentication
+                exportTelemetry = true
+                detectFalseStops = true
+                providers = s.providers.map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
+                defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
+                modelShortcutDefaults = s.modelShortcutDefaults
+                vaultStatus = await coordinator.vaultCapabilityStatus()
+                hasLegacyAntigravityGeminiKey = (try? await secrets.loadSecret(AntigravityAuthentication.geminiKeychainAccount))?.isEmpty == false
             default:
                 // Any non-bundled sidecar: generic settings that persist + reach
                 // the sidecar via apply_settings.
@@ -1468,6 +1550,37 @@
                     modelShortcutDefaults: modelShortcutDefaults
                 )
                 return (try? encoder.encode(s)) ?? Data()
+            case "antigravity":
+                let persistedDefault = PluginAgentSettingsPersistence.resolvedPersistedDefaultProviderID(
+                    pluginID: pluginID,
+                    committedSettingsData: committedData,
+                    formDefaultProviderID: defaultProviderID,
+                    explicitDefaultOverride: explicitDefaultOverride
+                )
+                let persistedProviders = PluginAgentSettingsPersistence.resolvedAntigravityProviders(
+                    committedSettingsData: committedData,
+                    mutation: providerMutation
+                )
+                let committed = AntigravitySettings.decode(from: committedData)
+                let persistedNativeAuth: String = if explicitDefaultOverride != nil {
+                    ""
+                } else {
+                    committed.nativeAuthentication
+                }
+                let s = AntigravitySettings(
+                    commandPath: savedCommand,
+                    autoRun: autoRun,
+                    logLevel: logLevel,
+                    additionalConfigFolders: additionalConfigFolders,
+                    nativeMode: nativeMode,
+                    nativeAgent: nativeAgent.trimmingCharacters(in: .whitespacesAndNewlines),
+                    nativeAuthentication: persistedNativeAuth,
+                    closePaneOnSessionEnd: closePaneOnSessionEnd,
+                    providers: persistedProviders,
+                    defaultProviderID: persistedDefault,
+                    modelShortcutDefaults: modelShortcutDefaults
+                )
+                return (try? encoder.encode(s)) ?? Data()
             default:
                 let s = SidecarPluginSettings(
                     commandPath: savedCommand,
@@ -1561,6 +1674,7 @@
         var claudeReasoningEffort: ClaudeReasoningEffort?
         var contextWindowTokens: Int?
         var storageMode: String?
+        var customModelsEnabled: Bool
 
         var id: String {
             providerID
@@ -1575,12 +1689,17 @@
             self.claudeReasoningEffort = nil
             self.contextWindowTokens = nil
             self.storageMode = nil
-            if pluginID != ClaudeCodePluginCore.pluginID {
-                self.environmentKey = "OPENAI_API_KEY"
-                self.authKind = .apiKey
-            } else {
+            self.customModelsEnabled = false
+            switch pluginID {
+            case ClaudeCodePluginCore.pluginID:
                 self.environmentKey = ClaudeProviderAuthKind.authToken.environmentKey
                 self.authKind = .authToken
+            case AntigravityPluginCore.pluginID:
+                self.environmentKey = "GEMINI_API_KEY"
+                self.authKind = .apiKey
+            default:
+                self.environmentKey = "OPENAI_API_KEY"
+                self.authKind = .apiKey
             }
         }
 
@@ -1596,6 +1715,7 @@
             self.claudeReasoningEffort = nil
             self.contextWindowTokens = nil
             self.storageMode = profile.storageMode
+            self.customModelsEnabled = false
         }
 
         init(profile: ClaudeProviderProfile, pluginID _: String) {
@@ -1610,6 +1730,22 @@
             self.claudeReasoningEffort = profile.reasoningEffort
             self.contextWindowTokens = profile.contextWindowTokens
             self.storageMode = profile.storageMode
+            self.customModelsEnabled = false
+        }
+
+        init(profile: AntigravityProviderProfile, pluginID _: String) {
+            self.providerID = profile.id
+            self.name = profile.name
+            self.baseURL = profile.baseURL
+            self.model = profile.model
+            self.models = profile.models
+            self.environmentKey = profile.environmentKey
+            self.authKind = .apiKey
+            self.reasoningEffort = nil
+            self.claudeReasoningEffort = nil
+            self.contextWindowTokens = nil
+            self.storageMode = profile.storageMode
+            self.customModelsEnabled = profile.customModelsEnabled ?? false
         }
 
         func codexProfile() -> CodexProviderProfile {
@@ -1637,6 +1773,20 @@
                 reasoningEffort: claudeReasoningEffort,
                 contextWindowTokens: contextWindowTokens,
                 storageMode: storageMode
+            )
+        }
+
+        func antigravityProfile() -> AntigravityProviderProfile {
+            AntigravityProviderProfile(
+                id: providerID,
+                name: name,
+                baseURL: baseURL,
+                model: model,
+                models: models,
+                environmentKey: "GEMINI_API_KEY",
+                reasoningEffort: nil,
+                storageMode: storageMode,
+                customModelsEnabled: customModelsEnabled ? true : nil
             )
         }
     }
@@ -1683,6 +1833,8 @@
                 CodexSettings.decode(from: settingsData).defaultProviderID
             case "traex":
                 CodexDistribution.traex.settings(from: settingsData).defaultProviderID
+            case AntigravityPluginCore.pluginID:
+                AntigravitySettings.decode(from: settingsData).defaultProviderID
             default:
                 nil
             }
@@ -1704,6 +1856,10 @@
                     .map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
             case "traex":
                 CodexDistribution.traex.settings(from: settingsData).providers
+                    .first(where: { $0.id == providerID })
+                    .map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
+            case AntigravityPluginCore.pluginID:
+                AntigravitySettings.decode(from: settingsData).providers
                     .first(where: { $0.id == providerID })
                     .map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
             default:
@@ -1761,6 +1917,28 @@
             }
         }
 
+        static func resolvedAntigravityProviders(
+            committedSettingsData: Data,
+            mutation: ProviderMutation? = nil
+        ) -> [AntigravityProviderProfile] {
+            var list = AntigravitySettings.decode(from: committedSettingsData).providers
+            switch mutation {
+            case nil:
+                return list
+            case let .upsert(draft):
+                let profile = draft.antigravityProfile()
+                if let idx = list.firstIndex(where: { $0.id == profile.id }) {
+                    list[idx] = profile
+                } else {
+                    list.append(profile)
+                }
+                return list
+            case let .remove(providerID):
+                list.removeAll { $0.id == providerID }
+                return list
+            }
+        }
+
         static func resolvedPersistedDefaultProviderID(
             pluginID: String,
             committedSettingsData: Data,
@@ -1770,15 +1948,15 @@
             let candidate: String?
             if let explicitDefaultOverride {
                 candidate = explicitDefaultOverride
-            } else if pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID {
-                // Default provider changes for Codex/Claude flow exclusively
-                // through `setDefaultProviderSelection` or explicit provider
-                // deletion — ordinary form edits preserve the latest committed value.
+            } else if ManagedAccountPlugin(rawValue: pluginID) != nil {
+                // Default provider changes for managed account plugins flow
+                // exclusively through `setDefaultProviderSelection` or explicit
+                // provider deletion — ordinary form edits preserve the latest committed value.
                 candidate = committedDefaultProviderID(pluginID: pluginID, settingsData: committedSettingsData)
             } else {
                 candidate = formDefaultProviderID
             }
-            if (pluginID == CodexPluginCore.pluginID || pluginID == ClaudeCodePluginCore.pluginID),
+            if ManagedAccountPlugin(rawValue: pluginID) != nil,
                ManagedSubscriptionProviderID.isOfficialSubscription(candidate, pluginID: pluginID) {
                 return nil
             }
@@ -1940,6 +2118,8 @@
             if effectiveUsesVault, !trimmedKey.isEmpty, let normalizedHTTPS {
                 let authHeader: VaultAuthHeader = if isClaude {
                     prepared.authKind == .authToken ? .anthropicAuthToken : .xAPIKey
+                } else if pluginID == AntigravityPluginCore.pluginID {
+                    .xGoogAPIKey
                 } else {
                     .authorizationBearer
                 }
@@ -2010,8 +2190,12 @@
             presentation.pluginID == ClaudeCodePluginCore.pluginID
         }
 
+        private var isAntigravity: Bool {
+            presentation.pluginID == AntigravityPluginCore.pluginID
+        }
+
         private var supportsVault: Bool {
-            presentation.pluginID == CodexPluginCore.pluginID || presentation.pluginID == ClaudeCodePluginCore.pluginID
+            ManagedAccountPlugin(rawValue: presentation.pluginID) != nil
         }
 
         private var isLoopbackURL: Bool {
@@ -2053,6 +2237,8 @@
             if isClaude {
                 draft.authKind = preset.authHeader == .anthropicAuthToken ? .authToken : .apiKey
                 draft.environmentKey = draft.authKind.environmentKey
+            } else if isAntigravity {
+                draft.environmentKey = "GEMINI_API_KEY"
             } else {
                 draft.environmentKey = preset.environmentKey
             }
@@ -2119,6 +2305,11 @@
                             .accessibilityIdentifier("agentProviderContextWindowTokens")
                         Text("Optional. Declares the model's real context window through CLAUDE_CODE_MAX_CONTEXT_TOKENS. Set this for custom models Claude Code does not recognize to remove its 200K-window warning.")
                             .font(.caption).foregroundStyle(.secondary)
+                    } else if isAntigravity {
+                        Toggle("Register custom models via agy customModelsConfig", isOn: $draft.customModelsEnabled)
+                            .accessibilityIdentifier("agentProviderCustomModelsEnabled")
+                        Text("Optional. Enable for Gemini-compatible gateways that serve custom model IDs not built into agy. Leave off for the official Gemini API.")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else {
                         Picker("Reasoning effort", selection: $draft.reasoningEffort) {
                             if draft.reasoningEffort == .some(.none) {
@@ -2143,6 +2334,9 @@
                         }
                         .onChange(of: draft.authKind) { draft.environmentKey = draft.authKind.environmentKey }
                         LabeledContent("Environment variable", value: draft.authKind.environmentKey)
+                    } else if isAntigravity {
+                        LabeledContent("Credential", value: "API key (x-goog-api-key)")
+                        LabeledContent("Environment variable", value: "GEMINI_API_KEY")
                     } else {
                         TextField("Environment variable", text: $draft.environmentKey)
                             .autocorrectionDisabled()
@@ -2289,9 +2483,13 @@
             } else {
                 contextWindowTokens = nil
             }
-            let environmentKey = isClaude
-                ? draft.authKind.environmentKey
-                : draft.environmentKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let environmentKey: String = if isClaude {
+                draft.authKind.environmentKey
+            } else if isAntigravity {
+                "GEMINI_API_KEY"
+            } else {
+                draft.environmentKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
 
             if let error = presentation.nameValidationError(for: draft) {
                 errorMessage = error
@@ -2301,7 +2499,7 @@
             let submittedKey = effectiveSubmittedKey
             let canUseVault = supportsVault && !loopback && (isExistingVaultManaged || vaultStatus.isAvailable)
             let effectiveUsesVault = canUseVault && (isExistingVaultManaged || !submittedKey.isEmpty)
-            if effectiveUsesVault {
+            if effectiveUsesVault || (isAntigravity && !loopback) {
                 do {
                     _ = try VaultLaunchSpec.normalizedBaseURLString(baseURL)
                 } catch {
@@ -2317,13 +2515,26 @@
                 }
             }
             let models = AgentProviderModels.ids(defaultModel: model, models: additionalModelsText.components(separatedBy: .newlines))
-            guard AgentProviderModels.isValid(defaultModel: model, models: models) else {
-                errorMessage = "Enter a default model and up to 100 model IDs, without spaces or control characters (under 200 bytes each)."
-                return
+            if isAntigravity {
+                if !model.isEmpty || !models.isEmpty {
+                    guard models.count <= 100, models.allSatisfy(AgentProviderModels.isValidID), !models.contains(where: { $0.hasPrefix("-") }) else {
+                        errorMessage = "Enter up to 100 valid model IDs without spaces, leading '-', or control characters (under 200 bytes each)."
+                        return
+                    }
+                }
+            } else {
+                guard AgentProviderModels.isValid(defaultModel: model, models: models) else {
+                    errorMessage = "Enter a default model and up to 100 model IDs, without spaces or control characters (under 200 bytes each)."
+                    return
+                }
             }
-            let environmentKeyIsValid = isClaude
-                ? ClaudeCodeSettings.isValidEnvironmentKey(environmentKey)
-                : CodexSettings.isValidEnvironmentKey(environmentKey)
+            let environmentKeyIsValid = if isClaude {
+                ClaudeCodeSettings.isValidEnvironmentKey(environmentKey)
+            } else if isAntigravity {
+                AntigravitySettings.isValidEnvironmentKey(environmentKey)
+            } else {
+                CodexSettings.isValidEnvironmentKey(environmentKey)
+            }
             guard environmentKeyIsValid else {
                 errorMessage = "Enter a valid environment variable name."
                 return

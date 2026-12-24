@@ -114,6 +114,10 @@ public struct SessionStateMessage: Codable, Sendable {
     /// Older Hosts ignore native Fork model policy / model / effort overrides,
     /// so Viewers only expose custom Fork model controls after this is advertised.
     public let supportsAgentForkModelCustomization: Bool?
+    /// Optional per-plugin list of agents whose native Fork supports model &
+    /// reasoning effort customization (D07). Older Hosts that advertise only
+    /// `supportsAgentForkModelCustomization: true` default to Codex & Claude Code.
+    public let agentForkModelCustomizationPluginIDs: [String]?
     public let supportsAgentRestart: Bool?
     public let supportsAgentLogout: Bool?
     /// Older Hosts ignore a Fork's target directory, so Viewers only expose it
@@ -234,6 +238,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsAgentHandoff
         case supportsSameAgentContextFork
         case supportsAgentForkModelCustomization
+        case agentForkModelCustomizationPluginIDs
         case supportsAgentRestart
         case supportsAgentLogout
         case supportsAgentForkDirectory
@@ -297,6 +302,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsAgentHandoff: Bool? = nil,
         supportsSameAgentContextFork: Bool? = nil,
         supportsAgentForkModelCustomization: Bool? = nil,
+        agentForkModelCustomizationPluginIDs: [String]? = nil,
         supportsAgentRestart: Bool? = nil,
         supportsAgentLogout: Bool? = nil,
         supportsAgentForkDirectory: Bool? = nil,
@@ -410,6 +416,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsAgentHandoff = supportsAgentHandoff
         self.supportsSameAgentContextFork = supportsSameAgentContextFork
         self.supportsAgentForkModelCustomization = supportsAgentForkModelCustomization
+        self.agentForkModelCustomizationPluginIDs = agentForkModelCustomizationPluginIDs
         self.supportsAgentRestart = supportsAgentRestart
         self.supportsAgentLogout = supportsAgentLogout
         self.supportsAgentForkDirectory = supportsAgentForkDirectory
@@ -479,6 +486,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsAgentHandoff: supportsAgentHandoff,
             supportsSameAgentContextFork: supportsSameAgentContextFork,
             supportsAgentForkModelCustomization: supportsAgentForkModelCustomization,
+            agentForkModelCustomizationPluginIDs: agentForkModelCustomizationPluginIDs,
             supportsAgentRestart: supportsAgentRestart,
             supportsAgentLogout: supportsAgentLogout,
             supportsAgentForkDirectory: supportsAgentForkDirectory,

@@ -555,6 +555,9 @@ class AntigravityTests(unittest.TestCase):
                 fake_agy.write_text(
                     '#!/bin/sh\n'
                     f'printf "%s\\n" "$*" >> "{calls_log}"\n'
+                    'if [ "$1" = "--gemini_dir" ]; then\n'
+                    '  shift 2\n'
+                    'fi\n'
                     f'if [ "$1" = "plugin" ] && [ "$2" = "{block_on}" ]; then\n'
                     f'  touch "{entered}"\n'
                     '  sleep 0.75\n'
@@ -610,6 +613,127 @@ class AntigravityTests(unittest.TestCase):
                 self.assertFalse(any('plugin install' in line for line in calls), calls)
                 self.assertFalse(any('plugin uninstall' in line for line in calls), calls)
                 self.assertEqual(list(stage_tmp.glob('ctrlx-agy-*')), [])
+
+    def test_cli_uses_gemini_dir_flag_and_scrubs_api_env_for_managed_roots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root/'home'
+            managed = root/'g1'
+            managed.mkdir(parents=True)
+            recorded = root/'recorded.json'
+            fake_agy = root/'fake-agy'
+            fake_agy.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, os, sys\n'
+                f'with open({str(recorded)!r}, "w", encoding="utf-8") as f:\n'
+                '    json.dump({"argv": sys.argv[1:], "env": dict(os.environ)}, f)\n',
+                encoding='utf-8',
+            )
+            fake_agy.chmod(0o700)
+            self.sidecar.SETTINGS['command_path'] = str(fake_agy)
+            polluted = {
+                'GEMINI_API_KEY': 'secret',
+                'GOOGLE_API_KEY': 'secret2',
+                'GOOGLE_GEMINI_BASE_URL': 'https://evil.example',
+                'AGY_ADC_AUTH': 'true',
+                'ANTIGRAVITY_GEMINI_DIR': '/wrong/root',
+                'AGY_CLI_FORCE_FILE_TOKEN_STORAGE': '0',
+            }
+            with patch.object(self.sidecar.Path, 'home', return_value=home), patch.dict(os.environ, polluted, clear=False):
+                self.sidecar.cli({'configRoot': str(managed)}, ['plugin', 'list'])
+            data = json.loads(recorded.read_text(encoding='utf-8'))
+            self.assertEqual(data['argv'], ['--gemini_dir', str(managed), 'plugin', 'list'])
+            self.assertEqual(data['env'].get('ANTIGRAVITY_GEMINI_DIR'), str(managed))
+            self.assertEqual(data['env'].get('AGY_CLI_FORCE_FILE_TOKEN_STORAGE'), '1')
+            for scrubbed in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'AGY_ADC_AUTH'):
+                self.assertNotIn(scrubbed, data['env'])
+
+    def test_cli_default_root_unsets_managed_env_and_omits_gemini_dir_flag(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root/'home'
+            default_root = home/'.gemini'
+            default_root.mkdir(parents=True)
+            recorded = root/'recorded.json'
+            fake_agy = root/'fake-agy'
+            fake_agy.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, os, sys\n'
+                f'with open({str(recorded)!r}, "w", encoding="utf-8") as f:\n'
+                '    json.dump({"argv": sys.argv[1:], "env": dict(os.environ)}, f)\n',
+                encoding='utf-8',
+            )
+            fake_agy.chmod(0o700)
+            self.sidecar.SETTINGS['command_path'] = str(fake_agy)
+            polluted = {
+                'ANTIGRAVITY_GEMINI_DIR': str(root/'leaked'),
+                'AGY_CLI_FORCE_FILE_TOKEN_STORAGE': '1',
+                'GEMINI_API_KEY': 'secret',
+            }
+            for params in ({}, {'configRoot': str(default_root)}):
+                with self.subTest(params=params):
+                    with patch.object(self.sidecar.Path, 'home', return_value=home), patch.dict(os.environ, polluted, clear=False):
+                        self.sidecar.cli(params, ['plugin', 'list'])
+                    data = json.loads(recorded.read_text(encoding='utf-8'))
+                    self.assertEqual(data['argv'], ['plugin', 'list'])
+                    self.assertNotIn('ANTIGRAVITY_GEMINI_DIR', data['env'])
+                    self.assertNotIn('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', data['env'])
+                    self.assertNotIn('GEMINI_API_KEY', data['env'])
+
+    def test_refresh_native_projects_reads_managed_account_roots_from_accounts_json(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            managed_root = home/'.ctrlx/a/g1'
+            project = home/'managed-project'
+            project.mkdir()
+            db = managed_root/'antigravity-cli/conversation_summaries.db'
+            db.parent.mkdir(parents=True)
+            conn = sqlite3.connect(db)
+            conn.execute('CREATE TABLE conversation_summaries(workspace_uris,last_modified_time,nesting_depth,killed)')
+            conn.execute('INSERT INTO conversation_summaries VALUES(?,?,0,0)', (json.dumps([project.as_uri()]), '2026-12-20 12:00:00+00:00'))
+            conn.commit()
+            conn.close()
+            accounts_file = home/'.ctrlx/vault/accounts.json'
+            accounts_file.parent.mkdir(parents=True)
+            accounts_file.write_text(json.dumps({
+                'version': 1,
+                'accounts': {
+                    'antigravity': [{'id': 'g1', 'path': str(managed_root)}],
+                },
+            }), encoding='utf-8')
+            with patch.object(self.sidecar.Path, 'home', return_value=home):
+                self.sidecar.refresh_native_projects()
+            self.assertIn(str(project), self.sidecar.PROJECTS)
+
+    def test_cli_pinned_command_path_ignores_global_settings_refresh_and_finder_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root/'home'
+            managed = root/'managed-g1'
+            managed.mkdir(parents=True)
+            (home/'.local/bin').mkdir(parents=True)
+            recorded = root/'recorded.txt'
+            finder_agy = home/'.local/bin/agy'
+            finder_agy.write_text(
+                '#!/bin/sh\n'
+                f'printf "FINDER:%s\\n" "$*" > "{recorded}"\n',
+                encoding='utf-8',
+            )
+            finder_agy.chmod(0o700)
+            verified_agy = root/'verified-agy'
+            verified_agy.write_text(
+                '#!/bin/sh\n'
+                f'printf "VERIFIED:%s\\n" "$*" > "{recorded}"\n',
+                encoding='utf-8',
+            )
+            verified_agy.chmod(0o700)
+            # Simulate an interleaved external settings refresh resetting command_path to empty/'agy'.
+            self.sidecar.handle_apply_settings(1, {'settings': {'command_path': ''}})
+            with patch.object(self.sidecar.Path, 'home', return_value=home), patch.object(self.sidecar.shutil, 'which', return_value=str(finder_agy)):
+                self.sidecar.cli({'configRoot': str(managed), 'commandPath': str(verified_agy)}, ['plugin', 'list'])
+            self.assertEqual(recorded.read_text(encoding='utf-8').strip(), f'VERIFIED:--gemini_dir {managed} plugin list')
+            with self.assertRaises(ValueError):
+                self.sidecar.cli({'configRoot': str(managed), 'commandPath': 'relative-agy'}, ['plugin', 'list'])
 
     def test_bundle_matches_canonical_plugin(self):
         bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'

@@ -1,5 +1,8 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 import Foundation
 
 /// Ordinary Agent commands are scoped to the authenticated process ancestry,
@@ -80,7 +83,9 @@ actor AgentCLIService {
                     return .invalidParams(id: request.id, "default_configuration cannot be combined with model, effort, or another model_policy.")
                 }
                 let isNativeSameAgent = !context && returnTo == nil && (target == nil || target == verified.pluginID)
-                let supportsModelCustomization = verified.pluginID == "codex" || verified.pluginID == "claude-code"
+                let supportsModelCustomization = verified.pluginID == "codex"
+                    || verified.pluginID == "claude-code"
+                    || verified.pluginID == "antigravity"
                 var modelPolicy: AgentForkModelPolicy?
                 if let rawModelPolicy {
                     guard let parsed = AgentForkModelPolicy(rawValue: rawModelPolicy) else {
@@ -96,7 +101,8 @@ actor AgentCLIService {
                         modelPolicy = .targetDefault
                     } else if let provider,
                               (verified.pluginID == "codex" && (provider == "openai" || provider.hasPrefix("openai:")))
-                              || (verified.pluginID == "claude-code" && (provider == "anthropic" || provider.hasPrefix("anthropic:"))) {
+                              || (verified.pluginID == "claude-code" && (provider == "anthropic" || provider.hasPrefix("anthropic:")))
+                              || (verified.pluginID == "antigravity" && (provider == "google" || provider == "cli" || provider.hasPrefix("google:"))) {
                         // Cross-subscription official CLI Fork inherits the verified source
                         // model by default unless --default-configuration is passed.
                         modelPolicy = .inheritSource
@@ -152,6 +158,17 @@ actor AgentCLIService {
                 return .init(id: request.id, result: ["request_id": .string(id.uuidString), "pane_id": .string(pane)])
             }
         } catch {
+            #if os(macOS)
+                if let wrapped = error as? WorktreeVaultLaunchError {
+                    return .init(id: request.id, error: .init(code: wrapped.vaultError.errorCode, message: wrapped.localizedDescription))
+                }
+                if let wrapped = error as? VaultWrappedError {
+                    return .init(id: request.id, error: .init(code: wrapped.vaultError.errorCode, message: wrapped.localizedDescription))
+                }
+                if let vaultError = error as? VaultError {
+                    return .init(id: request.id, error: .init(code: vaultError.errorCode, message: vaultError.localizedDescription))
+                }
+            #endif
             return denied(request.id, error.localizedDescription)
         }
     }

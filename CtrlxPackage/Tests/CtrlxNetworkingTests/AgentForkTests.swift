@@ -461,7 +461,14 @@ struct AgentForkTests {
         )
         #expect(try JSONDecoder().decode(AgentForkPreparation.self, from: JSONEncoder().encode(prep)) == prep)
 
-        let state = SessionStateMessage(pairId: "a", paneStates: [:], supportsAgentForkModelCustomization: true)
-        #expect(state.withPairId("b").supportsAgentForkModelCustomization == true)
+        let state = SessionStateMessage(
+            pairId: "a",
+            paneStates: [:],
+            supportsAgentForkModelCustomization: true,
+            agentForkModelCustomizationPluginIDs: ["codex", "claude-code", "antigravity"]
+        )
+        let forwarded = state.withPairId("b")
+        #expect(forwarded.supportsAgentForkModelCustomization == true)
+        #expect(forwarded.agentForkModelCustomizationPluginIDs == ["codex", "claude-code", "antigravity"])
     }
 }

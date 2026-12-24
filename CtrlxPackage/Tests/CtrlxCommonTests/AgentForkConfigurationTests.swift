@@ -797,6 +797,123 @@ struct AgentForkConfigurationTests {
         store.handleStateUpdate(SessionStateMessage(pairId: "mac", paneStates: [:], supportsAgentForkModelCustomization: true))
         store.clearRooms(for: "mac")
         #expect(!store.hostsSupportingAgentForkModelCustomization.contains("mac"))
+
+        // D07: Per-plugin model customization gating (old Host defaults to codex + claude-code only,
+        // blocking Antigravity customization; new Host explicitly advertises antigravity).
+        store.handleStateUpdate(SessionStateMessage(
+            pairId: "old-mac",
+            paneStates: [:],
+            supportsAgentFork: true,
+            supportsAgentForkModelCustomization: true
+        ))
+        #expect(store.forkModelCustomizationPluginIDs(for: "old-mac") == ["codex", "claude-code"])
+        #expect(store.agentForkUnavailableReason(hostID: "old-mac", isConnected: true, requiresModelCustomization: true, pluginID: "codex") == nil)
+        #expect(store.agentForkUnavailableReason(hostID: "old-mac", isConnected: true, requiresModelCustomization: true, pluginID: "antigravity")?.contains("Update") == true)
+
+        store.handleStateUpdate(SessionStateMessage(
+            pairId: "new-mac",
+            paneStates: [:],
+            supportsAgentFork: true,
+            supportsAgentForkModelCustomization: true,
+            agentForkModelCustomizationPluginIDs: ["codex", "claude-code", "antigravity"]
+        ))
+        #expect(store.forkModelCustomizationPluginIDs(for: "new-mac") == ["codex", "claude-code", "antigravity"])
+        #expect(store.agentForkUnavailableReason(hostID: "new-mac", isConnected: true, requiresModelCustomization: true, pluginID: "antigravity") == nil)
+
+        let agy = try #require(AgentForkSource(pane: pane("%9", index: 1, agent: "antigravity")))
+        let agyOldHost = AgentForkConfiguration(
+            sources: [agy],
+            hostSupportsForkModelCustomization: true,
+            prepare: { _ in .init(source: agy, worktree: nil) },
+            fork: { _ in }
+        )
+        #expect(!agyOldHost.supportsForkModelCustomization(for: "antigravity"))
+        #expect(throws: AgentForkError.self) {
+            _ = try agyOldHost.forkRequest(
+                source: agy,
+                preparation: nil,
+                name: "agy-old",
+                allowUncommittedChanges: false,
+                targetProviderID: "google",
+                modelPolicy: .custom,
+                modelSelection: .init(model: "gemini-2.5-pro", effort: "high")
+            )
+        }
+        let agyNewHost = AgentForkConfiguration(
+            sources: [agy],
+            hostSupportsForkModelCustomization: true,
+            hostForkModelCustomizationPluginIDs: ["codex", "claude-code", "antigravity"],
+            prepare: { _ in .init(source: agy, worktree: nil) },
+            fork: { _ in }
+        )
+        #expect(agyNewHost.supportsForkModelCustomization(for: "antigravity"))
+        let agyCustom = try agyNewHost.forkRequest(
+            source: agy,
+            preparation: nil,
+            name: "agy-new",
+            allowUncommittedChanges: false,
+            targetProviderID: "google:g1",
+            modelPolicy: .custom,
+            modelSelection: .init(model: "gemini-2.5-pro", effort: "high")
+        )
+        #expect(agyCustom.modelPolicy == .custom)
+        #expect(agyCustom.modelSelection == .init(model: "gemini-2.5-pro", effort: "high"))
+
+        // D07: Toggling Context Fork preserves a still-valid explicit target provider (e.g. google:g2).
+        let agyPrep = AgentForkPreparation(
+            source: agy,
+            worktree: nil,
+            providers: [
+                .init(id: "google", name: "Google (official login)", kind: .officialSubscription),
+                .init(id: "google:g1", name: "Google · Work", kind: .officialSubscription),
+                .init(id: "google:g2", name: "Google · Personal", kind: .officialSubscription),
+            ],
+            sourceSettings: .init(providerID: "google:g1", modelSelection: nil),
+            handoffTargets: [
+                .init(
+                    pluginID: "antigravity",
+                    displayName: "Antigravity",
+                    isNativeFork: true,
+                    providers: [
+                        .init(id: "google", name: "Google (official login)", kind: .officialSubscription),
+                        .init(id: "google:g1", name: "Google · Work", kind: .officialSubscription),
+                        .init(id: "google:g2", name: "Google · Personal", kind: .officialSubscription),
+                    ],
+                    defaultProviderID: "google"
+                ),
+            ]
+        )
+        #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
+            currentTargetProviderID: "google:g2",
+            useContextFork: true,
+            targetPluginID: "antigravity",
+            source: agy,
+            preparation: agyPrep
+        ) == "google:g2")
+        #expect(AgentForkPanel.resolvedTargetProviderOnContextForkToggle(
+            currentTargetProviderID: "invalid-id",
+            useContextFork: true,
+            targetPluginID: "antigravity",
+            source: agy,
+            preparation: agyPrep
+        ) == "google")
+
+        // D08: AgentLaunchProviderPicker preserves uncategorized options (ADC) when grouped into sections.
+        let agyLaunch = RoomLaunchAgent(
+            id: "antigravity",
+            name: "Antigravity",
+            providers: [
+                .init(id: "google", name: "Google (official login)", kind: .officialSubscription),
+                .init(id: "google:g1", name: "Google · Work", kind: .officialSubscription),
+                .init(id: "adc", name: "Application Default Credentials (ADC)"),
+                .init(id: "gw", name: "Gateway", kind: .customAPI, storageBadge: "Vault · Touch ID"),
+            ],
+            defaultProviderID: "google:g1"
+        )
+        let sections = try #require(AgentLaunchProviderPicker.groupedSections(for: agyLaunch))
+        #expect(sections.map(\.title) == ["Subscriptions", "Custom API", "Other"])
+        #expect(sections.last?.providers.map(\.id) == ["adc"])
+        #expect(AgentLaunchProviderPicker.autoMenuLabel(for: agyLaunch) == "Auto (Project binding or Google · Work)")
     }
 
     #if os(macOS)

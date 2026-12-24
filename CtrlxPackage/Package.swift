@@ -78,8 +78,10 @@ func macOnlyTargetDependencies(for target: String) -> [Target.Dependency] {
                 .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
             ]
         case "ClaudeCodePluginCore",
+             "AntigravityPluginCore",
              "CodexPluginCoreTests",
-             "ClaudeCodePluginCoreTests":
+             "ClaudeCodePluginCoreTests",
+             "AntigravityPluginCoreTests":
             return [
                 .target(name: "CtrlxVaultProtocol", condition: .when(platforms: [.macOS])),
                 .target(name: "CtrlxVaultCore", condition: .when(platforms: [.macOS])),
@@ -420,7 +422,11 @@ var targets: [Target] = [
         dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
             + macOnlyTargetDependencies(for: "OpenCodePluginCore")
     ),
-    .target(name: "AntigravityPluginCore", dependencies: ["CSQLite", .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .ctrlxEncryption, .dependencies, .dependenciesMacros]),
+    .target(
+        name: "AntigravityPluginCore",
+        dependencies: ["CSQLite", .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .ctrlxEncryption, .dependencies, .dependenciesMacros]
+            + macOnlyTargetDependencies(for: "AntigravityPluginCore")
+    ),
     .target(
         name: "PiPluginCore",
         dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
@@ -614,7 +620,11 @@ var targets: [Target] = [
         ] + macOnlyTargetDependencies(for: "CodexPluginCoreTests")
     ),
     .testTarget(name: "OpenCodePluginCoreTests", dependencies: [.openCodePluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
-    .testTarget(name: "AntigravityPluginCoreTests", dependencies: ["CSQLite", .antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .ctrlxEncryption, .dependenciesTestSupport]),
+    .testTarget(
+        name: "AntigravityPluginCoreTests",
+        dependencies: ["CSQLite", .antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .ctrlxEncryption, .dependenciesTestSupport]
+            + macOnlyTargetDependencies(for: "AntigravityPluginCoreTests")
+    ),
     .testTarget(
         name: "PiPluginCoreTests",
         dependencies: [.piPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]

@@ -451,9 +451,9 @@ extension AntigravityPluginCore {
         guard let host else { return }
         nativeStateTask = Task { [weak self] in
             @Dependency(AntigravityNativeStateClient.self) var native
-            let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").path
+            let defaultRoot = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini").standardizedFileURL.path
             var observed: [String: String] = [:]
-            var verifiedResumes: [String: String] = [:]
+            var verifiedResumes: [String: (process: String, root: String)] = [:]
             var panes: [String] = []
             var nextProcessScan = ContinuousClock.now
             while !Task.isCancelled {
@@ -473,24 +473,35 @@ extension AntigravityPluginCore {
                         continue
                     }
                     guard let origin = await host.eventOrigin(paneID: pane) else { continue }
-                    let known = await self?.knowsDefaultConfiguration(origin.conversationID) == true
                     let process = origin.runtimeID + ":" + origin.conversationID
-                    if !known, verifiedResumes[pane] != process {
+                    let resolvedRoot: String
+                    if let knownRoot = await self?.knownConversationRoot(origin.conversationID) {
+                        resolvedRoot = knownRoot
+                    } else if let cached = verifiedResumes[pane], cached.process == process {
+                        resolvedRoot = cached.root
+                    } else {
                         guard
                             let invocation = await host.processInvocation(matching: origin),
-                            Self.isDefaultResume(invocation, conversationID: origin.conversationID, root: root) else { continue }
-                        verifiedResumes[pane] = process
+                            let allowedRoots = await self?.allConfigRoots(),
+                            let candidateRoot = Self.verifiedResumeRoot(
+                                invocation,
+                                conversationID: origin.conversationID,
+                                defaultRoot: defaultRoot,
+                                allowedRoots: Set(allowedRoots)
+                            ) else { continue }
+                        verifiedResumes[pane] = (process, candidateRoot)
+                        resolvedRoot = candidateRoot
                     }
-                    let working = try? await native.workingRevision(root, origin.conversationID)
+                    let working = try? await native.workingRevision(resolvedRoot, origin.conversationID)
                     let isWorking = working != nil
                     let observedRevision: String?
                     if let working {
                         observedRevision = working
                     } else {
-                        observedRevision = try? await native.idleRevision(root, origin.conversationID)
+                        observedRevision = try? await native.idleRevision(resolvedRoot, origin.conversationID)
                     }
                     guard let revision = observedRevision else { continue }
-                    let key = origin.runtimeID + ":" + origin.conversationID + ":\(isWorking):" + revision
+                    let key = origin.runtimeID + ":" + resolvedRoot + ":" + origin.conversationID + ":\(isWorking):" + revision
                     guard
                         observed[pane] != key, await self?.hasNativeForm(pane) == false,
                         let lines = await host.terminalSnapshot(paneID: pane),
@@ -498,8 +509,8 @@ extension AntigravityPluginCore {
                         let latest = await host.eventOrigin(paneID: pane), latest.runtimeID == origin.runtimeID,
                         latest.conversationID == origin.conversationID else { continue }
                     let confirmed = isWorking
-                        ? try? await native.workingRevision(root, origin.conversationID)
-                        : try? await native.idleRevision(root, origin.conversationID)
+                        ? try? await native.workingRevision(resolvedRoot, origin.conversationID)
+                        : try? await native.idleRevision(resolvedRoot, origin.conversationID)
                     guard confirmed == revision else { continue }
                     guard !Task.isCancelled else { return }
                     let sequence = UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000)
@@ -513,6 +524,21 @@ extension AntigravityPluginCore {
         }
     }
 
+    static func verifiedResumeRoot(
+        _ invocation: AgentResumeInvocation,
+        conversationID: String,
+        defaultRoot: String,
+        allowedRoots: Set<String>
+    ) -> String? {
+        guard invocation.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else { return nil }
+        let candidate = invocation.configurationRoots["ANTIGRAVITY_GEMINI_DIR"].map {
+            URL(fileURLWithPath: $0).standardizedFileURL.path
+        } ?? defaultRoot
+        guard allowedRoots.contains(candidate) else { return nil }
+        guard isDefaultResume(invocation, conversationID: conversationID, root: candidate) else { return nil }
+        return candidate
+    }
+
     static func isDefaultResume(_ invocation: AgentResumeInvocation, conversationID: String, root: String) -> Bool {
         guard
             invocation.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil,
@@ -520,7 +546,7 @@ extension AntigravityPluginCore {
             (try? capture(invocation.arguments)) != nil else { return false }
         var arguments = invocation.arguments[...]
         var selected: String?
-        let values: Set = ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings", "--prompt-interactive", "-i", "--print", "-p", "--prompt"]
+        let values: Set = ["--model", "--effort", "--mode", "--agent", "--add-dir", "--project", "--settings", "--prompt-interactive", "-i", "--print", "-p", "--prompt", "--gemini_dir"]
         while let argument = arguments.popFirst() {
             if argument == "--" {
                 break
@@ -536,8 +562,8 @@ extension AntigravityPluginCore {
         return selected == conversationID
     }
 
-    private func knowsDefaultConfiguration(_ id: String) -> Bool {
-        knownDefaultConversations.contains(id)
+    private func knownConversationRoot(_ id: String) -> String? {
+        knownConversationRoots[id]
     }
 
     private func takeNativePaneRefresh() -> Bool {

@@ -1045,7 +1045,8 @@ struct AgentForkServiceTests {
                     peer: peer
                 )
                 #expect(reply.error == nil)
-                #expect(otherCaptured.value?.modelPolicy == nil)
+                let expectedPolicy: AgentForkModelPolicy? = otherPlugin == "antigravity" ? .targetDefault : nil
+                #expect(otherCaptured.value?.modelPolicy == expectedPolicy)
                 #expect(otherCaptured.value?.targetProviderID == "custom")
                 #expect(otherCaptured.value?.inheritsSourceConfiguration == false)
             }
@@ -1748,5 +1749,107 @@ struct AgentForkServiceTests {
                 #expect(syncCalls.value == 0)
                 #expect(catalogExportCalls.value == 0)
             }
+    }
+
+    @Test("D09: AgentForkService and AgentCLIService preserve structured VaultError codes and recovery info")
+    func forkPreservesStructuredVaultErrorCodes() async throws {
+        let workspace = WorkspacePaneIdentity(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%51",
+            sessionName: "work",
+            tmuxWindowId: "@51",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%51", pluginID: "antigravity"),
+            claudeSessionID: "11111111-1111-4111-8111-111111111111",
+            workspaceIdentity: workspace
+        )))
+        let proc = PluginIngressPeer.Process(processID: 4242, parentProcessID: 1, userID: 501, startSeconds: 1, startMicroseconds: 1)
+        let instance = AgentWorkflowInstance(
+            hostID: UUID(),
+            pluginID: "antigravity",
+            processID: 4242,
+            processRuntimeID: proc.runtimeID,
+            workspacePane: workspace,
+            paneID: "%51",
+            conversationID: source.sessionID,
+            displayName: "agy",
+            workingDirectory: "/repo",
+            capabilities: nil,
+            readiness: .ready
+        )
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 4242, userID: 501) { pid in pid == 4242 ? proc : nil })
+        let testCore = ForkTestCore(forkHasSideEffects: true)
+
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+        } operation: {
+            let forkService = AgentForkService(
+                source: { _ in source },
+                core: { _ in testCore },
+                refresh: { },
+                inherit: { _, _ in throw VaultError.touchIDRequired("Unlock Touch ID on this Mac to start this Vault API session.") },
+                sourceSettings: { _ in .init(providerID: "gw", modelSelection: nil) },
+                sourceInvocation: { _ in .init(executable: "/fixture/agy", arguments: [], providerID: "gw") },
+                launch: { _, _, _, _, _, _ in "%99" }
+            )
+            let cli = AgentCLIService(
+                instances: { [instance] },
+                source: { _ in source },
+                prepare: { _ in .init(source: source, worktree: nil) },
+                sourceProviderID: { _ in "gw" },
+                fork: { req in try await forkService.fork(req) }
+            )
+            let resp = await cli.handle(
+                JSONRPCRequest(
+                    id: "d09-vault",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "inherit_configuration": .bool(true),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(resp.error?.code == "vault_touch_id_required")
+            #expect(resp.error?.message.contains("Touch ID") == true)
+
+            // R11: VaultWrappedError thrown post-ACP preserves BOTH structured Vault error code AND recovery message.
+            let postCopyForkService = AgentForkService(
+                source: { _ in source },
+                core: { _ in testCore },
+                refresh: { },
+                inherit: { _, _ in
+                    throw VaultWrappedError(
+                        vaultError: .unavailable(.helperNotFound),
+                        descriptionText: "CtrlXVault helper missing.\nThe forked session was already created (session ID: 22222222-2222-4222-8222-222222222222)."
+                    )
+                },
+                sourceSettings: { _ in .init(providerID: "gw", modelSelection: nil) },
+                sourceInvocation: { _ in .init(executable: "/fixture/agy", arguments: [], providerID: "gw") },
+                launch: { _, _, _, _, _, _ in "%99" }
+            )
+            let postCopyCLI = AgentCLIService(
+                instances: { [instance] },
+                source: { _ in source },
+                prepare: { _ in .init(source: source, worktree: nil) },
+                sourceProviderID: { _ in "gw" },
+                fork: { req in try await postCopyForkService.fork(req) }
+            )
+            let postCopyResp = await postCopyCLI.handle(
+                JSONRPCRequest(
+                    id: "r11-wrapped-vault",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "inherit_configuration": .bool(true),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(postCopyResp.error?.code == "vault_unavailable")
+            #expect(postCopyResp.error?.message.contains("22222222-2222-4222-8222-222222222222") == true)
+        }
     }
 }

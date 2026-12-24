@@ -1009,12 +1009,22 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             throw AgentProviderError("The selected \(distribution.displayName) Provider has invalid settings. Edit it in Settings → Agents → \(distribution.displayName) → Providers.")
         }
         #if os(macOS)
+            let vaultMeta: VaultProviderMetadata?
+            if distribution == .codex {
+                do {
+                    vaultMeta = try vaultMetadata.metadataThrowing(CodexPluginCore.pluginID, profile.id)
+                } catch {
+                    throw AgentProviderError("Could not read CtrlXVault metadata index (~/.ctrlx/vault/providers.json): \(error.localizedDescription)")
+                }
+            } else {
+                vaultMeta = nil
+            }
             let isVaultBacked = distribution == .codex && (
                 profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                    || vaultMetadata.metadata(CodexPluginCore.pluginID, profile.id) != nil
+                    || vaultMeta != nil
             )
             if isVaultBacked {
-                if let meta = vaultMetadata.metadata(CodexPluginCore.pluginID, profile.id),
+                if let meta = vaultMeta,
                    meta.authHeader != .authorizationBearer {
                     throw AgentProviderError(
                         "Codex Provider '\(profile.name)' uses an incompatible Vault auth header (\(meta.authHeader.rawValue)). Re-save it with bearer authentication."
@@ -1042,7 +1052,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         }
         #if os(macOS)
             if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(targetProviderID, pluginID: CodexPluginCore.pluginID) {
-                guard let account = accountRegistry.account(CodexPluginCore.pluginID, shortID) else {
+                guard let account = accountRegistry.accountByID(CodexPluginCore.pluginID, shortID) else {
                     throw AgentProviderError("The selected Codex subscription account '\(targetProviderID)' no longer exists.")
                 }
                 let targetHome = URL(fileURLWithPath: account.path).resolvingSymlinksInPath().path
@@ -1469,7 +1479,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             if
                 distribution == .codex,
                 case let .managed(shortID) = ManagedSubscriptionProviderID.parse(providerID, pluginID: CodexPluginCore.pluginID) {
-                guard let account = accountRegistry.account(CodexPluginCore.pluginID, shortID) else {
+                guard let account = accountRegistry.accountByID(CodexPluginCore.pluginID, shortID) else {
                     throw AgentProviderError("The selected Codex subscription account '\(providerID)' no longer exists.")
                 }
                 var environment = [AgentProviderEnvironment.markerKey: providerID]
@@ -1491,12 +1501,22 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         }
 
         #if os(macOS)
+            let vaultMeta: VaultProviderMetadata?
+            if distribution == .codex {
+                do {
+                    vaultMeta = try vaultMetadata.metadataThrowing(CodexPluginCore.pluginID, profile.id)
+                } catch {
+                    throw AgentProviderError("Could not read CtrlXVault metadata index (~/.ctrlx/vault/providers.json): \(error.localizedDescription)")
+                }
+            } else {
+                vaultMeta = nil
+            }
             let isVaultBacked = distribution == .codex && (
                 profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                    || vaultMetadata.metadata(CodexPluginCore.pluginID, profile.id) != nil
+                    || vaultMeta != nil
             )
             if isVaultBacked {
-                if let meta = vaultMetadata.metadata(CodexPluginCore.pluginID, profile.id),
+                if let meta = vaultMeta,
                    meta.authHeader != .authorizationBearer {
                     throw AgentProviderError(
                         "Codex Provider '\(profile.name)' uses an incompatible Vault auth header (\(meta.authHeader.rawValue)). Re-save it with bearer authentication."

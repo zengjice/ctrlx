@@ -15,6 +15,7 @@ public struct AgentForkConfiguration: Identifiable {
     let hostSupportsHandoff: Bool
     let hostSupportsSameAgentContextFork: Bool
     let hostSupportsForkModelCustomization: Bool
+    let hostForkModelCustomizationPluginIDs: Set<String>
     let prepare: @MainActor (AgentForkSource) async throws -> AgentForkPreparation
     let fork: @MainActor (ForkAgentSession) async throws -> Void
 
@@ -24,6 +25,7 @@ public struct AgentForkConfiguration: Identifiable {
         hostSupportsHandoff: Bool = false,
         hostSupportsSameAgentContextFork: Bool = false,
         hostSupportsForkModelCustomization: Bool = false,
+        hostForkModelCustomizationPluginIDs: Set<String>? = nil,
         prepare: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation,
         fork: @escaping @MainActor (ForkAgentSession) async throws -> Void
     ) {
@@ -32,8 +34,14 @@ public struct AgentForkConfiguration: Identifiable {
         self.hostSupportsHandoff = hostSupportsHandoff
         self.hostSupportsSameAgentContextFork = hostSupportsSameAgentContextFork
         self.hostSupportsForkModelCustomization = hostSupportsForkModelCustomization
+        self.hostForkModelCustomizationPluginIDs = hostForkModelCustomizationPluginIDs
+            ?? (hostSupportsForkModelCustomization ? ["codex", "claude-code"] : [])
         self.prepare = prepare
         self.fork = fork
+    }
+
+    public func supportsForkModelCustomization(for pluginID: String) -> Bool {
+        hostForkModelCustomizationPluginIDs.contains(pluginID)
     }
 
     public static func orderedSources(
@@ -104,9 +112,10 @@ public struct AgentForkConfiguration: Identifiable {
                 throw AgentForkError("Context Fork for this Agent is unavailable on this Host.")
             }
         }
+        let pluginSupportsModelCustomization = supportsForkModelCustomization(for: source.pluginID)
         let hasModelCustomization = modelPolicy != nil || modelSelection != nil || customEffort != nil
         if hasModelCustomization {
-            guard hostSupportsForkModelCustomization else {
+            guard pluginSupportsModelCustomization else {
                 throw AgentForkError("Update this Host to customize Model and Reasoning Effort when Forking.")
             }
         }
@@ -201,9 +210,9 @@ public struct AgentForkConfiguration: Identifiable {
             || modelSelection != nil
             || customEffort != nil
         let inheritsSource = (sourceSettings.map { $0.providerID == targetProviderID } ?? false) && !overridesModelAwayFromSource
-        let effectiveModelPolicy: AgentForkModelPolicy? = inheritsSource ? nil : (hostSupportsForkModelCustomization ? modelPolicy : nil)
-        let effectiveModelSelection: AgentModelSelection? = inheritsSource ? nil : (hostSupportsForkModelCustomization ? modelSelection : nil)
-        let effectiveCustomEffort: String? = inheritsSource ? nil : (hostSupportsForkModelCustomization ? customEffort : nil)
+        let effectiveModelPolicy: AgentForkModelPolicy? = inheritsSource ? nil : (pluginSupportsModelCustomization ? modelPolicy : nil)
+        let effectiveModelSelection: AgentModelSelection? = inheritsSource ? nil : (pluginSupportsModelCustomization ? modelSelection : nil)
+        let effectiveCustomEffort: String? = inheritsSource ? nil : (pluginSupportsModelCustomization ? customEffort : nil)
         let request = ForkAgentSession(
             source: source,
             windowName: name,
@@ -487,13 +496,44 @@ public struct AgentForkPanel: View {
                 useContextFork = false
             }
         }
-        .onChange(of: useContextFork) {
+        .onChange(of: useContextFork) { _, next in
             request = nil
             errorMessage = nil
             if let source, let preparation, preparation.source == source {
-                applyDefaultProvider(for: targetPluginID, source: source, preparation: preparation)
+                targetProviderID = Self.resolvedTargetProviderOnContextForkToggle(
+                    currentTargetProviderID: targetProviderID,
+                    useContextFork: next,
+                    targetPluginID: targetPluginID,
+                    source: source,
+                    preparation: preparation
+                )
+                if !next {
+                    applyDefaultModelPolicy(for: targetProviderID, preparation: preparation)
+                }
             }
         }
+    }
+
+    static func resolvedTargetProviderOnContextForkToggle(
+        currentTargetProviderID: String?,
+        useContextFork: Bool,
+        targetPluginID: String,
+        source: AgentForkSource,
+        preparation: AgentForkPreparation
+    ) -> String? {
+        if useContextFork {
+            let option = preparation.handoffTargets?.first { $0.pluginID == targetPluginID }
+            if let current = currentTargetProviderID,
+               option?.providers.contains(where: { $0.id == current }) == true {
+                return current
+            }
+            return option?.defaultProviderID
+        }
+        if let current = currentTargetProviderID,
+           preparation.providers?.contains(where: { $0.id == current }) == true {
+            return current
+        }
+        return preparation.sourceSettings?.providerID
     }
 
     private func applyDefaultProvider(for pluginID: String, source: AgentForkSource, preparation: AgentForkPreparation) {
@@ -510,8 +550,8 @@ public struct AgentForkPanel: View {
     private static let manualModelSentinel = "__ctrlx_manual_model__"
 
     private var supportsModelCustomization: Bool {
-        guard configuration.hostSupportsForkModelCustomization, !isCrossAgentHandoff, let source else { return false }
-        return source.pluginID == "codex" || source.pluginID == "claude-code"
+        guard !isCrossAgentHandoff, let source else { return false }
+        return configuration.supportsForkModelCustomization(for: source.pluginID)
     }
 
     static func resolvedModelOptions(
@@ -559,6 +599,9 @@ public struct AgentForkPanel: View {
         }
         if source?.pluginID == "claude-code" {
             return ["low", "medium", "high", "xhigh", "max"]
+        }
+        if source?.pluginID == "antigravity" {
+            return ["none", "low", "medium", "high", "xhigh", "max"]
         }
         return ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
     }
