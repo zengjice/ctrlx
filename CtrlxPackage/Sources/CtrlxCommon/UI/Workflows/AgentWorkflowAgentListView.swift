@@ -46,17 +46,43 @@ struct AgentWorkflowAgentListView: View {
         return overview.definitions.filter { $0.agentIDs?.contains(id) == true }
     }
 
+    private enum ActiveRunNotice {
+        case defaultAgentReserved(AgentWorkflowRunSummary)
+        case activeOnOtherAgents(AgentWorkflowRunSummary)
+    }
+
     private var activeRuns: [AgentWorkflowRunSummary] {
-        overview?.runs.filter { !$0.status.isTerminal } ?? []
+        (overview?.runs.filter { !$0.status.isTerminal } ?? []).sorted { $0.createdAt > $1.createdAt }
     }
 
     private func currentAgentTarget(hostID: UUID) -> AgentWorkflowTarget {
         AgentWorkflowTarget(hostID: hostID, windowID: pane.windowID, paneID: pane.paneID)
     }
 
-    private func blockingRun(_ definition: AgentWorkflowDefinitionSummary) -> AgentWorkflowRunSummary? {
+    private func activeRunNotice(for definition: AgentWorkflowDefinitionSummary) -> ActiveRunNotice? {
         let agents = Set(definition.agentIDs ?? [])
-        return activeRuns.first { $0.definitionID == definition.id || !agents.isDisjoint(with: $0.agentIDs ?? []) }
+        if let reserved = activeRuns.first(where: { !agents.isDisjoint(with: $0.agentIDs ?? []) }) {
+            return .defaultAgentReserved(reserved)
+        }
+        if let active = activeRuns.first(where: { $0.definitionID == definition.id }) {
+            return .activeOnOtherAgents(active)
+        }
+        return nil
+    }
+
+    private func configurationSubtitle(for definition: AgentWorkflowDefinitionSummary) -> String {
+        let steps = "\(definition.nodeCount) steps"
+        switch activeRunNotice(for: definition) {
+        case nil:
+            return steps
+        case let .defaultAgentReserved(run):
+            if run.definitionID == definition.id {
+                return "\(steps) · Default Agent in use · \(run.status.title)"
+            }
+            return "\(steps) · Default Agent in use by \(run.name) · \(run.status.title)"
+        case let .activeOnOtherAgents(run):
+            return "\(steps) · Active run · \(run.status.title)"
+        }
     }
 
     var body: some View {
@@ -119,12 +145,11 @@ struct AgentWorkflowAgentListView: View {
                 }
                 Section {
                     ForEach(configurations) { definition in
-                        let blocking = blockingRun(definition)
                         HStack {
                             Button { configurationAction = .edit(definition.id) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(definition.name)
-                                    Text(blocking.map { "Start unavailable · \($0.name) · \($0.status.title)" } ?? "\(definition.nodeCount) steps")
+                                    Text(configurationSubtitle(for: definition))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -140,8 +165,8 @@ struct AgentWorkflowAgentListView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
-                            .foregroundStyle(blocking == nil ? Color.primary : Color.secondary)
-                            .disabled(changing || blocking != nil || error != nil || !endpoint.isConnected)
+                            .disabled(changing || error != nil || !endpoint.isConnected)
+                            .help("Start workflow")
                             .accessibilityIdentifier("workflow-agent-start-\(definition.id)")
                         }
                         #if os(macOS)
@@ -169,7 +194,7 @@ struct AgentWorkflowAgentListView: View {
                         .accessibilityIdentifier("workflow-agent-create")
                     }
                 } header: { Text("Participating workflows") } footer: {
-                    Text("One active run per Agent. Paused runs still reserve their Agents.")
+                    Text("One active run per Agent. Paused runs still reserve their Agents. You can choose different Agents when starting.")
                         .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
                 }

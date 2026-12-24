@@ -1267,6 +1267,124 @@ struct AgentWorkflowAutoCreateTests {
         }
     }
 
+    @Test("D3: Single-role concurrent start via Auto-create accepts explicit Room/directory and rejects unresolvable followBoundRole")
+    @MainActor
+    func singleRoleConcurrentStartViaAutoCreateValidatesDestination() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-autocreate-d3-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[RoomDirectoryClient.self] = .init(
+                resolve: { $0 },
+                folderTrustIdentity: { _ in nil },
+                list: { _ in throw CancellationError() },
+                create: { _ in throw CancellationError() }
+            )
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: "/usr/local/bin/codex", version: "codex-cli 0.165.0") }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)
+            let registry = PluginRegistry()
+            await registry.enable("codex", host: MockPluginHost(), env: PluginEnv(
+                pluginRoot: root.appendingPathComponent("plugin"),
+                stateDir: root,
+                appVersion: "test",
+                settings: Data(#"{"autoRun":true}"#.utf8),
+                marketplaceSource: root
+            ))
+            coordinator.pluginRegistry = registry
+            defer { Task { await registry.disable("codex") } }
+
+            let hostID = UUID(), roleID = UUID()
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("workflow.json"), hostID: hostID, inputGate: .init())
+            let observation = AgentWorkflowObservation(
+                pluginID: "codex",
+                processID: 501,
+                processRuntimeID: "d3-dev",
+                workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%51",
+                conversationID: UUID().uuidString,
+                displayName: "Primary Dev",
+                workingDirectory: "/work/repo",
+                capabilities: .init(maximumInputBytes: 100_000),
+                readiness: .ready
+            )
+            let liveInstances = try await store.reconcile([observation])
+            let primaryAgent = try #require(liveInstances.first)
+
+            let step = AgentWorkflowNode(name: "Audit", agentInstanceID: roleID, input: .init(text: "Review"))
+            var definition = AgentWorkflowDefinition(
+                name: "Single Role Flow",
+                hostID: hostID,
+                nodes: [step],
+                edges: [],
+                entryNodeID: step.id,
+                participants: [.init(agentInstanceID: roleID, name: "Auditor")]
+            )
+            definition.usesRoles = true
+            definition.bind(primaryAgent.target, to: roleID)
+            let saved = try await store.saveDefinition(definition, expectedRevision: nil)
+
+            let service = AgentWorkflowService(
+                store: store,
+                scan: { _ in [observation] },
+                schedule: { _ in },
+                validateAutoCreateRoles: { candidate, instances in
+                    try await coordinator.validateWorkflowAutoCreateRoles(candidate, instances: instances)
+                },
+                now: { now }
+            )
+
+            // 1. Start Run 1 using the saved default live Agent.
+            let first = try await service.start(
+                definitionID: saved.id,
+                expectedRevision: saved.revision,
+                requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600)
+            )
+            #expect(first.status == .running)
+
+            // 2. Concurrent Run 2 overriding the single role to Auto-create with explicit newRoom + directory succeeds.
+            let explicitSpec = AgentWorkflowAgentLaunchSpec(
+                pluginID: "codex",
+                destination: .newRoom,
+                workingDirectory: "/work/repo"
+            )
+            let second = try await service.start(
+                definitionID: saved.id,
+                expectedRevision: saved.revision,
+                requestID: UUID(),
+                authorizationExpiresAt: now.addingTimeInterval(3_600),
+                roleLaunchSpecs: [roleID: explicitSpec]
+            )
+            #expect(second.id != first.id)
+            #expect(second.status == .running)
+            #expect(second.definition.launchSpec(for: roleID) == explicitSpec)
+
+            // 3. Concurrent Run 3 overriding the single role to `.followBoundRole` (no other role to follow) is rejected.
+            let followSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .followBoundRole)
+            do {
+                _ = try await service.start(
+                    definitionID: saved.id,
+                    expectedRevision: saved.revision,
+                    requestID: UUID(),
+                    authorizationExpiresAt: now.addingTimeInterval(3_600),
+                    roleLaunchSpecs: [roleID: followSpec]
+                )
+                Issue.record("Expected single-role followBoundRole override to fail preflight")
+            } catch let rejection as AgentWorkflowStartRejection {
+                #expect(rejection.message.contains("Follow-bound-role"))
+            }
+
+            let snapshot = try await store.snapshot()
+            #expect(snapshot.runs.map(\.id) == [first.id, second.id])
+            #expect(snapshot.definitions == [saved])
+        }
+    }
+
     @Test(arguments: ["resumeBeforeCancelled", "resumeBeforeFailure", "sameRevisionFailure", "endedRunDoesNotReschedule"])
     func rapidPauseResumeDuringProvisioningReschedulesAndIgnoresStaleErrors(mode: String) async throws {
         // R13 + R15: Rapid pause -> Continue while attempt #1 is still in flight must NOT

@@ -198,7 +198,7 @@ struct AgentWorkflowStartView: View {
                         }
                     } header: { Text("Workflow not started") } footer: {
                         if !startRejection.conflicts.isEmpty {
-                            Text("Paused workflows still reserve their Agents. Open the workflow to continue or end it, or choose other Agents in your configuration.")
+                            Text("Paused workflows still reserve their Agents. Open the workflow to continue or end it, or choose other Agents for this run.")
                         }
                     }
                 }
@@ -261,7 +261,7 @@ struct AgentWorkflowStartView: View {
                         createdAgent = nil
                         creatingRoleID = nil
                     }
-                    self.definition?.setLaunchSpec(spec, for: role.id)
+                    updateRoleAssignment(for: role.id) { $0.setLaunchSpec(spec, for: role.id) }
                 }
             }
         }
@@ -284,7 +284,7 @@ struct AgentWorkflowStartView: View {
                         createdAgent = nil
                         creatingRoleID = nil
                     }
-                    self.definition?.bind(instance.target, to: role.id)
+                    updateRoleAssignment(for: role.id) { $0.bind(instance.target, to: role.id) }
                 }
             }
         }
@@ -391,7 +391,7 @@ struct AgentWorkflowStartView: View {
             instances = values
             if let target = createdAgent, let instance = values.first(where: { target.matches($0) }) {
                 if let creatingRoleID {
-                    definition?.bind(instance.target, to: creatingRoleID)
+                    updateRoleAssignment(for: creatingRoleID) { $0.bind(instance.target, to: creatingRoleID) }
                 }
                 creatingRoleID = nil
                 createdAgent = nil
@@ -401,6 +401,19 @@ struct AgentWorkflowStartView: View {
             if !Task.isCancelled {
                 agentError = error.localizedDescription
             }
+        }
+    }
+
+    private func updateRoleAssignment(for roleID: UUID, _ mutate: (inout AgentWorkflowDefinition) -> Void) {
+        guard var updated = definition else { return }
+        let previousAgentID = updated.instance(for: roleID, in: instances)?.agentID ?? updated.agentTargets?[roleID]?.agentID
+        let previousSpec = updated.launchSpec(for: roleID)
+        mutate(&updated)
+        let currentAgentID = updated.instance(for: roleID, in: instances)?.agentID ?? updated.agentTargets?[roleID]?.agentID
+        let currentSpec = updated.launchSpec(for: roleID)
+        definition = updated
+        if previousAgentID != currentAgentID || previousSpec != currentSpec {
+            startRejection = nil
         }
     }
 

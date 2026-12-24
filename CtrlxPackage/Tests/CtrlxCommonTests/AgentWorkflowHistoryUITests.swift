@@ -56,6 +56,7 @@
                 authorizationExpiresAt: Date().addingTimeInterval(3_600)
             )
             active.status = mode == "paused" ? .paused : mode == "finishing" ? .finishing : mode == "available" || mode == "legacy" ? .completed : .running
+            var runs = [active]
             var reads = 0, starts = 0, saves = 0
             let endpoint = AgentWorkflowEndpoint(id: "agent-list", name: "Private Host", connected: { true }, supported: { true }) { request in
                 #expect(request.expectedHostID == nil || request.expectedHostID == hostID)
@@ -64,10 +65,13 @@
                 case .definitions:
                     reads += 1
                     response.definitions = .init(items: definitions.map { .init($0, includingAgents: mode != "legacy") }, nextOffset: nil)
-                case .runs: response.runs = .init(items: [.init(active, includingAgents: mode != "legacy")], nextOffset: nil)
+                case .runs: response.runs = .init(items: runs.map { .init($0, includingAgents: mode != "legacy") }, nextOffset: nil)
                 case let .run(id):
-                    #expect(id == active.id)
-                    response.run = .init(active, currentInstances: instances)
+                    guard let found = runs.first(where: { $0.id == id }) else {
+                        Issue.record("Unexpected run lookup: \(id)")
+                        return response
+                    }
+                    response.run = .init(found, currentInstances: instances)
                 case let .definition(id):
                     #expect(id == primary.id)
                     response.definition = primary
@@ -79,8 +83,10 @@
                 case let .start(id, _, _, _, _, _, _, _, _):
                     #expect(id == primary.id)
                     starts += 1
-                    active = .init(definition: primary, instances: [a], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
-                    response.run = .init(active, currentInstances: instances)
+                    let started = AgentWorkflowRun(definition: primary, instances: [a], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+                    runs.append(started)
+                    active = started
+                    response.run = .init(started, currentInstances: instances)
                 default: Issue.record("Listing workflows must not read full configurations or start work without a click")
                 }
                 return response
@@ -112,8 +118,29 @@
             #expect(primaryFrame.height >= 44 && secondaryFrame.height >= 44)
             #expect(!primaryFrame.intersects(secondaryFrame), "Adjacent workflow rows must fully contain their start buttons")
             let occupied = ["running", "paused", "finishing"].contains(mode)
-            #expect(try isEnabled(#require(element(primaryID, in: window))) == (!occupied && mode != "rebound"))
-            #expect(try isEnabled(#require(element(secondaryID, in: window))) == (!occupied && mode != "shared-agent"))
+            // AC1 + D1: Start button stays enabled in Participating workflows across all active-run modes,
+            // showing non-blocking status hints instead of "Start unavailable".
+            #expect(try isEnabled(#require(element(primaryID, in: window))))
+            #expect(try isEnabled(#require(element(secondaryID, in: window))))
+            #expect(!containsText("Start unavailable", in: window))
+            let primaryRow = try #require(element("workflow-agent-edit-\(primary.id)", in: window))
+            let secondaryRow = try #require(element("workflow-agent-edit-\(secondary.id)", in: window))
+            if occupied {
+                #expect(containsText("Default Agent in use · \(active.status.title)", in: primaryRow))
+                #expect(containsText("Default Agent in use by Primary workflow · \(active.status.title)", in: secondaryRow))
+            } else if mode == "shared-agent" {
+                #expect(containsText("1 steps", in: primaryRow))
+                #expect(!containsText("Default Agent in use", in: primaryRow))
+                #expect(containsText("Default Agent in use by Other Agent workflow · Running", in: secondaryRow))
+            } else if mode == "rebound" {
+                #expect(containsText("Active run · Running", in: primaryRow))
+                #expect(!containsText("Default Agent in use", in: primaryRow))
+                #expect(containsText("1 steps", in: secondaryRow))
+            } else {
+                #expect(containsText("1 steps", in: primaryRow))
+                #expect(!containsText("in use", in: primaryRow))
+                #expect(!containsText("Active run", in: primaryRow))
+            }
             #expect(element("workflow-agent-start-\(unrelated.id)", in: window) == nil)
             #expect(element("workflow-agent-start-\(foreign.id)", in: window) == nil)
             #expect(starts == 0)
@@ -145,21 +172,207 @@
                     #expect(element("workflow-agent-control", in: window) == nil)
                 }
             }
-            if mode == "available" {
+            if mode == "available" || mode == "rebound" {
+                let priorRunID = active.id
                 _ = try press(#require(element(primaryID, in: window)))
                 let confirm = try await waitForElement("workflow-start-confirm")
                 #expect(starts == 0)
                 _ = press(confirm)
                 try await waitUntil { starts == 1 && window.sheets.isEmpty }
+                #expect(active.id != priorRunID)
+                #expect(runs.map(\.id) == [priorRunID, active.id])
                 #expect(navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: active.id))
             } else {
+                runs[0].status = .ended
                 active.status = .ended
                 let previous = reads
                 await #expect(throws: (any Error).self) { try await clock.checkSuspension() }
                 await clock.advance(by: .seconds(5))
                 try await waitUntil {
-                    reads > previous && element(primaryID, in: window).map(isEnabled) == true && element(secondaryID, in: window).map(isEnabled) == true
+                    reads > previous
+                        && element(primaryID, in: window).map(isEnabled) == true
+                        && element(secondaryID, in: window).map(isEnabled) == true
+                        && !containsText("Default Agent in use", in: window)
+                        && !containsText("Active run", in: window)
                 }
+            }
+        }
+
+        @Test
+        func agentWorkflowListConcurrentStartRebindingClearsRejectionAndPreservesRunOwnership() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), clock = TestClock(), navigation = AgentWorkflowNavigation()
+            func instance(_ pid: Int32) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: "codex",
+                    processID: pid,
+                    processRuntimeID: "runtime-\(pid)",
+                    workspacePane: .init(serverID: "private", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "native-\(pid)",
+                    displayName: "Agent \(pid)",
+                    workingDirectory: "/work",
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: .ready
+                )
+            }
+            let a = instance(1), b = instance(2), c = instance(3)
+            let instances = [a, b, c]
+            let roleID = UUID()
+            let node = AgentWorkflowNode(name: "Implement", agentInstanceID: roleID)
+            var primary = AgentWorkflowDefinition(
+                name: "Main Feature",
+                hostID: hostID,
+                nodes: [node],
+                edges: [],
+                entryNodeID: node.id,
+                participants: [.init(agentInstanceID: roleID, name: "Developer")]
+            )
+            primary.usesRoles = true
+            primary.bind(a.target, to: roleID)
+            primary = primary.resolvingAgents(in: instances)
+            let savedPrimary = primary
+
+            // D1: Seed TWO active runs of `primary` — a newer rebound run on Agent C and an older run reserving
+            // default Agent A. Default-Agent reservation must win priority over same-definition active run.
+            let reservingRun = AgentWorkflowRun(
+                definition: primary,
+                instances: [a],
+                createdAt: Date(timeIntervalSince1970: 1_000),
+                authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            )
+            var reboundDefinition = primary
+            reboundDefinition.bind(c.target, to: roleID)
+            let reboundRun = AgentWorkflowRun(
+                definition: reboundDefinition,
+                instances: [c],
+                createdAt: Date(timeIntervalSince1970: 2_000),
+                authorizationExpiresAt: Date().addingTimeInterval(3_600)
+            )
+            var runs: [AgentWorkflowRun] = [reservingRun, reboundRun]
+            var startRequests = 0
+            var createdRunID: UUID?
+            let endpoint = AgentWorkflowEndpoint(id: "concurrent-agent-list", name: "Office", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definitions:
+                    response.definitions = .init(items: [.init(primary, includingAgents: true)], nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: runs.map { .init($0, includingAgents: true) }, nextOffset: nil)
+                case let .run(id):
+                    guard let found = runs.first(where: { $0.id == id }) else { throw AgentWorkflowError("Run not found") }
+                    response.run = .init(found, currentInstances: instances)
+                case let .definition(id):
+                    #expect(id == primary.id)
+                    response.definition = primary
+                case .catalog:
+                    response.instances = .init(items: instances, nextOffset: nil)
+                case let .start(id, expectedRevision, requestID, expiresAt, initialInput, roleBindings, roleLaunchSpecs, _, _):
+                    #expect(id == primary.id && expectedRevision == primary.revision)
+                    startRequests += 1
+                    var effective = primary
+                    if let initialInput {
+                        effective.initialInput = initialInput
+                    }
+                    effective = try effective.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                    effective = effective.resolvingAgents(in: instances)
+                    let bound = effective.agents.compactMap { effective.instance(for: $0.id, in: instances) }
+                    let conflicts = runs.compactMap { existing -> AgentWorkflowStartRejection.Conflict? in
+                        guard !existing.status.isTerminal else { return nil }
+                        let overlapping = existing.instances.filter { live in bound.contains(where: { $0.agentID == live.agentID }) }
+                        guard !overlapping.isEmpty else { return nil }
+                        return .init(run: .init(existing, includingAgents: false, includingInitialTask: false), agentNames: overlapping.map(\.displayName))
+                    }
+                    if !conflicts.isEmpty {
+                        response.startRejection = AgentWorkflowStartRejection("These Agents already belong to an unfinished workflow.", conflicts: conflicts)
+                    } else {
+                        let started = AgentWorkflowRun(
+                            id: requestID,
+                            definition: effective,
+                            instances: bound,
+                            createdAt: Date(timeIntervalSince1970: 3_000),
+                            authorizationExpiresAt: expiresAt
+                        )
+                        runs.append(started)
+                        createdRunID = started.id
+                        response.run = .init(started, currentInstances: instances)
+                    }
+                default:
+                    Issue.record("Unexpected operation: \(request.operation)")
+                }
+                return response
+            }
+
+            navigation.open(for: a.workspacePane, route: endpoint.id)
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 720, height: 960), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: a.workspacePane, navigation: navigation, openAgent: { _ in }, createAgent: nil)
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            let startButtonID = "workflow-agent-start-\(primary.id)"
+            let editRowID = "workflow-agent-edit-\(primary.id)"
+            try await waitUntil("Agent list loads with enabled Start and prioritized default-Agent notice") {
+                element(startButtonID, in: window).map(isEnabled) == true
+                    && element("workflow-agent-run-\(reservingRun.id)", in: window) != nil
+            }
+            let primaryRow = try #require(element(editRowID, in: window))
+            #expect(containsText("Default Agent in use · Running", in: primaryRow))
+            #expect(!containsText("Start unavailable", in: window))
+
+            // Open Start sheet from Agent workflows popover while `primary` already has active runs.
+            _ = try press(#require(element(startButtonID, in: window)))
+            let confirm = try await waitForElement("workflow-start-confirm")
+            try await waitUntil("Role displays occupied status") {
+                window.sheets.contains { containsText("In use · Running", in: $0) }
+            }
+
+            // 1. Submitting without rebinding must reject with conflict link and preserve existing runs.
+            _ = press(confirm)
+            try await waitUntil("Rejection and conflict link appear") {
+                startRequests == 1
+                    && window.sheets.contains { element("workflow-start-rejection", in: $0) != nil }
+                    && window.sheets.contains { element("workflow-start-conflict-\(reservingRun.id)", in: $0) != nil }
+            }
+            #expect(runs.count == 2)
+            #expect(createdRunID == nil)
+
+            // 2. D2: Re-selecting the SAME occupied Agent A must NOT clear the rejection banner.
+            let chooseButton = try await waitForElement("workflow-role-agent-\(roleID)")
+            _ = press(chooseButton)
+            let sameAgentOption = try await waitForElement("workflow-choose-agent-\(a.id)")
+            _ = press(sameAgentOption)
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(window.sheets.contains { element("workflow-start-rejection", in: $0) != nil })
+
+            // 3. D2: Rebinding to FREE Agent B immediately clears the stale rejection banner.
+            _ = try press(await waitForElement("workflow-role-agent-\(roleID)"))
+            let freeAgentOption = try await waitForElement("workflow-choose-agent-\(b.id)")
+            _ = press(freeAgentOption)
+            try await waitUntil("Rebinding to another Agent clears stale rejection") {
+                !window.sheets.contains { element("workflow-start-rejection", in: $0) != nil }
+            }
+
+            // 4. D4: Submitting starts a new concurrent run on Agent B while preserving old runs & saved config.
+            _ = try press(await waitForElement("workflow-start-confirm"))
+            try await waitUntil("New concurrent run starts and sheet dismisses") {
+                startRequests == 2 && createdRunID != nil && window.sheets.isEmpty
+            }
+            let newRunID = try #require(createdRunID)
+            #expect(newRunID != reservingRun.id && newRunID != reboundRun.id)
+            #expect(runs.map(\.id) == [reservingRun.id, reboundRun.id, newRunID])
+            #expect(runs.allSatisfy { $0.status == .running })
+            #expect(primary == savedPrimary)
+            #expect(navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: newRunID))
+
+            // 5. D4: Agent A's own Current run remains `reservingRun` after refresh (not hijacked by `newRunID` on Agent B).
+            try await waitUntil("Agent A still displays its own active run") {
+                element("workflow-agent-run-\(reservingRun.id)", in: window) != nil
+                    && element("workflow-agent-run-\(newRunID)", in: window) == nil
             }
         }
 
