@@ -83,8 +83,9 @@ struct AgentWorkflowDiagram: View {
         let color = roleColor(for: node)
         let current = state?.nodes.first { $0.id == node.id }
         let awaitingReply = current?.invocation?.awaitingStepCompletion == true
+        let stalled = current?.invocation?.status == .running && current?.invocation?.stalledSince != nil && !awaitingReply
         let isSelected = selectedStepID == node.id
-        let statusColor: Color = if awaitingReply {
+        let statusColor: Color = if awaitingReply || stalled {
             .orange
         } else {
             switch current?.invocation?.status {
@@ -95,7 +96,7 @@ struct AgentWorkflowDiagram: View {
             }
         }
         let borderColor: Color = isSelected ? .accentColor : statusColor.opacity(0.38)
-        let borderWidth: CGFloat = isSelected ? 2.5 : (current?.invocation?.status == .running || awaitingReply ? 2 : 1)
+        let borderWidth: CGFloat = isSelected ? 2.5 : (current?.invocation?.status == .running || awaitingReply || stalled ? 2 : 1)
         let content = HStack(alignment: .top, spacing: 8) {
             Text("\(index + 1)")
                 .font(.caption.weight(.semibold)).monospacedDigit()
@@ -145,7 +146,13 @@ struct AgentWorkflowDiagram: View {
             return state.hasExitedLoop == true ? "Skipped" : "First round only"
         }
         if let invocation = node.invocation {
-            return invocation.awaitingStepCompletion ? "Waiting for Agent completion" : invocation.status.title
+            if invocation.awaitingStepCompletion {
+                return "Waiting for Agent completion"
+            }
+            if invocation.status == .running, invocation.stalledSince != nil {
+                return "May be stuck"
+            }
+            return invocation.status.title
         }
         if state.summary.status.isTerminal {
             return "Not run"

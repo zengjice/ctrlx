@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Foundation
 
 /// Snapshot identity captured during workflow `prepare` and revalidated during
@@ -51,6 +52,9 @@ final class AgentWorkflowTerminalTransport {
     private let files: AgentInputFiles
     private let attachmentReader = AgentWorkflowAttachmentReader()
     private let inspect: @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
+    private let inspectForFollowUp: @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
+    private let provider: @Sendable (String) async -> (any AgentWorkflowProviding)?
+    private let agentActivityAt: (@MainActor @Sendable (AgentWorkflowInstance) -> Date?)?
     private let submit: @MainActor @Sendable (AgentWorkflowInstance, URL, [URL], @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void, @escaping @MainActor @Sendable ([Int]) async throws -> Void) async throws -> Void
     private let onFailure: @Sendable (String) -> Void
     private let configureModel: @MainActor @Sendable (AgentWorkflowInstance, AgentModelSelection, AgentWorkflowModelInput) async throws -> Void
@@ -62,6 +66,9 @@ final class AgentWorkflowTerminalTransport {
         gate: AgentWorkflowInputGate,
         temporaryDirectory: URL,
         inspect: @escaping @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance,
+        inspectForFollowUp: (@MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance)? = nil,
+        provider: @escaping @Sendable (String) async -> (any AgentWorkflowProviding)? = { _ in nil },
+        agentActivityAt: (@MainActor @Sendable (AgentWorkflowInstance) -> Date?)? = nil,
         checkInputOwner: @escaping @Sendable (AgentID) async throws -> Void = { _ in },
         loadModels: @escaping @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentModelSnapshot = { instance in
             AgentModelSnapshot(
@@ -82,6 +89,9 @@ final class AgentWorkflowTerminalTransport {
         self.writer = AgentInputWriter(gate: gate, inspect: inspect, submit: submit)
         self.files = AgentInputFiles(directory: temporaryDirectory)
         self.inspect = inspect
+        self.inspectForFollowUp = inspectForFollowUp ?? inspect
+        self.provider = provider
+        self.agentActivityAt = agentActivityAt
         self.configureModel = configureModel
         self.loadModels = loadModels
         self.submit = submit
@@ -149,6 +159,408 @@ final class AgentWorkflowTerminalTransport {
         if let failure {
             throw failure
         }
+    }
+
+    struct ExpectedTurn: Equatable, Sendable {
+        let resultTurnID: String?
+        let transcriptPath: String?
+        let completionHookStartedAt: Date?
+        let resumedHookStartedAt: Date?
+        let completion: PluginWorkflowEvent?
+        let backgroundTurn: PluginWorkflowTurn?
+        let transcriptByteCount: UInt64?
+        let transcriptModifiedAt: Date?
+        let hasTranscriptStats: Bool
+        let paneInputGeneration: UInt64?
+        let lastAgentActivityAt: Date?
+        let hasAgentActivityExpectation: Bool
+
+        init(
+            resultTurnID: String?,
+            transcriptPath: String?,
+            completionHookStartedAt: Date? = nil,
+            resumedHookStartedAt: Date? = nil,
+            completion: PluginWorkflowEvent? = nil,
+            backgroundTurn: PluginWorkflowTurn? = nil,
+            transcriptByteCount: UInt64? = nil,
+            transcriptModifiedAt: Date? = nil,
+            hasTranscriptStats: Bool = false,
+            paneInputGeneration: UInt64? = nil,
+            lastAgentActivityAt: Date? = nil,
+            hasAgentActivityExpectation: Bool = false
+        ) {
+            self.resultTurnID = resultTurnID
+            self.transcriptPath = transcriptPath
+            self.completionHookStartedAt = completionHookStartedAt
+            self.resumedHookStartedAt = resumedHookStartedAt
+            self.completion = completion
+            self.backgroundTurn = backgroundTurn
+            self.transcriptByteCount = transcriptByteCount
+            self.transcriptModifiedAt = transcriptModifiedAt
+            self.hasTranscriptStats = hasTranscriptStats
+            self.paneInputGeneration = paneInputGeneration
+            self.lastAgentActivityAt = lastAgentActivityAt
+            self.hasAgentActivityExpectation = hasAgentActivityExpectation
+        }
+
+        var withoutActivitySignals: Self {
+            Self(
+                resultTurnID: resultTurnID,
+                transcriptPath: transcriptPath,
+                completionHookStartedAt: completionHookStartedAt,
+                resumedHookStartedAt: resumedHookStartedAt,
+                completion: completion,
+                backgroundTurn: backgroundTurn
+            )
+        }
+
+        func matches(
+            invocation: AgentWorkflowInvocation,
+            receipt: AgentWorkflowPendingReceipt?,
+            paneID: String? = nil,
+            inputGate: AgentWorkflowInputGate? = nil
+        ) -> Bool {
+            guard
+                invocation.resultTurnID == resultTurnID,
+                invocation.resultTranscriptPath == transcriptPath,
+                receipt?.completionHookStartedAt == completionHookStartedAt,
+                receipt?.resumedHookStartedAt == resumedHookStartedAt,
+                receipt?.completion == completion,
+                receipt?.backgroundTurn == backgroundTurn else {
+                return false
+            }
+            if let paneInputGeneration, let paneID, let inputGate {
+                guard inputGate.claim(paneID: paneID).generation == paneInputGeneration else {
+                    return false
+                }
+            }
+            guard hasTranscriptStats, let path = invocation.resultTranscriptPath, !path.isEmpty else {
+                return true
+            }
+            let currentStats = AgentWorkflowActivitySample.transcriptStats(atPath: path)
+            return currentStats.byteCount == transcriptByteCount && currentStats.modifiedAt == transcriptModifiedAt
+        }
+    }
+
+    struct CheckInRequest: Equatable, Sendable {
+        let silenceMinutes: Int?
+        let isBackgroundWait: Bool
+        let isAutomatic: Bool
+        let maxAutomaticCheckIns: Int?
+        let expectedTurn: ExpectedTurn?
+        let now: Date
+        let verifyPaneActivity: (@Sendable () async -> Bool)?
+
+        init(
+            silenceMinutes: Int? = nil,
+            isBackgroundWait: Bool = false,
+            isAutomatic: Bool = true,
+            maxAutomaticCheckIns: Int? = nil,
+            expectedTurn: ExpectedTurn? = nil,
+            now: Date = Date(),
+            verifyPaneActivity: (@Sendable () async -> Bool)? = nil
+        ) {
+            self.silenceMinutes = silenceMinutes
+            self.isBackgroundWait = isBackgroundWait
+            self.isAutomatic = isAutomatic
+            self.maxAutomaticCheckIns = maxAutomaticCheckIns
+            self.expectedTurn = expectedTurn
+            self.now = now
+            self.verifyPaneActivity = verifyPaneActivity
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.silenceMinutes == rhs.silenceMinutes
+                && lhs.isBackgroundWait == rhs.isBackgroundWait
+                && lhs.isAutomatic == rhs.isAutomatic
+                && lhs.maxAutomaticCheckIns == rhs.maxAutomaticCheckIns
+                && lhs.expectedTurn == rhs.expectedTurn
+                && lhs.now == rhs.now
+        }
+    }
+
+    enum CheckInOutcome: Equatable, Sendable {
+        case sent
+        case stale
+        case incompleteTranscript
+        case superseded
+        case notReady(AgentWorkflowReadiness, String?)
+    }
+
+    private struct CheckInStaleBeforeLaunch: Error { }
+
+    private func hasExternalPaneActivityChanged(
+        for instance: AgentWorkflowInstance,
+        expected: ExpectedTurn?,
+        fallbackGeneration: UInt64? = nil
+    ) -> Bool {
+        if let expectedGeneration = expected?.paneInputGeneration ?? fallbackGeneration {
+            if gate.claim(paneID: instance.paneID).generation != expectedGeneration {
+                return true
+            }
+        }
+        if
+            let expected, expected.hasAgentActivityExpectation,
+            let agentActivityAt,
+            agentActivityAt(instance) != expected.lastAgentActivityAt {
+            return true
+        }
+        return false
+    }
+
+    private struct CheckInOwnershipContext: Sendable {
+        let plugin: any AgentWorkflowProviding
+        let conversationID: String
+        let turn: PluginWorkflowTurn
+        let prompt: String
+        let hookStartedAt: Date?
+        let nativeStart: AgentWorkflowTranscriptFile.SubmissionBoundary?
+
+        func checkOwnership() async throws -> AgentWorkflowTranscriptFile.SubmissionOwnership? {
+            let parser = plugin.workflowTranscript(
+                conversationID: conversationID,
+                nativeTurnID: turn.nativeTurnID,
+                prompt: prompt,
+                candidate: ""
+            )
+            do {
+                let transcript = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
+                return try await transcript.submissionOwnership(
+                    of: turn,
+                    hookStartedAt: hookStartedAt,
+                    nativeStart: nativeStart
+                )
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                return nativeStart == nil ? nil : .superseded
+            }
+        }
+    }
+
+    /// Sends a structured progress check-in into a running step's open composer
+    /// (bypassing `.working` state via `inspectForFollowUp` while still enforcing
+    /// empty prompt, no draft, no open dialog/question, and `AgentWorkflowInputGate`).
+    func checkInStep(
+        _ invocation: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        request: CheckInRequest
+    ) async throws -> CheckInOutcome {
+        guard let definition = try await store.snapshot().runs.first(where: { $0.id == invocation.delivery.runID })?.definition else {
+            throw AgentWorkflowError("The workflow run no longer exists.")
+        }
+        guard !definition.requiresApproval(invocation.nodeID) else {
+            throw AgentWorkflowError("Protected approval actions cannot receive progress check-ins. Check the Agent tab directly.")
+        }
+        let text = AgentWorkflowPrompt.progressCheckIn(
+            definition: definition,
+            nodeID: invocation.nodeID,
+            invocationID: invocation.id,
+            silenceMinutes: request.silenceMinutes,
+            isBackgroundWait: request.isBackgroundWait
+        )
+        guard let limit = instance.capabilities?.maximumInputBytes, text.utf8.count <= limit else {
+            throw AgentWorkflowError("The progress check-in exceeds this Agent's input limit. Nothing was sent.")
+        }
+        let claim = gate.claim(paneID: instance.paneID)
+        if request.isAutomatic {
+            if hasExternalPaneActivityChanged(for: instance, expected: request.expectedTurn) {
+                return .stale
+            }
+            if let verifyPaneActivity = request.verifyPaneActivity, await !verifyPaneActivity() {
+                return .stale
+            }
+        }
+        let file = try await files.create(text)
+        var authorization: AgentWorkflowWriteAuthorization?
+        var written = false
+        var outcome: CheckInOutcome = .sent
+        var failure: (any Error)?
+        var ownershipContext: CheckInOwnershipContext?
+        var checkedInstance = instance
+        var checkedTurnID = request.expectedTurn?.resultTurnID ?? invocation.resultTurnID
+        var checkedPath = request.expectedTurn?.transcriptPath ?? invocation.resultTranscriptPath
+        do {
+            try await gate.workflow(claim) { @MainActor in
+                let live = try await self.inspectForFollowUp(instance)
+                guard live.matchesBinding(instance) else {
+                    throw AgentWorkflowError("The Agent changed. No progress check-in was sent.")
+                }
+                guard live.readiness == .ready else {
+                    if request.isAutomatic {
+                        if self.hasExternalPaneActivityChanged(for: live, expected: request.expectedTurn, fallbackGeneration: claim.generation) {
+                            outcome = .stale
+                            return
+                        }
+                        if let verifyPaneActivity = request.verifyPaneActivity, await !verifyPaneActivity() {
+                            outcome = .stale
+                            return
+                        }
+                    }
+                    outcome = .notReady(live.readiness, live.inputIssue)
+                    return
+                }
+                try await self.checkInputOwner(live.agentID)
+                checkedInstance = live
+                let archive = try await self.store.snapshot()
+                let turnID = request.expectedTurn?.resultTurnID ?? invocation.resultTurnID
+                let path = request.expectedTurn?.transcriptPath ?? invocation.resultTranscriptPath
+                checkedTurnID = turnID
+                checkedPath = path
+                let storedCall = archive.runs.first(where: { $0.id == invocation.delivery.runID })?
+                    .invocations.first(where: { $0.id == invocation.id })
+                if
+                    let storedCall,
+                    archive.hasPendingFinalCompletion(for: storedCall)
+                    || storedCall.resultTurnID != turnID
+                    || storedCall.resultTranscriptPath != path {
+                    outcome = .stale
+                    return
+                }
+                var verifiedOwnership: AgentWorkflowTranscriptFile.VerifiedSubmission?
+                if
+                    let turnID, !turnID.isEmpty,
+                    let path, !path.isEmpty,
+                    let plugin = await self.provider(live.pluginID) {
+                    let activeCall = storedCall ?? invocation
+                    let prompt = activeCall.stepTurn?.prompt ?? activeCall.submissionText(pluginID: live.pluginID)
+                    let reference = archive.pendingReceipts?[invocation.id]?.submissionReference(for: activeCall, pluginID: live.pluginID)
+                    let context = CheckInOwnershipContext(
+                        plugin: plugin,
+                        conversationID: live.conversationID,
+                        turn: .init(nativeTurnID: turnID, transcriptPath: path),
+                        prompt: prompt,
+                        hookStartedAt: reference?.hookStartedAt,
+                        nativeStart: reference?.nativeStart
+                    )
+                    ownershipContext = context
+                    switch try await context.checkOwnership() {
+                    case let .current(verified):
+                        verifiedOwnership = verified
+                    case .superseded:
+                        outcome = .superseded
+                        return
+                    case .unstable:
+                        outcome = .incompleteTranscript
+                        return
+                    case nil:
+                        break
+                    }
+                }
+                if request.isAutomatic {
+                    if self.hasExternalPaneActivityChanged(for: live, expected: request.expectedTurn, fallbackGeneration: claim.generation) {
+                        outcome = .stale
+                        return
+                    }
+                    if let verifyPaneActivity = request.verifyPaneActivity, await !verifyPaneActivity() {
+                        outcome = .stale
+                        return
+                    }
+                }
+                let preAuthStats: (path: String, byteCount: UInt64?, modifiedAt: Date?)? = if
+                    verifiedOwnership == nil,
+                    let path, !path.isEmpty,
+                    request.expectedTurn?.hasTranscriptStats != true {
+                    {
+                        let stats = AgentWorkflowActivitySample.transcriptStats(atPath: path)
+                        return (path, stats.byteCount, stats.modifiedAt)
+                    }()
+                } else {
+                    nil
+                }
+                let authResult = try await self.store.authorizeCheckIn(
+                    invocation,
+                    instance: live,
+                    prompt: text,
+                    isAutomatic: request.isAutomatic,
+                    maxAutomaticCheckIns: request.maxAutomaticCheckIns,
+                    expectedTurn: request.expectedTurn,
+                    now: request.now
+                )
+                let permit: AgentWorkflowWriteAuthorization
+                switch authResult {
+                case let .authorized(issued):
+                    permit = issued
+                case .stale:
+                    outcome = .stale
+                    return
+                case .superseded:
+                    outcome = .superseded
+                    return
+                }
+                authorization = permit
+                let expectedStats: (path: String, byteCount: UInt64?, modifiedAt: Date?)? = if
+                    let expected = request.expectedTurn, expected.hasTranscriptStats,
+                    let path = expected.transcriptPath ?? invocation.resultTranscriptPath, !path.isEmpty {
+                    (path, expected.transcriptByteCount, expected.transcriptModifiedAt)
+                } else {
+                    preAuthStats
+                }
+                try await self.submit(live, file, [], { launch in
+                    try Task.checkCancellation()
+                    if
+                        request.isAutomatic,
+                        self.hasExternalPaneActivityChanged(for: live, expected: request.expectedTurn, fallbackGeneration: claim.generation) {
+                        throw CheckInStaleBeforeLaunch()
+                    }
+                    try self.gate.validate(claim)
+                    if let verifiedOwnership, !verifiedOwnership.isCurrent {
+                        throw CheckInStaleBeforeLaunch()
+                    }
+                    if let expectedStats {
+                        let current = AgentWorkflowActivitySample.transcriptStats(atPath: expectedStats.path)
+                        if current.byteCount != expectedStats.byteCount || current.modifiedAt != expectedStats.modifiedAt {
+                            throw CheckInStaleBeforeLaunch()
+                        }
+                    }
+                    try permit.perform {
+                        written = true
+                        try launch()
+                    }
+                }, { _ in })
+            }
+        } catch is CheckInStaleBeforeLaunch {
+            written = false
+            outcome = .stale
+            let latestArchive = try? await store.snapshot()
+            let latestCall = latestArchive?.runs.first(where: { $0.id == invocation.delivery.runID })?
+                .invocations.first(where: { $0.id == invocation.id })
+            let stillOnCheckedTurn = latestArchive.map { archive in
+                guard let latestCall else { return false }
+                return latestCall.status == .running
+                    && !archive.hasPendingFinalCompletion(for: latestCall)
+                    && latestCall.resultTurnID == checkedTurnID
+                    && latestCall.resultTranscriptPath == checkedPath
+            } ?? false
+            if stillOnCheckedTurn {
+                if
+                    let ownershipContext,
+                    let rechecked = try? await ownershipContext.checkOwnership(),
+                    case .superseded = rechecked {
+                    outcome = .superseded
+                } else if await store.isConversationSuperseded(for: checkedInstance, expectedTurnID: checkedTurnID, expectedPath: checkedPath) {
+                    outcome = .superseded
+                }
+            }
+        } catch let error as AgentWorkflowInputNotWritten {
+            written = false
+            failure = error
+        } catch {
+            failure = error
+        }
+        if let authorization {
+            do { try await store.finishCheckIn(invocation, authorization: authorization, written: written) }
+            catch {
+                failure = error
+                onFailure("Could not save the workflow check-in outcome: \(error.localizedDescription)")
+            }
+        }
+        do { try await files.remove(file) }
+        catch {
+            onFailure("Could not remove a workflow check-in input: \(error.localizedDescription)")
+        }
+        if let failure {
+            throw failure
+        }
+        return outcome
     }
 
     private func prepare(_ invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance) async throws {

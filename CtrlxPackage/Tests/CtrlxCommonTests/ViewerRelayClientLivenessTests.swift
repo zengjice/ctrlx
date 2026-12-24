@@ -96,8 +96,16 @@ struct ViewerRelayClientLivenessTests {
         try await upgrades.send(.peerHello(.init(appVersion: "3.1.29", minRequiredPartnerVersion: "")))
         try #require(await waitUntil { client.isHostConnected })
         #expect(!client.hasReceivedSessionState)
+        try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:], agentWorkflowVersion: AgentWorkflowWire.version - 1)))
+        try #require(await waitUntil { client.hasReceivedSessionState && client.hostAgentWorkflowVersion == AgentWorkflowWire.version - 1 })
+        let legacyResult = await client.sendCommand(ManageAgentWorkflows(.checkInStep(runID: UUID(), invocationID: UUID(), expectedRevision: 1)), paneId: "")
+        if case let .failure(error) = legacyResult {
+            #expect(error.localizedDescription.contains("Update the Host Mac"))
+        } else {
+            Issue.record("Expected older Host workflow protocol version to reject checkInStep")
+        }
         try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:], agentWorkflowVersion: AgentWorkflowWire.version)))
-        try #require(await waitUntil { client.hasReceivedSessionState })
+        try #require(await waitUntil { client.hostAgentWorkflowVersion == AgentWorkflowWire.version })
         #expect(client.hostAgentWorkflowVersion == AgentWorkflowWire.version)
         #expect(client.diagnosticSessionState?.agentWorkflowVersion == AgentWorkflowWire.version)
     }

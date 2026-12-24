@@ -10,11 +10,14 @@ actor AgentWorkflowService {
     private let schedule: @Sendable (UUID) async -> Void
     private let synchronizeEvents: @Sendable (UUID) async throws -> Void
     private let resumeStep: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void
+    private let performCheckIn: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, AgentWorkflowTerminalTransport.CheckInRequest) async throws -> AgentWorkflowTerminalTransport.CheckInOutcome
+    private let sampleActivity: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, String) async -> AgentWorkflowActivitySample
     private let resumeMonitoring: @Sendable (AgentWorkflowRun) async throws -> Void
     private let recoverResults: @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun
     let backgroundRecovery: AgentWorkflowResultRecovery?
     private let now: @Sendable () -> Date
     let retryConfiguration: @Sendable () async -> AgentWorkflowRetryConfiguration
+    let stallConfiguration: @Sendable () async -> AgentWorkflowStallConfiguration
     private let skipRetryFeedback: AgentWorkflowRetryFeedback.Skip
     private let flushNotifications: @Sendable () async throws -> Void
     private let onFailure: @Sendable (String) -> Void
@@ -25,6 +28,10 @@ actor AgentWorkflowService {
     private var refreshing: Task<[AgentWorkflowInstance], Error>?
     private var monitoring: Task<Void, Never>?
     private var idleSince: [UUID: Date] = [:]
+    private var activityTrackers: [UUID: (sample: AgentWorkflowActivitySample, lastProgressAt: Date)] = [:]
+    private var incompleteTranscriptSnapshots: [UUID: (sample: AgentWorkflowActivitySample, resultTurnID: String?, since: Date)] = [:]
+    private var checkInFailures: [UUID: (count: Int, nextAttemptAt: Date, resultTurnID: String?)] = [:]
+    private var checkingIn: Set<UUID> = []
     private var retryWaits: [UUID: (candidate: AgentWorkflowRetryPolicy.Candidate, after: Date)] = [:]
     private var retrying: Set<UUID> = []
     private let attachmentReader = AgentWorkflowAttachmentReader()
@@ -36,6 +43,17 @@ actor AgentWorkflowService {
         checkInputOwner: @escaping @Sendable (AgentID) async throws -> Void = { _ in },
         synchronizeEvents: @escaping @Sendable (UUID) async throws -> Void = { _ in },
         resumeStep: @escaping @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void = { _, _ in throw AgentWorkflowError("Workflow continuation input is unavailable.") },
+        performCheckIn: @escaping @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, AgentWorkflowTerminalTransport.CheckInRequest) async throws -> AgentWorkflowTerminalTransport.CheckInOutcome = { _, _, _ in
+            throw AgentWorkflowError("Workflow progress check-in is unavailable.")
+        },
+        sampleActivity: @escaping @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, String) async -> AgentWorkflowActivitySample = { invocation, _, fingerprint in
+            let stats = AgentWorkflowActivitySample.transcriptStats(atPath: invocation.resultTranscriptPath)
+            return AgentWorkflowActivitySample(
+                transcriptByteCount: stats.byteCount,
+                transcriptModifiedAt: stats.modifiedAt,
+                stateFingerprint: fingerprint
+            )
+        },
         resumeMonitoring: @escaping @Sendable (AgentWorkflowRun) async throws -> Void = { _ in },
         recoverResults: @escaping @Sendable (AgentWorkflowRun) async throws -> AgentWorkflowRun = { $0 },
         backgroundRecovery: AgentWorkflowResultRecovery? = nil,
@@ -47,6 +65,7 @@ actor AgentWorkflowService {
         now: @escaping @Sendable () -> Date = { Date() },
         automaticResume: AgentWorkflowAutoResume? = nil,
         retryConfiguration: @escaping @Sendable () async -> AgentWorkflowRetryConfiguration = { .init() },
+        stallConfiguration: @escaping @Sendable () async -> AgentWorkflowStallConfiguration = { .init() },
         skipRetryFeedback: @escaping AgentWorkflowRetryFeedback.Skip = { _, _, _ in false },
         flushNotifications: @escaping @Sendable () async throws -> Void = { },
         onFailure: @escaping @Sendable (String) -> Void = { _ in }
@@ -57,6 +76,8 @@ actor AgentWorkflowService {
         self.synchronizeEvents = synchronizeEvents
         self.checkInputOwner = checkInputOwner
         self.resumeStep = resumeStep
+        self.performCheckIn = performCheckIn
+        self.sampleActivity = sampleActivity
         self.resumeMonitoring = resumeMonitoring
         self.recoverResults = recoverResults
         self.backgroundRecovery = backgroundRecovery
@@ -66,6 +87,7 @@ actor AgentWorkflowService {
         self.now = now
         self.automaticResume = automaticResume
         self.retryConfiguration = retryConfiguration
+        self.stallConfiguration = stallConfiguration
         self.skipRetryFeedback = skipRetryFeedback
         self.onFailure = onFailure
         self.flushNotifications = flushNotifications
@@ -95,6 +117,8 @@ actor AgentWorkflowService {
         let monitored = try await store.snapshot().runs.filter { !$0.status.isTerminal }
         guard !monitored.isEmpty else {
             idleSince.removeAll()
+            activityTrackers.removeAll()
+            checkInFailures.removeAll()
             retryWaits.removeAll()
             return
         }
@@ -153,6 +177,346 @@ actor AgentWorkflowService {
             }
         }
         idleSince = idleSince.filter { observedIdle.contains($0.key) }
+        try await checkStalledSteps(at: timestamp, instances: instances)
+    }
+
+    private func stateFingerprint(for invocation: AgentWorkflowInvocation, receipt: AgentWorkflowPendingReceipt?) -> String {
+        let backgroundTurn = receipt?.backgroundTurn?.nativeTurnID ?? ""
+        let stopAt = receipt?.completionHookStartedAt?.timeIntervalSince1970 ?? 0
+        let resumeAt = receipt?.resumedHookStartedAt?.timeIntervalSince1970 ?? 0
+        return [
+            invocation.resultTurnID ?? "",
+            invocation.stepTurn?.stopped == true ? "1" : "0",
+            invocation.stepTurn?.completionRequested == true ? "1" : "0",
+            backgroundTurn,
+            String(stopAt),
+            String(resumeAt),
+            String(invocation.checkInCount ?? 0),
+            invocation.checkInPending == true ? "1" : "0",
+        ].joined(separator: "|")
+    }
+
+    private func checkStalledSteps(at timestamp: Date, instances: [AgentWorkflowInstance]) async throws {
+        let archive = try await store.snapshot()
+        let configuration = await stallConfiguration()
+        var trackedIDs: Set<UUID> = []
+
+        for run in archive.runs where run.status == .running && run.authorizationExpiresAt > timestamp {
+            for invocation in run.invocations where invocation.round == run.round && invocation.status == .running {
+                guard
+                    invocation.nativeTurnID != nil,
+                    invocation.stepTurn?.stopped != true,
+                    invocation.stepTurn?.completionRequested != true,
+                    invocation.hasAskedQuestion != true,
+                    !archive.hasPendingFinalCompletion(for: invocation),
+                    let bound = run.instance(for: invocation),
+                    !run.hasAskedQuestion(for: bound),
+                    !archive.hasActiveApproval(for: invocation.id, agentID: bound.agentID, in: run),
+                    let live = instances.first(where: { bound.matchesBinding($0) }),
+                    live.capabilityIssue == nil,
+                    live.readiness != .awaitingHuman else { continue }
+
+                trackedIDs.insert(invocation.id)
+                let receipt = archive.pendingReceipts?[invocation.id]
+                let isBackgroundWait = receipt?.backgroundTurn != nil
+                let fingerprint = stateFingerprint(for: invocation, receipt: receipt)
+                let sample = await sampleActivity(invocation, live, fingerprint)
+
+                guard let existing = activityTrackers[invocation.id] else {
+                    activityTrackers[invocation.id] = (sample: sample, lastProgressAt: timestamp)
+                    continue
+                }
+                if existing.sample != sample {
+                    activityTrackers[invocation.id] = (sample: sample, lastProgressAt: timestamp)
+                    incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                    checkInFailures.removeValue(forKey: invocation.id)
+                    if invocation.stalledSince != nil {
+                        _ = try await store.clearStalled(runID: run.id, invocationID: invocation.id)
+                    }
+                    continue
+                }
+                guard configuration.isEnabled else { continue }
+                let silentFor = timestamp.timeIntervalSince(existing.lastProgressAt)
+                let threshold = configuration.silenceThreshold(isBackgroundWait: isBackgroundWait)
+                guard silentFor >= threshold, invocation.stalledSince == nil else { continue }
+                if let failure = checkInFailures[invocation.id], failure.resultTurnID == invocation.resultTurnID, timestamp < failure.nextAttemptAt {
+                    continue
+                }
+                guard checkingIn.insert(invocation.id).inserted else { continue }
+                defer { checkingIn.remove(invocation.id) }
+
+                let minutes = max(1, Int((silentFor / 60).rounded(.down)))
+                let expectedTurn = AgentWorkflowTerminalTransport.ExpectedTurn(
+                    resultTurnID: invocation.resultTurnID,
+                    transcriptPath: invocation.resultTranscriptPath,
+                    completionHookStartedAt: receipt?.completionHookStartedAt,
+                    resumedHookStartedAt: receipt?.resumedHookStartedAt,
+                    completion: receipt?.completion,
+                    backgroundTurn: receipt?.backgroundTurn,
+                    transcriptByteCount: sample.transcriptByteCount,
+                    transcriptModifiedAt: sample.transcriptModifiedAt,
+                    hasTranscriptStats: true,
+                    paneInputGeneration: sample.paneInputGeneration,
+                    lastAgentActivityAt: sample.lastAgentActivityAt,
+                    hasAgentActivityExpectation: true
+                )
+                if run.definition.requiresApproval(invocation.nodeID) {
+                    let reason = isBackgroundWait
+                        ? "No progress for \(minutes)m on this approved action while waiting on background work. Open the Agent tab to inspect its status."
+                        : "No progress for \(minutes)m on this approved action. Open the Agent tab to inspect its status."
+                    _ = try await recordStall(
+                        runID: run.id,
+                        invocation: invocation,
+                        live: live,
+                        reason: reason,
+                        since: timestamp,
+                        expectedTurn: expectedTurn,
+                        expectedSample: sample
+                    )
+                    continue
+                }
+
+                let usedAutoCheckIns = invocation.automaticCheckInCount ?? 0
+                let maxCheckIns = configuration.effectiveMaxCheckIns
+
+                if maxCheckIns > 0, usedAutoCheckIns < maxCheckIns, invocation.checkInPending != true {
+                    let verifyPaneActivity: @Sendable () async -> Bool = { [sampleActivity] in
+                        let current = await sampleActivity(invocation, live, sample.stateFingerprint)
+                        return current.paneInputGeneration == sample.paneInputGeneration
+                            && current.lastAgentActivityAt == sample.lastAgentActivityAt
+                    }
+                    do {
+                        let outcome = try await performCheckIn(
+                            invocation,
+                            live,
+                            .init(
+                                silenceMinutes: minutes,
+                                isBackgroundWait: isBackgroundWait,
+                                isAutomatic: true,
+                                maxAutomaticCheckIns: maxCheckIns,
+                                expectedTurn: expectedTurn,
+                                now: timestamp,
+                                verifyPaneActivity: verifyPaneActivity
+                            )
+                        )
+                        switch outcome {
+                        case .sent:
+                            checkInFailures.removeValue(forKey: invocation.id)
+                            incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                            let updatedArchive = try await store.snapshot()
+                            if
+                                let updatedRun = updatedArchive.runs.first(where: { $0.id == run.id }),
+                                let updatedCall = updatedRun.invocations.first(where: { $0.id == invocation.id }) {
+                                let updatedFingerprint = stateFingerprint(for: updatedCall, receipt: updatedArchive.pendingReceipts?[updatedCall.id])
+                                let updatedSample = await sampleActivity(updatedCall, live, updatedFingerprint)
+                                activityTrackers[invocation.id] = (sample: updatedSample, lastProgressAt: timestamp)
+                            } else {
+                                activityTrackers.removeValue(forKey: invocation.id)
+                            }
+                        case .stale:
+                            checkInFailures.removeValue(forKey: invocation.id)
+                            incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                            activityTrackers.removeValue(forKey: invocation.id)
+                        case .incompleteTranscript:
+                            checkInFailures.removeValue(forKey: invocation.id)
+                            if
+                                let prior = incompleteTranscriptSnapshots[invocation.id],
+                                prior.sample == sample,
+                                prior.resultTurnID == invocation.resultTurnID {
+                                incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                                let totalMinutes = max(minutes, Int((timestamp.timeIntervalSince(prior.since) / 60).rounded(.down)))
+                                let reason = isBackgroundWait
+                                    ? "No progress for \(totalMinutes)m while waiting on background work; the Agent's native transcript is incomplete, so automatic check-in was skipped. Check background tasks or terminal."
+                                    : "No progress for \(totalMinutes)m; the Agent's native transcript is incomplete, so automatic check-in was skipped. Check the Agent tab."
+                                _ = try await recordStall(
+                                    runID: run.id,
+                                    invocation: invocation,
+                                    live: live,
+                                    reason: reason,
+                                    since: timestamp,
+                                    expectedTurn: expectedTurn,
+                                    expectedSample: sample
+                                )
+                            } else {
+                                incompleteTranscriptSnapshots[invocation.id] = (
+                                    sample: sample,
+                                    resultTurnID: invocation.resultTurnID,
+                                    since: existing.lastProgressAt
+                                )
+                                activityTrackers[invocation.id] = (sample: sample, lastProgressAt: timestamp)
+                            }
+                        case .superseded:
+                            checkInFailures.removeValue(forKey: invocation.id)
+                            incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                            let reason = "Another task is active in this Agent's conversation; automatic check-in was skipped. Check the Agent tab."
+                            let marked = try await recordStall(
+                                runID: run.id,
+                                invocation: invocation,
+                                live: live,
+                                reason: reason,
+                                since: timestamp,
+                                expectedTurn: expectedTurn.withoutActivitySignals,
+                                expectedSample: nil
+                            )
+                            if marked {
+                                let updatedArchive = try await store.snapshot()
+                                if
+                                    let updatedRun = updatedArchive.runs.first(where: { $0.id == run.id }),
+                                    let updatedCall = updatedRun.invocations.first(where: { $0.id == invocation.id }) {
+                                    let updatedFingerprint = stateFingerprint(for: updatedCall, receipt: updatedArchive.pendingReceipts?[updatedCall.id])
+                                    let updatedSample = await sampleActivity(updatedCall, live, updatedFingerprint)
+                                    activityTrackers[invocation.id] = (sample: updatedSample, lastProgressAt: timestamp)
+                                }
+                            }
+                        case let .notReady(readiness, _):
+                            checkInFailures.removeValue(forKey: invocation.id)
+                            incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                            guard readiness != .awaitingHuman else { continue }
+                            let reason = if readiness == .draft {
+                                "No progress for \(minutes)m; an unsent draft prevented automatic check-in. Check the Agent tab."
+                            } else {
+                                "No progress for \(minutes)m; Agent prompt is not ready for automatic check-in. Check its terminal."
+                            }
+                            _ = try await recordStall(
+                                runID: run.id,
+                                invocation: invocation,
+                                live: live,
+                                reason: reason,
+                                since: timestamp,
+                                expectedTurn: expectedTurn,
+                                expectedSample: sample
+                            )
+                        }
+                    } catch {
+                        try Task.checkCancellation()
+                        incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                        let latestArchive = try await store.snapshot()
+                        let latestReceipt = latestArchive.pendingReceipts?[invocation.id]
+                        guard
+                            let freshRun = latestArchive.runs.first(where: { $0.id == run.id }),
+                            freshRun.status == .running, freshRun.authorizationExpiresAt > timestamp,
+                            !latestArchive.hasActiveApproval(for: invocation.id, agentID: live.agentID, in: freshRun),
+                            latestArchive.instances.first(where: { bound.matchesBinding($0) })?.readiness != .awaitingHuman,
+                            let freshCall = freshRun.invocations.first(where: { $0.id == invocation.id }),
+                            freshCall.round == freshRun.round, freshCall.status == .running,
+                            !latestArchive.hasPendingFinalCompletion(for: freshCall),
+                            freshCall.checkInPending == true || expectedTurn.matches(invocation: freshCall, receipt: latestReceipt),
+                            freshCall.resultTurnID == invocation.resultTurnID,
+                            freshCall.resultTranscriptPath == invocation.resultTranscriptPath,
+                            latestReceipt?.completion == receipt?.completion,
+                            latestReceipt?.backgroundTurn == receipt?.backgroundTurn,
+                            freshCall.stepTurn?.stopped != true, freshCall.stepTurn?.completionRequested != true,
+                            freshCall.hasAskedQuestion != true, freshCall.stalledSince == nil else {
+                            checkInFailures.removeValue(forKey: invocation.id)
+                            activityTrackers.removeValue(forKey: invocation.id)
+                            continue
+                        }
+                        if freshCall.checkInPending != true {
+                            let latestSample = await sampleActivity(freshCall, live, sample.stateFingerprint)
+                            if latestSample != sample {
+                                checkInFailures.removeValue(forKey: invocation.id)
+                                activityTrackers[invocation.id] = (sample: latestSample, lastProgressAt: timestamp)
+                                continue
+                            }
+                        }
+                        onFailure("Automatic workflow progress check-in failed for \(live.displayName): \(error.localizedDescription)")
+                        if freshCall.checkInPending == true {
+                            // Launch succeeded or outcome was uncertain; never auto-retry.
+                            checkInFailures.removeValue(forKey: invocation.id)
+                            let freshFingerprint = stateFingerprint(for: freshCall, receipt: latestReceipt)
+                            let freshSample = await sampleActivity(freshCall, live, freshFingerprint)
+                            activityTrackers[invocation.id] = (sample: freshSample, lastProgressAt: timestamp)
+                            continue
+                        }
+                        let isTransientWriteRejection = error is AgentWorkflowInputNotWritten
+                        let priorFailures = checkInFailures[invocation.id]?.resultTurnID == invocation.resultTurnID
+                            ? (checkInFailures[invocation.id]?.count ?? 0)
+                            : 0
+                        let nextFailures = priorFailures + 1
+                        if isTransientWriteRejection, nextFailures < 2 {
+                            checkInFailures[invocation.id] = (
+                                count: nextFailures,
+                                nextAttemptAt: timestamp.addingTimeInterval(60),
+                                resultTurnID: invocation.resultTurnID
+                            )
+                        } else {
+                            checkInFailures.removeValue(forKey: invocation.id)
+                            let reason = isTransientWriteRejection
+                                ? "No progress for \(minutes)m; automatic check-in could not be written to the terminal. Check the Agent tab."
+                                : "No progress for \(minutes)m; automatic check-in could not be sent (\(error.localizedDescription)). Check the Agent tab."
+                            _ = try await recordStall(
+                                runID: run.id,
+                                invocation: freshCall,
+                                live: live,
+                                reason: reason,
+                                since: timestamp,
+                                expectedTurn: expectedTurn,
+                                expectedSample: sample
+                            )
+                        }
+                    }
+                } else {
+                    incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                    let countLabel = usedAutoCheckIns == 1 ? "1 automatic progress check-in" : "\(usedAutoCheckIns) automatic progress check-ins"
+                    let reason: String = if invocation.checkInPending == true {
+                        "No response for \(minutes)m after sending a progress check-in. Check background tasks or terminal."
+                    } else if maxCheckIns == 0 {
+                        isBackgroundWait
+                            ? "No progress for \(minutes)m while waiting on background work. Check background tasks or terminal."
+                            : "No progress for \(minutes)m. Check the Agent tab."
+                    } else {
+                        isBackgroundWait
+                            ? "No progress for \(minutes)m after \(countLabel) while waiting on background work. Check background tasks or terminal."
+                            : "No progress for \(minutes)m after \(countLabel). Check the Agent tab."
+                    }
+                    _ = try await recordStall(
+                        runID: run.id,
+                        invocation: invocation,
+                        live: live,
+                        reason: reason,
+                        since: timestamp,
+                        expectedTurn: expectedTurn,
+                        expectedSample: sample
+                    )
+                }
+            }
+        }
+        activityTrackers = activityTrackers.filter { trackedIDs.contains($0.key) }
+        incompleteTranscriptSnapshots = incompleteTranscriptSnapshots.filter { trackedIDs.contains($0.key) }
+        checkInFailures = checkInFailures.filter { trackedIDs.contains($0.key) }
+    }
+
+    @discardableResult
+    private func recordStall(
+        runID: UUID,
+        invocation: AgentWorkflowInvocation,
+        live: AgentWorkflowInstance,
+        reason: String,
+        since: Date,
+        expectedTurn: AgentWorkflowTerminalTransport.ExpectedTurn,
+        expectedSample: AgentWorkflowActivitySample?
+    ) async throws -> Bool {
+        if let expectedSample {
+            let latestSample = await sampleActivity(invocation, live, expectedSample.stateFingerprint)
+            if latestSample != expectedSample {
+                checkInFailures.removeValue(forKey: invocation.id)
+                incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+                activityTrackers[invocation.id] = (sample: latestSample, lastProgressAt: since)
+                return false
+            }
+        }
+        let marked = try await store.markStalled(
+            runID: runID,
+            invocationID: invocation.id,
+            reason: reason,
+            since: since,
+            expectedTurn: expectedTurn
+        )
+        if !marked {
+            activityTrackers.removeValue(forKey: invocation.id)
+            incompleteTranscriptSnapshots.removeValue(forKey: invocation.id)
+        }
+        return marked
     }
 
     private func retryFailedRuns(at timestamp: Date) async throws {
@@ -417,6 +781,106 @@ actor AgentWorkflowService {
             throw AgentWorkflowError("\(agent.displayName) is not ready to receive input yet.")
         }
         try await resumeStep(active, agent)
+        return try await store.snapshot().runs.first(where: { $0.id == runID }) ?? current
+    }
+
+    func checkInStep(runID: UUID, invocationID: UUID, expectedRevision: Int) async throws -> AgentWorkflowRun {
+        let archive = try await store.snapshot()
+        guard
+            let original = archive.runs.first(where: { $0.id == runID }),
+            original.revision == expectedRevision, original.status == .running else {
+            throw AgentWorkflowError("The workflow changed. Reload before checking progress.")
+        }
+        guard original.authorizationExpiresAt > now() else {
+            throw AgentWorkflowError("This workflow authorization has expired. Pause and renew authorization first.")
+        }
+        guard
+            let call = original.invocations.first(where: { $0.id == invocationID && $0.round == original.round && $0.status == .running }),
+            call.nativeTurnID != nil,
+            call.stepTurn?.stopped != true, call.stepTurn?.completionRequested != true,
+            let node = original.definition.nodes.first(where: { $0.id == call.nodeID }) else {
+            throw AgentWorkflowError("This step is no longer running.")
+        }
+        guard !original.definition.requiresApproval(call.nodeID) else {
+            throw AgentWorkflowError("Protected approval actions cannot receive progress check-ins. Check the Agent tab directly.")
+        }
+        guard call.hasAskedQuestion != true else {
+            throw AgentWorkflowError("Answer the Agent's open question in its tab instead.")
+        }
+        guard !archive.hasPendingFinalCompletion(for: call) else {
+            throw AgentWorkflowError("This step already finished and is awaiting verification.")
+        }
+        let initialReceipt = archive.pendingReceipts?[call.id]
+        let expectedTurn = AgentWorkflowTerminalTransport.ExpectedTurn(
+            resultTurnID: call.resultTurnID,
+            transcriptPath: call.resultTranscriptPath,
+            completionHookStartedAt: initialReceipt?.completionHookStartedAt,
+            resumedHookStartedAt: initialReceipt?.resumedHookStartedAt,
+            completion: initialReceipt?.completion,
+            backgroundTurn: initialReceipt?.backgroundTurn
+        )
+        let instances = try await refreshInstancesCatalog()
+        let latest = try await store.snapshot()
+        guard
+            let current = latest.runs.first(where: { $0.id == runID }), current.status == .running,
+            current.controlRevision == original.controlRevision,
+            let active = current.invocations.first(where: { $0.id == invocationID && $0.round == current.round && $0.status == .running }),
+            active.nativeTurnID != nil, active.stepTurn?.stopped != true, active.stepTurn?.completionRequested != true,
+            let agent = current.definition.instance(for: node.agentInstanceID, in: instances) else {
+            throw AgentWorkflowError("This step changed. Reload before checking progress.")
+        }
+        let activeReceipt = latest.pendingReceipts?[active.id]
+        guard
+            !latest.hasPendingFinalCompletion(for: active),
+            active.resultTurnID == expectedTurn.resultTurnID,
+            active.resultTranscriptPath == expectedTurn.transcriptPath,
+            activeReceipt?.completionHookStartedAt == expectedTurn.completionHookStartedAt,
+            activeReceipt?.resumedHookStartedAt == expectedTurn.resumedHookStartedAt,
+            activeReceipt?.completion == expectedTurn.completion,
+            activeReceipt?.backgroundTurn == expectedTurn.backgroundTurn else {
+            throw AgentWorkflowError("This step already progressed to a newer turn. Reload before checking progress.")
+        }
+        guard await !store.isConversationSuperseded(for: agent, expectedTurnID: expectedTurn.resultTurnID, expectedPath: expectedTurn.transcriptPath) else {
+            throw AgentWorkflowError("Another task is active in this Agent's conversation. Check its terminal before checking progress.")
+        }
+        guard agent.readiness != .unavailable, agent.readiness != .awaitingHuman, agent.readiness != .draft else {
+            throw AgentWorkflowError("\(agent.displayName) is not ready to receive a progress check-in (\(agent.inputIssue ?? "check its terminal")).")
+        }
+        guard checkingIn.insert(active.id).inserted else {
+            throw AgentWorkflowError("A progress check-in is already in progress for this step.")
+        }
+        defer { checkingIn.remove(active.id) }
+        let isBackgroundWait = activeReceipt?.backgroundTurn != nil
+        let silenceMinutes: Int? = activityTrackers[active.id].map {
+            max(1, Int((now().timeIntervalSince($0.lastProgressAt) / 60).rounded(.down)))
+        }
+        let request = AgentWorkflowTerminalTransport.CheckInRequest(
+            silenceMinutes: silenceMinutes,
+            isBackgroundWait: isBackgroundWait,
+            isAutomatic: false,
+            maxAutomaticCheckIns: nil,
+            expectedTurn: expectedTurn,
+            now: now()
+        )
+        let outcome = try await performCheckIn(active, agent, request)
+        switch outcome {
+        case .sent:
+            checkInFailures.removeValue(forKey: active.id)
+            incompleteTranscriptSnapshots.removeValue(forKey: active.id)
+            activityTrackers.removeValue(forKey: active.id)
+        case .stale:
+            checkInFailures.removeValue(forKey: active.id)
+            incompleteTranscriptSnapshots.removeValue(forKey: active.id)
+            activityTrackers.removeValue(forKey: active.id)
+            throw AgentWorkflowError("This step already progressed to a newer turn. Reload before checking progress.")
+        case .incompleteTranscript:
+            throw AgentWorkflowError("The Agent's native transcript is incomplete. Check its terminal directly before checking progress.")
+        case .superseded:
+            checkInFailures.removeValue(forKey: active.id)
+            throw AgentWorkflowError("Another task is active in this Agent's conversation. Check its terminal before checking progress.")
+        case let .notReady(readiness, issue):
+            throw AgentWorkflowError(issue ?? "\(agent.displayName) is not ready to receive input (\(readiness.rawValue)). Check its terminal.")
+        }
         return try await store.snapshot().runs.first(where: { $0.id == runID }) ?? current
     }
 

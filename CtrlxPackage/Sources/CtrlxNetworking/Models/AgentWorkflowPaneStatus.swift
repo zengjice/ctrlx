@@ -13,6 +13,8 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
     public let needsAttention: Bool
     public let canContinueInterruptedStep: Bool?
     public let awaitingStepCompletion: Bool?
+    public let stalled: Bool?
+    public let requiresApproval: Bool?
 
     public init(run: AgentWorkflowRun, hostID: UUID, needsAttention: Bool = false, paneID: UUID? = nil) {
         self.hostID = hostID
@@ -24,8 +26,14 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         let awaiting = run.awaitingStepCompletionCalls.contains { call in
             paneID == nil || run.instance(for: call)?.workspacePane.paneID == paneID
         }
+        let matchingStalled = run.stalledCalls.filter { call in
+            paneID == nil || run.instance(for: call)?.workspacePane.paneID == paneID
+        }
+        let isStalled = !awaiting && !matchingStalled.isEmpty
         self.awaitingStepCompletion = awaiting ? true : nil
-        self.needsAttention = needsAttention || awaiting
+        self.stalled = isStalled ? true : nil
+        self.requiresApproval = isStalled && matchingStalled.allSatisfy { run.definition.requiresApproval($0.nodeID) } ? true : nil
+        self.needsAttention = needsAttention || awaiting || isStalled
         let current = run.invocations.filter { $0.round == run.round }
         self.canContinueInterruptedStep = run.status == .paused && current.contains { call in
             call.status == .running && call.interruptedTurnID != nil && call.interruptionResumeRequested != true
@@ -40,7 +48,7 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
 
     public var title: String {
         switch status {
-        case .running: verifying ? "Verifying" : (awaitingStepCompletion == true ? "Waiting for reply" : (needsAttention ? "Needs attention" : "Running"))
+        case .running: verifying ? "Verifying" : (awaitingStepCompletion == true ? "Waiting for reply" : (stalled == true ? "May be stuck" : (needsAttention ? "Needs attention" : "Running")))
         case .finishing: needsAttention ? "Needs attention" : "Finishing"
         case .paused: needsAttention ? "Needs attention" : "Paused"
         case .completed: "Completed"

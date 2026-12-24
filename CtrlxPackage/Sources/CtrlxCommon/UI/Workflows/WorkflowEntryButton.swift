@@ -20,7 +20,7 @@ public struct WorkflowEntrySummary: Equatable, Sendable {
         var activeByRun: [RunKey: Bool] = [:]
         for status in statuses where !status.status.isTerminal {
             let key = RunKey(hostID: status.hostID, runID: status.runID)
-            let needsAttention = status.needsAttention || status.awaitingStepCompletion == true
+            let needsAttention = status.needsAttention || status.awaitingStepCompletion == true || status.stalled == true
             activeByRun[key] = (activeByRun[key] ?? false) || needsAttention
         }
         self.activeCount = activeByRun.count

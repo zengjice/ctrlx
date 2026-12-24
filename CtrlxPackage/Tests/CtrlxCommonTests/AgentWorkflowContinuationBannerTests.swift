@@ -288,5 +288,96 @@
             #expect(element("workflow-banner-remind", in: window) == nil)
             #expect(element("workflow-banner-open-run", in: window) != nil)
         }
+
+        @Test(arguments: [false, true])
+        func stalledStepBannerChecksProgressWithFreshRevisionAndOpensRun(offline: Bool) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let pane = WorkspacePaneIdentity(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let agent = AgentWorkflowInstance(hostID: hostID, pluginID: "antigravity", processID: 1, processRuntimeID: "a", workspacePane: pane, paneID: "%1", conversationID: "s1", displayName: "Dev", workingDirectory: "/a", capabilities: .init(maximumInputBytes: 10_000), readiness: .busy)
+            let node = AgentWorkflowNode(name: "Implement", agentInstanceID: agent.id, completion: .explicit)
+            let definition = AgentWorkflowDefinition(name: "Stall test", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            var run = AgentWorkflowRun(definition: definition, instances: [agent], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let callID = UUID()
+            var call = AgentWorkflowInvocation(id: callID, nodeID: node.id, round: 1, delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: agent.id, sources: [], input: .init(text: "Task")), createdAt: Date())
+            call.instance = agent
+            call.status = .running
+            call.nativeTurnID = "turn-1"
+            call.stalledSince = Date().addingTimeInterval(-300)
+            call.stallReason = "No progress for 5m."
+            run.invocations = [call]
+            run.revision = 7
+            let status = AgentWorkflowPaneStatus(run: run, hostID: hostID, paneID: pane.paneID)
+            #expect(status.stalled == true && AgentWorkflowContinuationBanner.shouldDisplay(for: status))
+            var operations: [ManageAgentWorkflows.Operation] = []
+            var openedRun = false
+            let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Host", connected: { !offline }, supported: { true }) { request in
+                operations.append(request.operation)
+                var response = AgentWorkflowResponse(hostID: hostID)
+                response.run = .init(run, currentInstances: [agent])
+                return response
+            }
+            let host = NSHostingView(rootView: AgentWorkflowContinuationBanner(status: status, endpoint: endpoint, paneID: pane.paneID, openRun: { openedRun = true }).environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 180), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            for _ in 0..<100 where element("workflow-banner-check-in", in: window) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(element("workflow-stalled-banner", in: window) != nil)
+            let checkIn = try #require(element("workflow-banner-check-in", in: window))
+            #expect(try action("isAccessibilityEnabled", on: checkIn) == !offline)
+            if !offline {
+                #expect(try action("accessibilityPerformPress", on: checkIn))
+                for _ in 0..<100 where operations.count < 2 {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                #expect(operations == [.run(run.id), .checkInStep(runID: run.id, invocationID: callID, expectedRevision: 7)])
+            }
+            let openButton = try #require(element("workflow-banner-open-run", in: window))
+            #expect(try action("accessibilityPerformPress", on: openButton))
+            #expect(openedRun)
+        }
+
+        @Test
+        func protectedStalledBannerOmitsCheckProgressButton() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let pane = WorkspacePaneIdentity(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let agent = AgentWorkflowInstance(hostID: hostID, pluginID: "codex", processID: 1, processRuntimeID: "a", workspacePane: pane, paneID: "%1", conversationID: "s1", displayName: "Publisher", workingDirectory: "/a", capabilities: .init(maximumInputBytes: 10_000), readiness: .busy)
+            let action = AgentWorkflowNode(name: "Publish", agentInstanceID: agent.id, input: .init(text: "Publish"), completion: .replyEnded)
+            var definition = AgentWorkflowDefinition(name: "Release", hostID: hostID, nodes: [action], edges: [], entryNodeID: action.id)
+            try definition.insertApproval(before: action.id)
+            var run = AgentWorkflowRun(definition: definition, instances: [agent], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let callID = UUID()
+            var call = AgentWorkflowInvocation(id: callID, nodeID: action.id, round: 1, delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: agent.id, sources: [], input: .init(text: "Publish")), createdAt: Date())
+            call.instance = agent
+            call.status = .running
+            call.nativeTurnID = "turn-1"
+            call.stalledSince = Date().addingTimeInterval(-600)
+            call.stallReason = "No progress for 10m on this approved action."
+            run.invocations = [call]
+            let status = AgentWorkflowPaneStatus(run: run, hostID: hostID, paneID: pane.paneID)
+            #expect(status.stalled == true && status.requiresApproval == true)
+            let endpoint = AgentWorkflowEndpoint(id: "fixture", name: "Host", connected: { true }, supported: { true }) { _ in
+                Issue.record("Protected stalled banner must not send check-in requests")
+                return AgentWorkflowResponse(hostID: hostID)
+            }
+            let host = NSHostingView(rootView: AgentWorkflowContinuationBanner(status: status, endpoint: endpoint, paneID: pane.paneID, openRun: { }).environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 180), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            for _ in 0..<100 where element("workflow-stalled-banner", in: window) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(element("workflow-banner-check-in", in: window) == nil)
+            #expect(element("workflow-banner-open-run", in: window) != nil)
+        }
     }
 #endif

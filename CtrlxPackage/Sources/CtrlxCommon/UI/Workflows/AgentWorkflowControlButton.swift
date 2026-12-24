@@ -171,6 +171,9 @@ public extension AgentWorkflowRunState {
         if summary.status == .running, summary.awaitingStepCompletion == true {
             return "Waiting for reply"
         }
+        if summary.status == .running, summary.stalledStep == true {
+            return "May be stuck"
+        }
         if
             !summary.status.isTerminal, summary.status != .paused,
             nodes.contains(where: { [.uncertain, .awaitingAcceptance].contains($0.invocation?.status) }) {

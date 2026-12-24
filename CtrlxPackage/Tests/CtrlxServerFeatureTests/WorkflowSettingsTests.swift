@@ -175,4 +175,42 @@ struct WorkflowSettingsTests {
             }
         }
     }
+
+    @Test
+    func stallWatchdogSettingsPersistClampAndRestoreDefaults() {
+        let preferences = PreferencesService.inMemory()
+        withDependencies {
+            $0[PreferencesService.self] = preferences
+        } operation: {
+            let settings = AppSettings()
+            #expect(settings.workflowStallCheckInEnabled == true)
+            #expect(settings.workflowStallBackgroundMinutes == AgentWorkflowStallConfiguration.defaultBackgroundSilenceMinutes)
+            #expect(settings.workflowStallGeneralMinutes == AgentWorkflowStallConfiguration.defaultGeneralSilenceMinutes)
+            #expect(settings.workflowStallMaxCheckIns == AgentWorkflowStallConfiguration.defaultMaxCheckIns)
+            #expect(settings.workflowStallConfiguration == .init())
+
+            settings.workflowStallCheckInEnabled = false
+            settings.workflowStallBackgroundMinutes = 0
+            settings.workflowStallGeneralMinutes = 999
+            settings.workflowStallMaxCheckIns = 99
+            #expect(settings.workflowStallBackgroundMinutes == AgentWorkflowStallConfiguration.minimumSilenceMinutes)
+            #expect(settings.workflowStallGeneralMinutes == AgentWorkflowStallConfiguration.maximumSilenceMinutes)
+            #expect(settings.workflowStallMaxCheckIns == AgentWorkflowStallConfiguration.maximumCheckIns)
+
+            let reopened = AppSettings()
+            #expect(reopened.workflowStallCheckInEnabled == false)
+            #expect(reopened.workflowStallBackgroundMinutes == AgentWorkflowStallConfiguration.minimumSilenceMinutes)
+            #expect(reopened.workflowStallGeneralMinutes == AgentWorkflowStallConfiguration.maximumSilenceMinutes)
+            #expect(reopened.workflowStallMaxCheckIns == AgentWorkflowStallConfiguration.maximumCheckIns)
+            #expect(reopened.workflowStallConfiguration == .init(
+                isEnabled: false,
+                backgroundSilenceSeconds: TimeInterval(AgentWorkflowStallConfiguration.minimumSilenceMinutes * 60),
+                generalSilenceSeconds: TimeInterval(AgentWorkflowStallConfiguration.maximumSilenceMinutes * 60),
+                maxCheckIns: AgentWorkflowStallConfiguration.maximumCheckIns
+            ))
+
+            reopened.restoreWorkflowStallDefaults()
+            #expect(AppSettings().workflowStallConfiguration == .init())
+        }
+    }
 }

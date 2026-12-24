@@ -179,6 +179,32 @@ struct AgentWorkflowPendingReceipt: Codable, Equatable, Sendable {
         guard let completion, AgentReplyEvidence.turn(completion, id: turn.nativeTurnID, path: turn.transcriptPath) else { return nil }
         return completion
     }
+
+    func submissionReference(
+        for invocation: AgentWorkflowInvocation,
+        pluginID: String
+    ) -> (nativeStart: AgentWorkflowTranscriptFile.SubmissionBoundary?, hookStartedAt: Date?) {
+        guard
+            let turnID = invocation.resultTurnID, !turnID.isEmpty,
+            let path = invocation.resultTranscriptPath, !path.isEmpty else {
+            return (nil, nil)
+        }
+        if
+            let selected = selectedSubmission,
+            AgentReplyEvidence.turn(selected.submission, id: turnID, path: path) {
+            if let nativeStart = selected.nativeStart {
+                return (nativeStart, selected.submittedAt)
+            }
+            if isOriginalSubmission(selected, prompt: invocation.submissionText(pluginID: pluginID)) {
+                return (originalSubmissionStart, selected.submittedAt ?? submittedHookStartedAt)
+            }
+            return (nil, selected.submittedAt)
+        }
+        if turn.nativeTurnID == turnID, turn.transcriptPath == path {
+            return (originalSubmissionStart, submittedHookStartedAt)
+        }
+        return (nil, nil)
+    }
 }
 
 extension PluginWorkflowEvent {
@@ -301,14 +327,23 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     func runLevelAttentionRunIDs(livePaneIDs: Set<UUID>?) -> Set<UUID> {
         Set(runs.compactMap { run in
             guard let notice = notification(for: run.id), notice.needsAttention else { return nil }
-            if run.status == .running, notice.awaitingStepReply == true, notice.approvalRequestID == nil {
-                let hasRepresentableAwaitingPane = run.awaitingStepCompletionCalls.contains { call in
+            if run.status == .running, notice.approvalRequestID == nil, notice.awaitingStepReply == true || notice.stalledStep == true {
+                let isStalled = notice.awaitingStepReply != true && notice.stalledStep == true
+                let candidateCalls = isStalled ? run.stalledCalls : run.awaitingStepCompletionCalls
+                let hasRepresentablePane = candidateCalls.contains { call in
                     guard let bound = run.instance(for: call) else { return false }
                     let current = run.instances.first { $0.id == bound.id || $0.agentID == bound.agentID } ?? bound
+                    let isAliveInCatalog = instances.contains { current.matchesBinding($0) }
+                    if isStalled {
+                        if let livePaneIDs {
+                            return livePaneIDs.contains(current.workspacePane.paneID) && (current.readiness != .unavailable || isAliveInCatalog)
+                        }
+                        return current.readiness != .unavailable || isAliveInCatalog
+                    }
                     guard current.readiness != .unavailable else { return false }
                     return livePaneIDs?.contains(current.workspacePane.paneID) ?? true
                 }
-                if hasRepresentableAwaitingPane {
+                if hasRepresentablePane {
                     return nil
                 }
             }
@@ -349,6 +384,24 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         default:
             return false
         }
+    }
+
+    func hasActiveApproval(for invocationID: UUID, agentID: AgentID, in run: AgentWorkflowRun) -> Bool {
+        activeApprovalNotifications(for: run).contains {
+            $0.invocationID == invocationID || $0.agentID == agentID
+        }
+    }
+
+    /// True when the invocation's current result turn already received a non-background
+    /// completion candidate (e.g. a final `stopCandidate` awaiting transcript verification).
+    func hasPendingFinalCompletion(for invocation: AgentWorkflowInvocation) -> Bool {
+        guard
+            let turnID = invocation.resultTurnID, !turnID.isEmpty,
+            let path = invocation.resultTranscriptPath, !path.isEmpty,
+            let completion = pendingReceipts?[invocation.id]?.completion(for: .init(nativeTurnID: turnID, transcriptPath: path)) else {
+            return false
+        }
+        return !completion.hasPendingWork
     }
 
     func existingStart(
@@ -469,9 +522,30 @@ actor AgentWorkflowStore {
     private var resumedInputs: [UUID: (controlRevision: Int?, round: Int, inputs: [UUID: AutomaticInput])] = [:]
     private var archive: AgentWorkflowArchive?
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
+    enum CheckInAuthorizationResult: Sendable {
+        case authorized(AgentWorkflowWriteAuthorization)
+        case stale
+        case superseded
+    }
+
+    private struct PendingCheckInAuthorization {
+        let instance: AgentWorkflowInstance
+        let rollback: AgentWorkflowExecution.CheckInRollback
+        let authorization: AgentWorkflowWriteAuthorization
+        let resultTurnID: String?
+        let transcriptPath: String?
+        let expectedCompletion: PluginWorkflowEvent?
+        let expectedBackgroundTurn: PluginWorkflowTurn?
+        var revoked = false
+    }
+
     private var writeAuthorizations: [UUID: AgentWorkflowWriteAuthorization] = [:]
     private var continuationAuthorizations: [UUID: (turnID: String, instance: AgentWorkflowInstance, authorization: AgentWorkflowWriteAuthorization)] = [:]
+    private var checkInAuthorizations: [UUID: PendingCheckInAuthorization] = [:]
     private var submittedTurns: [UUID: Submissions] = [:]
+    /// Latest verified native submission observed on an active workflow Agent's conversation,
+    /// including unrelated user tasks that must not hijack a `replyEnded` step or receive its check-ins.
+    private var latestConversationTurns: [AgentID: (conversationID: String, turn: PluginWorkflowTurn)] = [:]
     let attachmentUploads = HostFileUploads()
     var pendingAttachments: [UUID: PendingAttachment] = [:]
     var busyAttachmentUploads: Set<UUID> = []
@@ -798,6 +872,11 @@ actor AgentWorkflowStore {
         for call in run.invocations where call.round == run.round {
             writeAuthorizations.removeValue(forKey: call.id)?.revoke()
             continuationAuthorizations.removeValue(forKey: call.id)?.authorization.revoke()
+            if var pending = checkInAuthorizations[call.id] {
+                pending.authorization.revoke()
+                pending.revoked = true
+                checkInAuthorizations[call.id] = pending
+            }
         }
     }
 
@@ -841,7 +920,9 @@ actor AgentWorkflowStore {
             return savedCompletion == event ? recorded : .ignored
         }
         var updatedReceipt = receipt ?? .init(conversationID: context.instance.conversationID, turn: turn)
-        let stopsStep = matchesAccepted && invocation.stepTurn?.stopped == false && !event.hasPendingWork
+        let isMultiTurnStep = run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
+            || invocation.interruptedTurnID != nil
+        let stopsStep = matchesAccepted && isMultiTurnStep && invocation.stepTurn?.stopped == false && !event.hasPendingWork
         if stopsStep {
             var execution = try AgentWorkflowExecution(validating: run)
             try execution.stopStepTurn(invocationID: id, turnID: turn.nativeTurnID)
@@ -957,15 +1038,32 @@ actor AgentWorkflowStore {
                     && run.instance(for: $0)?.agentID == instance.agentID
                     && [.writing, .awaitingAcceptance, .uncertain, .running].contains($0.status)
             }) else {
-            guard
-                let isSuperseded, runs.contains(where: { run in
-                    !run.status.isTerminal && run.invocations.contains {
-                        $0.round == run.round && $0.status == .running && $0.stepTurn?.completionRequested == false
-                            && $0.resultTurnID != turn.nativeTurnID && run.instance(for: $0)?.matchesConversation(instance) == true
-                    }
-                }) else { return .ready }
-            guard let newer = try await isSuperseded(turn, true) else { return .deferred }
-            return newer ? .superseded : .ready
+            let matchesContinuation = runs.contains { run in
+                !run.status.isTerminal && run.invocations.contains {
+                    $0.round == run.round && $0.status == .running && $0.stepTurn?.completionRequested == false
+                        && run.acceptsStepContinuation(for: $0, submittedText: submission.text)
+                        && $0.resultTurnID != turn.nativeTurnID && run.instance(for: $0)?.matchesConversation(instance) == true
+                }
+            }
+            if matchesContinuation, let isSuperseded {
+                guard let newer = try await isSuperseded(turn, true) else { return .deferred }
+                if !newer {
+                    recordLatestConversationTurn(turn, for: instance)
+                }
+                return newer ? .superseded : .ready
+            }
+            let hasOtherRunningTurn = runs.contains { run in
+                !run.status.isTerminal && run.invocations.contains {
+                    $0.round == run.round && $0.status == .running
+                        && $0.resultTurnID != nil
+                        && ($0.resultTurnID != turn.nativeTurnID || $0.resultTranscriptPath != turn.transcriptPath)
+                        && run.instance(for: $0)?.matchesConversation(instance) == true
+                }
+            }
+            if hasOtherRunningTurn, let isSuperseded, (try? await isSuperseded(turn, false)) == false {
+                recordLatestConversationTurn(turn, for: instance)
+            }
+            return .ready
         }
         let history = submittedTurns[instance.id].flatMap { $0.runID == run.id ? $0 : nil }
         let prior = runs.lazy.flatMap { savedRun in
@@ -1003,7 +1101,30 @@ actor AgentWorkflowStore {
         var paths = history?.paths ?? [:]
         paths[turn.nativeTurnID] = turn.transcriptPath
         submittedTurns[instance.id] = .init(runID: run.id, conversationID: instance.conversationID, latest: turn, paths: paths)
+        recordLatestConversationTurn(turn, for: instance)
         return .ready
+    }
+
+    func isConversationSuperseded(for instance: AgentWorkflowInstance, expectedTurnID: String?, expectedPath: String?) -> Bool {
+        guard
+            !instance.conversationID.isEmpty,
+            let latest = latestConversationTurns[instance.agentID],
+            latest.conversationID == instance.conversationID else { return false }
+        return latest.turn.nativeTurnID != expectedTurnID || latest.turn.transcriptPath != expectedPath
+    }
+
+    private func recordLatestConversationTurn(_ turn: PluginWorkflowTurn, for instance: AgentWorkflowInstance) {
+        guard !instance.conversationID.isEmpty else { return }
+        latestConversationTurns[instance.agentID] = (instance.conversationID, turn)
+        for (id, var pending) in checkInAuthorizations where !pending.revoked && pending.instance.agentID == instance.agentID {
+            if
+                pending.instance.conversationID == instance.conversationID,
+                pending.resultTurnID != turn.nativeTurnID || pending.transcriptPath != turn.transcriptPath {
+                pending.authorization.revoke()
+                pending.revoked = true
+                checkInAuthorizations[id] = pending
+            }
+        }
     }
 
     func loopExitTurn(invocationID: UUID) throws -> PluginWorkflowTurn {
@@ -1057,7 +1178,8 @@ actor AgentWorkflowStore {
                 guard
                     run.instance(for: call)?.matchesBinding(instance) == true,
                     call.nativeTurnID != nil, call.hasAskedQuestion != true, call.interruptedTurnID == nil,
-                    call.stepTurn?.completionRequested != false,
+                    run.definition.nodes.first(where: { $0.id == call.nodeID })?.completion != .explicit
+                    || call.stepTurn?.completionRequested == true,
                     let id = call.resultTurnID, let path = call.resultTranscriptPath else { continue }
                 let receipt = archive.pendingReceipts?[call.id]
                 guard
@@ -1582,6 +1704,147 @@ actor AgentWorkflowStore {
         }
     }
 
+    func authorizeCheckIn(
+        _ invocation: AgentWorkflowInvocation,
+        instance: AgentWorkflowInstance,
+        prompt: String,
+        isAutomatic: Bool,
+        maxAutomaticCheckIns: Int?,
+        expectedTurn: AgentWorkflowTerminalTransport.ExpectedTurn? = nil,
+        now: Date = Date()
+    ) throws -> CheckInAuthorizationResult {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == invocation.delivery.runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        let currentRun = updated.runs[index]
+        guard checkInAuthorizations[invocation.id] == nil, continuationAuthorizations[invocation.id] == nil else {
+            throw AgentWorkflowError("A progress check-in or continuation is already in flight.")
+        }
+        if let failure = updated.pendingFailure(in: currentRun) {
+            throw AgentWorkflowError(failure.text)
+        }
+        guard !updated.hasActiveApproval(for: invocation.id, agentID: instance.agentID, in: currentRun) else {
+            throw AgentWorkflowError("An approval prompt is open for this Agent.")
+        }
+        guard let stored = currentRun.invocations.first(where: { $0.id == invocation.id }) else {
+            throw AgentWorkflowError("This step is no longer eligible for a progress check-in.")
+        }
+        if updated.hasPendingFinalCompletion(for: stored) {
+            return .stale
+        }
+        if isConversationSuperseded(for: instance, expectedTurnID: stored.resultTurnID, expectedPath: stored.resultTranscriptPath) {
+            return .superseded
+        }
+        let receipt = updated.pendingReceipts?[invocation.id]
+        if let expectedTurn {
+            guard expectedTurn.matches(invocation: stored, receipt: receipt, paneID: instance.paneID, inputGate: inputGate) else {
+                return .stale
+            }
+        } else {
+            guard stored.resultTurnID == invocation.resultTurnID, stored.resultTranscriptPath == invocation.resultTranscriptPath else {
+                return .stale
+            }
+        }
+        var execution = try AgentWorkflowExecution(validating: currentRun)
+        let rollback = try execution.beginCheckIn(
+            invocationID: invocation.id,
+            instance: instance,
+            prompt: prompt,
+            isAutomatic: isAutomatic,
+            maxAutomaticCheckIns: maxAutomaticCheckIns,
+            now: now
+        )
+        updated.runs[index] = execution.run
+        try commit(updated)
+        let authorization = AgentWorkflowWriteAuthorization(expiresAt: execution.run.authorizationExpiresAt)
+        checkInAuthorizations[invocation.id] = .init(
+            instance: instance,
+            rollback: rollback,
+            authorization: authorization,
+            resultTurnID: stored.resultTurnID,
+            transcriptPath: stored.resultTranscriptPath,
+            expectedCompletion: receipt?.completion,
+            expectedBackgroundTurn: receipt?.backgroundTurn
+        )
+        return .authorized(authorization)
+    }
+
+    func finishCheckIn(_ invocation: AgentWorkflowInvocation, authorization: AgentWorkflowWriteAuthorization, written: Bool) throws {
+        authorization.revoke()
+        var rollback: AgentWorkflowExecution.CheckInRollback?
+        if checkInAuthorizations[invocation.id]?.authorization === authorization {
+            rollback = checkInAuthorizations.removeValue(forKey: invocation.id)?.rollback
+        }
+        if !written, let rollback {
+            guard try load().runs.contains(where: { $0.id == invocation.delivery.runID }) else { return }
+            try update(runID: invocation.delivery.runID) {
+                try $0.checkInNotWritten(invocationID: invocation.id, rollback: rollback)
+            }
+        }
+    }
+
+    @discardableResult
+    func markStalled(
+        runID: UUID,
+        invocationID: UUID,
+        reason: String,
+        since: Date,
+        expectedTurn: AgentWorkflowTerminalTransport.ExpectedTurn? = nil
+    ) throws -> Bool {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        let currentRun = updated.runs[index]
+        guard
+            currentRun.status == .running,
+            currentRun.authorizationExpiresAt > since,
+            updated.pendingFailure(in: currentRun) == nil,
+            let stored = currentRun.invocations.first(where: { $0.id == invocationID }),
+            stored.round == currentRun.round,
+            stored.status == .running,
+            !updated.hasPendingFinalCompletion(for: stored) else {
+            return false
+        }
+        if let bound = currentRun.instance(for: stored) {
+            guard
+                !currentRun.hasAskedQuestion(for: bound),
+                !updated.hasActiveApproval(for: invocationID, agentID: bound.agentID, in: currentRun),
+                updated.instances.first(where: { bound.matchesBinding($0) })?.readiness != .awaitingHuman else {
+                return false
+            }
+        }
+        if let expectedTurn {
+            let paneID = currentRun.instance(for: stored)?.paneID
+            guard expectedTurn.matches(invocation: stored, receipt: updated.pendingReceipts?[invocationID], paneID: paneID, inputGate: inputGate) else {
+                return false
+            }
+        }
+        var execution = try AgentWorkflowExecution(validating: currentRun)
+        let changed = execution.markStalled(invocationID: invocationID, reason: reason, since: since)
+        if changed {
+            updated.runs[index] = execution.run
+            try commit(updated)
+        }
+        return changed
+    }
+
+    @discardableResult
+    func clearStalled(runID: UUID, invocationID: UUID) throws -> Bool {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        var execution = try AgentWorkflowExecution(validating: updated.runs[index])
+        let changed = execution.clearStalled(invocationID: invocationID)
+        if changed {
+            updated.runs[index] = execution.run
+            try commit(updated)
+        }
+        return changed
+    }
+
     func isStagingInput(for instance: AgentWorkflowInstance) throws -> Bool {
         try load().runs.contains { run in
             guard run.status == .running else { return false }
@@ -1658,6 +1921,9 @@ actor AgentWorkflowStore {
             let catalog = updated.instances.firstIndex(where: { $0.matchesProcess(instance) }) {
             updated.instances[catalog].conversationID = instance.conversationID
         }
+        if let transcriptPath, !instance.conversationID.isEmpty {
+            recordLatestConversationTurn(.init(nativeTurnID: nativeTurnID, transcriptPath: transcriptPath), for: instance)
+        }
         try commit(updated)
     }
 
@@ -1722,7 +1988,7 @@ actor AgentWorkflowStore {
                 $0.submission.nativeTurnID == turn.id && $0.completion?.kind == .failed
             }) == true || updated.pendingReceipts?[invocationID]?.continuationFailure != nil
         )
-        if let selected = execution.run.invocations.first(where: { $0.id == invocationID })?.stepTurn, selected != previous || reopening != nil {
+        if let selected = execution.run.invocations.first(where: { $0.id == invocationID })?.stepTurn, selected != previous || reopening != nil || invocation.checkInPending == true {
             var receipts = updated.pendingReceipts ?? [:]
             if let boundary = reopening?.afterStop, !selected.stopped {
                 let initial = PluginWorkflowTurn(
@@ -1735,11 +2001,13 @@ actor AgentWorkflowStore {
                 receipt.completionHookStartedAt = nil
                 receipt.backgroundTurn = nil
                 receipts[invocationID] = receipt
-            } else if selected.id != previous?.id {
-                receipts[invocationID]?.completion = nil
+            } else if selected.id != previous?.id || invocation.checkInPending == true {
+                if selected.id != previous?.id || receipts[invocationID]?.backgroundTurn != nil {
+                    receipts[invocationID]?.completion = nil
+                    receipts[invocationID]?.completionHookStartedAt = nil
+                }
                 receipts[invocationID]?.stopBoundary = nil
                 receipts[invocationID]?.resumedHookStartedAt = nil
-                receipts[invocationID]?.completionHookStartedAt = nil
                 receipts[invocationID]?.backgroundTurn = nil
             }
             updated.pendingReceipts = receipts
@@ -1761,6 +2029,7 @@ actor AgentWorkflowStore {
             }
         }
         updated.instances[catalog].conversationID = instance.conversationID
+        recordLatestConversationTurn(.init(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath), for: instance)
         try commit(updated)
         return true
     }
@@ -1821,7 +2090,10 @@ actor AgentWorkflowStore {
             }
             var execution = try AgentWorkflowExecution(restoring: loaded.runs[index])
             for invocation in execution.run.invocations {
+                let isMultiTurnStep = execution.run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
+                    || invocation.interruptedTurnID != nil
                 guard
+                    isMultiTurnStep,
                     [.running, .uncertain].contains(invocation.status),
                     let turn = invocation.stepTurn, !turn.stopped,
                     let receipt = loaded.pendingReceipts?[invocation.id], receipt.stopBoundary?.nativeRecord != true,
@@ -1856,6 +2128,7 @@ actor AgentWorkflowStore {
                 guard let old = previous.runs.first(where: { $0.id == run.id }) else { continue }
                 let kind: AgentWorkflowNotification.Kind?
                 var awaitingInvocation: AgentWorkflowInvocation?
+                var stalledInvocation: AgentWorkflowInvocation?
                 if run.status == .completed, old.status != .completed {
                     kind = .completed
                 } else if
@@ -1867,8 +2140,13 @@ actor AgentWorkflowStore {
                     (run.controlRevision ?? 0) == (old.controlRevision ?? 0) {
                     let oldAwaiting = old.awaitingStepCompletionCalls
                     let newAwaiting = run.awaitingStepCompletionCalls
-                    let added = newAwaiting.filter { call in
+                    let addedAwaiting = newAwaiting.filter { call in
                         !oldAwaiting.contains { $0.id == call.id && $0.stepTurn?.id == call.stepTurn?.id }
+                    }
+                    let oldStalled = old.stalledCalls
+                    let newStalled = run.stalledCalls
+                    let addedStalled = newStalled.filter { call in
+                        !oldStalled.contains { $0.id == call.id && $0.stalledSince == call.stalledSince }
                     }
                     let existing = updated.notifications?[run.id]
                     let existingStillWaiting = existing?.awaitingStepReply == true && existing.map { event in
@@ -1877,14 +2155,23 @@ actor AgentWorkflowStore {
                         }
                         return !newAwaiting.isEmpty
                     } == true
-                    if let target = added.last {
+                    let existingStillStalled = existing?.stalledStep == true && existing.map { event in
+                        if let id = event.invocationID {
+                            return newStalled.contains { $0.id == id }
+                        }
+                        return !newStalled.isEmpty
+                    } == true
+                    if let target = addedAwaiting.last {
                         kind = .attention
                         awaitingInvocation = target
                     } else if existing?.awaitingStepReply == true, !existingStillWaiting, let remaining = newAwaiting.last {
                         kind = .attention
                         awaitingInvocation = remaining
-                    } else {
-                        if existingStillWaiting, oldAwaiting.count != newAwaiting.count, var current = existing {
+                    } else if let target = addedStalled.last, !existingStillWaiting || existing?.viewedAt != nil {
+                        kind = .attention
+                        stalledInvocation = target
+                    } else if existingStillWaiting {
+                        if oldAwaiting.count != newAwaiting.count, var current = existing {
                             let targetCall = current.invocationID.flatMap { id in newAwaiting.first { $0.id == id } }
                             current.subtitle = AgentWorkflowNotification.subtitle(
                                 run: run,
@@ -1892,6 +2179,23 @@ actor AgentWorkflowStore {
                                 hostName: notificationHostName,
                                 call: targetCall,
                                 awaitingStepReply: true
+                            )
+                            updated.notifications?[run.id] = current
+                        }
+                        kind = nil
+                    } else if existing?.awaitingStepReply == true || existing?.stalledStep == true, !existingStillStalled, let remaining = newStalled.last {
+                        kind = .attention
+                        stalledInvocation = remaining
+                    } else {
+                        if existingStillStalled, oldStalled.count != newStalled.count, var current = existing {
+                            let targetCall = current.invocationID.flatMap { id in newStalled.first { $0.id == id } }
+                            current.subtitle = AgentWorkflowNotification.subtitle(
+                                run: run,
+                                kind: current.kind,
+                                hostName: notificationHostName,
+                                call: targetCall,
+                                awaitingStepReply: false,
+                                stalledStep: true
                             )
                             updated.notifications?[run.id] = current
                         }
@@ -1904,10 +2208,22 @@ actor AgentWorkflowStore {
                     if updated.notifications == nil {
                         updated.notifications = [:]
                     }
-                    let awaitingDetail = awaitingInvocation.flatMap { updated.pendingReceipts?[$0.id]?.completion?.text }
+                    let detail: String? = if let awaitingInvocation {
+                        updated.pendingReceipts?[awaitingInvocation.id]?.completion?.text
+                    } else if let stalledInvocation {
+                        stalledInvocation.stallReason
+                    } else {
+                        nil
+                    }
                     let notification = AgentWorkflowNotification(
-                        run: run, hostID: updated.hostID, kind: kind, hostName: notificationHostName,
-                        invocationID: awaitingInvocation?.id, awaitingStepReply: awaitingInvocation != nil, detail: awaitingDetail
+                        run: run,
+                        hostID: updated.hostID,
+                        kind: kind,
+                        hostName: notificationHostName,
+                        invocationID: awaitingInvocation?.id ?? stalledInvocation?.id,
+                        awaitingStepReply: awaitingInvocation != nil,
+                        stalledStep: awaitingInvocation == nil && stalledInvocation != nil,
+                        detail: detail
                     )
                     updated.notifications?[run.id] = notification
                     addedNotification = true
@@ -1939,11 +2255,19 @@ actor AgentWorkflowStore {
                 if event.kind == .completed || run.status == .paused {
                     return true
                 }
-                guard event.awaitingStepReply == true else { return false }
-                if let invocationID = event.invocationID {
-                    return run.awaitingStepCompletionCalls.contains { $0.id == invocationID && $0.stepTurn?.id == event.stepTurnID }
+                if event.awaitingStepReply == true {
+                    if let invocationID = event.invocationID {
+                        return run.awaitingStepCompletionCalls.contains { $0.id == invocationID && $0.stepTurn?.id == event.stepTurnID }
+                    }
+                    return run.hasAwaitingStepCompletion
                 }
-                return run.hasAwaitingStepCompletion
+                if event.stalledStep == true {
+                    if let invocationID = event.invocationID {
+                        return run.stalledCalls.contains { $0.id == invocationID }
+                    }
+                    return run.hasStalledStep
+                }
+                return false
             }
         }
         if let approvals = updated.approvalNotifications {
@@ -2036,7 +2360,9 @@ actor AgentWorkflowStore {
         }
         let activeInstances = Set(updated.instances.map(\.id))
         let activeRuns = Set(updated.runs.filter { !$0.status.isTerminal }.map(\.id))
+        let activeAgents = Set(updated.runs.filter { !$0.status.isTerminal }.flatMap(\.instances).map(\.agentID))
         submittedTurns = submittedTurns.filter { activeInstances.contains($0.key) && activeRuns.contains($0.value.runID) }
+        latestConversationTurns = latestConversationTurns.filter { activeAgents.contains($0.key) }
         for observer in observers.values {
             observer.yield(())
         }
@@ -2091,6 +2417,35 @@ actor AgentWorkflowStore {
             if !valid {
                 pending.authorization.revoke()
                 continuationAuthorizations.removeValue(forKey: id)
+            }
+        }
+        for (id, var pending) in checkInAuthorizations where !pending.revoked {
+            let valid = updated.runs.contains { run in
+                run.status == .running && updated.pendingFailure(in: run) == nil
+                    && !updated.hasActiveApproval(for: id, agentID: pending.instance.agentID, in: run)
+                    && !isConversationSuperseded(for: pending.instance, expectedTurnID: pending.resultTurnID, expectedPath: pending.transcriptPath)
+                    && run.instances.contains { $0.matchesBinding(pending.instance) }
+                    && updated.instances.contains {
+                        $0.matchesBinding(pending.instance) && $0.readiness != .unavailable
+                            && $0.readiness != .awaitingHuman && $0.readiness != .draft
+                    }
+                    && run.invocations.contains { call in
+                        call.id == id && call.status == .running
+                            && call.resultTurnID == pending.resultTurnID
+                            && call.resultTranscriptPath == pending.transcriptPath
+                            && call.stepTurn?.stopped != true
+                            && call.stepTurn?.completionRequested != true
+                            && call.hasAskedQuestion != true
+                            && call.checkInPending == true
+                            && !updated.hasPendingFinalCompletion(for: call)
+                            && updated.pendingReceipts?[id]?.completion == pending.expectedCompletion
+                            && updated.pendingReceipts?[id]?.backgroundTurn == pending.expectedBackgroundTurn
+                    }
+            }
+            if !valid {
+                pending.authorization.revoke()
+                pending.revoked = true
+                checkInAuthorizations[id] = pending
             }
         }
     }

@@ -341,6 +341,67 @@ final public class AppSettings {
         workflowRetryRuleOverrides[rule.rawValue] = enabled
     }
 
+    var workflowStallCheckInEnabled: Bool = AgentWorkflowStallConfiguration.defaultEnabled {
+        didSet {
+            preferences.setBool(workflowStallCheckInEnabled, Keys.workflowStallCheckInEnabled)
+        }
+    }
+
+    var workflowStallBackgroundMinutes: Int = AgentWorkflowStallConfiguration.defaultBackgroundSilenceMinutes {
+        didSet {
+            let clamped = min(
+                max(workflowStallBackgroundMinutes, AgentWorkflowStallConfiguration.minimumSilenceMinutes),
+                AgentWorkflowStallConfiguration.maximumSilenceMinutes
+            )
+            if workflowStallBackgroundMinutes != clamped {
+                workflowStallBackgroundMinutes = clamped
+                return
+            }
+            preferences.setInt(workflowStallBackgroundMinutes, Keys.workflowStallBackgroundMinutes)
+        }
+    }
+
+    var workflowStallGeneralMinutes: Int = AgentWorkflowStallConfiguration.defaultGeneralSilenceMinutes {
+        didSet {
+            let clamped = min(
+                max(workflowStallGeneralMinutes, AgentWorkflowStallConfiguration.minimumSilenceMinutes),
+                AgentWorkflowStallConfiguration.maximumSilenceMinutes
+            )
+            if workflowStallGeneralMinutes != clamped {
+                workflowStallGeneralMinutes = clamped
+                return
+            }
+            preferences.setInt(workflowStallGeneralMinutes, Keys.workflowStallGeneralMinutes)
+        }
+    }
+
+    var workflowStallMaxCheckIns: Int = AgentWorkflowStallConfiguration.defaultMaxCheckIns {
+        didSet {
+            let clamped = min(max(workflowStallMaxCheckIns, 0), AgentWorkflowStallConfiguration.maximumCheckIns)
+            if workflowStallMaxCheckIns != clamped {
+                workflowStallMaxCheckIns = clamped
+                return
+            }
+            preferences.setInt(workflowStallMaxCheckIns, Keys.workflowStallMaxCheckIns)
+        }
+    }
+
+    var workflowStallConfiguration: AgentWorkflowStallConfiguration {
+        .init(
+            isEnabled: workflowStallCheckInEnabled,
+            backgroundSilenceSeconds: TimeInterval(workflowStallBackgroundMinutes * 60),
+            generalSilenceSeconds: TimeInterval(workflowStallGeneralMinutes * 60),
+            maxCheckIns: workflowStallMaxCheckIns
+        )
+    }
+
+    func restoreWorkflowStallDefaults() {
+        workflowStallCheckInEnabled = AgentWorkflowStallConfiguration.defaultEnabled
+        workflowStallBackgroundMinutes = AgentWorkflowStallConfiguration.defaultBackgroundSilenceMinutes
+        workflowStallGeneralMinutes = AgentWorkflowStallConfiguration.defaultGeneralSilenceMinutes
+        workflowStallMaxCheckIns = AgentWorkflowStallConfiguration.defaultMaxCheckIns
+    }
+
     /// Whether non-Agent local shell/script callers can run Tier 3A/3B operator CLI write commands.
     /// Read-only queries and Agent-self commands remain available when off.
     public var operatorCLIEnabled: Bool = Defaults.operatorCLIEnabled {
@@ -655,6 +716,32 @@ final public class AppSettings {
         if let data = preferences.data(Keys.workflowRetryRuleOverrides), let saved = try? JSONDecoder().decode([String: Bool].self, from: data) {
             self.workflowRetryRuleOverrides = saved
         }
+        self.workflowStallCheckInEnabled = preferences.optionalBool(Keys.workflowStallCheckInEnabled)
+            ?? AgentWorkflowStallConfiguration.defaultEnabled
+        self.workflowStallBackgroundMinutes = min(
+            max(
+                preferences.optionalInt(Keys.workflowStallBackgroundMinutes)
+                    ?? AgentWorkflowStallConfiguration.defaultBackgroundSilenceMinutes,
+                AgentWorkflowStallConfiguration.minimumSilenceMinutes
+            ),
+            AgentWorkflowStallConfiguration.maximumSilenceMinutes
+        )
+        self.workflowStallGeneralMinutes = min(
+            max(
+                preferences.optionalInt(Keys.workflowStallGeneralMinutes)
+                    ?? AgentWorkflowStallConfiguration.defaultGeneralSilenceMinutes,
+                AgentWorkflowStallConfiguration.minimumSilenceMinutes
+            ),
+            AgentWorkflowStallConfiguration.maximumSilenceMinutes
+        )
+        self.workflowStallMaxCheckIns = min(
+            max(
+                preferences.optionalInt(Keys.workflowStallMaxCheckIns)
+                    ?? AgentWorkflowStallConfiguration.defaultMaxCheckIns,
+                0
+            ),
+            AgentWorkflowStallConfiguration.maximumCheckIns
+        )
         self.orbieShortcutRaw = preferences.string(Keys.orbieShortcut)
         keyboardShortcuts.globalBinding = orbieShortcutRaw.flatMap(OrbieShortcut.init(rawValue:))?.keyBinding
         self.yoloModeDefaultPluginIDs = Set(Self.loadCodable(from: preferences, key: Keys.yoloModeDefaultPluginIDs))
@@ -795,6 +882,10 @@ final public class AppSettings {
         case workflowRetryAgentTypes
         case workflowRetryRuleOverrides
         case workflowRetryLimits
+        case workflowStallCheckInEnabled
+        case workflowStallBackgroundMinutes
+        case workflowStallGeneralMinutes
+        case workflowStallMaxCheckIns
         case yoloModeDefaultPluginIDs
         case orbieShortcut
         case debugModeEnabled

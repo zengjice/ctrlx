@@ -40,6 +40,8 @@ public enum AgentAttention: Equatable, Sendable {
             self = attention
         } else if pane.isAwaitingWorkflowStepReply {
             self = .question
+        } else if pane.isWorkflowStepStalled {
+            self = .other
         } else {
             return nil
         }

@@ -76,6 +76,20 @@ extension AppCoordinator {
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                     return try await inspectWorkflowInput(instance)
                 },
+                inspectForFollowUp: { [weak self] instance in
+                    guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                    let live = try await inspectWorkflowInstance(instance)
+                    return try await inspectWorkflowReadiness(live, chatFollowUp: true)
+                },
+                provider: { [weak self] pluginID in
+                    await self?.pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
+                },
+                agentActivityAt: { [weak self] instance in
+                    AgentWorkflowActivitySample.agentActivityAt(
+                        for: instance,
+                        paneState: self?.windowManager.paneStates[instance.paneID]
+                    )
+                },
                 checkInputOwner: { [weak self] id in try await self?.checkAgentMessageOccupancy(id) },
                 loadModels: { [weak self] instance in
                     guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -165,6 +179,17 @@ extension AppCoordinator {
                 try await synchronizeWorkflowEvents(id, allowingStoppedReplay: true)
             }, resumeStep: { invocation, instance in
                 try await delivery.resumeStep(invocation, instance: instance)
+            }, performCheckIn: { invocation, instance, request in
+                try await delivery.checkInStep(invocation, instance: instance, request: request)
+            }, sampleActivity: { [weak self] invocation, instance, fingerprint in
+                let pane = await MainActor.run { self?.windowManager.paneStates[instance.paneID] }
+                return AgentWorkflowActivitySample.capture(
+                    for: invocation,
+                    instance: instance,
+                    fingerprint: fingerprint,
+                    paneState: pane,
+                    inputGate: gate
+                )
             }, resumeMonitoring: { [weak self] run in
                 guard let self, let monitor = await self.agentWorkflowCompletion else {
                     throw AgentWorkflowError("Workflow monitoring is unavailable.")
@@ -190,6 +215,8 @@ extension AppCoordinator {
                 return try await validateWorkflowAutoCreateRoles(definition, instances: instances)
             }, automaticResume: automaticResume, retryConfiguration: { [settings = self.settings] in
                 await MainActor.run { settings.workflowRetryConfiguration }
+            }, stallConfiguration: { [settings = self.settings] in
+                await MainActor.run { settings.workflowStallConfiguration }
             }, skipRetryFeedback: { [weak self] instance, claim, authorize in
                 guard let self else { throw CancellationError() }
                 return try await skipWorkflowRetryFeedback(instance, gate: gate, claim: claim, authorize: authorize)

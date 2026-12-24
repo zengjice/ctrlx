@@ -500,6 +500,42 @@
             return VerifiedSubmission(turn: turn, submittedAt: selected.timestamp, nativeStart: selected, matchedInput: input, isRejection: scan.isRejection, revision: scan.revision)
         }
 
+        enum SubmissionOwnership: Sendable {
+            case current(VerifiedSubmission)
+            case superseded
+            case unstable
+        }
+
+        /// Verifies whether `turn` (and its saved `nativeStart`, when known)
+        /// is still the latest submission in a stable transcript snapshot.
+        func submissionOwnership(
+            of turn: PluginWorkflowTurn,
+            hookStartedAt: Date? = nil,
+            nativeStart: SubmissionBoundary? = nil
+        ) async throws -> SubmissionOwnership {
+            guard
+                let scan = try await scanSubmissions(from: turn, hookStartedAt: hookStartedAt, nativeStart: nativeStart),
+                pending.retained.isEmpty else {
+                return .unstable
+            }
+            if scan.foundTurn, scan.latestTurnID == turn.nativeTurnID {
+                if let expected = nativeStart {
+                    if let latest = scan.latestStart, expected.identifies(latest) {
+                        return .current(VerifiedSubmission(turn: turn, submittedAt: scan.submittedAt, nativeStart: latest, revision: scan.revision))
+                    }
+                    return .superseded
+                }
+                if let selected = scan.nativeStart, let latest = scan.latestStart, selected.identifies(latest) {
+                    return .current(VerifiedSubmission(turn: turn, submittedAt: scan.submittedAt, nativeStart: selected, revision: scan.revision))
+                }
+                return .superseded
+            }
+            if !scan.foundTurn, !scan.rejected, scan.latestTurnID == nil, nativeStart == nil {
+                return .unstable
+            }
+            return .superseded
+        }
+
         /// A changing transcript cannot establish submission order.
         func hasNewerSubmission(
             than turn: PluginWorkflowTurn, requiringReceipt: Bool = false,
@@ -708,7 +744,7 @@
                                     let record = try JSONSerialization.jsonObject(with: line) as? [String: Any]
                                     let timestamp = AgentTurnActivity.parseTimestamp((record?["timestamp"] ?? record?["created_at"]) as? String)
                                     let position = SubmissionBoundary(identity: revision.identity, offset: start, end: end, timestamp: timestamp)
-                                    if resumed != nil || !scan.foundTurn || (query.input != nil && scan.latestTurnID != submitted) {
+                                    if resumed != nil || !scan.foundTurn || scan.latestTurnID != submitted {
                                         if resumed != nil {
                                             if scan.actualCount == 0 {
                                                 scan.occurrences = 0
