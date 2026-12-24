@@ -11,6 +11,7 @@ enum CtrlxAppEntry {
         guard AppTemporaryDirectoryClient.prepareForLaunch() else { return }
         guard MacIdentityMigration.prepareForLaunch() else { return }
         AgentBrowserService.prepareApplication()
+        MenuKeyEquivalentGuard.install()
         TmuxPaneMirrorApp.main()
     }
 }
@@ -576,6 +577,8 @@ struct TmuxPaneMirrorApp: App {
         }
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .commandsRemoved()
 
         // CLI API Reference window
         Window("CLI API Reference", id: "api-reference") {
