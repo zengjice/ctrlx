@@ -141,7 +141,11 @@ extension AgentWorkflowDefinition {
                 moved.loop?.finalNodeID = id
             }
         }
-        try AgentWorkflowWire.validate(moved)
+        // Validate graph/loop/approval/wire invariants while allowing unnamed drafts to reorder before naming.
+        var candidate = moved
+        let trimmedName = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        candidate.name = trimmedName.isEmpty ? "_" : trimmedName
+        try AgentWorkflowWire.validate(candidate)
         self = moved
     }
 

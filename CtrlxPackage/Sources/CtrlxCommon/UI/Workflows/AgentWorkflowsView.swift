@@ -374,14 +374,14 @@ private struct AgentWorkflowHostView: View {
     }
 
     private var attentionRunCount: Int {
-        activeRuns.count { $0.pendingApprovalID != nil || $0.awaitingStepCompletion == true || $0.status == .paused }
+        activeRuns.count { $0.pendingApprovalID != nil || $0.awaitingStepCompletion == true || $0.stalledStep == true || $0.status == .paused }
     }
 
     private static func activePriorityRank(_ run: AgentWorkflowRunSummary) -> Int {
         if run.pendingApprovalID != nil {
             return 0
         }
-        if run.status == .running, run.awaitingStepCompletion == true {
+        if run.status == .running, run.awaitingStepCompletion == true || run.stalledStep == true {
             return 1
         }
         if run.status == .paused {
@@ -403,10 +403,13 @@ private struct AgentWorkflowHostView: View {
     private func runStatusLabel(_ run: AgentWorkflowRunSummary) -> some View {
         let needsApproval = run.pendingApprovalID != nil
         let awaitingReply = run.status == .running && run.awaitingStepCompletion == true
+        let stalled = run.status == .running && run.stalledStep == true
         let (symbol, color, title): (Symbols, Color, String) = if needsApproval {
             (.shield, .orange, "Needs approval")
         } else if awaitingReply {
             (.bubbleLeftAndExclamationmarkBubbleRight, .orange, "Waiting for reply")
+        } else if stalled {
+            (.exclamationmarkTriangle, .orange, "May be stuck")
         } else {
             switch run.status {
             case .running: (.playFill, .blue, run.status.title)
@@ -416,7 +419,7 @@ private struct AgentWorkflowHostView: View {
             case .ended: (.stopFill, .secondary, run.status.title)
             }
         }
-        let highlighted = needsApproval || awaitingReply || run.status == .paused
+        let highlighted = needsApproval || awaitingReply || stalled || run.status == .paused
         return HStack(spacing: 6) {
             symbol.image
                 .frame(minWidth: 12)
@@ -756,7 +759,8 @@ private struct AgentWorkflowHostView: View {
 
     private func openQuickTemplate(_ scenario: AgentWorkflowScenario, hostID: UUID) {
         do {
-            let definition = try scenario.definition(hostID: hostID)
+            var definition = try scenario.definition(hostID: hostID)
+            definition.name = ""
             editing = EditorDraft(definition: definition, scenario: scenario, isBlank: false, expandRoles: true)
             error = nil
         } catch {

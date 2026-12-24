@@ -119,6 +119,58 @@ struct AgentWorkflowNotificationCopyTests {
         #expect(normalStatus.title == "Running")
     }
 
+    @Test
+    func stalledStepNotificationAndPaneStatusSurfaceStalledState() throws {
+        var run = run(names: ["Developer"])
+        let node = AgentWorkflowNode(name: "Implement", agentInstanceID: run.instances[0].id, completion: .explicit)
+        run.definition.nodes = [node]
+        run.definition.entryNodeID = node.id
+        let callID = UUID()
+        var call = AgentWorkflowInvocation(id: callID, nodeID: node.id, round: 1, delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: run.instances[0].id, sources: [], input: .init()), createdAt: .now)
+        call.instance = run.instances[0]
+        call.status = .running
+        call.nativeTurnID = "t1"
+        call.stalledSince = Date().addingTimeInterval(-300)
+        call.stallReason = "No progress for 5m after 2 automatic progress check-ins."
+        run.invocations = [call]
+        #expect(run.hasStalledStep)
+
+        let event = AgentWorkflowNotification(
+            run: run,
+            hostID: run.definition.hostID,
+            kind: .attention,
+            hostName: "Office Mac",
+            invocationID: callID,
+            stalledStep: true,
+            detail: call.stallReason
+        )
+        #expect(event.title == "Step may be stuck · Bugfix")
+        #expect(event.subtitle == "Office Mac · Implement · Developer")
+        #expect(event.body == call.stallReason)
+        #expect(event.agentID == run.instances[0].agentID && event.paneID == run.instances[0].paneID)
+        #expect(event.eventType == "agent.question")
+        #expect(try JSONDecoder().decode(AgentWorkflowNotification.self, from: JSONEncoder().encode(event)) == event)
+
+        var legacyEvent = event
+        legacyEvent.agentID = nil
+        #expect(legacyEvent.eventType == NotificationDelivery.workflowAttentionEventType)
+
+        let peerDowngraded = NotificationContent(
+            title: event.title,
+            subtitle: event.subtitle,
+            body: event.body,
+            eventType: event.eventType,
+            pairId: "office",
+            paneId: event.paneID,
+            agentID: event.agentID,
+            workflow: event.target
+        ).forPeer(supportsStableAgentNotifications: false)
+        #expect(peerDowngraded.agentID == nil && peerDowngraded.eventType == NotificationDelivery.workflowAttentionEventType)
+
+        let status = AgentWorkflowPaneStatus(run: run, hostID: run.definition.hostID, paneID: run.instances[0].workspacePane.paneID)
+        #expect(status.stalled == true && status.needsAttention && status.title == "May be stuck")
+    }
+
     private func run(names: [String]) -> AgentWorkflowRun {
         let hostID = UUID()
         let node = AgentWorkflowNode(name: "Task", content: .init(text: "Done"))

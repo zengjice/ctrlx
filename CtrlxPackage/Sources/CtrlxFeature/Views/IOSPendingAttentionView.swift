@@ -48,6 +48,10 @@
                                     Symbols.questionmarkCircle.image
                                         .foregroundStyle(.orange)
                                         .accessibilityLabel("Questions")
+                                } else if item.status == .stalled {
+                                    Symbols.exclamationmarkTriangle.image
+                                        .foregroundStyle(.orange)
+                                        .accessibilityLabel("Step may be stuck")
                                 }
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(item.tabName)

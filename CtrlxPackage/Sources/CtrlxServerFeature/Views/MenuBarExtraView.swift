@@ -234,10 +234,11 @@ public struct MenuBarExtraView: View {
         let hasAgents = panes.contains { $0.agentSession != nil }
         let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
         let visible = eligible.filter { pane in
+            let workflowDirect = pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled
             if let agent = pane.agentSession {
-                return !waitingOnly || pane.isAwaitingWorkflowStepReply || localDisplayedState(for: agent) == .waiting
+                return !waitingOnly || workflowDirect || localDisplayedState(for: agent) == .waiting
             }
-            return pane.isAwaitingWorkflowStepReply
+            return workflowDirect
         }
         let visiblePaneIDs = Set(visible.map(\.paneId))
         ForEach(visible, id: \.paneId) { pane in
@@ -259,10 +260,11 @@ public struct MenuBarExtraView: View {
         let hasAgents = panes.contains { $0.agentSession != nil }
         let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
         let visible = eligible.filter { pane in
+            let workflowDirect = pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled
             if let agent = pane.agentSession {
-                return !waitingOnly || pane.isAwaitingWorkflowStepReply || remoteDisplayedState(for: agent, host: host) == .waiting
+                return !waitingOnly || workflowDirect || remoteDisplayedState(for: agent, host: host) == .waiting
             }
-            return pane.isAwaitingWorkflowStepReply
+            return workflowDirect
         }
         let visiblePaneIDs = Set(visible.map(\.paneId))
         ForEach(visible, id: \.paneId) { pane in
@@ -295,7 +297,7 @@ public struct MenuBarExtraView: View {
             // An agent row always owns an agent session, so displayedState is
             // non-nil; fall back to idle (moon) defensively rather than the
             // terminal glyph.
-            let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply {
+            let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled {
                 .waiting
             } else if let session = pane.agentSession {
                 localDisplayedState(for: session) ?? .idle
@@ -332,7 +334,7 @@ public struct MenuBarExtraView: View {
             openWindow(id: "panes")
             Self.bringAppToFront()
         } label: {
-            let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply {
+            let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled {
                 .waiting
             } else if let session = pane.agentSession {
                 remoteDisplayedState(for: session, host: host) ?? .idle

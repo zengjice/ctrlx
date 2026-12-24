@@ -4,6 +4,7 @@ public struct PendingAttentionItem: Identifiable {
     public enum Status: String {
         case reply = "Needs reply"
         case approval = "Needs approval"
+        case stalled = "Step may be stuck"
         case waiting = "Waiting"
         case completed = "Completed"
         case workflow = "Workflow needs attention"
@@ -74,6 +75,8 @@ public struct PendingAttentionItem: Identifiable {
                 Status(agentState)
             } else if pane.isAwaitingWorkflowStepReply {
                 .reply
+            } else if pane.isWorkflowStepStalled {
+                .stalled
             } else {
                 Status(pane.agentSession?.state)
             }

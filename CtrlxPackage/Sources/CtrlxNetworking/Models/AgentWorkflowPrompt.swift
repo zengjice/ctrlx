@@ -109,6 +109,42 @@ public enum AgentWorkflowPrompt {
         """
     }
 
+    public static func progressCheckIn(
+        definition: AgentWorkflowDefinition,
+        nodeID: UUID,
+        invocationID: UUID,
+        silenceMinutes: Int? = nil,
+        isBackgroundWait: Bool = false
+    ) -> String {
+        let invocation = invocationID.uuidString
+        let node = definition.nodes.first { $0.id == nodeID }
+        let waitSummary: String = if let silenceMinutes, silenceMinutes > 0 {
+            isBackgroundWait
+                ? "No progress has been observed for \(silenceMinutes)m while waiting on background work."
+                : "No progress has been observed for \(silenceMinutes)m."
+        } else {
+            "Checking on the current workflow step's progress."
+        }
+        let completion: String
+        if let exit = definition.loopExit, exit.source == nodeID {
+            let next = node?.completion == .explicit
+                ? "When the task is complete and the approval condition is not met, run ctrlx workflow complete-step --invocation \(invocation), then provide the final result."
+                : "Do not end your reply with a bare status update while work remains unfinished; resolve or recover any stuck task first, then provide the findings once the step is complete (or report the blocking error)."
+            completion = loopExitInstructions(definition: definition, exit: exit, invocation: invocation) + "\n" + next
+        } else if node?.completion == .explicit {
+            completion = "When the task is complete, do not repeat finished work: run ctrlx workflow complete-step --invocation \(invocation), then provide the final result. If blocked on user input, explain the blocker clearly and stop."
+        } else {
+            completion = "Do not end your reply with a bare 'still running' status if work remains unfinished; inspect and recover any stuck task first, then provide the final result once the step is complete (or report the blocking error)."
+        }
+        return """
+        [Workflow progress check-in] \(waitSummary)
+        Check any running background tasks, subagents, or blocked commands (inspect status/logs; cancel and retry or recover any hung task). Do not repeat already-completed work.
+        \(completion)
+
+        [CtrlX workflow invocation: \(invocation)]
+        """
+    }
+
     private static func loopExitInstructions(definition: AgentWorkflowDefinition, exit: AgentWorkflowEdge, invocation: String) -> String {
         let target = definition.nodes.first { $0.id == exit.target }?.name ?? "the after-loop step"
         return """

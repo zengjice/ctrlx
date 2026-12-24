@@ -132,6 +132,20 @@ public struct AgentWorkflowInvocation: Codable, Equatable, Identifiable, Sendabl
     public var continuationInstance: AgentWorkflowInstance?
     /// Persist before automatic Exit and Resume; an interrupted restart is not replayable.
     public var automaticResumeAttempted: Bool?
+    /// Total number of progress check-ins sent for this invocation (automatic + manual, persisted across restarts).
+    public var checkInCount: Int?
+    /// Number of automatic progress check-ins sent for this invocation (separate from manual check-ins).
+    public var automaticCheckInCount: Int?
+    /// Timestamp of the latest progress check-in written to this invocation's Agent.
+    public var lastCheckInAt: Date?
+    /// True while a written progress check-in is waiting for the Agent's follow-up turn.
+    public var checkInPending: Bool?
+    /// Exact Host-delivered progress check-in prompt awaiting one-shot acceptance on `replyEnded` steps.
+    public var pendingCheckInPrompt: String?
+    /// Set when a running invocation has been escalated as stalled (no progress past threshold/limit).
+    public var stalledSince: Date?
+    /// Human-readable reason explaining why this running invocation was flagged as stalled.
+    public var stallReason: String?
     public var approval: AgentWorkflowApproval?
 
     public var resultTurnID: String? {
@@ -274,6 +288,52 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
 
     public var hasAwaitingStepCompletion: Bool {
         !awaitingStepCompletionCalls.isEmpty
+    }
+
+    public var stalledCalls: [AgentWorkflowInvocation] {
+        guard status == .running else { return [] }
+        return invocations.filter {
+            $0.round == round && $0.status == .running && $0.stalledSince != nil
+                && $0.stepTurn?.stopped != true && $0.hasAskedQuestion != true
+        }
+    }
+
+    public var hasStalledStep: Bool {
+        !stalledCalls.isEmpty
+    }
+
+    /// Whether this invocation belongs to an explicit multi-turn step or an interrupted step
+    /// that accepts general human/agent follow-up turns in the same tab.
+    public func isMultiTurnStep(for invocation: AgentWorkflowInvocation) -> Bool {
+        definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
+            || invocation.interruptedTurnID != nil
+    }
+
+    /// Whether this invocation may retain a persisted `stepTurn` in the ledger.
+    public func allowsStepTurn(for invocation: AgentWorkflowInvocation) -> Bool {
+        isMultiTurnStep(for: invocation)
+            || invocation.checkInPending == true
+            || (invocation.checkInCount ?? 0) > 0
+    }
+
+    /// Whether this invocation may currently accept a follow-up submission in its tab.
+    public func allowsStepContinuation(for invocation: AgentWorkflowInvocation) -> Bool {
+        isMultiTurnStep(for: invocation)
+            || (invocation.checkInPending == true && invocation.pendingCheckInPrompt?.isEmpty == false)
+    }
+
+    /// Whether a specific native submission text is authorized to take over this invocation's turn.
+    /// `replyEnded` steps accept only an unconsumed, exact Host-delivered progress check-in once.
+    public func acceptsStepContinuation(for invocation: AgentWorkflowInvocation, submittedText: String) -> Bool {
+        if isMultiTurnStep(for: invocation) {
+            return true
+        }
+        guard
+            invocation.checkInPending == true,
+            let expected = invocation.pendingCheckInPrompt, !expected.isEmpty else {
+            return false
+        }
+        return submittedText == expected
     }
 
     public func instance(for invocation: AgentWorkflowInvocation) -> AgentWorkflowInstance? {

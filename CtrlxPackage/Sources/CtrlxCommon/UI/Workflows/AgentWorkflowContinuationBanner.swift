@@ -25,7 +25,7 @@ public struct AgentWorkflowContinuationBanner: View {
 
     public static func shouldDisplay(for status: AgentWorkflowPaneStatus) -> Bool {
         status.canContinueInterruptedStep == true
-            || (status.status == .running && status.awaitingStepCompletion == true)
+            || (status.status == .running && (status.awaitingStepCompletion == true || status.stalled == true))
             || (status.status == .paused && status.needsAttention)
     }
 
@@ -72,6 +72,26 @@ public struct AgentWorkflowContinuationBanner: View {
                     Button("Remind") { remind() }
                         .disabled(changing || !endpoint.isConnected)
                         .accessibilityIdentifier("workflow-banner-remind")
+                }
+                if canOpenRun {
+                    Button("View") { openWorkflowRun() }
+                        .accessibilityIdentifier("workflow-banner-open-run")
+                }
+            }
+        } else if status.status == .running, status.stalled == true {
+            bannerContainer(identifier: "workflow-stalled-banner", alertTitle: "Could not check step progress") {
+                Label("\(status.name) · Step may be stuck", symbol: .exclamationmarkTriangle)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if changing {
+                    ProgressView().controlSize(.small)
+                }
+                if paneID != nil, status.requiresApproval != true {
+                    Button("Check progress") { checkIn() }
+                        .disabled(changing || !endpoint.isConnected)
+                        .accessibilityIdentifier("workflow-banner-check-in")
                 }
                 if canOpenRun {
                     Button("View") { openWorkflowRun() }
@@ -149,6 +169,29 @@ public struct AgentWorkflowContinuationBanner: View {
                             && node.instance?.workspacePane.paneID == paneID
                     })?.invocation else { return }
                 _ = try await endpoint.request(.remindStep(runID: status.runID, invocationID: invocation.id, expectedRevision: run.summary.revision), hostID: status.hostID)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func checkIn() {
+        guard !changing, let paneID else { return }
+        changing = true
+        Task {
+            defer { changing = false }
+            do {
+                guard let run = try await endpoint.request(.run(status.runID), hostID: status.hostID).run else {
+                    throw AgentWorkflowError("The workflow run is no longer available.")
+                }
+                guard run.summary.status == .running else { return }
+                guard
+                    let invocation = run.nodes.first(where: { node in
+                        node.requiresApproval != true
+                            && node.invocation?.status == .running
+                            && node.invocation?.stalledSince != nil
+                            && node.invocation?.awaitingStepCompletion == false
+                            && node.instance?.workspacePane.paneID == paneID
+                    })?.invocation else { return }
+                _ = try await endpoint.request(.checkInStep(runID: status.runID, invocationID: invocation.id, expectedRevision: run.summary.revision), hostID: status.hostID)
             } catch { self.error = error.localizedDescription }
         }
     }

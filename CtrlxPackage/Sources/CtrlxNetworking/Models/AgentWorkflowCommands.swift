@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AgentWorkflowWire {
-    public static let version = 14
+    public static let version = 15
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -70,6 +70,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool)
         case pause(UUID, expectedRevision: Int)
         case remindStep(runID: UUID, invocationID: UUID, expectedRevision: Int)
+        case checkInStep(runID: UUID, invocationID: UUID, expectedRevision: Int)
         case resume(UUID, expectedRevision: Int, roundLimit: Int?)
         case renewAndResume(UUID, expectedRevision: Int, roundLimit: Int?, authorizationExpiresAt: Date)
         case end(UUID, expectedRevision: Int)
@@ -87,6 +88,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .start,
                  .pause,
                  .remindStep,
+                 .checkInStep,
                  .resume,
                  .acceptBackgroundResult,
                  .decideApproval,
@@ -184,6 +186,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let pendingApprovalID: UUID?
     public let blockedApprovedAction: Bool?
     public let awaitingStepCompletion: Bool?
+    public let stalledStep: Bool?
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
     public let agentIDs: [AgentID]?
@@ -210,6 +213,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.pendingApprovalID = run.pendingApproval?.id
         self.blockedApprovedAction = run.hasBlockedApprovedAction ? true : nil
         self.awaitingStepCompletion = run.hasAwaitingStepCompletion ? true : nil
+        self.stalledStep = run.hasStalledStep ? true : nil
         let pendingAutoCreateNames = run.definition.agents.compactMap { role -> String? in
             guard
                 run.definition.agentInstanceIDs.contains(role.id),
@@ -231,6 +235,11 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
     public let round: Int
     public let status: AgentWorkflowInvocationStatus
     public let awaitingStepCompletion: Bool
+    public let checkInCount: Int?
+    public let lastCheckInAt: Date?
+    public let checkInPending: Bool?
+    public let stalledSince: Date?
+    public let stallReason: String?
     public let createdAt: Date
     public let completedAt: Date?
     public let operatorConfirmedAt: Date?
@@ -244,6 +253,11 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
         self.round = invocation.round
         self.status = invocation.status
         self.awaitingStepCompletion = invocation.status == .running && invocation.stepTurn?.stopped == true && invocation.stepTurn?.completionRequested == false
+        self.checkInCount = invocation.checkInCount
+        self.lastCheckInAt = invocation.lastCheckInAt
+        self.checkInPending = invocation.checkInPending
+        self.stalledSince = invocation.stalledSince
+        self.stallReason = invocation.stallReason
         self.createdAt = invocation.createdAt
         self.completedAt = invocation.result?.completedAt
         self.operatorConfirmedAt = invocation.result?.operatorConfirmedAt
@@ -266,6 +280,7 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
         public let participantName: String?
         public let modelSelection: AgentModelSelection?
         public let autoCreateSummary: String?
+        public let requiresApproval: Bool?
     }
 
     public let summary: AgentWorkflowRunSummary
@@ -307,7 +322,8 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
                 waitsForLoopExit: waitsForExit ? true : nil,
                 participantName: (current ?? bound)?.displayName ?? node.agentInstanceID.flatMap { id in run.definition.agents.first { $0.id == id }?.name },
                 modelSelection: node.modelSelection,
-                autoCreateSummary: autoCreateSummary
+                autoCreateSummary: autoCreateSummary,
+                requiresApproval: run.definition.requiresApproval(node.id) ? true : nil
             )
         }
     }

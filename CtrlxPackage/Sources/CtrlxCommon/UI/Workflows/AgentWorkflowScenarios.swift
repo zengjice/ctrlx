@@ -325,7 +325,8 @@ struct AgentWorkflowCreationSheet: View {
                 },
                 dismissesOnSelection: false
             ) { definition, scenario in
-                let prepared = preboundAgent.map { definition.prebindingFirstRole(to: $0) } ?? definition
+                var prepared = preboundAgent.map { definition.prebindingFirstRole(to: $0) } ?? definition
+                prepared.name = ""
                 stage = .editor(definition: prepared, scenario: scenario, isBlank: false, expandRoles: true)
             }
         case let .editor(definition, scenario, isBlank, expandRoles):

@@ -350,6 +350,33 @@ struct AgentWorkflowRunView: View {
                         }
                     }
                 }
+                if state.summary.status == .running, state.summary.stalledStep == true {
+                    let stalled = state.nodes.filter {
+                        $0.invocation?.status == .running && $0.invocation?.stalledSince != nil && $0.invocation?.awaitingStepCompletion == false
+                    }
+                    ForEach(stalled) { node in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(node.invocation?.stallReason ?? "\(node.name) has shown no recent progress. Check its Agent tab or send a progress check-in.")
+                                .font(.callout).foregroundStyle(.orange)
+                            HStack(spacing: 12) {
+                                if let instance = node.instance {
+                                    Button("Open Agent tab") { openAgent(instance) }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
+                                        .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
+                                }
+                                if let invocation = node.invocation, node.requiresApproval != true {
+                                    Button("Check progress") {
+                                        change(.checkInStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(changing || !endpoint.isReady)
+                                    .accessibilityIdentifier("workflow-check-in-step-\(invocation.id)")
+                                }
+                            }
+                        }
+                    }
+                }
                 if !state.summary.status.isTerminal {
                     if state.summary.status == .paused, !state.summary.requiresActionReview, state.summary.isLooping {
                         HStack {
@@ -415,6 +442,9 @@ struct AgentWorkflowRunView: View {
         if state.summary.status == .running, state.summary.awaitingStepCompletion == true {
             return (.bubbleLeftAndExclamationmarkBubbleRight, .orange)
         }
+        if state.summary.status == .running, state.summary.stalledStep == true {
+            return (.exclamationmarkTriangle, .orange)
+        }
         switch state.summary.status {
         case .running: return (.playFill, .blue)
         case .paused: return (.pauseCircleFill, .orange)
@@ -452,6 +482,22 @@ struct AgentWorkflowRunView: View {
                     .buttonStyle(.plain)
                     .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                     .accessibilityIdentifier("workflow-open-agent-\(node.id)")
+                if
+                    let invocation, state.summary.status == .running, invocation.status == .running,
+                    !invocation.awaitingStepCompletion, invocation.stalledSince == nil,
+                    node.requiresApproval != true,
+                    instance.readiness != .unavailable {
+                    Button {
+                        change(.checkInStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
+                    } label: {
+                        Label("Check progress", symbol: .clockCircle)
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(changing || !endpoint.isReady)
+                    .help("Send a progress check-in to this Agent")
+                    .accessibilityIdentifier("workflow-row-check-in-\(invocation.id)")
+                }
                 if let invocation {
                     Button {
                         inspectedInvocation = InspectedInvocation(
@@ -506,6 +552,10 @@ struct AgentWorkflowRunView: View {
             if !node.isSkipped, node.invocation == nil, !state.summary.status.isTerminal, !node.upstreamIDs.isEmpty {
                 let names = state.nodes.filter { node.upstreamIDs.contains($0.id) }.map(\.name)
                 Text("Waiting for: \(names.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary)
+            }
+            if let invocation = node.invocation, state.summary.status == .running, invocation.status == .running, !invocation.awaitingStepCompletion, let count = invocation.checkInCount, count > 0 {
+                Text(invocation.checkInPending == true ? "Checking progress (\(count))…" : "Progress check-ins: \(count)")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if let issue = node.invocation?.issue {
                 Text(issue).foregroundStyle(.orange)

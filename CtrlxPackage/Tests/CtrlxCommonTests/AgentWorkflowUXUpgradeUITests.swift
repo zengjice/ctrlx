@@ -63,6 +63,18 @@
             return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(node, selector)
         }
 
+        private func textField(_ id: String, in root: Any) -> NSTextField? {
+            AgentWorkflowUITestHelpers.textField(id, in: root)
+        }
+
+        private func setTextField(_ id: String, to value: String, in window: NSWindow) async throws {
+            try await waitUntil("Text field \(id) visible") { textField(id, in: window) != nil }
+            let field = try #require(textField(id, in: window))
+            field.stringValue = value
+            field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
         private func containsText(_ text: String, in root: Any) -> Bool {
             var visited = Set<ObjectIdentifier>()
             return findText(text, in: root, visited: &visited)
@@ -1042,7 +1054,10 @@
             _ = press(templateRow)
             let applyButton = try await waitForElement("workflow-apply-scenario", in: window)
             _ = press(applyButton)
-            _ = try await waitForElement("workflow-save-and-run", in: window)
+            let initialSaveAndRun = try await waitForElement("workflow-save-and-run", in: window)
+            #expect(!isEnabled(initialSaveAndRun), "New template workflow must require a name before saving")
+            try await setTextField("workflow-name-field", to: "Code review wait", in: window)
+            try await waitUntil("Save and run unlocks once workflow name is filled") { isEnabled(initialSaveAndRun) }
 
             // Find the single prebound role's "New Agent…" button inside the editor sheet.
             let newAgentButton = try await waitUntilElementWithPrefix("workflow-role-new-agent-", in: window)
@@ -1220,6 +1235,8 @@
             _ = try press(await waitForElement("workflow-scenario-code-review", in: window))
             _ = try press(await waitForElement("workflow-apply-scenario", in: window))
             let saveAndRun = try await waitForElement("workflow-save-and-run", in: window)
+            #expect(!isEnabled(saveAndRun), "New template workflow must require a name before saving")
+            try await setTextField("workflow-name-field", to: "Code review check", in: window)
             try await waitUntil("Save and run enabled") { isEnabled(saveAndRun) }
             _ = press(saveAndRun)
 
@@ -1393,6 +1410,56 @@
 
             _ = try press(#require(element("Back", in: window, attributeName: "accessibilityLabel")))
             try await waitUntil("Original Start draft preserved on return") { textView(in: hosting)?.string == "Keep my draft" }
+        }
+
+        @Test
+        func emptyStateQuickTemplateOpensWithEmptyRequiredName() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            var saved: AgentWorkflowDefinition?
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .definitions: response.definitions = .init(items: [], nextOffset: nil)
+                case .runs: response.runs = .init(items: [], nextOffset: nil)
+                case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .attachments: response.attachments = []
+                case let .save(definition, _):
+                    try AgentWorkflowWire.validate(definition)
+                    saved = definition
+                    response.definition = definition
+                default: break
+                }
+                return response
+            }
+            let navigation = AgentWorkflowNavigation()
+            navigation.path = [.host("local")]
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 880, height: 820), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: AgentWorkflowsView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                navigation: navigation,
+                usesSplitView: true
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            window.orderBack(nil)
+            defer { window.close() }
+
+            let quickTemplate = try await waitForElement("workflow-quick-template-feature", in: window)
+            _ = press(quickTemplate)
+
+            _ = try await waitForElement("workflow-name-required-hint", in: window)
+            let nameField = try #require(textField("workflow-name-field", in: window))
+            #expect(nameField.stringValue.isEmpty)
+            let saveButton = try await waitForElement("workflow-editor-save", in: window)
+            #expect(!isEnabled(saveButton))
+
+            try await setTextField("workflow-name-field", to: "Feature delivery", in: window)
+            try await waitUntil("Save enabled after entering workflow name") { isEnabled(saveButton) }
+            _ = press(saveButton)
+            try await waitUntil("Workflow saved") { saved != nil }
+            #expect(saved?.name == "Feature delivery")
         }
     }
 #endif

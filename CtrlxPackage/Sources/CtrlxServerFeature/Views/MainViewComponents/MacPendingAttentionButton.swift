@@ -69,6 +69,8 @@ struct MacPendingAttentionButton: View {
                         HStack {
                             if item.status == .reply {
                                 Symbols.questionmarkCircle.image.foregroundStyle(.orange)
+                            } else if item.status == .stalled {
+                                Symbols.exclamationmarkTriangle.image.foregroundStyle(.orange)
                             }
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.tabName).font(.headline).lineLimit(2)

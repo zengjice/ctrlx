@@ -49,6 +49,111 @@ struct WorkflowSettingsView: View {
                 Text("Applies to workflows run on this Mac. Each rule has a retry limit (default 3) or unlimited retries. Delays repeat 10, 30, 60 seconds. Limits apply per step and round. Manual pauses, pending replies, unconfirmed submissions and expired authorization stop automatic retries. Authentication, permission and quota failures remain excluded. Unsupported location is disabled by default.")
             }
             .settingsAnchor(.workflowRetry)
+
+            Section {
+                Toggle(isOn: Binding(
+                    get: { settings.workflowStallCheckInEnabled },
+                    set: { settings.workflowStallCheckInEnabled = $0 }
+                )) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Detect stalled workflow steps")
+                        Text("Monitor running steps for prolonged silence and send structured progress check-ins when the Agent prompt is open.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("workflow-stall-enabled")
+
+                HStack {
+                    Text("Background-task silence (minutes)")
+                    Spacer()
+                    TextField(
+                        "Background-task silence",
+                        value: Binding(
+                            get: { settings.workflowStallBackgroundMinutes },
+                            set: { settings.workflowStallBackgroundMinutes = $0 }
+                        ),
+                        format: .number.grouping(.never)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .labelsHidden()
+                    .frame(width: 72)
+                    .accessibilityIdentifier("workflow-stall-background-minutes")
+                    Stepper(
+                        "Background-task silence",
+                        value: Binding(
+                            get: { settings.workflowStallBackgroundMinutes },
+                            set: { settings.workflowStallBackgroundMinutes = $0 }
+                        ),
+                        in: AgentWorkflowStallConfiguration.minimumSilenceMinutes...AgentWorkflowStallConfiguration.maximumSilenceMinutes
+                    )
+                    .labelsHidden()
+                }
+                .disabled(!settings.workflowStallCheckInEnabled)
+
+                HStack {
+                    Text("General silence (minutes)")
+                    Spacer()
+                    TextField(
+                        "General silence",
+                        value: Binding(
+                            get: { settings.workflowStallGeneralMinutes },
+                            set: { settings.workflowStallGeneralMinutes = $0 }
+                        ),
+                        format: .number.grouping(.never)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .labelsHidden()
+                    .frame(width: 72)
+                    .accessibilityIdentifier("workflow-stall-general-minutes")
+                    Stepper(
+                        "General silence",
+                        value: Binding(
+                            get: { settings.workflowStallGeneralMinutes },
+                            set: { settings.workflowStallGeneralMinutes = $0 }
+                        ),
+                        in: AgentWorkflowStallConfiguration.minimumSilenceMinutes...AgentWorkflowStallConfiguration.maximumSilenceMinutes
+                    )
+                    .labelsHidden()
+                }
+                .disabled(!settings.workflowStallCheckInEnabled)
+
+                HStack {
+                    Text("Max automatic check-ins per step")
+                    Spacer()
+                    TextField(
+                        "Max automatic check-ins",
+                        value: Binding(
+                            get: { settings.workflowStallMaxCheckIns },
+                            set: { settings.workflowStallMaxCheckIns = $0 }
+                        ),
+                        format: .number.grouping(.never)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .labelsHidden()
+                    .frame(width: 72)
+                    .accessibilityIdentifier("workflow-stall-max-checkins")
+                    Stepper(
+                        "Max automatic check-ins",
+                        value: Binding(
+                            get: { settings.workflowStallMaxCheckIns },
+                            set: { settings.workflowStallMaxCheckIns = $0 }
+                        ),
+                        in: 0...AgentWorkflowStallConfiguration.maximumCheckIns
+                    )
+                    .labelsHidden()
+                }
+                .disabled(!settings.workflowStallCheckInEnabled)
+
+                Button("Restore Defaults") {
+                    settings.restoreWorkflowStallDefaults()
+                }
+                .accessibilityIdentifier("workflow-stall-restore-defaults")
+            } header: {
+                Text("Stall Detection & Progress Check-In")
+            } footer: {
+                Text("Resets automatically on hook events, transcript updates, or user activity. Set max check-ins to 0 to alert without sending automatic messages. After the limit or if the Agent prompt is locked, CtrlX keeps the workflow running and alerts you to open the Agent tab.")
+            }
         }
         .formStyle(.grouped)
     }

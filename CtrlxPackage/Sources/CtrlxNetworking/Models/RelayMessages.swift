@@ -702,12 +702,18 @@ public struct PaneState: Codable, Sendable, Identifiable {
         workflow?.status == .running && workflow?.awaitingStepCompletion == true
     }
 
+    /// Whether this pane's running workflow step was escalated as stalled (no progress).
+    public var isWorkflowStepStalled: Bool {
+        workflow?.status == .running && workflow?.stalled == true
+    }
+
     /// Whether this pane itself needs direct human action in its Agent tab
-    /// (open question/approval form, async question, or an awaiting workflow step reply),
+    /// (open question/approval form, async question, awaiting workflow step reply, or stalled step),
     /// rather than workflow-level run detail.
     public var needsDirectAgentAttention: Bool {
         (displayedState == .waiting && agentSession?.needsHumanResponse == true)
             || isAwaitingWorkflowStepReply
+            || isWorkflowStepStalled
     }
 
     /// A real question/approval or awaiting workflow step reply opens the Agent tab directly;

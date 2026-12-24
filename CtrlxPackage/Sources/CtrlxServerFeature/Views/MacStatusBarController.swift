@@ -478,14 +478,15 @@
             let hasAgents = panes.contains { $0.agentSession != nil }
             let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
             let visible = eligible.filter { pane in
+                let workflowDirect = pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled
                 if let agent = pane.agentSession {
-                    return !waitingOnly || pane.isAwaitingWorkflowStepReply || localDisplayedState(for: agent) == .waiting
+                    return !waitingOnly || workflowDirect || localDisplayedState(for: agent) == .waiting
                 }
-                return pane.isAwaitingWorkflowStepReply
+                return workflowDirect
             }
             let visiblePaneIDs = Set(visible.map(\.paneId))
             for pane in visible {
-                let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply {
+                let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled {
                     .waiting
                 } else if let agent = pane.agentSession {
                     localDisplayedState(for: agent) ?? .idle
@@ -524,15 +525,16 @@
             let hasAgents = panes.contains { $0.agentSession != nil }
             let eligible = waitingOnly ? panes.filter { !$0.showsWorkflowAttention } : panes
             let visible = eligible.filter { pane in
+                let workflowDirect = pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled
                 if let agent = pane.agentSession {
-                    return !waitingOnly || pane.isAwaitingWorkflowStepReply || remoteDisplayedState(for: agent, host: host) == .waiting
+                    return !waitingOnly || workflowDirect || remoteDisplayedState(for: agent, host: host) == .waiting
                 }
-                return pane.isAwaitingWorkflowStepReply
+                return workflowDirect
             }
             let visiblePaneIDs = Set(visible.map(\.paneId))
             let hostSuffix = host.displayName(showUsername: coordinator.settings.hasDuplicateHostName(for: host))
             for pane in visible {
-                let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply {
+                let displayedState: CLIRoomState = if pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled {
                     .waiting
                 } else if let agent = pane.agentSession {
                     remoteDisplayedState(for: agent, host: host) ?? .idle

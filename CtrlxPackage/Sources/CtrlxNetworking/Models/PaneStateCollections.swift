@@ -135,7 +135,7 @@ public extension Collection where Element == PaneState {
             if pane.showsWorkflowAttention {
                 return false
             }
-            if pane.isAwaitingWorkflowStepReply {
+            if pane.isAwaitingWorkflowStepReply || pane.isWorkflowStepStalled {
                 return true
             }
             if pane.agentSession != nil {

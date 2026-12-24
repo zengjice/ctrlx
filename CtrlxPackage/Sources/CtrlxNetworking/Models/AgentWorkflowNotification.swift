@@ -67,6 +67,7 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
     public var action: NotificationActionContext?
     public var approvalRequestID: String?
     public var awaitingStepReply: Bool?
+    public var stalledStep: Bool?
     public var deliveries: [Delivery]?
     public var id: UUID {
         target.eventID
@@ -83,6 +84,9 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
         if awaitingStepReply == true {
             return "Waiting for reply · \(name)"
         }
+        if stalledStep == true {
+            return "Step may be stuck · \(name)"
+        }
         return kind == .completed ? "Workflow completed · \(name)" : "Workflow paused · \(name)"
     }
 
@@ -90,7 +94,7 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
         if approvalRequestID != nil {
             return "agent.approval"
         }
-        if awaitingStepReply == true, agentID != nil {
+        if awaitingStepReply == true || stalledStep == true, agentID != nil {
             return "agent.question"
         }
         return kind == .completed ? NotificationDelivery.workflowCompletionEventType : NotificationDelivery.workflowAttentionEventType
@@ -108,7 +112,17 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
         return NotificationCopy.preview(detail)
     }
 
-    public init(run: AgentWorkflowRun, hostID: UUID, kind: Kind, hostName: String? = nil, invocationID: UUID? = nil, createdAt: Date = Date(), awaitingStepReply: Bool = false, detail: String? = nil) {
+    public init(
+        run: AgentWorkflowRun,
+        hostID: UUID,
+        kind: Kind,
+        hostName: String? = nil,
+        invocationID: UUID? = nil,
+        createdAt: Date = Date(),
+        awaitingStepReply: Bool = false,
+        stalledStep: Bool = false,
+        detail: String? = nil
+    ) {
         self.target = .init(hostID: hostID, runID: run.id, eventID: UUID())
         self.kind = kind
         self.name = run.definition.name
@@ -116,20 +130,28 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
         self.issue = kind == .attention ? run.issue : nil
         self.createdAt = createdAt
         self.awaitingStepReply = awaitingStepReply ? true : nil
+        self.stalledStep = (!awaitingStepReply && stalledStep) ? true : nil
         let calls = run.invocations.filter { $0.round == run.round }
-        let call = calls.first { $0.id == invocationID } ?? (awaitingStepReply ? run.awaitingStepCompletionCalls.last : nil) ?? calls.last { $0.status == .failed } ?? calls.last { $0.status == .uncertain } ?? calls.last { $0.status == .running || $0.status == .awaitingAcceptance || $0.status == .writing }
+        let call = calls.first { $0.id == invocationID }
+            ?? (awaitingStepReply ? run.awaitingStepCompletionCalls.last : nil)
+            ?? (stalledStep ? run.stalledCalls.last : nil)
+            ?? calls.last { $0.status == .failed }
+            ?? calls.last { $0.status == .uncertain }
+            ?? calls.last { $0.status == .running || $0.status == .awaitingAcceptance || $0.status == .writing }
         self.invocationID = call?.id
-        self.stepTurnID = awaitingStepReply ? call?.stepTurn?.id : nil
-        if awaitingStepReply, let instance = call.flatMap({ run.instance(for: $0) }) {
+        self.stepTurnID = awaitingStepReply ? call?.stepTurn?.id : (stalledStep ? call?.resultTurnID : nil)
+        if awaitingStepReply || stalledStep, let instance = call.flatMap({ run.instance(for: $0) }) {
             self.agentID = instance.agentID
             self.paneID = instance.paneID
         }
         self.nodeName = call.flatMap { call in run.definition.nodes.first { $0.id == call.nodeID }?.name }
-        self.subtitle = Self.subtitle(run: run, kind: kind, hostName: hostName, call: call, awaitingStepReply: awaitingStepReply)
+        self.subtitle = Self.subtitle(run: run, kind: kind, hostName: hostName, call: call, awaitingStepReply: awaitingStepReply, stalledStep: stalledStep)
         if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             self.attentionDetail = NotificationCopy.preview(detail)
         } else if awaitingStepReply {
             self.attentionDetail = "Waiting for your reply or step completion."
+        } else if stalledStep {
+            self.attentionDetail = "No progress detected. Check the Agent tab or background tasks."
         }
         let task = NotificationCopy.preview(run.definition.initialInput.text, maximumUTF8Bytes: 240)
         let attachmentCount = run.definition.initialInput.attachmentIDs.count
@@ -147,14 +169,22 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
         kind: Kind,
         hostName: String?,
         call: AgentWorkflowInvocation?,
-        awaitingStepReply: Bool
+        awaitingStepReply: Bool,
+        stalledStep: Bool = false
     ) -> String? {
         if kind == .completed {
             return NotificationCopy.context([hostName, "\(run.round) \(run.round == 1 ? "round" : "rounds")"])
         }
         let nodeName = call.flatMap { current in run.definition.nodes.first { $0.id == current.nodeID }?.name }
         let extraWaiting = awaitingStepReply ? max(0, run.awaitingStepCompletionCalls.count - 1) : 0
-        let waitingContext = extraWaiting > 0 ? "+\(extraWaiting) other waiting" : nil
+        let extraStalled = (!awaitingStepReply && stalledStep) ? max(0, run.stalledCalls.count - 1) : 0
+        let waitingContext: String? = if extraWaiting > 0 {
+            "+\(extraWaiting) other waiting"
+        } else if extraStalled > 0 {
+            "+\(extraStalled) other stuck"
+        } else {
+            nil
+        }
         return NotificationCopy.context([hostName, nodeName, call.flatMap { run.instance(for: $0)?.displayName }, waitingContext])
     }
 }

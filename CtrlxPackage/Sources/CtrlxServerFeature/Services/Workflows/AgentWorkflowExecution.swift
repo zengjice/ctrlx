@@ -107,7 +107,7 @@ struct AgentWorkflowExecution: Sendable {
             slots["\(invocation.round):\(invocation.nodeID)"] = invocation.status
             if let turn = invocation.stepTurn {
                 guard
-                    node.completion == .explicit || invocation.interruptedTurnID != nil, invocation.nativeTurnID != nil,
+                    run.allowsStepTurn(for: invocation), invocation.nativeTurnID != nil,
                     !turn.id.isEmpty, !turn.transcriptPath.isEmpty,
                     invocation.result == nil || node.completion != .explicit || turn.completionRequested else {
                     throw AgentWorkflowError("The saved step completion has no matching native turn.")
@@ -167,7 +167,9 @@ struct AgentWorkflowExecution: Sendable {
         if !run.status.isTerminal {
             for index in self.run.invocations.indices {
                 let invocation = self.run.invocations[index]
-                if invocation.status == .running, let turn = invocation.stepTurn, !turn.completionRequested {
+                let isMultiTurnStep = self.run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
+                    || invocation.interruptedTurnID != nil
+                if isMultiTurnStep, invocation.status == .running, let turn = invocation.stepTurn, !turn.completionRequested {
                     continue // Accepted multi-reply work is waiting, not an uncertain delivery.
                 }
                 switch self.run.invocations[index].status {
@@ -554,6 +556,10 @@ struct AgentWorkflowExecution: Sendable {
         run.invocations[index].status = .succeeded
         run.invocations[index].result = result
         run.invocations[index].issue = nil
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
         settle(now: now)
         changed()
         return true
@@ -573,6 +579,10 @@ struct AgentWorkflowExecution: Sendable {
         }
         run.invocations[index].status = .failed
         run.invocations[index].issue = reason
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
         if !run.status.isTerminal {
             run.status = .paused
             run.issue = reason
@@ -608,6 +618,10 @@ struct AgentWorkflowExecution: Sendable {
         run.invocations[index].interruptionContinued = nil
         run.invocations[index].continuationTurnID = nil
         run.invocations[index].continuationInstance = nil
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
         run.invocations[index].issue = reason
         if run.finishRequest?.invocationID == invocationID {
             run.finishRequest = nil
@@ -632,7 +646,7 @@ struct AgentWorkflowExecution: Sendable {
             let bound = run.instance(for: invocation), bound.agentID == instance.agentID,
             bound.pluginID == instance.pluginID, bound.workspacePane.isSamePane(as: instance.workspacePane),
             invocation.nativeTurnID != nil, [.running, .uncertain].contains(invocation.status),
-            run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit || invocation.interruptedTurnID != nil else {
+            run.acceptsStepContinuation(for: invocation, submittedText: turn.prompt) else {
             throw AgentWorkflowError("The failed continuation does not belong to this workflow task.")
         }
         var failedTurn = turn
@@ -655,12 +669,13 @@ struct AgentWorkflowExecution: Sendable {
         let invocation = run.invocations[index]
         guard
             let bound = run.instance(for: invocation),
-            bound.matchesProcess(instance) || (bound.agentID == instance.agentID && bound.pluginID == instance.pluginID) else {
+            bound.matchesProcess(instance) || (run.isMultiTurnStep(for: invocation) && bound.agentID == instance.agentID && bound.pluginID == instance.pluginID) else {
             throw AgentWorkflowError("The Agent tab changed.")
         }
         guard
             !run.status.isTerminal || allowingTerminal, [.running, .uncertain].contains(invocation.status),
-            run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit || invocation.interruptedTurnID != nil,
+            run.acceptsStepContinuation(for: invocation, submittedText: turn.prompt),
+            run.isMultiTurnStep(for: invocation) || bound.matchesBinding(instance),
             invocation.nativeTurnID != nil, invocation.stepTurn?.completionRequested != true else { return }
         if invocation.stepTurn?.id == turn.id {
             guard invocation.stepTurn?.transcriptPath == turn.transcriptPath else {
@@ -690,6 +705,10 @@ struct AgentWorkflowExecution: Sendable {
         run.invocations[index].delivery.toAgentID = instance.id
         run.invocations[index].status = .running
         run.invocations[index].issue = nil
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
         if invocation.interruptedTurnID != nil {
             run.invocations[index].interruptionContinued = true
         }
@@ -734,7 +753,166 @@ struct AgentWorkflowExecution: Sendable {
         let index = try index(of: invocationID)
         guard run.invocations[index].stepTurn?.id == turnID else { return }
         run.invocations[index].stepTurn?.stopped = true
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
         changed()
+    }
+
+    struct CheckInRollback: Sendable {
+        let wasAutomatic: Bool
+        let previousCount: Int?
+        let previousAutomaticCount: Int?
+        let previousLastCheckInAt: Date?
+        let previousCheckInPending: Bool?
+        let previousPendingCheckInPrompt: String?
+        let previousStalledSince: Date?
+        let previousStallReason: String?
+        let initializedStepTurn: Bool
+        let expectedLastCheckInAt: Date
+        let expectedPrompt: String
+        let expectedResultTurnID: String?
+    }
+
+    /// Authorizes a non-destructive progress check-in for a running step (both explicit
+    /// and reply-end steps). Protected approval actions are never eligible. On reply-end
+    /// steps, initializes `stepTurn` and stores `pendingCheckInPrompt` so only the matching
+    /// Host-delivered check-in prompt can take over the turn once.
+    mutating func beginCheckIn(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        prompt: String,
+        isAutomatic: Bool,
+        maxAutomaticCheckIns: Int?,
+        now: Date
+    ) throws -> CheckInRollback {
+        try requireScheduling(now: now)
+        let index = try index(of: invocationID)
+        let invocation = run.invocations[index]
+        guard !run.definition.requiresApproval(invocation.nodeID) else {
+            throw AgentWorkflowError("Protected approval actions cannot receive progress check-ins. Check the Agent tab directly.")
+        }
+        guard !prompt.isEmpty else {
+            throw AgentWorkflowError("The progress check-in prompt cannot be empty.")
+        }
+        guard
+            invocation.status == .running, invocation.round == run.round,
+            let nativeTurnID = invocation.nativeTurnID, !nativeTurnID.isEmpty,
+            invocation.stepTurn?.stopped != true, invocation.stepTurn?.completionRequested != true,
+            invocation.hasAskedQuestion != true,
+            run.instance(for: invocation)?.matchesBinding(instance) == true else {
+            throw AgentWorkflowError("This step is no longer eligible for a progress check-in.")
+        }
+        if isAutomatic {
+            guard invocation.checkInPending != true else {
+                throw AgentWorkflowError("A progress check-in is already awaiting an Agent turn.")
+            }
+            if let limit = maxAutomaticCheckIns, (invocation.automaticCheckInCount ?? 0) >= limit {
+                throw AgentWorkflowError("Automatic progress check-in limit reached for this step.")
+            }
+        } else if invocation.checkInPending == true, let last = invocation.lastCheckInAt, now.timeIntervalSince(last) < 30 {
+            throw AgentWorkflowError("A progress check-in was just sent. Wait a moment before checking again.")
+        }
+        let nextCount = (invocation.checkInCount ?? 0) + 1
+        let initializedStepTurn = invocation.stepTurn == nil && invocation.nativeTranscriptPath?.isEmpty == false
+        if initializedStepTurn, let path = invocation.nativeTranscriptPath {
+            run.invocations[index].stepTurn = .init(
+                id: nativeTurnID,
+                transcriptPath: path,
+                prompt: invocation.submissionText(pluginID: instance.pluginID)
+            )
+        }
+        let rollback = CheckInRollback(
+            wasAutomatic: isAutomatic,
+            previousCount: invocation.checkInCount,
+            previousAutomaticCount: invocation.automaticCheckInCount,
+            previousLastCheckInAt: invocation.lastCheckInAt,
+            previousCheckInPending: invocation.checkInPending,
+            previousPendingCheckInPrompt: invocation.pendingCheckInPrompt,
+            previousStalledSince: invocation.stalledSince,
+            previousStallReason: invocation.stallReason,
+            initializedStepTurn: initializedStepTurn,
+            expectedLastCheckInAt: now,
+            expectedPrompt: prompt,
+            expectedResultTurnID: run.invocations[index].resultTurnID
+        )
+        run.invocations[index].checkInCount = nextCount
+        if isAutomatic {
+            run.invocations[index].automaticCheckInCount = (invocation.automaticCheckInCount ?? 0) + 1
+        }
+        run.invocations[index].lastCheckInAt = now
+        run.invocations[index].checkInPending = true
+        run.invocations[index].pendingCheckInPrompt = prompt
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
+        changed()
+        return rollback
+    }
+
+    mutating func checkInNotWritten(invocationID: UUID, rollback: CheckInRollback) throws {
+        let index = try index(of: invocationID)
+        let current = run.invocations[index]
+        // Confirmed non-write always refunds this attempt's pre-deducted counts,
+        // even if a concurrent new turn or Stop already advanced the step state.
+        let currentTotal = current.checkInCount ?? 0
+        run.invocations[index].checkInCount = currentTotal > 1 ? currentTotal - 1 : nil
+        if rollback.wasAutomatic {
+            let currentAuto = current.automaticCheckInCount ?? 0
+            run.invocations[index].automaticCheckInCount = currentAuto > 1 ? currentAuto - 1 : nil
+        }
+        if current.lastCheckInAt == rollback.expectedLastCheckInAt {
+            run.invocations[index].lastCheckInAt = rollback.previousLastCheckInAt
+        }
+        // Restore pending/turn/stall state only if this exact attempt was not superseded
+        // by a newer native turn, Stop, or later check-in.
+        if
+            current.checkInPending == true,
+            current.lastCheckInAt == rollback.expectedLastCheckInAt,
+            current.pendingCheckInPrompt == rollback.expectedPrompt,
+            current.resultTurnID == rollback.expectedResultTurnID {
+            run.invocations[index].checkInPending = rollback.previousCheckInPending
+            run.invocations[index].pendingCheckInPrompt = rollback.previousPendingCheckInPrompt
+            if current.status == .running, current.hasAskedQuestion != true, current.stepTurn?.stopped != true {
+                run.invocations[index].stalledSince = rollback.previousStalledSince
+                run.invocations[index].stallReason = rollback.previousStallReason
+            }
+            if rollback.initializedStepTurn {
+                run.invocations[index].stepTurn = nil
+            }
+        }
+        changed()
+    }
+
+    @discardableResult
+    mutating func markStalled(invocationID: UUID, reason: String, since: Date) -> Bool {
+        guard
+            run.status == .running,
+            let index = run.invocations.firstIndex(where: { $0.id == invocationID }),
+            run.invocations[index].round == run.round,
+            run.invocations[index].status == .running,
+            run.invocations[index].stepTurn?.stopped != true,
+            run.invocations[index].stepTurn?.completionRequested != true,
+            run.invocations[index].hasAskedQuestion != true else { return false }
+        let targetSince = run.invocations[index].stalledSince ?? since
+        guard run.invocations[index].stalledSince != targetSince || run.invocations[index].stallReason != reason else {
+            return false
+        }
+        run.invocations[index].stalledSince = targetSince
+        run.invocations[index].stallReason = reason
+        changed()
+        return true
+    }
+
+    @discardableResult
+    mutating func clearStalled(invocationID: UUID) -> Bool {
+        guard
+            let index = run.invocations.firstIndex(where: { $0.id == invocationID }),
+            run.invocations[index].stalledSince != nil || run.invocations[index].stallReason != nil else { return false }
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
+        changed()
+        return true
     }
 
     mutating func requestStepCompletion(invocationID: UUID, instance: AgentWorkflowInstance, turnID: String?, now: Date) throws {
@@ -764,6 +942,8 @@ struct AgentWorkflowExecution: Sendable {
                 $0.delivery.toAgentID == instance.id && [.writing, .awaitingAcceptance, .running].contains($0.status)
             }), run.invocations[index].hasAskedQuestion != true else { return }
         run.invocations[index].hasAskedQuestion = true
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
         changed()
     }
 
@@ -774,6 +954,10 @@ struct AgentWorkflowExecution: Sendable {
             run.invocations[index].status == .running else { return }
         run.invocations[index].status = .uncertain
         run.invocations[index].issue = reason
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
         run.status = .paused
         run.issue = reason
         changed()

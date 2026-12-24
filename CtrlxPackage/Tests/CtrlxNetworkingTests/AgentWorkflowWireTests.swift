@@ -221,8 +221,12 @@ struct AgentWorkflowWireTests {
             ),
             expectedHostID: hostID
         )
-        #expect(startCmd.version == 14)
+        #expect(startCmd.version == 15)
         #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(startCmd)) == startCmd)
+
+        let checkInCmd = ManageAgentWorkflows(.checkInStep(runID: UUID(), invocationID: UUID(), expectedRevision: 3), expectedHostID: hostID)
+        #expect(checkInCmd.version == 15 && checkInCmd.operation.isMutation)
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(checkInCmd)) == checkInCmd)
 
         let catalogCmd = ManageAgentWorkflows(.launchCatalog(pluginID: "codex", providerID: "openai", refresh: true), expectedHostID: hostID)
         #expect(!catalogCmd.operation.isMutation)
