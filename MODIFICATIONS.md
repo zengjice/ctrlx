@@ -7,6 +7,16 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.54 — Archived Agent tabs and terminal focus fixes
+
+- Archive eligible Agent conversations when their tabs or Rooms close. Search
+  and annotate conversations, resume or fork them, and restore the original
+  Room when needed.
+- Support Codex CLI versions through 0.299.x and check the underlying executable
+  when restoring a wrapped Codex session.
+- Keep terminal and chat composer input with the visible view during focus changes.
+- Require CtrlX 3.1.51 or later on both sides of a Host and Viewer connection.
+
 ## 3.1.53 — Managed Agent accounts, Room notes, and Workflow recovery
 
 - Manage separate Codex and Claude Code subscription accounts and choose

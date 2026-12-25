@@ -449,7 +449,7 @@ struct TerminalPasteTransportTests {
                     if case .success = await viewer.sendCommand(inheritedFork, paneId: "") {
                         Issue.record("Old Host accepted inherited Fork")
                     }
-                    let sizedSplit = SplitTmuxPane(direction: .vertical, sizeFraction: 1.0 / 6.0)
+                    let sizedSplit = SplitTmuxPane(direction: .vertical, sizeFraction: 1 / 6)
                     if case .success = await viewer.sendCommand(sizedSplit, paneId: "%7") {
                         Issue.record("Old Host accepted sized pane splitting")
                     }
