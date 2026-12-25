@@ -1,3 +1,4 @@
+import CSQLite
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -484,6 +485,235 @@ struct AntigravityFormDeliveryTests {
             #expect(error.localizedDescription.contains("already answered with a different response"))
         }
         #expect(await host.batches.count == countAfterAuto)
+        await core.shutdown()
+    }
+
+    @Test("Late or provisional manual approval fails closed on generation advance, settlement, lock contention, or mismatched provisional content", arguments: ["samePromptNextGeneration", "settled", "exclusiveLockReadFailure", "provisionalMismatch"])
+    func lateManualApprovalRejectedWhenNativeGenerationAdvancesOrSettles(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-late-manual-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let context = try #require(AntigravityNativePermissionContext(payload: [
+            "conversationId": AntigravityNativePermissionFixtures.conversationID,
+            "artifactDirectoryPath": root.appendingPathComponent("brain/\(AntigravityNativePermissionFixtures.conversationID)").path,
+            "stepIdx": 2,
+        ], callID: AntigravityNativePermissionFixtures.callID))
+        try FileManager.default.createDirectory(at: context.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let firstPending = try #require(AntigravityNativePermissionFixtures.liveRequestedInteraction(from: AntigravityNativePermissionFixtures.reviewed))
+        let legacyAnswered = try #require(Data(base64Encoded: AntigravityNativePermissionFixtures.answered))
+        let answeredEntry = try #require(AntigravityNativeFields(legacyAnswered)?.single(147))
+        let completedField147 = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 147, payload: answeredEntry)
+        let mismatchedSecond = try #require(AntigravityNativePermissionFixtures.liveRequestedCommandInteraction(
+            from: AntigravityNativePermissionFixtures.reviewed,
+            command: "git -C /private/fixture/SwiftTerm push fork main --delete-branch",
+            reason: "Late-rendered second confirmation"
+        )) + completedField147
+        let initialPayload: Data = switch scenario {
+        case "settled": legacyAnswered
+        case "samePromptNextGeneration": firstPending + completedField147
+        case "provisionalMismatch": mismatchedSecond
+        default: firstPending
+        }
+
+        var connection: OpaquePointer?
+        #expect(sqlite3_open(context.database.path, &connection) == SQLITE_OK)
+        let database = try #require(connection)
+        defer { sqlite3_close(database) }
+        let initialHex = initialPayload.map { String(format: "%02x", $0) }.joined()
+        #expect(sqlite3_exec(database, "CREATE TABLE steps(idx,step_type,status,step_format,step_payload); INSERT INTO steps VALUES(2,132,9,0,X'\(initialHex)')", nil, nil, nil) == SQLITE_OK)
+
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        // Terminal displays Prompt #1 menu text and nativeFormResponses is empty.
+        let lines = AntigravityNativePermissionFixtures.agy16WrappedReviewedLines
+        let host = FormHost(lines)
+        let isProvisional = scenario == "provisionalMismatch"
+        await core.seed(.init(
+            requestID: isProvisional ? "req-gen-1" : "req-gen-0",
+            conversationID: context.conversationID,
+            sequence: 1,
+            callID: AntigravityNativePermissionFixtures.callID,
+            nativeTool: "run_command",
+            permission: true,
+            questions: .init(questions: []),
+            permissionSignature: AntigravityPluginCore.permissionSignature(lines, tool: "run_command"),
+            permissionSuggestions: AntigravityPluginCore.permissionSuggestions(lines, tool: "run_command"),
+            nativePermission: context,
+            nativeGeneration: isProvisional ? 1 : 0,
+            provisionalSameSignature: isProvisional
+        ), host: host)
+
+        var lockConnection: OpaquePointer?
+        if scenario == "exclusiveLockReadFailure" {
+            #expect(sqlite3_open(context.database.path, &lockConnection) == SQLITE_OK)
+            let locker = try #require(lockConnection)
+            #expect(sqlite3_exec(locker, "PRAGMA locking_mode=EXCLUSIVE", nil, nil, nil) == SQLITE_OK)
+            #expect(sqlite3_exec(locker, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK)
+            #expect(sqlite3_exec(locker, "UPDATE steps SET status=status WHERE idx=2", nil, nil, nil) == SQLITE_OK)
+        }
+        defer {
+            if let locker = lockConnection {
+                _ = sqlite3_exec(locker, "ROLLBACK", nil, nil, nil)
+                _ = sqlite3_close(locker)
+            }
+        }
+
+        try await withDependencies {
+            $0[AntigravityNativePermissionClient.self] = .liveValue
+        } operation: {
+            let requestID = isProvisional ? "req-gen-1" : "req-gen-0"
+            do {
+                try await core.deliverVerifiedResponse(sessionID: "%1", requestID: requestID, .permission(decision: .allow, appliedSuggestionID: nil))
+                Issue.record("Expected unverified or stale manual reply to be rejected before sending keys")
+            } catch {
+                switch scenario {
+                case "exclusiveLockReadFailure":
+                    #expect(error.localizedDescription.contains("Could not verify"))
+                case "provisionalMismatch":
+                    #expect(error.localizedDescription.contains("still updating"))
+                default:
+                    #expect(error.localizedDescription.contains("no longer active"))
+                }
+            }
+            #expect(await host.batches.isEmpty)
+
+            // Retryable recovery: once lock releases or native state matches the form's bound generation & content, manual approval succeeds.
+            if let locker = lockConnection {
+                #expect(sqlite3_exec(locker, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
+                #expect(sqlite3_close(locker) == SQLITE_OK)
+                lockConnection = nil
+            } else {
+                let matchingPayload = isProvisional ? firstPending + completedField147 : firstPending
+                let matchingHex = matchingPayload.map { String(format: "%02x", $0) }.joined()
+                #expect(sqlite3_exec(database, "UPDATE steps SET step_payload=X'\(matchingHex)' WHERE idx=2", nil, nil, nil) == SQLITE_OK)
+            }
+            if scenario == "samePromptNextGeneration" || scenario == "settled" {
+                // Once expired is proven, the stale request stays permanently rejected even if SQLite reverts or locks.
+                do {
+                    try await core.deliverVerifiedResponse(sessionID: "%1", requestID: requestID, .permission(decision: .allow, appliedSuggestionID: nil))
+                    Issue.record("Expected already-expired request to stay rejected")
+                } catch {
+                    #expect(error.localizedDescription.contains("no longer active"))
+                }
+                #expect(await host.batches.isEmpty)
+            } else {
+                try await core.deliverVerifiedResponse(sessionID: "%1", requestID: requestID, .permission(decision: .allow, appliedSuggestionID: nil))
+                #expect(await host.batches == [[.enter]])
+            }
+        }
+        await core.shutdown()
+    }
+
+    @Test("Unbound form proven expired stays rejected across subsequent SQLite lock failures, while truncated non-provisional manual approval stays allowed")
+    func unboundExpiredFormStaysRejectedUnderLockAndTruncatedManualApprovalSucceeds() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-unbound-expired-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let context = try #require(AntigravityNativePermissionContext(payload: [
+            "conversationId": AntigravityNativePermissionFixtures.conversationID,
+            "artifactDirectoryPath": root.appendingPathComponent("brain/\(AntigravityNativePermissionFixtures.conversationID)").path,
+            "stepIdx": 2,
+        ], callID: AntigravityNativePermissionFixtures.callID))
+        try FileManager.default.createDirectory(at: context.database.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let firstPending = try #require(AntigravityNativePermissionFixtures.liveRequestedInteraction(from: AntigravityNativePermissionFixtures.reviewed))
+        let legacyAnswered = try #require(Data(base64Encoded: AntigravityNativePermissionFixtures.answered))
+        let answeredEntry = try #require(AntigravityNativeFields(legacyAnswered)?.single(147))
+        let completedField147 = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 147, payload: answeredEntry)
+        let nextGenPayload = firstPending + completedField147
+
+        var connection: OpaquePointer?
+        #expect(sqlite3_open(context.database.path, &connection) == SQLITE_OK)
+        let database = try #require(connection)
+        defer { sqlite3_close(database) }
+        let nextGenHex = nextGenPayload.map { String(format: "%02x", $0) }.joined()
+        #expect(sqlite3_exec(database, "CREATE TABLE steps(idx,step_type,status,step_format,step_payload); INSERT INTO steps VALUES(2,132,9,0,X'\(nextGenHex)')", nil, nil, nil) == SQLITE_OK)
+
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let lines = AntigravityNativePermissionFixtures.agy16WrappedReviewedLines
+        let host = FormHost(lines)
+        // Form starts unbound (nativeGeneration == nil, as when initial emit hit a transient SQLite read failure).
+        await core.seed(.init(
+            requestID: "req-unbound",
+            conversationID: context.conversationID,
+            sequence: 1,
+            callID: AntigravityNativePermissionFixtures.callID,
+            nativeTool: "run_command",
+            permission: true,
+            questions: .init(questions: []),
+            permissionSignature: AntigravityPluginCore.permissionSignature(lines, tool: "run_command"),
+            permissionSuggestions: AntigravityPluginCore.permissionSuggestions(lines, tool: "run_command"),
+            nativePermission: context,
+            nativeGeneration: nil
+        ), host: host)
+
+        var lockConnection: OpaquePointer?
+        defer {
+            if let locker = lockConnection {
+                _ = sqlite3_exec(locker, "ROLLBACK", nil, nil, nil)
+                _ = sqlite3_close(locker)
+            }
+        }
+
+        try await withDependencies {
+            $0[AntigravityNativePermissionClient.self] = .liveValue
+        } operation: {
+            // First attempt observes generation 1 -> rejects and persists expired state.
+            do {
+                try await core.deliverVerifiedResponse(sessionID: "%1", requestID: "req-unbound", .permission(decision: .allow, appliedSuggestionID: nil))
+                Issue.record("Expected unbound stale request to be rejected on generation 1")
+            } catch {
+                #expect(error.localizedDescription.contains("no longer active"))
+            }
+            #expect(await host.batches.isEmpty)
+
+            // Hold an exclusive SQLite lock and retry: must remain rejected with 0 keys instead of falling back to DB-less mode.
+            #expect(sqlite3_open(context.database.path, &lockConnection) == SQLITE_OK)
+            let locker = try #require(lockConnection)
+            #expect(sqlite3_exec(locker, "PRAGMA locking_mode=EXCLUSIVE", nil, nil, nil) == SQLITE_OK)
+            #expect(sqlite3_exec(locker, "BEGIN EXCLUSIVE", nil, nil, nil) == SQLITE_OK)
+            #expect(sqlite3_exec(locker, "UPDATE steps SET status=status WHERE idx=2", nil, nil, nil) == SQLITE_OK)
+            do {
+                try await core.deliverVerifiedResponse(sessionID: "%1", requestID: "req-unbound", .permission(decision: .allow, appliedSuggestionID: nil))
+                Issue.record("Expected already-expired unbound request to stay rejected under SQLite lock")
+            } catch {
+                #expect(error.localizedDescription.contains("no longer active"))
+            }
+            #expect(await host.batches.isEmpty)
+            #expect(sqlite3_exec(locker, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
+            #expect(sqlite3_close(locker) == SQLITE_OK)
+            lockConnection = nil
+
+            // Preserved path: non-provisional manual approval on a truncated command preview (.unverifiable) still succeeds.
+            let firstHex = firstPending.map { String(format: "%02x", $0) }.joined()
+            #expect(sqlite3_exec(database, "UPDATE steps SET step_payload=X'\(firstHex)' WHERE idx=2", nil, nil, nil) == SQLITE_OK)
+            let truncatedLines = [
+                "Reason: " + AntigravityNativePermissionFixtures.reviewedReason,
+                "Requesting permission for:",
+                "   git -C /private/fixture/Swift…",
+                "Run this command?",
+                "> 1. Yes, run command",
+                "2. Allow conversation",
+                "3. Always allow",
+                "4. No, cancel",
+                "↑/↓ Navigate",
+            ]
+            await host.setLines(truncatedLines)
+            await core.seed(.init(
+                requestID: "req-truncated",
+                conversationID: context.conversationID,
+                sequence: 2,
+                callID: AntigravityNativePermissionFixtures.callID,
+                nativeTool: "run_command",
+                permission: true,
+                questions: .init(questions: []),
+                permissionSignature: AntigravityPluginCore.permissionSignature(truncatedLines, tool: "run_command"),
+                permissionSuggestions: AntigravityPluginCore.permissionSuggestions(truncatedLines, tool: "run_command"),
+                nativePermission: context,
+                nativeGeneration: 0,
+                provisionalSameSignature: false
+            ), host: host)
+            try await core.deliverVerifiedResponse(sessionID: "%1", requestID: "req-truncated", .permission(decision: .allow, appliedSuggestionID: nil))
+            #expect(await host.batches == [[.enter]])
+        }
         await core.shutdown()
     }
 }

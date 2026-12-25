@@ -4,6 +4,7 @@ import Foundation
 struct AntigravityNativeFields {
     var values: [Int: [Data]] = [:]
     var integers: [Int: [UInt64]] = [:]
+    var fieldCount = 0
 
     init?(_ data: Data) {
         guard data.count <= 4_194_304 else { return nil }
@@ -30,16 +31,19 @@ struct AntigravityNativeFields {
             case 0:
                 guard let value = varint() else { return nil }
                 integers[field, default: []].append(value)
+                fieldCount += 1
             case 2:
                 guard let count = varint(), count <= UInt64(bytes.count - index) else { return nil }
                 let end = index + Int(count)
                 values[field, default: []].append(Data(bytes[index..<end]))
                 index = end
+                fieldCount += 1
             case 1,
                  5:
                 let count = tag & 7 == 1 ? 8 : 4
                 guard count <= bytes.count - index else { return nil }
                 index += count
+                fieldCount += 1
             default: return nil
             }
         }

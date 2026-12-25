@@ -70,8 +70,8 @@ struct AntigravityNativePermissionTests {
         ], callID: callID, tool: tool))
     }
 
-    @Test(arguments: ["inconclusive", "reviewed", "wrappedReview", "explicitAsk", "forceAsk", "hookAsk"])
-    func nativeCauseDistinguishesDefaultReviewFromPolicy(scenario: String) throws {
+    @Test(arguments: ["inconclusive", "reviewed", "wrappedReview", "explicitAsk", "forceAsk", "hookAsk"], [false, true])
+    func nativeCauseDistinguishesDefaultReviewFromPolicy(scenario: String, liveField56: Bool) throws {
         let encoded: String = switch scenario {
         case "inconclusive": AntigravityNativePermissionFixtures.inconclusive
         case "explicitAsk": AntigravityNativePermissionFixtures.explicitAsk
@@ -80,9 +80,206 @@ struct AntigravityNativePermissionTests {
              "wrappedReview": AntigravityNativePermissionFixtures.reviewed
         default: AntigravityNativePermissionFixtures.hookAsk
         }
-        let data = try #require(Data(base64Encoded: encoded))
+        let data = try #require(
+            liveField56
+                ? AntigravityNativePermissionFixtures.liveRequestedInteraction(from: encoded)
+                : Data(base64Encoded: encoded)
+        )
         let lines = scenario == "wrappedReview" ? AntigravityNativePermissionFixtures.wrappedReviewedLines : scenario == "reviewed" ? AntigravityNativePermissionFixtures.reviewedLines : AntigravityNativePermissionFixtures.lines
         #expect(try AntigravityNativePermission.isAutoReview(data, context: context(), lines: lines) == ["inconclusive", "reviewed", "wrappedReview"].contains(scenario))
+    }
+
+    @Test("Live agy 1.6.4 requested_interaction (field 56) supports auto-review, stays fail-closed on ambiguous/multi-interaction records, and settles accurately")
+    func liveRequestedInteractionField56AndSettledTransitions() throws {
+        let ctx = try context()
+        let livePending = try #require(AntigravityNativePermissionFixtures.liveRequestedInteraction(from: AntigravityNativePermissionFixtures.reviewed))
+        let legacyAnswered = try #require(Data(base64Encoded: AntigravityNativePermissionFixtures.answered))
+        let answeredEntry = try #require(AntigravityNativeFields(legacyAnswered)?.single(147))
+        let completedField147 = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 147, payload: answeredEntry)
+        let pendingField56Payload = try #require(AntigravityNativeFields(livePending)?.single(56))
+        let pendingField56 = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 56, payload: pendingField56Payload)
+
+        // Live agy 1.6.4 pending step: field 56 present, field 147 absent, agy 1.6 3-space/8-space wrapped formatting.
+        #expect(AntigravityNativePermission.isAutoReview(livePending, context: ctx, lines: AntigravityNativePermissionFixtures.agy16WrappedReviewedLines))
+        #expect(AntigravityNativePermission.isAutoReview(livePending, context: ctx, lines: AntigravityNativePermissionFixtures.agy16FullCommandLines))
+        #expect(!AntigravityNativePermission.isSettled(livePending, context: ctx))
+        #expect(AntigravityNativePermission.stepState(livePending, context: ctx, lines: AntigravityNativePermissionFixtures.agy16WrappedReviewedLines) == .pending(generation: 0, visiblePrompt: .matched))
+        #expect(AntigravityNativePermission.stepState(livePending, context: ctx, lines: AntigravityNativePermissionFixtures.lines) == .pending(generation: 0, visiblePrompt: .mismatched))
+
+        // Interrupted while pending (status = 6 with field 56 still present) must be settled and never auto-approved.
+        var cancelledWithField56 = livePending
+        let statusRange = try #require(cancelledWithField56.range(of: Data([32, 9])))
+        cancelledWithField56.replaceSubrange(statusRange, with: [32, 6])
+        #expect(!AntigravityNativePermission.isAutoReview(cancelledWithField56, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines))
+        #expect(AntigravityNativePermission.isSettled(cancelledWithField56, context: ctx))
+        #expect(AntigravityNativePermission.stepState(cancelledWithField56, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .settled)
+
+        // Follow-up interaction while status = 9: prior answered field 147 + active field 56 must stay NOT settled, fail-closed manual, and advance generation.
+        let followUpPending = livePending + completedField147
+        #expect(!AntigravityNativePermission.isSettled(followUpPending, context: ctx))
+        #expect(!AntigravityNativePermission.isAutoReview(followUpPending, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines))
+        #expect(AntigravityNativePermission.stepState(followUpPending, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 1, visiblePrompt: .matched))
+
+        // Follow-up interaction carrying a different command or reason must report .mismatched against Prompt #1's text (including rewrapped Prompt #1).
+        let distinctFollowUp = try #require(AntigravityNativePermissionFixtures.liveRequestedCommandInteraction(
+            from: AntigravityNativePermissionFixtures.reviewed,
+            command: "git -C /private/fixture/SwiftTerm push fork main --delete-branch",
+            reason: "Late-rendered second confirmation"
+        )) + completedField147
+        #expect(AntigravityNativePermission.stepState(distinctFollowUp, context: ctx, lines: AntigravityNativePermissionFixtures.agy16WrappedReviewedLines) == .pending(generation: 1, visiblePrompt: .mismatched))
+        let rewrappedOldLines = [
+            "Reason: Pushing to the `main` branch on remote `fork` updates the remote default branch and publishes GitHub Pages.",
+            "Requesting permission for:",
+            "   git -C /private/fixture/",
+            "   SwiftTerm push fork main",
+            "Run this command?",
+            "> 1. Yes, run command",
+            "4. No, cancel",
+        ]
+        #expect(AntigravityNativePermission.stepState(distinctFollowUp, context: ctx, lines: rewrappedOldLines) == .pending(generation: 1, visiblePrompt: .mismatched))
+
+        // Truncated terminal preview and multiline commands report .unverifiable when the other field matches,
+        // while any verifiable field conflict (truncated reason + wrong full command, or truncated/multiline command + wrong full reason) still returns .mismatched.
+        let truncatedCommandLines = [
+            "Reason: " + AntigravityNativePermissionFixtures.reviewedReason,
+            "Requesting permission for:",
+            "   git -C /private/fixture/Swift…",
+            "Run this command?",
+            "> 1. Yes, run command",
+            "4. No, cancel",
+        ]
+        #expect(AntigravityNativePermission.stepState(livePending, context: ctx, lines: truncatedCommandLines) == .pending(generation: 0, visiblePrompt: .unverifiable))
+        #expect(AntigravityNativePermission.stepState(distinctFollowUp, context: ctx, lines: truncatedCommandLines) == .pending(generation: 1, visiblePrompt: .mismatched))
+
+        let truncatedReasonWrongCommandLines = [
+            "Reason: Late-rendered second…",
+            "Requesting permission for:",
+            "   " + AntigravityNativePermissionFixtures.reviewedCommand,
+            "Run this command?",
+            "> 1. Yes, run command",
+            "4. No, cancel",
+        ]
+        #expect(AntigravityNativePermission.stepState(distinctFollowUp, context: ctx, lines: truncatedReasonWrongCommandLines) == .pending(generation: 1, visiblePrompt: .mismatched))
+
+        let truncatedReasonMatchingCommandLines = [
+            "Reason: Pushing to the `main`…",
+            "Requesting permission for:",
+            "   " + AntigravityNativePermissionFixtures.reviewedCommand,
+            "Run this command?",
+            "> 1. Yes, run command",
+            "4. No, cancel",
+        ]
+        #expect(AntigravityNativePermission.stepState(livePending, context: ctx, lines: truncatedReasonMatchingCommandLines) == .pending(generation: 0, visiblePrompt: .unverifiable))
+
+        let multilineMatchingReason = try #require(AntigravityNativePermissionFixtures.liveRequestedCommandInteraction(
+            from: AntigravityNativePermissionFixtures.reviewed,
+            command: "printf first\nprintf second",
+            reason: AntigravityNativePermissionFixtures.reviewedReason
+        ))
+        #expect(AntigravityNativePermission.stepState(multilineMatchingReason, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 0, visiblePrompt: .unverifiable))
+
+        let multilineConflictingReason = try #require(AntigravityNativePermissionFixtures.liveRequestedCommandInteraction(
+            from: AntigravityNativePermissionFixtures.reviewed,
+            command: "printf first\nprintf second",
+            reason: "Different multiline reason"
+        ))
+        #expect(AntigravityNativePermission.stepState(multilineConflictingReason, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 0, visiblePrompt: .mismatched))
+
+        // Reasonless native prompt (explicitAsk has no field 4) must report .mismatched against a stale Reason frame
+        // and .matched against a reasonless frame for the same command.
+        let reasonlessPending = try #require(AntigravityNativePermissionFixtures.liveRequestedInteraction(from: AntigravityNativePermissionFixtures.explicitAsk))
+        #expect(AntigravityNativePermission.stepState(reasonlessPending, context: ctx, lines: AntigravityNativePermissionFixtures.lines) == .pending(generation: 0, visiblePrompt: .mismatched))
+        let reasonlessLines = Array(AntigravityNativePermissionFixtures.lines.dropFirst())
+        #expect(AntigravityNativePermission.stepState(reasonlessPending, context: ctx, lines: reasonlessLines) == .pending(generation: 0, visiblePrompt: .matched))
+
+        // Third interaction (two answered 147 entries + active field 56) advances generation again.
+        let thirdPending = followUpPending + completedField147
+        #expect(!AntigravityNativePermission.isSettled(thirdPending, context: ctx))
+        #expect(AntigravityNativePermission.stepState(thirdPending, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 2, visiblePrompt: .matched))
+
+        // Ambiguous record with both field 56 and unanswered field 147 must stay manual, NOT settled, and report .unverifiable.
+        let legacyPending = try #require(Data(base64Encoded: AntigravityNativePermissionFixtures.reviewed))
+        let unansweredEntry = try #require(AntigravityNativeFields(legacyPending)?.single(147))
+        let ambiguousBoth = livePending + AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 147, payload: unansweredEntry)
+        #expect(!AntigravityNativePermission.isSettled(ambiguousBoth, context: ctx))
+        #expect(!AntigravityNativePermission.isAutoReview(ambiguousBoth, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines))
+        #expect(AntigravityNativePermission.stepState(legacyPending, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 0, visiblePrompt: .matched))
+        #expect(AntigravityNativePermission.stepState(ambiguousBoth, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 0, visiblePrompt: .unverifiable))
+
+        // Repeated field 56 must stay manual and NOT settled.
+        let repeatedField56 = livePending + pendingField56
+        #expect(!AntigravityNativePermission.isSettled(repeatedField56, context: ctx))
+        #expect(!AntigravityNativePermission.isAutoReview(repeatedField56, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines))
+        #expect(AntigravityNativePermission.stepState(repeatedField56, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 0, visiblePrompt: .unverifiable))
+
+        // Non-permission interaction (ask_question = field 22) inside field 56 must never pass isAutoReview.
+        let askQuestionPayload = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 22, payload: Data([10, 1, 63]))
+        let askQuestionField56 = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 56, payload: askQuestionPayload)
+        var askStep = livePending
+        let field56Range = try #require(askStep.range(of: pendingField56))
+        askStep.replaceSubrange(field56Range, with: askQuestionField56)
+        #expect(!AntigravityNativePermission.isAutoReview(askStep, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines))
+        #expect(!AntigravityNativePermission.isSettled(askStep, context: ctx))
+        #expect(AntigravityNativePermission.stepState(askStep, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 0, visiblePrompt: .unverifiable))
+
+        // Repeated completed_interactions (two answered field 147 entries, no field 56) is settled and not auto-approvable.
+        let repeatedAnswered = legacyAnswered + completedField147
+        #expect(AntigravityNativePermission.isSettled(repeatedAnswered, context: ctx))
+        #expect(!AntigravityNativePermission.isAutoReview(repeatedAnswered, context: ctx, lines: AntigravityNativePermissionFixtures.lines))
+        #expect(AntigravityNativePermission.stepState(legacyAnswered, context: ctx, lines: AntigravityNativePermissionFixtures.lines) == .settled)
+        #expect(AntigravityNativePermission.stepState(repeatedAnswered, context: ctx, lines: AntigravityNativePermissionFixtures.lines) == .settled)
+
+        // Mixed field 147 (one answered + one unanswered, no field 56) stays NOT settled, fail-closed manual, and reports generation 1.
+        let mixed147 = legacyAnswered + AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 147, payload: unansweredEntry)
+        #expect(!AntigravityNativePermission.isSettled(mixed147, context: ctx))
+        #expect(!AntigravityNativePermission.isAutoReview(mixed147, context: ctx, lines: AntigravityNativePermissionFixtures.lines))
+        #expect(AntigravityNativePermission.stepState(mixed147, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 1, visiblePrompt: .matched))
+    }
+
+    @Test("Conflicting oneof or unexpected extra fields inside RequestedInteraction stay manual on both field 56 and legacy field 147", arguments: ["elicitation20", "askQuestion22", "duplicate21", "extraVarint", "extraFixed32", "extraFixed64"], [false, true])
+    func conflictingRequestedInteractionFieldsStayManual(conflict: String, liveField56: Bool) throws {
+        let ctx = try context()
+        let legacyPending = try #require(Data(base64Encoded: AntigravityNativePermissionFixtures.reviewed))
+        let legacyEntry = try #require(AntigravityNativeFields(legacyPending)?.single(147))
+        let requestPayload = try #require(AntigravityNativeFields(legacyEntry)?.single(1))
+        let permission21 = try #require(AntigravityNativeFields(requestPayload)?.single(21))
+
+        let extra: Data = switch conflict {
+        case "elicitation20":
+            AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 20, payload: Data([10, 1, 65]))
+        case "askQuestion22":
+            AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 22, payload: Data([10, 1, 63]))
+        case "duplicate21":
+            AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 21, payload: permission21)
+        case "extraVarint":
+            Data([0x08, 0x01]) // field 1, wire type 0 (varint)
+        case "extraFixed32":
+            Data([0x0D, 0x01, 0x00, 0x00, 0x00]) // field 1, wire type 5 (fixed32)
+        default:
+            Data([0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) // field 1, wire type 1 (fixed64)
+        }
+        let conflictingInteraction = requestPayload + extra
+
+        let stepData: Data
+        if liveField56 {
+            let livePending = try #require(AntigravityNativePermissionFixtures.liveRequestedInteraction(from: AntigravityNativePermissionFixtures.reviewed))
+            let originalField56 = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 56, payload: requestPayload)
+            let range = try #require(livePending.range(of: originalField56))
+            var mutated = livePending
+            mutated.replaceSubrange(range, with: AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 56, payload: conflictingInteraction))
+            stepData = mutated
+        } else {
+            let originalField147 = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 147, payload: legacyEntry)
+            let range = try #require(legacyPending.range(of: originalField147))
+            let mutatedCompleted = AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 1, payload: conflictingInteraction)
+            var mutated = legacyPending
+            mutated.replaceSubrange(range, with: AntigravityNativePermissionFixtures.encodeLengthDelimited(field: 147, payload: mutatedCompleted))
+            stepData = mutated
+        }
+
+        #expect(!AntigravityNativePermission.isAutoReview(stepData, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines))
+        #expect(!AntigravityNativePermission.isSettled(stepData, context: ctx))
+        #expect(AntigravityNativePermission.stepState(stepData, context: ctx, lines: AntigravityNativePermissionFixtures.reviewedLines) == .pending(generation: 0, visiblePrompt: .unverifiable))
     }
 
     @Test(arguments: [UInt8(6), 9], [false, true])
@@ -134,7 +331,7 @@ struct AntigravityNativePermissionTests {
         #expect(try !AntigravityNativePermission.isAutoReview(data, context: context(), lines: AntigravityNativePermissionFixtures.reviewedLines))
     }
 
-    @Test(arguments: ["pending", "wal", "running", "completed", "cancelled", "terminalSeven", "answered", "otherStep", "otherTool", "unknownFormat", "otherPending", "mismatchedStatus", "missing"], [false, true])
+    @Test(arguments: ["pending", "wal", "pendingField56", "walField56", "running", "completed", "cancelled", "terminalSeven", "answered", "otherStep", "otherTool", "unknownFormat", "otherPending", "mismatchedStatus", "missing"], [false, true])
     func readOnlyNativeLookupRequiresThePendingStep(scenario: String, reviewed: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-permission-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -146,7 +343,7 @@ struct AntigravityNativePermissionTests {
             let database = try #require(connection)
             defer { sqlite3_close(database) }
             #expect(sqlite3_exec(database, "CREATE TABLE steps(idx INTEGER,step_type INTEGER,status INTEGER,step_format INTEGER,step_payload BLOB)", nil, nil, nil) == SQLITE_OK)
-            if scenario == "wal" {
+            if scenario == "wal" || scenario == "walField56" {
                 #expect(sqlite3_exec(database, "PRAGMA journal_mode=WAL", nil, nil, nil) == SQLITE_OK)
             }
             var statement: OpaquePointer?
@@ -165,7 +362,12 @@ struct AntigravityNativePermissionTests {
             }
             #expect(sqlite3_bind_int(insert, 3, status) == SQLITE_OK)
             #expect(sqlite3_bind_int(insert, 4, scenario == "unknownFormat" ? 1 : 0) == SQLITE_OK)
-            var data = try #require(Data(base64Encoded: scenario == "answered" ? AntigravityNativePermissionFixtures.answered : reviewed ? AntigravityNativePermissionFixtures.reviewed : AntigravityNativePermissionFixtures.inconclusive))
+            let encoded = scenario == "answered" ? AntigravityNativePermissionFixtures.answered : reviewed ? AntigravityNativePermissionFixtures.reviewed : AntigravityNativePermissionFixtures.inconclusive
+            var data = try #require(
+                ["pendingField56", "walField56"].contains(scenario)
+                    ? AntigravityNativePermissionFixtures.liveRequestedInteraction(from: encoded)
+                    : Data(base64Encoded: encoded)
+            )
             let range = try #require(data.range(of: Data([32, 9])))
             data.replaceSubrange(range, with: [32, scenario == "mismatchedStatus" ? 9 : UInt8(status)])
             data.withUnsafeBytes { bytes in
@@ -175,10 +377,20 @@ struct AntigravityNativePermissionTests {
             if scenario == "otherPending" {
                 #expect(sqlite3_exec(database, "INSERT INTO steps SELECT 3,step_type,status,step_format,step_payload FROM steps", nil, nil, nil) == SQLITE_OK)
             }
-            #expect(await AntigravityNativePermissionClient.liveValue.isAutoReview(context, reviewed ? AntigravityNativePermissionFixtures.reviewedLines : AntigravityNativePermissionFixtures.lines) == ["pending", "wal"].contains(scenario))
+            let visibleLines = reviewed ? AntigravityNativePermissionFixtures.reviewedLines : AntigravityNativePermissionFixtures.lines
+            #expect(await AntigravityNativePermissionClient.liveValue.isAutoReview(context, visibleLines) == ["pending", "wal", "pendingField56", "walField56"].contains(scenario))
             #expect(await AntigravityNativePermissionClient.liveValue.isSettled(context) == ["completed", "cancelled", "terminalSeven", "answered"].contains(scenario))
+            let expectedState: AntigravityNativeStepState? = if ["completed", "cancelled", "terminalSeven", "answered"].contains(scenario) {
+                .settled
+            } else if ["pending", "wal", "pendingField56", "walField56", "otherPending"].contains(scenario) {
+                .pending(generation: 0, visiblePrompt: .matched)
+            } else {
+                nil
+            }
+            #expect(await AntigravityNativePermissionClient.liveValue.stepState(context, visibleLines) == expectedState)
         } else {
             #expect(await AntigravityNativePermissionClient.liveValue.isAutoReview(context, AntigravityNativePermissionFixtures.lines) == false)
+            #expect(await AntigravityNativePermissionClient.liveValue.stepState(context, AntigravityNativePermissionFixtures.lines) == nil)
             #expect(!FileManager.default.fileExists(atPath: context.database.path))
         }
     }
