@@ -1095,7 +1095,7 @@ struct AgentMessageAutoRetryTests {
         func writeJSONL(_ lines: [[String: Any]], to url: URL) throws {
             let encoded = try lines.map { obj -> String in
                 let data = try JSONSerialization.data(withJSONObject: obj)
-                return String(decoding: data, as: UTF8.self)
+                return try #require(String(bytes: data, encoding: .utf8))
             }.joined(separator: "\n") + "\n"
             try encoded.write(to: url, atomically: true, encoding: .utf8)
         }
@@ -1245,7 +1245,7 @@ struct AgentMessageAutoRetryTests {
         ]
         let rolloutData = try rolloutLines.map { line -> String in
             let data = try JSONSerialization.data(withJSONObject: line)
-            return String(decoding: data, as: UTF8.self)
+            return try #require(String(bytes: data, encoding: .utf8))
         }.joined(separator: "\n") + "\n"
         try rolloutData.write(to: rollout, atomically: true, encoding: .utf8)
 
@@ -2288,7 +2288,7 @@ struct AgentMessageAutoRetryTests {
         ]
         let rolloutData = try rolloutLines.map { line -> String in
             let data = try JSONSerialization.data(withJSONObject: line)
-            return String(decoding: data, as: UTF8.self)
+            return try #require(String(bytes: data, encoding: .utf8))
         }.joined(separator: "\n") + "\n"
         try rolloutData.write(to: rollout, atomically: true, encoding: .utf8)
 

@@ -627,8 +627,9 @@ struct AgentRunCommand: AsyncParsableCommand {
         }
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return true }
-        let text = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let output = outPipe.fileHandleForReading.readDataToEndOfFile()
+        guard let versionText = String(bytes: output, encoding: .utf8) else { return true }
+        let text = versionText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let match = text.wholeMatch(of: /(?:agy\s+)?([0-9]+)\.([0-9]+)\.[0-9]+/),
               let major = Int(match.output.1),
               let minor = Int(match.output.2) else {
@@ -763,9 +764,8 @@ struct AgentRunCommand: AsyncParsableCommand {
                     rawSettings = String(arg.dropFirst("--settings=".count))
                     idx += 1
                 }
-                guard
-                    let data = rawSettings.data(using: .utf8),
-                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                let data = Data(rawSettings.utf8)
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     throw VaultError.processFailure("Passthrough --settings must be a valid JSON object.")
                 }
                 if let overridden = obj["modelProvider"] as? String, overridden != expectedModelProvider {
@@ -824,7 +824,10 @@ struct AgentRunCommand: AsyncParsableCommand {
             prefix.append("--no-server")
         }
         let encodedData = try JSONSerialization.data(withJSONObject: mergedSettings, options: [.sortedKeys])
-        prefix += ["--settings", String(decoding: encodedData, as: UTF8.self)]
+        guard let settings = String(bytes: encodedData, encoding: .utf8) else {
+            throw VaultError.processFailure("Could not encode Antigravity startup settings.")
+        }
+        prefix += ["--settings", settings]
         if
             let defaultModel = (profile?["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
             !defaultModel.isEmpty,

@@ -1283,7 +1283,7 @@ struct AgentWorkflowAutoCreateTests {
                 list: { _ in throw CancellationError() },
                 create: { _ in throw CancellationError() }
             )
-            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: "/usr/local/bin/codex", version: "codex-cli 0.165.0") }
+            $0[AgentCLIClient.self].inspect = { _, _ in .available(path: "/usr/local/bin/codex", version: "codex-cli 0.165.1") }
         } operation: {
             let coordinator = AppCoordinator()
             coordinator.ctrlxPaths = CtrlxPaths(stateRootOverride: root)

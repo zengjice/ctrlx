@@ -687,7 +687,10 @@ extension AntigravityPluginCore: AgentProviderSelecting {
 
     static func encodeInlineSettings(_ settings: [String: Any]) throws -> String {
         let data = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
-        return String(decoding: data, as: UTF8.self)
+        guard let inline = String(bytes: data, encoding: .utf8) else {
+            throw AgentProviderError("Could not encode Antigravity startup settings.")
+        }
+        return inline
     }
 
     static func hasExplicitModelFlag(in args: [String]) -> Bool {

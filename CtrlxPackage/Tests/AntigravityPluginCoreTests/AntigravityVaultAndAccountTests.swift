@@ -361,7 +361,8 @@ import Testing
                     processVersion: "1.6.4"
                 )
                 let descriptor = try await core.recoveryDescriptor(sessionID: sessionID, projectPath: "/tmp/proj", invocation: invocation)
-                let encodedDescriptor = String(decoding: try JSONEncoder().encode(descriptor), as: UTF8.self)
+                let descriptorData = try JSONEncoder().encode(descriptor)
+                let encodedDescriptor = try #require(String(bytes: descriptorData, encoding: .utf8))
                 #expect(!encodedDescriptor.contains("customModelsConfig"))
                 #expect(descriptor.providerID == "gw")
 

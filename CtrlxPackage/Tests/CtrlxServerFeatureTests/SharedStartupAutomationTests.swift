@@ -79,7 +79,7 @@ struct SharedStartupAutomationTests {
             configurationRoot: root.path,
             usesDefaultConfiguration: false,
             executable: "/bin/codex",
-            cliVersion: "codex-cli 0.180.0",
+            cliVersion: "codex-cli 0.180.1",
             arguments: ["--no-daemon"]
         )
         let pane = WorkspaceRecoveryPane(id: paneUUID, runtimeID: "%9", directory: root.path, agent: descriptor)
@@ -108,7 +108,7 @@ struct SharedStartupAutomationTests {
                         configurationRoot: root.path,
                         usesDefaultConfiguration: false,
                         executable: "/bin/codex",
-                        cliVersion: "codex-cli 0.180.0",
+                        cliVersion: "codex-cli 0.180.1",
                         arguments: []
                     ),
                     sessionOrbieHostID: nil
@@ -217,7 +217,7 @@ struct SharedStartupAutomationTests {
                 core: { $0 == "codex" ? codex : nil },
                 mode: { .layoutOnly },
                 refresh: { },
-                version: { _ in "codex-cli 0.180.0" },
+                version: { _ in "codex-cli 0.180.1" },
                 directoryExists: { _ in true },
                 inspect: { _ in .init(identity: paneID, isDead: true, isPlaceholder: true, launchID: nil, source: nil) },
                 recoverySource: { _, _, _ in
@@ -285,7 +285,7 @@ struct SharedStartupAutomationTests {
         let descriptor = AgentResumeDescriptor(
             pluginID: "codex", sessionID: conversationID, projectPath: orbieDir,
             configurationRoot: root.path, usesDefaultConfiguration: false,
-            executable: "/bin/codex", cliVersion: "codex-cli 0.180.0", arguments: []
+            executable: "/bin/codex", cliVersion: "codex-cli 0.180.1", arguments: []
         )
         let launchRecord = WorkspaceRecoveryAgentLaunch(serverID: "cold-new-server", runtimePaneID: "%9", kind: .resume)
         let liveBinding = try #require(AgentProcessBinding(

@@ -376,8 +376,8 @@ public enum AntigravityAccountProbe {
     }
 
     public static func parseUsageSummary(_ text: String) -> String? {
+        let data = Data(text.utf8)
         guard
-            let data = text.data(using: .utf8),
             let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let command = root["command"] as? [String: Any],
             let payload = command["data"] as? [String: Any],
@@ -483,8 +483,11 @@ public enum AntigravityAccountProbe {
             }
         }
         process.waitUntilExit()
-        _ = drainGroup.wait(timeout: .now() + 2.0)
+        _ = drainGroup.wait(timeout: .now() + 2)
+        // Keep readable CLI output when it contains malformed UTF-8.
+        // swiftlint:disable:next optional_data_string_conversion
         let stdout = String(decoding: stdoutBox.data, as: UTF8.self)
+        // swiftlint:disable:next optional_data_string_conversion
         let stderr = String(decoding: stderrBox.data, as: UTF8.self)
         return (process.terminationStatus, stdout, stderr, timedOut)
     }

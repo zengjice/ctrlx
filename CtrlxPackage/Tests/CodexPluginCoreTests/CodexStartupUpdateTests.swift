@@ -180,7 +180,7 @@ struct CodexStartupUpdateTests {
         let codex = CodexPluginCore()
         let traex = CodexPluginCore(distribution: .traex)
 
-        // Single-line path with ASCII ^c quit (codex-cli 0.180.0) and Unicode ⌃c quit.
+        // Single-line path with ASCII ^c quit (Codex CLI 0.180.x) and Unicode ⌃c quit.
         #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: "  " + path, footer: "enter continue · esc back · ^c quit"), directory: path))
         #expect(codex.promptAction(in: makeMenu(pathBlock: "  " + path, footer: "enter continue · esc back · ^c quit"), directory: path) == .trustFolder)
         #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: "  " + path, footer: "enter continue · esc back · ⌃c quit"), directory: path))

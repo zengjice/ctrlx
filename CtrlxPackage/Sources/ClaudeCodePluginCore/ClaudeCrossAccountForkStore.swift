@@ -117,10 +117,9 @@ enum ClaudeCrossAccountForkCloner {
         let finalFileURL = targetProjectDir.appendingPathComponent("\(newSessionID).jsonl")
         let tempCompanionURL = targetProjectDir.appendingPathComponent(".fork-\(newSessionID).dir.tmp", isDirectory: true)
         let finalCompanionURL = targetProjectDir.appendingPathComponent(newSessionID, isDirectory: true)
-        for pathURL in [tempFileURL, finalFileURL, tempCompanionURL, finalCompanionURL] {
-            if (try? fm.attributesOfItem(atPath: pathURL.path)) != nil {
-                throw AgentForkError("Refusing to overwrite an existing Claude Code session path in the target account.")
-            }
+        let forkPaths = [tempFileURL, finalFileURL, tempCompanionURL, finalCompanionURL]
+        for pathURL in forkPaths where (try? fm.attributesOfItem(atPath: pathURL.path)) != nil {
+            throw AgentForkError("Refusing to overwrite an existing Claude Code session path in the target account.")
         }
 
         var committed = false

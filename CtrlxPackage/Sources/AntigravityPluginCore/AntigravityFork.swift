@@ -211,8 +211,9 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
         case .legacyGemini:
             @Dependency(SecretsService.self) var secrets
             let key: String?
-            do { key = try await secrets.loadSecret(AntigravityAuthentication.geminiKeychainAccount) }
-            catch {
+            do {
+                key = try await secrets.loadSecret(AntigravityAuthentication.geminiKeychainAccount)
+            } catch {
                 throw AgentProviderError("The Antigravity Gemini API key could not be read from Keychain.")
             }
             guard let key, !key.isEmpty else {

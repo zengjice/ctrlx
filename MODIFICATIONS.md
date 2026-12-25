@@ -7,6 +7,18 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.55 — Agent accounts, cross-account forks, and Workflow recovery
+
+- Manage Antigravity accounts and use custom providers through CtrlXVault.
+  Fork supported Agent sessions across subscriptions with explicit model policies.
+- Send replies to Antigravity questions with free-form input and verify that
+  Antigravity received the response.
+- Recover interrupted Agent and Workflow runs, retry transient disconnects, and
+  start concurrent Workflow runs from the Agent's Workflow list.
+- Show full Mac workbench tab titles on hover, restore Room note selection and
+  copy feedback, and check Agent CLI updates against each installation's source.
+- Improve photo selection and full-size previews on iOS.
+
 ## 3.1.54 — Archived Agent tabs and terminal focus fixes
 
 - Archive eligible Agent conversations when their tabs or Rooms close. Search

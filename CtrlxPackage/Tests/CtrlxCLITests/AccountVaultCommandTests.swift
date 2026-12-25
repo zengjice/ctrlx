@@ -1964,13 +1964,13 @@ struct AccountVaultCommandTests {
 
         // 1. `--provider openai:c2 --default-configuration` expresses BOTH independently
         //    without blindly injecting `model_policy` (preserving R05 plugin compatibility).
-        let providerDefault = try CtrlxCLI.parseAsRoot([
+        let providerDefault = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--provider", "openai:c2",
             "--default-configuration",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         let pDefault = try providerDefault.parameters()
         #expect(pDefault["provider"]?.stringValue == "openai:c2")
         #expect(pDefault["default_configuration"]?.boolValue == true)
@@ -1978,100 +1978,100 @@ struct AccountVaultCommandTests {
         #expect(pDefault["inherit_configuration"]?.boolValue == false)
 
         // 2. `--provider openai:c2` alone leaves `model_policy` to Host plugin resolution (R05).
-        let providerInherit = try CtrlxCLI.parseAsRoot([
+        let providerInherit = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--provider", "openai:c2",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         let pInherit = try providerInherit.parameters()
         #expect(pInherit["provider"]?.stringValue == "openai:c2")
         #expect(pInherit["model_policy"] == nil)
         #expect(pInherit["inherit_configuration"]?.boolValue == false)
 
         // 2b. `--default-configuration` alone omits `model_policy` so Traex/Antigravity/Pi stay compatible.
-        let defaultOnly = try CtrlxCLI.parseAsRoot([
+        let defaultOnly = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--default-configuration",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         let pDefaultOnly = try defaultOnly.parameters()
         #expect(pDefaultOnly["default_configuration"]?.boolValue == true)
         #expect(pDefaultOnly["model_policy"] == nil)
         #expect(pDefaultOnly["inherit_configuration"]?.boolValue == false)
 
         // 3. `--provider openai:c2 --model gpt-5.4 --effort high` uses `custom`.
-        let customModel = try CtrlxCLI.parseAsRoot([
+        let customModel = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--provider", "openai:c2",
             "--model", "gpt-5.4",
             "--effort", "high",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         let pCustom = try customModel.parameters()
         #expect(pCustom["model_policy"]?.stringValue == "custom")
         #expect(pCustom["model"]?.stringValue == "gpt-5.4")
         #expect(pCustom["effort"]?.stringValue == "high")
 
         // 4. `--effort xhigh` without `--model` uses `inherit_source` + `effort`.
-        let effortOnly = try CtrlxCLI.parseAsRoot([
+        let effortOnly = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--provider", "openai:c2",
             "--effort", "xhigh",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         let pEffort = try effortOnly.parameters()
         #expect(pEffort["model_policy"]?.stringValue == "inherit_source")
         #expect(pEffort["model"] == nil)
         #expect(pEffort["effort"]?.stringValue == "xhigh")
 
         // 5. Rejects conflicting `--default-configuration --model ...` and `--context --model ...`.
-        let conflictDefaultModel = try CtrlxCLI.parseAsRoot([
+        let conflictDefaultModel = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--default-configuration",
             "--model", "gpt-5.4",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         #expect(throws: Error.self) { _ = try conflictDefaultModel.parameters() }
 
-        let conflictContextEffort = try CtrlxCLI.parseAsRoot([
+        let conflictContextEffort = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--context",
             "--effort", "high",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         #expect(throws: Error.self) { _ = try conflictContextEffort.parameters() }
 
         // 6. R15: Explicit `--target-agent` forwards model policy / default-configuration to Host
         //    so same-type native Fork (e.g. `--target-agent codex`) works identically to omitting it,
         //    while bare `--target-agent` omits `inherit_configuration` for Host adjudication.
-        let sameTargetDefault = try CtrlxCLI.parseAsRoot([
+        let sameTargetDefault = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--target-agent", "codex",
             "--provider", "openai:c2",
             "--default-configuration",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         let pTargetDefault = try sameTargetDefault.parameters()
         #expect(pTargetDefault["target_agent"]?.stringValue == "codex")
         #expect(pTargetDefault["provider"]?.stringValue == "openai:c2")
         #expect(pTargetDefault["default_configuration"]?.boolValue == true)
         #expect(pTargetDefault["inherit_configuration"]?.boolValue == false)
 
-        let sameTargetModel = try CtrlxCLI.parseAsRoot([
+        let sameTargetModel = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--target-agent", "codex",
             "--model", "gpt-5.4",
             "--effort", "high",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         let pTargetModel = try sameTargetModel.parameters()
         #expect(pTargetModel["target_agent"]?.stringValue == "codex")
         #expect(pTargetModel["model_policy"]?.stringValue == "custom")
@@ -2079,12 +2079,12 @@ struct AccountVaultCommandTests {
         #expect(pTargetModel["effort"]?.stringValue == "high")
         #expect(pTargetModel["inherit_configuration"]?.boolValue == false)
 
-        let bareTargetAgent = try CtrlxCLI.parseAsRoot([
+        let bareTargetAgent = try #require(CtrlxCLI.parseAsRoot([
             "agent", "fork", "start",
             "--request-id", reqID,
             "--conversation", convID,
             "--target-agent", "codex",
-        ]) as! AgentForkStartCommand
+        ]) as? AgentForkStartCommand)
         let pBareTarget = try bareTargetAgent.parameters()
         #expect(pBareTarget["target_agent"]?.stringValue == "codex")
         #expect(pBareTarget["inherit_configuration"] == nil)
