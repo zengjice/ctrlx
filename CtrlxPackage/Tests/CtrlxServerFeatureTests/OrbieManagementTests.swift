@@ -133,7 +133,7 @@ struct OrbieManagementTests {
                 continue
             }
             let id = try #require(entry["id"]?.stringValue)
-            #expect(entry["version"] == .int(5))
+            #expect(entry["version"] == .int(6))
             #expect(entry["version"] == .int(AgentWorkflowScenario.currentVersion))
             let expected = try #require(expectedListRounds[id])
             #expect(entry["loopMaxRounds"] == (expected.map(JSONValue.int) ?? .null), "Unexpected Orbie loopMaxRounds for \(id)")
@@ -144,7 +144,7 @@ struct OrbieManagementTests {
             let value = try #require(response.result?["definition"])
             let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(value))
             #expect(draft.hostID == x.f.hostID && draft.agentTargets == nil)
-            #expect(draft.template?.scenarioID == scenario.id && draft.template?.version == 5)
+            #expect(draft.template?.scenarioID == scenario.id && draft.template?.version == 6)
             let expected = scenario == .release ? 10 : (expectedListRounds[scenario.id] ?? nil)
             #expect(draft.loop?.maximumRounds == expected)
             #expect(await x.call("workflows.validate", ["definition": value]).ok)
@@ -156,12 +156,12 @@ struct OrbieManagementTests {
             AgentWorkflowDefinition.self,
             from: JSONEncoder().encode(#require(defaultRelease.result?["definition"]))
         )
-        #expect(defaultReleaseDraft.template?.version == 5 && defaultReleaseDraft.loop == nil)
+        #expect(defaultReleaseDraft.template?.version == 6 && defaultReleaseDraft.loop == nil)
         let remoteRelease = await x.call("workflows.template", ["scenario": .string("release"), "publish": .bool(true), "requiresArtifacts": .bool(false)])
         #expect(remoteRelease.ok)
         let remoteValue = try #require(remoteRelease.result?["definition"])
         let remoteDraft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(remoteValue))
-        #expect(remoteDraft.template?.version == 5 && remoteDraft.loop?.maximumRounds == 10)
+        #expect(remoteDraft.template?.version == 6 && remoteDraft.loop?.maximumRounds == 10)
         #expect(remoteDraft.nodes.first(where: { $0.kind == .approval })?.requiresArtifacts == false)
         #expect(await x.call("workflows.validate", ["definition": remoteValue]).ok)
         #expect(await !x.call("workflows.template", ["scenario": .string("release"), "publish": .bool(false), "requiresArtifacts": .bool(false)]).ok)

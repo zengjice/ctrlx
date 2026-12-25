@@ -193,7 +193,7 @@ struct AgentWorkflowModelTests {
     func defaultLoopAndScenarioRoundLimitsMatchV5TableAndDecodeLegacyValues() throws {
         #expect(AgentWorkflowLoop.defaultMaximumRounds == 20)
         #expect(AgentWorkflowLoop(finalNodeID: UUID()).maximumRounds == 20)
-        #expect(AgentWorkflowScenario.currentVersion == 5)
+        #expect(AgentWorkflowScenario.currentVersion == 6)
         #expect(AgentWorkflowScenario.feature.defaultMaximumRounds() == 30)
         #expect(AgentWorkflowScenario.bugfix.defaultMaximumRounds() == 20)
         #expect(AgentWorkflowScenario.refactor.defaultMaximumRounds() == 20)

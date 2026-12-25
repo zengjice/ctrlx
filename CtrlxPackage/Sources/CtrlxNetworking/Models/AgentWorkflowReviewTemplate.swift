@@ -17,7 +17,7 @@ public enum AgentWorkflowReviewTemplate {
         let review = AgentWorkflowNode(
             name: "Review", agentInstanceID: reviewerID,
             input: .init(text: """
-            Review the current implementation and tests for this workflow's changes only. Stay read-only and never modify or write files; reuse unchanged build/test evidence and run only read-only targeted checks (if static evidence is inconclusive and reproduction requires writing files, provide concrete reproduction steps for Repair). Check sibling or bypass paths for shared logic or rules, verify the current work isn't already right, and report actionable numbered P1–P3 findings with location, trigger and evidence.
+            Review the current implementation and tests for this workflow's changes only. Stay read-only and never modify or write files; reuse unchanged build/test evidence and run only read-only targeted checks (if static evidence is inconclusive and reproduction requires writing files, provide concrete reproduction steps for Repair). Check reachable edge/concurrency/state/failure bugs and sibling or bypass paths for shared logic or rules (skip unreachable hypotheticals), verify the current work isn't already right, and report actionable numbered P1–P3 findings with location, trigger and evidence.
 
             On follow-up rounds, keep original IDs, focus on open findings and regressions from the latest repair, never re-block on a Rejected finding without new evidence, and honor user rulings. When no P2 or higher-priority findings remain, approve the loop exit using the provided command to continue to Commit. Otherwise provide the findings for the Developer to judge.
             """), allowsFinish: true, initialTask: .omit
