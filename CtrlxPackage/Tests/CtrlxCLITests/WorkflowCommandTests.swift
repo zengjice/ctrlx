@@ -94,10 +94,29 @@ struct WorkflowCommandTests {
         try Data(#"{"\#(roleID.uuidString)":{"pluginID":"codex","destination":"followBoundRole"}}"#.utf8).write(to: specsFile)
         let start = try WorkflowStartCommand.parse([
             UUID().uuidString, "--revision", "1", "--expires-at", "2026-12-31T00:00:00Z", "--launch-specs", specsFile.path,
+            "--allow-directory-mismatch",
         ])
         let params = try start.parameters()
         #expect(params["role_launch_specs"] == .object([
             roleID.uuidString: .object(["pluginID": .string("codex"), "destination": .string("followBoundRole")]),
         ]))
+        #expect(params["allow_directory_mismatch"] == .bool(true))
+
+        let defFile = dir.appendingPathComponent("def.json")
+        try Data(#"{"id":"\#(UUID().uuidString)"}"#.utf8).write(to: defFile)
+        let save = try WorkflowSaveCommand.parse(["--file", defFile.path, "--revision", "2", "--clear-working-directory"])
+        let saveParams = try save.parameters()
+        #expect(saveParams["revision"] == .int(2))
+        #expect(saveParams["clear_working_directory"] == .bool(true))
+
+        let orbieStart = try OrbieWorkflowsStartCommand.parse([
+            UUID().uuidString, "--revision", "1", "--request-id", UUID().uuidString,
+            "--expires-at", "2026-12-31T00:00:00Z", "--allow-directory-mismatch",
+        ])
+        #expect(try orbieStart.parameters()["allowDirectoryMismatch"] == .bool(true))
+
+        let orbieSave = try OrbieWorkflowsSaveCommand.parse(["--file", defFile.path, "--revision", "2", "--clear-working-directory"])
+        let orbieSaveParams = try orbieSave.parameters()
+        #expect(orbieSaveParams["clearWorkingDirectory"] == .bool(true))
     }
 }

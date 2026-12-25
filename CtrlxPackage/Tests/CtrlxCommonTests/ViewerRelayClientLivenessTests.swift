@@ -127,7 +127,23 @@ struct ViewerRelayClientLivenessTests {
         try await upgrades.send(.sessionState(.init(pairId: "workflow-pair", paneStates: [:], agentWorkflowVersion: AgentWorkflowWire.version)))
         try #require(await waitUntil { client.hostAgentWorkflowVersion == AgentWorkflowWire.version })
         #expect(client.hostAgentWorkflowVersion == AgentWorkflowWire.version)
+        #expect(!client.hostSupportsWorkflowDirectoryGuard)
+        #expect(client.hostHomeDirectory == nil)
         #expect(client.diagnosticSessionState?.agentWorkflowVersion == AgentWorkflowWire.version)
+
+        try await upgrades.send(.sessionState(.init(
+            pairId: "workflow-pair",
+            paneStates: [:],
+            homeDirectory: "/Users/remote-host",
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            supportsWorkflowDirectoryGuard: true
+        )))
+        try #require(await waitUntil { client.hostSupportsWorkflowDirectoryGuard && client.hostHomeDirectory == "/Users/remote-host" })
+
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.hostSupportsWorkflowDirectoryGuard)
+        #expect(client.hostHomeDirectory == nil)
     }
 
     @Test("Room notes are gated on Host capability and reset on disconnect")

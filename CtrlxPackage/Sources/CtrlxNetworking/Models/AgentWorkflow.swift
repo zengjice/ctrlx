@@ -275,7 +275,7 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
         return parts.joined(separator: " · ")
     }
 
-    public func validate() throws {
+    public func validate(fallbackWorkingDirectory: String? = nil) throws {
         func checkBounded(_ value: String, maxBytes: Int, message: String) throws {
             guard
                 !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -308,7 +308,9 @@ public struct AgentWorkflowAgentLaunchSpec: Codable, Equatable, Sendable {
                 throw AgentWorkflowError("Choose an existing room for this auto-created role.")
             }
         case .newRoom:
-            guard let workingDirectory, !workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let effective = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = fallbackWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (effective?.isEmpty == false) || (fallback?.isEmpty == false) else {
                 throw AgentWorkflowError("Specify a working directory when creating a new room for a role.")
             }
         }
@@ -335,6 +337,9 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
     /// Optional runtime auto-creation launch specs per role (mutually exclusive with `agentTargets`).
     public var agentLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]?
     public var tags: [String]?
+    /// Optional workflow-level target working directory used for directory consistency
+    /// checks and as the default directory for auto-created roles.
+    public var workingDirectory: String?
     /// Absent or false sends only the workflow's completion notification.
     public var notifyOnAgentCompletion: Bool?
     public var template: AgentWorkflowTemplateSource?
@@ -350,7 +355,8 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         initialInput: AgentWorkflowInput = .init(),
         loop: AgentWorkflowLoop? = nil,
         creationSession: AgentWorkflowSessionReference? = nil,
-        participants: [AgentWorkflowParticipant]? = nil
+        participants: [AgentWorkflowParticipant]? = nil,
+        workingDirectory: String? = nil
     ) {
         self.id = id
         self.revision = revision
@@ -363,6 +369,31 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         self.loop = loop
         self.creationSession = creationSession
         self.participants = participants
+        self.workingDirectory = workingDirectory
+    }
+
+    public var normalizedWorkingDirectoryInput: String? {
+        guard let trimmed = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Trims outer whitespace from `workingDirectory` and turns explicit blank strings into `nil`.
+    /// `clearedByBlankValue` distinguishes an explicit blank string (clear intent) from an omitted
+    /// `nil` field (which preserves an existing directory for older clients).
+    public func normalizingWorkingDirectoryForSave() -> (definition: Self, clearedByBlankValue: Bool) {
+        guard let raw = workingDirectory else {
+            return (self, false)
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var copy = self
+        if trimmed.isEmpty {
+            copy.workingDirectory = nil
+            return (copy, true)
+        }
+        copy.workingDirectory = trimmed
+        return (copy, false)
     }
 
     /// Node order, rather than arrival order, determines a join's prompt order.
@@ -493,7 +524,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 throw AgentWorkflowError("Choose valid roles in this workflow for auto-created Agent overrides.")
             }
             for spec in normalizedSpecs.values {
-                try spec.validate()
+                try spec.validate(fallbackWorkingDirectory: workingDirectory)
             }
         }
         var copy = self
@@ -564,8 +595,13 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         return nil
     }
 
-    /// Best-effort resolved working directory for a role from bound instances or explicit launch specs.
-    public func resolvedWorkingDirectory(for roleID: UUID?, in instances: [AgentWorkflowInstance]) -> String? {
+    /// Best-effort resolved working directory for a role from bound instances, launch
+    /// specs, workflow target directory and optional session directories.
+    public func resolvedWorkingDirectory(
+        for roleID: UUID?,
+        in instances: [AgentWorkflowInstance],
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    ) -> String? {
         guard let roleID else { return nil }
         if let bound = instance(for: roleID, in: instances) {
             return bound.workingDirectory
@@ -574,19 +610,35 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
         if let explicit = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
             return explicit
         }
-        if spec.destination == .followBoundRole {
+        if let target = normalizedWorkingDirectoryInput {
+            return target
+        }
+        switch spec.destination {
+        case .followBoundRole:
             switch followDestinationSource(for: roleID, in: instances) {
             case let .boundInstance(bound):
                 return bound.workingDirectory
-            case let .existingRoom(_, dir):
-                return dir
+            case let .existingRoom(session, dir):
+                if let dir = dir?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+                    return dir
+                }
+                if let roomDir = sessionDirectories[session]?.trimmingCharacters(in: .whitespacesAndNewlines), !roomDir.isEmpty {
+                    return roomDir
+                }
+                return nil
             case let .explicitDirectory(dir):
                 return dir
             case nil:
                 return nil
             }
+        case .existingRoom:
+            if let session = spec.session, let roomDir = sessionDirectories[session]?.trimmingCharacters(in: .whitespacesAndNewlines), !roomDir.isEmpty {
+                return roomDir
+            }
+            return nil
+        case .newRoom:
+            return nil
         }
-        return nil
     }
 
     public var usesSteps: Bool {
@@ -644,6 +696,14 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
             Set(targets.values.map(\.agentID)).count == targets.count else {
             throw AgentWorkflowError("Choose distinct Agent tabs on this Host.")
         }
+        if let workingDirectory {
+            guard
+                !workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                workingDirectory.utf8.count <= 4_096,
+                !workingDirectory.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                throw AgentWorkflowError("Use a valid workflow target working directory up to 4096 bytes.")
+            }
+        }
         if let launchSpecs = agentLaunchSpecs {
             let roleIDs = Set(agents.map(\.id))
             guard Set(launchSpecs.keys).isSubset(of: roleIDs) else {
@@ -653,7 +713,7 @@ public struct AgentWorkflowDefinition: Codable, Equatable, Identifiable, Sendabl
                 guard targets[roleID] == nil else {
                     throw AgentWorkflowError("A role cannot both bind an existing Agent and auto-create a new Agent.")
                 }
-                try spec.validate()
+                try spec.validate(fallbackWorkingDirectory: workingDirectory)
             }
         }
         guard revision > 0, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

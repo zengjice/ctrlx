@@ -32,11 +32,74 @@ enum AgentWorkflowOccupancy: Equatable {
 }
 
 @MainActor
+struct AgentWorkflowDirectoryWarningBanner: View {
+    enum Context {
+        case editor
+        case detail
+        case start
+    }
+
+    let check: AgentWorkflowDirectoryCheck
+    let context: Context
+
+    private var title: String {
+        check.deviatesFromTargetDirectory
+            ? "Role directories differ from workflow target"
+            : "Roles are in different directories"
+    }
+
+    private var guidance: String {
+        switch context {
+        case .editor:
+            return "You can still save this configuration and adjust Agents before starting."
+        case .detail:
+            return check.requiresConfirmation
+                ? "Starting will require confirmation or matching directories."
+                : "Verify these directories are intentional before starting."
+        case .start:
+            return check.requiresConfirmation
+                ? "Choose Agents in the same directory or confirm running across different directories below."
+                : "Verify these directories are intentional before starting."
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, symbol: .exclamationmarkTriangle)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.orange)
+            if let target = check.targetDirectory {
+                Text("Target: \(target)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+            }
+            ForEach(check.roles) { role in
+                let isDifferent = role.differsFromTarget || role.differsFromPeers
+                let pathText = role.rawDirectory ?? "Directory unknown (resolved on Host)"
+                Text("\(role.roleName): \(pathText)")
+                    .font(.caption)
+                    .foregroundStyle(isDifferent ? Color.orange : Color.secondary)
+                    .textSelection(.enabled)
+            }
+            Text(guidance)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("workflow-directory-warning")
+    }
+}
+
+@MainActor
 struct AgentWorkflowRoles: View {
     @Binding var definition: AgentWorkflowDefinition
     let instances: [AgentWorkflowInstance]
     var occupancy: AgentWorkflowOccupancy = .unknown
     var checkingOccupancy = false
+    var directoryCheck: AgentWorkflowDirectoryCheck?
+    var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     var editable = false
     let chooseAgent: (AgentWorkflowParticipant) -> Void
     var configureAutoCreate: ((AgentWorkflowParticipant) -> Void)?
@@ -48,6 +111,8 @@ struct AgentWorkflowRoles: View {
             let instance = definition.instance(for: role.id, in: instances)
             let launchSpec = definition.launchSpec(for: role.id)
             let occupied = instance.flatMap { occupancy.occupyingRun(for: $0) }
+            let roleDirectory = directoryCheck?.roles.first { $0.roleID == role.id }
+            let directoryDiffers = roleDirectory?.differsFromTarget == true || roleDirectory?.differsFromPeers == true
             VStack(alignment: .leading, spacing: 8) {
                 if editable {
                     TextField("Role name", text: Binding(get: {
@@ -71,6 +136,13 @@ struct AgentWorkflowRoles: View {
                         statusPill(for: instance, occupied: occupied)
                             .accessibilityIdentifier("workflow-role-status-\(role.id)")
                     }
+                    Text(instance.workingDirectory)
+                        .font(.caption)
+                        .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("workflow-role-directory-\(role.id)")
                     if let occupied {
                         Text("Reserved by “\(occupied.name)” (\(occupied.status.title)). Choose another Agent or finish that run first.")
                             .font(.caption).foregroundStyle(.orange)
@@ -90,8 +162,10 @@ struct AgentWorkflowRoles: View {
                         Text(launchSpec.summaryText)
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    Text(launchDestinationSummary(launchSpec))
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(launchDestinationSummary(launchSpec, roleID: role.id, roleDirectory: roleDirectory))
+                        .font(.caption)
+                        .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
+                        .accessibilityIdentifier("workflow-role-directory-\(role.id)")
                 } else {
                     Text(definition.agentTargets?[role.id] == nil ? "No Agent assigned" : "Agent unavailable")
                         .font(.caption)
@@ -129,16 +203,33 @@ struct AgentWorkflowRoles: View {
         }
     }
 
-    private func launchDestinationSummary(_ spec: AgentWorkflowAgentLaunchSpec) -> String {
-        let dir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dirSuffix = (dir?.isEmpty == false) ? " · \(dir!)" : ""
+    private func launchDestinationSummary(
+        _ spec: AgentWorkflowAgentLaunchSpec,
+        roleID: UUID,
+        roleDirectory: AgentWorkflowDirectoryCheck.RoleDirectory?
+    ) -> String {
+        let explicit = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workflowTarget = definition.normalizedWorkingDirectoryInput
+        let resolvedDir = roleDirectory?.rawDirectory
+            ?? definition.resolvedWorkingDirectory(for: roleID, in: instances, sessionDirectories: sessionDirectories)
+        let dirSuffix = if let explicit, !explicit.isEmpty {
+            " · \(explicit)"
+        } else if let workflowTarget {
+            " · workflow target \(workflowTarget)"
+        } else if let resolvedDir, !resolvedDir.isEmpty {
+            " · \(resolvedDir)"
+        } else {
+            ""
+        }
         switch spec.destination {
         case .followBoundRole:
             return dirSuffix.isEmpty
-                ? "Creates on demand · same Room & directory as bound role"
+                ? "Creates on demand · same Room & directory as bound role (resolved on Host)"
                 : "Creates on demand · same Room\(dirSuffix)"
         case .existingRoom:
-            return "Creates on demand · existing Room\(dirSuffix)"
+            return dirSuffix.isEmpty
+                ? "Creates on demand · existing Room (directory resolved on Host)"
+                : "Creates on demand · existing Room\(dirSuffix)"
         case .newRoom:
             let room = spec.roomName?.trimmingCharacters(in: .whitespacesAndNewlines)
             let roomLabel = (room?.isEmpty == false) ? "new Room “\(room!)”" : "new Room"

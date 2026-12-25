@@ -11,7 +11,9 @@ extension AppCoordinator {
     func localWorkflowEndpoint() -> AgentWorkflowEndpoint {
         AgentWorkflowEndpoint(
             id: "local", name: "This Mac", connected: { true },
-            supported: { true }
+            supported: { true },
+            supportsDirectoryGuard: { true },
+            hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
         ) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await handleAgentWorkflowRequest(request)
@@ -222,6 +224,9 @@ extension AppCoordinator {
             }, validateAutoCreateRoles: { [weak self] definition, instances in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await validateWorkflowAutoCreateRoles(definition, instances: instances)
+            }, livePaneSnapshot: { [weak self] in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await workflowLivePaneSnapshot()
             }, automaticResume: automaticResume, retryConfiguration: { [settings = self.settings] in
                 await MainActor.run { settings.workflowRetryConfiguration }
             }, stallConfiguration: { [settings = self.settings] in

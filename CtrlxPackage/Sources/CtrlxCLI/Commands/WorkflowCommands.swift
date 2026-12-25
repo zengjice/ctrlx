@@ -497,15 +497,23 @@ struct WorkflowSaveCommand: ParsableCommand {
     static let configuration = CommandConfiguration(commandName: "save", abstract: "Save a workflow definition JSON file")
     @Option(name: .long, help: "Local JSON definition file") var file: String
     @Option(name: .long, help: "Expected revision for updates") var revision: Int?
+    @Flag(name: .customLong("clear-working-directory"), help: "Clear an existing workflow target working directory") var clearWorkingDirectory = false
     @OptionGroup var options: GlobalOptions
 
-    func run() throws {
+    func parameters() throws -> [String: JSONValue] {
         var params: [String: JSONValue] = try ["definition": readWorkflowDefinitionJSON(file)]
         if let revision {
             guard revision >= 1 else { throw ValidationError("--revision must be >= 1.") }
             params["revision"] = .int(revision)
         }
-        let response = try executeRequest(method: "workflow.save", params: params, options: options, timeoutSeconds: 30)
+        if clearWorkingDirectory {
+            params["clear_working_directory"] = .bool(true)
+        }
+        return params
+    }
+
+    func run() throws {
+        let response = try executeRequest(method: "workflow.save", params: parameters(), options: options, timeoutSeconds: 30)
         printResponse(response, json: options.json)
     }
 }
@@ -536,6 +544,7 @@ struct WorkflowStartCommand: ParsableCommand {
     @Option(name: .long, help: "JSON file mapping role UUIDs to AgentWorkflowTarget objects") var bindings: String?
     @Option(name: .customLong("launch-specs"), help: "JSON file mapping role UUIDs to AgentWorkflowAgentLaunchSpec auto-create configs") var launchSpecs: String?
     @Flag(name: .long, help: "Enable completion notifications for this workflow run") var notify = false
+    @Flag(name: .customLong("allow-directory-mismatch"), help: "Confirm running this workflow across differing role or target directories") var allowDirectoryMismatch = false
     @OptionGroup var options: GlobalOptions
 
     func parameters() throws -> [String: JSONValue] {
@@ -576,6 +585,9 @@ struct WorkflowStartCommand: ParsableCommand {
         }
         if notify {
             params["notify"] = .bool(true)
+        }
+        if allowDirectoryMismatch {
+            params["allow_directory_mismatch"] = .bool(true)
         }
         return params
     }

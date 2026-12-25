@@ -56,9 +56,9 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case terminal(WorkspacePaneIdentity)
         case definitions(offset: Int)
         case definition(UUID)
-        case save(AgentWorkflowDefinition, expectedRevision: Int?)
+        case save(AgentWorkflowDefinition, expectedRevision: Int?, clearWorkingDirectory: Bool? = nil)
         case deleteDefinition(UUID, expectedRevision: Int)
-        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil)
+        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil, allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil)
         case runs(offset: Int)
         case run(UUID)
         case acknowledgeNotification(runID: UUID, eventID: UUID)
@@ -394,13 +394,15 @@ public struct AgentWorkflowStartRejection: Codable, Equatable, Sendable, Localiz
 
     public let message: String
     public let conflicts: [Conflict]
+    public let directoryMismatch: AgentWorkflowDirectoryCheck?
     public var errorDescription: String? {
         message
     }
 
-    public init(_ message: String, conflicts: [Conflict] = []) {
+    public init(_ message: String, conflicts: [Conflict] = [], directoryMismatch: AgentWorkflowDirectoryCheck? = nil) {
         self.message = message
         self.conflicts = conflicts
+        self.directoryMismatch = directoryMismatch
     }
 }
 

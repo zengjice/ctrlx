@@ -172,6 +172,7 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsFileTabInitialDirectory: Bool?
     public let supportsWorkflowStartAttachmentMerge: Bool?
     public let supportsWorkflowStartNotify: Bool?
+    public let supportsWorkflowDirectoryGuard: Bool?
     public let supportsArchivedAgents: Bool?
     public let archivedAgentsRevision: UUID?
 
@@ -278,6 +279,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsFileTabInitialDirectory
         case supportsWorkflowStartAttachmentMerge
         case supportsWorkflowStartNotify
+        case supportsWorkflowDirectoryGuard
         case supportsArchivedAgents
         case archivedAgentsRevision
     }
@@ -369,6 +371,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsFileTabInitialDirectory: Bool? = nil,
         supportsWorkflowStartAttachmentMerge: Bool? = nil,
         supportsWorkflowStartNotify: Bool? = nil,
+        supportsWorkflowDirectoryGuard: Bool? = nil,
         supportsArchivedAgents: Bool? = nil,
         archivedAgentsRevision: UUID? = nil
     ) {
@@ -459,6 +462,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsFileTabInitialDirectory = supportsFileTabInitialDirectory
         self.supportsWorkflowStartAttachmentMerge = supportsWorkflowStartAttachmentMerge
         self.supportsWorkflowStartNotify = supportsWorkflowStartNotify
+        self.supportsWorkflowDirectoryGuard = supportsWorkflowDirectoryGuard
         self.supportsArchivedAgents = supportsArchivedAgents
         self.archivedAgentsRevision = archivedAgentsRevision
     }
@@ -555,6 +559,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsFileTabInitialDirectory: supportsFileTabInitialDirectory,
             supportsWorkflowStartAttachmentMerge: supportsWorkflowStartAttachmentMerge,
             supportsWorkflowStartNotify: supportsWorkflowStartNotify,
+            supportsWorkflowDirectoryGuard: supportsWorkflowDirectoryGuard,
             supportsArchivedAgents: supportsArchivedAgents,
             archivedAgentsRevision: archivedAgentsRevision
         )

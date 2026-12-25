@@ -25,6 +25,8 @@ actor AgentWorkflowService {
     let models: @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
     let launchCatalog: @Sendable (String?, String?, Bool) async throws -> AgentWorkflowLaunchCatalog
     private let validateAutoCreateRoles: @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities]
+    private let livePaneSnapshot: @Sendable () async throws -> AgentWorkflowLivePaneSnapshot
+    private let hostHomeDirectory: @Sendable () -> String?
     private var refreshing: Task<[AgentWorkflowInstance], Error>?
     private var monitoring: Task<Void, Never>?
     private var idleSince: [UUID: Date] = [:]
@@ -62,6 +64,8 @@ actor AgentWorkflowService {
             AgentWorkflowLaunchCatalog(engines: [], sessions: [])
         },
         validateAutoCreateRoles: @escaping @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities] = { _, _ in [:] },
+        livePaneSnapshot: @escaping @Sendable () async throws -> AgentWorkflowLivePaneSnapshot = { .init() },
+        hostHomeDirectory: @escaping @Sendable () -> String? = { FileManager.default.homeDirectoryForCurrentUser.path },
         now: @escaping @Sendable () -> Date = { Date() },
         automaticResume: AgentWorkflowAutoResume? = nil,
         retryConfiguration: @escaping @Sendable () async -> AgentWorkflowRetryConfiguration = { .init() },
@@ -84,6 +88,8 @@ actor AgentWorkflowService {
         self.models = models
         self.launchCatalog = launchCatalog
         self.validateAutoCreateRoles = validateAutoCreateRoles
+        self.livePaneSnapshot = livePaneSnapshot
+        self.hostHomeDirectory = hostHomeDirectory
         self.now = now
         self.automaticResume = automaticResume
         self.retryConfiguration = retryConfiguration
@@ -655,9 +661,16 @@ actor AgentWorkflowService {
         return try await task.value
     }
 
-    func save(_ definition: AgentWorkflowDefinition, expectedRevision: Int?) async throws -> AgentWorkflowDefinition {
-        try AgentWorkflowWire.validate(definition)
-        return try await store.saveDefinition(definition, expectedRevision: expectedRevision)
+    func save(
+        _ definition: AgentWorkflowDefinition,
+        expectedRevision: Int?,
+        clearWorkingDirectory: Bool? = nil
+    ) async throws -> AgentWorkflowDefinition {
+        try await store.saveDefinition(
+            definition,
+            expectedRevision: expectedRevision,
+            clearWorkingDirectory: clearWorkingDirectory
+        )
     }
 
     func deleteDefinition(id: UUID, expectedRevision: Int) async throws {
@@ -669,7 +682,8 @@ actor AgentWorkflowService {
         initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil,
         roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
         expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false,
-        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
+        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil,
+        allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil
     ) async throws -> AgentWorkflowRun {
         // A retry after a lost reply must return the original run even when the
         // Agent is now busy, the template changed, or a new scan is unavailable.
@@ -679,26 +693,15 @@ actor AgentWorkflowService {
                 initialInput: initialInput, roleBindings: roleBindings, roleLaunchSpecs: roleLaunchSpecs,
                 expectedInstances: expectedInstances,
                 notifyOnAgentCompletion: notifyOnAgentCompletion,
-                additionalAttachmentIDs: additionalAttachmentIDs
+                additionalAttachmentIDs: additionalAttachmentIDs,
+                allowDirectoryMismatch: allowDirectoryMismatch,
+                confirmedDirectoryFingerprint: confirmedDirectoryFingerprint
             ) {
             return existing
         }
-        if try await store.snapshot().definitions.first(where: { $0.id == definitionID })?.agentInstanceIDs.isEmpty == false {
-            _ = try await refreshInstancesCatalog()
-        }
-        let snapshot = try await store.snapshot()
-        var autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:]
-        if let saved = snapshot.definitions.first(where: { $0.id == definitionID }) {
-            let definition = try saved.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
-            for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
-                if let instance = definition.instance(for: participant.id, in: snapshot.instances) {
-                    try await checkInputOwner(instance.agentID)
-                }
-            }
-            if definition.agentLaunchSpecs?.isEmpty == false {
-                autoCreateCapabilities = try await validateAutoCreateRoles(definition, snapshot.instances)
-            }
-        }
+        // Run attachment and known-owner preflight BEFORE the final authoritative
+        // directory snapshot so directory changes during slow preflight cannot bypass
+        // confirmation or pin stale directories (R1).
         let attachments = try await store.definitionAttachments(
             id: definitionID,
             revision: expectedRevision,
@@ -706,6 +709,54 @@ actor AgentWorkflowService {
             additionalAttachmentIDs: additionalAttachmentIDs
         )
         try await attachmentReader.validate(attachments)
+        let preSnapshot = try await store.snapshot()
+        var checkedOwnerIDs: Set<AgentID> = []
+        var autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:]
+        var hasRoles = false
+        if let saved = preSnapshot.definitions.first(where: { $0.id == definitionID }) {
+            let definition = try saved.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+            hasRoles = !definition.agentInstanceIDs.isEmpty
+            for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
+                guard definition.agentLaunchSpecs?[participant.id] == nil else { continue }
+                if let agentID = definition.agentTargets?[participant.id]?.agentID {
+                    try await checkInputOwner(agentID)
+                    checkedOwnerIDs.insert(agentID)
+                }
+            }
+            if definition.agentLaunchSpecs?.isEmpty == false {
+                if hasRoles {
+                    _ = try await refreshInstancesCatalog()
+                }
+                let autoCreateSnapshot = try await store.snapshot()
+                autoCreateCapabilities = try await validateAutoCreateRoles(definition, autoCreateSnapshot.instances)
+            }
+        }
+        var needsRoomDirs = false
+        if hasRoles {
+            _ = try await refreshInstancesCatalog()
+            let postSnapshot = try await store.snapshot()
+            var checkedLegacyOwner = false
+            if let saved = postSnapshot.definitions.first(where: { $0.id == definitionID }) {
+                let definition = try saved.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                needsRoomDirs = Self.needsRoomSessionDirectories(definition)
+                for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
+                    if
+                        let instance = definition.instance(for: participant.id, in: postSnapshot.instances),
+                        checkedOwnerIDs.insert(instance.agentID).inserted {
+                        try await checkInputOwner(instance.agentID)
+                        checkedLegacyOwner = true
+                    }
+                }
+            }
+            if checkedLegacyOwner {
+                _ = try await refreshInstancesCatalog()
+            }
+        }
+        let currentPaneSnapshot: AgentWorkflowLivePaneSnapshot = if needsRoomDirs {
+            try await livePaneSnapshot()
+        } else {
+            .init()
+        }
         let run = try await store.start(
             definitionID: definitionID, expectedRevision: expectedRevision,
             requestID: requestID, now: now(), authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput,
@@ -713,10 +764,24 @@ actor AgentWorkflowService {
             expectedInstances: expectedInstances, autoCreateCapabilities: autoCreateCapabilities,
             retain: retain,
             notifyOnAgentCompletion: notifyOnAgentCompletion,
-            additionalAttachmentIDs: additionalAttachmentIDs
+            additionalAttachmentIDs: additionalAttachmentIDs,
+            sessionDirectories: currentPaneSnapshot.sessionDirectories,
+            livePaneDirectories: currentPaneSnapshot.paneDirectories,
+            hostHomeDirectory: hostHomeDirectory(),
+            allowDirectoryMismatch: allowDirectoryMismatch,
+            confirmedDirectoryFingerprint: confirmedDirectoryFingerprint
         )
         await schedule(run.id)
         return run
+    }
+
+    private static func needsRoomSessionDirectories(_ definition: AgentWorkflowDefinition) -> Bool {
+        guard definition.normalizedWorkingDirectoryInput == nil else { return false }
+        return definition.agentInstanceIDs.contains { roleID in
+            guard let spec = definition.launchSpec(for: roleID) else { return false }
+            guard spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false else { return false }
+            return spec.destination == .existingRoom
+        }
     }
 
     func decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool, operatorName: String = "Host") async throws -> AgentWorkflowRun {

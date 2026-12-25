@@ -305,6 +305,10 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     /// time (when `initialInput == nil`), preserved so retries stay idempotent even after the
     /// saved definition is edited or deleted while conflicting retries are still rejected (R69).
     var startAppendedAttachmentIDs: [UUID: [UUID]]?
+    /// Explicit one-shot directory-mismatch override supplied at start time (CLI/Orbie).
+    var startAllowDirectoryMismatch: [UUID: Bool]?
+    /// Confirmed directory fingerprint supplied by UI at start time for idempotent retries.
+    var startConfirmedDirectoryFingerprints: [UUID: String]?
     var pendingReceipts: [UUID: AgentWorkflowPendingReceipt]?
     var earlyCompletions: [UUID: [AgentWorkflowContinuationCompletion]]?
     var notifications: [UUID: AgentWorkflowNotification]?
@@ -570,11 +574,14 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         _ requestID: UUID, definitionID: UUID, revision: Int, initialInput: AgentWorkflowInput?,
         roleBindings: [UUID: AgentWorkflowTarget]?, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
         expectedInstances: [UUID: AgentWorkflowInstance]?,
-        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
+        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil,
+        allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil
     ) throws -> AgentWorkflowRun? {
         guard let run = runs.first(where: { $0.id == requestID }) else { return nil }
         let normalizedAdditional = AgentWorkflowStore.normalizedAttachmentIDs(additionalAttachmentIDs)
         let normalizedSpecs = roleLaunchSpecs?.isEmpty == true ? nil : roleLaunchSpecs
+        let normalizedAllowMismatch = allowDirectoryMismatch == true
+        let normalizedFingerprint = try AgentWorkflowStore.normalizedDirectoryFingerprint(confirmedDirectoryFingerprint)
         guard
             run.definition.id == definitionID, run.definition.revision == revision,
             initialInput == nil
@@ -583,6 +590,8 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             notifyOnAgentCompletion == nil || run.definition.notifyOnAgentCompletion == notifyOnAgentCompletion,
             Self.sameStartSelection(startSelections?[requestID], expectedInstances),
             startLaunchSpecs?[requestID] == normalizedSpecs,
+            (startAllowDirectoryMismatch?[requestID] ?? false) == normalizedAllowMismatch,
+            startConfirmedDirectoryFingerprints?[requestID] == normalizedFingerprint,
             roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key]?.agentID == $0.value.agentID }) ?? true else {
             throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
         }
@@ -646,6 +655,37 @@ struct AgentWorkflowCatalogChanged: LocalizedError, Sendable {
 /// Owns the single-Host ledger. Each mutation writes a complete atomic snapshot
 /// before exposing it; no await can interleave a check and its committed change.
 /// Terminal writes happen outside this actor, after the writing intent is saved.
+struct AgentWorkflowLivePaneSnapshot: Equatable, Sendable {
+    struct PaneKey: Hashable, Sendable {
+        let workspacePane: WorkspacePaneIdentity
+        let paneID: String
+
+        init(workspacePane: WorkspacePaneIdentity, paneID: String) {
+            self.workspacePane = workspacePane
+            self.paneID = paneID
+        }
+
+        init(_ instance: AgentWorkflowInstance) {
+            self.workspacePane = instance.workspacePane
+            self.paneID = instance.paneID
+        }
+    }
+
+    var sessionDirectories: [AgentWorkflowSessionReference: String]
+    /// Non-nil when derived from a live tmux `readWorkspacePanes()` snapshot.
+    /// Allows `start` to verify participating bound Agents' pane identities and
+    /// live directories from the exact same snapshot as Room directories (R1).
+    var paneDirectories: [PaneKey: String]?
+
+    init(
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        paneDirectories: [PaneKey: String]? = nil
+    ) {
+        self.sessionDirectories = sessionDirectories
+        self.paneDirectories = paneDirectories
+    }
+}
+
 actor AgentWorkflowStore {
     enum SubmissionDisposition {
         case ready
@@ -1478,17 +1518,31 @@ actor AgentWorkflowStore {
     }
 
     @discardableResult
-    func saveDefinition(_ definition: AgentWorkflowDefinition, expectedRevision: Int?) throws -> AgentWorkflowDefinition {
+    func saveDefinition(
+        _ definition: AgentWorkflowDefinition,
+        expectedRevision: Int?,
+        clearWorkingDirectory: Bool? = nil
+    ) throws -> AgentWorkflowDefinition {
         var updated = try load()
         guard definition.hostID == hostID else { throw AgentWorkflowError("This workflow belongs to a different Host.") }
-        try validateAttachments(definition.attachmentIDs, in: updated)
-        let previousAttachments = updated.definitions.first { $0.id == definition.id }?.attachmentIDs ?? []
-        var saved = definition
+        let (normalizedDefinition, clearedByBlank) = definition.normalizingWorkingDirectoryForSave()
+        let effectiveClear = clearWorkingDirectory == true || clearedByBlank
+        guard !(clearWorkingDirectory == true && normalizedDefinition.workingDirectory != nil) else {
+            throw AgentWorkflowError("Cannot both set and clear a workflow target working directory.")
+        }
+        try validateAttachments(normalizedDefinition.attachmentIDs, in: updated)
+        let previousAttachments = updated.definitions.first { $0.id == normalizedDefinition.id }?.attachmentIDs ?? []
+        var saved = normalizedDefinition
         saved.rememberTargets(from: updated.instances)
         saved.migrateToRoles(from: updated.instancesForNames)
-        if let index = updated.definitions.firstIndex(where: { $0.id == definition.id }) {
+        if let index = updated.definitions.firstIndex(where: { $0.id == normalizedDefinition.id }) {
             guard expectedRevision == updated.definitions[index].revision else {
                 throw AgentWorkflowError("Another Viewer changed this workflow. Reload before saving.")
+            }
+            // Preserve an existing target directory when an older client omits the field
+            // rather than explicitly requesting a clear (D1).
+            if saved.workingDirectory == nil, !effectiveClear {
+                saved.workingDirectory = updated.definitions[index].workingDirectory
             }
             saved.revision = updated.definitions[index].revision + 1
             try AgentWorkflowWire.validate(saved)
@@ -1537,6 +1591,18 @@ actor AgentWorkflowStore {
         definition.initialInput.attachmentIDs = merged
     }
 
+    static func normalizedDirectoryFingerprint(_ value: String?) throws -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard
+            !trimmed.isEmpty,
+            trimmed.utf8.count <= 128,
+            !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw AgentWorkflowError("Invalid directory confirmation fingerprint.")
+        }
+        return trimmed
+    }
+
     @discardableResult
     func start(
         definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date,
@@ -1544,18 +1610,26 @@ actor AgentWorkflowStore {
         roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
         expectedInstances: [UUID: AgentWorkflowInstance]? = nil,
         autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:],
-        retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
+        retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil,
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        livePaneDirectories: [AgentWorkflowLivePaneSnapshot.PaneKey: String]? = nil,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        allowDirectoryMismatch: Bool? = nil,
+        confirmedDirectoryFingerprint: String? = nil
     ) throws -> AgentWorkflowRun {
         var updated = try load()
         let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
         let normalizedLaunchSpecs = roleLaunchSpecs?.isEmpty == true ? nil : roleLaunchSpecs
+        let normalizedFingerprint = try Self.normalizedDirectoryFingerprint(confirmedDirectoryFingerprint)
         if
             let existing = try updated.existingStart(
                 requestID, definitionID: definitionID, revision: expectedRevision,
                 initialInput: initialInput, roleBindings: roleBindings, roleLaunchSpecs: normalizedLaunchSpecs,
                 expectedInstances: expectedInstances,
                 notifyOnAgentCompletion: notifyOnAgentCompletion,
-                additionalAttachmentIDs: normalizedAdditional
+                additionalAttachmentIDs: normalizedAdditional,
+                allowDirectoryMismatch: allowDirectoryMismatch,
+                confirmedDirectoryFingerprint: normalizedFingerprint
             ) {
             return existing
         }
@@ -1599,8 +1673,23 @@ actor AgentWorkflowStore {
         guard conflicts.isEmpty else {
             throw AgentWorkflowStartRejection("These Agents already belong to an unfinished workflow.", conflicts: conflicts)
         }
-        let instances = definition.agents.compactMap { participant in
+        var instances = definition.agents.compactMap { participant in
             boundRoleIDs.contains(participant.id) ? definition.instance(for: participant.id, in: updated.instances) : nil
+        }
+        var instancesForDirectoryCheck = updated.instances
+        if let livePaneDirectories {
+            for index in instances.indices {
+                let key = AgentWorkflowLivePaneSnapshot.PaneKey(instances[index])
+                guard let liveDirectory = livePaneDirectories[key] else {
+                    throw AgentWorkflowStartRejection("The Agent pane changed before starting. Refresh Agents and try again.")
+                }
+                if instances[index].workingDirectory != liveDirectory {
+                    instances[index].workingDirectory = liveDirectory
+                    if let updatedIndex = instancesForDirectoryCheck.firstIndex(where: { $0.id == instances[index].id }) {
+                        instancesForDirectoryCheck[updatedIndex].workingDirectory = liveDirectory
+                    }
+                }
+            }
         }
         if let expectedInstances {
             guard
@@ -1616,16 +1705,76 @@ actor AgentWorkflowStore {
             }
             updated.startSelections?[requestID] = expectedInstances
         }
+        let directoryCheck = AgentWorkflowDirectoryCheck.evaluate(
+            definition: definition,
+            instances: instancesForDirectoryCheck,
+            sessionDirectories: sessionDirectories,
+            homeDirectory: hostHomeDirectory
+        )
+        var pinnedAutoCreateDirectories: [UUID: String] = [:]
+        for role in definition.agents where instanceIDs.contains(role.id) && definition.agentLaunchSpecs?[role.id] != nil {
+            guard
+                let rawDir = definition.resolvedWorkingDirectory(for: role.id, in: instancesForDirectoryCheck, sessionDirectories: sessionDirectories),
+                case let normalized = AgentWorkflowDirectoryPath.normalize(rawDir, homeDirectory: hostHomeDirectory),
+                !normalized.isEmpty else {
+                throw AgentWorkflowStartRejection("\(role.name): Could not determine the starting working directory for this auto-created role. Verify the target Room or directory and try again.")
+            }
+            pinnedAutoCreateDirectories[role.id] = normalized
+        }
         let execution = try AgentWorkflowExecution(
             definition: definition,
             instances: instances,
             id: requestID,
             now: now,
-            authorizationExpiresAt: authorizationExpiresAt
+            authorizationExpiresAt: authorizationExpiresAt,
+            pinnedAutoCreateDirectories: pinnedAutoCreateDirectories.isEmpty ? nil : pinnedAutoCreateDirectories
         )
         // Check Agent support after readiness so a missing capability is not
         // misreported as an unsupported image. No run has been committed yet.
         try validateStartAttachments(definition, instances: instances, autoCreateCapabilities: autoCreateCapabilities)
+        // Reject participating Agents whose working directory could not be verified
+        // whenever a target directory or strict cross-role check applies (R7).
+        let requiresDirectoryVerification = directoryCheck.normalizedTargetDirectory != nil
+            || (directoryCheck.isStrictScenario && instanceIDs.count > 1)
+        if requiresDirectoryVerification, directoryCheck.hasUnresolvedRoles {
+            let unresolvedNames = directoryCheck.roles
+                .filter { $0.source == .unresolved }
+                .map(\.roleName)
+                .joined(separator: ", ")
+            let suffix = unresolvedNames.isEmpty ? "" : " (\(unresolvedNames))"
+            throw AgentWorkflowStartRejection(
+                "Could not verify the working directory for all participating Agents\(suffix). Refresh Agents or verify their panes before starting.",
+                directoryMismatch: directoryCheck.boundedForWire()
+            )
+        }
+        // Enforce directory consistency on the exact committed instance snapshot
+        // before creating the run (AC5, D2, D7, R4).
+        if let normalizedFingerprint {
+            guard normalizedFingerprint == directoryCheck.fingerprint else {
+                let bounded = directoryCheck.boundedForWire()
+                let message = directoryCheck.requiresConfirmation
+                    ? bounded.rejectionMessage()
+                    : "Role working directories changed after confirmation. Review the updated directories before starting."
+                throw AgentWorkflowStartRejection(message, directoryMismatch: bounded)
+            }
+        } else if directoryCheck.requiresConfirmation {
+            guard allowDirectoryMismatch == true else {
+                let bounded = directoryCheck.boundedForWire()
+                throw AgentWorkflowStartRejection(bounded.rejectionMessage(), directoryMismatch: bounded)
+            }
+        }
+        if allowDirectoryMismatch == true {
+            if updated.startAllowDirectoryMismatch == nil {
+                updated.startAllowDirectoryMismatch = [:]
+            }
+            updated.startAllowDirectoryMismatch?[requestID] = true
+        }
+        if let normalizedFingerprint {
+            if updated.startConfirmedDirectoryFingerprints == nil {
+                updated.startConfirmedDirectoryFingerprints = [:]
+            }
+            updated.startConfirmedDirectoryFingerprints?[requestID] = normalizedFingerprint
+        }
         updated.runs.append(execution.run)
         if retain {
             updated.retainedRunIDs = (updated.retainedRunIDs ?? []) + [requestID]
@@ -2112,6 +2261,8 @@ actor AgentWorkflowStore {
         updated.startSelections?[id] = nil
         updated.startLaunchSpecs?[id] = nil
         updated.startAppendedAttachmentIDs?[id] = nil
+        updated.startAllowDirectoryMismatch?[id] = nil
+        updated.startConfirmedDirectoryFingerprints?[id] = nil
         try commit(updated)
         cleanUnreferencedAttachments(removed.attachmentIDs)
     }

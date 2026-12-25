@@ -42,14 +42,26 @@ extension AgentWorkflowService {
                 throw AgentWorkflowError("This workflow configuration no longer exists.")
             }
             response.definition = definition
-        case let .save(definition, expectedRevision):
-            response.definition = try await save(definition, expectedRevision: expectedRevision)
+        case let .save(definition, expectedRevision, clearWorkingDirectory):
+            response.definition = try await save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
         case let .deleteDefinition(id, expectedRevision):
             try await deleteDefinition(id: id, expectedRevision: expectedRevision)
-        case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion, additionalAttachmentIDs):
+        case let .start(definitionID, expectedRevision, requestID, authorizationExpiresAt, initialInput, roleBindings, roleLaunchSpecs, notifyOnAgentCompletion, additionalAttachmentIDs, allowDirectoryMismatch, confirmedDirectoryFingerprint):
             let run: AgentWorkflowRun
             do {
-                run = try await start(definitionID: definitionID, expectedRevision: expectedRevision, requestID: requestID, authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput, roleBindings: roleBindings, roleLaunchSpecs: roleLaunchSpecs, notifyOnAgentCompletion: notifyOnAgentCompletion, additionalAttachmentIDs: additionalAttachmentIDs)
+                run = try await start(
+                    definitionID: definitionID,
+                    expectedRevision: expectedRevision,
+                    requestID: requestID,
+                    authorizationExpiresAt: authorizationExpiresAt,
+                    initialInput: initialInput,
+                    roleBindings: roleBindings,
+                    roleLaunchSpecs: roleLaunchSpecs,
+                    notifyOnAgentCompletion: notifyOnAgentCompletion,
+                    additionalAttachmentIDs: additionalAttachmentIDs,
+                    allowDirectoryMismatch: allowDirectoryMismatch,
+                    confirmedDirectoryFingerprint: confirmedDirectoryFingerprint
+                )
             } catch let rejection as AgentWorkflowStartRejection {
                 response.startRejection = rejection
                 break

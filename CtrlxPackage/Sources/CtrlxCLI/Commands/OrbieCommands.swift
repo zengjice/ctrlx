@@ -721,6 +721,7 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
     @Option(name: .customLong("parent-message-id"), transform: parseOrbieUUID) var parentMessageID: UUID?
     @Flag(name: .customLong("no-summarize")) var noSummarize = false
     @Flag(name: .long, help: "Notify when the workflow run completes or requires attention") var notify = false
+    @Flag(name: .customLong("allow-directory-mismatch"), help: "Confirm running this workflow across differing role or target directories") var allowDirectoryMismatch = false
     @OptionGroup var target: OrbieWorkflowControlOptions
     @Option(transform: parseOrbieUUID) var requestID: UUID
     @Option var expiresAt: String
@@ -746,6 +747,9 @@ struct OrbieWorkflowsStartCommand: OrbieRPCCommand {
         }
         if notify {
             p["notify"] = .bool(true)
+        }
+        if allowDirectoryMismatch {
+            p["allowDirectoryMismatch"] = .bool(true)
         }
         guard task == nil || taskFile == nil else { throw ValidationError("Choose --task or --task-file.") }
         let text: String?
@@ -899,6 +903,7 @@ struct OrbieWorkflowsSaveCommand: OrbieRPCCommand {
     static let configuration = CommandConfiguration(commandName: "save", abstract: "Save a validated definition; does not start it")
     @OptionGroup var input: OrbieWorkflowFileOptions
     @Option var revision: Int?
+    @Flag(name: .customLong("clear-working-directory"), help: "Clear an existing workflow target working directory") var clearWorkingDirectory = false
     @OptionGroup var options: GlobalOptions
     var method: String {
         "orbie.workflows.save"
@@ -908,6 +913,9 @@ struct OrbieWorkflowsSaveCommand: OrbieRPCCommand {
         var p = try input.parameters()
         if let revision {
             p["revision"] = .int(revision)
+        }
+        if clearWorkingDirectory {
+            p["clearWorkingDirectory"] = .bool(true)
         }
         return p
     }

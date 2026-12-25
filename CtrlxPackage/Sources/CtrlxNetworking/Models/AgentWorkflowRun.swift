@@ -267,6 +267,9 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     public var loopExitRequest: AgentWorkflowFinishRequest?
     /// Tracks lazily provisioned auto-create roles by role UUID.
     public var provisionedRoles: [UUID: AgentWorkflowProvisionedRole]?
+    /// Resolved working directories pinned at start time for auto-created roles so
+    /// delayed provisioning and restarts never silently drift to another directory.
+    public var pinnedAutoCreateDirectories: [UUID: String]?
 
     public var hasExitedLoop: Bool {
         guard let request = loopExitRequest else { return false }

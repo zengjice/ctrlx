@@ -5556,6 +5556,7 @@
                     supportsFileTabInitialDirectory: true,
                     supportsWorkflowStartAttachmentMerge: true,
                     supportsWorkflowStartNotify: true,
+                    supportsWorkflowDirectoryGuard: true,
                     supportsArchivedAgents: true,
                     archivedAgentsRevision: await self?.archivedAgents.revision
                 )

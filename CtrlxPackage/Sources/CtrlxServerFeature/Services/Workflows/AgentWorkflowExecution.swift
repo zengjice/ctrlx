@@ -11,7 +11,8 @@ struct AgentWorkflowExecution: Sendable {
         instances: [AgentWorkflowInstance],
         id: UUID = UUID(),
         now: Date,
-        authorizationExpiresAt: Date
+        authorizationExpiresAt: Date,
+        pinnedAutoCreateDirectories: [UUID: String]? = nil
     ) throws {
         try definition.validate()
         var definition = definition.resolvingAgents(in: instances)
@@ -50,13 +51,15 @@ struct AgentWorkflowExecution: Sendable {
                 throw AgentWorkflowStartRejection("\(instance.displayName): \(issue)")
             }
         }
-        self.run = AgentWorkflowRun(
+        var newRun = AgentWorkflowRun(
             id: id,
             definition: definition,
             instances: instances,
             createdAt: now,
             authorizationExpiresAt: authorizationExpiresAt
         )
+        newRun.pinnedAutoCreateDirectories = pinnedAutoCreateDirectories?.isEmpty == false ? pinnedAutoCreateDirectories : nil
+        self.run = newRun
     }
 
     init(validating run: AgentWorkflowRun) throws {
@@ -1263,10 +1266,32 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    static func verifyPinnedDirectory(
+        roleName: String,
+        actualDirectory: String?,
+        pinnedDirectory: String?,
+        homeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path
+    ) throws {
+        guard let pinned = pinnedDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !pinned.isEmpty else {
+            return
+        }
+        let expectedNorm = AgentWorkflowDirectoryPath.normalize(pinned, homeDirectory: homeDirectory)
+        guard
+            let actual = actualDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !actual.isEmpty else {
+            throw AgentWorkflowError("\(roleName): Could not verify the auto-created Agent's working directory against the pinned start directory '\(pinned)'.")
+        }
+        let actualNorm = AgentWorkflowDirectoryPath.normalize(actual, homeDirectory: homeDirectory)
+        guard actualNorm == expectedNorm else {
+            throw AgentWorkflowError("\(roleName): The auto-created Agent is in '\(actual)' instead of the pinned start directory '\(pinned)'. Adjust its directory or start a new run.")
+        }
+    }
+
     mutating func bindProvisionedRole(
         roleID: UUID,
         instance: AgentWorkflowInstance,
-        launchedModelSelection: AgentModelSelection? = nil
+        launchedModelSelection: AgentModelSelection? = nil,
+        homeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path
     ) throws {
         guard run.status == .running else {
             throw AgentWorkflowError("Only a running workflow can bind an auto-created Agent.")
@@ -1277,6 +1302,13 @@ struct AgentWorkflowExecution: Sendable {
         guard run.definition.agentLaunchSpecs?[roleID] != nil else {
             throw AgentWorkflowError("This role is not configured for runtime auto-creation.")
         }
+        let roleName = run.definition.agents.first { $0.id == roleID }?.name ?? instance.displayName
+        try Self.verifyPinnedDirectory(
+            roleName: roleName,
+            actualDirectory: instance.workingDirectory,
+            pinnedDirectory: run.pinnedAutoCreateDirectories?[roleID],
+            homeDirectory: homeDirectory
+        )
         guard
             instance.hostID == run.definition.hostID,
             !run.instances.contains(where: { $0.agentID == instance.agentID }),

@@ -18,6 +18,11 @@ struct AgentWorkflowStartView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var definition: AgentWorkflowDefinition?
     @State private var instances: [AgentWorkflowInstance] = []
+    @State private var hasLoadedInstances = false
+    @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    @State private var refreshingSessionDirectories = false
+    @State private var hasLoadedSessionDirectories = false
+    @State private var sessionDirectoriesError: String?
     @State private var occupancy: AgentWorkflowOccupancy
     @State private var refreshingAgents = false
     @State private var refreshingOccupancy = false
@@ -41,6 +46,8 @@ struct AgentWorkflowStartView: View {
     @State private var expiresAt = Date().addingTimeInterval(86_400)
     @State private var pendingStart: ManageAgentWorkflows.Operation?
     @State private var startRejection: AgentWorkflowStartRejection?
+    @State private var rejectedDirectoryFallback: AgentWorkflowDirectoryCheck?
+    @State private var confirmedDirectoryFingerprint: String?
     @State private var loadRetry = 0
     @State private var error: String?
 
@@ -75,17 +82,162 @@ struct AgentWorkflowStartView: View {
         pendingStart == nil && createdAgent != nil
     }
 
+    private var localDirectoryCheck: AgentWorkflowDirectoryCheck? {
+        guard let definition else { return nil }
+        return AgentWorkflowDirectoryCheck.evaluate(
+            definition: definition,
+            instances: instances,
+            sessionDirectories: sessionDirectories,
+            homeDirectory: endpoint.hostHomeDirectory
+        )
+    }
+
+    private var directoryCheck: AgentWorkflowDirectoryCheck? {
+        guard let local = localDirectoryCheck else { return nil }
+        if let fallback = rejectedDirectoryFallback {
+            return fallback
+        }
+        return local
+    }
+
+    private var needsSessionDirectories: Bool {
+        guard let definition else { return false }
+        return definition.agentInstanceIDs.contains { roleID in
+            guard let spec = definition.launchSpec(for: roleID) else { return false }
+            return spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                && definition.normalizedWorkingDirectoryInput == nil
+                && (spec.destination == .existingRoom || spec.destination == .followBoundRole)
+        }
+    }
+
+    private var requiresLegacyHostDirectoryVerification: Bool {
+        guard !endpoint.supportsDirectoryGuard, let definition else { return false }
+        return definition.normalizedWorkingDirectoryInput != nil
+            || (AgentWorkflowDirectoryCheck.isStrictScenario(definition.template?.scenarioID) && definition.agentInstanceIDs.count > 1)
+    }
+
+    private var legacyHostDirectoryVerificationBlockMessage: String? {
+        guard pendingStart == nil, requiresLegacyHostDirectoryVerification else { return nil }
+        if !hasLoadedInstances || refreshingAgents || (needsSessionDirectories && (!hasLoadedSessionDirectories || refreshingSessionDirectories)) {
+            if let agentError, !refreshingAgents {
+                return "Could not verify role directories on this Host Mac (\(agentError)). Retry or update CtrlX on that Mac."
+            }
+            if needsSessionDirectories, let sessionDirectoriesError, !refreshingSessionDirectories {
+                return "Could not verify Room directories on this Host Mac (\(sessionDirectoriesError)). Retry or update CtrlX on that Mac."
+            }
+            return "Checking role working directories before starting on this Host Mac…"
+        }
+        if let agentError {
+            return "Could not verify role directories on this Host Mac (\(agentError)). Retry or update CtrlX on that Mac."
+        }
+        if needsSessionDirectories, let sessionDirectoriesError {
+            return "Could not verify Room directories on this Host Mac (\(sessionDirectoriesError)). Retry or update CtrlX on that Mac."
+        }
+        if directoryCheck?.hasUnresolvedRoles == true {
+            return "Could not confirm all participating role directories on this Host Mac. Refresh Agents, choose available Agents in the same directory, or update CtrlX on that Mac."
+        }
+        return nil
+    }
+
+    private var canClearDirectoryRejection: Bool {
+        hasLoadedInstances
+            && agentError == nil
+            && (!needsSessionDirectories || (hasLoadedSessionDirectories && sessionDirectoriesError == nil))
+            && localDirectoryCheck?.hasUnresolvedRoles == false
+    }
+
+    private var blocksStartForDirectoryMismatch: Bool {
+        guard pendingStart == nil else { return false }
+        if legacyHostDirectoryVerificationBlockMessage != nil {
+            return true
+        }
+        if rejectedDirectoryFallback != nil {
+            return true
+        }
+        guard let check = directoryCheck, check.requiresConfirmation else { return false }
+        if !endpoint.supportsDirectoryGuard {
+            return true
+        }
+        return confirmedDirectoryFingerprint != check.fingerprint
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 if let definition {
+                    let currentDirectoryCheck = directoryCheck
                     if !definition.agents.isEmpty {
                         Section("Roles for this run") {
+                            if let legacyBlock = legacyHostDirectoryVerificationBlockMessage {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(legacyBlock)
+                                        .font(.caption).foregroundStyle(.orange)
+                                        .accessibilityIdentifier("workflow-start-legacy-host-directory-pending")
+                                    if !refreshingAgents, !refreshingSessionDirectories {
+                                        Button("Retry directory check") {
+                                            Task {
+                                                _ = await refreshInstances()
+                                                if needsSessionDirectories {
+                                                    _ = await refreshSessionDirectories()
+                                                }
+                                            }
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(busy || importing || !endpoint.isConnected)
+                                        .accessibilityIdentifier("workflow-start-retry-directory-check")
+                                    }
+                                }
+                            } else if rejectedDirectoryFallback != nil {
+                                Text("Could not confirm the latest role working directories. Refresh directories or choose another Agent before starting.")
+                                    .font(.caption).foregroundStyle(.orange)
+                                    .accessibilityIdentifier("workflow-start-directory-refresh-required")
+                            } else if let currentDirectoryCheck, currentDirectoryCheck.hasWarning {
+                                AgentWorkflowDirectoryWarningBanner(check: currentDirectoryCheck, context: .start)
+                                if currentDirectoryCheck.requiresConfirmation {
+                                    if endpoint.supportsDirectoryGuard {
+                                        Toggle(
+                                            "Run across different directories for this run",
+                                            isOn: Binding(
+                                                get: { confirmedDirectoryFingerprint == currentDirectoryCheck.fingerprint },
+                                                set: { confirmedDirectoryFingerprint = $0 ? currentDirectoryCheck.fingerprint : nil }
+                                            )
+                                        )
+                                        .disabled(busy || pendingStart != nil)
+                                        .accessibilityIdentifier("workflow-start-confirm-directory-mismatch")
+                                    } else {
+                                        Text("Update CtrlX on this Host Mac to confirm cross-directory runs, or choose Agents in the same directory.")
+                                            .font(.caption).foregroundStyle(.orange)
+                                            .accessibilityIdentifier("workflow-start-legacy-host-directory-block")
+                                    }
+                                }
+                            }
+                            if currentDirectoryCheck?.hasWarning == true || startRejection?.directoryMismatch != nil || rejectedDirectoryFallback != nil {
+                                Button("Refresh directories") {
+                                    Task {
+                                        let instancesOK = await refreshInstances(clearingDirectoryRejection: false)
+                                        let sessionsOK = needsSessionDirectories
+                                            ? await refreshSessionDirectories(clearingDirectoryRejection: false)
+                                            : true
+                                        if instancesOK, sessionsOK, canClearDirectoryRejection {
+                                            rejectedDirectoryFallback = nil
+                                            if startRejection?.directoryMismatch != nil {
+                                                startRejection = nil
+                                                confirmedDirectoryFingerprint = nil
+                                            }
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(busy || importing || refreshingAgents || refreshingSessionDirectories || pendingStart != nil || !endpoint.isConnected)
+                                .accessibilityIdentifier("workflow-start-refresh-directories")
+                            }
                             AgentWorkflowRoles(
                                 definition: Binding(get: { self.definition ?? definition }, set: { self.definition = $0 }),
                                 instances: instances,
                                 occupancy: occupancy,
                                 checkingOccupancy: refreshingOccupancy,
+                                directoryCheck: currentDirectoryCheck,
+                                sessionDirectories: sessionDirectories,
                                 chooseAgent: { choosingRoleAgent = $0 },
                                 configureAutoCreate: { role in
                                     guard !busy, !importing, pendingStart == nil else { return }
@@ -146,6 +298,11 @@ struct AgentWorkflowStartView: View {
                     Section {
                         Text("\(definition.name) · \(definition.nodes.count) steps")
                         LabeledContent("Host", value: endpoint.name)
+                        if let targetDir = definition.normalizedWorkingDirectoryInput {
+                            LabeledContent("Target directory", value: targetDir)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("workflow-start-target-directory")
+                        }
                         DisclosureGroup("Workflow map and actions") {
                             AgentWorkflowDiagram(definition: definition)
                             ForEach(Array(definition.nodes.enumerated()), id: \.element.id) { index, node in
@@ -160,8 +317,14 @@ struct AgentWorkflowStartView: View {
                             if let agent = definition.instance(for: role.id, in: instances) {
                                 LabeledContent(role.name, value: agent.workingDirectory).textSelection(.enabled)
                             } else if let spec = definition.launchSpec(for: role.id) {
-                                let dir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
-                                let value = (dir?.isEmpty == false) ? "\(spec.summaryText) · \(dir!)" : spec.summaryText
+                                let resolved = definition.resolvedWorkingDirectory(
+                                    for: role.id,
+                                    in: instances,
+                                    sessionDirectories: sessionDirectories
+                                )
+                                let value = (resolved?.isEmpty == false)
+                                    ? "\(spec.summaryText) · \(resolved!)"
+                                    : "\(spec.summaryText) · directory resolved on Host"
                                 LabeledContent(role.name, value: "Auto-create · \(value)").textSelection(.enabled)
                             }
                         }
@@ -226,7 +389,7 @@ struct AgentWorkflowStartView: View {
                     .keyboardShortcut(.return, modifiers: .command)
                     .help(pendingStart == nil ? "Start workflow (⌘↩)" : "Retry start (⌘↩)")
                     #endif
-                    .disabled(definition == nil || busy || importing || !endpoint.isConnected || blocksInitialStartForNewAgent)
+                    .disabled(definition == nil || busy || importing || !endpoint.isConnected || blocksInitialStartForNewAgent || blocksStartForDirectoryMismatch)
                     .accessibilityIdentifier("workflow-start-confirm")
                 }
                 ToolbarItem(placement: .cancellationAction) {
@@ -255,6 +418,7 @@ struct AgentWorkflowStartView: View {
                     hostID: hostID,
                     role: role,
                     initial: definition.launchSpec(for: role.id),
+                    workflowWorkingDirectory: definition.workingDirectory,
                     allowsRemoval: false
                 ) { spec in
                     if creatingRoleID == role.id {
@@ -277,7 +441,7 @@ struct AgentWorkflowStartView: View {
                     error: agentError,
                     refresh: {
                         occupancyRefreshRequest += 1
-                        await refreshInstances()
+                        _ = await refreshInstances()
                     }
                 ) { instance in
                     if creatingRoleID == role.id {
@@ -331,7 +495,7 @@ struct AgentWorkflowStartView: View {
         .task(id: createdAgent) {
             guard createdAgent != nil else { return }
             for _ in 0..<10 {
-                await refreshInstances()
+                _ = await refreshInstances()
                 guard createdAgent != nil, !Task.isCancelled else { return }
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
@@ -340,12 +504,25 @@ struct AgentWorkflowStartView: View {
             guard let activeImport else { return }
             await activeImport.perform()
         }
+        .onChange(of: directoryCheck?.fingerprint) { _, newFingerprint in
+            if confirmedDirectoryFingerprint != newFingerprint {
+                confirmedDirectoryFingerprint = nil
+            }
+        }
+        .task(id: needsSessionDirectories) {
+            guard needsSessionDirectories else { return }
+            _ = await refreshSessionDirectories(clearingDirectoryRejection: false)
+        }
         .task(id: "\(definition?.agents.isEmpty ?? true):\(occupancyRefreshRequest)") {
             guard definition?.agents.isEmpty == false else { return }
             await refreshOccupancy()
         }
         .task(id: loadRetry) {
             error = nil
+            hasLoadedInstances = false
+            hasLoadedSessionDirectories = false
+            sessionDirectoriesError = nil
+            rejectedDirectoryFallback = nil
             do {
                 let response = try await endpoint.request(.definition(definitionID), hostID: hostID)
                 guard let value = response.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
@@ -370,8 +547,10 @@ struct AgentWorkflowStartView: View {
                 definition = value
                 input = effectiveInput
                 attachments = Dictionary(uniqueKeysWithValues: metadata.map { ($0.id, $0) })
-                if !value.agents.isEmpty {
-                    await refreshInstances()
+                if value.agents.isEmpty {
+                    hasLoadedInstances = true
+                } else {
+                    _ = await refreshInstances(clearingDirectoryRejection: false)
                 }
             } catch {
                 if !Task.isCancelled {
@@ -381,14 +560,16 @@ struct AgentWorkflowStartView: View {
         }
     }
 
-    private func refreshInstances() async {
-        guard !refreshingAgents else { return }
+    @discardableResult
+    private func refreshInstances(clearingDirectoryRejection: Bool = true) async -> Bool {
+        guard !refreshingAgents else { return false }
         refreshingAgents = true
         defer { refreshingAgents = false }
         do {
             let values = try await endpoint.instances(hostID: hostID)
             try Task.checkCancellation()
             instances = values
+            hasLoadedInstances = true
             if let target = createdAgent, let instance = values.first(where: { target.matches($0) }) {
                 if let creatingRoleID {
                     updateRoleAssignment(for: creatingRoleID) { $0.bind(instance.target, to: creatingRoleID) }
@@ -397,10 +578,55 @@ struct AgentWorkflowStartView: View {
                 createdAgent = nil
             }
             agentError = nil
+            if
+                clearingDirectoryRejection,
+                startRejection?.directoryMismatch != nil || rejectedDirectoryFallback != nil,
+                canClearDirectoryRejection {
+                startRejection = nil
+                rejectedDirectoryFallback = nil
+                confirmedDirectoryFingerprint = nil
+            }
+            return true
         } catch {
             if !Task.isCancelled {
                 agentError = error.localizedDescription
             }
+            return false
+        }
+    }
+
+    @discardableResult
+    private func refreshSessionDirectories(clearingDirectoryRejection: Bool = true) async -> Bool {
+        guard !refreshingSessionDirectories else { return false }
+        refreshingSessionDirectories = true
+        defer { refreshingSessionDirectories = false }
+        do {
+            let response = try await endpoint.request(.launchCatalog(pluginID: nil, providerID: nil, refresh: true), hostID: hostID)
+            try Task.checkCancellation()
+            var map: [AgentWorkflowSessionReference: String] = [:]
+            for session in response.launchCatalog?.sessions ?? [] {
+                let ref = AgentWorkflowSessionReference(session.identity)
+                if map[ref] == nil {
+                    map[ref] = session.directory
+                }
+            }
+            sessionDirectories = map
+            hasLoadedSessionDirectories = true
+            sessionDirectoriesError = nil
+            if
+                clearingDirectoryRejection,
+                startRejection?.directoryMismatch != nil || rejectedDirectoryFallback != nil,
+                canClearDirectoryRejection {
+                startRejection = nil
+                rejectedDirectoryFallback = nil
+                confirmedDirectoryFingerprint = nil
+            }
+            return true
+        } catch {
+            if !Task.isCancelled {
+                sessionDirectoriesError = error.localizedDescription
+            }
+            return false
         }
     }
 
@@ -414,6 +640,8 @@ struct AgentWorkflowStartView: View {
         definition = updated
         if previousAgentID != currentAgentID || previousSpec != currentSpec {
             startRejection = nil
+            rejectedDirectoryFallback = nil
+            confirmedDirectoryFingerprint = nil
         }
     }
 
@@ -441,7 +669,16 @@ struct AgentWorkflowStartView: View {
     }
 
     private func start(_ definition: AgentWorkflowDefinition) {
-        guard !busy, !importing, !blocksInitialStartForNewAgent else { return }
+        guard !busy, !importing, !blocksInitialStartForNewAgent, !blocksStartForDirectoryMismatch else { return }
+        let confirmedFingerprint: String? = if
+            let check = directoryCheck,
+            check.requiresConfirmation,
+            endpoint.supportsDirectoryGuard,
+            confirmedDirectoryFingerprint == check.fingerprint {
+            check.fingerprint
+        } else {
+            nil
+        }
         let attempt = pendingStart ?? .start(
             definitionID: definition.id,
             expectedRevision: definition.revision,
@@ -449,10 +686,12 @@ struct AgentWorkflowStartView: View {
             authorizationExpiresAt: expiresAt,
             initialInput: input,
             roleBindings: definition.agentTargets,
-            roleLaunchSpecs: definition.agentLaunchSpecs
+            roleLaunchSpecs: definition.agentLaunchSpecs,
+            confirmedDirectoryFingerprint: confirmedFingerprint
         )
         pendingStart = attempt
         startRejection = nil
+        rejectedDirectoryFallback = nil
         error = nil
         busy = true
         Task {
@@ -467,13 +706,26 @@ struct AgentWorkflowStartView: View {
                     fromSplitSidebar: fromSplitSidebar
                 )
                 pendingStart = nil
+                confirmedDirectoryFingerprint = nil
+                rejectedDirectoryFallback = nil
                 // Run-owned images are retained; remove only discarded draft images.
                 await discard(importedIDs.subtracting(Set(input.attachmentIDs)))
                 importedIDs.removeAll()
                 dismiss()
             } catch let rejection as AgentWorkflowStartRejection {
                 pendingStart = nil
+                confirmedDirectoryFingerprint = nil
                 startRejection = rejection
+                if let hostMismatch = rejection.directoryMismatch {
+                    rejectedDirectoryFallback = hostMismatch
+                    let instancesOK = await refreshInstances(clearingDirectoryRejection: false)
+                    let sessionsOK = needsSessionDirectories
+                        ? await refreshSessionDirectories(clearingDirectoryRejection: false)
+                        : true
+                    if instancesOK, sessionsOK, localDirectoryCheck?.hasUnresolvedRoles == false {
+                        rejectedDirectoryFallback = nil
+                    }
+                }
             } catch { self.error = error.localizedDescription }
         }
     }
