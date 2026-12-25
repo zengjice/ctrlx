@@ -6,6 +6,40 @@ import Dependencies
 import Foundation
 
 extension AppCoordinator {
+    /// Shared authorization & single-send deduplication for Codex startup hook review
+    /// across both the PipePaneReader OSC fast path and AgentPromptMonitor/auto-resume polling.
+    /// Must be called inside `gate.workflow(claim)` so both paths serialize on the pane.
+    func authorizeCodexStartupHookReview(_ binding: AgentProcessBinding) async -> AgentPromptAction.HookReviewAuthorization? {
+        guard
+            binding.pluginID == "codex",
+            let processID = Int32(binding.processID),
+            skippedCodexHookReviews[binding.paneID] != binding.runtimeID else { return nil }
+        @Dependency(CodexNativeChatClient.self) var native
+        guard
+            let nativeBinding = await native.binding(processID, binding.runtimeID),
+            nativeBinding.resumingWithHookBypass == true,
+            nativeBinding.conversationID == nil else { return nil }
+        guard skippedCodexHookReviews[binding.paneID] != binding.runtimeID else { return nil }
+        let paneID = binding.paneID
+        let expectedPID = binding.processID
+        let expectedRuntime = binding.runtimeID
+        let serverPID = String(nativeBinding.serverPID)
+        let serverRuntime = nativeBinding.serverRuntimeID
+        return .init(
+            checkWrite: {
+                @Dependency(AgentSessionIdentityClient.self) var identities
+                guard
+                    identities.runtimeID(expectedPID) == expectedRuntime,
+                    identities.runtimeID(serverPID) == serverRuntime else {
+                    throw AgentHookTrustError("The Codex process changed before startup review.")
+                }
+            },
+            markAttempted: { [weak self] in
+                self?.skippedCodexHookReviews[paneID] = expectedRuntime
+            }
+        )
+    }
+
     /// The private Codex TUI can still ask for persisted trust on resume.
     /// Escape keeps the server's invocation-only bypass without saving approval.
     func skipCodexStartupHookReview(paneID: String) async throws {
@@ -21,21 +55,20 @@ extension AppCoordinator {
         guard
             let detected = await tmuxService.detectAgentPanesIfAvailable(processNamesByPlugin: names, refreshSnapshot: true, onlyPaneID: paneID)?[paneID],
             detected.pluginID == "codex", detected.processIDs.count == 1,
-            let pid = detected.processIDs.first, let processID = Int32(pid), let runtime = runtimeID(pid),
-            skippedCodexHookReviews[paneID] != runtime else { return }
+            let pid = detected.processIDs.first, Int32(pid) != nil, let runtime = runtimeID(pid),
+            skippedCodexHookReviews[paneID] != runtime,
+            let processBinding = AgentProcessBinding(
+                paneID: paneID, workspacePane: identity, detected: detected, runtimeID: runtimeID
+            ) else { return }
 
         try await gate.workflow(claim) { @MainActor [self] in
-            @Dependency(CodexNativeChatClient.self) var native
-            guard
-                let binding = await native.binding(processID, runtime),
-                binding.resumingWithHookBypass == true, binding.conversationID == nil else { return }
+            guard let hookAuth = await authorizeCodexStartupHookReview(processBinding) else { return }
             let screen = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: identity)
             guard let commands = try AgentHookTrustTmuxSubmission.skipCodexStartupReview(paneID: paneID, capture: screen) else { return }
-            skippedCodexHookReviews[paneID] = runtime
+            try hookAuth.checkWrite()
+            hookAuth.markAttempted()
             _ = try await tmuxService.runWorkspaceCommand(commands, target: paneID, identity: identity) { launch in
-                guard runtimeID(pid) == runtime, runtimeID(String(binding.serverPID)) == binding.serverRuntimeID else {
-                    throw AgentHookTrustError("The Codex process changed before startup review.")
-                }
+                try hookAuth.checkWrite()
                 try gate.perform(claim, write: launch)
             }
         }

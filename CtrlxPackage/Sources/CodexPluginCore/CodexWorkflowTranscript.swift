@@ -7,8 +7,10 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
     private let nativeTurnID: String
     private let agentName: String
     private var sessionMatches = false
+    private var activeTurnID: String?
     private var outcome: AgentWorkflowTranscriptOutcome?
     private var activityLog: AgentTurnActivityLog?
+    private var hasNativeExecution = false
 
     public init(conversationID: String, nativeTurnID: String, agentName: String = "Codex") {
         self.conversationID = conversationID
@@ -40,6 +42,14 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
         activityLog?.evictedActivityIDs ?? []
     }
 
+    public var recordedActivityKinds: Set<AgentTurnActivity.Kind> {
+        activityLog?.recordedKinds ?? []
+    }
+
+    public var recordedExecutionActivity: Bool {
+        hasNativeExecution || activityLog?.recordedExecutionActivity == true
+    }
+
     public mutating func trackActivityEvictions(for ids: Set<String>) {
         activityLog?.trackedEvictionIDs = ids
     }
@@ -59,9 +69,14 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
     public func isTurnStart(_ line: Data) throws -> Bool {
         guard
             let record = try JSONSerialization.jsonObject(with: line) as? [String: Any],
-            record["type"] as? String == "event_msg",
             let payload = record["payload"] as? [String: Any] else { return false }
-        return payload["turn_id"] as? String == nativeTurnID
+        switch record["type"] as? String {
+        case "event_msg",
+             "turn_context":
+            return payload["turn_id"] as? String == nativeTurnID
+        default:
+            return false
+        }
     }
 
     public mutating func submittedTurnID(in line: Data) throws -> String? {
@@ -140,28 +155,85 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
         guard
             let record = try JSONSerialization.jsonObject(with: line) as? [String: Any],
             let payload = record["payload"] as? [String: Any] else { return nil }
-        if record["type"] as? String == "session_meta" {
+        let recordType = record["type"] as? String
+        if recordType == "session_meta" {
             sessionMatches = payload["id"] as? String == conversationID
+            if !sessionMatches {
+                activeTurnID = nil
+            }
             return nil
         }
-        guard
-            sessionMatches, record["type"] as? String == "event_msg",
-            payload["turn_id"] as? String == nativeTurnID else { return nil }
-        switch payload["type"] as? String {
+        guard sessionMatches else { return nil }
+        if recordType == "turn_context" {
+            if let turnID = payload["turn_id"] as? String {
+                activeTurnID = turnID
+            }
+            return nil
+        }
+        if recordType == "response_item" {
+            guard outcome == nil else { return nil }
+            let itemTurnID = payload["turn_id"] as? String ?? activeTurnID
+            guard itemTurnID == nativeTurnID else { return nil }
+            if Self.isNativeResponseExecutionItem(payload) {
+                hasNativeExecution = true
+                activityLog?.recordExecution()
+            }
+            return nil
+        }
+        guard recordType == "event_msg" else { return nil }
+        let eventType = payload["type"] as? String
+        let eventTurnID = payload["turn_id"] as? String
+        if eventType == "task_started" || eventType == "turn_started", let eventTurnID {
+            activeTurnID = eventTurnID
+        }
+        guard eventTurnID == nativeTurnID else { return nil }
+        switch eventType {
         case "task_started",
              "turn_started":
             outcome = nil
             return nil
+        case "item_started":
+            if
+                outcome == nil,
+                (payload["thread_id"] as? String).map({ $0 == conversationID }) ?? true,
+                let item = payload["item"] as? [String: Any],
+                Self.isNativeExecutionItem(item) {
+                hasNativeExecution = true
+                activityLog?.recordExecution()
+            }
+            return nil
         case "item_completed":
             if
-                outcome == nil, activityLog != nil,
+                outcome == nil,
                 (payload["thread_id"] as? String).map({ $0 == conversationID }) ?? true,
                 let item = payload["item"] as? [String: Any] {
-                recordActivity(item, timestamp: AgentTurnActivity.parseTimestamp(record["timestamp"] as? String))
+                if Self.isNativeExecutionItem(item) {
+                    hasNativeExecution = true
+                    activityLog?.recordExecution()
+                }
+                if activityLog != nil {
+                    recordActivity(item, timestamp: AgentTurnActivity.parseTimestamp(record["timestamp"] as? String))
+                }
+            }
+            return nil
+        case "exec_command_begin",
+             "exec_command_end",
+             "patch_apply_begin",
+             "patch_apply_end",
+             "mcp_tool_call_begin",
+             "mcp_tool_call_end",
+             "web_search_begin",
+             "web_search_end":
+            if outcome == nil {
+                hasNativeExecution = true
+                activityLog?.recordExecution()
             }
             return nil
         case "task_complete",
              "turn_complete":
+            if activeTurnID == nativeTurnID {
+                activeTurnID = nil
+            }
             if let error = payload["error"], !(error is NSNull) {
                 let message = (error as? [String: Any])?["message"] as? String ?? error as? String
                 let reason = if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -179,10 +251,44 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
             outcome = .succeeded(answer)
             return outcome
         case "turn_aborted":
+            if activeTurnID == nativeTurnID {
+                activeTurnID = nil
+            }
             outcome = .interrupted("The native \(agentName) turn was interrupted.")
             return outcome
         default:
             return nil
+        }
+    }
+
+    private static func isNativeResponseExecutionItem(_ payload: [String: Any]) -> Bool {
+        switch payload["type"] as? String {
+        case "function_call",
+             "function_call_output",
+             "custom_tool_call",
+             "custom_tool_call_output",
+             "local_shell_call",
+             "local_shell_call_output",
+             "web_search_call",
+             "mcp_tool_call",
+             "mcp_tool_call_output":
+            true
+        default:
+            false
+        }
+    }
+
+    private static func isNativeExecutionItem(_ item: [String: Any]) -> Bool {
+        switch item["type"] as? String {
+        case "CommandExecution",
+             "FileChange",
+             "McpToolCall",
+             "ImageView":
+            true
+        case "Extension":
+            (item["kind"] as? String)?.isEmpty == false
+        default:
+            false
         }
     }
 

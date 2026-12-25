@@ -243,6 +243,7 @@
         @ObservationIgnored var orbieSessionPlacement: OrbieSessionPlacement?
         @ObservationIgnored var agentMessages: AgentMessageService?
         @ObservationIgnored var agentMessageAutoResume: AgentMessageAutoResume?
+        @ObservationIgnored var agentMessageAutoRetry: AgentMessageAutoRetry?
         @ObservationIgnored let agentChatReadChecks = AgentChatReadChecks()
         @ObservationIgnored var agentChatHistory = AgentChatHistory()
         @ObservationIgnored var agentChatIndex: AgentChatIndex?

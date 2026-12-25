@@ -4,6 +4,7 @@ import Foundation
 public enum AgentPromptAction: Hashable, Sendable {
     case skipUpdate
     case skipFeedback
+    case skipHookReview
     case trustFolder
 }
 

@@ -16,6 +16,8 @@
         struct ActivityDrain: Sendable {
             fileprivate(set) var entries: [AgentTurnActivity]
             fileprivate(set) var evictedActivityIDs: Set<String> = []
+            fileprivate(set) var recordedKinds: Set<AgentTurnActivity.Kind> = []
+            fileprivate(set) var recordedExecutionActivity = false
             let isComplete: Bool
             let hasPartialRecord: Bool
             fileprivate var checkedEvictionIDs: Set<String> = []
@@ -270,8 +272,13 @@
             }
         }
 
-        var activityWindow: (entries: [AgentTurnActivity], evicted: Set<String>) {
-            (parser.activity, parser.evictedActivityIDs)
+        var activityWindow: (
+            entries: [AgentTurnActivity],
+            evicted: Set<String>,
+            recordedKinds: Set<AgentTurnActivity.Kind>,
+            recordedExecutionActivity: Bool
+        ) {
+            (parser.activity, parser.evictedActivityIDs, parser.recordedActivityKinds, parser.recordedExecutionActivity)
         }
 
         func trackSavedActivityEvictions(_ activity: [AgentTurnActivity]) {
@@ -1008,10 +1015,13 @@
             let hasPartialRecord = result.outcome == nil && !locating && !pending.retained.isEmpty
             let isComplete = result.outcome != nil || (!locating && !hasPartialRecord)
             let saved = previous?.entries ?? []
-            let (observed, observedEvictions) = activityWindow
+            let (observed, observedEvictions, observedKinds, observedExecution) = activityWindow
             let evicted = observedEvictions.union(previous?.evictedActivityIDs ?? []).subtracting(observed.map(\.id))
+            let kinds = observedKinds.union(previous?.recordedKinds ?? [])
+            let executed = observedExecution || previous?.recordedExecutionActivity == true
             let activityDrain = ActivityDrain(
-                entries: observed, evictedActivityIDs: evicted,
+                entries: observed, evictedActivityIDs: evicted, recordedKinds: kinds,
+                recordedExecutionActivity: executed,
                 isComplete: isComplete, hasPartialRecord: hasPartialRecord, revision: revision
             )
             var checked = try await checkEvictions(in: activityDrain, for: candidates.union(saved.map(\.id)))
@@ -1029,6 +1039,10 @@
             _ = try await replay.drain(through: drain.revision.size)
             var checked = drain
             checked.evictedActivityIDs.formUnion(await replay.parser.evictedActivityIDs)
+            checked.recordedKinds.formUnion(await replay.parser.recordedActivityKinds)
+            if await replay.parser.recordedExecutionActivity {
+                checked.recordedExecutionActivity = true
+            }
             checked.checkedEvictionIDs.formUnion(missing)
             return checked
         }

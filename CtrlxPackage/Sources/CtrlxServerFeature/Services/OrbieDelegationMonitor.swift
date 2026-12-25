@@ -37,10 +37,11 @@ extension AgentMessageStore {
             if parent.status == .succeeded, !parent.authenticationFailed, hasReviewableReply {
                 if let summaryID = parent.delegationSummaryID {
                     if let summary = try message(summaryID), summary.summaryOf == id {
-                        if let phase = summary.recovery?.phase, [.restarting, .resending].contains(phase) {
+                        let chain = try verifiedRetryChain(of: summary)
+                        if chain.inProgress {
                             return nil
                         }
-                        let reply = try summary.recovery == nil ? summary : verifiedRetry(of: summary)
+                        let reply: AgentMessage? = chain.failedLink ? nil : chain.latest
                         if let reply, checkingRecovery.contains(reply.id) || (reply.isPending && reply.status != .uncertain) {
                             return nil
                         }

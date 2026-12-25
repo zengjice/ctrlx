@@ -34,6 +34,7 @@ final class AgentInputWriter {
         file: URL,
         chatFollowUp: Bool = false,
         inputClaim: AgentWorkflowInputGate.Claim? = nil,
+        checkingWorkflowAgent: AgentID? = nil,
         authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
         validate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> Bool {
@@ -71,9 +72,12 @@ final class AgentInputWriter {
                 try await submitNativeChat(live, id, file) { launch in
                     try Task.checkCancellation()
                     if let inputClaim {
-                        try self.gate.validate(inputClaim)
+                        try self.gate.perform(inputClaim, checkingWorkflowAgent: checkingWorkflowAgent) {
+                            try authorization.perform(launch)
+                        }
+                    } else {
+                        try authorization.perform(launch)
                     }
-                    try authorization.perform(launch)
                     committed = true
                 }
             }
@@ -103,6 +107,7 @@ final class AgentInputWriter {
         images: [URL],
         claim: AgentWorkflowInputGate.Claim,
         chatFollowUp: Bool = false,
+        checkingWorkflowAgent: AgentID? = nil,
         authorize: @escaping @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization,
         validate: (@Sendable () async throws -> Void)? = nil,
         configure: (@MainActor @Sendable (AgentWorkflowInstance, AgentWorkflowWriteAuthorization) async throws -> Void)? = nil,
@@ -164,8 +169,9 @@ final class AgentInputWriter {
                 try self.gate.validate(claim)
                 try await self.submit(live, file, images, { launch in
                     try Task.checkCancellation()
-                    try self.gate.validate(claim)
-                    try authorization.perform(launch)
+                    try self.gate.perform(claim, checkingWorkflowAgent: checkingWorkflowAgent) {
+                        try authorization.perform(launch)
+                    }
                     committed = true
                 }, imagesReady)
             }

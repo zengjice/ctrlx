@@ -2,12 +2,15 @@ import Foundation
 
 actor AgentInputFiles {
     let directory: URL
+    private let beforeCreate: (@Sendable () async -> Void)?
 
-    init(directory: URL) {
+    init(directory: URL, beforeCreate: (@Sendable () async -> Void)? = nil) {
         self.directory = directory
+        self.beforeCreate = beforeCreate
     }
 
-    func create(_ text: String) throws -> URL {
+    func create(_ text: String) async throws -> URL {
+        await beforeCreate?()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = directory.appendingPathComponent(UUID().uuidString)
         try Data(text.utf8).write(to: url, options: [.atomic])

@@ -383,6 +383,27 @@ struct AntigravityNativeReplyTests {
         #expect(AntigravityPluginCore.questionPosition(Array(lines.dropLast()), questions: request) == nil)
         #expect(AntigravityPluginCore.permissionDenyIndex(lines, tool: "edit_file") == nil)
     }
+
+    @Test("R2: Antigravity search_web tool calls record execution evidence even when mapped to .search or missing step_index")
+    func searchWebToolCallRecordsExecutionEvidence() throws {
+        var pureText = AntigravityWorkflowTranscript(nativeTurnID: "step-0")
+        pureText.captureActivity(aligningWith: [])
+        _ = try pureText.consume(Data(#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Check"}"#.utf8))
+        _ = try pureText.consume(Data(#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"RUNNING","content":"Thinking","tool_calls":[]}"#.utf8))
+        #expect(!pureText.recordedExecutionActivity)
+
+        var withSearch = AntigravityWorkflowTranscript(nativeTurnID: "step-0")
+        withSearch.captureActivity(aligningWith: [])
+        _ = try withSearch.consume(Data(#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Check"}"#.utf8))
+        _ = try withSearch.consume(Data(#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"RUNNING","content":"","tool_calls":[{"name":"search_web","args":{"query":"swift"}}]}"#.utf8))
+        #expect(withSearch.recordedActivityKinds.contains(.search))
+        #expect(withSearch.recordedExecutionActivity)
+
+        var withoutStepIndex = AntigravityWorkflowTranscript(nativeTurnID: "step-0")
+        _ = try withoutStepIndex.consume(Data(#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Check"}"#.utf8))
+        _ = try withoutStepIndex.consume(Data(#"{"type":"PLANNER_RESPONSE","status":"RUNNING","content":"","tool_calls":[{"name":"search_web"}]}"#.utf8))
+        #expect(withoutStepIndex.recordedExecutionActivity)
+    }
 }
 
 private actor NativeReplyHost: PluginHost {

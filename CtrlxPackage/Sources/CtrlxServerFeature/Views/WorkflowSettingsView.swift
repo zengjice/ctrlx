@@ -46,7 +46,7 @@ struct WorkflowSettingsView: View {
             } header: {
                 Text("Automatic Retry")
             } footer: {
-                Text("Applies to workflows run on this Mac. Each rule has a retry limit (default 3) or unlimited retries. Delays repeat 10, 30, 60 seconds. Limits apply per step and round. Manual pauses, pending replies, unconfirmed submissions and expired authorization stop automatic retries. Authentication, permission and quota failures remain excluded. Unsupported location is disabled by default.")
+                Text("Applies to workflows, Orbie, Orbiters (including scheduled Bots), and verified delegated tasks on this Mac. Each rule has a retry limit (default 3) or unlimited retries. Delays repeat 10, 30, 60 seconds. Manual pauses, Stop Waiting, human terminal input, follow-ups, recorded command/file/tool activity, dispatched delegations, pending replies, unconfirmed submissions and expired authorization stop automatic retries. Authentication, permission and quota failures remain excluded. Unsupported location is disabled by default.")
             }
             .settingsAnchor(.workflowRetry)
 

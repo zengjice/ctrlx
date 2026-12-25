@@ -50,6 +50,11 @@ public struct AgentTurnActivityLog: Sendable {
     }
 
     public private(set) var evictedActivityIDs: Set<String> = []
+    /// Monotonic set of activity kinds observed in this turn before any 18-entry display truncation.
+    public private(set) var recordedKinds: Set<AgentTurnActivity.Kind> = []
+    /// Independent of display kind classification: true whenever any native command,
+    /// file, search, or tool execution was observed in this turn.
+    public private(set) var recordedExecutionActivity = false
     private var sequence = 0
     private var lastSharedSequence: Int?
     private var isAppending = false
@@ -79,12 +84,20 @@ public struct AgentTurnActivityLog: Sendable {
         }
     }
 
+    public mutating func recordExecution() {
+        recordedExecutionActivity = true
+    }
+
     public mutating func record(id: String, kind: AgentTurnActivity.Kind, text: String, timestamp: Date? = nil) {
+        if kind != .update {
+            recordedExecutionActivity = true
+        }
         guard !id.isEmpty, id.utf8.count <= 256, !recorded.contains(where: { $0.id == id }) else { return }
         let preview = String(String.UnicodeScalarView(text.unicodeScalars.prefix(360).filter {
             !CharacterSet.controlCharacters.contains($0) || $0 == "\n"
         })).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !preview.isEmpty else { return }
+        recordedKinds.insert(kind)
         if recorded.count == Self.maximumEntries {
             let evicted = recorded.removeFirst().id
             if trackedEvictionIDs.contains(evicted) {
@@ -113,6 +126,8 @@ public protocol AgentWorkflowTranscriptParser: Sendable {
     var tracksCompletionAtEnd: Bool { get }
     var activity: [AgentTurnActivity] { get }
     var evictedActivityIDs: Set<String> { get }
+    var recordedActivityKinds: Set<AgentTurnActivity.Kind> { get }
+    var recordedExecutionActivity: Bool { get }
     mutating func trackActivityEvictions(for ids: Set<String>)
     mutating func captureActivity(aligningWith saved: [AgentTurnActivity])
     mutating func beginAppendingActivity()
@@ -140,6 +155,14 @@ public extension AgentWorkflowTranscriptParser {
 
     var evictedActivityIDs: Set<String> {
         []
+    }
+
+    var recordedActivityKinds: Set<AgentTurnActivity.Kind> {
+        Set(activity.map(\.kind))
+    }
+
+    var recordedExecutionActivity: Bool {
+        recordedActivityKinds.contains { $0 != .update }
     }
 
     mutating func trackActivityEvictions(for _: Set<String>) { }
@@ -225,11 +248,58 @@ public enum AgentFolderTrustPath {
         return path
     }
 
+    public static func macOSSystemAliasCandidates(_ path: String) -> [String] {
+        for prefix in ["/tmp", "/var", "/etc"] {
+            if path == prefix || path.hasPrefix(prefix + "/") {
+                return [path, "/private" + path]
+            }
+            let privatePrefix = "/private" + prefix
+            if path == privatePrefix || path.hasPrefix(privatePrefix + "/") {
+                return [path, String(path.dropFirst("/private".count))]
+            }
+        }
+        return [path]
+    }
+
     public static func matches(_ lhs: String, _ rhs: String) -> Bool {
         if lhs.utf8.elementsEqual(rhs.utf8) {
             return true
         }
         return normalizeMacOSSystemAlias(lhs).utf8.elementsEqual(normalizeMacOSSystemAlias(rhs).utf8)
+    }
+
+    /// Reconstructs terminal-wrapped directory lines against `expected` without
+    /// collapsing interior spaces. At each wrap boundary, accepts either a mid-token
+    /// split (0 spaces) or a space-boundary wrap (1 space). System alias equivalence
+    /// is applied only to the complete `expected` path, never to a single wrapped prefix.
+    public static func matchesWrappedDirectory(_ pathLines: [String], expected: String) -> Bool {
+        guard !pathLines.isEmpty, pathLines.count <= 16 else { return false }
+        if pathLines.count == 1 {
+            return matches(pathLines[0], expected)
+        }
+        return macOSSystemAliasCandidates(expected).contains { target in
+            matchesRawWrappedDirectory(pathLines, target: target)
+        }
+    }
+
+    private static func matchesRawWrappedDirectory(_ pathLines: [String], target: String) -> Bool {
+        var remaining = target[...]
+        for (offset, segment) in pathLines.enumerated() {
+            if offset > 0 {
+                if remaining.hasPrefix(segment) {
+                    // Mid-token wrap (no space consumed).
+                } else if remaining.first == " ", remaining.dropFirst().hasPrefix(segment) {
+                    // Space-boundary wrap (single space consumed).
+                    remaining = remaining.dropFirst()
+                } else {
+                    return false
+                }
+            } else {
+                guard remaining.hasPrefix(segment) else { return false }
+            }
+            remaining = remaining.dropFirst(segment.count)
+        }
+        return remaining.isEmpty
     }
 }
 

@@ -8,6 +8,7 @@ final class AgentWorkflowWriteAuthorization: Sendable {
     private struct State {
         var remaining: Int
         var configuring = false
+        var dispatched = false
     }
 
     private let state: Mutex<State>
@@ -34,6 +35,7 @@ final class AgentWorkflowWriteAuthorization: Sendable {
             }
             value.remaining -= 1
             try launch()
+            value.dispatched = true
         }
     }
 
@@ -69,9 +71,17 @@ final class AgentWorkflowWriteAuthorization: Sendable {
         state.withLock { $0.remaining == numberOfWrites && !$0.configuring && expiresAt > Date() }
     }
 
-    func revoke() {
-        state.withLock { $0.remaining = 0
-            $0.configuring = false
+    var wasDispatched: Bool {
+        state.withLock { $0.dispatched }
+    }
+
+    @discardableResult
+    func revoke() -> Bool {
+        state.withLock { value in
+            let dispatched = value.dispatched
+            value.remaining = 0
+            value.configuring = false
+            return dispatched
         }
     }
 }

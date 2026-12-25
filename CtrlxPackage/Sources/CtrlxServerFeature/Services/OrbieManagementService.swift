@@ -55,7 +55,7 @@ final class OrbieManagementService {
             let previous = try await interaction.store.message(task.messageID)
             if previous != nil || orbiters.availability(record) == nil {
                 let expected = previous?.instance ?? orbiters.currentInstance(record)
-                try await orbiters.send(id, text: VocabularyOrbiterTask.prompt, messageID: task.messageID, expected: expected)
+                try await orbiters.send(id, text: VocabularyOrbiterTask.prompt, messageID: task.messageID, expected: expected, consumesDraft: true)
             }
             let saved = try await interaction.store.message(task.messageID)
             let issue = saved == nil ? orbiters.availability(record) : saved?.issue
@@ -158,8 +158,12 @@ final class OrbieManagementService {
             case "orbie.agents.stopWaiting":
                 let id = try OrbieAPIParameters.uuid(p, "messageID")
                 guard record.messageIDs.contains(id), let message = try await interaction.store.message(id) else { throw AgentWorkflowError("Message not found in this Agent.") }
-                try await orbiters.stopWaiting(message)
-                return ["messageID": .string(id.uuidString), "nativeAgentStopped": .bool(false)]
+                let chain = try await interaction.store.verifiedRetryChain(of: message)
+                guard !chain.failedLink else { throw AgentWorkflowError("This request's retry history could not be verified.") }
+                let latest = chain.latest
+                guard record.messageIDs.contains(latest.id) else { throw AgentWorkflowError("Message not found in this Agent.") }
+                try await orbiters.stopWaiting(latest)
+                return ["messageID": .string(latest.id.uuidString), "nativeAgentStopped": .bool(false)]
             default:
                 let id = try OrbieAPIParameters.uuid(p, "messageID")
                 let text = try OrbieAPIParameters.string(p, "text")

@@ -42,7 +42,7 @@ enum AgentMessagePresentation {
         if message.attachments?.isEmpty == false {
             actions.append(.init(id: "attachments", title: "Saved Attachments…"))
         }
-        if message.isPending {
+        if message.isPending || message.recovery?.phase == .resending {
             actions.append(.init(id: "stop", title: "Stop Waiting"))
         }
         return actions

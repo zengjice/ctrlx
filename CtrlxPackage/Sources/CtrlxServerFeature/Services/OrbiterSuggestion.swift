@@ -28,7 +28,7 @@ struct OrbiterSuggestion: Decodable, Equatable, Sendable {
 
     static func draft(from message: AgentMessage, engine: String, providerID: String?) throws -> OrbiterBot {
         guard let answer = message.verifiedBotReply else { throw AgentWorkflowError("Save only a verified, successful reply.") }
-        let source = message.summaryOf ?? message.retryOf ?? message.id
+        let source = message.summaryOf ?? message.retryRootID ?? message.retryOf ?? message.id
         var result = OrbiterBot(id: source)
         result.sourceMessageID = source
         result.engine = engine
@@ -56,7 +56,7 @@ struct OrbiterSuggestionPolicy: Equatable, Sendable {
     }
 
     func actions(for message: AgentMessage) -> [RichChatMessage.Action] {
-        guard let answer = message.verifiedBotReply, !saved.contains(message.summaryOf ?? message.retryOf ?? message.id) else { return [] }
+        guard let answer = message.verifiedBotReply, !saved.contains(message.summaryOf ?? message.retryRootID ?? message.retryOf ?? message.id) else { return [] }
         var actions: [RichChatMessage.Action] = [.init(id: "save-bot", title: "Save as Orbiter…")]
         if
             main, let proposal = OrbiterSuggestion.parse(answer), !excluded.contains(proposal.key), !excluded.contains(proposal.name.lowercased()),

@@ -91,9 +91,19 @@ extension CodexPluginCore: AgentWorkflowProviding, AgentSessionRenaming {
 }
 
 extension CodexPluginCore: AgentStartupFolderTrustProviding {
+    private static let folderTrustWarning =
+        "Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved."
+    private static let folderTrustFooters: Set = [
+        "2. Back to Agent Command Center enter continue · esc back · ^c quit",
+        "2. Back to Agent Command Center enter continue · esc back · ⌃c quit",
+    ]
+
     public nonisolated func promptAction(in lines: [String], directory: String) -> AgentPromptAction? {
         if isSkippableStartupUpdate(lines) {
             return .skipUpdate
+        }
+        if distribution == .codex, Self.isStartupHookReview(lines: lines) {
+            return .skipHookReview
         }
         if isStartupFolderTrust(lines, directory: directory) {
             return .trustFolder
@@ -102,16 +112,30 @@ extension CodexPluginCore: AgentStartupFolderTrustProviding {
     }
 
     public nonisolated func isStartupFolderTrust(_ lines: [String], directory: String) -> Bool {
-        guard distribution == .codex, directory.hasPrefix("/") else { return false }
+        guard distribution == .codex, directory.hasPrefix("/"), !directory.utf8.contains(0) else { return false }
         // Unlike an update, Enter persists a decision. Keep the path and selection
-        // exact, allowing the warning to wrap only between words.
+        // exact, allowing the path and warning to wrap across narrow panes.
         let rows = lines.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard
-            rows.count >= 6, rows[0] == "Folder access", AgentFolderTrustPath.matches(rows[1], directory),
-            let selection = rows.firstIndex(of: "› 1. Trust and continue"), selection > 2 else { return false }
-        return rows[2..<selection].joined(separator: " ") ==
-            "Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings can run code automatically, even without a model request. Continue only if you trust these files. Your trust decision will be saved."
-            && rows[(selection + 1)...].joined(separator: " ") == "2. Back to Agent Command Center enter continue · esc back · ⌃c quit"
+            rows.count >= 6, rows[0] == "Folder access",
+            let selection = rows.firstIndex(of: "› 1. Trust and continue"),
+            rows.indices.filter({ rows[$0] == "› 1. Trust and continue" }).count == 1,
+            selection > 2 else { return false }
+        var warningStart: Int?
+        for start in stride(from: selection - 1, through: 2, by: -1) {
+            let joined = rows[start..<selection].joined(separator: " ")
+            if joined.count > Self.folderTrustWarning.count {
+                break
+            }
+            if joined == Self.folderTrustWarning {
+                warningStart = start
+                break
+            }
+        }
+        guard let warningStart else { return false }
+        let pathLines = Array(rows[1..<warningStart])
+        guard AgentFolderTrustPath.matchesWrappedDirectory(pathLines, expected: directory) else { return false }
+        return Self.folderTrustFooters.contains(rows[(selection + 1)...].joined(separator: " "))
     }
 
     public nonisolated func isFolderTrustResume(_ invocation: AgentResumeInvocation, conversationID: String, directory: String) -> Bool {

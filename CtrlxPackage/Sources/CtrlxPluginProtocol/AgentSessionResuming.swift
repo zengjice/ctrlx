@@ -54,10 +54,16 @@ public extension AgentSessionResuming {
 /// to resume, before stopping the active process.
 public struct AgentRestartLaunch: Sendable {
     public let resume: AgentForkLaunch
+    public let logoutBeforeResume: Bool
     public let checkReadiness: (@Sendable ([String: String]) async throws -> Void)?
 
-    public init(resume: AgentForkLaunch, checkReadiness: (@Sendable ([String: String]) async throws -> Void)? = nil) {
+    public init(
+        resume: AgentForkLaunch,
+        logoutBeforeResume: Bool = false,
+        checkReadiness: (@Sendable ([String: String]) async throws -> Void)? = nil
+    ) {
         self.resume = resume
+        self.logoutBeforeResume = logoutBeforeResume
         self.checkReadiness = checkReadiness
     }
 }

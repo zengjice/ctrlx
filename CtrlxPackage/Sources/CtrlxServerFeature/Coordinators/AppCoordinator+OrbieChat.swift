@@ -392,7 +392,7 @@ extension AppCoordinator {
             if conversationID == OrbieChatWire.mainConversation {
                 guard let orbie else { throw AgentWorkflowError("Orbie is unavailable.") }
                 await orbie.endMessage(message)
-                if let saved = try await messages.store.message(messageID), saved.isPending {
+                if let saved = try await messages.store.message(messageID), saved.isPending || saved.recovery?.phase == .resending {
                     throw AgentWorkflowError(orbie.issue ?? "This message could not be stopped. Refresh and try again.")
                 }
             } else {
@@ -718,6 +718,7 @@ extension AppCoordinator {
             includeHistoryPageID: false,
             includeNavigation: false,
             roleBlock: roleBlock,
+            isRoleSession: true,
             allowFollowUp: supportsFollowUpParent && roleBlock == nil,
             supportsFollowUpParent: supportsFollowUpParent,
             messages: messages

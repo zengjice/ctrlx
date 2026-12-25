@@ -58,6 +58,8 @@ final class AgentInteractionTestSupport {
     var newConversationHasIdentity = true
     var lostWriteReply = false
     var beforeWrite: (() -> Void)?
+    var beforeCreateInputFile: (@Sendable () async -> Void)?
+    var afterWriteLaunch: (@MainActor @Sendable () async throws -> Void)?
     var beforeScan: (@MainActor @Sendable () async throws -> Void)?
     var scanCount = 0
     var workflowOccupied = false
@@ -66,6 +68,7 @@ final class AgentInteractionTestSupport {
     var inspectReply: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance = { $0 }
     var synchronizeEvents: @Sendable () async throws -> Void = { }
     var onCompleted: @Sendable (AgentMessage) async -> Void = { _ in }
+    var onCancelRecovery: @Sendable (UUID) async -> Void = { _ in }
     var catalog: AgentRuntimeCatalog!
     var interaction: AgentMessageService!
     var gate = AgentWorkflowInputGate()
@@ -128,15 +131,21 @@ final class AgentInteractionTestSupport {
             beforeWrite?()
             try authorize { }
             try writes.append(String(contentsOf: file, encoding: .utf8))
+            try await afterWriteLaunch?()
             if lostWriteReply {
                 throw AgentWorkflowError("Lost write reply")
             }
         })
+        let inputDir = root.appendingPathComponent("input")
         interaction = AgentMessageService(
             store: AgentMessageStore(directory: root.appendingPathComponent("messages")),
             catalog: catalog,
             writer: writer,
-            temporaryDirectory: root.appendingPathComponent("input"),
+            temporaryDirectory: inputDir,
+            files: AgentInputFiles(directory: inputDir) { [weak self] in
+                let hook = await MainActor.run { self?.beforeCreateInputFile }
+                await hook?()
+            },
             inspect: { [weak self] instance in
                 guard let self else { throw CancellationError() }
                 return try await inspectReply(instance)
@@ -157,6 +166,7 @@ final class AgentInteractionTestSupport {
             },
             verificationTimeout: verificationTimeout,
             onCompleted: { [weak self] message in await self?.onCompleted(message) },
+            onCancelRecovery: { [weak self] id in await self?.onCancelRecovery(id) },
             onFailure: onFailure
         )
         try await interaction.start()

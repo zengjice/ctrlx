@@ -10,6 +10,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
     private var reading = false
     private var answer: String?
     private var activityLog: AgentTurnActivityLog?
+    private var hasNativeExecution = false
 
     public init(nativeTurnID: String, candidate: String = "") {
         self.nativeTurnID = nativeTurnID
@@ -35,6 +36,14 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
 
     public var evictedActivityIDs: Set<String> {
         activityLog?.evictedActivityIDs ?? []
+    }
+
+    public var recordedActivityKinds: Set<AgentTurnActivity.Kind> {
+        activityLog?.recordedKinds ?? []
+    }
+
+    public var recordedExecutionActivity: Bool {
+        hasNativeExecution || activityLog?.recordedExecutionActivity == true
     }
 
     public mutating func captureActivity(aligningWith saved: [AgentTurnActivity]) {
@@ -101,6 +110,8 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
             answer = entry.status == "DONE" && (entry.tool_calls?.isEmpty ?? true) ? entry.content : nil
         }
         for (index, tool) in (entry.tool_calls ?? []).enumerated() {
+            hasNativeExecution = true
+            activityLog?.recordExecution()
             let kind: AgentTurnActivity.Kind = switch tool.name {
             case "run_command": .command
             case "read_file",

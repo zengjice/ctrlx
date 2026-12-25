@@ -12,6 +12,7 @@ public struct PiWorkflowTranscript: AgentWorkflowTranscriptParser {
     private var outcome: AgentWorkflowTranscriptOutcome?
     private var lastAssistant: (text: String, stopReason: String?)?
     private var activityLog: AgentTurnActivityLog?
+    private var hasNativeExecution = false
 
     public init(conversationID: String, nativeTurnID: String, candidate: String = "") {
         self.conversationID = conversationID
@@ -41,6 +42,14 @@ public struct PiWorkflowTranscript: AgentWorkflowTranscriptParser {
 
     public var evictedActivityIDs: Set<String> {
         activityLog?.evictedActivityIDs ?? []
+    }
+
+    public var recordedActivityKinds: Set<AgentTurnActivity.Kind> {
+        activityLog?.recordedKinds ?? []
+    }
+
+    public var recordedExecutionActivity: Bool {
+        hasNativeExecution || activityLog?.recordedExecutionActivity == true
     }
 
     public mutating func captureActivity(aligningWith saved: [AgentTurnActivity]) {
@@ -118,6 +127,8 @@ public struct PiWorkflowTranscript: AgentWorkflowTranscriptParser {
             outcome = nil
             lastAssistant = (message.text, message.stopReason)
             for part in message.content?.blocks ?? [] where part.type == "toolCall" {
+                hasNativeExecution = true
+                activityLog?.recordExecution()
                 guard let toolID = part.id else { continue }
                 let kind: AgentTurnActivity.Kind = switch part.name {
                 case "bash": .command

@@ -209,4 +209,108 @@ struct CodexWorkflowTranscriptTests {
         #expect(try parser.consume(record("event_msg", ["type": "turn_aborted", "turn_id": "turn"])) == .interrupted("The native Codex turn was interrupted."))
         #expect(try parser.consume(record("event_msg", ["type": "turn_complete", "turn_id": "turn", "last_agent_message": "Final"])) == .succeeded("Final"))
     }
+
+    @Test("R2: Codex search commands, web.search extensions, and started commands record execution evidence while commentary does not")
+    func searchCommandsAndExtensionsRecordExecutionEvidence() throws {
+        // 1) Pure commentary leaves recordedExecutionActivity == false.
+        var commentary = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        commentary.captureActivity(aligningWith: [])
+        _ = try commentary.consume(record("session_meta", ["id": "session"]))
+        _ = try commentary.consume(record("event_msg", [
+            "type": "item_completed", "turn_id": "turn", "thread_id": "session",
+            "item": ["id": "msg-1", "type": "AgentMessage", "phase": "commentary", "content": [["text": "Planning"]]],
+        ]))
+        #expect(!commentary.recordedExecutionActivity)
+        #expect(commentary.recordedActivityKinds == [.update])
+
+        // 2) CommandExecution with parsed_cmd.type == "search" maps to display `.search` AND records execution.
+        var searchCmd = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        searchCmd.captureActivity(aligningWith: [])
+        _ = try searchCmd.consume(record("session_meta", ["id": "session"]))
+        _ = try searchCmd.consume(record("event_msg", [
+            "type": "item_completed", "turn_id": "turn", "thread_id": "session",
+            "item": ["id": "cmd-1", "type": "CommandExecution", "status": "completed", "parsed_cmd": [["type": "search", "cmd": "rg foo"]]],
+        ]))
+        #expect(searchCmd.recordedActivityKinds.contains(.search))
+        #expect(searchCmd.recordedExecutionActivity)
+
+        // 3) Extension(kind == "web.search") and item_started CommandExecution both record execution.
+        var webSearch = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        webSearch.captureActivity(aligningWith: [])
+        _ = try webSearch.consume(record("session_meta", ["id": "session"]))
+        _ = try webSearch.consume(record("event_msg", [
+            "type": "item_completed", "turn_id": "turn", "thread_id": "session",
+            "item": ["id": "ext-1", "type": "Extension", "kind": "web.search"],
+        ]))
+        #expect(webSearch.recordedExecutionActivity)
+
+        var startedCmd = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+        _ = try startedCmd.consume(record("session_meta", ["id": "session"]))
+        _ = try startedCmd.consume(record("event_msg", [
+            "type": "item_started", "turn_id": "turn", "thread_id": "session",
+            "item": ["id": "cmd-2", "type": "CommandExecution", "status": "in_progress"],
+        ]))
+        #expect(startedCmd.recordedExecutionActivity)
+    }
+
+    @Test("R2: response_item tool calls and outputs record execution within the verified session and turn while keeping pure commentary and adjacent turns isolated")
+    func responseItemToolCallsTrackExecutionStrictlyPerSessionAndTurn() throws {
+        func record(_ type: String, _ payload: [String: Any]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["type": type, "payload": payload])
+        }
+
+        let disconnect = "stream disconnected before completion: response.failed event received"
+
+        // 1) Same verified turn executes apply_patch + exec_command via response_item (no item_started/item_completed), then disconnects -> execution recorded.
+        var executed = CodexWorkflowTranscript(conversationID: "sess-1", nativeTurnID: "turn-1")
+        executed.captureActivity(aligningWith: [])
+        _ = try executed.consume(record("session_meta", ["id": "sess-1"]))
+        _ = try executed.consume(record("event_msg", ["type": "task_started", "turn_id": "turn-1"]))
+        _ = try executed.consume(record("response_item", ["type": "message", "role": "user", "content": [["type": "input_text", "text": "Fix bug"]]]))
+        _ = try executed.consume(record("response_item", ["type": "reasoning", "encrypted_content": "abc"]))
+        #expect(!executed.recordedExecutionActivity)
+        _ = try executed.consume(record("response_item", ["type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"]))
+        _ = try executed.consume(record("response_item", ["type": "custom_tool_call_output", "call_id": "c1", "output": "{\"metadata\":{\"exit_code\":0}}"]))
+        _ = try executed.consume(record("response_item", ["type": "function_call", "call_id": "c2", "name": "exec_command", "arguments": "{\"cmd\":\"swift test\"}"]))
+        _ = try executed.consume(record("response_item", ["type": "function_call_output", "call_id": "c2", "output": "{\"metadata\":{\"exit_code\":0}}"]))
+        let executedOutcome = try executed.consume(record("event_msg", ["type": "task_complete", "turn_id": "turn-1", "error": disconnect]))
+        #expect(executedOutcome == .failed(disconnect))
+        #expect(executed.recordedExecutionActivity)
+
+        // 2) Turn started via turn_context without task_started also scopes response_item execution.
+        var contextStarted = CodexWorkflowTranscript(conversationID: "sess-1", nativeTurnID: "turn-ctx")
+        let ctxLine = try record("turn_context", ["turn_id": "turn-ctx"])
+        #expect(try contextStarted.isTurnStart(ctxLine))
+        _ = try contextStarted.consume(record("session_meta", ["id": "sess-1"]))
+        _ = try contextStarted.consume(ctxLine)
+        _ = try contextStarted.consume(record("response_item", ["type": "function_call", "call_id": "c3", "name": "exec_command", "arguments": "{}"]))
+        #expect(contextStarted.recordedExecutionActivity)
+
+        // 3) Preceding turn (turn-0) and following turn (turn-2) tool executions do NOT taint pure-progress turn-1.
+        var isolated = CodexWorkflowTranscript(conversationID: "sess-1", nativeTurnID: "turn-1")
+        isolated.captureActivity(aligningWith: [])
+        _ = try isolated.consume(record("session_meta", ["id": "sess-1"]))
+        _ = try isolated.consume(record("event_msg", ["type": "task_started", "turn_id": "turn-0"]))
+        _ = try isolated.consume(record("response_item", ["type": "custom_tool_call", "call_id": "prev", "name": "apply_patch", "input": "patch"]))
+        _ = try isolated.consume(record("event_msg", ["type": "task_complete", "turn_id": "turn-0", "last_agent_message": "done"]))
+        _ = try isolated.consume(record("event_msg", ["type": "task_started", "turn_id": "turn-1"]))
+        _ = try isolated.consume(record("response_item", ["type": "message", "role": "user", "content": [["type": "input_text", "text": "Summarize"]]]))
+        _ = try isolated.consume(record("response_item", ["type": "reasoning", "encrypted_content": "def"]))
+        _ = try isolated.consume(record("event_msg", [
+            "type": "item_completed", "turn_id": "turn-1", "thread_id": "sess-1",
+            "item": ["id": "u1", "type": "AgentMessage", "phase": "commentary", "content": [["type": "Text", "text": "Thinking"]]],
+        ]))
+        let isolatedOutcome = try isolated.consume(record("event_msg", ["type": "task_complete", "turn_id": "turn-1", "error": disconnect]))
+        #expect(isolatedOutcome == .failed(disconnect))
+        _ = try isolated.consume(record("event_msg", ["type": "task_started", "turn_id": "turn-2"]))
+        _ = try isolated.consume(record("response_item", ["type": "function_call", "call_id": "next", "name": "exec_command", "arguments": "{}"]))
+        #expect(!isolated.recordedExecutionActivity)
+
+        // 4) Wrong session_meta ID ignores response_item execution.
+        var wrongSession = CodexWorkflowTranscript(conversationID: "sess-1", nativeTurnID: "turn-1")
+        _ = try wrongSession.consume(record("session_meta", ["id": "sess-other"]))
+        _ = try wrongSession.consume(record("event_msg", ["type": "task_started", "turn_id": "turn-1"]))
+        _ = try wrongSession.consume(record("response_item", ["type": "function_call", "call_id": "c4", "name": "exec_command", "arguments": "{}"]))
+        #expect(!wrongSession.recordedExecutionActivity)
+    }
 }

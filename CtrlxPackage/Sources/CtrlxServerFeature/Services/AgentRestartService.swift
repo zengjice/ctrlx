@@ -63,7 +63,7 @@ final class AgentRestartService {
         let descriptor = try await agent.recoveryDescriptor(sessionID: proof.source.sessionID, projectPath: proof.source.workingDirectory, invocation: invocation)
         // Resolve history, configuration and executable before asking the Agent to exit.
         let command = try await request.logoutBeforeResume
-            ? AgentRestartLaunch(resume: agent.commandForLogoutAndResume(descriptor))
+            ? AgentRestartLaunch(resume: agent.commandForLogoutAndResume(descriptor), logoutBeforeResume: true)
             : agent.commandForExitAndResume(descriptor)
         let current = try await capture(request, workspace)
         guard request.matches(current.source, runtimeID: current.runtimeID), current.processID == proof.processID, current.runtimeID == proof.runtimeID else {

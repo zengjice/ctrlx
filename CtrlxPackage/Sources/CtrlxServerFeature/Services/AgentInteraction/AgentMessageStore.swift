@@ -21,6 +21,11 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case scheduled
     }
 
+    enum TerminalFailureKind: String, Codable, Equatable, Sendable {
+        case failed
+        case interrupted
+    }
+
     var botTrigger: BotTrigger?
     var chatDelivery: ChatDelivery?
     /// Persisted on role main requests only; missing on legacy records means false.
@@ -28,6 +33,8 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     /// Parent role main request for a `.followUp` delivery (never alters reply ownership).
     var followUpTo: UUID?
     var status: AgentWorkflowInvocationStatus = .pending
+    /// Preserves `.failed` vs `.interrupted` even though both settle into `status == .failed`.
+    var terminalFailureKind: TerminalFailureKind?
     var nativeEvent: PluginWorkflowEvent?
     struct Attachment: Codable, Equatable, Sendable {
         let metadata: AgentWorkflowAttachment
@@ -36,6 +43,9 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
 
     var attachments: [Attachment]?
     var activity: [AgentTurnActivity]?
+    /// Monotonic latch set whenever `.command`, `.file`, or `.tool` activity was observed
+    /// in this turn, surviving 18-entry display truncation.
+    var executedSideEffectActivity: Bool?
     var needsFailureActivity: Bool?
     var activitySource: AgentActivitySnapshot.Source?
     var answer: String?
@@ -43,6 +53,8 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     var issue: String?
     var recovery: RichChatMessage.Recovery?
     var retryOf: UUID?
+    /// Root request UUID across multi-hop automatic retries (always verified against `retryOf` chain on disk).
+    var retryRootID: UUID?
     var delegations: [OrbieDelegation]?
     var delegationParentID: UUID?
     var delegationSummaryID: UUID?
@@ -68,15 +80,18 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         case allowsFollowUp
         case followUpTo
         case status
+        case terminalFailureKind
         case nativeEvent
         case attachments
         case activity
+        case executedSideEffectActivity
         case needsFailureActivity
         case answer
         case completedAt
         case issue
         case recovery
         case retryOf
+        case retryRootID
         case delegations
         case delegationSummaryID
         case delegationParentID
@@ -91,6 +106,14 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
 
     var authenticationFailed: Bool {
         AgentAuthenticationFailure.matches(pluginID: instance.pluginID, text: answer ?? issue ?? "")
+    }
+
+    var hasExecutedSideEffectActivity: Bool {
+        executedSideEffectActivity == true || (activity ?? []).contains(where: { $0.kind.hasSideEffectEvidence })
+    }
+
+    var isInterruptedFailure: Bool {
+        terminalFailureKind == .interrupted || nativeEvent?.kind == .interrupted
     }
 
     var isPending: Bool {
@@ -118,6 +141,7 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     mutating func recordNativeFailure(_ event: PluginWorkflowEvent) {
         nativeEvent = event
         status = .failed
+        terminalFailureKind = event.kind == .interrupted ? .interrupted : .failed
         issue = event.text
         completedAt = Date()
         needsFailureActivity = true
@@ -127,6 +151,13 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
     mutating func mergeActivity(_ snapshot: AgentActivitySnapshot, finalizing: Bool = false, preferObservedOrder: Bool = true) -> Bool {
         let previous = activity
         let previousSource = activitySource
+        let hadSideEffect = hasExecutedSideEffectActivity
+        if
+            hadSideEffect || snapshot.recordedExecutionActivity
+            || snapshot.recordedKinds.contains(where: \.hasSideEffectEvidence)
+            || snapshot.entries.contains(where: { $0.kind.hasSideEffectEvidence }) {
+            executedSideEffectActivity = true
+        }
         let source = if let previousSource, let observedSource = snapshot.source, previousSource != observedSource {
             AgentActivitySnapshot.Source.rotated
         } else {
@@ -136,12 +167,16 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         activity?.removeAll { snapshot.evictedActivityIDs.contains($0.id) }
         mergeActivity(snapshot.entries, preferTimestamps: rotated, preferObservedOrder: rotated && preferObservedOrder)
         activitySource = finalizing ? nil : source
-        return activity != previous || activitySource != previousSource
+        return activity != previous || activitySource != previousSource || hasExecutedSideEffectActivity != hadSideEffect
     }
 
     @discardableResult
     mutating func mergeActivity(_ observed: [AgentTurnActivity], preferTimestamps: Bool = false, preferObservedOrder: Bool = false) -> Bool {
         guard !observed.isEmpty else { return false }
+        let hadSideEffect = hasExecutedSideEffectActivity
+        if hadSideEffect || observed.contains(where: { $0.kind.hasSideEffectEvidence }) {
+            executedSideEffectActivity = true
+        }
         let saved = activity ?? []
         let merged = if preferObservedOrder {
             AgentTurnActivity.merging(saved, into: observed, preferTimestamps: preferTimestamps)
@@ -150,7 +185,7 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         }
         // Keep shared IDs available until the result is merged with saved activity.
         let recent = Array(merged.suffix(AgentTurnActivityLog.maximumEntries))
-        guard recent != activity else { return false }
+        guard recent != activity || hasExecutedSideEffectActivity != hadSideEffect else { return false }
         activity = recent
         return true
     }
@@ -167,6 +202,20 @@ struct AgentMessage: Codable, Equatable, Identifiable, Sendable {
         self.text = text
         self.botRevision = botRevision
         self.prompt = [text, instructions, "[CtrlX message: \(id.uuidString)]"].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+}
+
+extension AgentTurnActivity.Kind {
+    /// Commands, file edits, tool calls, and tool-backed searches indicate executed
+    /// work; turns recording any of these must not be automatically re-sent on transient failure.
+    var hasSideEffectEvidence: Bool {
+        switch self {
+        case .command,
+             .file,
+             .tool,
+             .search: true
+        case .update: false
+        }
     }
 }
 
@@ -221,14 +270,23 @@ struct AgentMessagePage: Sendable {
 
 /// Separate files keep saving a new receipt independent of accumulated history.
 actor AgentMessageStore {
+    struct WriteRevokedError: LocalizedError, Sendable {
+        var errorDescription: String? {
+            "Stopped waiting. Automatic retry cancelled."
+        }
+    }
+
     let directory: URL
     private var authorizations: [UUID: AgentWorkflowWriteAuthorization] = [:]
+    private var revokedWriteIDs: Set<UUID> = []
+    private(set) var dispatchedWriteIDs: Set<UUID> = []
     private var active: [UUID: AgentMessage]?
     private(set) var delegationOwners: [UUID: UUID] = [:]
     private(set) var checkingRecovery: Set<UUID> = []
     private(set) var trackedParents: Set<UUID> = []
     private var delegationMessageParents: [UUID: Set<UUID>] = [:]
     private var delegationParentAgents: [UUID: AgentID] = [:]
+    private var resendingMessages: [UUID: AgentMessage] = [:]
 
     private struct ChatConversation: Hashable {
         let agentID: AgentID
@@ -252,6 +310,11 @@ actor AgentMessageStore {
     }
 
     private func track(_ message: AgentMessage) {
+        if [.failed, .succeeded].contains(message.status), message.recovery?.phase == .resending {
+            resendingMessages[message.id] = message
+        } else {
+            resendingMessages.removeValue(forKey: message.id)
+        }
         if message.chatDelivery == .turn, message.nativeEvent != nil, !message.instance.conversationID.isEmpty {
             let key = ChatConversation(message.instance)
             latestChatTurn[key] = max(latestChatTurn[key] ?? .distantPast, message.createdAt)
@@ -269,10 +332,13 @@ actor AgentMessageStore {
         }
     }
 
-    private func bumpDelegationParents(for childID: UUID, retryOf: UUID? = nil) {
+    private func bumpDelegationParents(for childID: UUID, retryOf: UUID? = nil, retryRootID: UUID? = nil) {
         var parents = delegationMessageParents[childID] ?? []
         if let retryOf {
             parents.formUnion(delegationMessageParents[retryOf] ?? [])
+        }
+        if let retryRootID {
+            parents.formUnion(delegationMessageParents[retryRootID] ?? [])
         }
         for parentID in parents {
             if let agentID = delegationParentAgents[parentID] {
@@ -357,6 +423,21 @@ actor AgentMessageStore {
         try recoverableReplies().filter(\.isPending)
     }
 
+    func resending() -> [AgentMessage] {
+        Array(resendingMessages.values)
+    }
+
+    func pendingOrResending() throws -> [AgentMessage] {
+        var byID: [UUID: AgentMessage] = [:]
+        for item in try pending() {
+            byID[item.id] = item
+        }
+        for item in resendingMessages.values {
+            byID[item.id] = item
+        }
+        return byID.values.sorted { $0.createdAt < $1.createdAt }
+    }
+
     func receiptCandidates(for event: PluginWorkflowEvent) throws -> [AgentMessage] {
         let pending = try pending()
         // A stopped review no longer occupies the pane. Its prompt ID only locates
@@ -403,8 +484,13 @@ actor AgentMessageStore {
     /// Only a verified, running Chat turn (or explicitly follow-up-enabled role turn
     /// when the caller supports parent binding) can coexist with a follow-up.
     /// Unconfirmed writes always block further input.
-    func blockingMessage(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil, supportsRoleFollowUp: Bool = false) throws -> AgentMessage? {
-        let active = try pending().filter { $0.agentID == agentID }
+    func blockingMessage(
+        for agentID: AgentID,
+        following instance: AgentWorkflowInstance? = nil,
+        supportsRoleFollowUp: Bool = false,
+        ignoring ignoredID: UUID? = nil
+    ) throws -> AgentMessage? {
+        let active = try pending().filter { $0.agentID == agentID && $0.id != ignoredID }
         if let followUp = active.first(where: { $0.chatDelivery == .followUp }) {
             return followUp
         }
@@ -424,6 +510,9 @@ actor AgentMessageStore {
     }
 
     func insert(_ message: AgentMessage) throws {
+        guard !revokedWriteIDs.contains(message.id) else {
+            throw WriteRevokedError()
+        }
         guard try self.message(message.id) == nil else {
             throw AgentWorkflowError("This message already exists. It was not sent again.")
         }
@@ -512,10 +601,26 @@ actor AgentMessageStore {
         }
     }
 
+    func beginWriting(_ id: UUID) throws -> Bool {
+        guard !revokedWriteIDs.contains(id), var message = try message(id), message.status == .pending else {
+            return false
+        }
+        message.status = .writing
+        try save(message)
+        return true
+    }
+
     func authorize(_ id: UUID) throws -> AgentWorkflowWriteAuthorization {
-        guard try message(id)?.status == .writing else { throw AgentWorkflowError("This message is no longer authorized to submit input.") }
+        guard !revokedWriteIDs.contains(id) else {
+            throw AgentWorkflowError("Stopped waiting. Automatic retry cancelled.")
+        }
+        guard let saved = try message(id), saved.status == .writing else {
+            throw AgentWorkflowError("This message is no longer authorized to submit input.")
+        }
         let permit = AgentWorkflowWriteAuthorization(expiresAt: Date().addingTimeInterval(30))
-        authorizations[id]?.revoke()
+        if authorizations[id]?.revoke() == true, saved.retryOf != nil {
+            dispatchedWriteIDs.insert(id)
+        }
         authorizations[id] = permit
         return permit
     }
@@ -546,13 +651,182 @@ actor AgentMessageStore {
         }
         for id in trackedParents {
             if
-                try message(id)?.delegations?.contains(where: {
-                    $0.target == agentID && $0.messageID == (current.retryOf ?? current.id)
+                try message(id)?.delegations?.contains(where: { link in
+                    link.target == agentID && (link.messageID == current.id || (try? isRetryDescendant(current, of: link.messageID)) == true)
                 }) == true {
                 return true
             }
         }
         return false
+    }
+
+    /// Follows verified forward `recovery.retryMessageID` links with cycle protection
+    /// and no artificial hop cap so Unlimited retry chains stay verifiable end-to-end.
+    /// Each hop must match conversation, directory, text, and `summaryOf`.
+    func verifiedRetryChain(of original: AgentMessage) throws -> (latest: AgentMessage, hops: [AgentMessage], inProgress: Bool, failedLink: Bool) {
+        var current = original
+        var hops: [AgentMessage] = []
+        var visited: Set<UUID> = [original.id]
+        while let recovery = current.recovery {
+            if [.restarting, .resending].contains(recovery.phase) {
+                return (current, hops, true, false)
+            }
+            if let next = try verifiedRetry(of: current) {
+                guard visited.insert(next.id).inserted else {
+                    return (current, hops, false, true)
+                }
+                hops.append(next)
+                current = next
+                continue
+            }
+            // `.failed` / `.interrupted` with no persisted retry receipt is a clean terminal end.
+            if [.failed, .interrupted].contains(recovery.phase), try message(recovery.retryMessageID) == nil {
+                return (current, hops, false, false)
+            }
+            return (current, hops, false, true)
+        }
+        return (current, hops, false, false)
+    }
+
+    /// Walks backward along `retryOf` to the root request with cycle protection and
+    /// per-hop identity validation. Returns `nil` for corrupted, cyclic, or cross-conversation chains.
+    func retryRoot(of message: AgentMessage) throws -> (root: AgentMessage, chain: [AgentMessage])? {
+        var reversedChain: [AgentMessage] = [message]
+        var visited: Set<UUID> = [message.id]
+        var current = message
+        while let parentID = current.retryOf {
+            guard visited.insert(parentID).inserted else { return nil }
+            guard let parent = try self.message(parentID) else { return nil }
+            guard
+                current.instance.matchesConversation(parent.instance),
+                current.instance.workingDirectory == parent.instance.workingDirectory,
+                current.text == parent.text,
+                current.summaryOf == parent.summaryOf,
+                current.delegationParentID == parent.delegationParentID else { return nil }
+            reversedChain.append(parent)
+            current = parent
+        }
+        let chain = Array(reversedChain.reversed())
+        return (current, chain)
+    }
+
+    func isRetryDescendant(_ message: AgentMessage, of ancestorID: UUID) throws -> Bool {
+        if message.id == ancestorID {
+            return true
+        }
+        guard let resolved = try retryRoot(of: message) else { return false }
+        return resolved.chain.contains { $0.id == ancestorID }
+    }
+
+    /// Checks whether any follow-up (pending, succeeded, failed, or uncertain) was sent
+    /// for any message in `chainIDs` or on the same Agent at/after `createdAtOrAfter`.
+    func hasFollowUp(for chainIDs: Set<UUID>, agentID: AgentID, createdAtOrAfter: Date) throws -> Bool {
+        if let active {
+            if
+                active.values.contains(where: { saved in
+                    saved.chatDelivery == .followUp && (
+                        saved.followUpTo.map(chainIDs.contains) == true
+                            || (saved.agentID == agentID && saved.createdAt >= createdAtOrAfter)
+                    )
+                }) {
+                return true
+            }
+        }
+        guard FileManager.default.fileExists(atPath: directory.path) else { return false }
+        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
+            guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent), let saved = try message(id) else { continue }
+            guard saved.chatDelivery == .followUp else { continue }
+            if let parent = saved.followUpTo, chainIDs.contains(parent) {
+                return true
+            }
+            if saved.agentID == agentID, saved.createdAt >= createdAtOrAfter {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns true if any non-chain message exists in the same Agent conversation newer than `message`.
+    func hasNewerMessage(after message: AgentMessage, excluding chainIDs: Set<UUID>) throws -> Bool {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return false }
+        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
+            guard
+                let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
+                !chainIDs.contains(id),
+                let saved = try self.message(id),
+                saved.agentID == message.agentID,
+                saved.instance.pluginID == message.instance.pluginID,
+                saved.instance.conversationID.isEmpty || message.instance.conversationID.isEmpty || saved.instance.conversationID == message.instance.conversationID else { continue }
+            if saved.createdAt > message.createdAt {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Independently verifies that a failed message on a non-Orbiter project Agent
+    /// belongs to a real Orbie delegation (even after the parent Orbie request finished).
+    /// Ordinary project Agent chat messages carry no verified parent delegation link and return `nil`.
+    func authorizesDelegatedProjectRetry(
+        for failed: AgentMessage,
+        orbie: OrbieRecord,
+        allowingPendingRetryID: UUID? = nil
+    ) throws -> (parentID: UUID, rootChildID: UUID)? {
+        guard
+            orbie.enabled,
+            let parentID = failed.delegationParentID,
+            orbie.messageIDs.contains(parentID),
+            let parent = try message(parentID),
+            let (root, chain) = try retryRoot(of: failed),
+            root.delegationParentID == parentID,
+            let link = parent.delegations?.first(where: { $0.messageID == root.id }),
+            link.workflowDefinitionID == nil,
+            link.botID == nil,
+            link.target == failed.agentID,
+            let targetRuntimeID = link.targetRuntimeID, !targetRuntimeID.isEmpty,
+            targetRuntimeID == root.instance.processRuntimeID,
+            !failed.instance.conversationID.isEmpty,
+            link.targetConversationID == failed.instance.conversationID
+            || (link.targetConversationID == "" && root.nativeEvent != nil && root.instance.conversationID == failed.instance.conversationID) else {
+            return nil
+        }
+        var chainIDs = Set(chain.map(\.id))
+        if let allowingPendingRetryID {
+            chainIDs.insert(allowingPendingRetryID)
+        }
+        let latestInChain = try verifiedRetryChain(of: root).latest.id
+        guard
+            latestInChain == failed.id || (allowingPendingRetryID != nil && latestInChain == allowingPendingRetryID),
+            try !hasNewerMessage(after: failed, excluding: chainIDs) else { return nil }
+        return (parentID, root.id)
+    }
+
+    func isWriteRevoked(_ id: UUID) -> Bool {
+        revokedWriteIDs.contains(id)
+    }
+
+    @discardableResult
+    func revokeWriteAuthorization(for id: UUID) -> Bool {
+        revokedWriteIDs.insert(id)
+        let wasDispatched = authorizations.removeValue(forKey: id)?.revoke() ?? false
+        if wasDispatched {
+            if (try? message(id)?.retryOf) != nil {
+                dispatchedWriteIDs.insert(id)
+            }
+            return true
+        }
+        return dispatchedWriteIDs.contains(id)
+    }
+
+    func wasWriteDispatched(for id: UUID) -> Bool {
+        if dispatchedWriteIDs.contains(id) {
+            return true
+        }
+        return authorizations[id]?.wasDispatched == true
+    }
+
+    func isCheckingRecovery(_ id: UUID) -> Bool {
+        checkingRecovery.contains(id)
     }
 
     func finishedRecoveryCheck(_ id: UUID) {
@@ -561,7 +835,7 @@ actor AgentMessageStore {
             if let agentID = saved?.agentID {
                 chatRevisions[agentID] = UUID()
             }
-            bumpDelegationParents(for: id, retryOf: saved?.retryOf)
+            bumpDelegationParents(for: id, retryOf: saved?.retryOf, retryRootID: saved?.retryRootID)
             for observer in observers.values {
                 observer.yield(())
             }
@@ -573,18 +847,30 @@ actor AgentMessageStore {
         let file = directory.appendingPathComponent(message.id.uuidString).appendingPathExtension("json")
         try JSONEncoder().encode(message).write(to: file, options: .atomic)
         track(message)
-        // A native terminal event can still become an automatic retry. Wait for
-        // the completion callback even when no parent delegation is tracking it.
+        // A native terminal event can still become an automatic resume or transient
+        // retry. Hold observers until the completion callback persists any recovery state.
         if
             active?[message.id]?.isPending == true,
-            message.nativeEvent != nil, [.succeeded, .failed].contains(message.status),
-            message.authenticationFailed {
+            message.nativeEvent != nil,
+            message.chatDelivery != .followUp,
+            message.authenticationFailed
+            || (message.status == .failed && !message.isInterruptedFailure) {
             checkingRecovery.insert(message.id)
         }
         chatRevisions[message.instance.agentID] = UUID()
-        bumpDelegationParents(for: message.id, retryOf: message.retryOf)
+        bumpDelegationParents(for: message.id, retryOf: message.retryOf, retryRootID: message.retryRootID)
         if message.status != .writing {
-            authorizations.removeValue(forKey: message.id)?.revoke()
+            let wasDispatched = authorizations.removeValue(forKey: message.id)?.revoke() ?? false
+            if message.retryOf != nil, [.cancelled, .uncertain].contains(message.status) {
+                if wasDispatched {
+                    dispatchedWriteIDs.insert(message.id)
+                }
+            } else {
+                dispatchedWriteIDs.remove(message.id)
+            }
+        }
+        if let recovery = message.recovery, [.completed, .failed, .interrupted].contains(recovery.phase) {
+            dispatchedWriteIDs.remove(recovery.retryMessageID)
         }
         if active != nil {
             active?[message.id] = message.needsReplyRecovery ? message : nil

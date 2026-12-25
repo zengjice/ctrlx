@@ -11,6 +11,7 @@ public struct OpenCodeWorkflowTranscript: AgentWorkflowTranscriptParser {
     private var reading = false
     private var outcome: AgentWorkflowTranscriptOutcome?
     private var activityLog: AgentTurnActivityLog?
+    private var hasNativeExecution = false
 
     public init(conversationID: String, nativeTurnID: String, candidate: String = "") {
         self.conversationID = conversationID
@@ -44,6 +45,14 @@ public struct OpenCodeWorkflowTranscript: AgentWorkflowTranscriptParser {
 
     public var evictedActivityIDs: Set<String> {
         activityLog?.evictedActivityIDs ?? []
+    }
+
+    public var recordedActivityKinds: Set<AgentTurnActivity.Kind> {
+        activityLog?.recordedKinds ?? []
+    }
+
+    public var recordedExecutionActivity: Bool {
+        hasNativeExecution || activityLog?.recordedExecutionActivity == true
     }
 
     public mutating func trackActivityEvictions(for ids: Set<String>) {
@@ -101,17 +110,21 @@ public struct OpenCodeWorkflowTranscript: AgentWorkflowTranscriptParser {
                 case "failed": outcome = .failed(content)
                 default: outcome = nil
                 }
-            } else if entry.type == "activity", let id = entry.id, let name = entry.content {
-                let kind: AgentTurnActivity.Kind = switch name {
-                case "bash": .command
-                case "read",
-                     "edit",
-                     "write": .file
-                case "websearch",
-                     "webfetch": .search
-                default: .tool
+            } else if entry.type == "activity" {
+                hasNativeExecution = true
+                activityLog?.recordExecution()
+                if let id = entry.id, let name = entry.content {
+                    let kind: AgentTurnActivity.Kind = switch name {
+                    case "bash": .command
+                    case "read",
+                         "edit",
+                         "write": .file
+                    case "websearch",
+                         "webfetch": .search
+                    default: .tool
+                    }
+                    activityLog?.record(id: id, kind: kind, text: name, timestamp: AgentTurnActivity.parseTimestamp(entry.timestamp))
                 }
-                activityLog?.record(id: id, kind: kind, text: name, timestamp: AgentTurnActivity.parseTimestamp(entry.timestamp))
             }
         }
         return recoveredCompletion

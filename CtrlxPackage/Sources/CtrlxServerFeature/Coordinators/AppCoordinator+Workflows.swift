@@ -166,7 +166,12 @@ extension AppCoordinator {
             })
             let automaticResume = AgentWorkflowAutoResume(store: store, gate: gate, restart: { [weak self] call, instance, claim, authorizeTrust, validate in
                 guard let self else { throw CancellationError() }
-                return try await automaticallyResumeWorkflowAgent(call, instance: instance, gate: gate, claim: claim, authorizeTrust: authorizeTrust, validate: validate)
+                return try await automaticallyResumeWorkflowAgent(
+                    call, instance: instance, gate: gate, claim: claim,
+                    authorizeTrust: authorizeTrust,
+                    authorizeFeedback: { try await store.authorizeResumeFeedbackSkip(call) },
+                    validate: validate
+                )
             }, refresh: { [weak self] in
                 guard let service = await self?.agentWorkflowService else { throw CancellationError() }
                 return try await service.refreshInstancesCatalog()
@@ -282,6 +287,8 @@ extension AppCoordinator {
         tmuxService.onAgentPromptLaunch = nil
         await agentPromptMonitor?.shutdown()
         agentPromptMonitor = nil
+        await agentMessageAutoRetry?.shutdown()
+        agentMessageAutoRetry = nil
         agentMessageAutoResume = nil
         await agentChatIndex?.stop()
         agentChatIndex = nil

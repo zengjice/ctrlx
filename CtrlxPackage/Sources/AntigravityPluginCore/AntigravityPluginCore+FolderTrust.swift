@@ -61,7 +61,7 @@ extension AntigravityPluginCore: AgentStartupFolderTrustProviding {
             questionStart >= 2,
             nonEmpty[0].trimmed == "Accessing workspace:" else { return false }
         let pathLines = nonEmpty[1..<questionStart].map(\.trimmed)
-        return Self.matchesWrappedDirectory(pathLines, expected: directory)
+        return AgentFolderTrustPath.matchesWrappedDirectory(pathLines, expected: directory)
     }
 
     public nonisolated func isFolderTrustResume(_ invocation: AgentResumeInvocation, conversationID: String, directory: String) -> Bool {
@@ -280,35 +280,5 @@ extension AntigravityPluginCore: AgentStartupFolderTrustProviding {
         default:
             return false
         }
-    }
-
-    /// Reconstructs terminal-wrapped directory lines against `expected` without
-    /// collapsing interior spaces. At each wrap boundary, accepts either a mid-token
-    /// split (0 spaces) or a space-boundary wrap (1 space).
-    private nonisolated static func matchesWrappedDirectory(_ pathLines: [String], expected: String) -> Bool {
-        guard !pathLines.isEmpty, pathLines.count <= 16 else { return false }
-        if pathLines.count == 1 {
-            return AgentFolderTrustPath.matches(pathLines[0], expected)
-        }
-        let target = AgentFolderTrustPath.normalizeMacOSSystemAlias(expected)
-        var lines = pathLines
-        lines[0] = AgentFolderTrustPath.normalizeMacOSSystemAlias(lines[0])
-        var remaining = target[...]
-        for (offset, segment) in lines.enumerated() {
-            if offset > 0 {
-                if remaining.hasPrefix(segment) {
-                    // Mid-token wrap (no space consumed).
-                } else if remaining.first == " ", remaining.dropFirst().hasPrefix(segment) {
-                    // Space-boundary wrap (single space consumed).
-                    remaining = remaining.dropFirst()
-                } else {
-                    return false
-                }
-            } else {
-                guard remaining.hasPrefix(segment) else { return false }
-            }
-            remaining = remaining.dropFirst(segment.count)
-        }
-        return remaining.isEmpty
     }
 }

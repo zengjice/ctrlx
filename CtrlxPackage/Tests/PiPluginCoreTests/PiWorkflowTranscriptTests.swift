@@ -66,7 +66,23 @@ struct PiWorkflowTranscriptTests {
         _ = try parser.consume(line(#"{"type":"message","id":"a1","parentId":"user1","message":{"role":"assistant","content":[{"type":"thinking","text":"private"},{"type":"toolCall","id":"call1","name":"bash"}]}}"#))
         #expect(parser.activity.map(\.text) == ["bash"])
         #expect(parser.activity.first?.kind == .command)
+        #expect(parser.recordedExecutionActivity)
         _ = try parser.consume(line(#"{"type":"custom","id":"custom","parentId":"a1","customType":"another-extension","data":[1,2,3]}"#))
+
+        // R2: Pi search tool calls (`grep`, `find`, `ls`) map to display `.search` AND record execution evidence,
+        // while pure assistant text leaves `recordedExecutionActivity == false`.
+        var textOnly = try started()
+        textOnly.captureActivity(aligningWith: [])
+        _ = try textOnly.consume(line(#"{"type":"message","id":"a1","parentId":"user1","message":{"role":"assistant","content":[{"type":"text","text":"Working on it"}]}}"#))
+        #expect(!textOnly.recordedExecutionActivity)
+
+        for tool in ["grep", "find", "ls"] {
+            var searchParser = try started()
+            searchParser.captureActivity(aligningWith: [])
+            _ = try searchParser.consume(line(#"{"type":"message","id":"a1","parentId":"user1","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"\#(tool)"}]}}"#))
+            #expect(searchParser.recordedActivityKinds.contains(.search))
+            #expect(searchParser.recordedExecutionActivity)
+        }
     }
 
     @Test

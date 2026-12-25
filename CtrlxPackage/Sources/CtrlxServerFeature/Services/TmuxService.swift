@@ -400,7 +400,13 @@ final public class TmuxService {
         return try WorkspaceAgentTerminal.parse(result)
     }
 
-    func launchWorkspaceAgent(runtimeID: String, pane: WorkspaceRecoveryPane, record: WorkspaceRecoveryAgentLaunch, command: AgentForkLaunch?) async throws {
+    func launchWorkspaceAgent(
+        runtimeID: String,
+        pane: WorkspaceRecoveryPane,
+        record: WorkspaceRecoveryAgentLaunch,
+        command: AgentForkLaunch?,
+        launchContext: WorkspaceRecoveryAgentLaunchContext? = nil
+    ) async throws {
         @Dependency(WorkspaceRecoverySystem.self) var system
         guard system.directoryExists(pane.directory) else { throw WorkspaceRecoveryError("The original working directory is unavailable: \(pane.directory)") }
         let process: [String]
@@ -430,6 +436,39 @@ final public class TmuxService {
         } else {
             process = ["/bin/sh", "-c", await recoveryShell().command]
         }
+        var promptScope: (
+            workspace: WorkspacePaneIdentity,
+            directory: String,
+            claim: AgentWorkflowInputGate.Claim,
+            pluginID: String,
+            folderTrust: AgentPromptMonitor.FolderTrust?
+        )?
+        if
+            record.kind == .resume,
+            command != nil,
+            let launchContext,
+            onAgentPromptLaunch != nil,
+            let gate = workflowInputGate {
+            let descriptor = launchContext.descriptor
+            let claim = gate.claim(paneID: runtimeID)
+            let folderTrust: AgentPromptMonitor.FolderTrust?
+            if AgentFolderTrustPath.matches(pane.directory, descriptor.projectPath), UUID(uuidString: descriptor.sessionID) != nil {
+                let promptContext = AgentPromptLaunchContext(
+                    pluginID: descriptor.pluginID,
+                    mode: .resume(conversationID: descriptor.sessionID),
+                    directory: pane.directory,
+                    workspaceRecovery: .init(
+                        record: record,
+                        descriptor: descriptor,
+                        sessionOrbieHostID: launchContext.sessionOrbieHostID
+                    )
+                )
+                folderTrust = await preparePromptFolderTrust?(promptContext, launchContext.workspace, runtimeID)
+            } else {
+                folderTrust = nil
+            }
+            promptScope = (launchContext.workspace, pane.directory, claim, descriptor.pluginID, folderTrust)
+        }
         let environment = terminalEnvironmentVars
         do {
             try await setLaunchPayload(launchPayload, paneID: runtimeID)
@@ -439,6 +478,16 @@ final public class TmuxService {
             #if os(macOS)
                 try await vaultLaunch?.awaitReady()
             #endif
+            if let promptScope {
+                onAgentPromptLaunch?(
+                    promptScope.workspace,
+                    promptScope.directory,
+                    promptScope.claim,
+                    nil,
+                    promptScope.pluginID,
+                    promptScope.folderTrust
+                )
+            }
         } catch {
             #if os(macOS)
                 vaultLaunch?.cleanup()
@@ -451,10 +500,17 @@ final public class TmuxService {
     typealias TmuxArchiveCloseOperation = @MainActor (_ beforePhysicalClose: @escaping @MainActor () throws -> Void) async throws -> Void
 
     public struct AgentPromptLaunchContext: Sendable {
+        struct WorkspaceRecovery: Sendable {
+            let record: WorkspaceRecoveryAgentLaunch
+            let descriptor: AgentResumeDescriptor
+            let sessionOrbieHostID: UUID?
+        }
+
         public let pluginID: String
         public let mode: AgentFolderTrustLaunchMode
         public let directory: String
         public let trustLease: AgentPromptFolderTrustLease?
+        let workspaceRecovery: WorkspaceRecovery?
 
         public init(
             pluginID: String,
@@ -466,6 +522,21 @@ final public class TmuxService {
             self.mode = mode
             self.directory = directory
             self.trustLease = trustLease
+            self.workspaceRecovery = nil
+        }
+
+        init(
+            pluginID: String,
+            mode: AgentFolderTrustLaunchMode,
+            directory: String,
+            trustLease: AgentPromptFolderTrustLease? = nil,
+            workspaceRecovery: WorkspaceRecovery
+        ) {
+            self.pluginID = pluginID
+            self.mode = mode
+            self.directory = directory
+            self.trustLease = trustLease
+            self.workspaceRecovery = workspaceRecovery
         }
     }
 

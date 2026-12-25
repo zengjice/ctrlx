@@ -501,13 +501,67 @@ final class OrbiterService {
     }
 
     func retryAfterResume(_ original: AgentMessage, retryID: UUID, live: AgentWorkflowInstance, claim: AgentWorkflowInputGate.Claim) async throws {
+        try await retryMessage(original, retryID: retryID, live: live, claim: claim)
+    }
+
+    func retryMessage(
+        _ original: AgentMessage,
+        retryID: UUID,
+        live: AgentWorkflowInstance,
+        claim: AgentWorkflowInputGate.Claim,
+        validate: (@Sendable () async throws -> Void)? = nil
+    ) async throws {
         // The vocabulary contact also lists each batch receipt. Only the executing role owns its retry.
         guard
             live.matchesConversation(original.instance), live.workingDirectory == original.instance.workingDirectory,
             let role = agents.first(where: { $0.agentID == original.agentID && $0.messageIDs.last == original.id }) else {
             throw AgentRestartError("The role or its latest message changed. Nothing was retried.")
         }
-        try await send(role.id, text: original.text, messageID: retryID, expected: live, automaticRetryOf: original.id, inputClaim: claim, botRevision: original.botRevision, botTrigger: original.botTrigger)
+        try await send(
+            role.id,
+            text: original.text,
+            messageID: retryID,
+            expected: live,
+            automaticRetryOf: original.id,
+            inputClaim: claim,
+            botRevision: original.botRevision,
+            botTrigger: original.botTrigger,
+            validate: validate
+        )
+    }
+
+    /// Retries a verified Orbie-delegated project Agent task independently of whether
+    /// its parent Orbie turn is still running. Never creates a new delegation link.
+    func retryDelegatedProjectMessage(
+        _ original: AgentMessage,
+        parentID: UUID,
+        retryID: UUID,
+        live: AgentWorkflowInstance,
+        claim: AgentWorkflowInputGate.Claim,
+        validate: @escaping @Sendable () async throws -> Void
+    ) async throws {
+        try await begin()
+        defer { finishOperation() }
+        try await reconcile(inspect: true)
+        guard
+            enabled(),
+            index?.hostID == live.hostID,
+            !agents.contains(where: { $0.agentID == live.agentID }),
+            record(forChatID: "\(live.hostID)/\(live.agentID.paneID)") == nil,
+            let current = instances.first(where: { $0.matchesBinding(live) }),
+            current.matchesConversation(original.instance),
+            current.workingDirectory == original.instance.workingDirectory,
+            !current.conversationID.isEmpty,
+            current.readiness == .ready,
+            current.capabilityIssue == nil else {
+            throw AgentWorkflowError("The delegated project Agent changed or is not ready. Nothing was retried.")
+        }
+        try await validate()
+        var message = AgentMessage(id: retryID, instance: current, text: original.text)
+        message.delegationParentID = parentID
+        message.retryOf = original.id
+        message.retryRootID = original.retryRootID ?? original.retryOf ?? original.id
+        try await interaction.send(message, inputClaim: claim, validate: validate)
     }
 
     func send(
@@ -552,12 +606,22 @@ final class OrbiterService {
         if let expectedCreationID, record.creation?.id != expectedCreationID {
             throw AgentWorkflowError("The Orbiter binding changed. Reload before sending.")
         }
-        let scheduledRun = scheduled || (automaticRetryOf != nil && record.scheduledMessageID == automaticRetryOf)
+        let previousRetry: AgentMessage? = if let automaticRetryOf {
+            try await interaction.store.message(automaticRetryOf)
+        } else {
+            nil
+        }
+        let resolvedRetryRootID: UUID? = if let previousRetry {
+            try await interaction.store.retryRoot(of: previousRetry)?.root.id ?? previousRetry.retryRootID ?? previousRetry.retryOf ?? previousRetry.id
+        } else {
+            automaticRetryOf
+        }
+        let scheduledRun = scheduled || (resolvedRetryRootID != nil && record.scheduledMessageID == resolvedRetryRootID)
         if let bot = record.bot {
             guard botRevision == bot.revision else { throw AgentWorkflowError("Settings changed. Refresh the Bot before sending.") }
             if scheduledRun {
                 guard
-                    record.scheduledMessageID == (automaticRetryOf ?? messageID),
+                    record.scheduledMessageID == (resolvedRetryRootID ?? messageID),
                     bot.effectiveState == .active,
                     record.scheduledManualTrigger == true || bot.schedule.frequency != .manual,
                     effectiveLocalDraft(for: id).isEmpty,
@@ -637,6 +701,12 @@ final class OrbiterService {
         }
         if let automaticRetryOf {
             guard record.messageIDs.last == automaticRetryOf else { throw AgentWorkflowError("A newer Orbiter message replaced the failed request. Nothing was retried.") }
+            guard
+                effectiveLocalDraft(for: id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                !hasLocalAttachments(for: id),
+                !hasUnconfirmedLocalAttempt(for: id) else {
+                throw AgentWorkflowError("This Orbiter has an unsent draft or pending attempt. Review it before retrying.")
+            }
         }
         var instructions = record.contextForBot(scheduled: scheduledRun)
         if let botID = record.vocabularyBotID {
@@ -651,7 +721,13 @@ final class OrbiterService {
             }
         }
         if record.bot?.kind == .vocabulary, !scheduledRun, delegationParent == nil {
-            instructions += try await directVocabularyContext(record: &record, text: text, id: messageID, retryOf: automaticRetryOf)
+            instructions += try await directVocabularyContext(
+                record: &record,
+                text: text,
+                id: messageID,
+                retryOf: automaticRetryOf,
+                sourceRootID: resolvedRetryRootID
+            )
         }
         var message = AgentMessage(id: messageID, instance: current, text: text, instructions: instructions, botRevision: record.bot?.revision)
         if let botTrigger {
@@ -659,10 +735,14 @@ final class OrbiterService {
         } else if scheduledRun {
             message.botTrigger = record.scheduledManualTrigger == true ? .manualRun : .scheduled
         }
-        message.delegationParentID = delegationParent
+        message.delegationParentID = delegationParent ?? previousRetry?.delegationParentID
         message.retryOf = automaticRetryOf
+        message.retryRootID = resolvedRetryRootID
         if allowsFollowUp, delegationParent == nil, automaticRetryOf == nil, !isVocabularyFirst {
             message.allowsFollowUp = true
+        }
+        if automaticRetryOf != nil, await interaction.store.isWriteRevoked(message.id) {
+            throw AgentMessageStore.WriteRevokedError()
         }
         record.messageIDs.append(message.id)
         if
@@ -675,7 +755,20 @@ final class OrbiterService {
         } else {
             try await replace(record)
         }
-        try await interaction.send(message, inputClaim: inputClaim, useNativeChat: nativeCodex, validate: validate)
+        do {
+            try await interaction.send(message, inputClaim: inputClaim, useNativeChat: nativeCodex, validate: validate)
+        } catch is AgentMessageStore.WriteRevokedError {
+            if var updated = index, (try? await interaction.store.message(message.id)) == nil {
+                if let batch = updated.agents.firstIndex(where: { $0.id == id }) {
+                    updated.agents[batch].messageIDs.removeAll { $0 == message.id }
+                }
+                if let botID = record.vocabularyBotID, let owner = updated.agents.firstIndex(where: { $0.bot?.id == botID }) {
+                    updated.agents[owner].messageIDs.removeAll { $0 == message.id }
+                }
+                try? await persist(updated)
+            }
+            throw AgentMessageStore.WriteRevokedError()
+        }
         if
             scheduledRun,
             record.scheduleIssue != nil,
@@ -701,25 +794,27 @@ final class OrbiterService {
             let record = record(forChatID: id), let creation = record.creation,
             creation.vocabularyTask?.messageID == messageID, record.messageIDs.contains(messageID),
             var message = try await interaction.store.message(messageID) else { throw notReady }
-        // Automatic recovery keeps the preset's original request ID.
-        if let retryID = message.recovery?.retryMessageID {
-            guard
-                record.messageIDs.contains(retryID), let retry = try await interaction.store.message(retryID),
-                retry.retryOf == message.id, retry.text == message.text,
-                retry.instance.matchesConversation(message.instance),
-                retry.instance.workingDirectory == message.instance.workingDirectory else { throw notReady }
-            message = retry
-        }
+        // Automatic recovery keeps the preset's original request ID across multi-hop retries.
+        let chain = try await interaction.store.verifiedRetryChain(of: message)
+        guard
+            !chain.inProgress,
+            !chain.failedLink,
+            chain.hops.allSatisfy({ record.messageIDs.contains($0.id) }) else { throw notReady }
+        message = chain.latest
         guard message.verifiedBotReply != nil else { throw notReady }
         return try await store.vocabularyProposal(creation)
     }
 
     func stopWaiting(_ message: AgentMessage) async throws {
-        try await begin()
-        defer { finishOperation() }
+        if index == nil, !isBusy {
+            try await loadIndex()
+        }
         guard agents.contains(where: { $0.messageIDs.contains(message.id) }) else { throw AgentWorkflowError("Message not found.") }
         try await interaction.stopWaiting(message.id)
-        await refreshContents(inspect: false)
+        if !isBusy, (try? await begin()) != nil {
+            defer { finishOperation() }
+            await refreshContents(inspect: false)
+        }
     }
 
     func restoreOriginalConversation(_ id: String) async throws {
@@ -826,8 +921,31 @@ final class OrbiterService {
             }
             let recent = try await interaction.store.messages(record.messageIDs, limit: 3)
             if record.bot != nil {
-                // Only settledBotResult can finalize an authentication failure after the recovery check.
-                record.updateBotResults(recent.filter { !$0.authenticationFailed })
+                // Always resolve scheduled Bot outcome through settledBotResult so multi-hop
+                // retries (>3 messages) are never truncated and in-progress/checking failures
+                // are not prematurely finalized.
+                let settledScheduled: AgentMessage? = if let scheduledID = record.scheduledMessageID, record.messageIDs.contains(scheduledID) {
+                    try await interaction.store.settledBotResult(scheduledID)
+                } else {
+                    nil
+                }
+                var settledRecent: [AgentMessage] = []
+                for item in recent {
+                    if let scheduledID = record.scheduledMessageID {
+                        let belongsToScheduled = if item.id == scheduledID {
+                            true
+                        } else {
+                            (try? await interaction.store.isRetryDescendant(item, of: scheduledID)) == true
+                        }
+                        if belongsToScheduled {
+                            continue
+                        }
+                    }
+                    if let settled = try await interaction.store.settledBotResult(item.id) {
+                        settledRecent.append(settled)
+                    }
+                }
+                record.updateBotResults(settledRecent, settledScheduled: settledScheduled)
                 if record.directCollection != nil {
                     try await finishCollection(&record)
                 }

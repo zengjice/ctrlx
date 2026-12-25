@@ -22,6 +22,12 @@ struct WorkspaceRecoveryAgentPane {
     var source: AgentForkSource?
 }
 
+struct WorkspaceRecoveryAgentLaunchContext: Equatable, Sendable {
+    let workspace: WorkspacePaneIdentity
+    let descriptor: AgentResumeDescriptor
+    let sessionOrbieHostID: UUID?
+}
+
 /// Serial, journaled native resume. A dead, owned placeholder is the only launch
 /// destination; uncertain results are observed before any later explicit retry.
 @MainActor
@@ -34,7 +40,7 @@ final class WorkspaceAgentRecovery {
     let inspect: (String) async throws -> WorkspaceRecoveryAgentPane
     let recoverySource: (Set<UUID>, UUID, UUID) async throws -> AgentForkSource?
     let identityInvalidated: (UUID) async -> Bool
-    let launch: (String, WorkspaceRecoveryPane, WorkspaceRecoveryAgentLaunch, AgentForkLaunch?) async throws -> Void
+    let launch: (String, WorkspaceRecoveryPane, WorkspaceRecoveryAgentLaunch, AgentForkLaunch?, WorkspaceRecoveryAgentLaunchContext?) async throws -> Void
     // Keep the last attempt's cause during reconciliation without repeating native checks.
     private var pendingErrors: [UUID: String] = [:]
     private var blockedManualResumePaneIDs: Set<UUID> = []
@@ -47,7 +53,7 @@ final class WorkspaceAgentRecovery {
         inspect: @escaping (String) async throws -> WorkspaceRecoveryAgentPane,
         recoverySource: @escaping (Set<UUID>, UUID, UUID) async throws -> AgentForkSource? = { _, _, _ in nil },
         identityInvalidated: @escaping (UUID) async -> Bool = { _ in false },
-        launch: @escaping (String, WorkspaceRecoveryPane, WorkspaceRecoveryAgentLaunch, AgentForkLaunch?) async throws -> Void
+        launchWithContext: @escaping (String, WorkspaceRecoveryPane, WorkspaceRecoveryAgentLaunch, AgentForkLaunch?, WorkspaceRecoveryAgentLaunchContext?) async throws -> Void
     ) {
         self.core = core
         self.mode = mode
@@ -56,8 +62,26 @@ final class WorkspaceAgentRecovery {
         self.directoryExists = directoryExists
         self.inspect = inspect
         self.recoverySource = recoverySource
-        self.launch = launch
+        self.launch = launchWithContext
         self.identityInvalidated = identityInvalidated
+    }
+
+    convenience init(
+        core: @escaping (String) -> (any AgentSessionResuming)?, mode: @escaping () -> WorkspaceRecoveryMode,
+        refresh: @escaping () async -> Void, version: @escaping (String) async -> String?,
+        directoryExists: @escaping (String) -> Bool,
+        inspect: @escaping (String) async throws -> WorkspaceRecoveryAgentPane,
+        recoverySource: @escaping (Set<UUID>, UUID, UUID) async throws -> AgentForkSource? = { _, _, _ in nil },
+        identityInvalidated: @escaping (UUID) async -> Bool = { _ in false },
+        launch: @escaping (String, WorkspaceRecoveryPane, WorkspaceRecoveryAgentLaunch, AgentForkLaunch?) async throws -> Void
+    ) {
+        self.init(
+            core: core, mode: mode, refresh: refresh, version: version, directoryExists: directoryExists,
+            inspect: inspect, recoverySource: recoverySource, identityInvalidated: identityInvalidated,
+            launchWithContext: { runtime, pane, record, command, _ in
+                try await launch(runtime, pane, record, command)
+            }
+        )
     }
 
     func recover(
@@ -148,7 +172,7 @@ final class WorkspaceAgentRecovery {
                     let next = WorkspaceRecoveryAgentLaunch(serverID: serverID, runtimePaneID: live.runtimeID, kind: .shell)
                     snapshot.recovery?.agentLaunches[pane.id] = next
                     snapshot = try await save(snapshot)
-                    try await launch(live.runtimeID, pane, next, nil)
+                    try await launch(live.runtimeID, pane, next, nil, nil)
                     clearAgent(pane.id, in: &snapshot)
                     snapshot = try await save(snapshot)
                     continue
@@ -257,7 +281,9 @@ final class WorkspaceAgentRecovery {
                 snapshot.recovery?.agentLaunches[pane.id] = next
                 snapshot = try await save(snapshot)
                 try Task.checkCancellation()
-                try await launch(live.runtimeID, pane, next, command)
+                let workspace = WorkspacePaneIdentity(serverID: serverID, sessionID: session.id, windowID: window.id, paneID: pane.id)
+                let context = WorkspaceRecoveryAgentLaunchContext(workspace: workspace, descriptor: descriptor, sessionOrbieHostID: session.orbieHostID)
+                try await launch(live.runtimeID, pane, next, command, context)
                 // Do not claim success from command acceptance. Reconciliation
                 // observes the native conversation before clearing this item.
                 failures.append(.init(id: pane.id, name: name, reason: "Agent is starting; waiting to verify the original conversation."))
