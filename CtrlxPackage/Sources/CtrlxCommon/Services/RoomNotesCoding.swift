@@ -69,7 +69,11 @@ enum RoomNotesCoding {
 
     @concurrent
     static func decode(_ data: Data, incremental: Bool, known: [RoomNote]) async throws -> [RoomNote] {
-        guard incremental else { return try RoomNotesWire.decode(data) }
+        guard incremental else {
+            let notes = try RoomNotesWire.decode(data)
+            guard Set(notes.map(\.id)).count == notes.count else { throw RoomNotesWire.Failure("The Host returned duplicate notes.") }
+            return notes
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let changes = try decoder.decode([RoomNoteChange].self, from: data)
