@@ -28,46 +28,87 @@ class PaneLinkedTabDropOrderTests(unittest.TestCase):
         local = (COMPONENTS / "WindowTabBar.swift").read_text()
         remote = (COMPONENTS / "RemoteWindowTabBar.swift").read_text()
         linked = (COMPONENTS / "PaneLinkedTabStrip.swift").read_text()
+        drag = (COMPONENTS / "WorkbenchTabDrag.swift").read_text()
         source = "import SwiftUI\nimport UniformTypeIdentifiers\n"
         source += local[local.index("enum TabDragPayload:"):]
+        source += """
+struct RoomTabEntry<Tab: Hashable>: Identifiable {
+    let id: Tab
+    let tabs: [Tab]
+
+    static func movingGroup(_: [Tab], before _: Tab?, in _: [Self]) -> [Self]? {
+        nil
+    }
+}
+enum RoomTabGroup: Hashable {
+    case pane(String)
+    case manual(UUID)
+
+    var paneID: String? {
+        if case let .pane(id) = self { return id }
+        return nil
+    }
+}
+@MainActor struct SharedLayoutStub {
+    func drop(_: TabDragPayload, at _: WorkbenchTabDropPlacement, order _: [TabDragPayload], onSuccess _: @escaping @MainActor () -> Void) -> Bool {
+        false
+    }
+}
+@MainActor struct WorkbenchContextStub {
+    let sharedTabLayout: SharedLayoutStub? = nil
+}
+"""
+        source += declaration(drag, "enum WorkbenchTabDropPlacement:") + "\n"
         source += "\nextension TabDragPayload {\n" + declaration(linked, "var isLinkedContent:") + "\n}\n"
         source += """
 @MainActor final class Tabs {
     var tabOrder: [TabDragPayload] = []
+    var manualTabGroups: [TabDragPayload: UUID] = [:]
+    var sharedManualTabGroups: [TabDragPayload: UUID] = [:]
     var isWindowReorderPending = false
     // All fixture children belong to the same source pane.
     func sourcePaneID(for tab: TabDragPayload) -> String? { "%1" }
+    func beginTabOrderEdit() {}
+    func updateLocalGroup(for _: TabDragPayload, at _: WorkbenchTabDropPlacement) {}
+    func recordTabDrop(_: TabDragPayload, at _: WorkbenchTabDropPlacement) {}
+    func mergeTab(_: TabDragPayload, into _: [TabDragPayload], visible _: [TabDragPayload]) -> Bool { false }
 """
-        for marker in ("func recordVisibleTabOrder(", "func canReorder("):
+        for marker in ("func groupID(", "func tabOrderKeepingHiddenLinks(", "func recordVisibleTabOrder(", "func canReorder("):
             source += declaration(linked, marker) + "\n"
         source += """
 }
 struct Window { let stableId: String }
 struct Session { let windows = [Window(stableId: "@1")] }
 enum TabSection: String { case single, left, right }
+@MainActor final class SyncOutput { var order: [TabDragPayload] = [] }
 """
         for name, view, optional in (("Local", local, ""), ("Remote", remote, "?")):
             source += f"""
-@MainActor final class {name} {{
+@MainActor struct {name} {{
     let sessionTabs: Tabs{optional}
+    let workbenchContext: WorkbenchContextStub? = nil
+    let output = SyncOutput()
     init(_ tabs: Tabs) {{ sessionTabs = tabs }}
     var dropIndicator: TabDragPayload?
     var trailingDropTargetedSection: TabSection?
     let session = Session()
     var windows: [Window] {{ session.windows }}
     var effectiveTabOrder: [TabDragPayload] = []
-    var synchronizedOrder: [TabDragPayload] = []
+    var synchronizedOrder: [TabDragPayload] {{ output.order }}
     func isOnRight(_ tab: TabDragPayload) -> Bool {{ false }}
     func sectionOf(_ tab: TabDragPayload) -> TabSection {{ .single }}
     func adjustSplitSideIfNeeded(source: TabDragPayload, to section: TabSection) {{}}
+    func finishTabPlacement(source: TabDragPayload, in section: TabSection) {{
+        adjustSplitSideIfNeeded(source: source, to: section)
+    }}
     func syncSubsequences(from order: [TabDragPayload], rollbackOrder: [TabDragPayload]) {{
-        synchronizedOrder = order
+        output.order = order
     }}
     func drop(_ a: TabDragPayload, _ b: TabDragPayload, destination: String) -> Bool {{
         if let section = TabSection(rawValue: destination) {{
-            return handleEndDrop(payloads: [a], section: section)
+            return handleEndDrop(payloads: [a], section: section, placement: .end(effectiveTabOrder))
         }}
-        return handleDrop(payloads: [b], target: a)
+        return handleDrop(payloads: [b], placement: .before(a))
     }}
 """
             for marker in ("private func handleDrop(", "private func handleEndDrop("):
@@ -93,12 +134,12 @@ struct Failure: Error { let message: String }
             let expected = [window, b, delayed, a]
             let accepted: Bool, synchronized: [TabDragPayload]
             if mode == "local" {
-                let bar = Local(tabs)
+                var bar = Local(tabs)
                 bar.effectiveTabOrder = visible
                 accepted = bar.drop(a, b, destination: destination)
                 synchronized = bar.synchronizedOrder
             } else {
-                let bar = Remote(tabs)
+                var bar = Remote(tabs)
                 bar.effectiveTabOrder = visible
                 accepted = bar.drop(a, b, destination: destination)
                 synchronized = bar.synchronizedOrder

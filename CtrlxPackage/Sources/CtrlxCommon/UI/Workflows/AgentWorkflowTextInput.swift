@@ -184,6 +184,7 @@ import UniformTypeIdentifiers
             view.delegate = context.coordinator
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+            view.updateInteraction(isVisible: isVisible, isEditable: isEditable)
             return view
         }
 
@@ -196,15 +197,16 @@ import UniformTypeIdentifiers
             }
             view.accessibilityLabel = title
             view.accessibilityIdentifier = accessibilityID
-            if !isVisible, view.isFirstResponder {
-                view.resignFirstResponder()
-            }
-            view.isEditable = isEditable
+            view.updateInteraction(isVisible: isVisible, isEditable: isEditable)
             view.isSelectable = true
             view.includesImageMarkers = includesImageMarkers
             view.receive = receive
             view.pasteError = pasteError
             view.onCompositionChange = onCompositionChange
+        }
+
+        static func dismantleUIView(_ view: TextView, coordinator _: Coordinator) {
+            view.cancelPendingInteraction()
         }
 
         func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextView, context: Context) -> CGSize? {
@@ -235,6 +237,11 @@ import UniformTypeIdentifiers
                 self.parent = parent
             }
 
+            func textView(_ textView: UITextView, shouldChangeTextIn _: NSRange, replacementText _: String) -> Bool {
+                guard let input = textView as? TextView else { return true }
+                return input.acceptsEditing
+            }
+
             func textViewDidBeginEditing(_ textView: UITextView) {
                 parent.onFocus()
             }
@@ -256,8 +263,55 @@ import UniformTypeIdentifiers
             var receive: (([AgentWorkflowImageSource]) -> Void)?
             var pasteError: ((String) -> Void)?
             var onCompositionChange: ((Bool) -> Void)?
+            private(set) var requestedEditable = true
+            private(set) var requestedVisible = true
+            private var interactionTask: Task<Void, Never>?
             private var reportedComposing = false
             @Dependency(ClipboardClient.self) private var clipboard
+
+            var acceptsEditing: Bool {
+                requestedVisible && requestedEditable
+            }
+
+            func updateInteraction(isVisible: Bool, isEditable editable: Bool) {
+                requestedVisible = isVisible
+                requestedEditable = editable
+                if editable, !isEditable {
+                    isEditable = true
+                }
+                let needsResign = (!isVisible || !editable) && isFirstResponder
+                let needsDisable = !editable && isEditable
+                guard needsResign || needsDisable else {
+                    interactionTask?.cancel()
+                    interactionTask = nil
+                    return
+                }
+                if !needsResign, window == nil {
+                    interactionTask?.cancel()
+                    interactionTask = nil
+                    isEditable = false
+                    return
+                }
+                guard interactionTask == nil else { return }
+                // Defer resignFirstResponder / setEditable(false) out of updateUIView so
+                // UIKit cannot re-enter SwiftUI's active AttributeGraph transaction.
+                interactionTask = Task { @MainActor [weak self] in
+                    await Task.yield()
+                    guard !Task.isCancelled, let self else { return }
+                    interactionTask = nil
+                    if !requestedVisible || !requestedEditable, isFirstResponder {
+                        _ = resignFirstResponder()
+                    }
+                    if !requestedEditable, isEditable {
+                        isEditable = false
+                    }
+                }
+            }
+
+            func cancelPendingInteraction() {
+                interactionTask?.cancel()
+                interactionTask = nil
+            }
 
             func notifyCompositionIfNeeded() {
                 let composing = markedTextRange != nil
@@ -283,7 +337,7 @@ import UniformTypeIdentifiers
             }
 
             override func paste(_ sender: Any?) {
-                guard isEditable else { return }
+                guard acceptsEditing, isEditable else { return }
                 do {
                     if let note = try clipboard.imageNoteContent() {
                         let content = includesImageMarkers ? note.plainText : note.blocks.compactMap {
@@ -309,7 +363,15 @@ import UniformTypeIdentifiers
                 }
             }
 
+            override func cut(_ sender: Any?) {
+                guard acceptsEditing, isEditable else { return }
+                super.cut(sender)
+            }
+
             override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+                if !acceptsEditing, action == #selector(paste(_:)) || action == #selector(cut(_:)) {
+                    return false
+                }
                 if action == #selector(paste(_:)), isEditable, UIPasteboard.general.hasImages || UIPasteboard.general.hasURLs || clipboard.hasDataTypes([RoomNoteClipboardClient.contentType, UTType.flatRTFD.identifier]) {
                     return true
                 }

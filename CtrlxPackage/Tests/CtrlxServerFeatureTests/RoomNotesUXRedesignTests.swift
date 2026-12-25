@@ -404,8 +404,8 @@ struct RoomNotesUXRedesignTests {
         }
     }
 
-    @Test("Opening an existing note places cursor at end without select-all; Cmd+C copies whole note when empty or selection when non-empty")
-    func existingNoteCursorAtEndAndSmartCmdC() async throws {
+    @Test("Opening an existing note selects all without writing the clipboard; Cmd+C copies full, empty-selection whole note, or partial selection")
+    func existingNoteSelectsAllAndSupportsCopy() async throws {
         try await withMainSerialExecutor {
             var copied: RoomNoteContent?
             try await withDependencies {
@@ -435,20 +435,38 @@ struct RoomNotesUXRedesignTests {
                 try await Self.press("agent-note-open-\(id)", in: window)
                 let editor = try await Self.waitForEditor(in: host)
                 try await Self.wait { editor.string == "Hello CtrlX Notes" }
-                // Cursor lands at end without forcing select-all.
+                // Opening an existing note auto-selects all text for immediate Cmd+C without overwriting the clipboard.
                 let fullLength = (editor.string as NSString).length
-                #expect(editor.selectedRange() == NSRange(location: fullLength, length: 0))
+                try await Self.wait { editor.selectedRange() == NSRange(location: 0, length: fullLength) }
+                #expect(copied == nil)
 
-                // Empty selection Cmd+C copies the entire note and triggers Copied feedback.
+                // Pressing Cmd+C immediately copies the selected full note and shows Copied feedback.
                 editor.copy(nil)
                 #expect(copied?.plainText == "Hello CtrlX Notes")
                 try await Self.wait { Self.node("agent-note-copy-feedback", in: window) != nil }
 
-                // Non-empty selection Cmd+C copies only the selected text via RoomNoteClipboardClient.
+                // Empty-selection Cmd+C still copies the entire note as a fallback.
+                copied = nil
+                editor.setSelectedRange(NSRange(location: fullLength, length: 0))
+                editor.copy(nil)
+                #expect(copied?.plainText == "Hello CtrlX Notes")
+
+                // Non-empty partial selection Cmd+C copies only the selected text via RoomNoteClipboardClient.
                 copied = nil
                 editor.setSelectedRange(NSRange(location: 6, length: 5))
                 editor.copy(nil)
                 #expect(copied?.plainText == "CtrlX")
+
+                // Working path: creating a new note starts unselected with cursor ready for typing.
+                try await Self.press("agent-note-header-new", in: window)
+                try await Self.wait {
+                    guard let fresh = Self.editor(in: host) else { return false }
+                    return fresh !== editor && fresh.string.isEmpty && !fresh.selectOnFocus
+                }
+                let fresh = try #require(Self.editor(in: host))
+                fresh.insertText("Fresh note", replacementRange: NSRange(location: 0, length: 0))
+                await Task.megaYield()
+                #expect(fresh.selectedRange() == NSRange(location: 10, length: 0))
             }
         }
     }

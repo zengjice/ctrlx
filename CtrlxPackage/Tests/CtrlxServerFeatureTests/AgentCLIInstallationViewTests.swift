@@ -31,7 +31,7 @@
                     await event(.phase("Verifying official signatures"))
                     await event(.output("Checking agent signatures…\n"))
                     try await Task.sleep(for: .seconds(60))
-                }, latestVersion: { _ in "0.0.0" })
+                }, latestVersion: { _, _ in "0.0.0" })
             } operation: {
                 AgentCLIInstallations(
                     reminders: .inMemory(channel: .cli),
@@ -123,7 +123,7 @@
                     install: { _, _ in },
                     managedInstallation: { agent, _ in await gate.target(agent) },
                     maintain: { _, target, _ in await gate.maintain(target.agent) },
-                    latestVersion: { agent in await gate.latest(agent) }
+                    latestVersion: { agent, _ in await gate.latest(agent) }
                 )
             } operation: {
                 AgentCLIInstallations(
@@ -242,7 +242,7 @@
                     install: { _, _ in },
                     managedInstallation: { agent, _ in await gate.target(agent) },
                     maintain: { _, target, _ in await gate.maintain(target.agent) },
-                    latestVersion: { agent in await gate.latest(agent) }
+                    latestVersion: { agent, _ in await gate.latest(agent) }
                 )
             } operation: {
                 AgentCLIInstallations(

@@ -2,12 +2,55 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Icon resources are inert; menu items, drop routing and native handling use production code.
+/// Icon resources and shared-layout types are inert; menu items, drop routing
+/// and native handling use production code.
 public enum Symbols: String {
     case minus
     var image: Image {
         Image(systemName: rawValue)
     }
+}
+
+enum RoomTabID: Hashable, Sendable {}
+
+struct RoomTabEntry<Tab: Hashable>: Identifiable {
+    let id: Tab
+    let tabs: [Tab]
+
+    static func movingGroup(_: [Tab], before _: Tab?, in _: [Self]) -> [Self]? {
+        nil
+    }
+}
+
+struct AgentTabMoveOptions {}
+
+struct SidebarTabDrag {
+    let drag: WorkbenchTabDrag
+    let options: AgentTabMoveOptions
+}
+
+enum SidebarAgentTabDrop {
+    final class DropView: NSView {
+        func containsScreenPoint(_: CGPoint) -> Bool {
+            false
+        }
+
+        func clear() {}
+    }
+}
+
+@MainActor
+struct SharedWorkbenchTabLayout {
+    struct Layout {
+        var supportsGroupReordering: Bool?
+    }
+
+    struct Snapshot {
+        var ids: [TabDragPayload: RoomTabID] = [:]
+        var layout = Layout()
+    }
+
+    var snapshot = Snapshot()
 }
 
 @MainActor @Observable
@@ -49,10 +92,10 @@ struct TabDropFixture: View {
         Text("Destination tab")
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
-            .workbenchDropDestination(action: { _, _ in
+            .workbenchDropDestination(placement: { _ in .before(.window("@target")) }, action: { _, _ in
                 state.reorders += 1
                 return true
-            }, isTargeted: { _ in })
+            }, onHover: { _ in })
             .environment(\.workbenchTabContext, WorkbenchTabContext(
                 workspaceID: state.workspaceID, hostID: nil, sessionName: "work",
                 onRejected: { state.rejections += 1; state.notice = UUID() },

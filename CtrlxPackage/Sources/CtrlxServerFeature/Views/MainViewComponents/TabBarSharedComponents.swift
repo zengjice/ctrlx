@@ -2,6 +2,26 @@ import CtrlxCommon
 import CtrlxNetworking
 import SwiftUI
 
+enum TabStripTitleStyle {
+    static let maxWidth: CGFloat = 140
+}
+
+struct TabStripTitleText: View {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.system(.body, design: .monospaced))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: TabStripTitleStyle.maxWidth, alignment: .leading)
+    }
+}
+
 struct TerminalWindowTabLabel: View {
     let name: String
     let hasAgent: Bool
@@ -15,9 +35,7 @@ struct TerminalWindowTabLabel: View {
                     .font(.caption2)
                     .foregroundStyle(.purple)
             }
-            Text(name)
-                .font(.system(.body, design: .monospaced))
-                .lineLimit(1)
+            TabStripTitleText(name)
             if let attention {
                 attention.symbol.image
                     .font(.caption2)
@@ -87,9 +105,7 @@ struct TabDragPreview: View {
             image
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-            Text(label)
-                .font(.system(.body, design: .monospaced))
-                .lineLimit(1)
+            TabStripTitleText(label)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -198,11 +214,7 @@ struct BrowserTabStripItem: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
-                    Text(tab.tabLabel)
-                        .font(.system(.body, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 160, alignment: .leading)
+                    TabStripTitleText(tab.tabLabel)
                 }
                 .padding(.leading, 12)
                 .padding(.trailing, 4)
@@ -210,7 +222,7 @@ struct BrowserTabStripItem: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(tab.isSimulator ? tab.tabLabel : tab.url.absoluteString)
+            .help(tab.tabStripHelpText)
             .accessibilityLabel("\(tab.isSimulator ? "Simulator" : "Browser") tab: \(tab.tabLabel)")
             .accessibilityValue(isSelected ? "selected" : "")
 

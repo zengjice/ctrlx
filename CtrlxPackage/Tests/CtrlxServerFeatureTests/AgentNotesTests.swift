@@ -2088,6 +2088,16 @@ struct AgentNotesTests {
                 let length = (text as NSString).length
                 if selectOnFocus {
                     #expect(editor.selectedRange() == NSRange(location: 0, length: length))
+                    #expect(copied == nil)
+                    // Cmd+C on auto-selected full note copies the entire note and notifies feedback.
+                    editor.copy(nil)
+                    #expect(copied?.plainText == text)
+                    #expect(copyNotified == 1)
+                    // Selecting a substring copies only that substring without whole-note feedback.
+                    editor.setSelectedRange(NSRange(location: 0, length: 2))
+                    editor.copy(nil)
+                    #expect(copied?.plainText == "中文")
+                    #expect(copyNotified == 1)
                 } else {
                     #expect(editor.selectedRange() == NSRange(location: length, length: 0))
                     // Cmd+C with empty selection copies the entire note and notifies feedback.

@@ -19,7 +19,14 @@ class WorkbenchTabDropUITests(unittest.TestCase):
             source = (COMPONENTS / "WindowTabBar.swift").read_text()
             payload = build / "TabDragPayload.swift"
             payload.write_text("import SwiftUI\nimport UniformTypeIdentifiers\n" + source[source.index("enum TabDragPayload:"):])
-            drag_source = (COMPONENTS / "WorkbenchTabDrag.swift").read_text().replace("import CtrlxCommon\n", "")
+            drag_source = (COMPONENTS / "WorkbenchTabDrag.swift").read_text()
+            shared_layout_marker = "\n@MainActor\nstruct SharedWorkbenchTabLayout {"
+            self.assertIn(shared_layout_marker, drag_source)
+            drag_source = (
+                drag_source[:drag_source.index(shared_layout_marker)]
+                .replace("import CtrlxCommon\n", "")
+                .replace("import CtrlxNetworking\n", "")
+            )
             marker = '.accessibilityIdentifier("workbench-tab-drop-notice")'
             self.assertEqual(drag_source.count(marker), 1)
             drag = build / "WorkbenchTabDrag.swift"
