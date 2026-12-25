@@ -3,6 +3,25 @@ import CtrlxPluginProtocol
 import Dependencies
 import Foundation
 
+enum AntigravityNativeFormPayload: Sendable, Equatable {
+    case askUserQuestion([[PluginTmuxKey]])
+    case permission(PermissionDecision, String?)
+}
+
+enum AntigravityNativeFormResponseState: Sendable, Equatable {
+    case inFlight(String)
+    case delivered(String, AntigravityNativeFormPayload)
+    case uncertain(String)
+
+    var requestID: String {
+        switch self {
+        case let .inFlight(id),
+             let .delivered(id, _),
+             let .uncertain(id): id
+        }
+    }
+}
+
 struct AntigravityNativeForm: Sendable {
     let requestID: String
     let conversationID: String
@@ -276,35 +295,80 @@ extension AntigravityPluginCore {
     }
 
     func deliverNativeForm(sessionID: String, requestID: String, _ response: AgentResponse) async -> Bool {
-        guard let form = nativeForms[sessionID], form.requestID == requestID else { return false }
-        guard nativeFormResponses[sessionID] != requestID else { return true }
+        guard nativeForms[sessionID]?.requestID == requestID else { return false }
+        do {
+            try await deliverVerifiedNativeForm(sessionID: sessionID, requestID: requestID, response)
+        } catch {
+            await host?.log(.init(level: .warn, message: error.localizedDescription))
+        }
+        return true
+    }
+
+    func deliverVerifiedNativeForm(sessionID: String, requestID: String, _ response: AgentResponse) async throws {
+        guard let form = nativeForms[sessionID], form.requestID == requestID else {
+            throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
+        }
         if form.permission {
-            _ = await deliverNativePermission(form, pane: sessionID, response: response, automatic: false)
-            return true
+            try await deliverVerifiedNativePermission(form, pane: sessionID, response: response)
+            return
         }
         guard
-            case let .askUserQuestion(answers) = response, let host, answers.count == form.questions.questions.count,
-            Set(answers.map(\.questionID)).count == answers.count else { return true }
-        guard
-            form.questions.questions.allSatisfy({ question in
-                answers.first(where: { $0.questionID == question.id }).flatMap { Self.answerKeys($0, question: question) } != nil
-            }) else { return true }
+            case let .askUserQuestion(answers) = response,
+            answers.count == form.questions.questions.count,
+            Set(answers.map(\.questionID)).count == answers.count else {
+            throw AgentWorkflowError("Select a valid answer for each Antigravity question and try again.")
+        }
+        let validatedKeys: [[PluginTmuxKey]] = try form.questions.questions.map { question in
+            guard let answer = answers.first(where: { $0.questionID == question.id }) else {
+                throw AgentWorkflowError("Select a valid answer for each Antigravity question and try again.")
+            }
+            return try Self.validatedAnswerKeys(answer, question: question)
+        }
+        let payload = AntigravityNativeFormPayload.askUserQuestion(validatedKeys)
+        if try checkExistingResponseState(sessionID: sessionID, requestID: requestID, payload: payload) {
+            return
+        }
+        guard let host else {
+            throw AgentWorkflowError("The Antigravity terminal is unavailable. Open Terminal to answer.")
+        }
         for (index, question) in form.questions.questions.enumerated() {
+            let keys = validatedKeys[index]
+            let lines = await host.terminalSnapshot(paneID: sessionID)
+            guard nativeForms[sessionID]?.requestID == requestID else {
+                throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
+            }
+            if index == 0, try checkExistingResponseState(sessionID: sessionID, requestID: requestID, payload: payload) {
+                return
+            }
             guard
-                let answer = answers.first(where: { $0.questionID == question.id }),
-                let keys = Self.answerKeys(answer, question: question),
-                nativeForms[sessionID]?.requestID == requestID,
-                let lines = await host.terminalSnapshot(paneID: sessionID),
+                let lines,
                 Self.questionPosition(lines, questions: form.questions) == index,
                 !lines.contains(where: { $0.contains("[x]") }),
-                let marker = Self.selectedMenuIndex(lines), marker <= question.options.count + 1, nativeForms[sessionID]?.requestID == requestID, index > 0 || nativeFormResponses[sessionID] != requestID else {
-                await host.log(.init(level: .warn, message: "Antigravity question changed. Complete the current question in its terminal."))
-                return true
+                let marker = Self.selectedMenuIndex(lines), marker <= question.options.count + 1 else {
+                if index > 0 {
+                    markNativeFormUncertain(pane: sessionID, requestID: requestID)
+                    throw AgentWorkflowError("Antigravity received earlier answers, but a later question could not be delivered. Complete it in Terminal.")
+                }
+                throw AgentWorkflowError("Antigravity question changed. Complete the current question in its terminal.")
             }
             if index == 0 {
-                nativeFormResponses[sessionID] = requestID
+                nativeFormResponses[sessionID] = .inFlight(requestID)
             }
-            await host.sendKeys(sessionID: sessionID, Self.paced(Array(repeating: .up, count: marker - 1) + keys))
+            let delivery = await host.sendNativeFormKeys(sessionID: sessionID, Self.paced(Array(repeating: .up, count: marker - 1) + keys))
+            switch delivery {
+            case .delivered:
+                break
+            case .notWritten:
+                if index == 0 {
+                    clearInFlightResponse(pane: sessionID, requestID: requestID)
+                    throw AgentWorkflowError("Could not deliver your answers to the Antigravity terminal. Try submitting again.")
+                }
+                markNativeFormUncertain(pane: sessionID, requestID: requestID)
+                throw AgentWorkflowError("Antigravity received earlier answers, but a later question could not be delivered. Complete it in Terminal.")
+            case .uncertain:
+                markNativeFormUncertain(pane: sessionID, requestID: requestID)
+                throw AgentWorkflowError("Your answers may have been partially sent to the Antigravity terminal. Check Terminal before retrying.")
+            }
             if index + 1 < form.questions.questions.count {
                 let deadline = ContinuousClock.now.advanced(by: .seconds(2))
                 while ContinuousClock.now < deadline {
@@ -315,59 +379,154 @@ extension AntigravityPluginCore {
                 }
             }
         }
-        return true
+        if nativeForms[sessionID]?.requestID == requestID {
+            nativeFormResponses[sessionID] = .delivered(requestID, payload)
+        }
+    }
+
+    private func checkExistingResponseState(
+        sessionID: String,
+        requestID: String,
+        payload: AntigravityNativeFormPayload
+    ) throws -> Bool {
+        guard let existing = nativeFormResponses[sessionID], existing.requestID == requestID else { return false }
+        switch existing {
+        case let .delivered(_, deliveredPayload):
+            guard deliveredPayload == payload else {
+                throw AgentWorkflowError("This Antigravity request was already answered with a different response. Refresh or check Terminal.")
+            }
+            return true
+        case .inFlight:
+            throw AgentWorkflowError("A response for this Antigravity request is already being delivered.")
+        case .uncertain:
+            throw AgentWorkflowError("A previous response may have been partially sent to the Antigravity terminal. Check Terminal before retrying.")
+        }
+    }
+
+    private func clearInFlightResponse(pane: String, requestID: String) {
+        if nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane] == .inFlight(requestID) {
+            nativeFormResponses.removeValue(forKey: pane)
+        }
+    }
+
+    private func markNativeFormUncertain(pane: String, requestID: String) {
+        if nativeForms[pane]?.requestID == requestID {
+            nativeFormResponses[pane] = .uncertain(requestID)
+        }
     }
 
     public func autoApprovePermission(sessionID: String, requestID: String) async -> Bool {
         guard let form = nativeForms[sessionID], form.requestID == requestID, form.permission, form.nativeTool == "run_command", form.autoReview else { return false }
-        return await deliverNativePermission(form, pane: sessionID, response: .permission(decision: .allow, appliedSuggestionID: nil), automatic: true)
+        return await deliverAutomaticPermission(form, pane: sessionID)
     }
 
-    private func deliverNativePermission(_ form: AntigravityNativeForm, pane: String, response: AgentResponse, automatic: Bool) async -> Bool {
+    private func deliverAutomaticPermission(_ form: AntigravityNativeForm, pane: String) async -> Bool {
         let requestID = form.requestID
         guard
-            case let .permission(decision, suggestionID) = response, let host,
+            let host,
             let lines = await host.terminalSnapshot(paneID: pane), let denyIndex = Self.permissionDenyIndex(lines, tool: form.nativeTool),
             let signature = form.permissionSignature, signature == Self.permissionSignature(lines, tool: form.nativeTool),
             let cursor = Self.selectedMenuIndex(lines), cursor <= denyIndex + 1,
-            nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane] != requestID else { return false }
-        if automatic {
-            @Dependency(AntigravityNativePermissionClient.self) var native
-            guard
-                cursor == 1, let context = form.nativePermission, await native.isAutoReview(context, lines),
-                !Task.isCancelled, nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane] != requestID else { return false }
-            // A user may amend the native menu while its persisted cause is read.
-            guard
-                let current = await host.terminalSnapshot(paneID: pane),
-                Self.permissionSignature(current, tool: form.nativeTool) == signature,
-                Self.selectedMenuIndex(current) == cursor,
-                nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane] != requestID else { return false }
+            nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane]?.requestID != requestID else { return false }
+        @Dependency(AntigravityNativePermissionClient.self) var native
+        guard
+            cursor == 1, let context = form.nativePermission, await native.isAutoReview(context, lines),
+            !Task.isCancelled, nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane]?.requestID != requestID else { return false }
+        // A user may amend the native menu while its persisted cause is read.
+        guard
+            let current = await host.terminalSnapshot(paneID: pane),
+            Self.permissionSignature(current, tool: form.nativeTool) == signature,
+            Self.selectedMenuIndex(current) == cursor,
+            nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane]?.requestID != requestID else { return false }
+        nativeFormResponses[pane] = .inFlight(requestID)
+        let delivered = await host.sendPermissionKeys(sessionID: pane, [.enter])
+        if delivered {
+            if nativeForms[pane]?.requestID == requestID {
+                nativeFormResponses[pane] = .delivered(requestID, .permission(.allow, nil))
+            }
+        } else {
+            clearInFlightResponse(pane: pane, requestID: requestID)
         }
-        let target: Int
+        return delivered
+    }
+
+    private func deliverVerifiedNativePermission(_ form: AntigravityNativeForm, pane: String, response: AgentResponse) async throws {
+        let requestID = form.requestID
+        guard case let .permission(decision, suggestionID) = response else {
+            throw AgentWorkflowError("Invalid response for this Antigravity permission request.")
+        }
+        if case .denyWithFeedback = decision {
+            throw AgentWorkflowError("Antigravity native approvals do not support custom deny feedback. Use Deny or review in Terminal.")
+        }
+        let canonicalSuggestion: String?
         switch decision {
         case .allow:
             if let suggestionID {
                 guard
                     form.permissionSuggestions.contains(where: { $0.id == suggestionID }),
+                    let choice = Int(suggestionID.dropFirst("native-choice-".count)), (2...3).contains(choice) else {
+                    throw AgentWorkflowError("The selected Antigravity approval option is no longer available. Refresh or review in Terminal.")
+                }
+                canonicalSuggestion = suggestionID
+            } else {
+                canonicalSuggestion = nil
+            }
+        case .deny:
+            canonicalSuggestion = nil
+        case .denyWithFeedback:
+            throw AgentWorkflowError("Antigravity native approvals do not support custom deny feedback. Use Deny or review in Terminal.")
+        }
+        let payload = AntigravityNativeFormPayload.permission(decision, canonicalSuggestion)
+        if try checkExistingResponseState(sessionID: pane, requestID: requestID, payload: payload) {
+            return
+        }
+        guard let host else {
+            throw AgentWorkflowError("The Antigravity terminal is unavailable. Open Terminal to review this approval.")
+        }
+        guard
+            let lines = await host.terminalSnapshot(paneID: pane),
+            let denyIndex = Self.permissionDenyIndex(lines, tool: form.nativeTool),
+            let signature = form.permissionSignature, signature == Self.permissionSignature(lines, tool: form.nativeTool),
+            let cursor = Self.selectedMenuIndex(lines), cursor <= denyIndex + 1 else {
+            throw AgentWorkflowError("The Antigravity permission prompt in the terminal changed or could not be verified. Open Terminal to review it.")
+        }
+        let target: Int
+        switch decision {
+        case .allow:
+            if let suggestionID = canonicalSuggestion {
+                guard
                     Self.permissionSuggestions(lines, tool: form.nativeTool).contains(where: { $0.id == suggestionID }),
-                    let choice = Int(suggestionID.dropFirst("native-choice-".count)), (2...3).contains(choice) else { return false }
+                    let choice = Int(suggestionID.dropFirst("native-choice-".count)), (2...3).contains(choice) else {
+                    throw AgentWorkflowError("The selected Antigravity approval option is no longer available. Refresh or review in Terminal.")
+                }
                 target = choice - 1
             } else {
                 target = 0
             }
         case .deny: target = denyIndex
-        case .denyWithFeedback: return false
+        case .denyWithFeedback:
+            throw AgentWorkflowError("Antigravity native approvals do not support custom deny feedback. Use Deny or review in Terminal.")
         }
-        nativeFormResponses[pane] = requestID
-        if automatic {
-            let delivered = await host.sendPermissionKeys(sessionID: pane, [.enter])
-            if !delivered, nativeForms[pane]?.requestID == requestID {
-                nativeFormResponses.removeValue(forKey: pane)
+        guard nativeForms[pane]?.requestID == requestID else {
+            throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
+        }
+        if try checkExistingResponseState(sessionID: pane, requestID: requestID, payload: payload) {
+            return
+        }
+        nativeFormResponses[pane] = .inFlight(requestID)
+        let delivery = await host.sendNativeFormKeys(sessionID: pane, Self.paced(Array(repeating: .up, count: cursor - 1) + Array(repeating: .down, count: target) + [.enter]))
+        switch delivery {
+        case .delivered:
+            if nativeForms[pane]?.requestID == requestID {
+                nativeFormResponses[pane] = .delivered(requestID, payload)
             }
-            return delivered
+        case .notWritten:
+            clearInFlightResponse(pane: pane, requestID: requestID)
+            throw AgentWorkflowError("Could not deliver your approval to the Antigravity terminal. Try submitting again.")
+        case .uncertain:
+            markNativeFormUncertain(pane: pane, requestID: requestID)
+            throw AgentWorkflowError("Your approval may have been partially sent to the Antigravity terminal. Check Terminal before retrying.")
         }
-        await host.sendKeys(sessionID: pane, Self.paced(Array(repeating: .up, count: cursor - 1) + Array(repeating: .down, count: target) + [.enter]))
-        return true
     }
 
     static func selectedMenuIndex(_ lines: [String]) -> Int? {
@@ -382,13 +541,26 @@ extension AntigravityPluginCore {
     }
 
     static func answerKeys(_ answer: QuestionAnswer, question: AskUserQuestionRequest.Question) -> [PluginTmuxKey]? {
+        try? validatedAnswerKeys(answer, question: question)
+    }
+
+    static func validatedAnswerKeys(_ answer: QuestionAnswer, question: AskUserQuestionRequest.Question) throws -> [PluginTmuxKey] {
         let selected = answer.selectedOptionIDs
-        guard Set(selected).count == selected.count, selected.allSatisfy({ id in question.options.contains { $0.id == id } }) else { return nil }
+        guard Set(selected).count == selected.count, selected.allSatisfy({ id in question.options.contains { $0.id == id } }) else {
+            throw AgentWorkflowError("Select a valid answer for each Antigravity question and try again.")
+        }
         let indices = question.options.indices.filter { selected.contains(question.options[$0].id) }
         let custom = answer.freeText.flatMap { $0.isEmpty ? nil : $0 }
-        guard question.multiSelect || (custom == nil ? indices.count == 1 : indices.isEmpty) else { return nil }
+        guard question.multiSelect || (custom == nil ? indices.count == 1 : indices.isEmpty) else {
+            throw AgentWorkflowError("Select a valid answer for each Antigravity question and try again.")
+        }
         if let custom {
-            guard custom.utf8.count <= 4_096, !custom.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+            guard !custom.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                throw AgentWorkflowError("Antigravity custom answers must be a single line without control characters. Edit your answer and try again.")
+            }
+            guard custom.utf8.count <= 4_096 else {
+                throw AgentWorkflowError("Antigravity custom answers must be 4,096 bytes or fewer. Shorten your answer and try again.")
+            }
         }
         var keys: [PluginTmuxKey] = []
         var cursor = 0

@@ -261,7 +261,10 @@ extension AppCoordinator {
 
     func performChatRespond(requestID: String, value: AgentResponse, current: AgentWorkflowInstance) async throws {
         if
-            windowManager.paneStates[current.paneID]?.agentSession?.pendingQuestionIDs?.contains(requestID) == true,
+            let session = windowManager.paneStates[current.paneID]?.agentSession,
+            session.pluginID == current.pluginID,
+            session.state.openForm == nil,
+            session.pendingQuestionIDs?.contains(requestID) == true,
             case let .askUserQuestion(answers) = value {
             try await answerChatQuestion(current, requestID: requestID, answers: answers)
             return
@@ -274,7 +277,7 @@ extension AppCoordinator {
         }
         try PluginResponseContext(pluginID: current.pluginID, pane: pane, requestID: requestID, expectedWorkspacePane: current.workspacePane)
             .validate(pluginID: current.pluginID, paneID: current.paneID, pane: pane)
-        await deliverPluginResponse(pluginID: current.pluginID, sessionID: current.paneID, requestID: requestID, response: value, expectedWorkspacePane: current.workspacePane)
+        try await deliverVerifiedPluginResponse(pluginID: current.pluginID, sessionID: current.paneID, requestID: requestID, response: value, expectedWorkspacePane: current.workspacePane)
     }
 
     func performChatInterrupt(current: AgentWorkflowInstance) async throws {

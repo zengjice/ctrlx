@@ -6,7 +6,7 @@ import Foundation
 
 /// Native automation capabilities around Antigravity CLI's native hooks.
 /// Installation, supervision, state and telemetry keep their existing owner.
-public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProviding, AgentPromptProviding, AgentSessionRenaming, PluginDeferredIngress, PluginAutomaticPermissionDelivery {
+public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProviding, AgentPromptProviding, AgentSessionRenaming, PluginDeferredIngress, PluginAutomaticPermissionDelivery, PluginVerifiedResponseDelivery {
     public static let pluginID = "antigravity"
     public static let terminalLaunchArguments = ["--settings", #"{"altScreenMode":"always","showFeedbackSurvey":false}"#]
     static let supportedCLIVersions = "agy 1.5.x or 1.6.x"
@@ -16,7 +16,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var nativeStateTask: Task<Void, Never>?
     var nativeStateNeedsPaneRefresh = false
     var host: (any PluginHost)?
-    var nativeFormResponses: [String: String] = [:]
+    var nativeFormResponses: [String: AntigravityNativeFormResponseState] = [:]
     var nativeFormSequences: [String: UInt64] = [:]
     var nativeForms: [String: AntigravityNativeForm] = [:]
     var formTasks: [String: Task<Void, Never>] = [:]
@@ -298,6 +298,10 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             return
         }
         await sidecar.deliverResponse(sessionID: sessionID, requestID: requestID, response)
+    }
+
+    public func deliverVerifiedResponse(sessionID: String, requestID: String, _ response: AgentResponse) async throws {
+        try await deliverVerifiedNativeForm(sessionID: sessionID, requestID: requestID, response)
     }
 
     public func refreshProjects() async {

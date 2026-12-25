@@ -31,6 +31,7 @@
         private let onSetProjects: SetProjectsSink
         private let onSendText: SendTextSink
         private let onSendKeys: SendKeysSink
+        private let onNativeFormKeys: (@Sendable (String, String, [PluginTmuxKey]) async -> PluginKeyDeliveryResult)?
         private let onPermissionKeys: @Sendable (String, String, [PluginTmuxKey]) async -> Bool
         private let onAgentPanes: AgentPanesSink
         private let captureObservedPeer: @Sendable (PluginEventOrigin) async -> PluginIngressPeer?
@@ -45,6 +46,7 @@
             onSetProjects: @escaping SetProjectsSink = { _, _ in },
             onSendText: @escaping SendTextSink = { _, _, _ in },
             onSendKeys: @escaping SendKeysSink = { _, _, _ in },
+            onNativeFormKeys: (@Sendable (String, String, [PluginTmuxKey]) async -> PluginKeyDeliveryResult)? = nil,
             onPermissionKeys: @escaping @Sendable (String, String, [PluginTmuxKey]) async -> Bool = { _, _, _ in false },
             onAgentPanes: @escaping AgentPanesSink = { _ in nil },
             captureObservedPeer: @escaping @Sendable (PluginEventOrigin) async -> PluginIngressPeer? = { _ in nil },
@@ -58,6 +60,7 @@
             self.onSetProjects = onSetProjects
             self.onSendText = onSendText
             self.onSendKeys = onSendKeys
+            self.onNativeFormKeys = onNativeFormKeys
             self.onPermissionKeys = onPermissionKeys
             self.onAgentPanes = onAgentPanes
             self.captureOrigin = captureOrigin
@@ -103,6 +106,14 @@
 
         public func sendKeys(sessionID: String, _ keys: [PluginTmuxKey]) async {
             await onSendKeys(pluginID, sessionID, keys)
+        }
+
+        public func sendNativeFormKeys(sessionID: String, _ keys: [PluginTmuxKey]) async -> PluginKeyDeliveryResult {
+            if let onNativeFormKeys {
+                return await onNativeFormKeys(pluginID, sessionID, keys)
+            }
+            await onSendKeys(pluginID, sessionID, keys)
+            return .delivered
         }
 
         public func sendPermissionKeys(sessionID: String, _ keys: [PluginTmuxKey]) async -> Bool {
