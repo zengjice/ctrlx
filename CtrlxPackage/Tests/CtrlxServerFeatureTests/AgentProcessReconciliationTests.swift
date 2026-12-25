@@ -198,6 +198,48 @@
             }
         }
 
+        @Test(
+            "Codex and Traex recover Idle without a Stop hook for both object and string terminal errors",
+            arguments: ["codex", "traex"], ["object", "string", "blank"]
+        )
+        func reconcilesStringEncodedFailureWithoutStopHook(pluginID: String, encoding: String) async throws {
+            let turn = UUID(), conversation = UUID().uuidString
+            let process = PluginIngressPeer.Process(processID: 101, parentProcessID: 1, userID: 501, startSeconds: 100, startMicroseconds: 0)
+            let peer = try #require(PluginIngressPeer.capture(peerPID: 101, userID: 501, inspect: { _ in process }))
+            let errorJSON = switch encoding {
+            case "object": #"{"message":"stream disconnected before completion: response.failed event received"}"#
+            case "string": #""stream disconnected before completion: response.failed event received""#
+            default: #""   ""#
+            }
+            let records = """
+            {"type":"event_msg","payload":{"type":"task_started","turn_id":"\(turn)"}}
+            {"type":"event_msg","payload":{"type":"task_complete","turn_id":"\(turn)","last_agent_message":null,"error":\(errorJSON)}}
+
+            """
+            try await withDependencies {
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in process.runtimeID }
+                $0[CodexTurnStateClient.self].wasAbortedOrFailed = { pid, runtime, session, submittedTurn in
+                    #expect(pid == "101" && runtime == process.runtimeID && session == conversation && submittedTurn == turn)
+                    return CodexProcessSessionReader.lastTurnCompleted(Data(records.utf8), abortedOrFailedTurnID: submittedTurn)
+                }
+            } operation: {
+                let manager = makeWindowManager()
+                var pane = try #require(manager.paneStates["%5"])
+                pane.workspaceIdentity = .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                manager.setPaneStatesForPreview([pane])
+                _ = manager.reconcileDetectedAgentSessions(detected(pluginID: pluginID))
+                let binding = try #require(manager.currentAgentBinding(forPane: "%5"))
+                let event = PluginEvent(pluginID: pluginID, sessionID: conversation, state: .working, tmuxPane: "%5", workflow: .init(
+                    kind: .submitted, nativeTurnID: turn.uuidString, transcriptPath: "/fixture/rollout.jsonl", text: "Task"
+                ))
+                #expect(manager.acceptCurrentEvent(event, binding: binding, peer: peer, nativeConversationID: nil) != nil)
+                manager.applyState(pluginID: pluginID, sessionID: conversation, state: .working, tmuxPane: "%5", projectPath: nil)
+                let cleared = await manager.reconcileAbortedOrFailedTurns(forPane: "%5")
+                #expect(cleared == (encoding != "blank"))
+                #expect(manager.paneStates["%5"]?.agentSession?.state == (encoding == "blank" ? .working : .idle))
+            }
+        }
+
         @Test("Automatic recovery reconciles a native failure immediately while retaining drafts and newer turns", arguments: ["ready", "draft", "new-turn", "unproven", "other-pane"])
         func automaticRecoveryPreflight(mode: String) async throws {
             let turn = UUID(), conversation = UUID().uuidString

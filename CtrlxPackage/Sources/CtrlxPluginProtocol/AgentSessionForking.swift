@@ -133,14 +133,17 @@ public struct AgentForkLaunch: Sendable {
     public let command: LaunchCommand
     public let unsetEnvironment: [String]
     public let createdSession: AgentForkCreatedSession?
+    public let expectedConversationID: String?
 
     public init(
         command: LaunchCommand,
         unsetEnvironment: [String] = [],
-        createdSession: AgentForkCreatedSession? = nil
+        createdSession: AgentForkCreatedSession? = nil,
+        expectedConversationID: String? = nil
     ) {
         self.command = command
         self.unsetEnvironment = unsetEnvironment
         self.createdSession = createdSession
+        self.expectedConversationID = expectedConversationID
     }
 }

@@ -4,7 +4,12 @@ import Dependencies
 import Logging
 
 extension AppCoordinator {
-    func makeAgentRestartService(inputClaim: AgentWorkflowInputGate.Claim? = nil, manualFolderTrust: Bool = false, validate: @escaping @MainActor @Sendable () async throws -> Void = { }) -> AgentRestartService {
+    func makeAgentRestartService(
+        inputClaim: AgentWorkflowInputGate.Claim? = nil,
+        manualFolderTrust: Bool = false,
+        extraEnvironment: [String: String] = [:],
+        validate: @escaping @MainActor @Sendable () async throws -> Void = { }
+    ) -> AgentRestartService {
         AgentRestartService(
             capture: { [weak self] request, workspace in
                 guard let self else { throw AgentRestartError("Host is shutting down.") }
@@ -26,17 +31,45 @@ extension AppCoordinator {
                 guard let self else { throw AgentRestartError("Host is shutting down.") }
                 let gate = tmuxService.workflowInputGate
                 var folderTrust: AgentPromptMonitor.FolderTrust?
-                if manualFolderTrust, let paths = ctrlxPaths, let role = orbie, let hostID = role.record?.hostID, let monitor = agentPromptMonitor, let gate {
-                    do {
-                        folderTrust = try await OrbieResumeFolderTrust.prepare(proof, store: OrbieStore(paths: paths, hostID: hostID)) { [weak self, weak role, weak monitor] in
-                            guard
-                                let self, let role, let monitor,
-                                orbie === role, agentPromptMonitor === monitor, tmuxService.workflowInputGate === gate,
-                                !role.isBusy, !role.isRestoring else { return nil }
-                            return role.record
+                if manualFolderTrust, let monitor = agentPromptMonitor, let gate {
+                    let isOrbiePane: Bool = {
+                        if let paths = ctrlxPaths, AgentFolderTrustPath.matches(proof.source.workingDirectory, paths.orbieDirectory.path) {
+                            return true
                         }
-                    } catch {
-                        Logger(label: "com.ctrlx.agent-prompts").notice("Orbie folder trust requires manual confirmation: \(error.localizedDescription)")
+                        if let workspace = proof.source.workspaceIdentity, let record = orbie?.record {
+                            if record.creation?.pane?.isSamePane(as: workspace) == true || record.binding?.workspacePane.isSamePane(as: workspace) == true {
+                                return true
+                            }
+                        }
+                        return false
+                    }()
+                    let savedOrbieMatchesPane: Bool = await {
+                        guard !isOrbiePane, let paths = ctrlxPaths, let hostID = agentRuntimeCatalog?.hostID, let workspace = proof.source.workspaceIdentity else {
+                            return false
+                        }
+                        guard let saved = try? await OrbieStore(paths: paths, hostID: hostID).load() else { return false }
+                        return saved.creation?.pane?.isSamePane(as: workspace) == true
+                            || saved.binding?.workspacePane.isSamePane(as: workspace) == true
+                    }()
+                    if isOrbiePane || savedOrbieMatchesPane {
+                        // Orbie requires its dedicated managed-role authorization; never degrade to ordinary folder trust.
+                        if let paths = ctrlxPaths, let role = orbie, let hostID = role.record?.hostID {
+                            do {
+                                folderTrust = try await OrbieResumeFolderTrust.prepare(proof, store: OrbieStore(paths: paths, hostID: hostID)) { [weak self, weak role, weak monitor] in
+                                    guard
+                                        let self, let role, let monitor,
+                                        orbie === role, agentPromptMonitor === monitor, tmuxService.workflowInputGate === gate,
+                                        !role.isBusy, !role.isRestoring else { return nil }
+                                    return role.record
+                                }
+                            } catch {
+                                Logger(label: "com.ctrlx.agent-prompts").notice("Orbie folder trust requires manual confirmation: \(error.localizedDescription)")
+                            }
+                        }
+                    } else if
+                        let hostID = agentRuntimeCatalog?.hostID,
+                        pluginRegistry?.core(proof.source.pluginID) is any AgentStartupFolderTrustProviding {
+                        folderTrust = await OrbieResumeFolderTrust.prepareManualResume(proof, hostID: hostID)
                     }
                 }
                 let handlePrompts: (@MainActor @Sendable (AgentWorkflowInputGate.Claim) -> Void)?
@@ -47,7 +80,7 @@ extension AppCoordinator {
                 } else {
                     handlePrompts = nil
                 }
-                try await tmuxService.restartAgent(proof, command: command, inputClaim: inputClaim, handleStartupPrompts: handlePrompts) { [weak self] in
+                try await tmuxService.restartAgent(proof, command: command, inputClaim: inputClaim, extraEnvironment: extraEnvironment, handleStartupPrompts: handlePrompts) { [weak self] in
                     guard let self else { throw AgentRestartError("Host is shutting down.") }
                     let current = try await captureAgentRestartIdentity(.init(source: proof.source, runtimeID: proof.runtimeID), workspace: proof.source.workspaceIdentity)
                     guard current.processID == proof.processID, current.runtimeID == proof.runtimeID else {

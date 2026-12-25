@@ -82,4 +82,202 @@ struct WorkflowToolbarBadgeTests {
         #expect(state.progressTitle == "Running")
         #expect(WorkflowToolbarBadge(run: state, viewedCompletion: false) == .running)
     }
+
+    @Test("Toolbar badge still hides ended runs and preserves icon mapping")
+    func endedRunHidesToolbarBadge() {
+        let node = AgentWorkflowNode(name: "Review", content: .init(text: "Task"))
+        let definition = AgentWorkflowDefinition(name: "Fixture", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id)
+        var run = AgentWorkflowRun(definition: definition, instances: [], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+        run.status = .ended
+        let state = AgentWorkflowRunState(run, currentInstances: [])
+        #expect(WorkflowToolbarBadge(run: state, viewedCompletion: false) == nil)
+        #expect(WorkflowToolbarBadge.running.iconBadge == .running)
+        #expect(WorkflowToolbarBadge.paused.iconBadge == .paused)
+        #expect(WorkflowToolbarBadge.attention.iconBadge == .attention)
+        #expect(WorkflowToolbarBadge.completed.iconBadge == .completed)
+    }
+}
+
+struct WorkflowPaneStatusLabelTests {
+    private func makeStatus(
+        name: String = "ctrlx Bugfix",
+        runStatus: AgentWorkflowRunStatus = .running,
+        round: Int = 1,
+        nodeName: String? = "Reproduce",
+        verifying: Bool = false,
+        awaitingStepCompletion: Bool = false,
+        stalled: Bool = false,
+        needsAttention: Bool = false
+    ) -> AgentWorkflowPaneStatus {
+        let hostID = UUID()
+        let paneID = UUID()
+        let instance = AgentWorkflowInstance(
+            hostID: hostID,
+            pluginID: "codex",
+            processID: 42,
+            processRuntimeID: "rt",
+            workspacePane: .init(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: paneID),
+            paneID: "%1",
+            conversationID: "c1",
+            displayName: "Dev",
+            workingDirectory: "/work",
+            capabilities: nil,
+            readiness: .ready
+        )
+        let node = AgentWorkflowNode(
+            name: nodeName ?? "Placeholder",
+            agentInstanceID: instance.id,
+            completion: awaitingStepCompletion ? .explicit : .replyEnded
+        )
+        let definition = AgentWorkflowDefinition(
+            name: name,
+            hostID: hostID,
+            nodes: [node],
+            edges: [],
+            entryNodeID: node.id
+        )
+        var run = AgentWorkflowRun(
+            definition: definition,
+            instances: [instance],
+            createdAt: Date(),
+            authorizationExpiresAt: .distantFuture
+        )
+        run.status = runStatus
+        run.round = round
+        if nodeName != nil {
+            let callID = UUID()
+            var call = AgentWorkflowInvocation(
+                id: callID,
+                nodeID: node.id,
+                round: round,
+                delivery: .init(runID: run.id, round: round, invocationID: callID, toAgentID: instance.id, sources: [], input: .init()),
+                createdAt: Date()
+            )
+            call.instance = instance
+            call.status = verifying ? .awaitingAcceptance : .running
+            call.nativeTurnID = "t1"
+            if awaitingStepCompletion {
+                var turn = AgentWorkflowStepTurn(id: "t1", transcriptPath: "/mock", prompt: "Reproduce")
+                turn.stopped = true
+                call.stepTurn = turn
+            }
+            if stalled {
+                call.stalledSince = Date().addingTimeInterval(-300)
+                call.stallReason = "No progress for 5m."
+            }
+            run.invocations = [call]
+        }
+        return AgentWorkflowPaneStatus(run: run, hostID: hostID, needsAttention: needsAttention, paneID: paneID)
+    }
+
+    @Test("Routine states omit Workflow and status words while mapping to matching flowchart badges")
+    func routineStatesShowCompactTextAndExpectedBadges() {
+        let running = makeStatus(runStatus: .running, round: 1, nodeName: "Reproduce")
+        #expect(WorkflowPaneStatusLabel.displayText(for: running) == "ctrlx Bugfix · R1 · Reproduce")
+        #expect(WorkflowPaneStatusLabel.badge(for: running) == .running)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: running) == .secondary)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: running) == "Workflow · Running · ctrlx Bugfix · Round 1 · Reproduce")
+
+        let verifying = makeStatus(runStatus: .running, round: 2, nodeName: "Implement and verify", verifying: true)
+        #expect(WorkflowPaneStatusLabel.displayText(for: verifying) == "ctrlx Bugfix · R2 · Implement and verify")
+        #expect(WorkflowPaneStatusLabel.badge(for: verifying) == .running)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: verifying) == .secondary)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: verifying) == "Workflow · Verifying · ctrlx Bugfix · Round 2 · Implement and verify")
+
+        let finishing = makeStatus(runStatus: .finishing, round: 3, nodeName: "Commit")
+        #expect(WorkflowPaneStatusLabel.displayText(for: finishing) == "ctrlx Bugfix · R3 · Commit")
+        #expect(WorkflowPaneStatusLabel.badge(for: finishing) == .running)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: finishing) == .secondary)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: finishing) == "Workflow · Finishing · ctrlx Bugfix · Round 3 · Commit")
+
+        let paused = makeStatus(runStatus: .paused, round: 2, nodeName: "Review")
+        #expect(WorkflowPaneStatusLabel.displayText(for: paused) == "ctrlx Bugfix · R2 · Review")
+        #expect(WorkflowPaneStatusLabel.badge(for: paused) == .paused)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: paused) == .secondary)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: paused) == "Workflow · Paused · ctrlx Bugfix · Round 2 · Review")
+
+        let completed = makeStatus(runStatus: .completed, round: 3, nodeName: "Commit", needsAttention: true)
+        #expect(WorkflowPaneStatusLabel.displayText(for: completed) == "ctrlx Bugfix · R3 · Commit")
+        #expect(WorkflowPaneStatusLabel.badge(for: completed) == .completed)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: completed) == .green)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: completed) == "Workflow · Completed · ctrlx Bugfix · Round 3 · Commit")
+
+        let ended = makeStatus(runStatus: .ended, round: 1, nodeName: nil, needsAttention: true)
+        #expect(WorkflowPaneStatusLabel.displayText(for: ended) == "ctrlx Bugfix · R1")
+        #expect(WorkflowPaneStatusLabel.badge(for: ended) == .ended)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: ended) == .secondary)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: ended) == "Workflow · Ended · ctrlx Bugfix · Round 1")
+    }
+
+    @Test("Attention states prepend concise reason and preserve VoiceOver reason even while verifying")
+    func attentionStatesKeepReasonAndBeatVerifying() {
+        let awaiting = makeStatus(runStatus: .running, round: 1, nodeName: "Reproduce", awaitingStepCompletion: true)
+        #expect(WorkflowPaneStatusLabel.displayText(for: awaiting) == "Waiting for reply · ctrlx Bugfix · R1 · Reproduce")
+        #expect(WorkflowPaneStatusLabel.badge(for: awaiting) == .attention)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: awaiting) == .orange)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: awaiting) == "Workflow · Waiting for reply · ctrlx Bugfix · Round 1 · Reproduce")
+
+        let stalled = makeStatus(name: "ctrlx performance", runStatus: .running, round: 1, nodeName: "Optimize", stalled: true)
+        #expect(WorkflowPaneStatusLabel.displayText(for: stalled) == "May be stuck · ctrlx performance · R1 · Optimize")
+        #expect(WorkflowPaneStatusLabel.badge(for: stalled) == .attention)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: stalled) == .orange)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: stalled) == "Workflow · May be stuck · ctrlx performance · Round 1 · Optimize")
+
+        let pausedAttention = makeStatus(runStatus: .paused, round: 2, nodeName: "Repair", needsAttention: true)
+        #expect(WorkflowPaneStatusLabel.displayText(for: pausedAttention) == "Needs attention · ctrlx Bugfix · R2 · Repair")
+        #expect(WorkflowPaneStatusLabel.badge(for: pausedAttention) == .attention)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: pausedAttention) == .orange)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: pausedAttention) == "Workflow · Needs attention · ctrlx Bugfix · Round 2 · Repair")
+
+        // D3: Verifying + attention simultaneously must keep specific attention reason in both text and VoiceOver.
+        let verifyingWithAttention = makeStatus(runStatus: .running, round: 1, nodeName: "Repair", verifying: true, needsAttention: true)
+        #expect(WorkflowPaneStatusLabel.displayText(for: verifyingWithAttention) == "Needs attention · ctrlx Bugfix · R1 · Repair")
+        #expect(WorkflowPaneStatusLabel.badge(for: verifyingWithAttention) == .attention)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: verifyingWithAttention) == .orange)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: verifyingWithAttention) == "Workflow · Needs attention · ctrlx Bugfix · Round 1 · Repair")
+
+        // Parallel steps: one verifying while another awaits reply or is stalled must still surface the specific reason.
+        let hostID = UUID()
+        let dev = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 1, processRuntimeID: "r1",
+            workspacePane: .init(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1", conversationID: "c1", displayName: "Dev", workingDirectory: "/work", capabilities: nil, readiness: .ready
+        )
+        let rev = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "codex", processID: 2, processRuntimeID: "r2",
+            workspacePane: .init(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%2", conversationID: "c2", displayName: "Rev", workingDirectory: "/work", capabilities: nil, readiness: .ready
+        )
+        let devNode = AgentWorkflowNode(name: "Implement", agentInstanceID: dev.id, completion: .explicit)
+        let revNode = AgentWorkflowNode(name: "Review", agentInstanceID: rev.id, completion: .explicit)
+        var parallelRun = AgentWorkflowRun(
+            definition: .init(name: "ctrlx Bugfix", hostID: hostID, nodes: [devNode, revNode], edges: [], entryNodeID: devNode.id),
+            instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: .distantFuture
+        )
+        var verifyingCall = AgentWorkflowInvocation(
+            id: UUID(), nodeID: revNode.id, round: 1,
+            delivery: .init(runID: parallelRun.id, round: 1, invocationID: UUID(), toAgentID: rev.id, sources: [], input: .init()),
+            createdAt: Date()
+        )
+        verifyingCall.instance = rev
+        verifyingCall.status = .awaitingAcceptance
+        var awaitingCall = AgentWorkflowInvocation(
+            id: UUID(), nodeID: devNode.id, round: 1,
+            delivery: .init(runID: parallelRun.id, round: 1, invocationID: UUID(), toAgentID: dev.id, sources: [], input: .init()),
+            createdAt: Date()
+        )
+        awaitingCall.instance = dev
+        awaitingCall.status = .running
+        awaitingCall.nativeTurnID = "t-await"
+        var stoppedTurn = AgentWorkflowStepTurn(id: "t-await", transcriptPath: "/mock", prompt: "Fix")
+        stoppedTurn.stopped = true
+        awaitingCall.stepTurn = stoppedTurn
+        parallelRun.invocations = [verifyingCall, awaitingCall]
+        let verifyingAndAwaiting = AgentWorkflowPaneStatus(run: parallelRun, hostID: hostID, paneID: dev.workspacePane.paneID)
+        #expect(verifyingAndAwaiting.verifying && verifyingAndAwaiting.awaitingStepCompletion == true)
+        #expect(WorkflowPaneStatusLabel.displayText(for: verifyingAndAwaiting) == "Waiting for reply · ctrlx Bugfix · R1 · Review, Implement")
+        #expect(WorkflowPaneStatusLabel.badge(for: verifyingAndAwaiting) == .attention)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: verifyingAndAwaiting) == .orange)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: verifyingAndAwaiting) == "Workflow · Waiting for reply · ctrlx Bugfix · Round 1 · Review, Implement")
+    }
 }

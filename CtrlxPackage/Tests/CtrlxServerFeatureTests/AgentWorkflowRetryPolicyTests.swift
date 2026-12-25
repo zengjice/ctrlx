@@ -5,6 +5,8 @@ import Testing
 
 struct AgentWorkflowRetryPolicyTests {
     static let agyEOF = #"generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF"#
+    static let streamResponseFailed = "stream disconnected before completion: response.failed event received"
+    static let streamClosedBeforeCompleted = "stream disconnected before completion: stream closed before response.completed"
 
     @Test
     func overlappingRulesUseTheFirstEnabledRuleInSettingsOrder() {
@@ -12,6 +14,14 @@ struct AgentWorkflowRetryPolicyTests {
         #expect(AgentWorkflowRetryPolicy.matchingRule(reason) == .connection)
         #expect(AgentWorkflowRetryPolicy.matchingRule(reason, configuration: .init(enabledRules: [.timeout])) == .timeout)
         #expect(AgentWorkflowRetryPolicy.matchingRule(Self.agyEOF) == .antigravityNetwork)
+        #expect(AgentWorkflowRetryPolicy.matchingRule("HTTP/1.1 503: " + Self.streamResponseFailed) == .connection)
+        #expect(AgentWorkflowRetryPolicy.matchingRule("HTTP/1.1 503: " + Self.streamResponseFailed, configuration: .init(enabledRules: [.temporaryService])) == .temporaryService)
+        #expect(AgentWorkflowRetryPolicy.matchingRule("status_code: 408: " + Self.streamResponseFailed) == .connection)
+        #expect(AgentWorkflowRetryPolicy.matchingRule("status_code: 408: " + Self.streamResponseFailed, configuration: .init(enabledRules: [.timeout])) == .timeout)
+        #expect(AgentWorkflowRetryPolicy.matchingRule("status_code: 429: " + Self.streamClosedBeforeCompleted) == .connection)
+        #expect(AgentWorkflowRetryPolicy.matchingRule("status_code: 429: " + Self.streamClosedBeforeCompleted, configuration: .init(enabledRules: [.rateLimit])) == .rateLimit)
+        #expect(AgentWorkflowRetryPolicy.matchingRule(Self.streamClosedBeforeCompleted + #" {"http_status_code":503}"#) == .connection)
+        #expect(AgentWorkflowRetryPolicy.matchingRule(Self.streamClosedBeforeCompleted + #" {"http_status_code":503}"#, configuration: .init(enabledRules: [.temporaryService])) == .temporaryService)
     }
 
     @Test(arguments: [
@@ -22,6 +32,15 @@ struct AgentWorkflowRetryPolicyTests {
         "There was a network issue connecting to the server, please try\nagain.",
         agyEOF, agyEOF.replacingOccurrences(of: "EOF", with: "unexpected EOF"),
         #"request failed: Get "https://api.example.com/v1": unexpected EOF"#,
+        #"request failed: Post "https://api.example.com/v1?code=401": unexpected EOF"#,
+        #"request failed: Post "https://api.example.com/v1?status_code=403": unexpected EOF"#,
+        streamResponseFailed,
+        "Stream disconnected before completion:\nresponse.failed event received.",
+        "Error running remote compact task: " + streamResponseFailed,
+        streamClosedBeforeCompleted,
+        "stream closed before response.completed",
+        "HTTP/1.1 503: Service unavailable",
+        "status_code: 504",
     ])
     func transientFailures(reason: String) {
         #expect(AgentWorkflowRetryPolicy.isTransient(reason))
@@ -44,8 +63,46 @@ struct AgentWorkflowRetryPolicyTests {
     }
 
     @Test(arguments: [
+        "stream disconnected before completion",
+        "response.failed event received",
+        "stream disconnected before completion: invalid_request_error",
+        "stream disconnected before completion: Your input exceeds the context window",
+        "\(streamResponseFailed) (HTTP/1.1 400 Bad Request)",
+        "\(streamResponseFailed) (HTTP/2 403)",
+        "\(streamResponseFailed) (status_code: 403)",
+        #"\#(streamResponseFailed) {"status_code": 403}"#,
+        "\(streamResponseFailed) (error_code: 400)",
+        "\(streamClosedBeforeCompleted) (HTTP/1.1 400 Bad Request)",
+        "\(streamResponseFailed): invalid_request_error",
+        "\(streamResponseFailed): invalid request",
+        "\(streamResponseFailed): Your input exceeds the context window of this model",
+        "\(streamResponseFailed): context_length_exceeded",
+        "\(streamResponseFailed): context_window_exceeded",
+        "\(streamResponseFailed): insufficient_quota",
+        "\(streamResponseFailed): unauthorized",
+        "\(streamResponseFailed): permission denied",
+        "\(streamResponseFailed): aborted by user",
+        "HTTP 401: \(streamResponseFailed)",
+        "UNAUTHENTICATED (code 401): \(streamResponseFailed)",
+        "PERMISSION_DENIED (code 403): \(streamClosedBeforeCompleted)",
+        #"\#(streamClosedBeforeCompleted) {"http_status_code":403}"#,
+        "UNKNOWN_ERROR (code 403): \(streamClosedBeforeCompleted)",
+        "UNKNOWN_ERROR (code 400): \(streamResponseFailed)",
+        "code=401: \(streamResponseFailed)",
+        "Error fetching (https://api.example.com/v1?code=401): (code 403) \(streamClosedBeforeCompleted)",
+        "Failed to compile code 500 lines",
+        "Failed to compile code: 500 errors",
+        "Failed to parse file (code 500)",
+        #"Reading workspace file: unexpected EOF (line 1: {"code":429})"#,
+    ])
+    func streamDisconnectPermanentAndUnknownExclusions(reason: String) {
+        #expect(!AgentWorkflowRetryPolicy.isTransient(reason))
+    }
+
+    @Test(arguments: [
         (AgentWorkflowRetryRule.connection, "Connection failed: error sending request"),
         (.connection, #"Post "https://api.example.com/v1": EOF"#), (.antigravityNetwork, agyEOF),
+        (.connection, streamResponseFailed), (.connection, streamClosedBeforeCompleted),
         (.timeout, "HTTP 408"), (.timeout, "HTTP 504"), (.timeout, "Request timed out"),
         (.temporaryService, "HTTP 503"), (.temporaryService, "Service temporarily unavailable"),
         (.rateLimit, "HTTP 429: Too many requests"),
@@ -62,6 +119,7 @@ struct AgentWorkflowRetryPolicyTests {
     @Test(arguments: [
         "FAILED_PRECONDITION (code 400): User location is not supported for\nthe API use.",
         "HTTP 400: FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+        "HTTP/1.1 400: FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
         "Error sending request: FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
     ])
     func antigravityLocationIsOptInWithAllTypesByDefault(reason: String) {
@@ -73,8 +131,11 @@ struct AgentWorkflowRetryPolicyTests {
 
     @Test(arguments: [
         "HTTP 401: FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+        "UNAUTHENTICATED (code 401): FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+        "status_code: 403: FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
         "Authentication failed: FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
         "HTTP 400: request timed out",
+        "HTTP/1.1 400 Bad Request: " + streamResponseFailed,
         "HTTP 403: connection failed",
         "HTTP 429: insufficient_quota",
     ])
@@ -84,6 +145,8 @@ struct AgentWorkflowRetryPolicyTests {
 
     @Test(arguments: [
         (AgentWorkflowRetryRule.connection, "Connection failed"),
+        (.connection, streamResponseFailed),
+        (.connection, streamClosedBeforeCompleted),
         (.antigravityNetwork, agyEOF),
         (.timeout, "HTTP 408"), (.temporaryService, "HTTP 503"), (.rateLimit, "HTTP 429"),
         (.antigravityNetwork, "There was a network issue connecting to the server, please try again."),

@@ -18,12 +18,14 @@ struct RoomLaunchPreparation: Sendable {
     let workingDirectory: String?
     let launch: LaunchCommand?
     let createdWorktreeDirectory: String?
+    let expectedConversationID: String?
     private let environmentToUnset: [String]
 
-    init(workingDirectory: String?, launch: LaunchCommand?, createdWorktreeDirectory: String? = nil) {
+    init(workingDirectory: String?, launch: LaunchCommand?, createdWorktreeDirectory: String? = nil, expectedConversationID: String? = nil) {
         self.workingDirectory = workingDirectory
         self.launch = launch
         self.createdWorktreeDirectory = createdWorktreeDirectory
+        self.expectedConversationID = expectedConversationID
         self.environmentToUnset = launch?.unsetEnvironment ?? []
     }
 
@@ -31,6 +33,7 @@ struct RoomLaunchPreparation: Sendable {
         self.workingDirectory = workingDirectory
         self.launch = fork.command
         self.createdWorktreeDirectory = nil
+        self.expectedConversationID = fork.expectedConversationID
         self.environmentToUnset = Self.unique(fork.command.unsetEnvironment + fork.unsetEnvironment)
     }
 
@@ -52,6 +55,7 @@ struct RoomLaunchPreparation: Sendable {
                 workingDirectory: workingDirectory,
                 launch: updatedLaunch,
                 createdWorktreeDirectory: createdWorktreeDirectory,
+                expectedConversationID: expectedConversationID,
                 environmentToUnset: environmentToUnset
             )
         }
@@ -60,11 +64,13 @@ struct RoomLaunchPreparation: Sendable {
             workingDirectory: String?,
             launch: LaunchCommand?,
             createdWorktreeDirectory: String?,
+            expectedConversationID: String?,
             environmentToUnset: [String]
         ) {
             self.workingDirectory = workingDirectory
             self.launch = launch
             self.createdWorktreeDirectory = createdWorktreeDirectory
+            self.expectedConversationID = expectedConversationID
             self.environmentToUnset = environmentToUnset
         }
     #endif
@@ -93,7 +99,8 @@ struct RoomLaunchPreparation: Sendable {
                 env: env,
                 unsetEnvironment: launch.unsetEnvironment
             ),
-            createdWorktreeDirectory: createdWorktreeDirectory
+            createdWorktreeDirectory: createdWorktreeDirectory,
+            expectedConversationID: expectedConversationID
         )
     }
 

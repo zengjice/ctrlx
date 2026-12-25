@@ -156,7 +156,12 @@ extension AppCoordinator {
         if movedToNewWindow, !sourceRenamedBeforeMove, pane.windowName == effectiveBaseline.windowName {
             await agentRoleRecovery?.updateInPlaceBaseline(id, intentID: intentID, baseline: postMoveBaseline)
         }
-        try await tmuxService.resumeStoppedRole(pane, directory: descriptor.projectPath, command: command, intentID: intentID)
+        let promptLaunch = TmuxService.AgentPromptLaunchContext(
+            pluginID: descriptor.pluginID,
+            mode: .resume(conversationID: descriptor.sessionID),
+            directory: descriptor.projectPath
+        )
+        try await tmuxService.resumeStoppedRole(pane, directory: descriptor.projectPath, command: command, intentID: intentID, promptLaunch: promptLaunch)
         let titleResult = await applyResumedRoleWindowTitle(
             pane: pane,
             identity: identity,
@@ -507,6 +512,11 @@ extension AppCoordinator {
             throw AgentRoleRecovery.NotLaunched(reason: "The Orbie room is unavailable.")
         }
         let windowTitle = AgentRoleRecovery.normalizedRoleTitle(title) ?? "Resume"
+        let promptLaunch = TmuxService.AgentPromptLaunchContext(
+            pluginID: descriptor.pluginID,
+            mode: .resume(conversationID: descriptor.sessionID),
+            directory: descriptor.projectPath
+        )
         let identity: WorkspacePaneIdentity
         do {
             identity = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
@@ -514,14 +524,16 @@ extension AppCoordinator {
                     let paneID = try await tmuxService.newWindow(
                         sessionName: session.name, workingDirectory: descriptor.projectPath,
                         windowName: windowTitle, runCommand: launch.command, launchPayload: launch.payload,
-                        expectedWorkspacePane: session.identity, creationID: creationID
+                        expectedWorkspacePane: session.identity, creationID: creationID,
+                        promptLaunch: promptLaunch
                     )
                     return .init(paneID: paneID, scope: .init(hostID: hostID, serverID: session.identity.serverID), pluginID: descriptor.pluginID)
                 }
                 let created = try await tmuxService.createSession(
                     baseName: "Orbie", width: 120, height: 40, workingDirectory: descriptor.projectPath,
                     runCommand: launch.command, launchPayload: launch.payload, firstWindowName: windowTitle,
-                    creationID: creationID, sessionOptions: placement.sessionOptions
+                    creationID: creationID, sessionOptions: placement.sessionOptions,
+                    promptLaunch: promptLaunch
                 )
                 return .init(paneID: created.paneId, scope: .init(hostID: hostID, serverID: created.serverID), pluginID: descriptor.pluginID)
             }

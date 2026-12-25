@@ -886,8 +886,14 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         return survey.filter { !$0.isWhitespace } == expected.filter { !$0.isWhitespace }
     }
 
-    public nonisolated func promptAction(in lines: [String], directory _: String) -> AgentPromptAction? {
-        isSkippableRetryFeedback(lines) ? .skipFeedback : nil
+    public nonisolated func promptAction(in lines: [String], directory: String) -> AgentPromptAction? {
+        if isSkippableRetryFeedback(lines) {
+            return .skipFeedback
+        }
+        if isStartupFolderTrust(lines, directory: directory) {
+            return .trustFolder
+        }
+        return nil
     }
 
     public nonisolated func workflowTranscript(conversationID: String, nativeTurnID: String, prompt: String, candidate: String) -> any AgentWorkflowTranscriptParser {

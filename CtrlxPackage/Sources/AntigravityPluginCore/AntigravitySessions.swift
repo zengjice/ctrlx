@@ -314,7 +314,6 @@ extension AntigravityPluginCore: AgentSessionResuming {
         try await sessions.verify(descriptor.configurationRoot, descriptor.sessionID)
         @Dependency(AgentResumeExecutableClient.self) var executables
         let executable = try await executables.resolve(descriptor.executable, command)
-
         let standardizedRoot = URL(fileURLWithPath: descriptor.configurationRoot).standardizedFileURL.path
         let isNonDefaultRoot = standardizedRoot != defaultConfigRootPath()
         let isManagedRoot = isManagedConfigRoot(standardizedRoot)
@@ -352,7 +351,7 @@ extension AntigravityPluginCore: AgentSessionResuming {
             allowCustomModelDefault: false,
             usesStandalone16Mode: Self.usesStandalone16Mode(version)
         )
-        return .init(command: launch)
+        return .init(command: launch, expectedConversationID: descriptor.sessionID)
     }
 
     public func commandForManualResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
@@ -399,7 +398,7 @@ extension AntigravityPluginCore: AgentSessionResuming {
             allowCustomModelDefault: false,
             usesStandalone16Mode: Self.usesStandalone16Mode(version)
         )
-        return .init(command: launch)
+        return .init(command: launch, expectedConversationID: descriptor.sessionID)
     }
 
     private func resolveResumeTarget(

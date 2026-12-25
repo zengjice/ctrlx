@@ -2166,11 +2166,18 @@ failed branch to remain eligible. The status shows the attempt and limit, or
 an infinity symbol for Unlimited; mixed parallel budgets show a step count.
 Unlimited retries still stop on manual Pause/End or authorization expiry.
 Manual pauses, uncertain submissions, authentication/permission
-failures and exhausted quotas remain excluded from these transient-error retries.
+failures, invalid requests, context-window/length overflows and exhausted quotas
+remain excluded from these transient-error retries (including `HTTP/1.1` / `HTTP/2`,
+`(code 4xx)` and `http_status_code` / `status_code` / `error_code` 4xx markers).
 The Antigravity network rule covers both its friendly warning and the raw
 `generating and executing: request failed: Post "https://…": EOF` Stop error,
 including `unexpected EOF`. The connection rule covers other such HTTP request
-errors. A bare EOF is insufficient. Once a retry is due, the Host can skip a
+errors as well as the specific mid-stream disconnections
+`stream disconnected before completion: response.failed event received` and
+`stream closed before response.completed` (including when prefixed with
+`stream disconnected before completion:`). A bare EOF, bare
+`stream disconnected before completion`, or bare `response.failed event received`
+is insufficient. Once a retry is due, the Host can skip a
 verified Antigravity rating menu with a single literal `0` and no Return. It
 checks the same process, conversation and unchanged terminal twice before the
 write, then requires a fresh empty composer before resuming. Human input after
@@ -3452,30 +3459,43 @@ or trusting a folder. The Host selects allowed actions for each caller and owns
 process verification, screen recapture, input serialization and terminal writes.
 The prompt interface is independent of Workflow support.
 
-New Host-launched Agent panes and manual **Exit and Resume** watch for update
-and feedback menus for up to one minute. A watch retains the launch's input claim,
-persistent pane and working directory, pins the first recognized process, and
-stops on process replacement, terminal input, or an available
-composer. Each action can be sent only once during that launch. Shutdown cancels
-the watches. Opening an existing terminal or starting the Host does not arm them.
-Folder trust is excluded from ordinary launch watches. A manual **Exit and
-Resume** of the enabled Orbie can also handle its managed folder, as described
-below.
+New Host-launched Agent panes (New Room, New Agent, Handoff, Native Fork,
+Workflow runtime role creation, Orbie/Orbiter creation and Role Recovery) and
+manual **Exit and Resume** watch for startup menus for up to one minute (or the
+caller's earlier lease deadline, such as 20 seconds for Handoff and 45 seconds
+for Workflow role provisioning). A watch retains the launch's input claim,
+persistent pane and authoritative intended working directory (never adopting a
+different shell `currentPath` modified by shell startup scripts), pins the first
+recognized process, and stops on process replacement, terminal input, or an
+available composer. Each action can be sent only once during that launch.
+Shutdown cancels the watches; caller timeout, cancellation, failure or loss of
+authorization immediately revokes the folder-trust lease. Opening an existing
+terminal, reusing an existing window, running a plain shell, starting an
+unsupported plugin or starting the Host does not arm folder trust (except the
+managed Orbie residual-prompt startup rule below).
 
 Every observed startup screen is checked for an available composer before menu
-recognition, including captures made inside the input queue. Reaching the input
-phase ends that launch's watch. Slow readiness checks and write authorization
-preparation finish before the final exact menu comparison. A reserved Workflow
-prompt write remains reusable while no native command has been launched; a
-screen mismatch does not spend it. A launched, revoked or expired authorization
-cannot be reused, including after a lost acknowledgement. Copy-mode feedback or
-an Agent label change does not revoke an unspent reservation. Native binding,
-directory, capabilities, readiness and run authorization still have to match.
-Watches check their monotonic
-deadline after capture, inside the queue and at the native command launch.
+recognition, including captures made inside the input queue and during automatic
+recovery. Reaching the input phase ends that launch's watch. Slow readiness
+checks and write authorization preparation finish before the final exact menu
+comparison, and folder-trust confirmations run one final recapture after async
+authorization before dispatching Enter. Once a complete folder-trust menu has
+been recognized, any re-check mismatch (changed screen, resize, copy mode,
+process replacement, directory change, authorization rejection or human input)
+permanently revokes folder trust for that launch or recovery attempt even if the
+original menu later reappears. A reserved Workflow prompt write remains reusable
+while no native command has been launched; a screen mismatch does not spend it.
+A launched, revoked or expired authorization cannot be reused, including after a
+lost acknowledgement. Native binding, directory, capabilities, readiness and run
+authorization still have to match. Watches check their monotonic deadline after
+capture, inside the queue and at the native command launch. Startup prompt
+snapshots allow VT100 right-margin deferred-wrap `cursor_x == pane_width` (for
+Antigravity CLI's right-aligned model status row), while composer readiness
+inspection continues to require `cursor_x < pane_width`.
 
-Workflow and Orbie automatic recovery use the same handler. Codex's known
-menu uses Escape for **Skip**, as defined by its
+Workflow, Orbie, Orbiter and launch prompt handlers share the same recognizer
+and guarded write path. Codex's known update menu uses Escape for **Skip**, as
+defined by its
 [native update prompt](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/tui/src/update_prompt.rs).
 The Host verifies the new process, original pane and directory before native
 conversation discovery, then recaptures the screen inside the original input
@@ -3484,75 +3504,89 @@ future versions. Stale startup rendering cannot cause repeated keys; any human
 input, changed role, process or dialog revokes the action. Other plugins default
 to manual handling until they provide a verified rule.
 
-During automatic Exit and Resume, **Workflows** and **Orbie** can also accept
-Codex's **Folder access** prompt. Codex saves this trust decision and can load
-folder settings that execute code. The new process's `resume` arguments must
-identify the original conversation and directory. The complete prompt must show
-that exact path with **Trust and continue** selected. The Host uses the same
-input claim and second screen capture as for updates, then rechecks the directory
-and caller authorization before sending Enter once in the alternate screen.
-Orbie records its one-shot confirmation only after the screens match.
-The two prompts have separate one-key limits.
+Both **Antigravity (`agy`)** and **Codex** implement `AgentStartupFolderTrustProviding`
+for CtrlX-initiated launches and resumes (Traex, Claude Code and other plugins
+remain manual). Because both CLIs persist trust decisions (for example in
+`~/.gemini/antigravity-cli/settings.json` `trustedWorkspaces` or Codex's saved
+folder settings), the Host applies strict guards before sending a single Enter
+in the alternate screen:
 
-For a **Workflow**, only an automatic restart of a verified turn that failed
-authentication qualifies. Before exit, the Host matches the source pane,
-conversation and project directory to the failed invocation. It checks the
-directory's device and inode again before confirming. Both checks require a
-Host-user-owned directory with no symlink at the project path, no group/other
-write bits and no extended ACL granting modification to anyone else. Unclear
-permissions leave the prompt for manual confirmation.
+- **Menu verification**: Codex requires its complete **Folder access** dialog
+  with exact directory path and `› 1. Trust and continue` selected. Antigravity
+  requires its complete `Do you trust the contents of this project?` dialog
+  with permission notice, `> Yes, I trust this folder` already selected,
+  `No, exit`, and `↑/↓ Navigate · enter Confirm`, accepting narrow-terminal word
+  wrapping, an optional `Accessing workspace:` + wrapped directory header (which
+  must match the expected directory when present), and at most one right-aligned
+  model status footer. If `> No, exit` is highlighted or unrelated history/draft
+  text appears, confirmation is refused (CtrlX never sends arrow keys to change
+  selection).
+- **Raw argv & mode verification**: Each plugin inspects raw process arguments
+  (never ignoring unknown positionals or subcommands) and matches the caller's
+  exact launch mode (`fresh`, `fork(conversationID:)`, or `resume(conversationID:)`).
+  Antigravity 1.6.x requires `--no-server` and `agentViewOnStart: false` in the
+  final valid inline `--settings`; 1.5.x requires a process-bound version proof.
+  Codex verifies local interactive launch/fork/resume arguments (allowing
+  provider and telemetry `-c` overrides after the Host strips only a verified
+  local native Chat `--remote` socket) and rejects non-local `--remote`,
+  `--cloud`, conflicting `-C`/`--cd` or unexpected subcommands.
+- **Directory ownership & exclusion**: Before launching or exiting, the Host
+  pins the target directory's `(device, inode)` via `RoomDirectoryClient.folderTrustIdentity`,
+  requiring a Host-user-owned directory with no symlink at the target path
+  (`O_NOFOLLOW`), no group/other write bits (`0o022`), no extended ACL granting
+  modification to anyone else, and explicitly excluding the user's home
+  directory itself (checked by `(device, inode)` against `$HOME` so path aliases
+  cannot bypass it). Only macOS root system aliases (`/tmp`, `/var`, `/etc` <->
+  `/private/...`) are treated as equivalent; arbitrary symlinks are never expanded.
+  Re-verification happens inside the input gate right before Enter.
+- **Dedicated role authorization**:
+  - **Workflows**: Automatic Exit and Resume on verified authentication failure
+    qualifies for both Codex and Antigravity, reserving a single write
+    authorization checked and consumed at tmux launch; operator pause/End,
+    expiration, human input or Host restart revokes it. Runtime role provisioning
+    (including release-role pre-launch) uses a 45-second caller lease revoked
+    immediately on pause, cancellation, failure or timeout while release
+    approval gates remain enforced before release execution.
+  - **Orbie**: Live automatic and manual Exit and Resume verify the enabled role,
+    creation record, latest message, conversation and all three managed paths
+    (`~/.ctrlx`, `~/.ctrlx/agents`, `~/.ctrlx/agents/main`). Dedicated Orbie
+    authorization failure never degrades to ordinary folder trust.
+  - **Orbiters**: Live automatic Exit and Resume verify Orbie's enabled state,
+    the unique Orbiter record, active Bot state and `botRevision`, binding,
+    latest message, pinned directory identity and one-shot attempt budget;
+    dedicated authorization failure never degrades to ordinary folder trust.
+  - **Handoff**: Uses a 20-second caller lease bound to `readinessTimeout` that
+    is revoked on timeout, failure, pane close or shutdown; handoff context is
+    delivered only after the target composer reaches `.ready`.
 
-The Host reserves one write for that invocation while verifying the prompt.
-It checks and consumes this authorization at tmux launch, alongside the input
-claim and process identity. An operator pause or End revokes an unlaunched
-confirmation even when recovery already has the run paused. Expiration, human
-input and Host restart also prevent the pending confirmation.
+Manual shell launches, Host-preexisting panes, onboarding/login screens and tool
+permission prompts remain manual. Retrying an automatically resumed message
+still requires the original native conversation and a verified empty composer
+after startup completes.
 
-For **Orbie**, the Host checks the enabled role's latest message, saved creation
-pane and exact CtrlX-managed `~/.ctrlx/agents/main` directory. The first native
-receipt can identify the conversation before the panel refreshes. The saved
-role must match either the original process or the verified resumed process,
-and any conversation ID in that role must match the receipt.
-The CtrlX root, agents directory and Orbie folder must be user-owned directories without
-symlinks or group/other write access.
+At Mac startup the Host can finish a folder-trust prompt left in a surviving
+managed **Orbie** terminal (Codex or Antigravity; Orbiters and ordinary tabs do
+not qualify across Host restarts). Before refreshing roles, it pins the last
+saved process and requires complete pre-exit and process-bound launch proof
+persisted in the recovery attempt ledger: matching original process runtime ID,
+unique per-attempt launch token verified directly in the surviving process's
+kernel environment (`CTRLX_AUTO_RESUME_ATTEMPT_ID`, stripped on manual restarts),
+exact managed directory, and pinned `(device, inode)` identities for `~/.ctrlx`,
+`~/.ctrlx/agents`, and `~/.ctrlx/agents/main` that still match live directory
+checks. Legacy, revoked, or incomplete records without this proof stay manual.
+Only a known startup timeout or a restart interrupted before the retry stage
+qualifies, and the saved process must have started within the first minute after
+that failure.
 
-Manual **Exit and Resume**, including requests from a Mac or iOS Viewer, also
-uses this prompt handler for the enabled Orbie's verified original conversation.
-It takes a new input claim when queued, cancelling any older automatic retry.
-The restart queue hands that new claim to the single startup prompt watcher;
-selecting an Orbie prompt handler never preserves an automatic retry's claim.
-Before exiting, the Host pins the role's creation, original process and the
-device/inode of its CtrlX root, agents directory and managed folder. Each directory
-must be user-owned, without symlinks, group/other write access or a writable
-extended ACL. The resumed process must name the same conversation and directory.
-After the final screen capture the Host rechecks the saved role and all three
-directories. At command launch it synchronously checks the current role again;
-disabling Orbie, Setup Again, changing its binding or starting another role
-operation prevents confirmation. The restart's input claim, one-minute deadline
-and one-key limit also apply. A changed screen before dispatch can be retried,
-while an unknown write receipt ends the watch without resending. This watch does
-not replay any message or survive a Host restart.
-
-Other folders, Orbiters, ordinary tabs and initial
-setup keep manual folder confirmation. Login and other permission prompts remain
-manual. Retrying the message still requires the original native conversation
-and a verified empty composer after startup completes.
-
-At Mac startup the Host can finish a **Folder access** prompt left in a
-surviving Orbie terminal. Before refreshing roles, it pins the last saved
-Codex process and checks for a matching login failure and automatic restart
-intent. Only a known startup timeout or a restart interrupted before the retry
-stage qualifies. The saved process must have started within the first minute
-after that failure. A later manual resume cannot take its place.
-
-After pane discovery, the Host checks that same process once. It requires a
-CtrlX-managed native Codex resume with no conversation selected yet, the
-original resume arguments and the same directory and screen checks as live
-recovery. Human input during startup, a pending delivery, a Workflow or
-uncertain identity leaves the prompt for manual review. Both paths record the
-folder confirmation in the existing attempt ledger before dispatching Enter.
-Startup never launches a process, resends the message, resets the retry budget
-or changes a failed delivery into a success.
+After pane discovery, the Host checks that same process once. Codex requires a
+CtrlX-managed native resume with no conversation selected yet; Antigravity
+requires the live runtime ID and raw `resume` argv to match the recorded
+process and original conversation with no active conversation bound yet. Human
+input during startup, a pending delivery, a Workflow or uncertain identity
+leaves the prompt for manual review. Both live and startup paths record the
+folder confirmation in the attempt ledger before dispatching Enter. Startup
+never launches a process, resends the message, resets the retry budget or
+changes a failed delivery into a success.
 
 For an ordinary message with an authenticated submission receipt, the verifier
 also accepts the provider's durable native completion if the Stop callback was

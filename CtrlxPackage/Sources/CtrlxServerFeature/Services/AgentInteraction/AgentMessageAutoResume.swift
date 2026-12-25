@@ -1,3 +1,4 @@
+import AntigravityPluginCore
 import CodexPluginCore
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -7,7 +8,8 @@ import Foundation
 /// One restart per native conversation until a later verified reply succeeds.
 /// Persist before exit: an interrupted launch is never replayed after Host restart.
 actor AgentMessageAutoResume {
-    private static let startupTimeout = "The resumed Agent did not become ready. Check its terminal; nothing was retried."
+    static let startupTimeout = "The resumed Agent did not become ready. Check its terminal; nothing was retried."
+    static let launchTokenEnvKey = "CTRLX_AUTO_RESUME_ATTEMPT_ID"
 
     /// Only a verified rejection before exit may release the conversation's budget.
     struct PreflightFailure: LocalizedError {
@@ -60,20 +62,29 @@ actor AgentMessageAutoResume {
 
     static func waitForReady(
         _ original: AgentWorkflowInstance, timeout: Duration = .seconds(60),
+        deadline explicitDeadline: ContinuousClock.Instant? = nil,
         validate: @Sendable () async throws -> Void,
         startupPrompts: Set<AgentPromptAction> = [.skipUpdate],
         handleStartup: @Sendable (Set<AgentPromptAction>) async throws -> AgentPromptAction? = { _ in nil },
         snapshot: @Sendable () async throws -> [AgentWorkflowInstance],
         inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     ) async throws -> AgentWorkflowInstance {
-        let deadline = ContinuousClock.now.advanced(by: timeout)
+        let deadline = explicitDeadline ?? ContinuousClock.now.advanced(by: timeout)
         var pending = startupPrompts
         while true {
             try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else {
+                throw AgentRestartError(startupTimeout)
+            }
             try await validate()
             do {
-                if !pending.isEmpty, let handled = try await handleStartup(pending) {
-                    pending.remove(handled)
+                if !pending.isEmpty {
+                    guard ContinuousClock.now < deadline else {
+                        throw AgentRestartError(startupTimeout)
+                    }
+                    if let handled = try await handleStartup(pending) {
+                        pending.remove(handled)
+                    }
                 }
                 if let current = try await snapshot().first(where: { $0.agentID == original.agentID }), !current.conversationID.isEmpty {
                     guard current.matchesConversation(original), current.workingDirectory == original.workingDirectory else {
@@ -134,10 +145,15 @@ actor AgentMessageAutoResume {
         let messageID: UUID
         var notStarted: Bool?
         var folderTrustClaimed: Bool?
+        var originalProcessRuntimeID: String?
+        var workingDirectory: String?
+        var folderIdentities: [String: RoomDirectoryClient.FolderIdentity]?
+        var launchToken: String?
     }
 
     private let file: URL
     private let store: AgentMessageStore
+    private let orbiePaths: CtrlxPaths?
     private let eligible: @Sendable (AgentMessage) async throws -> Bool
     private let verifyLegacyProcess: @Sendable (AgentWorkflowInstance) async throws -> Bool
     private let restart: @Sendable (AgentMessage, UUID, @escaping @Sendable () async throws -> Void) async throws -> Void
@@ -147,6 +163,7 @@ actor AgentMessageAutoResume {
 
     init(
         file: URL, store: AgentMessageStore,
+        orbiePaths: CtrlxPaths? = nil,
         eligible: @escaping @Sendable (AgentMessage) async throws -> Bool,
         verifyLegacyProcess: @escaping @Sendable (AgentWorkflowInstance) async throws -> Bool = { _ in false },
         restart: @escaping @Sendable (AgentMessage, UUID, @escaping @Sendable () async throws -> Void) async throws -> Void,
@@ -154,6 +171,7 @@ actor AgentMessageAutoResume {
     ) {
         self.file = file
         self.store = store
+        self.orbiePaths = orbiePaths
         self.eligible = eligible
         self.verifyLegacyProcess = verifyLegacyProcess
         self.restart = restart
@@ -187,6 +205,7 @@ actor AgentMessageAutoResume {
                 return
             }
             defer { busy.remove(message.agentID) }
+            var releasedPrior: Attempt?
             if let prior = attempts.first(where: { $0.messageID == message.id || (sameConversation($0) && $0.notStarted != true) }) {
                 var released = false
                 var reason = "A previous recovery attempt already used this conversation's automatic recovery. Open the Agent terminal to use Exit and Resume or sign in again."
@@ -205,11 +224,44 @@ actor AgentMessageAutoResume {
                     try await explainSkip(message, reason: reason)
                     return
                 }
+                releasedPrior = prior
             }
-            attempts.removeAll { $0.agentID == message.agentID }
-            attempts.append(.init(agentID: message.agentID, pluginID: message.instance.pluginID, conversationID: message.instance.conversationID, messageID: message.id, notStarted: false))
-            try save(attempts)
+            var folderIdentities: [String: RoomDirectoryClient.FolderIdentity]?
+            if let paths = orbiePaths, AgentFolderTrustPath.matches(message.instance.workingDirectory, paths.orbieDirectory.path) {
+                @Dependency(RoomDirectoryClient.self) var directories
+                let required = [paths.ctrlxRoot.path, paths.orbieDirectory.deletingLastPathComponent().path, paths.orbieDirectory.path]
+                var pinned: [String: RoomDirectoryClient.FolderIdentity] = [:]
+                for path in required {
+                    if let identity = await directories.folderTrustIdentity(path) {
+                        pinned[path] = identity
+                    }
+                }
+                if pinned.count == required.count {
+                    folderIdentities = pinned
+                }
+                // Another Agent may update the shared ledger during the async directory checks.
+                guard try await eligible(message), try await store.message(message.id)?.recovery == nil else { return }
+            }
+            // Reload right before mutating so concurrent Agents' ledger entries are never overwritten.
+            attempts = try load()
+            if let conflicting = attempts.first(where: { $0.messageID == message.id || (sameConversation($0) && $0.notStarted != true) }), conflicting != releasedPrior {
+                try await explainSkip(message, reason: "The recovery record changed while preparing automatic recovery. Open the Agent terminal before trying again.")
+                return
+            }
             let retryID = UUID()
+            attempts.removeAll { $0.agentID == message.agentID }
+            attempts.append(.init(
+                agentID: message.agentID,
+                pluginID: message.instance.pluginID,
+                conversationID: message.instance.conversationID,
+                messageID: message.id,
+                notStarted: false,
+                originalProcessRuntimeID: message.instance.processRuntimeID,
+                workingDirectory: message.instance.workingDirectory,
+                folderIdentities: folderIdentities,
+                launchToken: retryID.uuidString
+            ))
+            try save(attempts)
             do {
                 try await update(.init(retryMessageID: retryID, phase: .restarting), for: message)
                 try Task.checkCancellation()
@@ -298,6 +350,8 @@ extension AgentMessageAutoResume {
     struct StartupFolderTrust: Sendable {
         let message: AgentMessage
         let resumed: AgentWorkflowInstance
+        let pinnedFolders: [String: RoomDirectoryClient.FolderIdentity]
+        let launchToken: String
 
         func validate(gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim, messages: AgentMessageService) async throws {
             // The new Host has no pre-restart human input claim. Any edit since
@@ -307,14 +361,30 @@ extension AgentMessageAutoResume {
         }
     }
 
+    /// Persists permanent revocation (e.g. after a re-check mismatch) so a later
+    /// Host restart cannot re-arm folder trust for this recovery attempt.
+    func revokeFolderTrust(for message: AgentMessage) async {
+        do {
+            var attempts = try load()
+            guard let index = folderTrustIndex(for: message, in: attempts) else { return }
+            attempts[index].folderTrustClaimed = true
+            try save(attempts)
+        } catch {
+            onFailure("Could not persist folder-trust revocation: \(error.localizedDescription)")
+        }
+    }
+
     /// Pin the persisted process before role refresh can adopt a replacement, and
     /// before message startup collapses both restarting and resending into interrupted.
+    /// Only managed Orbie records carrying complete pre-exit and process-bound launch proof qualify across Host restarts.
     func prepareStartupFolderTrust(orbie: OrbieStore) async {
         do {
             let role = try await orbie.load()
             guard
                 role.enabled, role.pendingMessageID == nil, let id = role.messageIDs.last,
-                let resumed = role.binding, resumed.pluginID == "codex", resumed.workingDirectory == orbie.paths.orbieDirectory.path,
+                let resumed = role.binding,
+                OrbieResumeFolderTrust.supportedPluginIDs.contains(resumed.pluginID),
+                resumed.workingDirectory == orbie.paths.orbieDirectory.path,
                 let message = try await store.message(id), let recovery = message.recovery,
                 recovery.phase == .restarting || (recovery.phase == .failed && recovery.detail == Self.startupTimeout),
                 message.retryOf == nil, message.chatDelivery == nil, [.succeeded, .failed].contains(message.status),
@@ -327,9 +397,40 @@ extension AgentMessageAutoResume {
                 let started = AgentSessionIdentityClient.startDate(runtimeID: resumed.processRuntimeID, processID: resumed.processID),
                 // A later manual resume of the same conversation must not inherit a timed-out attempt.
                 started >= completed, started <= completed.addingTimeInterval(60),
-                try await store.message(recovery.retryMessageID) == nil,
-                try folderTrustIndex(for: message, in: load()) != nil else { return }
-            startupFolderTrust = StartupFolderTrust(message: message, resumed: resumed)
+                try await store.message(recovery.retryMessageID) == nil else { return }
+            let attempts = try load()
+            guard let index = folderTrustIndex(for: message, in: attempts) else { return }
+            let attempt = attempts[index]
+            let requiredPaths = [
+                orbie.paths.ctrlxRoot.path,
+                orbie.paths.orbieDirectory.deletingLastPathComponent().path,
+                orbie.paths.orbieDirectory.path,
+            ]
+            // Old or incomplete recovery records lack pre-exit runtime/folder/process-launch proof and stay manual.
+            guard
+                attempt.originalProcessRuntimeID == message.instance.processRuntimeID,
+                attempt.workingDirectory == orbie.paths.orbieDirectory.path,
+                let launchToken = attempt.launchToken, !launchToken.isEmpty,
+                UUID(uuidString: launchToken) != nil,
+                launchToken == recovery.retryMessageID.uuidString,
+                let savedFolders = attempt.folderIdentities,
+                Set(savedFolders.keys) == Set(requiredPaths) else { return }
+            @Dependency(WorkspaceAgentProcessClient.self) var processes
+            guard
+                let environment = await processes.environment(String(resumed.processID), resumed.processRuntimeID),
+                environment[Self.launchTokenEnvKey] == launchToken else { return }
+            @Dependency(RoomDirectoryClient.self) var directories
+            for path in requiredPaths {
+                guard let expected = savedFolders[path], await directories.folderTrustIdentity(path) == expected else {
+                    return
+                }
+            }
+            startupFolderTrust = StartupFolderTrust(
+                message: message,
+                resumed: resumed,
+                pinnedFolders: savedFolders,
+                launchToken: launchToken
+            )
         } catch {
             onFailure("Could not check Orbie's previous folder prompt: \(error.localizedDescription)")
         }
@@ -340,18 +441,96 @@ extension AgentMessageAutoResume {
         return startupFolderTrust
     }
 
+    /// Non-consuming re-verification used after the final screen capture to detect
+    /// directory/ACL/role/process changes without spending the attempt ledger a second time.
+    func verifyFolderTrust(
+        for message: AgentMessage, process: AgentProcessBinding, orbie: OrbieStore,
+        pinnedFolders: [String: RoomDirectoryClient.FolderIdentity]? = nil,
+        startup: StartupFolderTrust? = nil
+    ) async throws -> Bool {
+        let foldersToVerify = startup?.pinnedFolders ?? pinnedFolders
+        if let foldersToVerify {
+            guard !foldersToVerify.isEmpty else { return false }
+            @Dependency(RoomDirectoryClient.self) var directories
+            for (path, expected) in foldersToVerify {
+                guard await directories.folderTrustIdentity(path) == expected else { return false }
+            }
+        }
+        if let startup {
+            guard startup.message.id == message.id, process.matches(startup.resumed) else { return false }
+            @Dependency(WorkspaceAgentProcessClient.self) var processes
+            guard
+                let environment = await processes.environment(process.processID, process.runtimeID),
+                environment[Self.launchTokenEnvKey] == startup.launchToken else { return false }
+        }
+        return try await orbie.authorizesFolderTrust(messageID: message.id, original: message.instance, process: process, atStartup: startup != nil)
+    }
+
+    /// Non-consuming re-verification for live Orbiter automatic Exit and Resume.
+    func verifyOrbiterFolderTrust(
+        for message: AgentMessage,
+        process: AgentProcessBinding,
+        orbie: OrbieStore,
+        orbiters: OrbiterStore,
+        pinnedFolder: RoomDirectoryClient.FolderIdentity
+    ) async throws -> Bool {
+        guard OrbieResumeFolderTrust.supportedPluginIDs.contains(message.instance.pluginID) else { return false }
+        @Dependency(RoomDirectoryClient.self) var directories
+        guard await directories.folderTrustIdentity(message.instance.workingDirectory) == pinnedFolder else { return false }
+        guard try await orbie.load().enabled else { return false }
+        return try await orbiters.authorizesFolderTrust(
+            messageID: message.id,
+            botRevision: message.botRevision,
+            original: message.instance,
+            process: process
+        )
+    }
+
     /// Consume the one Enter before dispatch. Even a lost tmux acknowledgement
     /// or a Host crash must never authorize the same key a second time.
     func claimFolderTrust(
         for message: AgentMessage, process: AgentProcessBinding, orbie: OrbieStore,
+        pinnedFolders: [String: RoomDirectoryClient.FolderIdentity]? = nil,
         startup: StartupFolderTrust? = nil
     ) async throws -> Bool {
+        let foldersToVerify = startup?.pinnedFolders ?? pinnedFolders
+        if let foldersToVerify {
+            guard !foldersToVerify.isEmpty else { return false }
+            @Dependency(RoomDirectoryClient.self) var directories
+            for (path, expected) in foldersToVerify {
+                guard await directories.folderTrustIdentity(path) == expected else { return false }
+            }
+        }
         if let startup {
-            @Dependency(CodexNativeChatClient.self) var native
+            guard startup.message.id == message.id, process.matches(startup.resumed) else { return false }
+            @Dependency(WorkspaceAgentProcessClient.self) var processes
             guard
-                startup.message.id == message.id, process.matches(startup.resumed),
-                let tui = await native.binding(startup.resumed.processID, startup.resumed.processRuntimeID),
-                tui.runtimeID == process.runtimeID, tui.resumingWithHookBypass == true, tui.conversationID == nil else { return false }
+                let environment = await processes.environment(process.processID, process.runtimeID),
+                environment[Self.launchTokenEnvKey] == startup.launchToken else { return false }
+            switch message.instance.pluginID {
+            case "codex":
+                @Dependency(CodexNativeChatClient.self) var native
+                guard
+                    let tui = await native.binding(startup.resumed.processID, startup.resumed.processRuntimeID),
+                    tui.runtimeID == process.runtimeID, tui.resumingWithHookBypass == true, tui.conversationID == nil else { return false }
+            case "antigravity":
+                @Dependency(AgentSessionIdentityClient.self) var identities
+                guard
+                    startup.resumed.conversationID.isEmpty,
+                    let completed = message.completedAt,
+                    let started = AgentSessionIdentityClient.startDate(runtimeID: startup.resumed.processRuntimeID, processID: startup.resumed.processID),
+                    started >= completed, started <= completed.addingTimeInterval(60),
+                    identities.runtimeID(process.processID) == startup.resumed.processRuntimeID else { return false }
+                let invocation = try await processes.invocation(process.processID, process.runtimeID)
+                guard
+                    AntigravityPluginCore.validatesFolderTrustLaunch(
+                        invocation,
+                        mode: .resume(conversationID: message.instance.conversationID),
+                        directory: message.instance.workingDirectory
+                    ) else { return false }
+            default:
+                return false
+            }
         }
         guard
             let saved = try await store.message(message.id), !saved.isPending,
@@ -369,6 +548,44 @@ extension AgentMessageAutoResume {
             guard recovery.phase == .restarting else { return false }
         }
         guard try await orbie.authorizesFolderTrust(messageID: message.id, original: message.instance, process: process, atStartup: startup != nil) else { return false }
+        var attempts = try load()
+        guard let index = folderTrustIndex(for: message, in: attempts) else { return false }
+        if let startup, attempts[index].launchToken != startup.launchToken {
+            return false
+        }
+        attempts[index].folderTrustClaimed = true
+        try save(attempts)
+        return true
+    }
+
+    /// Dedicated one-shot folder-trust claim for live Orbiter automatic Exit and Resume.
+    /// Verifies Orbie enabled state, unique Orbiter record/binding/bot/latest-message ownership,
+    /// pinned directory identity, and consumes the attempt's single Enter budget before dispatch.
+    func claimOrbiterFolderTrust(
+        for message: AgentMessage,
+        process: AgentProcessBinding,
+        orbie: OrbieStore,
+        orbiters: OrbiterStore,
+        pinnedFolder: RoomDirectoryClient.FolderIdentity
+    ) async throws -> Bool {
+        guard OrbieResumeFolderTrust.supportedPluginIDs.contains(message.instance.pluginID) else { return false }
+        @Dependency(RoomDirectoryClient.self) var directories
+        guard await directories.folderTrustIdentity(message.instance.workingDirectory) == pinnedFolder else { return false }
+        guard
+            let saved = try await store.message(message.id), !saved.isPending,
+            saved.instance.matchesBinding(message.instance), saved.nativeEvent == message.nativeEvent,
+            saved.instance.workingDirectory == message.instance.workingDirectory, saved.instance.paneID == message.instance.paneID,
+            saved.botRevision == message.botRevision,
+            let recovery = saved.recovery, recovery.phase == .restarting,
+            try await store.message(recovery.retryMessageID) == nil else { return false }
+        guard try await orbie.load().enabled else { return false }
+        guard
+            try await orbiters.authorizesFolderTrust(
+                messageID: message.id,
+                botRevision: message.botRevision,
+                original: message.instance,
+                process: process
+            ) else { return false }
         var attempts = try load()
         guard let index = folderTrustIndex(for: message, in: attempts) else { return false }
         attempts[index].folderTrustClaimed = true

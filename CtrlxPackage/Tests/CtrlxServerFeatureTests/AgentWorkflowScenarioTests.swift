@@ -63,6 +63,8 @@ struct AgentWorkflowScenarioTests {
         }
         if scenario == .codeReview {
             #expect(draft.nodes.count == 1 && !draft.nodes[0].input.text.localizedCaseInsensitiveContains("duplicates"))
+            #expect(draft.nodes[0].input.text.contains("Reuse unchanged evidence"))
+            #expect(draft.nodes[0].input.text.contains("give repro steps if writes are needed"))
         } else {
             #expect(draft.nodes.first?.allowsFinish == true)
             #expect(draft.nodes.first?.completion == .explicit)
@@ -73,11 +75,20 @@ struct AgentWorkflowScenarioTests {
         let judge = try #require(draft.nodes.first { $0.name == "Judge findings" })
         let repair = try #require(draft.nodes.first { $0.name == "Repair" })
         #expect(review.input.text.contains("this workflow's changes"))
+        #expect(review.input.text.contains("Reuse unchanged evidence"))
+        #expect(review.input.text.contains("give repro steps if writes are needed"))
+        #expect(review.input.text.contains("(location, trigger, evidence)"))
+        #expect(review.input.text.contains("focus on open items/regressions"))
         #expect(review.input.text.contains("never re-block a Rejected item without new evidence"))
         #expect(review.input.text.contains("honor user rulings"))
         #expect(judge.completion == .explicit)
+        #expect(judge.input.text.contains("skip heavy runs"))
+        #expect(judge.input.text.contains("sibling paths to close together"))
         #expect(judge.input.text.contains("2 consecutive rounds"))
+        #expect(judge.input.text.contains("do not complete—summarize both sides and ask the user to rule"))
         #expect(repair.completion == .replyEnded)
+        #expect(repair.input.text.contains("close sibling paths in one pass"))
+        #expect(repair.input.text.contains("one consolidated affected regression"))
         #expect(repair.input.text.contains("Reject, Needs context or user ruling"))
         if scenario == .feature {
             let designReview = try #require(draft.nodes.first { $0.name == "Review design" })

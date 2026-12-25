@@ -32,7 +32,19 @@ extension AppCoordinator {
                     windowName: windowName,
                     prepared: prepared,
                     targetPluginID: targetPluginID,
-                    targetProviderID: targetProviderID
+                    targetProviderID: targetProviderID,
+                    trustLease: nil
+                )
+            },
+            launchTargetWithLease: { [weak self] source, windowName, prepared, targetPluginID, targetProviderID, trustLease in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.launchHandoffTarget(
+                    source: source,
+                    windowName: windowName,
+                    prepared: prepared,
+                    targetPluginID: targetPluginID,
+                    targetProviderID: targetProviderID,
+                    trustLease: trustLease
                 )
             },
             paneExists: { [weak self] paneID, expectedWorkspacePane in
@@ -280,7 +292,8 @@ extension AppCoordinator {
         windowName: String,
         prepared: RoomLaunchPreparation,
         targetPluginID: String,
-        targetProviderID: String?
+        targetProviderID: String?,
+        trustLease: AgentPromptFolderTrustLease?
     ) async throws -> AgentHandoffService.LaunchedTarget {
         let shortcutDefaults = newAgentModelShortcuts(
             pluginID: targetPluginID,
@@ -294,6 +307,11 @@ extension AppCoordinator {
         #else
             let agentLaunch = try tmuxService.agentLaunch(prepared)
         #endif
+        let promptLaunch: TmuxService.AgentPromptLaunchContext? = if agentLaunch != nil, let directory = prepared.workingDirectory {
+            .init(pluginID: targetPluginID, mode: .fresh, directory: directory, trustLease: trustLease)
+        } else {
+            nil
+        }
         let paneID: String
         do {
             paneID = try await tmuxService.newWindow(
@@ -304,7 +322,8 @@ extension AppCoordinator {
                 launchPayload: agentLaunch?.payload,
                 forceLoginShell: true,
                 expectedWorkspacePane: source.workspaceIdentity,
-                expectedSourcePaneID: source.paneID
+                expectedSourcePaneID: source.paneID,
+                promptLaunch: promptLaunch
             )
             #if os(macOS)
                 try await vaultLaunch.awaitReady()

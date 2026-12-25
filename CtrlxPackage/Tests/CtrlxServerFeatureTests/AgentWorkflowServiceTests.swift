@@ -390,6 +390,8 @@ struct AgentWorkflowServiceTests {
         "Error running remote compact task: Connection failed: error sending request",
         "There was a network issue connecting to the server, please try\nagain.",
         AgentWorkflowRetryPolicyTests.agyEOF,
+        AgentWorkflowRetryPolicyTests.streamResponseFailed,
+        AgentWorkflowRetryPolicyTests.streamClosedBeforeCompleted,
     ])
     func transientFailuresRetryWithBackoffAndKeepABoundedHistory(reason: String) async throws {
         let clock = LockIsolated(now)
@@ -420,6 +422,29 @@ struct AgentWorkflowServiceTests {
         #expect(f.backend.scheduled.count == 4)
         let status = try #require(try await f.service.handle(.init(.run(run.id))).run?.summary.automaticRetry)
         #expect(status.message.contains("limit reached") && status.notBefore == nil)
+    }
+
+    @Test(arguments: ["rule-disabled", "agent-excluded"])
+    func streamDisconnectReportsDisabledRuleStatusWhenConnectionRuleDoesNotApply(mode: String) async throws {
+        let clock = LockIsolated(now)
+        var configuration = AgentWorkflowRetryConfiguration()
+        if mode == "rule-disabled" {
+            configuration.enabledRules.remove(.connection)
+        } else {
+            configuration.agentTypesByRule[AgentWorkflowRetryRule.connection.rawValue] = ["antigravity"]
+        }
+        let applied = configuration
+        let f = try await fixture(clock: { clock.value }, pluginID: "codex", retryConfiguration: { applied })
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let run = try await start(f)
+        _ = try await failEntry(f, runID: run.id, reason: AgentWorkflowRetryPolicyTests.streamResponseFailed, at: clock.value)
+        try await f.service.checkActiveRuns()
+        clock.withValue { $0 = $0.addingTimeInterval(60) }
+        try await f.service.checkActiveRuns()
+        #expect(try await f.store.snapshot().runs[0].status == .paused)
+        #expect(f.backend.scheduled.count == 1)
+        let status = try #require(try await f.service.handle(.init(.run(run.id))).run?.summary.automaticRetry)
+        #expect(status.message == "The matching retry rule is disabled for this Agent on the Host." && status.notBefore == nil)
     }
 
     @Test(arguments: [1, 5, 0])

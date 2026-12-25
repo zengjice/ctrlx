@@ -32,15 +32,62 @@ extension AppCoordinator {
             return try await captureAgentPrompt(paneID: paneID)
         }, validate: { [weak self] _ in
             guard let self, tmuxService.workflowInputGate === gate else { throw CancellationError() }
-        }, send: { [weak self] action, snapshot, claim, checkWrite in
+        }, send: { [weak self] action, snapshot, claim, authorization, checkWrite in
             guard let self else { throw CancellationError() }
-            try await action.send(snapshot, tmuxService: tmuxService, gate: gate, claim: claim, checkWrite: checkWrite)
+            try await action.send(snapshot, tmuxService: tmuxService, gate: gate, claim: claim, authorization: authorization, checkWrite: checkWrite)
         }, onFailure: { error in
             Logger(label: "com.ctrlx.agent-prompts").notice("Automatic prompt handling stopped: \(error.localizedDescription)")
         })
         agentPromptMonitor = prompts
-        tmuxService.onAgentPromptLaunch = { [weak prompts] workspace, directory, claim, previousRuntime, pluginID in
-            prompts?.start(workspace: workspace, directory: directory, claim: claim, previousRuntime: previousRuntime, pluginID: pluginID)
+        tmuxService.preparePromptFolderTrust = { [weak self] context, workspace, paneID in
+            guard
+                let self,
+                OrbieResumeFolderTrust.supportedPluginIDs.contains(context.pluginID),
+                pluginRegistry?.core(context.pluginID) is any AgentStartupFolderTrustProviding else { return nil }
+            if AgentFolderTrustPath.matches(context.directory, paths.orbieDirectory.path) {
+                @Dependency(RoomDirectoryClient.self) var directories
+                let identify = directories.folderTrustIdentity
+                var pinned: [String: RoomDirectoryClient.FolderIdentity] = [:]
+                for path in [paths.ctrlxRoot.path, paths.orbieDirectory.deletingLastPathComponent().path, paths.orbieDirectory.path] {
+                    guard let identity = await identify(path) else { return nil }
+                    pinned[path] = identity
+                }
+                let pinnedFolders = pinned
+                return .init(
+                    original: nil,
+                    mode: context.mode,
+                    lease: context.trustLease,
+                    authorize: { process in
+                        guard
+                            process.pluginID == context.pluginID,
+                            process.paneID == paneID,
+                            process.workspacePane.isSamePane(as: workspace),
+                            context.trustLease?.isValid != false else { return false }
+                        for (path, identity) in pinnedFolders {
+                            guard await identify(path) == identity else { return false }
+                        }
+                        return true
+                    },
+                    checkWrite: { _ in
+                        for (path, identity) in pinnedFolders {
+                            guard RoomDirectoryResolver.verifyFolderTrustIdentity(path) == identity else {
+                                throw AgentPromptTrustRevokedError()
+                            }
+                        }
+                    }
+                )
+            }
+            return await OrbieResumeFolderTrust.prepareLaunch(
+                pluginID: context.pluginID,
+                mode: context.mode,
+                directory: context.directory,
+                workspace: workspace,
+                paneID: paneID,
+                lease: context.trustLease
+            )
+        }
+        tmuxService.onAgentPromptLaunch = { [weak prompts] workspace, directory, claim, previousRuntime, pluginID, folderTrust in
+            prompts?.start(workspace: workspace, directory: directory, claim: claim, previousRuntime: previousRuntime, pluginID: pluginID, folderTrust: folderTrust)
         }
         let writer = AgentInputWriter(gate: gate, inspect: { [weak self] instance in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
@@ -82,6 +129,7 @@ extension AppCoordinator {
         let messageStore = AgentMessageStore(directory: directory.appendingPathComponent("messages"))
         let automaticResume = AgentMessageAutoResume(
             file: paths.orbieStateRoot.appendingPathComponent("automatic-resume.json"), store: messageStore,
+            orbiePaths: paths,
             eligible: { [weak self] message in
                 guard let self else { return false }
                 return try await ownsAutomaticResumeMessage(message, paths: paths)

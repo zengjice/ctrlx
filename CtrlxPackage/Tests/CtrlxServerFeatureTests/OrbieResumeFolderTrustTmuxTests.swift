@@ -42,7 +42,7 @@ struct OrbieResumeFolderTrustTmuxTests {
                 service.workflowInputGate = gate
                 var genericWatches = 0
                 var genericClaim: AgentWorkflowInputGate.Claim?
-                service.onAgentPromptLaunch = { _, _, claim, _, _ in
+                service.onAgentPromptLaunch = { _, _, claim, _, _, _ in
                     genericWatches += 1
                     genericClaim = claim
                 }
@@ -196,7 +196,7 @@ struct OrbieResumeFolderTrustTmuxTests {
                     await monitor.wait(paneID: info.paneId)
                     await monitor.shutdown()
                 }
-                #expect(try Data(contentsOf: output) == (["revoke", "ordinary"].contains(scenario) ? Data() : Data([13])))
+                #expect(try Data(contentsOf: output) == (["revoke", "ordinary", "copy-mode"].contains(scenario) ? Data() : Data([13])))
             } catch {
                 _ = try? await tmux(["kill-server"])
                 throw error

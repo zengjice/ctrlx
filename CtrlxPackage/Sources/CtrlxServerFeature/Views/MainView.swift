@@ -10227,6 +10227,14 @@ public struct MainView: View {
                 } else {
                     "terminal 1"
                 }
+                let promptLaunch: TmuxService.AgentPromptLaunchContext? = if
+                    let pluginID = project?.pluginID,
+                    launch.launch != nil,
+                    agentLaunch != nil {
+                    .init(pluginID: pluginID, mode: .fresh, directory: workingDirectory)
+                } else {
+                    nil
+                }
                 let created: TmuxService.CreatedRoom
                 do {
                     created = try await tmuxService.createSession(
@@ -10237,7 +10245,8 @@ public struct MainView: View {
                         runCommand: agentLaunch?.command,
                         extraEnvironment: extraEnvironment,
                         launchPayload: agentLaunch?.payload,
-                        firstWindowName: request.worktree?.name ?? firstWindowName
+                        firstWindowName: request.worktree?.name ?? firstWindowName,
+                        promptLaunch: promptLaunch
                     )
                     #if os(macOS)
                         try await vaultLaunch.awaitReady()

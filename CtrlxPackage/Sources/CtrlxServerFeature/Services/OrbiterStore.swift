@@ -1,5 +1,6 @@
 import CtrlxCommon
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Foundation
 
 struct OrbiterDraft: Codable, Equatable, Sendable {
@@ -95,6 +96,41 @@ struct OrbiterRecord: Codable, Equatable, Sendable, Identifiable {
 
     var directory: String {
         bot?.directory ?? binding?.workingDirectory ?? creation?.directory ?? ""
+    }
+
+    func authorizesFolderTrust(
+        messageID: UUID,
+        botRevision: Int?,
+        original: AgentWorkflowInstance,
+        process: AgentProcessBinding
+    ) -> Bool {
+        guard
+            messageIDs.last == messageID,
+            bot?.revision == botRevision,
+            agentID == original.agentID,
+            !original.conversationID.isEmpty,
+            let binding,
+            binding.hostID == original.hostID,
+            binding.pluginID == original.pluginID,
+            binding.workspacePane.isSamePane(as: original.workspacePane),
+            AgentFolderTrustPath.matches(binding.workingDirectory, original.workingDirectory),
+            binding.matchesProcess(original) || process.matches(binding),
+            binding.conversationID.isEmpty || binding.matchesConversation(original) else { return false }
+        if let pane, !original.workspacePane.isSamePane(as: pane) {
+            return false
+        }
+        if let creation {
+            guard
+                creation.pluginID == original.pluginID,
+                AgentFolderTrustPath.matches(creation.directory, original.workingDirectory) else { return false }
+        }
+        if let bot {
+            guard
+                bot.effectiveState == .active,
+                bot.engine == original.pluginID,
+                AgentFolderTrustPath.matches(bot.directory, original.workingDirectory) else { return false }
+        }
+        return true
     }
 }
 
@@ -227,6 +263,19 @@ actor OrbiterStore {
         let proposal = try JSONDecoder().decode(VocabularyCollection.self, from: data)
         try task.input.validate(proposal)
         return proposal
+    }
+
+    func authorizesFolderTrust(
+        messageID: UUID,
+        botRevision: Int?,
+        original: AgentWorkflowInstance,
+        process: AgentProcessBinding
+    ) throws -> Bool {
+        let index = try load()
+        let matches = index.agents.filter {
+            $0.authorizesFolderTrust(messageID: messageID, botRevision: botRevision, original: original, process: process)
+        }
+        return matches.count == 1
     }
 
     private func validate(_ index: OrbiterIndex) throws {

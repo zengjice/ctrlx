@@ -163,8 +163,12 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
         case "task_complete",
              "turn_complete":
             if let error = payload["error"], !(error is NSNull) {
-                let reason = (error as? [String: Any])?["message"] as? String
-                    ?? "The native \(agentName) turn completed with an error."
+                let message = (error as? [String: Any])?["message"] as? String ?? error as? String
+                let reason = if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    message
+                } else {
+                    "The native \(agentName) turn completed with an error."
+                }
                 outcome = .failed(reason)
                 return outcome
             }

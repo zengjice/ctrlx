@@ -121,8 +121,14 @@ the `.xcodeproj`, so local packages and shared schemes resolve consistently.
 - Unit tests: `./scripts/unit-tests.sh` (pass filters after `--`). Uses Swift's
   `swiftbuild` backend without indexes; after success, prunes old native-backend
   outputs and test indexes. Do not alternate backends or build concurrently in
-  the same package cache. Use `--save-space` to remove test compilation caches
-  after success, keeping test products and dependencies.
+  the same package cache. Use `--target <TestTarget>` (repeatable, e.g.
+  `--target CtrlxNetworkingTests -- --filter SuiteName`) to build and run only
+  affected test target(s) instead of compiling all 20 targets; add `--skip-build`
+  to reuse already-compiled `.xctest` products without rebuilding (do not report
+  reused products as fresh-source builds). Use `--save-space` to remove test
+  compilation caches after success, keeping test products and dependencies.
+  During iteration, run fast logic tests first and, when UI is affected, run
+  heavy AppKit UI suites once before handoff.
 
 ### iOS builds and signing
 

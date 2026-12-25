@@ -54,6 +54,7 @@ enum TmuxWindowCreation {
         windowName: String? = nil,
         creationID: UUID? = nil,
         extraLaunchEnvironment: [String: String] = [:],
+        trustLease: AgentPromptFolderTrustLease? = nil,
         beforeCreate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> String {
         try await createWithResolvedProvider(
@@ -64,6 +65,7 @@ enum TmuxWindowCreation {
             windowName: windowName,
             creationID: creationID,
             extraLaunchEnvironment: extraLaunchEnvironment,
+            trustLease: trustLease,
             beforeCreate: beforeCreate
         ).paneID
     }
@@ -77,6 +79,7 @@ enum TmuxWindowCreation {
         windowName: String? = nil,
         creationID: UUID? = nil,
         extraLaunchEnvironment: [String: String] = [:],
+        trustLease: AgentPromptFolderTrustLease? = nil,
         beforeCreate: (@Sendable () async throws -> Void)? = nil
     ) async throws -> (paneID: String, resolvedProviderID: String?) {
         let identity = expectedWorkspacePane ?? tmux.panes.first { $0.sessionName == request.sessionName }?.workspaceIdentity
@@ -111,6 +114,14 @@ enum TmuxWindowCreation {
         #endif
         let explicitName = windowName ?? request.windowName
         let defaultName = request.worktree?.name ?? effectivePrepared.launch.map { URL(fileURLWithPath: $0.command).lastPathComponent }
+        let promptLaunch: TmuxService.AgentPromptLaunchContext? = if
+            let launchPluginID = effectiveLaunchPluginID(for: request),
+            agentLaunch != nil,
+            let launchDirectory = effectivePrepared.workingDirectory {
+            .init(pluginID: launchPluginID, mode: .fresh, directory: launchDirectory, trustLease: trustLease)
+        } else {
+            nil
+        }
         do {
             let paneID = try await tmux.newWindow(
                 sessionName: request.sessionName,
@@ -121,6 +132,7 @@ enum TmuxWindowCreation {
                 expectedWorkspacePane: identity,
                 resourceSessionID: request.resourceSessionID,
                 creationID: creationID,
+                promptLaunch: promptLaunch,
                 beforeCreate: beforeCreate
             )
             #if os(macOS)

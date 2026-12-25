@@ -1,3 +1,4 @@
+import CtrlxPluginProtocol
 import Foundation
 import Testing
 @testable import CodexPluginCore
@@ -95,5 +96,65 @@ struct CodexStartupUpdateTests {
         #expect(!accepts(args + ["--remote=unix:///other"]))
         #expect(!accepts(args + ["--cd=/other"]))
         #expect(!accepts(args + ["-C", "/other"]))
+        #expect(!accepts(args + ["--model", "--remote=unix:///other"]))
+        #expect(!accepts(args + ["--model", "--cloud"]))
+        #expect(!accepts(args + ["-c", "--remote=unix:///other"]))
+        #expect(!accepts(args + ["--model=--remote=unix:///other"]))
+    }
+
+    @Test("Codex validates fresh launch, Native Fork, provider/telemetry flags, and excludes Traex")
+    func trustValidatesFreshAndForkLaunches() {
+        let id = UUID().uuidString, other = UUID().uuidString, path = "/Users/dev/project"
+        let codex = CodexPluginCore()
+        let traex = CodexPluginCore(distribution: .traex)
+        func check(_ arguments: [String], mode: AgentFolderTrustLaunchMode, directory: String = path, core: CodexPluginCore = codex) -> Bool {
+            core.isFolderTrustLaunch(.init(executable: "/bin/codex", arguments: arguments), mode: mode, directory: directory)
+        }
+
+        // Fresh interactive launches with provider, telemetry, model, and matching -C/--cd.
+        #expect(check(["--dangerously-bypass-hook-trust", "--no-daemon", "-c", "otel.exporter=otlp-http", "-c", "model=gpt-5.4", "-c", "model_provider=custom"], mode: .fresh))
+        #expect(check(["-C", path, "--no-daemon"], mode: .fresh))
+        #expect(check(["--cd=/tmp/demo", "--no-daemon"], mode: .fresh, directory: "/private/tmp/demo"))
+        #expect(check([], mode: .fresh))
+
+        // Native Fork launches require exact expected source UUID and directory.
+        #expect(check(["fork", id, "-C", path, "-c", "model=gpt-5.4", "--dangerously-bypass-hook-trust", "--no-daemon"], mode: .fork(conversationID: id)))
+        #expect(!check(["fork", other, "-C", path], mode: .fork(conversationID: id)))
+        #expect(!check(["fork", id, "-C", path + "/other"], mode: .fork(conversationID: id)))
+        #expect(!check(["fork", id, "-C", path, "--remote", "unix:///other"], mode: .fork(conversationID: id)))
+        #expect(!check(["fork", id, "-C", path, "-C", "/other"], mode: .fork(conversationID: id)))
+        #expect(!check(["fork", id, "-C", path, "--model", "--remote=unix:///other"], mode: .fork(conversationID: id)))
+
+        // Fresh launch rejects resume/fork/exec/login subcommands, prompts, --remote, --cloud, mismatched -C, swallowed flags, and unknown flags.
+        for bad in [
+            ["resume", id, "-C", path],
+            ["fork", id, "-C", path],
+            ["exec", "ls"],
+            ["login"],
+            ["mcp"],
+            ["app-server"],
+            ["Do this task"],
+            ["--", "exec"],
+            ["--remote", "unix:///other"],
+            ["--remote=unix:///other"],
+            ["--cloud"],
+            ["-C", path + "/other"],
+            ["--cd=/other"],
+            ["-C/other"],
+            ["--model", "--remote=unix:///other"],
+            ["--model", "--cloud"],
+            ["-m", "-C", "/other"],
+            ["-c", "--remote=unix:///other"],
+            ["-c", "not-a-key-value"],
+            ["--model=--remote=unix:///other"],
+            ["--unknown-flag"],
+        ] {
+            #expect(!check(bad, mode: .fresh))
+        }
+
+        // Traex remains excluded for all modes.
+        #expect(!check(["--no-daemon"], mode: .fresh, core: traex))
+        #expect(!check(["fork", id, "-C", path], mode: .fork(conversationID: id), core: traex))
+        #expect(!check(["resume", id, "-C", path], mode: .resume(conversationID: id), core: traex))
     }
 }

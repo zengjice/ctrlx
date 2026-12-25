@@ -680,6 +680,7 @@ actor AgentWorkflowStore {
     private let inputGate: AgentWorkflowInputGate?
     private var automaticResumeClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
     private var folderTrustWrites: [UUID: (candidate: AgentWorkflowAutoResume.Candidate, authorization: AgentWorkflowWriteAuthorization)] = [:]
+    private var provisioningFolderTrustWrites: [UUID: (runID: UUID, roleID: UUID, expectedControlRevision: Int, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var feedbackWrites: [UUID: (revision: Int, instance: AgentWorkflowInstance, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var resumedInputs: [UUID: (controlRevision: Int?, round: Int, inputs: [UUID: AutomaticInput])] = [:]
     private var archive: AgentWorkflowArchive?
@@ -737,7 +738,7 @@ actor AgentWorkflowStore {
             let run = archive.runs.first(where: { $0.id == call.delivery.runID }),
             run.authorizationExpiresAt > now, archive.pendingFailure(in: run) == nil,
             candidate.calls.contains(call), AgentWorkflowAutoResume.owns(candidate, in: run),
-            run.instance(for: call)?.pluginID == "codex",
+            run.instance(for: call).map({ OrbieResumeFolderTrust.supportedPluginIDs.contains($0.pluginID) }) == true,
             pending == nil || (pending?.candidate == candidate && pending?.authorization.isUnused == true) else {
             throw AgentWorkflowError("The workflow is no longer authorized to confirm folder access.")
         }
@@ -746,6 +747,42 @@ actor AgentWorkflowStore {
         }
         let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
         folderTrustWrites[call.id] = (candidate, authorization)
+        return authorization
+    }
+
+    /// Issues a single-use write authorization for a Workflow role provisioning folder-trust prompt.
+    /// Revoked synchronously inside `commit(_:)` on Pause, End, Delete, control-revision change,
+    /// or when the role finishes binding / drops `creationID`.
+    func authorizeProvisioningFolderTrust(
+        runID: UUID,
+        roleID: UUID,
+        creationID: UUID,
+        expectedControlRevision: Int,
+        now: Date = Date()
+    ) throws -> AgentWorkflowWriteAuthorization {
+        let archive = try load()
+        guard
+            let run = archive.runs.first(where: { $0.id == runID }),
+            run.status == .running,
+            (run.controlRevision ?? 0) == expectedControlRevision,
+            run.authorizationExpiresAt > now,
+            let record = run.provisionedRoles?[roleID],
+            record.creationID == creationID,
+            record.status == .launching else {
+            throw AgentWorkflowError("The workflow is no longer authorized to confirm folder access.")
+        }
+        if let pending = provisioningFolderTrustWrites[creationID] {
+            guard
+                pending.runID == runID,
+                pending.roleID == roleID,
+                pending.expectedControlRevision == expectedControlRevision,
+                pending.authorization.isUnused else {
+                throw AgentWorkflowError("The workflow is no longer authorized to confirm folder access.")
+            }
+            return pending.authorization
+        }
+        let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
+        provisioningFolderTrustWrites[creationID] = (runID, roleID, expectedControlRevision, authorization)
         return authorization
     }
 
@@ -2526,6 +2563,19 @@ actor AgentWorkflowStore {
             if !valid {
                 pending.authorization.revoke()
                 folderTrustWrites.removeValue(forKey: id)
+            }
+        }
+        for (creationID, pending) in provisioningFolderTrustWrites {
+            let valid = updated.runs.contains { run in
+                run.id == pending.runID
+                    && run.status == .running
+                    && (run.controlRevision ?? 0) == pending.expectedControlRevision
+                    && run.provisionedRoles?[pending.roleID]?.creationID == creationID
+                    && run.provisionedRoles?[pending.roleID]?.status == .launching
+            }
+            if !valid {
+                pending.authorization.revoke()
+                provisioningFolderTrustWrites.removeValue(forKey: creationID)
             }
         }
         archive = updated

@@ -10,7 +10,7 @@ public struct AgentTranscriptJSONRecord: Sendable {
         var key: String?
     }
 
-    private enum StringKind: Sendable { case key, text, image, imageURL, asciiPrefix, discardedText }
+    private enum StringKind: Sendable { case key, text, image, imageURL, asciiPrefix, discardedText, nonBlankMarker }
     private let maximumRetainedBytes: Int
     private let retainArchivedContext: Bool
     private let retainToolResults: Bool
@@ -22,6 +22,7 @@ public struct AgentTranscriptJSONRecord: Sendable {
     private let turnMetadataOnly: Bool
     private let retainSubmissionRejections: Bool
     private let retainSubmissionText: Bool
+    private let retainTurnErrorPresence: Bool
     private var containers: [Container] = []
     private var stringKind: StringKind?
     private var keyBytes: [UInt8] = []
@@ -29,18 +30,21 @@ public struct AgentTranscriptJSONRecord: Sendable {
     private var prefixBytes = 0
     private var escaped = false
     private var unicodeDigits = 0
+    private var unicodeScalar: UInt32 = 0
     private var utf8Remaining = 0
+    private var utf8Scalar: UInt32 = 0
     private var utf8Next: ClosedRange<UInt8> = 0x80...0xBF
     private var rawBytes = 0
     public private(set) var retained = Data()
 
-    public init(turnMetadataOnly: Bool = false, retainSubmissionRejections: Bool = false, retainSubmissionText: Bool = false, maximumRetainedBytes: Int = 2 * 1_024 * 1_024, retainArchivedContext: Bool = false, retainToolResults: Bool = false) {
+    public init(turnMetadataOnly: Bool = false, retainSubmissionRejections: Bool = false, retainSubmissionText: Bool = false, retainTurnErrorPresence: Bool = false, maximumRetainedBytes: Int = 2 * 1_024 * 1_024, retainArchivedContext: Bool = false, retainToolResults: Bool = false) {
         self.maximumRetainedBytes = max(0, maximumRetainedBytes)
         self.retainArchivedContext = retainArchivedContext
         self.retainToolResults = retainToolResults
         self.turnMetadataOnly = turnMetadataOnly
         self.retainSubmissionRejections = retainSubmissionRejections
         self.retainSubmissionText = retainSubmissionText
+        self.retainTurnErrorPresence = retainTurnErrorPresence
     }
 
     public mutating func append(_ bytes: Data.SubSequence) throws {
@@ -83,7 +87,7 @@ public struct AgentTranscriptJSONRecord: Sendable {
                         urlPrefix.removeAll(keepingCapacity: true)
                         stringKind = .image
                     }
-                } else if (kind != .image && stringKind != .discardedText) || closing {
+                } else if (kind != .image && stringKind != .discardedText && stringKind != .nonBlankMarker) || closing {
                     retained.append(byte)
                     if kind == .asciiPrefix {
                         prefixBytes += 1
@@ -92,17 +96,30 @@ public struct AgentTranscriptJSONRecord: Sendable {
                 if kind == .image, byte >= 128 {
                     throw invalidString()
                 }
-                if kind == .discardedText || kind == .asciiPrefix, byte >= 128 || utf8Remaining != 0 {
+                if kind == .discardedText || kind == .asciiPrefix || kind == .nonBlankMarker, byte >= 128 || utf8Remaining != 0 {
                     try validateUTF8(byte)
+                    if kind == .nonBlankMarker, utf8Remaining == 0, Self.isNonWhitespaceScalar(utf8Scalar) {
+                        retained.append(UInt8(ascii: "x"))
+                        stringKind = .discardedText
+                    }
                 }
                 // Even discarded payloads must be well-formed JSON strings.
                 if unicodeDigits > 0 {
-                    guard (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte) else { throw invalidString() }
+                    guard let nibble = Self.hexValue(byte) else { throw invalidString() }
+                    unicodeScalar = (unicodeScalar << 4) | nibble
                     unicodeDigits -= 1
+                    if kind == .nonBlankMarker, unicodeDigits == 0, Self.isNonWhitespaceScalar(unicodeScalar) {
+                        retained.append(UInt8(ascii: "x"))
+                        stringKind = .discardedText
+                    }
                 } else if escaped {
                     guard [34, 92, 47, 98, 102, 110, 114, 116, 117].contains(byte) else { throw invalidString() }
                     if byte == 117 {
                         unicodeDigits = 4
+                        unicodeScalar = 0
+                    } else if kind == .nonBlankMarker, ![102, 110, 114, 116].contains(byte) {
+                        retained.append(UInt8(ascii: "x"))
+                        stringKind = .discardedText
                     }
                     escaped = false
                 } else if byte == 92 {
@@ -114,6 +131,9 @@ public struct AgentTranscriptJSONRecord: Sendable {
                         containers[containers.count - 1].key = try JSONDecoder().decode(String.self, from: Data(keyBytes))
                     }
                     stringKind = nil
+                } else if kind == .nonBlankMarker, byte < 128, byte != 32 {
+                    retained.append(UInt8(ascii: "x"))
+                    stringKind = .discardedText
                 }
             } else {
                 retained.append(byte)
@@ -141,6 +161,10 @@ public struct AgentTranscriptJSONRecord: Sendable {
                         } else if turnMetadataOnly {
                             let isRecordField = containers.count == 1 && (key == "type" || key == "id" || key == "parentId" || key == "sessionId" || key == "promptId" || key == "timestamp" || key == "uuid" || key == "parentUuid" || key == "source" || key == "status" || key == "created_at")
                             let isTurnField = containers.count == 2 && parentKey == "payload" && (key == "type" || key == "turn_id" || key == "id" || key == "role")
+                            let isTurnError = retainTurnErrorPresence && (
+                                (containers.count == 2 && parentKey == "payload" && key == "error")
+                                    || (containers.count == 3 && containers[0].key == "payload" && parentKey == "error" && key == "message")
+                            )
                             let isMessageRole = containers.count == 2 && parentKey == "message" && key == "role"
                             let isMessageContent = containers.count >= 2 && (containers[0].key == "message" || (retainSubmissionText && containers[0].key == "payload")) && containers[1].key == "content"
                             let isContentKind = isMessageContent && containers.count == 4 && key == "type"
@@ -152,6 +176,8 @@ public struct AgentTranscriptJSONRecord: Sendable {
                             if isContentText || (containers.count == 1 && key == "content" && !isRejectionField) {
                                 stringKind = retainSubmissionText ? .text : .asciiPrefix
                                 prefixBytes = 0
+                            } else if isTurnError {
+                                stringKind = .nonBlankMarker
                             } else {
                                 stringKind = isRecordField || isTurnField || isMessageRole || isRejectionField || isContentKind ? .text : .discardedText
                             }
@@ -199,21 +225,49 @@ public struct AgentTranscriptJSONRecord: Sendable {
     private mutating func validateUTF8(_ byte: UInt8) throws {
         if utf8Remaining > 0 {
             guard utf8Next.contains(byte) else { throw invalidString() }
+            utf8Scalar = (utf8Scalar << 6) | UInt32(byte & 0x3F)
             utf8Remaining -= 1
             utf8Next = 0x80...0xBF
             return
         }
         switch byte {
-        case 0xC2...0xDF: utf8Remaining = 1
-        case 0xE0: (utf8Remaining, utf8Next) = (2, 0xA0...0xBF)
+        case 0xC2...0xDF:
+            utf8Remaining = 1
+            utf8Scalar = UInt32(byte & 0x1F)
+        case 0xE0:
+            (utf8Remaining, utf8Next) = (2, 0xA0...0xBF)
+            utf8Scalar = UInt32(byte & 0x0F)
         case 0xE1...0xEC,
-             0xEE...0xEF: utf8Remaining = 2
-        case 0xED: (utf8Remaining, utf8Next) = (2, 0x80...0x9F)
-        case 0xF0: (utf8Remaining, utf8Next) = (3, 0x90...0xBF)
-        case 0xF1...0xF3: utf8Remaining = 3
-        case 0xF4: (utf8Remaining, utf8Next) = (3, 0x80...0x8F)
+             0xEE...0xEF:
+            utf8Remaining = 2
+            utf8Scalar = UInt32(byte & 0x0F)
+        case 0xED:
+            (utf8Remaining, utf8Next) = (2, 0x80...0x9F)
+            utf8Scalar = UInt32(byte & 0x0F)
+        case 0xF0:
+            (utf8Remaining, utf8Next) = (3, 0x90...0xBF)
+            utf8Scalar = UInt32(byte & 0x07)
+        case 0xF1...0xF3:
+            utf8Remaining = 3
+            utf8Scalar = UInt32(byte & 0x07)
+        case 0xF4:
+            (utf8Remaining, utf8Next) = (3, 0x80...0x8F)
+            utf8Scalar = UInt32(byte & 0x07)
         default: throw invalidString()
         }
+    }
+
+    private static func hexValue(_ byte: UInt8) -> UInt32? {
+        switch byte {
+        case 48...57: UInt32(byte - 48)
+        case 65...70: UInt32(byte - 55)
+        case 97...102: UInt32(byte - 87)
+        default: nil
+        }
+    }
+
+    private static func isNonWhitespaceScalar(_ value: UInt32) -> Bool {
+        Unicode.Scalar(value).map { !CharacterSet.whitespacesAndNewlines.contains($0) } ?? true
     }
 
     private func tooLarge() -> AgentWorkflowError {

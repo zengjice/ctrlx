@@ -504,7 +504,7 @@ Agent 结果只包含完整文字，文件通过任务约定的工作区路径�
 
 Host 的监控器对已经核验为失败的当前步骤使用内置规则判断：连接失败、超时、暂时不可用、限流，以及明确的 HTTP 408／429／500／502／503／504 可自动重试。鉴权、权限、额度／计费和其他明确的 4xx 错误优先排除；未知错误不重试。Host Mac 的 Settings → Workflow 可为每条规则设置重试次数或无限次，缺少设置时默认三次。次数按每个步骤、每轮、命中规则分别计算，等待间隔按 10、30、60 秒循环，实际触发时间取决于 Host 的监控周期。专用 AGY 错误使用专用规则；通用错误同时匹配多条规则时，按设置列表顺序选择第一条已启用且适用于当前 Agent 的规则。并行失败分别计算次数，合并重试使用其中最长的等待间隔，所有失败分支都满足条件才会继续。失败尝试仍保留在账本中，按当前规则计入预算，手动 Continue 不会清空本轮失败历史。无限次仍受人工暂停、结束和授权有效期约束。
 
-Antigravity 网络规则同时识别终端的 `There was a network issue connecting to the server, please try again.` 和 Stop 上报的 `generating and executing: request failed: Post "https://…": EOF` 或 `unexpected EOF`。其他同格式 HTTP 请求的 EOF 由连接规则控制。仅凭裸 EOF、文件解析失败或终端警告不会触发重发。规则及各自的 Agent 类型范围由 Host 的 Workflow 设置控制。
+Antigravity 网络规则同时识别终端的 `There was a network issue connecting to the server, please try again.` 和 Stop 上报的 `generating and executing: request failed: Post "https://…": EOF` 或 `unexpected EOF`。连接规则同时覆盖其他同格式 HTTP 请求 EOF，以及明确的纯断流错误 `stream disconnected before completion: response.failed event received` 与 `stream closed before response.completed`（含 `stream disconnected before completion:` 前缀形式）。仅凭裸 EOF、裸 `stream disconnected before completion`、裸 `response.failed event received`、文件解析失败或终端警告不会触发重发；附加了 `invalid_request_error`、上下文窗口/长度超限、或 `HTTP/1.1` / `HTTP/2` / `(code 4xx)` / `http_status_code` / `status_code` / `error_code` 4xx（除 408/429）的组合均优先排除。规则及各自的 Agent 类型范围由 Host 的 Workflow 设置控制。
 
 退避到期后，如果原生回合已确认失败且原进程、会话和输入授权均有效，Host 可以为 Antigravity 跳过评分。连续两次核验当前错误编号、完整评分选项和页脚一致后，每次失败最多发送一个 `0`，不发回车。评分消失后仍须重新确认输入框为空。人工输入、未答问题、草稿和身份变化都阻止自动写入。
 

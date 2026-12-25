@@ -3,7 +3,7 @@ import Foundation
 /// These presets expand into ordinary, editable workflows. No scenario identifier
 /// or installation-specific Agent binding is needed by the scheduler.
 public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, Sendable {
-    public static let currentVersion = 3
+    public static let currentVersion = 4
 
     case feature
     case bugfix
@@ -182,7 +182,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             step("Collect evidence", "\(readOnly) Establish scope and timeline. Gather evidence and identify gaps.", discuss: true, allowsFinish: true)
             step("Test hypotheses", "\(readOnly) Test competing explanations. \(deliverable)")
         case .codeReview:
-            step("Review changes", "\(readOnly) Scope to the requested diff or range. Check the strongest reason the current work is right, trace triggers and sibling/bypass paths for shared logic or rules, and report numbered P1–P3 findings with evidence. \(deliverable)")
+            step("Review changes", "\(readOnly) Scope to the requested diff or range. Reuse unchanged evidence; run only read-only targeted checks (give repro steps if writes are needed). Check the strongest reason the current work is right, trace triggers and sibling/bypass paths, and report numbered P1–P3 findings with evidence. \(deliverable)")
         case .release:
             let candidateOnly = "Do not publish or deploy."
             let scope = step("Confirm scope", "Confirm version, source range, components, channel and authorization. Summarize changes and risks. \(candidateOnly)", discuss: true, allowsFinish: true)
@@ -228,7 +228,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         if group == .development {
             let review = step(
                 "Review",
-                "\(readOnly) Scope to this workflow's changes. \(reviewFocus) Trace triggers and sibling/bypass paths for shared logic or rules; report only actionable numbered P1–P3 findings (location, trigger, evidence). Keep IDs on follow-up rounds; never re-block a Rejected item without new evidence and honor user rulings. Approve when no P1/P2 blockers remain.",
+                "\(readOnly) Scope to this workflow's changes. \(reviewFocus) Reuse unchanged evidence; run read-only targeted checks (give repro steps if writes are needed). Trace triggers and sibling/bypass paths; report actionable numbered P1–P3 findings (location, trigger, evidence). On follow-ups, keep IDs, focus on open items/regressions, never re-block a Rejected item without new evidence and honor user rulings. Approve with no P1/P2 blockers.",
                 review: true,
                 task: self == .feature ? .omit : .textAndAttachments,
                 taskScope: self == .feature ? nil : .firstRoundOnly
@@ -238,12 +238,12 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             }
             step(
                 "Judge findings",
-                "Read only. Keep IDs and verify each finding against evidence and contracts; judge the issue and proposed fix separately. Mark each Accept, Reject or Needs context with reasons, plus verification and a preserved path for shared changes. If the same item stays Reject or Needs context for 2 consecutive rounds, or requires a user decision, do not complete—summarize both sides and ask the user to rule; otherwise complete and hand off.",
+                "Read only; skip heavy runs unless evidence conflicts. Keep IDs, verify findings against evidence/contracts, and judge issue and fix separately. Mark Accept, Reject or Needs context with reasons, sibling paths to close together, focused verification (no unnecessary broad reruns) and a preserved path. If an item stays Reject or Needs context for 2 consecutive rounds or needs a user decision, do not complete—summarize both sides and ask the user to rule; else complete and hand off.",
                 discuss: true
             )
             let repair = step(
                 "Repair",
-                "Fix accepted items only using minimal root-cause changes; combine shared causes and check sibling paths on repeats. Rerun affected checks plus a preserved path for shared changes. Report back by ID with fixes, checks and concise reasons for any Reject, Needs context or user ruling (without edits if none accepted). \(localOnly)"
+                "Fix accepted items only using minimal root-cause changes; combine shared causes and close sibling paths in one pass. Iterate with focused checks, then run one consolidated affected regression plus a preserved path for shared changes. Report back by ID with fixes, checks and concise reasons for any Reject, Needs context or user ruling (without edits if none accepted). \(localOnly)"
             )
             let instructions = commit
                 ? "If the diff changed, do not commit or complete; report changes and wait. Else commit reviewed changes locally, complete and report the hash. Do not merge, push, install, publish or deploy."

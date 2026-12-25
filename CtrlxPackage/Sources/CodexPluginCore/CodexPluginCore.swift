@@ -887,7 +887,8 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                     unsetEnvironment: provider.unsetEnvironment
                 ), vaultProxy: provider.vaultProxy),
                 unsetEnvironment: provider.unsetEnvironment,
-                createdSession: created
+                createdSession: created,
+                expectedConversationID: newSessionID
             )
         }
 
@@ -908,7 +909,8 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 env: environment,
                 unsetEnvironment: provider.unsetEnvironment
             ), vaultProxy: provider.vaultProxy),
-            unsetEnvironment: provider.unsetEnvironment
+            unsetEnvironment: provider.unsetEnvironment,
+            expectedConversationID: sessionID
         )
     }
 
@@ -960,7 +962,6 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             invocation: invocation,
             modelOptions: modelOptions
         )
-
         var crossRootPlan: CodexCrossRootPlan?
         if isCrossRoot, let officialTarget {
             let sourceRolloutPath: String
@@ -1409,7 +1410,8 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 env: provider.environment.merging([distribution.homeVariable: root]) { _, root in root },
                 unsetEnvironment: provider.unsetEnvironment
             ), vaultProxy: provider.vaultProxy),
-            unsetEnvironment: provider.unsetEnvironment
+            unsetEnvironment: provider.unsetEnvironment,
+            expectedConversationID: descriptor.sessionID
         )
     }
 

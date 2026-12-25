@@ -236,6 +236,29 @@ Existing shells are not rewritten; other shells and custom split commands keep
 their original behavior. Recovery accepts the display-only inline settings and managed Gemini selector,
 but still refuses arbitrary inline settings or settings files that may hold secrets.
 
+### Startup folder-trust confirmation
+
+When CtrlX initiates an `agy` launch or resume (New Room, New Agent, Handoff,
+Native Fork, Workflow runtime role creation, Orbie/Orbiter creation, Role
+Recovery, or manual/automatic Exit and Resume), the Host can automatically
+confirm Antigravity's complete `Do you trust the contents of this project?`
+prompt by sending a single `Enter` in the alternate screen when `> Yes, I trust
+this folder` is already selected. CtrlX never edits `settings.json` directly and
+never sends arrow keys to change selection.
+
+Safety boundaries:
+- Requires standalone process verification (`--no-server` and final inline
+  `agentViewOnStart: false` on `agy 1.6.x`, or process-bound version proof on
+  `agy 1.5.x`) and exact launch/fork/resume conversation UUID matching.
+- Pins the intended launch directory's `(device, inode)` before starting and
+  rechecks owner-only permissions, `O_NOFOLLOW`, absence of non-owner writable
+  ACLs, and exclusion of the user's home directory itself before sending `Enter`.
+- Revokes confirmation permanently for that launch on any screen/resize/copy-mode/
+  process/directory mismatch, human terminal input, or caller timeout/cancellation
+  (e.g. 20s Handoff deadline or 45s Workflow provisioning deadline).
+- Manual `agy` launches in ordinary shells, first-run theme/terms onboarding,
+  login prompts and tool permissions remain manual.
+
 ## Expanded native support (plugin 0.2.0)
 
 - Mac and iOS can select Antigravity for Orbie and new Orbiters. Existing

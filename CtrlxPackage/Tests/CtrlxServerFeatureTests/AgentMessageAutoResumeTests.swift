@@ -1,3 +1,4 @@
+import CodexPluginCore
 import ConcurrencyExtras
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -449,5 +450,30 @@ struct AgentMessageAutoResumeTests {
         await f.interaction.shutdown()
         #expect(try await f.interaction.availability(saved.agentID) != nil)
         try await f.cleanup()
+    }
+
+    @Test("String-encoded Codex login errors reach authentication matching while stream disconnects stay excluded", arguments: ["codex", "traex"])
+    func stringEncodedErrorsRespectAuthenticationBoundary(pluginID: String) throws {
+        let loginError = pluginID == "traex"
+            ? "Your access token could not be refreshed. Please log out and sign in again."
+            : codexError
+        for (text, expectsAuth) in [
+            (loginError, true),
+            (AgentWorkflowRetryPolicyTests.streamResponseFailed, false),
+            (AgentWorkflowRetryPolicyTests.streamClosedBeforeCompleted, false),
+        ] {
+            var parser = CodexWorkflowTranscript(conversationID: "session", nativeTurnID: "turn")
+            _ = try parser.consume(JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": "session"]]))
+            let outcome = try parser.consume(JSONSerialization.data(withJSONObject: [
+                "type": "event_msg",
+                "payload": ["type": "task_complete", "turn_id": "turn", "last_agent_message": NSNull(), "error": text],
+            ]))
+            guard case let .failed(reason)? = outcome else {
+                Issue.record("Expected failed outcome")
+                return
+            }
+            #expect(reason == text)
+            #expect(AgentAuthenticationFailure.matches(pluginID: pluginID, text: reason) == expectsAuth)
+        }
     }
 }

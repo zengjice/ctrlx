@@ -421,6 +421,71 @@ struct AgentWorkflowStoreTests {
     }
 
     @Test
+    func concurrentRunsOfSameDefinitionSucceedWithDisjointAgentsAndRejectOverlap() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.directory) }
+        let extraObservations = ["Backup Dev", "Backup Rev"].enumerated().map { index, name in
+            AgentWorkflowObservation(
+                pluginID: "codex",
+                processID: Int32(300 + index),
+                processRuntimeID: "extra-\(index)",
+                workspacePane: .init(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+                paneID: "%\(30 + index)",
+                conversationID: UUID().uuidString,
+                displayName: name,
+                workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000),
+                readiness: .ready
+            )
+        }
+        let catalog = try await f.store.reconcile(f.observations + extraObservations)
+        let backupDev = try #require(catalog.first { $0.processID == 300 })
+        let backupRev = try #require(catalog.first { $0.processID == 301 })
+        let roles = f.definition.agents.map(\.id)
+        try #require(roles.count == 2)
+
+        // Start Run 1 using saved default Agents.
+        let first = try await start(f)
+        #expect(first.status == .running)
+
+        // Overlapping even one Agent from Run 1 must still be rejected.
+        await #expect(throws: AgentWorkflowStartRejection.self) {
+            try await f.store.start(
+                definitionID: f.definition.id,
+                expectedRevision: f.definition.revision,
+                requestID: UUID(),
+                now: now,
+                authorizationExpiresAt: now.addingTimeInterval(60),
+                roleBindings: [roles[0]: f.instances[0].target, roles[1]: backupRev.target]
+            )
+        }
+
+        // Starting Run 2 of the SAME definition with disjoint temporary roleBindings succeeds concurrently.
+        let second = try await f.store.start(
+            definitionID: f.definition.id,
+            expectedRevision: f.definition.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(60),
+            roleBindings: [roles[0]: backupDev.target, roles[1]: backupRev.target]
+        )
+        #expect(second.id != first.id)
+        #expect(second.definition.id == f.definition.id)
+        #expect(second.status == .running)
+        let snapshot = try await f.store.snapshot()
+        #expect(snapshot.runs.map(\.id) == [first.id, second.id])
+        #expect(snapshot.definitions == [f.definition])
+
+        // Pausing Run 1 continues reserving its Agents while Run 2 remains unaffected.
+        try await f.store.update(runID: first.id) { $0.pause(reason: "Manual pause") }
+        await #expect(throws: AgentWorkflowStartRejection.self) {
+            try await start(f)
+        }
+        let afterPause = try await f.store.snapshot()
+        #expect(afterPause.runs.first { $0.id == second.id }?.status == .running)
+    }
+
+    @Test
     func multiViewerEditsUseRevisionAndRunKeepsFrozenConfiguration() async throws {
         let fixture = try await fixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }

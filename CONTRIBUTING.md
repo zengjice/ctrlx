@@ -59,7 +59,7 @@ Internal Swift modules use the `Ctrlx` prefix; user-facing branding is `CtrlX`.
 - Requires a recent Xcode (Swift 6.3+ toolchain), macOS 15+, and tmux.
 - Mac app: open `Ctrlx.xcworkspace`, scheme `CtrlxServer`.
   iOS app: scheme `Ctrlx`.
-- Unit tests: `./scripts/unit-tests.sh` (or `./scripts/unit-tests.sh -- --filter SuiteName`).
+- Unit tests: `./scripts/unit-tests.sh` (prefer `./scripts/unit-tests.sh --target <TestTarget> -- --filter SuiteName` for single-target compilation; add `--skip-build` only when reusing already-compiled `.xctest` products for unchanged source, or omit `--target` for the full package).
 - End-to-end suite: `./scripts/e2e-test.sh` (see [docs/e2e-testing.md](docs/e2e-testing.md)).
   E2E screenshot baselines are CI-generated — don't commit locally regenerated
   baselines.
@@ -70,7 +70,7 @@ Choose checks proportional to the change:
 | Change | Validation |
 |---|---|
 | Documentation/template only | `git diff --check`; check local links, source paths and documented commands against the repository. No app build needed. |
-| Pure/shared Swift behavior | Focused `./scripts/unit-tests.sh -- --filter SuiteName`; add a regression for a bug. Compile affected platform targets when conditional code/UI changed. |
+| Pure/shared Swift behavior | Focused `./scripts/unit-tests.sh --target <TestTarget> -- --filter SuiteName` (iterate on fast logic tests first; when UI is affected, run heavy AppKit UI suites once before handoff); add a regression for a bug. Compile affected platform targets when conditional code/UI changed. |
 | Native UI/input/lifecycle | Focused tests plus an affected-platform build and targeted UI acceptance. A device-SDK compile is not execution of UIKit tests. Follow a user's real-device-only constraint. |
 | Wire models/commands | Compatibility/old-peer tests, capability gates and relevant Host/Viewer tests; determine separately whether Relay behavior changed. |
 | Browser native runtime | Follow isolated signed-app acceptance in [Browser](docs/agent-browser.md); do not operate personal profiles or running tasks as fixtures. |

@@ -699,6 +699,10 @@ extension AntigravityPluginCore: AgentSourceSessionForking, AgentProviderForking
             projectPath: directory,
             recoveryCommand: recovery
         )
-        return AgentForkLaunch(command: finalLaunch, createdSession: createdSession)
+        return AgentForkLaunch(
+            command: finalLaunch,
+            createdSession: createdSession,
+            expectedConversationID: child
+        )
     }
 }

@@ -164,7 +164,7 @@ struct TmuxAgentRestartTests {
                 let gate = try #require(tmux.workflowInputGate)
                 let claim = mode.hasPrefix("automatic") ? gate.claim(paneID: info.paneId) : nil
                 var promptStarts = 0
-                tmux.onAgentPromptLaunch = { target, directory, inputClaim, previousRuntime, pluginID in
+                tmux.onAgentPromptLaunch = { target, directory, inputClaim, previousRuntime, pluginID, _ in
                     #expect(target.isSamePane(as: workspace))
                     #expect(directory == source.workingDirectory)
                     #expect(inputClaim.paneID == source.paneID && previousRuntime == runtime)
@@ -325,9 +325,10 @@ struct TmuxAgentRestartTests {
 
     private func verifyNewLaunches(tmux: TmuxService, gate: AgentWorkflowInputGate, workspace: WorkspacePaneIdentity, directory: String, session: String) async throws {
         var launches: [(workspace: WorkspacePaneIdentity, directory: String)] = []
-        tmux.onAgentPromptLaunch = { target, path, inputClaim, previousRuntime, pluginID in
+        tmux.onAgentPromptLaunch = { target, path, inputClaim, previousRuntime, pluginID, folderTrust in
             #expect(previousRuntime == nil)
             #expect(pluginID == nil)
+            #expect(folderTrust == nil)
             #expect(throws: Never.self) { try gate.validate(inputClaim) }
             launches.append((target, path))
         }

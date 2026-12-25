@@ -184,23 +184,35 @@ struct CodexProcessSessionReaderTests {
 
     @Test(
         "A matched turn must record a terminal error before it can clear Working",
-        arguments: ["task-complete", "turn-complete", "settings", "new-task", "unknown-event", "transient-error", "null-error", "missing-message"]
+        arguments: [
+            "task-complete", "turn-complete", "string-error", "turn-complete-string-error", "settings",
+            "new-task", "unknown-event", "transient-error", "null-error", "missing-message",
+            "blank-object-message", "blank-string-error", "numeric-error",
+        ]
     )
     func nativeFailure(_ scenario: String) throws {
         let start = event("task_started")
         var data = start + failedCompletion()
         switch scenario {
         case "turn-complete": data = start + failedCompletion("turn_complete")
+        case "string-error": data = start + failedCompletion(error: #""stream disconnected before completion: response.failed event received""#)
+        case "turn-complete-string-error": data = start + failedCompletion("turn_complete", error: #""stream disconnected before completion: stream closed before response.completed""#)
         case "settings": data += event("thread_settings_applied", turn: nil)
         case "new-task": data += event("thread_settings_applied", turn: nil) + event("task_started", turn: parentID)
         case "unknown-event": data += event("future-turn-event", turn: nil)
         case "transient-error": data = start + event("error")
         case "null-error": data = start + failedCompletion(error: "null")
         case "missing-message": data = start + failedCompletion(error: "{}")
+        case "blank-object-message": data = start + failedCompletion(error: #"{"message":"  \n "}"#)
+        case "blank-string-error": data = start + failedCompletion(error: #""   ""#)
+        case "numeric-error": data = start + failedCompletion(error: "42")
         default: break
         }
         let turn = try #require(UUID(uuidString: childID))
-        #expect(CodexProcessSessionReader.lastTurnCompleted(data, abortedOrFailedTurnID: turn) == ["task-complete", "turn-complete", "settings"].contains(scenario))
+        #expect(
+            CodexProcessSessionReader.lastTurnCompleted(data, abortedOrFailedTurnID: turn)
+                == ["task-complete", "turn-complete", "string-error", "turn-complete-string-error", "settings"].contains(scenario)
+        )
     }
 
     @Test("Completion must come from this process's current unique writable conversation")
@@ -251,15 +263,19 @@ struct CodexProcessSessionReaderTests {
         #expect(await !reader.turnCompleted(processID: pid, runtimeID: runtime))
     }
 
-    @Test("Abort or failure verification selects the named writer while a previous conversation is still open", arguments: [false, true])
-    func completionWithPreviousWriterOpen(failed: Bool) async throws {
+    @Test("Abort or failure verification selects the named writer while a previous conversation is still open", arguments: ["aborted", "object-failed", "string-failed"])
+    func completionWithPreviousWriterOpen(mode: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-abort-writers-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let previous = root.appendingPathComponent("rollout-\(parentID).jsonl")
         let current = root.appendingPathComponent("rollout-\(childID).jsonl")
         try (header(parentID) + Data("\n".utf8) + event("task_started") + event("task_complete")).write(to: previous)
-        let completion = failed ? failedCompletion() + event("thread_settings_applied", turn: nil) : event("turn_aborted")
+        let completion: Data = switch mode {
+        case "object-failed": failedCompletion() + event("thread_settings_applied", turn: nil)
+        case "string-failed": failedCompletion(error: #""stream disconnected before completion: response.failed event received""#) + event("thread_settings_applied", turn: nil)
+        default: event("turn_aborted")
+        }
         try (header(childID) + Data("\n".utf8) + event("task_started") + completion).write(to: current)
         let previousWriter = try FileHandle(forWritingTo: previous)
         defer { try? previousWriter.close() }
@@ -272,7 +288,11 @@ struct CodexProcessSessionReaderTests {
         #expect(await reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: interruptedTurn))
         #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: parentID, turnID: interruptedTurn))
         #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: "reused-pid", conversationID: childID, turnID: interruptedTurn))
+        #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: UUID()))
         #expect(await !reader.turnCompleted(processID: pid, runtimeID: runtime))
+        try currentWriter.seekToEnd()
+        try currentWriter.write(contentsOf: Data("{partial".utf8))
+        #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: interruptedTurn))
         try currentWriter.close()
         #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: interruptedTurn))
     }
@@ -325,6 +345,51 @@ struct CodexProcessSessionReaderTests {
         try writer.seekToEnd()
         try writer.write(contentsOf: event("task_started", turn: parentID) + body + end + abort)
         #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: turn))
+    }
+
+    @Test(
+        "Split-chunk terminal task_complete errors recover Idle for object and string errors while rejecting blank or malformed values",
+        arguments: ["object", "string", "unicode-string", "blank-object", "blank-string", "null-error"]
+    )
+    func splitChunkFailedCompletion(mode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-split-failed-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("rollout-\(childID).jsonl")
+        let start = header(childID) + Data("\n".utf8) + event("task_started")
+        let chunkSize = CodexProcessSessionReader.completionLimit
+        let largePartial = String(repeating: "A", count: chunkSize + chunkSize / 3)
+        let errorJSON = switch mode {
+        case "object": #"{"message":"stream disconnected before completion: response.failed event received","codex_error_info":"stream_disconnected"}"#
+        case "string": #""stream disconnected before completion: stream closed before response.completed""#
+        case "unicode-string": #""  \n\t断流：stream disconnected before completion: response.failed event received""#
+        case "blank-object": #"{"message":"  \n\t "}"#
+        case "blank-string": #""   \u0020\t ""#
+        default: "null"
+        }
+        let splitFailure = Data("""
+        {"type":"event_msg","payload":{"type":"task_complete","turn_id":"\(childID)","last_agent_message":"\(largePartial)","error":\(errorJSON)}}
+
+        """.utf8)
+        #expect(splitFailure.count > chunkSize)
+        try (start + splitFailure).write(to: file)
+        let writer = try FileHandle(forWritingTo: file)
+        defer { try? writer.close() }
+        let pid = String(getpid())
+        let runtime = try #require(AgentSessionIdentityClient.processRuntimeID(pid))
+        let turn = try #require(UUID(uuidString: childID))
+        let reader = CodexProcessSessionReader()
+
+        let expected = ["object", "string", "unicode-string"].contains(mode)
+        #expect(await reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: turn) == expected)
+        #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: parentID, turnID: turn))
+        #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: "reused-pid", conversationID: childID, turnID: turn))
+        #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: UUID()))
+        if expected {
+            try writer.seekToEnd()
+            try writer.write(contentsOf: Data("{partial".utf8))
+            #expect(await !reader.turnAbortedOrFailed(processID: pid, runtimeID: runtime, conversationID: childID, turnID: turn))
+        }
     }
 
     @Test(
