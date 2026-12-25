@@ -3,28 +3,31 @@
     import UIKit
 
     /// Local viewing only; this surface never sends input to a Host.
-    struct LocalImagePreview: UIViewRepresentable {
+    package struct LocalImagePreview: UIViewRepresentable {
         let image: UIImage
+        let identity: String
 
-        init(image: CGImage) {
+        package init(image: CGImage, identity: String = "file") {
             self.image = UIImage(cgImage: image)
+            self.identity = identity
         }
 
-        init(photo: UIImage) {
+        package init(photo: UIImage, identity: String = "file") {
             self.image = photo
+            self.identity = identity
         }
 
-        func makeUIView(context: Context) -> LocalImageScrollView {
+        package func makeUIView(context: Context) -> LocalImageScrollView {
             LocalImageScrollView()
         }
 
-        func updateUIView(_ view: LocalImageScrollView, context: Context) {
-            view.update(photo: image, identity: "file")
+        package func updateUIView(_ view: LocalImageScrollView, context: Context) {
+            view.update(photo: image, identity: identity)
         }
     }
 
-    final class LocalImageScrollView: UIScrollView, UIScrollViewDelegate {
-        let picture = UIImageView()
+    final package class LocalImageScrollView: UIScrollView, UIScrollViewDelegate {
+        package let picture = UIImageView()
         private var identity = ""
         private var aspectRatio: CGFloat = 0
         private var layoutAspectRatio: CGFloat = 0
@@ -42,7 +45,7 @@
             }
         }
 
-        override init(frame: CGRect) {
+        package override init(frame: CGRect) {
             super.init(frame: frame)
             delegate = self
             minimumZoomScale = 1
@@ -62,7 +65,7 @@
             accessibilityIdentifier = "local-image-preview"
         }
 
-        required init?(coder: NSCoder) {
+        package required init?(coder: NSCoder) {
             nil
         }
 
@@ -70,7 +73,7 @@
             update(photo: image.map { UIImage(cgImage: $0) }, identity: identity)
         }
 
-        func update(photo: UIImage?, identity: String) {
+        package func update(photo: UIImage?, identity: String) {
             let ratio = photo.map { $0.size.width / $0.size.height } ?? 0
             // Tolerate thumbnail rounding against the actual layout, never the previous frame.
             // Controlled input must track every ratio change to preserve its coordinate mapping.
@@ -85,7 +88,7 @@
             }
         }
 
-        override func layoutSubviews() {
+        package override func layoutSubviews() {
             super.layoutSubviews()
             if bounds.size != layoutSize {
                 layoutSize = bounds.size
@@ -93,7 +96,7 @@
             }
         }
 
-        func resetZoom() {
+        package func resetZoom() {
             setZoomScale(1, animated: false)
             layoutAspectRatio = aspectRatio
             let width = aspectRatio > 0 ? min(bounds.width, bounds.height * aspectRatio) : bounds.width
@@ -112,11 +115,11 @@
             accessibilityValue = "\(Int(zoomScale * 100))%"
         }
 
-        func viewForZooming(in _: UIScrollView) -> UIView? {
+        package func viewForZooming(in _: UIScrollView) -> UIView? {
             zoomEnabled ? picture : nil
         }
 
-        func scrollViewDidZoom(_: UIScrollView) {
+        package func scrollViewDidZoom(_: UIScrollView) {
             centerPicture()
         }
 
@@ -132,12 +135,12 @@
             }
         }
 
-        override func accessibilityIncrement() {
+        package override func accessibilityIncrement() {
             guard zoomEnabled else { return }
             setZoomScale(min(maximumZoomScale, zoomScale + 1), animated: true)
         }
 
-        override func accessibilityDecrement() {
+        package override func accessibilityDecrement() {
             guard zoomEnabled else { return }
             setZoomScale(max(minimumZoomScale, zoomScale - 1), animated: true)
         }

@@ -1,6 +1,8 @@
 import CtrlxNetworking
 import Dependencies
-import PhotosUI
+#if os(macOS)
+    import PhotosUI
+#endif
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -25,14 +27,85 @@ package extension EnvironmentValues {
 }
 
 /// Bind input collected by a system picker or recorder to its original draft.
-struct AgentChatInputScope: Sendable {
-    let instance: AgentWorkflowInstance
-    let draftID: String
+package struct AgentChatInputScope: Sendable {
+    package let instance: AgentWorkflowInstance
+    package let draftID: String
 
-    func matches(_ current: AgentWorkflowInstance?, draftID: String) -> Bool {
+    package init(instance: AgentWorkflowInstance, draftID: String) {
+        self.instance = instance
+        self.draftID = draftID
+    }
+
+    package func matches(_ current: AgentWorkflowInstance?, draftID: String) -> Bool {
         guard let current else { return false }
         return self.draftID == draftID && instance.matchesBinding(current)
             && instance.workingDirectory == current.workingDirectory
+    }
+}
+
+/// Coordinates transient deactivation during iOS photo-library authorization prompts
+/// and re-validates draft/target binding when returning to the active scene.
+package enum AgentChatPhotoPickerLifecycle {
+    package static let maximumPhotos = 8
+
+    package enum SubmissionValidation: Equatable, Sendable {
+        case ready(AgentChatInputScope)
+        case retryable(String)
+        case targetChanged(String)
+    }
+
+    package static func shouldPreservePickerOnSceneDeactivation(
+        isPickingPhotos: Bool,
+        isAuthorizingPhotos: Bool,
+        scenePhase: ScenePhase,
+        isIOS: Bool
+    ) -> Bool {
+        isIOS && isPickingPhotos && isAuthorizingPhotos && scenePhase == .inactive
+    }
+
+    /// On returning from `.inactive` (e.g. Photos permission alert), only close immediately
+    /// if visibility or target identity changed; transient `enabled == false` while the parent
+    /// view refreshes its snapshot is tolerated until submission.
+    package static func isTargetIdentityValid(
+        _ scope: AgentChatInputScope?,
+        instance: AgentWorkflowInstance?,
+        draftID: String,
+        isVisible: Bool
+    ) -> Bool {
+        guard isVisible, let scope else { return false }
+        return scope.matches(instance, draftID: draftID)
+    }
+
+    package static func validateSubmission(
+        _ scope: AgentChatInputScope?,
+        instance: AgentWorkflowInstance?,
+        draftID: String,
+        isVisible: Bool,
+        enabled: Bool,
+        isBusy: Bool,
+        canStage: Bool
+    ) -> SubmissionValidation {
+        guard isVisible, let scope, scope.matches(instance, draftID: draftID) else {
+            return .targetChanged("The Agent conversation changed. Open Photo Library again to attach photos.")
+        }
+        guard !isBusy else {
+            return .retryable("Wait for the current attachment to finish, then try again.")
+        }
+        guard canStage else {
+            return .retryable("Attachments require an updated Host connection.")
+        }
+        guard enabled else {
+            return .retryable("Reconnecting to the Agent session. Try Add again in a moment.")
+        }
+        return .ready(scope)
+    }
+}
+
+extension AgentChatInputScope: Equatable {
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.draftID == rhs.draftID
+            && lhs.instance.matchesBinding(rhs.instance)
+            && lhs.instance.workingDirectory == rhs.instance.workingDirectory
     }
 }
 
@@ -48,6 +121,11 @@ struct AgentChatImagePaste {
 struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation: View>: View {
     let isEditing: Bool
     let isComposing: Bool
+    #if os(iOS)
+        var photoLibraryTestBacking: PhotoLibraryPickerTestBacking?
+        var loadLibraryPhoto: (@MainActor (PhotoLibraryPhoto) async throws -> Data)?
+        var photoPickerTestTriggerID: UUID?
+    #endif
     let editor: Editor
     let model: Model
     let refresh: Refresh
@@ -76,8 +154,11 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     @State private var recordingBaseText = ""
     @State private var pickerScope: AgentChatInputScope?
     @State private var pickingPhotos = false
+    @State private var authorizingPhotos = false
     @State private var importing = false
-    @State private var photos: [PhotosPickerItem] = []
+    #if os(macOS)
+        @State private var photos: [PhotosPickerItem] = []
+    #endif
     @State private var task: Task<Void, Never>?
     @State private var busy = false
     @State private var operationID: UUID?
@@ -246,7 +327,34 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
             .labelStyle(.iconOnly).buttonStyle(.plain)
             .controlSize(.small)
         }
-        .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: 8, matching: .images)
+        #if os(iOS)
+        .onChange(of: photoPickerTestTriggerID) {
+            if photoPickerTestTriggerID != nil {
+                presentPicker(forPhotos: true)
+            }
+        }
+        .sheet(isPresented: $pickingPhotos, onDismiss: handlePhotoPickerDismiss) {
+            if let photoLibraryTestBacking {
+                PhotoLibraryPicker(
+                    limit: AgentChatPhotoPickerLifecycle.maximumPhotos,
+                    isAuthorizingAccess: $authorizingPhotos,
+                    testBacking: photoLibraryTestBacking
+                ) { selected in
+                    try attachLibraryPhotos(selected)
+                }
+            } else {
+                PhotoLibraryPicker(
+                    limit: AgentChatPhotoPickerLifecycle.maximumPhotos,
+                    isAuthorizingAccess: $authorizingPhotos
+                ) { selected in
+                    try attachLibraryPhotos(selected)
+                }
+            }
+        }
+        #else
+        .photosPicker(isPresented: $pickingPhotos, selection: $photos, maxSelectionCount: AgentChatPhotoPickerLifecycle.maximumPhotos, matching: .images)
+        .onChange(of: photos) { attachPhotos() }
+        #endif
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .image], allowsMultipleSelection: true) { result in
             guard pickerScope?.matches(instance, draftID: draftID) == true, isVisible else { return }
             pickerScope = nil
@@ -258,7 +366,6 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
             case let .failure(error): report(error.localizedDescription)
             }
         }
-        .onChange(of: photos) { attachPhotos() }
         .onChange(of: imagePaste?.id) { pasteImages() }
         .onChange(of: voice.completedTranscript) { deliverVoiceTranscript() }
         .onChange(of: isComposing) {
@@ -289,9 +396,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
             }
         }
         .onChange(of: scenePhase) {
-            if scenePhase != .active {
-                cancel()
-            }
+            handleScenePhaseChange()
         }
         .onDisappear { cancel() }
         .modifier(VoiceInputErrorAlert(voice: voice))
@@ -487,7 +592,36 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         voice.cancel()
     }
 
-    private func cancel() {
+    private func handleScenePhaseChange() {
+        #if os(iOS)
+            let isIOS = true
+        #else
+            let isIOS = false
+        #endif
+        if scenePhase != .active {
+            let preservePhotoPicker = AgentChatPhotoPickerLifecycle.shouldPreservePickerOnSceneDeactivation(
+                isPickingPhotos: pickingPhotos,
+                isAuthorizingPhotos: authorizingPhotos,
+                scenePhase: scenePhase,
+                isIOS: isIOS
+            )
+            cancel(preservePhotoPicker: preservePhotoPicker)
+            return
+        }
+        if
+            pickingPhotos, !AgentChatPhotoPickerLifecycle.isTargetIdentityValid(
+                pickerScope,
+                instance: instance,
+                draftID: draftID,
+                isVisible: isVisible
+            ) {
+            pickingPhotos = false
+            authorizingPhotos = false
+            pickerScope = nil
+        }
+    }
+
+    private func cancel(preservePhotoPicker: Bool = false) {
         #if os(iOS)
             quickAction = nil
         #endif
@@ -498,9 +632,14 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         uploading = false
         imagePaste = nil
         importing = false
-        pickingPhotos = false
-        pickerScope = nil
-        photos = []
+        if !preservePhotoPicker {
+            pickingPhotos = false
+            authorizingPhotos = false
+            pickerScope = nil
+        }
+        #if os(macOS)
+            photos = []
+        #endif
         cancelVoice()
     }
 
@@ -550,29 +689,95 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         }
     }
 
-    private func attachPhotos() {
-        guard !photos.isEmpty else { return }
-        guard isVisible, enabled, !busy, let instance, pickerScope?.matches(instance, draftID: draftID) == true else {
-            photos = []
-            return
+    #if os(iOS)
+        func testPhotoLibrary(
+            backing: PhotoLibraryPickerTestBacking,
+            triggerID: UUID?,
+            loader: @escaping @MainActor (PhotoLibraryPhoto) async throws -> Data
+        ) -> Self {
+            var copy = self
+            copy.photoLibraryTestBacking = backing
+            copy.photoPickerTestTriggerID = triggerID
+            copy.loadLibraryPhoto = loader
+            return copy
         }
-        let selected = photos
-        photos = []
-        pickerScope = nil
-        perform {
-            var originals: [Data] = []
-            for photo in selected {
-                guard let data = try await photo.loadTransferable(type: Data.self) else { throw AgentWorkflowError("This photo could not be read.") }
-                originals.append(data)
+
+        private func handlePhotoPickerDismiss() {
+            authorizingPhotos = false
+            if !busy {
+                pickerScope = nil
             }
-            let data = originals
-            guard
-                let images = await Task.detached(priority: .userInitiated, operation: {
-                    RelayImagePreparer.prepareBatch(data, maxTotalBytes: SendDroppedFiles.maxRawBytes)
-                }).value else { throw AgentWorkflowError("Choose fewer photos to fit the transfer limit.") }
-            try await stage(images.enumerated().map { .init(name: "photo-\($0.offset + 1).\($0.element.format.fileExtension)", data: $0.element.data) }, scope: .init(instance: instance, draftID: draftID))
         }
-    }
+
+        private func attachLibraryPhotos(_ selected: [PhotoLibraryPhoto]) throws {
+            guard !selected.isEmpty else { return }
+            let validation = AgentChatPhotoPickerLifecycle.validateSubmission(
+                pickerScope,
+                instance: instance,
+                draftID: draftID,
+                isVisible: isVisible,
+                enabled: enabled,
+                isBusy: busy,
+                canStage: stageFiles != nil
+            )
+            switch validation {
+            case let .retryable(message):
+                throw AgentWorkflowError(message)
+            case let .targetChanged(message):
+                pickerScope = nil
+                report(message)
+                return
+            case let .ready(scope):
+                pickerScope = nil
+                perform {
+                    var originals: [Data] = []
+                    originals.reserveCapacity(selected.count)
+                    for photo in selected {
+                        try Task.checkCancellation()
+                        let data = if let loadLibraryPhoto {
+                            try await loadLibraryPhoto(photo)
+                        } else {
+                            try await photo.load()
+                        }
+                        originals.append(data)
+                    }
+                    let data = originals
+                    guard
+                        let images = await Task.detached(priority: .userInitiated, operation: {
+                            RelayImagePreparer.prepareBatch(data, maxTotalBytes: SendDroppedFiles.maxRawBytes)
+                        }).value else { throw AgentWorkflowError("Choose fewer photos to fit the transfer limit.") }
+                    try await stage(
+                        images.enumerated().map { .init(name: "photo-\($0.offset + 1).\($0.element.format.fileExtension)", data: $0.element.data) },
+                        scope: scope
+                    )
+                }
+            }
+        }
+    #else
+        private func attachPhotos() {
+            guard !photos.isEmpty else { return }
+            guard isVisible, enabled, !busy, let instance, pickerScope?.matches(instance, draftID: draftID) == true else {
+                photos = []
+                return
+            }
+            let selected = photos
+            photos = []
+            pickerScope = nil
+            perform {
+                var originals: [Data] = []
+                for photo in selected {
+                    guard let data = try await photo.loadTransferable(type: Data.self) else { throw AgentWorkflowError("This photo could not be read.") }
+                    originals.append(data)
+                }
+                let data = originals
+                guard
+                    let images = await Task.detached(priority: .userInitiated, operation: {
+                        RelayImagePreparer.prepareBatch(data, maxTotalBytes: SendDroppedFiles.maxRawBytes)
+                    }).value else { throw AgentWorkflowError("Choose fewer photos to fit the transfer limit.") }
+                try await stage(images.enumerated().map { .init(name: "photo-\($0.offset + 1).\($0.element.format.fileExtension)", data: $0.element.data) }, scope: .init(instance: instance, draftID: draftID))
+            }
+        }
+    #endif
 
     private func pasteImages() {
         guard let paste = imagePaste else { return }

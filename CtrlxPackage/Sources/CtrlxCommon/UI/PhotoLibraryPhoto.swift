@@ -5,10 +5,34 @@
     package struct PhotoLibraryPhoto: Identifiable, Hashable, Sendable {
         package let id: String
         private let modificationDate: Date?
+        package let creationDate: Date?
 
         init(asset: PHAsset) {
             self.id = asset.localIdentifier
             self.modificationDate = asset.modificationDate
+            self.creationDate = asset.creationDate
+        }
+
+        package init(id: String, modificationDate: Date? = nil, creationDate: Date? = nil) {
+            self.id = id
+            self.modificationDate = modificationDate
+            self.creationDate = creationDate
+        }
+
+        package static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id && lhs.modificationDate == rhs.modificationDate
+        }
+
+        package func hash(into hasher: inout Hasher) {
+            hasher.combine(id)
+            hasher.combine(modificationDate)
+        }
+
+        package var cacheKeyToken: String {
+            if let modificationDate {
+                return "\(id)|\(modificationDate.timeIntervalSinceReferenceDate)"
+            }
+            return id
         }
 
         func currentAsset() throws -> PHAsset {
@@ -42,11 +66,15 @@
     enum PhotoLibraryReadError: LocalizedError {
         case unavailable
         case changed
+        case removed
+        case previewRemoved
 
         var errorDescription: String? {
             switch self {
             case .unavailable: "This photo could not be read."
             case .changed: "A selected photo was edited. Review the updated photo and select it again."
+            case .removed: "A selected photo is no longer available. Review your selection before adding."
+            case .previewRemoved: "The photo you were viewing is no longer available. Select a photo before adding."
             }
         }
     }

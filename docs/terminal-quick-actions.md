@@ -767,12 +767,20 @@ attach this identity to `SendDroppedFiles`; the Host checks it on receipt and
 atomically with the final tmux paste. Both clients need the updated upload path;
 Hosts without workspace input identity retain legacy behavior.
 
-Photo Library opens the in-app **Recent Photos** browser; there is no separate
-System Photo Picker option in terminal attachments or Workflow image inputs.
-On iOS, tapping a photo opens an inner preview sheet. Its top-right circle uses
-the same selection control and selection limit as the grid, with no bottom
-Select Photo button. Back or a downward sheet dismissal returns to the photo
-browser with the selection intact; **Add** there confirms the batch.
+Photo Library opens the in-app **Recent Photos** browser with non-empty smart
+albums (Screenshots, Favorites, Selfies, Live Photos, Panoramas) and user albums;
+there is no separate System Photo Picker option across iOS terminal attachments,
+Room Notes, Workflow image inputs, or Agent Chat / Orbie. On iOS, tapping a
+thumbnail opens an edge-to-edge dark preview overlay inside the picker sheet
+supporting horizontal swipe browsing across the album, progressive loading with
+inline retry, 1x–6x pinch and animated double-tap zoom, single-tap chrome
+toggling, and 1x drag-down dismissal back to the grid (scrolling to the last
+viewed photo). Numbered selection badges (`1, 2, 3…`), a selected-photos strip,
+and direct **Add** / **Add (N)** submission work inside preview (tapping **Add**
+with an empty selection adds the current photo directly). In selected-only
+preview mode (`Preview`), deselecting the last photo returns to the grid. Agent
+Chat / Orbie preserves the active photo picker across transient authorization
+scene deactivation and re-validates permission and target binding on return.
 
 The iOS **Tabs** sheet supports native long-press dragging within **Windows**
 and **Files**. Terminal/Agent windows use the same Host `MoveTmuxWindows` command
