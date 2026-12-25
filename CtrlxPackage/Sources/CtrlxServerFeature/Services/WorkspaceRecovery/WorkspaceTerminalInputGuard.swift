@@ -23,6 +23,7 @@ struct TmuxCreatedPane: Sendable {
 enum WorkspaceTerminalInputGuard {
     enum Scope: Hashable, Sendable { case pane, window, session }
     static let rejection = "ctrlx-workspace-input-target-changed"
+    static let rejectionMessage = "The terminal changed before input arrived. Select the restored terminal and try again."
 
     static func batch(_ commands: [[String]], target: String, identity: WorkspacePaneIdentity?, scope: Scope) throws -> [String] {
         if let identity {
@@ -76,7 +77,7 @@ enum WorkspaceTerminalInputGuard {
 
     static func validate(output: String) throws {
         guard output.trimmingCharacters(in: .whitespacesAndNewlines) != rejection else {
-            throw TmuxError.commandFailed(message: "The terminal changed before input arrived. Select the restored terminal and try again.")
+            throw TmuxError.commandFailed(message: rejectionMessage)
         }
     }
 }

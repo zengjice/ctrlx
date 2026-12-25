@@ -179,9 +179,26 @@ public protocol PluginNativePermissionIngress: PluginCore {
     func finishNativePermission(requestID: String, autoApproved: Bool) async
 }
 
+/// Result of sending a key sequence through `PluginHost`.
+public enum PluginKeyDeliveryResult: Sendable, Equatable {
+    /// Every keystroke batch completed without error.
+    case delivered
+    /// Delivery failed before any keystroke was written to the terminal.
+    case notWritten
+    /// At least one keystroke batch was launched before an error occurred;
+    /// the terminal may have received partial input and must not be retried automatically.
+    case uncertain
+}
+
 /// Native fallbacks can decline a stale approval without hiding its manual form.
 public protocol PluginAutomaticPermissionDelivery: Sendable {
     func autoApprovePermission(sessionID: String, requestID: String) async -> Bool
+}
+
+/// A core that validates and delivers native form responses synchronously
+/// enough to surface rejection or delivery failure to interactive callers.
+public protocol PluginVerifiedResponseDelivery: PluginCore {
+    func deliverVerifiedResponse(sessionID: String, requestID: String, _ response: AgentResponse) async throws
 }
 
 // MARK: - PluginHost
@@ -210,6 +227,9 @@ public protocol PluginHost: Sendable {
     /// Send a key sequence to the pane (e.g. `[.down, .down, .space, .enter]`).
     /// Used to drive in-terminal menus (AskUserQuestion, permission prompts).
     func sendKeys(sessionID: String, _ keys: [PluginTmuxKey]) async
+    /// Send a key sequence for a native form and report whether any key may have
+    /// reached the terminal so callers only allow retry when confirmed `.notWritten`.
+    func sendNativeFormKeys(sessionID: String, _ keys: [PluginTmuxKey]) async -> PluginKeyDeliveryResult
     /// A native automatic approval needs a delivery receipt before hiding its form.
     func sendPermissionKeys(sessionID: String, _ keys: [PluginTmuxKey]) async -> Bool
 
@@ -233,6 +253,11 @@ public protocol PluginHost: Sendable {
 }
 
 public extension PluginHost {
+    func sendNativeFormKeys(sessionID: String, _ keys: [PluginTmuxKey]) async -> PluginKeyDeliveryResult {
+        await sendKeys(sessionID: sessionID, keys)
+        return .delivered
+    }
+
     func sendPermissionKeys(sessionID _: String, _: [PluginTmuxKey]) async -> Bool {
         false
     }

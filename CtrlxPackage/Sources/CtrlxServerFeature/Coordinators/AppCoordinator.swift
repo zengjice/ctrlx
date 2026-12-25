@@ -1435,8 +1435,11 @@
                 onSendKeys: { [weak self] pluginID, sessionID, keys in
                     _ = await self?.handlePluginSendKeys(pluginID: pluginID, sessionID: sessionID, keys: keys)
                 },
+                onNativeFormKeys: { [weak self] pluginID, sessionID, keys in
+                    await self?.handlePluginSendKeys(pluginID: pluginID, sessionID: sessionID, keys: keys) ?? .notWritten
+                },
                 onPermissionKeys: { [weak self] pluginID, sessionID, keys in
-                    await self?.handlePluginSendKeys(pluginID: pluginID, sessionID: sessionID, keys: keys) ?? false
+                    await self?.handlePluginSendKeys(pluginID: pluginID, sessionID: sessionID, keys: keys) == .delivered
                 },
                 onAgentPanes: { [weak self] pluginID in
                     await self?.handlePluginAgentPanes(pluginID: pluginID)
@@ -2897,28 +2900,57 @@
             requiresOpenForm: Bool = true,
             automatic: Bool = false
         ) async -> Bool {
-            guard currentPluginEventIsValid, let core = pluginRegistry?.core(pluginID), let pane = windowManager.paneStates[sessionID] else { return false }
+            do {
+                try await deliverVerifiedPluginResponse(
+                    pluginID: pluginID,
+                    sessionID: sessionID,
+                    requestID: requestID,
+                    response: response,
+                    expectedWorkspacePane: expectedWorkspacePane,
+                    requiresOpenForm: requiresOpenForm,
+                    automatic: automatic
+                )
+                return true
+            } catch {
+                logger.info("Dropping or rejecting Agent response: \(error)")
+                return false
+            }
+        }
+
+        func deliverVerifiedPluginResponse(
+            pluginID: String,
+            sessionID: String,
+            requestID: String,
+            response: AgentResponse,
+            expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+            requiresOpenForm: Bool = true,
+            automatic: Bool = false
+        ) async throws {
+            guard currentPluginEventIsValid, let core = pluginRegistry?.core(pluginID), let pane = windowManager.paneStates[sessionID] else {
+                throw PluginResponseContext.Failure.changed
+            }
             let blocking: Bool = switch response {
             case .prompt,
                  .replyAfterStop: false
             default: requiresOpenForm
             }
-            do {
-                let context = try PluginResponseContext(pluginID: pluginID, pane: pane, requestID: blocking ? requestID : nil, expectedWorkspacePane: expectedWorkspacePane, requiresYolo: automatic)
-                return await PluginResponseContext.$current.withValue(context) {
-                    if automatic, let native = core as? any PluginAutomaticPermissionDelivery {
-                        let delivered = await native.autoApprovePermission(sessionID: sessionID, requestID: requestID)
-                        return delivered && self.currentPluginEventIsValid && self.windowManager.isYoloModeEnabled(for: sessionID)
+            let context = try PluginResponseContext(pluginID: pluginID, pane: pane, requestID: blocking ? requestID : nil, expectedWorkspacePane: expectedWorkspacePane, requiresYolo: automatic)
+            try await PluginResponseContext.$current.withValue(context) {
+                if automatic, let native = core as? any PluginAutomaticPermissionDelivery {
+                    let delivered = await native.autoApprovePermission(sessionID: sessionID, requestID: requestID)
+                    guard delivered && self.currentPluginEventIsValid && self.windowManager.isYoloModeEnabled(for: sessionID) else {
+                        throw PluginResponseContext.Failure.changed
                     }
-                    await core.deliverResponse(sessionID: sessionID, requestID: requestID, response)
-                    if !automatic {
-                        self.recordRoomUserInteraction(paneID: sessionID)
-                    }
-                    return true
+                    return
                 }
-            } catch {
-                logger.info("Dropping retired Agent response: \(error)")
-                return false
+                if let verified = core as? any PluginVerifiedResponseDelivery {
+                    try await verified.deliverVerifiedResponse(sessionID: sessionID, requestID: requestID, response)
+                } else {
+                    await core.deliverResponse(sessionID: sessionID, requestID: requestID, response)
+                }
+                if !automatic {
+                    self.recordRoomUserInteraction(paneID: sessionID)
+                }
             }
         }
 
@@ -2953,8 +2985,9 @@
         /// SendKeysSink → send a key sequence to the pane backing the session.
         /// Reuses the shared `TmuxKey` vocabulary (`PluginTmuxKey` is its alias)
         /// and the batching `send-keys` path (`TmuxService.sendKeystrokes`).
-        private func handlePluginSendKeys(pluginID: String, sessionID: String, keys: [PluginTmuxKey]) async -> Bool {
-            guard !keys.isEmpty else { return false }
+        func handlePluginSendKeys(pluginID: String, sessionID: String, keys: [PluginTmuxKey]) async -> PluginKeyDeliveryResult {
+            guard !keys.isEmpty else { return .notWritten }
+            let launches = OSAllocatedUnfairLock(initialState: 0)
             do {
                 guard let pane = windowManager.paneStates[sessionID] else { throw PluginResponseContext.Failure.changed }
                 let context = try PluginResponseContext.current ?? PluginResponseContext(pluginID: pluginID, pane: pane, requestID: nil)
@@ -2962,11 +2995,19 @@
                 try await tmuxService.sendKeystrokes(sessionID, keys: keys, expectedWorkspacePane: identity) { [self] launch in
                     _ = try pluginInputIdentity(pluginID: pluginID, sessionID: sessionID, captured: context)
                     try launch()
+                    launches.withLock { $0 += 1 }
                 }
-                return true
+                return .delivered
             } catch {
                 logger.warning("Plugin sendKeys failed for \(sessionID): \(error)")
-                return false
+                let count = launches.withLock { $0 }
+                if count == 0 {
+                    return .notWritten
+                }
+                if count == 1, case let TmuxError.commandFailed(message) = error, message == WorkspaceTerminalInputGuard.rejectionMessage {
+                    return .notWritten
+                }
+                return .uncertain
             }
         }
 
