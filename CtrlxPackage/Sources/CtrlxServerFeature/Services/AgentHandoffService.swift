@@ -42,6 +42,13 @@ final class AgentHandoffService {
     struct TargetDiscovery: Sendable {
         let instance: AgentWorkflowInstance?
         let issue: String?
+        let isStartupSplashSkeleton: Bool
+
+        init(instance: AgentWorkflowInstance?, issue: String?, isStartupSplashSkeleton: Bool = false) {
+            self.instance = instance
+            self.issue = issue
+            self.isStartupSplashSkeleton = isStartupSplashSkeleton
+        }
     }
 
     struct LaunchedTarget: Sendable {
@@ -63,6 +70,7 @@ final class AgentHandoffService {
     private let isMessagingReady: @MainActor () -> Bool
     private let readinessTimeout: Duration
     private let readinessPollInterval: Duration
+    private let readyComposerSettleDelay: Duration
     private let now: @Sendable () -> Date
     private let logger = Logger(label: "com.jicezeng.ctrlx.agent-handoff")
 
@@ -87,6 +95,7 @@ final class AgentHandoffService {
         readContext: @escaping @MainActor (AgentWorkflowInstance, Bool) async throws -> AgentContextUsage? = { _, _ in nil },
         readinessTimeout: Duration = .seconds(20),
         readinessPollInterval: Duration = .milliseconds(300),
+        readyComposerSettleDelay: Duration = AgentStartupComposerSettleTracker.defaultDelay,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.store = store
@@ -103,6 +112,7 @@ final class AgentHandoffService {
         self.isMessagingReady = isMessagingReady
         self.readinessTimeout = readinessTimeout
         self.readinessPollInterval = readinessPollInterval
+        self.readyComposerSettleDelay = readyComposerSettleDelay
         self.now = now
     }
 
@@ -743,6 +753,7 @@ final class AgentHandoffService {
             guard let record = try await store.record(id: handoffID), let paneID = record.targetPaneID else { return }
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: readinessTimeout)
+            var startupReadiness = AgentStartupComposerSettleTracker(delay: readyComposerSettleDelay)
             var readyInstance: AgentWorkflowInstance?
             var lastIssue: String?
 
@@ -761,17 +772,58 @@ final class AgentHandoffService {
                         lastIssue = issue
                     }
                     if let instance = discovery.instance {
-                        if instance.capabilityIssue == nil, instance.readiness == .ready {
+                        let observedReadiness: AgentWorkflowReadiness = (instance.capabilityIssue == nil && instance.readiness == .ready) ? .ready : .unavailable
+                        let state = startupReadiness.observeForReadinessWait(
+                            processID: instance.processID,
+                            processRuntimeID: instance.processRuntimeID,
+                            readiness: observedReadiness,
+                            isStartupSplashSkeleton: discovery.isStartupSplashSkeleton,
+                            canPinProcess: instance.capabilityIssue == nil,
+                            now: clock.now
+                        )
+                        switch state {
+                        case .processChanged:
+                            folderTrustLeases.removeValue(forKey: handoffID)?.revoke()
+                            _ = try? await store.updateRecord(handoffID) {
+                                $0.stage = .awaitingDelivery
+                                $0.errorMessage = "The target Agent process changed before handoff context could be delivered. Check its tab, then click Retry Delivery."
+                            }
+                            return
+                        case .settled:
                             readyInstance = instance
+                        case .settlingSplash:
+                            lastIssue = "Waiting for the target Agent startup prompt to settle."
+                        case .notReady:
+                            if let issue = instance.capabilityIssue ?? instance.inputIssue {
+                                lastIssue = issue
+                            }
+                        }
+                        if readyInstance != nil {
                             break
                         }
-                        if let issue = instance.capabilityIssue ?? instance.inputIssue {
-                            lastIssue = issue
-                        }
+                    } else {
+                        startupReadiness.reset()
                     }
                 } catch is CancellationError {
                     return
+                } catch let carrier as any AgentWorkflowObservedProcessesCarrying {
+                    if
+                        let observed = carrier.observedByPane[paneID],
+                        startupReadiness.recordObservedProcess(
+                            processID: observed.processID,
+                            processRuntimeID: observed.processRuntimeID
+                        ) == .processChanged {
+                        folderTrustLeases.removeValue(forKey: handoffID)?.revoke()
+                        _ = try? await store.updateRecord(handoffID) {
+                            $0.stage = .awaitingDelivery
+                            $0.errorMessage = "The target Agent process changed before handoff context could be delivered. Check its tab, then click Retry Delivery."
+                        }
+                        return
+                    }
+                    startupReadiness.reset()
+                    lastIssue = carrier.localizedDescription
                 } catch {
+                    startupReadiness.reset()
                     lastIssue = error.localizedDescription
                 }
 

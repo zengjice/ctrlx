@@ -25,7 +25,7 @@ actor AgentWorkflowService {
     let models: @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
     let launchCatalog: @Sendable (String?, String?, Bool) async throws -> AgentWorkflowLaunchCatalog
     private let validateAutoCreateRoles: @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities]
-    private var refreshing: Task<[AgentWorkflowInstance], Error>?
+    private var refreshing: Task<[AgentRuntimeCatalog.SnapshotEntry], Error>?
     private var monitoring: Task<Void, Never>?
     private var idleSince: [UUID: Date] = [:]
     private var activityTrackers: [UUID: (sample: AgentWorkflowActivitySample, lastProgressAt: Date)] = [:]
@@ -632,19 +632,36 @@ actor AgentWorkflowService {
     /// evidence. A failed scan preserves the existing catalog and run bindings.
     @discardableResult
     func refreshInstancesCatalog() async throws -> [AgentWorkflowInstance] {
+        do {
+            return try await refreshInstancesCatalogEntries().map(\.instance)
+        } catch let changed as AgentWorkflowCatalogChanged where !changed.observedByPane.isEmpty {
+            return try await refreshInstancesCatalogEntries().map(\.instance)
+        }
+    }
+
+    /// Returns reconciled instances paired atomically with the startup splash
+    /// skeleton flag captured by the same scan, avoiding cache-interleaving races.
+    func refreshInstancesCatalogEntries() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
         if let refreshing {
             return try await refreshing.value
         }
         let task = Task { [store, scan] in
-            func scanAndReconcile() async throws -> [AgentWorkflowInstance] {
+            func scanAndReconcile() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
                 try Task.checkCancellation()
                 let previous = try await store.snapshot().instances
                 let observations = try await scan(previous)
                 try Task.checkCancellation()
-                return try await store.reconcile(observations)
+                let reconciled = try await store.reconcile(observations)
+                return reconciled.map { instance in
+                    let isSplash = instance.readiness == .ready && observations.contains {
+                        $0.matchesProcess(instance) && $0.readiness == .ready && $0.isStartupSplashSkeleton
+                    }
+                    return AgentRuntimeCatalog.SnapshotEntry(instance: instance, isStartupSplashSkeleton: isSplash)
+                }
             }
-            do { return try await scanAndReconcile() }
-            catch is AgentWorkflowCatalogChanged {
+            do {
+                return try await scanAndReconcile()
+            } catch let changed as AgentWorkflowCatalogChanged where changed.observedByPane.isEmpty {
                 // A first receipt can bind the conversation while scanning.
                 // Retry once from the confirmed identity; never patch readiness.
                 return try await scanAndReconcile()

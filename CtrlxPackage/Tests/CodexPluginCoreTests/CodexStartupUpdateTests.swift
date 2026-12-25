@@ -228,4 +228,38 @@ struct CodexStartupUpdateTests {
         #expect(CodexPluginCore().promptAction(in: hookReview, directory: "/Users/dev/project") == .skipHookReview)
         #expect(CodexPluginCore(distribution: .traex).promptAction(in: hookReview, directory: "/Users/dev/project") == nil)
     }
+
+    @Test("Codex helper argv filter excludes native_chat probes and app-server children while keeping interactive TUI launches")
+    func nonInteractiveHelperArgumentsFilter() {
+        let id = UUID().uuidString
+        let path = "/Users/dev/project"
+
+        for helperArgs in [
+            ["--help"],
+            ["-h"],
+            ["--version"],
+            ["-V"],
+            ["app-server", "--help"],
+            ["app-server", "generate-json-schema", "--experimental", "--out", "/tmp/cx-schema"],
+            ["--dangerously-bypass-hook-trust", "app-server", "--listen", "unix:///tmp/cx/control.sock"],
+            ["-c", #"model_provider="openai""#, "--enable", "foo", "app-server", "--listen", "unix:///tmp/cx/control.sock"],
+            ["--config=model=gpt-5.4", "app-server", "--stdio"],
+        ] {
+            #expect(CodexPluginCore.isNonInteractiveHelperArguments(helperArgs))
+        }
+
+        for interactiveArgs in [
+            [],
+            ["-C", path, "--dangerously-bypass-hook-trust", "--no-daemon"],
+            ["--remote", "unix:///tmp/cx/tui.sock", "-C", path, "--dangerously-bypass-hook-trust"],
+            ["--remote", "unix:///tmp/cx/tui.sock", "resume", id, "-C", path, "--dangerously-bypass-hook-trust"],
+            ["--remote=unix:///tmp/cx/tui.sock", "resume", id, "-C", path],
+            ["resume", id, "-C", path, "--no-daemon"],
+            ["fork", id, "-C", path, "--no-daemon"],
+            ["-c", "foo=app-server", "-C", path],
+            ["--", "app-server"],
+        ] {
+            #expect(!CodexPluginCore.isNonInteractiveHelperArguments(interactiveArgs))
+        }
+    }
 }

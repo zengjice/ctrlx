@@ -276,6 +276,8 @@ extension AppCoordinator {
         roleID: UUID,
         spec: AgentWorkflowAgentLaunchSpec,
         record: AgentWorkflowProvisionedRole,
+        readyComposerSettleDelay: Duration = AgentStartupComposerSettleTracker.defaultDelay,
+        readinessPollInterval: Duration = .seconds(1),
         verifyBeforeLaunch: @escaping @Sendable () async throws -> Void = { },
         onPaneCreated: @escaping @Sendable (String, String, String?) async throws -> Void
     ) async throws -> AgentWorkflowProvisionedResult {
@@ -422,17 +424,44 @@ extension AppCoordinator {
         }
         let expected = AgentWorkflowCreatedAgent(paneID: paneID, scope: .init(hostID: hostID, serverID: serverID), pluginID: spec.pluginID)
         let deadline = Date().addingTimeInterval(45)
+        var startupReadiness = AgentStartupComposerSettleTracker(delay: readyComposerSettleDelay)
         var lastIssue: String?
         while Date() < deadline {
             try Task.checkCancellation()
             try await verifyBeforeLaunch()
-            let catalog = try await service.refreshInstancesCatalog()
-            if let match = catalog.first(where: { expected.matches($0) }) {
-                if let issue = match.capabilityIssue {
-                    throw AgentWorkflowError("\(roleName) (\(match.displayName)): \(issue)")
+            let entries: [AgentRuntimeCatalog.SnapshotEntry]
+            do {
+                entries = try await service.refreshInstancesCatalogEntries()
+            } catch let changed as AgentWorkflowCatalogChanged {
+                if
+                    let observed = changed.observedByPane[paneID],
+                    startupReadiness.recordObservedProcess(
+                        processID: observed.processID,
+                        processRuntimeID: observed.processRuntimeID
+                    ) == .processChanged {
+                    throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
                 }
+                startupReadiness.reset()
+                lastIssue = "Re-verifying the Agent's startup state."
+                let sleepDuration: Duration = min(readinessPollInterval, .milliseconds(250))
+                try await Task.sleep(for: sleepDuration)
+                continue
+            }
+            if let entry = entries.first(where: { expected.matches($0.instance) }) {
+                let match = entry.instance
                 let hasConversation = !match.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: match.pluginID)
-                if match.readiness == .ready, hasConversation, (match.capabilities?.maximumInputBytes ?? 0) > 0 {
+                let readyForProvision = match.capabilityIssue == nil && match.readiness == .ready && hasConversation && (match.capabilities?.maximumInputBytes ?? 0) > 0
+                let observedReadiness: AgentWorkflowReadiness = readyForProvision ? .ready : .unavailable
+                switch startupReadiness.observeForReadinessWait(
+                    processID: match.processID,
+                    processRuntimeID: match.processRuntimeID,
+                    readiness: observedReadiness,
+                    isStartupSplashSkeleton: entry.isStartupSplashSkeleton,
+                    canPinProcess: match.capabilityIssue == nil
+                ) {
+                case .processChanged:
+                    throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
+                case .settled:
                     // Verify process-bound launch evidence directly from the live OS process
                     // environment (`KERN_PROCARGS2`) so a manually restarted replacement process
                     // in the same pane can never inherit the initial launch model bypass.
@@ -443,9 +472,16 @@ extension AppCoordinator {
                         expectedCreationID: record.creationID
                     )
                     return AgentWorkflowProvisionedResult(instance: match, launchedModelSelection: verifiedModel)
+                case .settlingSplash:
+                    lastIssue = "Waiting for the Agent startup prompt to settle."
+                case .notReady:
+                    if let issue = match.capabilityIssue {
+                        throw AgentWorkflowError("\(roleName) (\(match.displayName)): \(issue)")
+                    }
+                    lastIssue = match.inputIssue ?? match.readiness.rawValue
                 }
-                lastIssue = match.inputIssue ?? match.readiness.rawValue
             } else {
+                startupReadiness.reset()
                 _ = await tmuxService.refreshPanes()
                 if
                     tmuxService.hasAuthoritativePaneSnapshot,
@@ -453,7 +489,10 @@ extension AppCoordinator {
                     throw AgentWorkflowError("\(roleName): The newly created Agent tab closed before becoming ready.")
                 }
             }
-            try await Task.sleep(for: .seconds(1))
+            let sleepDuration: Duration = startupReadiness.isSettlingSplash
+                ? min(readinessPollInterval, .milliseconds(250))
+                : readinessPollInterval
+            try await Task.sleep(for: sleepDuration)
         }
         let detail = lastIssue.map { " (\($0))" } ?? ""
         throw AgentWorkflowError("\(roleName): Created \(spec.pluginID) tab in \(paneID), but the Agent is not ready yet\(detail). Complete any login or trust prompt in its terminal, then click Continue.")

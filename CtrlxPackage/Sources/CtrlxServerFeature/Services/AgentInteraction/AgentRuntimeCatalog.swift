@@ -5,10 +5,16 @@ import Foundation
 /// One live directory shared by conversation and orchestration clients. A failed
 /// scan never replaces a valid directory with an empty one.
 actor AgentRuntimeCatalog {
+    struct SnapshotEntry: Sendable {
+        let instance: AgentWorkflowInstance
+        let isStartupSplashSkeleton: Bool
+    }
+
     let hostID: UUID
     private let scan: @Sendable ([AgentWorkflowInstance]) async throws -> [AgentWorkflowObservation]
     private var instances: [AgentWorkflowInstance] = []
-    private var refresh: Task<[AgentWorkflowInstance], Error>?
+    private var startupSplashRuntimes: [AgentID: String] = [:]
+    private var refresh: Task<[SnapshotEntry], Error>?
     private let bridgeFile: URL?
     private var bridges: [AgentWorkflowBridgeEvidence] = []
 
@@ -34,8 +40,12 @@ actor AgentRuntimeCatalog {
     }
 
     func snapshot(refresh: Bool = false) async throws -> [AgentWorkflowInstance] {
+        try await snapshotEntries(refresh: refresh).map(\.instance)
+    }
+
+    func snapshotEntries(refresh: Bool = false) async throws -> [SnapshotEntry] {
         if !refresh {
-            return instances
+            return currentEntries()
         }
         if let refresh = self.refresh {
             return try await refresh.value
@@ -46,10 +56,20 @@ actor AgentRuntimeCatalog {
         return try await work.value
     }
 
-    private func refreshInstances() async throws -> [AgentWorkflowInstance] {
+    private func currentEntries() -> [SnapshotEntry] {
+        instances.map { instance in
+            SnapshotEntry(
+                instance: instance,
+                isStartupSplashSkeleton: instance.readiness == .ready && startupSplashRuntimes[instance.agentID] == instance.processRuntimeID
+            )
+        }
+    }
+
+    private func refreshInstances() async throws -> [SnapshotEntry] {
         let observations = try await scan(instances)
         var panes = Set<UUID>()
         var processes = Set<Int32>()
+        var nextSplashRuntimes: [AgentID: String] = [:]
         let next = try observations.map { observation in
             guard
                 observation.processID > 1, !observation.processRuntimeID.isEmpty,
@@ -61,17 +81,25 @@ actor AgentRuntimeCatalog {
             }
             let previous = instances.first { observation.matchesProcess($0) }
             if observation.conversationID.isEmpty, let previous, !previous.conversationID.isEmpty {
-                throw AgentWorkflowCatalogChanged()
+                throw AgentWorkflowCatalogChanged(observations: observations)
             }
-            return observation.instance(hostID: hostID, id: previous?.id ?? UUID())
+            let instance = observation.instance(hostID: hostID, id: previous?.id ?? UUID())
+            if observation.readiness == .ready, observation.isStartupSplashSkeleton {
+                nextSplashRuntimes[instance.agentID] = instance.processRuntimeID
+            }
+            return instance
         }
         instances = next
-        return next
+        startupSplashRuntimes = nextSplashRuntimes
+        return currentEntries()
     }
 
     func confirm(_ instance: AgentWorkflowInstance) {
         guard let index = instances.firstIndex(where: { $0.matchesProcess(instance) }) else { return }
         instances[index] = instance
+        if instance.readiness != .ready {
+            startupSplashRuntimes.removeValue(forKey: instance.agentID)
+        }
     }
 
     /// A workflow receipt can bind its first conversation before this directory is refreshed.
@@ -84,6 +112,7 @@ actor AgentRuntimeCatalog {
             instances[index].conversationID = saved.conversationID
             instances[index].readiness = .unavailable
             instances[index].inputIssue = nil
+            startupSplashRuntimes.removeValue(forKey: instances[index].agentID)
         }
     }
 

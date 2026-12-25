@@ -14,6 +14,7 @@ struct AgentWorkflowObservation: Sendable {
     var readiness: AgentWorkflowReadiness
     var capabilityIssue: String? = nil
     var inputIssue: String? = nil
+    var isStartupSplashSkeleton = false
 
     func matchesProcess(_ instance: AgentWorkflowInstance) -> Bool {
         pluginID == instance.pluginID && processID == instance.processID
@@ -637,9 +638,48 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     }
 }
 
-struct AgentWorkflowCatalogChanged: LocalizedError, Sendable {
+protocol AgentWorkflowObservedProcessesCarrying: Error, Sendable {
+    var observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity] { get }
+}
+
+struct AgentWorkflowCatalogChanged: LocalizedError, AgentWorkflowObservedProcessesCarrying {
+    /// Verified interactive Agent processes (`capabilityIssue == nil`) observed
+    /// during this scan before ownership verification failed or another pane changed.
+    /// Startup waiters use this to retain the originally observed target process
+    /// identity across retries (including transient final-recheck failures) without
+    /// falsely rejecting the same process when it remains alive on the next scan.
+    let observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity]
+
+    init(observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity] = [:]) {
+        self.observedByPane = observedByPane
+    }
+
+    init(observations: [AgentWorkflowObservation]) {
+        var map: [String: AgentStartupComposerSettleTracker.ProcessIdentity] = [:]
+        for observation in observations where observation.capabilityIssue == nil {
+            map[observation.paneID] = .init(
+                processID: observation.processID,
+                processRuntimeID: observation.processRuntimeID
+            )
+        }
+        self.observedByPane = map
+    }
+
     var errorDescription: String? {
         "An Agent's conversation was confirmed during inspection. Refresh the Agent list."
+    }
+}
+
+/// Preserves verified interactive Agent processes observed during a catalog scan
+/// when another pane's inspection throws a non-catalog error, so callers that
+/// keep polling across transient scan errors (such as Handoff) still retain
+/// process pinning while callers that fail loud on non-catalog errors still fail.
+struct AgentWorkflowCatalogInspectionError: LocalizedError, AgentWorkflowObservedProcessesCarrying {
+    let underlying: any Error
+    let observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity]
+
+    var errorDescription: String? {
+        underlying.localizedDescription
     }
 }
 
@@ -1446,7 +1486,7 @@ actor AgentWorkflowStore {
             // Readiness was checked against the old join key. Reinspect instead
             // of combining a confirmed conversation with that stale result.
             if observation.conversationID.isEmpty, let existing, !existing.conversationID.isEmpty {
-                throw AgentWorkflowCatalogChanged()
+                throw AgentWorkflowCatalogChanged(observations: observations)
             }
             return observation.instance(hostID: hostID, id: existing?.id ?? UUID())
         }

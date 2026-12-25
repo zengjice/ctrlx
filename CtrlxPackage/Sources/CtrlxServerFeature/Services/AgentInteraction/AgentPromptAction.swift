@@ -64,18 +64,175 @@ final public class AgentPromptFolderTrustLease: Sendable {
 /// revoked without necessarily cancelling unrelated startup prompt actions.
 struct AgentPromptTrustRevokedError: Error { }
 
+/// Shared startup readiness settle tracker scoped strictly to Codex's bare
+/// initial startup splash skeleton (`>_ OpenAI Codex` with blank body before
+/// `Folder access`). Non-splash `.ready` screens (other plugins, real
+/// conversation output, scrolled sessions) and `.draft`/`.awaitingHuman`
+/// settle immediately.
+struct AgentStartupComposerSettleTracker: Sendable {
+    static let defaultDelay: Duration = .milliseconds(1_500)
+
+    enum PromptGuardAction: Equatable, Sendable {
+        /// Startup is over (non-splash ready, draft, awaitingHuman, or settled
+        /// splash); stop monitoring / revoke `.trustFolder`.
+        case endStartup
+        /// Bare startup splash skeleton is still settling; skip prompt input
+        /// this poll without revoking `.trustFolder`.
+        case waitSettlingSplash
+        /// No composer available (startup modal/loading); inspect startup prompts.
+        case checkPrompts
+    }
+
+    struct ProcessIdentity: Equatable, Sendable {
+        let processID: Int32
+        let processRuntimeID: String
+    }
+
+    enum ReadinessWaitState: Equatable, Sendable {
+        /// Confirmed ready for the pinned process (non-splash `.ready`, or splash
+        /// settled continuously for the same process).
+        case settled
+        /// Bare startup splash skeleton is still settling for the pinned process;
+        /// keep waiting and keep any folder-trust lease valid.
+        case settlingSplash
+        /// Not ready yet; reset continuous settle timer while keeping any pinned
+        /// process identity intact.
+        case notReady
+        /// A different Agent process replaced the pinned startup process on this
+        /// pane; stop automatic delivery/provisioning/retry and revoke trust.
+        case processChanged
+    }
+
+    let delay: Duration
+    private var pinnedProcess: ProcessIdentity?
+    private var splashObservedAt: ContinuousClock.Instant?
+
+    init(delay: Duration = Self.defaultDelay) {
+        self.delay = delay
+    }
+
+    var isSettlingSplash: Bool {
+        splashObservedAt != nil
+    }
+
+    static func stopsPromptMonitorImmediately(_ inspection: AgentWorkflowComposerInspection.Result) -> Bool {
+        switch inspection.readiness {
+        case .draft,
+             .awaitingHuman:
+            true
+        case .ready:
+            !inspection.isStartupSplashSkeleton
+        case .busy,
+             .unavailable:
+            false
+        }
+    }
+
+    /// Resets the continuous splash-settle timer (e.g. after a startup modal
+    /// appears or is handled) while preserving any already-pinned process identity.
+    mutating func reset() {
+        splashObservedAt = nil
+    }
+
+    mutating func observeForPromptGuard(
+        _ inspection: AgentWorkflowComposerInspection.Result?,
+        now: ContinuousClock.Instant = .now
+    ) -> PromptGuardAction {
+        guard let inspection else {
+            if let since = splashObservedAt, now >= since.advanced(by: delay) {
+                return .endStartup
+            }
+            return .checkPrompts
+        }
+        switch inspection.readiness {
+        case .draft,
+             .awaitingHuman:
+            return .endStartup
+        case .ready:
+            guard inspection.isStartupSplashSkeleton else {
+                return .endStartup
+            }
+            let since = splashObservedAt ?? now
+            splashObservedAt = since
+            return now >= since.advanced(by: delay) ? .endStartup : .waitSettlingSplash
+        case .busy,
+             .unavailable:
+            if let since = splashObservedAt, now >= since.advanced(by: delay) {
+                return .endStartup
+            }
+            return .checkPrompts
+        }
+    }
+
+    @discardableResult
+    mutating func recordObservedProcess(
+        processID: Int32,
+        processRuntimeID: String
+    ) -> ReadinessWaitState {
+        let observed = ProcessIdentity(processID: processID, processRuntimeID: processRuntimeID)
+        if let pinnedProcess {
+            if pinnedProcess != observed {
+                splashObservedAt = nil
+                return .processChanged
+            }
+            return isSettlingSplash ? .settlingSplash : .notReady
+        }
+        pinnedProcess = observed
+        return .notReady
+    }
+
+    mutating func observeForReadinessWait(
+        processID: Int32,
+        processRuntimeID: String,
+        readiness: AgentWorkflowReadiness,
+        isStartupSplashSkeleton: Bool,
+        canPinProcess: Bool = true,
+        now: ContinuousClock.Instant = .now
+    ) -> ReadinessWaitState {
+        let observed = ProcessIdentity(processID: processID, processRuntimeID: processRuntimeID)
+        if let pinnedProcess, pinnedProcess != observed {
+            splashObservedAt = nil
+            return .processChanged
+        }
+        if pinnedProcess == nil, canPinProcess {
+            pinnedProcess = observed
+        }
+        guard readiness == .ready else {
+            splashObservedAt = nil
+            return .notReady
+        }
+        if pinnedProcess == nil {
+            pinnedProcess = observed
+        }
+        guard isStartupSplashSkeleton else {
+            splashObservedAt = nil
+            return .settled
+        }
+        let since = splashObservedAt ?? now
+        splashObservedAt = since
+        return now >= since.advanced(by: delay) ? .settled : .settlingSplash
+    }
+}
+
 /// Shared per-recovery prompt guard bringing automatic Exit & Resume into parity
 /// with `AgentPromptMonitor`: pins the first recognized resumed process, stops
 /// once a composer becomes available, and permanently revokes `.trustFolder` on
 /// any screen/process/directory/copy-mode/authorization mismatch.
 @MainActor
 final class AgentResumePromptGuard {
+    static let defaultReadyComposerSettleDelay: Duration = AgentStartupComposerSettleTracker.defaultDelay
+
     private var pinnedProcess: (processID: String, runtimeID: String)?
+    private var settleTracker: AgentStartupComposerSettleTracker
     private var revoked: Set<AgentPromptAction> = []
     private var ended = false
     private let onRevoke: (@MainActor @Sendable (AgentPromptAction) async -> Void)?
 
-    init(onRevoke: (@MainActor @Sendable (AgentPromptAction) async -> Void)? = nil) {
+    init(
+        readyComposerSettleDelay: Duration = AgentResumePromptGuard.defaultReadyComposerSettleDelay,
+        onRevoke: (@MainActor @Sendable (AgentPromptAction) async -> Void)? = nil
+    ) {
+        self.settleTracker = AgentStartupComposerSettleTracker(delay: readyComposerSettleDelay)
         self.onRevoke = onRevoke
     }
 
@@ -102,11 +259,6 @@ final class AgentResumePromptGuard {
         let active = pending.subtracting(revoked)
         guard !ended, !active.isEmpty else { return nil }
         guard let initial = try await capture() else { return nil }
-        if AgentPromptAction.isComposerAvailable(initial.terminal, provider: provider) {
-            ended = true
-            await revoke(.trustFolder)
-            return nil
-        }
         guard initial.matches(original, resuming: true) else {
             if pinnedProcess != nil {
                 await revoke(.trustFolder)
@@ -123,7 +275,21 @@ final class AgentResumePromptGuard {
         } else {
             pinnedProcess = observed
         }
-        return try await AgentPromptAction.handleIfPresent(
+        // Non-splash ready screens (other plugins, real conversation output),
+        // drafts, and awaiting-human states end immediately; only Codex's bare
+        // pre-trust startup splash skeleton settles briefly before Folder access.
+        let inspection = AgentPromptAction.composerInspection(initial.terminal, provider: provider)
+        switch settleTracker.observeForPromptGuard(inspection) {
+        case .endStartup:
+            ended = true
+            await revoke(.trustFolder)
+            return nil
+        case .waitSettlingSplash:
+            return nil
+        case .checkPrompts:
+            break
+        }
+        let handled = try await AgentPromptAction.handleIfPresent(
             original: original,
             provider: provider,
             pending: active,
@@ -143,6 +309,10 @@ final class AgentResumePromptGuard {
             capture: capture,
             send: send
         )
+        if handled != nil {
+            settleTracker.reset()
+        }
+        return handled
     }
 }
 
@@ -178,9 +348,19 @@ extension AgentPromptAction {
     }
 
     @MainActor
+    static func composerInspection(_ terminal: AgentWorkflowTerminalCapture, provider: any AgentPromptProviding) -> AgentWorkflowComposerInspection.Result? {
+        guard let workflow = provider as? any AgentWorkflowProviding else { return nil }
+        return AgentWorkflowComposerInspection.inspect(terminal, composer: workflow.workflowComposer)
+    }
+
+    @MainActor
+    static func composerReadiness(_ terminal: AgentWorkflowTerminalCapture, provider: any AgentPromptProviding) -> AgentWorkflowReadiness? {
+        composerInspection(terminal, provider: provider)?.readiness
+    }
+
+    @MainActor
     static func isComposerAvailable(_ terminal: AgentWorkflowTerminalCapture, provider: any AgentPromptProviding) -> Bool {
-        guard let workflow = provider as? any AgentWorkflowProviding else { return false }
-        let state = AgentWorkflowComposerInspection.inspect(terminal, composer: workflow.workflowComposer).readiness
+        guard let state = composerReadiness(terminal, provider: provider) else { return false }
         return [.ready, .draft, .awaitingHuman].contains(state)
     }
 

@@ -1204,6 +1204,23 @@ extension AppCoordinator {
         )
     }
 
+    static func archivedPromptLaunch(
+        record: ArchivedAgentRecord,
+        preparation: RoomLaunchPreparation,
+        launch: AgentForkLaunch,
+        agentLaunchPresent: Bool,
+        isFork: Bool
+    ) -> TmuxService.AgentPromptLaunchContext? {
+        guard
+            agentLaunchPresent,
+            let directory = preparation.workingDirectory,
+            let conversationID = preparation.expectedConversationID else { return nil }
+        let mode: AgentFolderTrustLaunchMode = isFork && launch.createdSession == nil
+            ? .fork(conversationID: conversationID)
+            : .resume(conversationID: conversationID)
+        return .init(pluginID: record.descriptor.pluginID, mode: mode, directory: directory)
+    }
+
     private func launchArchivedAgentInRoom(
         record: ArchivedAgentRecord,
         windowTitle: String,
@@ -1213,6 +1230,13 @@ extension AppCoordinator {
         let preparation = RoomLaunchPreparation(workingDirectory: record.descriptor.projectPath, fork: launch)
         let vaultLaunch = try await tmuxService.prepareVaultLaunch(preparation)
         let agentLaunch = vaultLaunch.agentLaunch
+        let promptLaunch = Self.archivedPromptLaunch(
+            record: record,
+            preparation: preparation,
+            launch: launch,
+            agentLaunchPresent: agentLaunch != nil,
+            isFork: isFork
+        )
 
         let targetRoomID = record.summary.roomID
         let createdPaneID: String
@@ -1234,7 +1258,8 @@ extension AppCoordinator {
                     runCommand: agentLaunch?.command,
                     launchPayload: agentLaunch?.payload,
                     forceLoginShell: true,
-                    expectedWorkspacePane: existing.identity
+                    expectedWorkspacePane: existing.identity,
+                    promptLaunch: promptLaunch
                 )
                 try await vaultLaunch.awaitReady()
                 resolvedSessionName = existing.sessionName
@@ -1248,7 +1273,8 @@ extension AppCoordinator {
                     runCommand: agentLaunch?.command,
                     launchPayload: agentLaunch?.payload,
                     firstWindowName: windowTitle,
-                    resourceSessionID: resource.id
+                    resourceSessionID: resource.id,
+                    promptLaunch: promptLaunch
                 )
                 try await vaultLaunch.awaitReady()
                 createdPaneID = created.paneId
@@ -1266,7 +1292,8 @@ extension AppCoordinator {
                     runCommand: agentLaunch?.command,
                     launchPayload: agentLaunch?.payload,
                     firstWindowName: windowTitle,
-                    restoredRoomID: targetRoomID
+                    restoredRoomID: targetRoomID,
+                    promptLaunch: promptLaunch
                 )
                 try await vaultLaunch.awaitReady()
                 resourceRooms.reopen(targetRoomID)

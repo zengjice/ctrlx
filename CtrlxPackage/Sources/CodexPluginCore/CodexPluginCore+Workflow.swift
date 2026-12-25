@@ -67,7 +67,20 @@ extension CodexPluginCore: AgentWorkflowProviding, AgentSessionRenaming {
     }
 
     public nonisolated var workflowComposer: AgentWorkflowComposer {
-        .init(prompt: distribution == .codex ? "› " : "❯ ", dimPlaceholder: distribution == .codex ? "Ask Codex to do anything" : "Ask TRAE CLI to do anything", allowsAnyDimPlaceholder: distribution == .traex, pendingInputHints: ["Queued follow-up inputs"])
+        .init(
+            prompt: distribution == .codex ? "› " : "❯ ",
+            dimPlaceholder: distribution == .codex ? "Ask Codex to do anything" : "Ask TRAE CLI to do anything",
+            allowsAnyDimPlaceholder: distribution == .traex,
+            pendingInputHints: ["Queued follow-up inputs"],
+            startupBannerPrefix: distribution == .codex ? ">_ OpenAI Codex" : nil,
+            startupHeaderBusyLine: distribution == .codex ? "loading" : nil,
+            startupBodyBusyLines: distribution == .codex ? [
+                "Resuming session…",
+                "Resuming session...",
+                "Forking session…",
+                "Forking session...",
+            ] : []
+        )
     }
 
     public nonisolated var workflowCapabilities: AgentWorkflowCapabilities {
@@ -167,6 +180,40 @@ extension CodexPluginCore: AgentStartupFolderTrustProviding {
         case .fresh:
             return Self.validatesCodexFolderTrustOptions(invocation.arguments, directory: directory, allowsDirectoryOption: true)
         }
+    }
+
+    /// Returns true when raw Codex CLI arguments belong to a non-interactive
+    /// startup probe or helper subprocess (such as `native_chat.py`'s `--help`,
+    /// `app-server --help`, `app-server generate-json-schema`, or
+    /// `app-server --listen` child) rather than the interactive TUI.
+    public nonisolated static func isNonInteractiveHelperArguments(_ arguments: [String]) -> Bool {
+        let valueOptions: Set = [
+            "-c", "--config", "-m", "--model", "-p", "--profile",
+            "-s", "--sandbox", "-a", "--ask-for-approval",
+            "-C", "--cd", "-i", "--image",
+            "--add-dir", "--local-provider", "--enable", "--disable",
+            "--remote", "--shell-tool-timeout",
+        ]
+        var index = 0
+        while index < arguments.count {
+            let raw = arguments[index]
+            index += 1
+            if raw == "--" {
+                return false
+            }
+            if raw == "--help" || raw == "-h" || raw == "--version" || raw == "-V" {
+                return true
+            }
+            if raw.hasPrefix("-") {
+                let key = String(raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)[0])
+                if !raw.contains("="), valueOptions.contains(key), index < arguments.count {
+                    index += 1
+                }
+                continue
+            }
+            return raw == "app-server"
+        }
+        return false
     }
 
     /// Strict raw-argv option validator for Codex fresh/fork/resume launches.

@@ -15,6 +15,7 @@ struct WorkspaceAgentProcessClient: Sendable {
     }
 
     var environment: @Sendable (_ processID: String, _ runtimeID: String) async -> [String: String]? = { _, _ in nil }
+    var arguments: @Sendable (_ processID: String, _ runtimeID: String) async -> [String]? = { _, _ in nil }
 }
 
 extension WorkspaceAgentProcessClient: DependencyKey {
@@ -24,7 +25,8 @@ extension WorkspaceAgentProcessClient: DependencyKey {
             invocation: { try await reader.invocation(processID: $0, runtimeID: $1) },
             version: { await reader.version($0) },
             modelContext: { try await reader.modelContext(processID: $0, runtimeID: $1, directory: $2, discoveryCommand: $3) },
-            environment: { await reader.environment(processID: $0, runtimeID: $1) }
+            environment: { await reader.environment(processID: $0, runtimeID: $1) },
+            arguments: { await reader.arguments(processID: $0, runtimeID: $1) }
         )
     }()
 }
@@ -90,6 +92,13 @@ private actor WorkspaceAgentProcessReader {
             return nil
         }
         return startup.parsed.environment
+    }
+
+    func arguments(processID: String, runtimeID: String) -> [String]? {
+        guard let startup = try? readStartup(processID: processID, runtimeID: runtimeID) else {
+            return nil
+        }
+        return Array(startup.parsed.arguments.dropFirst())
     }
 
     private struct Startup {

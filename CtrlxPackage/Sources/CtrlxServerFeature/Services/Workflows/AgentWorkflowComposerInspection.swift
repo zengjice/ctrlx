@@ -135,6 +135,21 @@ enum AgentWorkflowComposerInspection {
         return numbers
     }
 
+    struct Result: Equatable, Sendable {
+        let readiness: AgentWorkflowReadiness
+        let issue: String?
+        /// True only when a plugin's initial empty startup splash skeleton (e.g.
+        /// Codex `>_ OpenAI Codex` with blank body and dim placeholder, before any
+        /// conversation output) matches `.ready`.
+        let isStartupSplashSkeleton: Bool
+
+        init(readiness: AgentWorkflowReadiness, issue: String?, isStartupSplashSkeleton: Bool = false) {
+            self.readiness = readiness
+            self.issue = issue
+            self.isStartupSplashSkeleton = isStartupSplashSkeleton
+        }
+    }
+
     static func readiness(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer, allowUnknownBracketedPaste: Bool = true) -> AgentWorkflowReadiness {
         inspect(capture, composer: composer, allowUnknownBracketedPaste: allowUnknownBracketedPaste).readiness
     }
@@ -145,25 +160,25 @@ enum AgentWorkflowComposerInspection {
         instance.inputIssue = inspection.issue
     }
 
-    static func inspect(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer, allowUnknownBracketedPaste: Bool = true, forNavigation: Bool = false) -> (readiness: AgentWorkflowReadiness, issue: String?) {
+    static func inspect(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer, allowUnknownBracketedPaste: Bool = true, forNavigation: Bool = false) -> Result {
         if capture.inCopyMode {
-            return (.unavailable, "The terminal is in tmux copy mode. Exit copy mode in the Agent tab, then try again.")
+            return .init(readiness: .unavailable, issue: "The terminal is in tmux copy mode. Exit copy mode in the Agent tab, then try again.")
         }
         guard capture.bracketedPaste == true || (allowUnknownBracketedPaste && capture.bracketedPaste == nil) else {
-            return (.unavailable, "The Agent's paste mode could not be verified. Finish startup in its terminal, then try again.")
+            return .init(readiness: .unavailable, issue: "The Agent's paste mode could not be verified. Finish startup in its terminal, then try again.")
         }
         guard
             capture.width >= 20, capture.width <= 4_096,
             capture.height > 0, capture.height <= 512,
             capture.cursorY >= 0, capture.cursorY < capture.height else {
-            return (.unavailable, "The terminal snapshot has invalid dimensions or cursor coordinates. Open the Agent tab and try again.")
+            return .init(readiness: .unavailable, issue: "The terminal snapshot has invalid dimensions or cursor coordinates. Open the Agent tab and try again.")
         }
         guard capture.cursorX >= 0, capture.cursorX < capture.width, forNavigation || capture.cursorX == composer.prompt.count || (composer.allowsLeadingWhitespace && capture.cursorX >= composer.prompt.count && capture.cursorX < capture.width) else {
-            return (.unavailable, "The cursor is not at the start of the Agent input. Check its tab for an unsent draft or an open dialog.")
+            return .init(readiness: .unavailable, issue: "The cursor is not at the start of the Agent input. Check its tab for an unsent draft or an open dialog.")
         }
         let rows = capture.ansi.components(separatedBy: "\n")
         guard rows.count >= capture.height else {
-            return (.unavailable, "The terminal snapshot is incomplete. Open the Agent tab and try again.")
+            return .init(readiness: .unavailable, issue: "The terminal snapshot is incomplete. Open the Agent tab and try again.")
         }
         let delegate = Delegate()
         defer { withExtendedLifetime(delegate) { } }
@@ -221,28 +236,28 @@ enum AgentWorkflowComposerInspection {
                 capture.cursorX < capture.width,
                 terminal.getCharacter(for: cells[capture.cursorX]) == " ",
                 cells[capture.cursorX].attribute.style.contains(.inverse) else {
-                return (.unavailable, "The Agent's input cursor is not visible. Check its tab for startup or an open dialog.")
+                return .init(readiness: .unavailable, issue: "The Agent's input cursor is not visible. Check its tab for startup or an open dialog.")
             }
         }
         let promptColumn = forNavigation ? (composer.allowsLeadingWhitespace ? line.prefix(while: { $0 == " " }).count : 0) + composer.prompt.count : capture.cursorX
         if forNavigation, row == capture.cursorY, capture.cursorX < promptColumn {
-            return (.unavailable, "The cursor is outside the Agent input.")
+            return .init(readiness: .unavailable, issue: "The cursor is outside the Agent input.")
         }
         let prefix = String(line.prefix(promptColumn)).padding(toLength: promptColumn, withPad: " ", startingAt: 0)
         let matchesInset = composer.allowsLeadingWhitespace && prefix.hasSuffix(composer.prompt)
             && prefix.dropLast(composer.prompt.count).allSatisfy { $0 == " " }
         guard matchesInset || (!composer.allowsLeadingWhitespace && (line == composer.prompt.trimmingCharacters(in: .whitespaces) || line.hasPrefix(composer.prompt))) else {
-            return (.unavailable, "The Agent's input prompt was not recognized. Open its tab to finish login, setup or any open dialog.")
+            return .init(readiness: .unavailable, issue: "The Agent's input prompt was not recognized. Open its tab to finish login, setup or any open dialog.")
         }
         for index in max(0, row - 8)..<row {
             if composer.pendingInputHints.contains(where: { text(index).contains($0) }) {
-                return (.awaitingHuman, nil)
+                return .init(readiness: .awaitingHuman, issue: nil)
             }
         }
         if composer.enclosedByRules {
             let bottomRow = forNavigation ? navigationBottom : row + 1
             guard bottomRow.map(isRule) == true, isRule(row - 1) || isTitledTopRule(before: row, bottomRow: bottomRow) else {
-                return (forNavigation ? .unavailable : .draft, nil)
+                return .init(readiness: forNavigation ? .unavailable : .draft, issue: nil)
             }
         }
         if composer.enclosedByLeftBorder {
@@ -265,46 +280,53 @@ enum AgentWorkflowComposerInspection {
                 text(last).contains(" · "),
                 text(last + 1).hasPrefix(inset + "╹"),
                 text(last + 1).dropFirst(inset.count + 1).allSatisfy({ $0 == "▀" }) else {
-                return (.unavailable, "The full Agent input area could not be verified. Open its tab and try again.")
+                return .init(readiness: .unavailable, issue: "The full Agent input area could not be verified. Open its tab and try again.")
             }
             // A native empty textarea has one row. Extra rows also preserve
             // long drafts whose text has scrolled above the visible input.
             if last - first != 3 {
-                return (.draft, nil)
+                return .init(readiness: .draft, issue: nil)
             }
         }
         if forNavigation, capture.cursorY > row {
-            return (.draft, nil)
+            return .init(readiness: .draft, issue: nil)
         }
         let body = String(line.dropFirst(promptColumn)).trimmingCharacters(in: .whitespaces)
         if let placeholder = composer.placeholderPrefix, !body.isEmpty {
-            guard body.hasPrefix(placeholder), let color = composer.placeholderForeground, let cells = terminal.getLine(row: row) else { return (.draft, nil) }
+            guard body.hasPrefix(placeholder), let color = composer.placeholderForeground, let cells = terminal.getLine(row: row) else { return .init(readiness: .draft, issue: nil) }
             for column in capture.cursorX..<capture.width {
                 let character = terminal.getCharacter(for: cells[column])
                 guard character != "\0", character != " " else { continue }
                 let foreground = cells[column].attribute.fg
-                guard foreground == .ansi256(code: color) || (color == 8 && foreground == .trueColor(red: 128, green: 128, blue: 128)) else { return (.draft, nil) }
+                guard foreground == .ansi256(code: color) || (color == 8 && foreground == .trueColor(red: 128, green: 128, blue: 128)) else { return .init(readiness: .draft, issue: nil) }
             }
-            return (.ready, nil)
+            return .init(readiness: .ready, issue: nil)
         }
         if composer.allowsAnyDimPlaceholder {
-            guard !body.isEmpty, let cells = terminal.getLine(row: row) else { return (.draft, nil) }
+            guard !body.isEmpty, let cells = terminal.getLine(row: row) else { return .init(readiness: .draft, issue: nil) }
             // Traex rotates its suggestions. Only dim text is a placeholder;
             // a typed draft at Home must never become automatic input authority.
             for column in capture.cursorX..<capture.width {
                 let character = terminal.getCharacter(for: cells[column])
                 if character != "\0", character != " ", !cells[column].attribute.style.contains(.dim) {
-                    return (.draft, nil)
+                    return .init(readiness: .draft, issue: nil)
                 }
             }
-            return (.ready, nil)
+            return .init(readiness: .ready, issue: nil)
         }
         if let placeholder = composer.dimPlaceholder {
-            guard body == placeholder, let cells = terminal.getLine(row: row) else { return (.draft, nil) }
+            guard body == placeholder, let cells = terminal.getLine(row: row) else { return .init(readiness: .draft, issue: nil) }
             for column in capture.cursorX..<(capture.cursorX + placeholder.count) {
-                guard column < capture.width, cells[column].attribute.style.contains(.dim) else { return (.draft, nil) }
+                guard column < capture.width, cells[column].attribute.style.contains(.dim) else { return .init(readiness: .draft, issue: nil) }
             }
-            return (.ready, nil)
+            switch Self.startupScreenState(composer: composer, before: row, text: text) {
+            case .busy:
+                return .init(readiness: .unavailable, issue: "The Agent is still starting up. Wait for startup to finish and try again.")
+            case .splashSkeleton:
+                return .init(readiness: .ready, issue: nil, isStartupSplashSkeleton: true)
+            case .normal:
+                return .init(readiness: .ready, issue: nil)
+            }
         }
         if !composer.coloredPlaceholders.isEmpty, !body.isEmpty {
             let matchesPlaceholder = composer.coloredPlaceholders.contains { candidate in
@@ -315,21 +337,65 @@ enum AgentWorkflowComposerInspection {
                 let prefix = body.dropLast(3)
                 return prefix.count >= 8 && candidate.hasPrefix(prefix)
             }
-            guard matchesPlaceholder, let cells = terminal.getLine(row: row) else { return (.draft, nil) }
+            guard matchesPlaceholder, let cells = terminal.getLine(row: row) else { return .init(readiness: .draft, issue: nil) }
             var placeholderColor: Attribute.Color?
             for column in capture.cursorX..<capture.width {
                 let character = terminal.getCharacter(for: cells[column])
                 guard character != "\0", character != " " else { continue }
                 let foreground = cells[column].attribute.fg
-                guard foreground != .defaultColor else { return (.draft, nil) }
+                guard foreground != .defaultColor else { return .init(readiness: .draft, issue: nil) }
                 if let placeholderColor {
-                    guard foreground == placeholderColor else { return (.draft, nil) }
+                    guard foreground == placeholderColor else { return .init(readiness: .draft, issue: nil) }
                 } else {
                     placeholderColor = foreground
                 }
             }
-            return (placeholderColor != nil ? .ready : .draft, nil)
+            return .init(readiness: placeholderColor != nil ? .ready : .draft, issue: nil)
         }
-        return (body.isEmpty ? .ready : .draft, nil)
+        return .init(readiness: body.isEmpty ? .ready : .draft, issue: nil)
+    }
+
+    private enum StartupScreenState {
+        case normal
+        case busy
+        case splashSkeleton
+    }
+
+    private static func startupScreenState(
+        composer: AgentWorkflowComposer,
+        before row: Int,
+        text: (Int) -> String
+    ) -> StartupScreenState {
+        guard
+            let bannerPrefix = composer.startupBannerPrefix,
+            !bannerPrefix.isEmpty,
+            row > 1 else { return .normal }
+        guard
+            let bannerRow = (0..<(row - 1)).first(where: {
+                text($0).trimmingCharacters(in: .whitespaces).hasPrefix(bannerPrefix)
+            }) else { return .normal }
+        // Only match the initial splash screen; non-empty content above the banner
+        // means the session has already scrolled into real conversation output.
+        guard (0..<bannerRow).allSatisfy({ text($0).trimmingCharacters(in: .whitespaces).isEmpty }) else {
+            return .normal
+        }
+        let statusLine = text(bannerRow + 1).trimmingCharacters(in: .whitespaces)
+        if let busyHeader = composer.startupHeaderBusyLine, statusLine == busyHeader {
+            return .busy
+        }
+        let busyBodySet = Set(composer.startupBodyBusyLines)
+        var sawBusyBody = false
+        for index in (bannerRow + 2)..<row {
+            let trimmed = text(index).trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                continue
+            }
+            if busyBodySet.contains(trimmed) {
+                sawBusyBody = true
+            } else {
+                return .normal
+            }
+        }
+        return sawBusyBody ? .busy : .splashSkeleton
     }
 }

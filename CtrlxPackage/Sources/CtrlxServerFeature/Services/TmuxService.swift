@@ -35,6 +35,30 @@ enum TmuxError: Error, LocalizedError {
             return "tmux command failed: \(message)"
         }
     }
+
+    /// Whether this error confirms the inspected tmux pane/window/session disappeared
+    /// or changed identity mid-query (distinct from tmux being unavailable or failing).
+    var indicatesMissingOrChangedPane: Bool {
+        switch self {
+        case .invalidPane:
+            return true
+        case let .commandFailed(message):
+            let lower = message.lowercased()
+            return lower.contains("can't find pane")
+                || lower.contains("can't find window")
+                || lower.contains("can't find session")
+                || lower.contains("no server running")
+                || lower.contains("no sessions")
+                || lower.contains("no current target")
+                || lower.contains("the terminal changed while resolving")
+                || lower.contains("the terminal changed before input arrived")
+        case .tmuxNotFound,
+             .invalidSessionName,
+             .sessionAlreadyExists,
+             .invalidWindowOrder:
+            return false
+        }
+    }
 }
 
 /// Outcome of a single refresh attempt against tmux. Encapsulates the decision
