@@ -35,6 +35,9 @@ struct AgentWorkflowAgentListView: View {
     @State private var changing = false
     @State private var authorizationRun: AgentWorkflowRunState?
     @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
+    @State private var backgroundResultIDs: [UUID] = []
+    @State private var pendingContinueRetry: AgentWorkflowRetryConfirmation?
+    @State private var authorizationRetryConfirmation: AgentWorkflowRetryConfirmation?
     @State private var refreshGeneration = 0
     @State private var error: String?
     @State private var controlError: String?
@@ -269,6 +272,25 @@ struct AgentWorkflowAgentListView: View {
                 }
             }
         }
+        .confirmationDialog(
+            "Continue workflow and retry failed steps?",
+            isPresented: Binding(get: { pendingContinueRetry != nil }, set: {
+                if !$0 {
+                    pendingContinueRetry = nil
+                }
+            })
+        ) {
+            if let confirmation = pendingContinueRetry {
+                Button("Continue and retry") {
+                    pendingContinueRetry = nil
+                    continueRun(confirmedRetry: confirmation)
+                }
+                .disabled(changing || !endpoint.isConnected)
+                .accessibilityIdentifier("workflow-agent-confirm-continue-retry")
+            }
+        } message: {
+            Text(pendingContinueRetry?.message ?? "Failed steps in this round will be retried. Already succeeded steps will not be rerun.")
+        }
         .alert("Workflow control", isPresented: Binding(get: { controlError != nil }, set: {
             if !$0 {
                 controlError = nil
@@ -289,14 +311,18 @@ struct AgentWorkflowAgentListView: View {
         .sheet(isPresented: Binding(get: { authorizationRun != nil }, set: {
             if !$0 {
                 authorizationRun = nil
+                authorizationRetryConfirmation = nil
             }
         })) {
             if authorizationRun != nil {
                 AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isConnected, cancel: {
                     authorizationRun = nil
+                    authorizationRetryConfirmation = nil
                 }, confirm: { expiresAt in
+                    let confirmedRetry = authorizationRetryConfirmation
                     authorizationRun = nil
-                    continueRun(authorizationExpiresAt: expiresAt)
+                    authorizationRetryConfirmation = nil
+                    continueRun(authorizationExpiresAt: expiresAt, confirmedRetry: confirmedRetry)
                 })
             }
         }
@@ -317,7 +343,7 @@ struct AgentWorkflowAgentListView: View {
     }
 
     private func refresh() async {
-        guard !loading, !changing, authorizationRun == nil, configurationAction == nil, reviewingBackgroundResult == nil, !showingNewWorkflowPicker, reviewingApprovalRun == nil else { return }
+        guard !loading, !changing, authorizationRun == nil, pendingContinueRetry == nil, configurationAction == nil, reviewingBackgroundResult == nil, !showingNewWorkflowPicker, reviewingApprovalRun == nil else { return }
         refreshGeneration += 1
         let generation = refreshGeneration
         loading = true
@@ -331,17 +357,22 @@ struct AgentWorkflowAgentListView: View {
             let runs = value.runs.filter { $0.agentIDs?.contains(agentID) == true }.sorted { $0.createdAt > $1.createdAt }
             let selected = runs.first(where: { !$0.status.isTerminal }) ?? runs.first
             let detail: AgentWorkflowRunState?
+            let bgIDs: [UUID]
             if let selected {
-                guard let state = try await endpoint.request(.run(selected.id), hostID: value.hostID).run else {
+                let response = try await endpoint.request(.run(selected.id), hostID: value.hostID)
+                guard let state = response.run else {
                     throw AgentWorkflowError("The Host did not return this workflow.")
                 }
                 detail = state
+                bgIDs = response.backgroundResultInvocationIDs ?? []
             } else {
                 detail = nil
+                bgIDs = []
             }
             try Task.checkCancellation()
             guard generation == refreshGeneration else { return }
             featuredRun = detail
+            backgroundResultIDs = bgIDs
             overview = value
             error = nil
         } catch is CancellationError {
@@ -356,6 +387,10 @@ struct AgentWorkflowAgentListView: View {
     private func change() {
         guard !changing, let run = featuredRun, let overview else { return }
         if run.summary.status == .paused {
+            if backgroundResultIDs.isEmpty, let confirmation = run.retryConfirmation(hostID: overview.hostID) {
+                pendingContinueRetry = confirmation
+                return
+            }
             continueRun()
             return
         }
@@ -371,22 +406,39 @@ struct AgentWorkflowAgentListView: View {
         }
     }
 
-    private func continueRun(authorizationExpiresAt: Date? = nil) {
+    private func continueRun(authorizationExpiresAt: Date? = nil, confirmedRetry: AgentWorkflowRetryConfirmation? = nil) {
         guard !changing, let run = featuredRun, let overview else { return }
+        if let confirmedRetry, confirmedRetry.hostID != overview.hostID || confirmedRetry.runID != run.summary.id {
+            if let fresh = run.retryConfirmation(hostID: overview.hostID) {
+                pendingContinueRetry = fresh
+            }
+            return
+        }
         changing = true
         refreshGeneration += 1
         Task {
             defer { changing = false }
             do {
-                let response = try await endpoint.continueWorkflow(runID: run.summary.id, hostID: overview.hostID, authorizationExpiresAt: authorizationExpiresAt)
+                let response = try await endpoint.continueWorkflow(
+                    runID: run.summary.id,
+                    hostID: overview.hostID,
+                    authorizationExpiresAt: authorizationExpiresAt,
+                    confirmedRetry: confirmedRetry
+                )
                 try Task.checkCancellation()
                 featuredRun = response.run
+                backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
                 controlError = nil
                 error = nil
                 if let invocation = response.backgroundResultInvocation {
                     reviewingBackgroundResult = invocation
-                } else if let updated = response.run, updated.summary.status == .paused, !updated.summary.requiresActionReview, updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
-                    authorizationRun = updated
+                } else if let updated = response.run, updated.summary.status == .paused, !updated.summary.requiresActionReview {
+                    if let freshRetry = updated.retryConfirmation(hostID: overview.hostID), freshRetry != confirmedRetry {
+                        pendingContinueRetry = freshRetry
+                    } else if updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
+                        authorizationRetryConfirmation = confirmedRetry
+                        authorizationRun = updated
+                    }
                 }
             } catch {
                 if !Task.isCancelled {

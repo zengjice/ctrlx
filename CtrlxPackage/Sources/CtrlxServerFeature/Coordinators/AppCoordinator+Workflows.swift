@@ -152,6 +152,10 @@ extension AppCoordinator {
             let recovery = AgentWorkflowResultRecovery(store: store, inspect: { [weak self] instance in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
+            }, inspectReadiness: { [weak self] instance in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                let verified = try await inspectWorkflowInstance(instance, verifyNativeWriter: true)
+                return try await inspectWorkflowReadiness(verified)
             }, provider: { [weak self] pluginID in
                 await self?.pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
             }, synchronizeIngress: { [weak self] in

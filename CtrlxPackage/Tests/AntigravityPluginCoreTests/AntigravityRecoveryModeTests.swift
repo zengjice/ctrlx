@@ -169,4 +169,143 @@ struct AntigravityRecoveryModeTests {
             #expect(forked.command.command == active.path)
         }
     }
+
+    @Test("Explicit manual resume launches unverified Antigravity descriptors with guaranteed safe standalone display settings", arguments: ["1.6.1", "1.5.32"])
+    func manualResumeGuaranteesSafeStandaloneSettings(targetVersion: String) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let id = UUID().uuidString
+        let reconstructed = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: nil)
+        #expect(reconstructed.automaticResumeUnavailableReason == AntigravityPluginCore.unverifiedStartupOptionsReason)
+        #expect(await core.automaticResumeUnavailableReason(reconstructed, currentVersion: targetVersion) != nil)
+        #expect(await core.canManuallyResume(reconstructed, unavailableCaptureReason: AntigravityPluginCore.unverifiedStandaloneReason))
+        #expect(await core.allowsHistoryRecovery(unavailableCaptureReason: nil))
+        #expect(await core.allowsHistoryRecovery(unavailableCaptureReason: AntigravityPluginCore.unverifiedStandaloneReason))
+
+        // Strict automatic / exit-and-resume path remains refused.
+        await #expect(throws: AgentResumeConfigurationError.self) { try await core.commandForResume(reconstructed) }
+        await #expect(throws: AgentResumeConfigurationError.self) { try await core.commandForExitAndResume(reconstructed) }
+
+        // Even if an unverified descriptor carried altScreenMode:never or showFeedbackSurvey:true,
+        // manual resume explicitly overrides display settings safely.
+        let unsafeDisplay = AgentResumeDescriptor(
+            pluginID: "antigravity",
+            sessionID: id,
+            projectPath: "/project",
+            configurationRoot: "/fixture/.gemini",
+            usesDefaultConfiguration: false,
+            executable: "/fixture/agy",
+            cliVersion: nil,
+            sourceProcessVersion: nil,
+            arguments: ["--settings", #"{"altScreenMode":"never","showFeedbackSurvey":true}"#, "--model", "gemini-4-neon-low"],
+            automaticResumeUnavailableReason: AntigravityPluginCore.unverifiedStartupOptionsReason
+        )
+        try await withDependencies {
+            $0[AntigravitySessionClient.self].verify = { _, actual in #expect(actual == id) }
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data(targetVersion.utf8), stderr: Data()) }
+        } operation: {
+            let launch = try await core.commandForManualResume(unsafeDisplay)
+            let is16 = targetVersion.hasPrefix("1.6.")
+            #expect(launch.command.args.contains("--no-server") == is16)
+            #expect(launch.command.args.suffix(4) == ["--model", "gemini-4-neon-low", "--conversation", id])
+            let settingsJSON = try #require(launch.command.args.first { $0.hasPrefix("{") })
+            let settings = try #require(AntigravityPluginCore.safeInlineSettings(settingsJSON))
+            #expect(settings["altScreenMode"] as? String == "always")
+            #expect(settings["showFeedbackSurvey"] as? Bool == false)
+            #expect((settings["agentViewOnStart"] as? Bool) == (is16 ? false : nil))
+        }
+    }
+
+    @Test("Dangerous Antigravity capture configurations set blocksManualResume and remain blocked in manual resume")
+    func dangerousCaptureRefusalsBlockManualResume() async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let id = UUID().uuidString
+        let blockedInvocations: [AgentResumeInvocation] = [
+            .init(executable: "/fixture/agy", arguments: Self.standalone, configurationRoots: ["ANTIGRAVITY_APP_DATA_DIR": "/custom/app"], version: "1.6.0", processVersion: "1.6.0"),
+            .init(executable: "/fixture/agy", arguments: ["--settings", #"{"apiKey":"raw-secret-must-not-leak"}"#], version: "1.6.0", processVersion: "1.6.0"),
+            .init(executable: "/fixture/agy", arguments: ["server"], version: "1.6.0", processVersion: "1.6.0"),
+            .init(executable: "/fixture/agy", arguments: ["agentview"], version: "1.6.0", processVersion: "1.6.0"),
+            // Unmanaged Gemini key combined with unverified 1.6 launch must NOT degrade into unverifiedStandaloneReason.
+            .init(executable: "/fixture/agy", arguments: ["--settings", #"{"modelProvider":"gemini"}"#], version: "1.6.0", processVersion: "1.6.0"),
+            // Env-only unmanaged GEMINI_API_KEY (without inline modelProvider or CtrlX provider marker) must also be blocked.
+            .init(executable: "/fixture/agy", arguments: [], version: "1.6.0", processVersion: "1.6.0", hasGeminiAPIKey: true),
+            // Unknown providerID must be blocked immediately at capture.
+            .init(executable: "/fixture/agy", arguments: Self.standalone, providerID: "unknown-provider", version: "1.6.0", processVersion: "1.6.0"),
+            // Custom ANTIGRAVITY_GEMINI_DIR without verified standalone flags must not degrade to default ~/.gemini history recovery.
+            .init(executable: "/fixture/agy", arguments: [], configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": "/custom/gemini"], version: "1.6.0", processVersion: "1.6.0"),
+        ]
+        for invocation in blockedInvocations {
+            do {
+                _ = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: invocation)
+                Issue.record("Expected dangerous invocation to be rejected")
+            } catch let error as AgentResumeConfigurationError {
+                #expect(error.blocksManualResume)
+                #expect(!error.localizedDescription.contains("raw-secret-must-not-leak"))
+                #expect(await !core.allowsHistoryRecovery(unavailableCaptureReason: error.localizedDescription))
+            }
+        }
+
+        // Unmanaged Gemini key (inline or env-only) on a valid standalone launch returns a descriptor that blocks manual resume.
+        let unmanaged = try await core.recoveryDescriptor(
+            sessionID: id,
+            projectPath: "/project",
+            invocation: .init(executable: "/fixture/agy", arguments: ["--settings", #"{"modelProvider":"gemini"}"#], version: "1.5.32", processVersion: "1.5.32")
+        )
+        #expect(await !core.canManuallyResume(unmanaged, unavailableCaptureReason: nil))
+        await #expect(throws: AgentResumeConfigurationError.self) { try await core.commandForManualResume(unmanaged) }
+
+        let envOnlyUnmanaged = try await core.recoveryDescriptor(
+            sessionID: id,
+            projectPath: "/project",
+            invocation: .init(executable: "/fixture/agy", arguments: Self.standalone, version: "1.6.0", processVersion: "1.6.0", hasGeminiAPIKey: true)
+        )
+        #expect(envOnlyUnmanaged.automaticResumeUnavailableReason != nil)
+        #expect(await !core.canManuallyResume(envOnlyUnmanaged, unavailableCaptureReason: nil))
+        await #expect(throws: AgentResumeConfigurationError.self) { try await core.commandForManualResume(envOnlyUnmanaged) }
+
+        // CtrlX-managed Gemini provider with GEMINI_API_KEY remains allowed.
+        let managedGemini = try await core.recoveryDescriptor(
+            sessionID: id,
+            projectPath: "/project",
+            invocation: .init(executable: "/fixture/agy", arguments: Self.standalone, providerID: "gemini", version: "1.6.0", processVersion: "1.6.0", hasGeminiAPIKey: true)
+        )
+        #expect(managedGemini.automaticResumeUnavailableReason == nil)
+        #expect(await core.canManuallyResume(managedGemini, unavailableCaptureReason: nil))
+
+        // Unknown providerID on a persisted descriptor is blocked during pre-check without reaching authenticated().
+        let unknownProvider = AgentResumeDescriptor(
+            pluginID: "antigravity",
+            sessionID: id,
+            projectPath: "/project",
+            configurationRoot: "/fixture/.gemini",
+            usesDefaultConfiguration: false,
+            executable: "/fixture/agy",
+            arguments: Self.standalone,
+            automaticResumeUnavailableReason: nil,
+            providerID: "unknown-provider"
+        )
+        let unknownReason = try #require(await core.manualResumeUnavailableReason(unknownProvider, unavailableCaptureReason: nil))
+        #expect(!unknownReason.contains("Choose Resume"))
+        #expect(await !core.canManuallyResume(unknownProvider, unavailableCaptureReason: nil))
+        await #expect(throws: AgentResumeConfigurationError.self) { try await core.commandForManualResume(unknownProvider) }
+
+        // Tampered descriptor without automaticResumeUnavailableReason still fails independent safety checks.
+        let tamperedUnmanaged = AgentResumeDescriptor(
+            pluginID: "antigravity",
+            sessionID: id,
+            projectPath: "/project",
+            configurationRoot: "/fixture/.gemini",
+            usesDefaultConfiguration: false,
+            executable: "/fixture/agy",
+            arguments: ["--settings", #"{"modelProvider":"gemini"}"#],
+            automaticResumeUnavailableReason: nil,
+            providerID: "cli"
+        )
+        #expect(await !core.canManuallyResume(tamperedUnmanaged, unavailableCaptureReason: nil))
+        await #expect(throws: AgentResumeConfigurationError.self) { try await core.commandForManualResume(tamperedUnmanaged) }
+
+        // Legacy capture refusal strings also block canManuallyResume even on an older reconstructed descriptor.
+        let legacyDescriptor = try await core.recoveryDescriptor(sessionID: id, projectPath: "/project", invocation: nil)
+        #expect(await !core.canManuallyResume(legacyDescriptor, unavailableCaptureReason: "Custom Antigravity app-data directories must be resumed in the terminal."))
+        #expect(await !core.canManuallyResume(legacyDescriptor, unavailableCaptureReason: "A native subcommand must be restored in its own terminal: server"))
+    }
 }

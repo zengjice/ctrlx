@@ -45,8 +45,22 @@ struct AgentWorkflowRunView: View {
     @State private var taskRefresh = 0
     @State private var detailVisible = false
     @State private var supportsNotificationRead = false
+    private struct RetryInvocationSelection: Identifiable {
+        let nodeName: String
+        let invocation: AgentWorkflowInvocationSummary
+        var id: UUID {
+            invocation.id
+        }
+    }
+
     @State private var backgroundResultIDs: [UUID] = []
+    @State private var recoverableUncertainIDs: [UUID] = []
+    @State private var latestReplyIDs: [UUID] = []
     @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
+    @State private var reviewingLatestReply: AgentWorkflowInvocationSummary?
+    @State private var confirmingRetryStep: RetryInvocationSelection?
+    @State private var pendingContinueRetry: AgentWorkflowRetryConfirmation?
+    @State private var authorizationRetryConfirmation: AgentWorkflowRetryConfirmation?
     @State private var notificationReadError: String?
     @Dependency(\.continuousClock) private var clock
     @Dependency(ClipboardClient.self) private var clipboard
@@ -107,10 +121,24 @@ struct AgentWorkflowRunView: View {
                 Section("Steps · current round") {
                     ForEach(state.nodes) { node in
                         stepRow(node, state: state)
-                        if let call = node.invocation, state.summary.status == .paused, backgroundResultIDs.contains(call.id) {
-                            Button("Review saved background reply…") { reviewingBackgroundResult = call }
+                        if let call = node.invocation, state.summary.status == .paused {
+                            if backgroundResultIDs.contains(call.id) {
+                                Button("Review saved background reply…") { reviewingBackgroundResult = call }
+                                    .disabled(changing || !endpoint.isReady)
+                                    .accessibilityIdentifier("workflow-review-background-\(call.id)")
+                            }
+                            if latestReplyIDs.contains(call.id) {
+                                Button("Review latest reply…") { reviewingLatestReply = call }
+                                    .disabled(changing || !endpoint.isReady)
+                                    .accessibilityIdentifier("workflow-review-latest-\(call.id)")
+                            }
+                            if node.requiresApproval != true, recoverableUncertainIDs.contains(call.id) {
+                                Button("Mark for retry…") {
+                                    confirmingRetryStep = .init(nodeName: node.name, invocation: call)
+                                }
                                 .disabled(changing || !endpoint.isReady)
-                                .accessibilityIdentifier("workflow-review-background-\(call.id)")
+                                .accessibilityIdentifier("workflow-mark-retry-\(call.id)")
+                            }
                         }
                     }
                 }
@@ -153,7 +181,7 @@ struct AgentWorkflowRunView: View {
                     let title = paused ? "Continue workflow" : "Pause workflow"
                     Button {
                         if paused {
-                            continueRun()
+                            requestContinueRun()
                         } else {
                             change(.pause(runID, expectedRevision: state.summary.revision))
                         }
@@ -197,6 +225,44 @@ struct AgentWorkflowRunView: View {
                 Button("Delete run", role: .destructive) { change(.deleteRun(runID, expectedRevision: state.summary.revision)) }
             }
         } message: { Text("The configuration and Agent tabs stay available.") }
+        .confirmationDialog(
+            "Mark \(confirmingRetryStep?.nodeName ?? "this step") for retry?",
+            isPresented: Binding(get: { confirmingRetryStep != nil }, set: {
+                if !$0 {
+                    confirmingRetryStep = nil
+                }
+            })
+        ) {
+            if let state, let target = confirmingRetryStep {
+                Button("Mark for retry", role: .destructive) {
+                    confirmingRetryStep = nil
+                    change(.retryUncertainStep(runID: runID, invocationID: target.invocation.id, expectedRevision: state.summary.revision))
+                }
+                .disabled(changing || !endpoint.isReady)
+                .accessibilityIdentifier("workflow-confirm-mark-retry")
+            }
+        } message: {
+            Text("The current attempt stays in handoff history as failed. Nothing is sent until you choose Continue, which retries failed steps without rerunning already succeeded steps.")
+        }
+        .confirmationDialog(
+            "Continue workflow and retry failed steps?",
+            isPresented: Binding(get: { pendingContinueRetry != nil }, set: {
+                if !$0 {
+                    pendingContinueRetry = nil
+                }
+            })
+        ) {
+            if let confirmation = pendingContinueRetry {
+                Button("Continue and retry") {
+                    pendingContinueRetry = nil
+                    continueRun(confirmedRetry: confirmation)
+                }
+                .disabled(changing || !endpoint.isReady)
+                .accessibilityIdentifier("workflow-confirm-continue-retry")
+            }
+        } message: {
+            Text(pendingContinueRetry?.message ?? "Failed steps in this round will be retried. Already succeeded steps will not be rerun.")
+        }
         .sheet(item: $reviewingAction) { review in
             let snapshot = review.snapshot
             if let id = snapshot.summary.pendingApprovalID, let approval = snapshot.approvals?[id] {
@@ -209,9 +275,12 @@ struct AgentWorkflowRunView: View {
         .sheet(isPresented: $renewingAuthorization) {
             AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isReady, cancel: {
                 renewingAuthorization = false
+                authorizationRetryConfirmation = nil
             }, confirm: { expiresAt in
+                let confirmedRetry = authorizationRetryConfirmation
                 renewingAuthorization = false
-                continueRun(authorizationExpiresAt: expiresAt)
+                authorizationRetryConfirmation = nil
+                continueRun(authorizationExpiresAt: expiresAt, confirmedRetry: confirmedRetry)
             })
         }
         .sheet(isPresented: $showingRunAgain) {
@@ -246,7 +315,24 @@ struct AgentWorkflowRunView: View {
                 AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: invocation.id, accepted: { updated in
                     state = updated
                     backgroundResultIDs.removeAll { $0 == invocation.id }
+                    recoverableUncertainIDs.removeAll { $0 == invocation.id }
+                    latestReplyIDs.removeAll { $0 == invocation.id }
                     taskRefresh += 1
+                    Task { await refresh() }
+                })
+            }
+        }
+        .sheet(item: $reviewingLatestReply) { invocation in
+            NavigationStack {
+                AgentWorkflowLatestReplyView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: invocation.id, accepted: { response in
+                    if let updated = response.run {
+                        state = updated
+                    }
+                    backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
+                    recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
+                    latestReplyIDs = response.latestReplyInvocationIDs ?? []
+                    taskRefresh += 1
+                    Task { await refresh() }
                 })
             }
         }
@@ -388,7 +474,7 @@ struct AgentWorkflowRunView: View {
                     HStack(spacing: 12) {
                         if state.summary.status == .paused {
                             if !state.summary.requiresActionReview {
-                                Button(state.summary.authorizationExpiresAt <= Date() ? "Renew & continue…" : "Continue", action: continueRun)
+                                Button(state.summary.authorizationExpiresAt <= Date() ? "Renew & continue…" : "Continue", action: requestContinueRun)
                                     .buttonStyle(.borderedProminent)
                             }
                         } else {
@@ -561,7 +647,8 @@ struct AgentWorkflowRunView: View {
                 Text(issue).foregroundStyle(.orange)
             }
             if node.kind == .agent, node.invocation?.operatorConfirmedAt != nil {
-                Text("Saved reply confirmed by operator").font(.caption).foregroundStyle(.secondary)
+                Text("Reply confirmed by operator").font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("workflow-operator-confirmed-row")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -594,6 +681,8 @@ struct AgentWorkflowRunView: View {
             guard !changing, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
             supportsNotificationRead = response.supportsNotificationRead == true
             backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
+            recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
+            latestReplyIDs = response.latestReplyInvocationIDs ?? []
             if let seen = state?.notification, seen.viewedAt != nil, seen.target == updated.notification?.target {
                 updated.notification?.viewedAt = seen.viewedAt
             }
@@ -647,11 +736,16 @@ struct AgentWorkflowRunView: View {
         }
     }
 
-    private func continueRun() {
-        continueRun(authorizationExpiresAt: nil)
+    private func requestContinueRun() {
+        guard let state, !changing, state.summary.status == .paused else { return }
+        if backgroundResultIDs.isEmpty, let confirmation = state.retryConfirmation(hostID: hostID) {
+            pendingContinueRetry = confirmation
+            return
+        }
+        continueRun()
     }
 
-    private func continueRun(authorizationExpiresAt: Date?) {
+    private func continueRun(authorizationExpiresAt: Date? = nil, confirmedRetry: AgentWorkflowRetryConfirmation? = nil) {
         guard let state, !changing else { return }
         guard state.summary.status == .paused else { return }
         let requestedRoundLimit = roundLimit == state.summary.roundLimit ? nil : roundLimit
@@ -659,15 +753,28 @@ struct AgentWorkflowRunView: View {
         Task {
             defer { changing = false }
             do {
-                let response = try await endpoint.continueWorkflow(runID: runID, hostID: hostID, roundLimit: requestedRoundLimit, authorizationExpiresAt: authorizationExpiresAt)
+                let response = try await endpoint.continueWorkflow(
+                    runID: runID,
+                    hostID: hostID,
+                    roundLimit: requestedRoundLimit,
+                    authorizationExpiresAt: authorizationExpiresAt,
+                    confirmedRetry: confirmedRetry
+                )
                 try Task.checkCancellation()
                 self.state = response.run
                 backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
+                recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
+                latestReplyIDs = response.latestReplyInvocationIDs ?? []
                 error = nil
                 if let invocation = response.backgroundResultInvocation {
                     reviewingBackgroundResult = invocation
-                } else if let updated = response.run, updated.summary.status == .paused, !updated.summary.requiresActionReview, updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
-                    renewingAuthorization = true
+                } else if let updated = response.run, updated.summary.status == .paused, !updated.summary.requiresActionReview {
+                    if let freshRetry = updated.retryConfirmation(hostID: hostID), freshRetry != confirmedRetry {
+                        pendingContinueRetry = freshRetry
+                    } else if updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
+                        authorizationRetryConfirmation = confirmedRetry
+                        renewingAuthorization = true
+                    }
                 }
             } catch {
                 if !Task.isCancelled {
@@ -687,6 +794,9 @@ struct AgentWorkflowRunView: View {
                 if let updated = response.run {
                     state = updated
                 }
+                backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
+                recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
+                latestReplyIDs = response.latestReplyInvocationIDs ?? []
                 if case .deleteRun = operation {
                     if let onDeleted {
                         onDeleted()
@@ -870,8 +980,9 @@ private struct AgentWorkflowInvocationView: View {
                     Divider()
                 }
                 if part == .result, invocation.operatorConfirmedAt != nil {
-                    Text("Saved reply confirmed by operator; original background completion was not verified.")
+                    Text("Reply confirmed by operator; native Stop completion was not verified.")
                         .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("workflow-operator-confirmed-notice")
                 }
                 if let error {
                     Text(error).foregroundStyle(.red)

@@ -185,6 +185,9 @@ extension AppCoordinator {
                             }
                         } catch is CancellationError {
                             throw CancellationError()
+                        } catch let error as AgentResumeConfigurationError where error.blocksManualResume {
+                            recoveryAgentDescriptors.removeValue(forKey: pane.id)
+                            WorkspaceAgentCapture.recordManualResumeBlocked(error.localizedDescription, in: &pane)
                         } catch {
                             // Native history can appear after SessionStart. A failed
                             // read must be retried by the next checkpoint.

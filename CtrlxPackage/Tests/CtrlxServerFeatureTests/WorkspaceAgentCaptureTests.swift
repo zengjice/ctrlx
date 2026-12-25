@@ -159,4 +159,51 @@ struct WorkspaceAgentCaptureTests {
         WorkspaceAgentCapture.recordIdentity(identity, in: &pane)
         #expect(pane.savedAgentIdentityInvalidated == nil)
     }
+
+    @Test("Manual-resume security refusals persist across checkpoints, decode backward-compatibly, and clear only on replacement or verified capture")
+    func manualResumeBlockedReasonLifecycle() async throws {
+        var (pane, state, identity) = try fixture()
+        let descriptor = try #require(pane.agent)
+        WorkspaceAgentCapture.recordManualResumeBlocked("Custom Antigravity app-data directories must be resumed in the terminal.", in: &pane)
+        #expect(pane.agent == nil)
+        #expect(pane.manualResumeBlockedReason == "Custom Antigravity app-data directories must be resumed in the terminal.")
+        #expect(pane.unavailableAgentReason == pane.manualResumeBlockedReason)
+
+        // Legacy JSON without manualResumeBlockedReason decodes cleanly.
+        var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(pane)) as? [String: Any])
+        json.removeValue(forKey: "manualResumeBlockedReason")
+        let legacy = try JSONDecoder().decode(WorkspaceRecoveryPane.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(legacy.manualResumeBlockedReason == nil && legacy.unavailableAgentReason == pane.unavailableAgentReason)
+
+        // Topology checkpoint retains manualResumeBlockedReason.
+        var source = WorkspaceRecoveryStoreTests.snapshot()
+        source.sessions[0].windows[0].panes[0] = pane
+        let store = WorkspaceRecoveryStore.inMemory(source)
+        var live = WorkspaceTmuxState(serverID: source.serverID, sessions: source.sessions)
+        live.sessions[0].windows[0].panes[0].manualResumeBlockedReason = nil
+        live.sessions[0].windows[0].panes[0].unavailableAgentReason = nil
+        let captured = live
+        let boot = source.bootID
+        let recovery = WorkspaceRecoveryController(
+            store: store, tmux: .init(capture: { captured }, restore: { _ in throw WorkspaceRecoveryError("Unexpected restore") }),
+            system: .init(bootID: { boot }, directoryExists: { _ in true }, pathExists: { _ in true }),
+            mode: { .layoutAndAgents }, captureExtras: { $0 }, present: { _, _ in },
+            resumeAgents: { snapshot, _, _, _ in (snapshot, []) }
+        )
+        await recovery.start(periodic: false)
+        await recovery.checkpoint()
+        let saved = try #require(try await store.load()?.sessions[0].windows[0].panes[0])
+        #expect(saved.manualResumeBlockedReason == pane.manualResumeBlockedReason)
+        await recovery.stop()
+
+        // Verified capture clears the refusal; replacement invalidation also clears it.
+        var clearedByRecord = pane
+        WorkspaceAgentCapture.record(descriptor, identity: identity, in: &clearedByRecord)
+        #expect(clearedByRecord.manualResumeBlockedReason == nil && clearedByRecord.unavailableAgentReason == nil)
+
+        var clearedByReplacement = pane
+        state.agentSession = nil
+        #expect(WorkspaceAgentCapture.invalidateChangedAgent(&clearedByReplacement, state: state, detected: nil, scanAvailable: true, runtimeID: { _ in nil }))
+        #expect(clearedByReplacement.manualResumeBlockedReason == nil && clearedByReplacement.unavailableAgentReason == nil)
+    }
 }

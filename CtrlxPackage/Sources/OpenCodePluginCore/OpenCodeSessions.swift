@@ -72,6 +72,10 @@ extension OpenCodePluginCore: AgentSourceSessionForking, AgentSessionResuming {
         return try .init(pluginID: Self.pluginID, sessionID: sessionID, projectPath: projectPath, configurationRoot: root, usesDefaultConfiguration: roots.isEmpty, executable: invocation?.executable ?? command, cliVersion: invocation?.version, arguments: Self.capture(invocation?.arguments ?? []), automaticResumeUnavailableReason: invocation == nil ? "The OpenCode startup configuration has not been recorded." : nil, configurationRoots: roots)
     }
 
+    public func manualResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, unavailableCaptureReason _: String?) async -> String? {
+        descriptor.automaticResumeUnavailableReason
+    }
+
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
         guard descriptor.pluginID == Self.pluginID, descriptor.projectPath.hasPrefix("/"), descriptor.configurationRoot.hasPrefix("/") else {
             throw AgentResumeConfigurationError("Invalid OpenCode recovery configuration.")

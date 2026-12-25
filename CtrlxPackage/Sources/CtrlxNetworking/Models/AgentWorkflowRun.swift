@@ -304,27 +304,32 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
 
     /// Whether this invocation belongs to an explicit multi-turn step or an interrupted step
     /// that accepts general human/agent follow-up turns in the same tab.
+    /// Protected approval actions never accept cross-turn or continuation takeover.
     public func isMultiTurnStep(for invocation: AgentWorkflowInvocation) -> Bool {
-        definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
+        guard !definition.requiresApproval(invocation.nodeID) else { return false }
+        return definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
             || invocation.interruptedTurnID != nil
     }
 
     /// Whether this invocation may retain a persisted `stepTurn` in the ledger.
     public func allowsStepTurn(for invocation: AgentWorkflowInvocation) -> Bool {
-        isMultiTurnStep(for: invocation)
+        definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
+            || invocation.interruptedTurnID != nil
             || invocation.checkInPending == true
             || (invocation.checkInCount ?? 0) > 0
     }
 
     /// Whether this invocation may currently accept a follow-up submission in its tab.
     public func allowsStepContinuation(for invocation: AgentWorkflowInvocation) -> Bool {
-        isMultiTurnStep(for: invocation)
+        guard !definition.requiresApproval(invocation.nodeID) else { return false }
+        return isMultiTurnStep(for: invocation)
             || (invocation.checkInPending == true && invocation.pendingCheckInPrompt?.isEmpty == false)
     }
 
     /// Whether a specific native submission text is authorized to take over this invocation's turn.
     /// `replyEnded` steps accept only an unconsumed, exact Host-delivered progress check-in once.
     public func acceptsStepContinuation(for invocation: AgentWorkflowInvocation, submittedText: String) -> Bool {
+        guard !definition.requiresApproval(invocation.nodeID) else { return false }
         if isMultiTurnStep(for: invocation) {
             return true
         }

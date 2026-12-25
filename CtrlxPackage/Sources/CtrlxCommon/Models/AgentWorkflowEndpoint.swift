@@ -75,18 +75,45 @@ public struct AgentWorkflowEndpoint: Identifiable {
     }
 }
 
+struct AgentWorkflowRetryConfirmation: Equatable, Sendable {
+    let hostID: UUID
+    let runID: UUID
+    let revision: Int
+    let retryStepNames: [String]
+    let message: String
+}
+
 extension AgentWorkflowEndpoint {
-    func continueWorkflow(runID: UUID, hostID: UUID, roundLimit: Int? = nil, authorizationExpiresAt: Date? = nil) async throws -> AgentWorkflowResponse {
+    func continueWorkflow(
+        runID: UUID,
+        hostID: UUID,
+        roundLimit: Int? = nil,
+        authorizationExpiresAt: Date? = nil,
+        confirmedRetry: AgentWorkflowRetryConfirmation? = nil
+    ) async throws -> AgentWorkflowResponse {
         let current = try await request(.run(runID), hostID: hostID)
         try Task.checkCancellation()
         guard let state = current.run, state.summary.id == runID else { throw AgentWorkflowError("The Host did not return this workflow.") }
         guard state.summary.status == .paused, !state.summary.requiresActionReview, current.backgroundResultInvocation == nil else { return current }
+        let currentRetrySteps = state.retryableFailedStepNames
+        if let confirmedRetry {
+            guard
+                confirmedRetry.hostID == hostID,
+                confirmedRetry.runID == runID,
+                state.summary.revision == confirmedRetry.revision,
+                currentRetrySteps == confirmedRetry.retryStepNames else {
+                return current
+            }
+        } else if !currentRetrySteps.isEmpty {
+            return current
+        }
+        let expectedRevision = confirmedRetry?.revision ?? state.summary.revision
         let operation: ManageAgentWorkflows.Operation
         if let authorizationExpiresAt {
-            operation = .renewAndResume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit, authorizationExpiresAt: authorizationExpiresAt)
+            operation = .renewAndResume(runID, expectedRevision: expectedRevision, roundLimit: roundLimit, authorizationExpiresAt: authorizationExpiresAt)
         } else {
             guard state.summary.authorizationExpiresAt > Date() else { return current }
-            operation = .resume(runID, expectedRevision: state.summary.revision, roundLimit: roundLimit)
+            operation = .resume(runID, expectedRevision: expectedRevision, roundLimit: roundLimit)
         }
         do {
             let response = try await request(operation, hostID: hostID)
@@ -140,5 +167,54 @@ extension AgentWorkflowResponse {
 extension AgentWorkflowRunSummary {
     var requiresActionReview: Bool {
         pendingApprovalID != nil || blockedApprovedAction == true
+    }
+}
+
+extension AgentWorkflowRunState {
+    /// Current-round Agent steps that Continue will retry together.
+    var retryableFailedStepNames: [String] {
+        guard summary.status == .paused else { return [] }
+        return nodes.compactMap { node in
+            guard
+                node.kind == .agent,
+                node.requiresApproval != true,
+                !node.isSkipped,
+                let invocation = node.invocation,
+                invocation.round == summary.round,
+                invocation.status == .failed else { return nil }
+            return node.name
+        }
+    }
+
+    var succeededStepNamesInCurrentRound: [String] {
+        nodes.compactMap { node in
+            guard
+                let invocation = node.invocation,
+                invocation.round == summary.round,
+                invocation.status == .succeeded else { return nil }
+            return node.name
+        }
+    }
+
+    var continueRetryConfirmationMessage: String? {
+        let retrying = retryableFailedStepNames
+        guard !retrying.isEmpty else { return nil }
+        let succeeded = succeededStepNamesInCurrentRound
+        let retryList = retrying.joined(separator: ", ")
+        if succeeded.isEmpty {
+            return "Steps that will be retried: \(retryList).\nAlready succeeded steps will not be rerun."
+        }
+        return "Steps that will be retried: \(retryList).\nAlready succeeded steps (\(succeeded.joined(separator: ", "))) will not be rerun."
+    }
+
+    func retryConfirmation(hostID: UUID) -> AgentWorkflowRetryConfirmation? {
+        guard let message = continueRetryConfirmationMessage else { return nil }
+        return .init(
+            hostID: hostID,
+            runID: summary.id,
+            revision: summary.revision,
+            retryStepNames: retryableFailedStepNames,
+            message: message
+        )
     }
 }

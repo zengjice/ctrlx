@@ -152,4 +152,40 @@ struct AgentWorkflowModelTests {
         let definition = AgentWorkflowDefinition(name: "Invalid", hostID: UUID(), nodes: [node], edges: [], entryNodeID: node.id)
         #expect(throws: AgentWorkflowError.self) { try definition.validate() }
     }
+
+    @Test
+    func protectedApprovedActionForbidsContinuationTakeoverWhileKeepingStepTurnValidationCompatible() throws {
+        let hostID = UUID()
+        let publisher = AgentWorkflowInstance(
+            hostID: hostID, pluginID: "antigravity", processID: 42, processRuntimeID: "rt-1",
+            workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1", conversationID: UUID().uuidString, displayName: "Publisher", workingDirectory: "/work",
+            capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+        )
+        let action = AgentWorkflowNode(name: "Publish", agentInstanceID: publisher.id, input: .init(text: "Publish release"))
+        var definition = AgentWorkflowDefinition(name: "Release", hostID: hostID, nodes: [action], edges: [], entryNodeID: action.id)
+        try definition.insertApproval(before: action.id)
+        let run = AgentWorkflowRun(definition: definition, instances: [publisher], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        let callID = UUID()
+        var call = AgentWorkflowInvocation(
+            id: callID, nodeID: action.id, round: 1,
+            delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: publisher.id, sources: [], input: .init(text: "Publish")),
+            createdAt: Date()
+        )
+        call.nativeTurnID = "step-1"
+        call.interruptedTurnID = "step-1"
+        call.checkInPending = true
+        call.pendingCheckInPrompt = "Check progress"
+        #expect(definition.requiresApproval(action.id))
+        #expect(!run.isMultiTurnStep(for: call))
+        #expect(!run.allowsStepContinuation(for: call))
+        #expect(!run.acceptsStepContinuation(for: call, submittedText: "Check progress"))
+        #expect(!run.acceptsStepContinuation(for: call, submittedText: "Human follow-up"))
+        #expect(run.allowsStepTurn(for: call))
+        var paneRun = run
+        paneRun.status = .paused
+        call.status = .running
+        paneRun.invocations = [call]
+        #expect(AgentWorkflowPaneStatus(run: paneRun, hostID: hostID, paneID: publisher.workspacePane.paneID).canContinueInterruptedStep == nil)
+    }
 }

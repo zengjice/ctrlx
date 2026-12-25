@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AgentWorkflowWire {
-    public static let version = 15
+    public static let version = 16
     public static let maximumEncodedBytes = 256 * 1_024
     public static let imageEncodedBytes = 576 * 1_024
     public static let maximumDefinitionBytes = 128 * 1_024
@@ -67,6 +67,9 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case text(runID: UUID, invocationID: UUID, part: TextPart, offset: Int)
         case backgroundResult(runID: UUID, invocationID: UUID, offset: Int)
         case acceptBackgroundResult(runID: UUID, invocationID: UUID, expectedRevision: Int, sha256: String)
+        case retryUncertainStep(runID: UUID, invocationID: UUID, expectedRevision: Int)
+        case latestReply(runID: UUID, invocationID: UUID, offset: Int)
+        case acceptLatestReply(runID: UUID, invocationID: UUID, expectedRevision: Int, turnID: String, sha256: String)
         case decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool)
         case pause(UUID, expectedRevision: Int)
         case remindStep(runID: UUID, invocationID: UUID, expectedRevision: Int)
@@ -91,6 +94,8 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .checkInStep,
                  .resume,
                  .acceptBackgroundResult,
+                 .retryUncertainStep,
+                 .acceptLatestReply,
                  .decideApproval,
                  .renewAndResume,
                  .end,
@@ -354,6 +359,24 @@ public struct AgentWorkflowBackgroundResult: Codable, Equatable, Sendable {
     }
 }
 
+/// Identifies a verified idle native completed reply reviewed by an operator when
+/// no Stop hook settled the workflow invocation.
+public struct AgentWorkflowLatestReply: Codable, Equatable, Sendable {
+    public let invocationID: UUID
+    public let revision: Int
+    public let turnID: String
+    public let isFollowUpTurn: Bool
+    public let sha256: String
+
+    public init(invocationID: UUID, revision: Int, turnID: String, isFollowUpTurn: Bool, sha256: String) {
+        self.invocationID = invocationID
+        self.revision = revision
+        self.turnID = turnID
+        self.isFollowUpTurn = isFollowUpTurn
+        self.sha256 = sha256
+    }
+}
+
 /// A Host decision made before creating a run, not a transport/response failure.
 public struct AgentWorkflowStartRejection: Codable, Equatable, Sendable, LocalizedError {
     public struct Conflict: Codable, Equatable, Identifiable, Sendable {
@@ -395,6 +418,11 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     /// Only these invocations advertise the operator background-result operations.
     public var backgroundResultInvocationIDs: [UUID]?
     public var backgroundResult: AgentWorkflowBackgroundResult?
+    /// Invocations eligible for explicit operator mark-for-retry while paused.
+    public var recoverableUncertainInvocationIDs: [UUID]?
+    /// Invocations eligible for explicit operator latest-reply review while paused.
+    public var latestReplyInvocationIDs: [UUID]?
+    public var latestReply: AgentWorkflowLatestReply?
     public var attachments: [AgentWorkflowAttachment]?
     public var supportsAttachmentReading: Bool?
     public var supportsNotificationRead: Bool?

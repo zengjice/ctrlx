@@ -98,7 +98,15 @@ private actor WorkspaceAgentProcessReader {
     }
 
     private func invocation(_ startup: Startup, version: String?, processVersion: String? = nil) -> AgentResumeInvocation {
-        AgentResumeInvocation(executable: startup.executable, arguments: Array(startup.parsed.arguments.dropFirst()), configurationRoots: startup.parsed.configurationRoots, providerID: startup.parsed.providerID, version: version, processVersion: processVersion)
+        AgentResumeInvocation(
+            executable: startup.executable,
+            arguments: Array(startup.parsed.arguments.dropFirst()),
+            configurationRoots: startup.parsed.configurationRoots,
+            providerID: startup.parsed.providerID,
+            version: version,
+            processVersion: processVersion,
+            hasGeminiAPIKey: startup.parsed.hasGeminiAPIKey
+        )
     }
 
     private func verifyProcess(_ processID: String, _ runtimeID: String) throws {
@@ -250,6 +258,7 @@ enum WorkspaceAgentProcessArguments {
         var configurationRoots: [String: String]
         var providerID: String?
         var environment: [String: String] = [:]
+        var hasGeminiAPIKey = false
     }
 
     private static func isCaseSensitiveVolume(atPath path: String) -> Bool {
@@ -425,6 +434,14 @@ enum WorkspaceAgentProcessArguments {
                 roots["GOOGLE_APPLICATION_CREDENTIALS"] = location
             }
         }
-        return Parsed(executable: executable, arguments: arguments, configurationRoots: roots, providerID: providerID, environment: environment)
+        let hasGeminiAPIKey = environment["GEMINI_API_KEY"]?.isEmpty == false
+        return Parsed(
+            executable: executable,
+            arguments: arguments,
+            configurationRoots: roots,
+            providerID: providerID,
+            environment: environment,
+            hasGeminiAPIKey: hasGeminiAPIKey
+        )
     }
 }

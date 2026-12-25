@@ -36,6 +36,7 @@ final class WorkspaceAgentRecovery {
     let launch: (String, WorkspaceRecoveryPane, WorkspaceRecoveryAgentLaunch, AgentForkLaunch?) async throws -> Void
     // Keep the last attempt's cause during reconciliation without repeating native checks.
     private var pendingErrors: [UUID: String] = [:]
+    private var blockedManualResumePaneIDs: Set<UUID> = []
     private var recoveryAttemptID: UUID?
 
     init(
@@ -69,9 +70,11 @@ final class WorkspaceAgentRecovery {
         guard let attempt = snapshot.recovery, let serverID = result.state.serverID else { return (snapshot, []) }
         if recoveryAttemptID != attempt.id {
             pendingErrors.removeAll()
+            blockedManualResumePaneIDs.removeAll()
             recoveryAttemptID = attempt.id
         }
         pendingErrors = pendingErrors.filter { attempt.pendingAgentPaneIDs.contains($0.key) }
+        blockedManualResumePaneIDs = blockedManualResumePaneIDs.intersection(attempt.pendingAgentPaneIDs)
         await refresh()
         let current = Dictionary(result.state.sessions.flatMap(\.windows).flatMap(\.panes).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for (session, window, pane) in Self.orderedTargets(in: source) where attempt.pendingAgentPaneIDs.contains(pane.id) {
@@ -85,8 +88,9 @@ final class WorkspaceAgentRecovery {
             let requested = intent == .automatic || intent == .resume(pane.id) || intent == .useShell(pane.id)
             if requested {
                 pendingErrors[pane.id] = nil
+                blockedManualResumePaneIDs.remove(pane.id)
             }
-            let isShell = pane.agent == nil && pane.unavailableAgentReason == nil
+            let isShell = pane.agent == nil && pane.unavailableAgentReason == nil && pane.manualResumeBlockedReason == nil
             do {
                 let state = try await inspect(live.runtimeID)
                 guard state.identity == pane.id else { throw WorkspaceRecoveryError("The recovery pane identity changed.") }
@@ -131,7 +135,9 @@ final class WorkspaceAgentRecovery {
                 }
                 guard state.isPlaceholder else { throw WorkspaceRecoveryError("This terminal is not an owned recovery placeholder.") }
                 blocksInput = true
-                canResume = pane.agent != nil
+                if pane.manualResumeBlockedReason == nil, let existing = pane.agent, let agent = core(existing.pluginID) {
+                    canResume = await agent.canManuallyResume(existing, unavailableCaptureReason: pane.unavailableAgentReason)
+                }
                 canUseShell = !isShell
                 canRetry = isShell
                 guard directoryExists(pane.directory) else {
@@ -153,17 +159,42 @@ final class WorkspaceAgentRecovery {
                     canResume = false
                     throw WorkspaceRecoveryError("The previous Agent conversation is no longer associated with this terminal. Use Shell and choose the intended conversation.")
                 }
+                if let blocked = pane.manualResumeBlockedReason {
+                    canResume = false
+                    canRetry = false
+                    throw WorkspaceRecoveryError(Self.manualResumeUnavailableMessage(reason: blocked, sessionID: pane.agent?.sessionID ?? pane.agentIdentity?.source.sessionID))
+                }
                 var descriptor = pane.agent
                 if descriptor == nil, pane.savedAgentIdentityInvalidated == true {
                     throw WorkspaceRecoveryError("The previous Agent conversation is no longer associated with this terminal. Use Shell, then select the intended conversation from the Agent's history.")
                 }
-                canRetry = descriptor == nil
+                if
+                    descriptor == nil, let savedIdentity = pane.agentIdentity?.source,
+                    let agent = core(savedIdentity.pluginID),
+                    !(await agent.allowsHistoryRecovery(unavailableCaptureReason: pane.unavailableAgentReason)) {
+                    canResume = false
+                    canRetry = false
+                    throw WorkspaceRecoveryError(Self.manualResumeUnavailableMessage(
+                        reason: pane.unavailableAgentReason ?? "This Agent configuration must be resumed in its own terminal.",
+                        sessionID: savedIdentity.sessionID
+                    ))
+                }
+                canRetry = descriptor == nil && !blockedManualResumePaneIDs.contains(pane.id)
                 // Only startup/retry checks native history. The two-second
                 // reconciliation must not repeatedly scan missing histories.
                 if descriptor == nil, intent == .automatic || intent == .resume(pane.id) {
                     let sessionIDs = Set(source.sessions.filter { $0.windows.contains { $0.id == window.id } }.map(\.id))
                     if let saved = try await recoverySource(sessionIDs, window.id, pane.id) {
                         guard let agent = core(saved.pluginID) else { throw WorkspaceRecoveryError("The Agent plugin is disabled or unavailable. Enable it before resuming.") }
+                        guard await agent.allowsHistoryRecovery(unavailableCaptureReason: pane.unavailableAgentReason) else {
+                            blockedManualResumePaneIDs.insert(pane.id)
+                            canResume = false
+                            canRetry = false
+                            throw WorkspaceRecoveryError(Self.manualResumeUnavailableMessage(
+                                reason: pane.unavailableAgentReason ?? "This Agent configuration must be resumed in its own terminal.",
+                                sessionID: saved.sessionID
+                            ))
+                        }
                         let recovered = try await agent.recoveryDescriptor(sessionID: saved.sessionID, projectPath: pane.directory, invocation: nil)
                         try Task.checkCancellation()
                         let latest = try await inspect(live.runtimeID)
@@ -181,7 +212,7 @@ final class WorkspaceAgentRecovery {
                         }
                         snapshot = try await save(proposed)
                         descriptor = recovered
-                        canResume = true
+                        canResume = await agent.canManuallyResume(recovered, unavailableCaptureReason: pane.unavailableAgentReason)
                         canRetry = false
                     }
                 }
@@ -191,7 +222,16 @@ final class WorkspaceAgentRecovery {
                     }
                     throw WorkspaceRecoveryError("No verified conversation was saved before this terminal stopped. Use Shell, then select the original conversation from the Agent's history.\n\nLast capture: \(pane.unavailableAgentReason ?? "The conversation could not be identified.")")
                 }
-                guard let agent = core(descriptor.pluginID) else { throw WorkspaceRecoveryError("The Agent plugin is disabled or unavailable. Enable it before resuming.") }
+                guard let agent = core(descriptor.pluginID) else {
+                    canResume = false
+                    throw WorkspaceRecoveryError("The Agent plugin is disabled or unavailable. Enable it before resuming.")
+                }
+                let manualBlockReason = await agent.manualResumeUnavailableReason(descriptor, unavailableCaptureReason: pane.unavailableAgentReason)
+                canResume = manualBlockReason == nil
+                canRetry = false
+                if let manualBlockReason {
+                    throw WorkspaceRecoveryError(Self.manualResumeUnavailableMessage(reason: manualBlockReason, sessionID: descriptor.sessionID))
+                }
                 let manual = intent == .resume(pane.id)
                 if !manual, descriptor.executable == nil {
                     throw WorkspaceRecoveryError("The original conversation was found in Agent history. Its startup options and Provider selection were not saved. Choose Resume to reopen it using the current CLI defaults for that history configuration.")
@@ -205,7 +245,9 @@ final class WorkspaceAgentRecovery {
                     }
                     guard !matchingLaunch else { throw WorkspaceRecoveryError("The previous resume ended. Choose Resume to retry it explicitly.") }
                 }
-                let command = try await agent.commandForResume(descriptor)
+                let command = manual
+                    ? try await agent.commandForManualResume(descriptor)
+                    : try await agent.commandForResume(descriptor)
                 if !manual, let reason = await agent.automaticResumeUnavailableReason(descriptor, currentVersion: version(command.command.command)) {
                     throw WorkspaceRecoveryError(reason)
                 }
@@ -220,6 +262,9 @@ final class WorkspaceAgentRecovery {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if let configError = error as? AgentResumeConfigurationError, configError.blocksManualResume {
+                    canResume = false
+                }
                 if requested, blocksInput {
                     pendingErrors[pane.id] = error.localizedDescription
                 }
@@ -263,6 +308,13 @@ final class WorkspaceAgentRecovery {
             .map(\.element).filter { seen.insert($0.2.id).inserted }
     }
 
+    private static func manualResumeUnavailableMessage(reason: String, sessionID: String?) -> String {
+        if let sessionID, !sessionID.isEmpty {
+            return "\(reason) Use Shell to open a terminal and resume conversation \(sessionID) manually."
+        }
+        return "\(reason) Use Shell to open a terminal and resume this conversation manually."
+    }
+
     private func clearAgent(_ id: UUID, in snapshot: inout WorkspaceRecoverySnapshot) {
         snapshot.recovery?.pendingAgentPaneIDs.remove(id)
         for session in snapshot.sessions.indices {
@@ -272,6 +324,7 @@ final class WorkspaceAgentRecovery {
                     snapshot.sessions[session].windows[window].panes[pane].agentIdentity = nil
                     snapshot.sessions[session].windows[window].panes[pane].savedAgentIdentityInvalidated = true
                     snapshot.sessions[session].windows[window].panes[pane].unavailableAgentReason = nil
+                    snapshot.sessions[session].windows[window].panes[pane].manualResumeBlockedReason = nil
                 }
             }
         }

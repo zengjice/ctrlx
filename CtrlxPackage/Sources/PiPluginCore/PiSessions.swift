@@ -182,6 +182,10 @@ extension PiPluginCore: AgentSourceSessionForking, AgentSessionResuming {
         )
     }
 
+    public func manualResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, unavailableCaptureReason _: String?) async -> String? {
+        descriptor.automaticResumeUnavailableReason
+    }
+
     public func commandForResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
         if let reason = descriptor.automaticResumeUnavailableReason {
             throw AgentResumeConfigurationError(reason)

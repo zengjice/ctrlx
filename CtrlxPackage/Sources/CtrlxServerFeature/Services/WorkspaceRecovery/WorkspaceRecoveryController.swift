@@ -455,7 +455,7 @@ final class WorkspaceRecoveryController {
         if source.recovery == nil {
             source.recovery = WorkspaceRecoveryAttempt(
                 bootID: bootID,
-                pendingAgentPaneIDs: Set(source.sessions.flatMap(\.windows).flatMap(\.panes).filter { $0.agent != nil || $0.unavailableAgentReason != nil }.map(\.id))
+                pendingAgentPaneIDs: Set(source.sessions.flatMap(\.windows).flatMap(\.panes).filter { $0.agent != nil || $0.unavailableAgentReason != nil || $0.manualResumeBlockedReason != nil }.map(\.id))
             )
         }
         // Persist intent first. An interrupted creation must restart from this
@@ -474,7 +474,7 @@ final class WorkspaceRecoveryController {
         guard !stopping else { throw CancellationError() }
         source.sessions = WorkspaceRecoveryPolicy.reconcilingWindowIndices(source.sessions, live: result.state)
         let shells = source.sessions.flatMap(\.windows).flatMap(\.panes)
-            .filter { $0.agent == nil && $0.unavailableAgentReason == nil }.map(\.id)
+            .filter { $0.agent == nil && $0.unavailableAgentReason == nil && $0.manualResumeBlockedReason == nil }.map(\.id)
         let pendingShells = result.state.placeholderPaneIDs.intersection(shells)
             .intersection(result.createdPaneIDs.union(result.state.deadPaneIDs))
         source.recovery?.pendingAgentPaneIDs.formUnion(pendingShells)
@@ -557,6 +557,7 @@ final class WorkspaceRecoveryController {
                     next.sessions[session].windows[window].panes[pane].agentIdentity = priorPanes[id]?.agentIdentity
                     next.sessions[session].windows[window].panes[pane].savedAgentIdentityInvalidated = priorPanes[id]?.savedAgentIdentityInvalidated
                     next.sessions[session].windows[window].panes[pane].unavailableAgentReason = priorPanes[id]?.unavailableAgentReason
+                    next.sessions[session].windows[window].panes[pane].manualResumeBlockedReason = priorPanes[id]?.manualResumeBlockedReason
                     if next.recovery?.pendingAgentPaneIDs.contains(id) == true, live.placeholderPaneIDs.contains(id), let directory = priorPanes[id]?.directory {
                         next.sessions[session].windows[window].panes[pane].directory = directory
                     }

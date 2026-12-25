@@ -523,6 +523,39 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         return (is16 ? ["--no-server"] : []) + inline + remaining
     }
 
+    /// Explicit manual workspace recovery guarantees safe standalone and display
+    /// settings even when the source process lacked verified launch flags.
+    static func standaloneManualArguments(_ arguments: [String], version: String) throws -> [String] {
+        let captured = try Self.capture(arguments)
+        let is16 = version.hasPrefix("1.6.")
+        var options = captured[...], settings: [String: Any] = [:], remaining: [String] = []
+        while let key = options.popFirst() {
+            if resumeFlags.contains(key) {
+                if key != "--no-server" {
+                    remaining.append(key)
+                }
+                continue
+            }
+            guard let value = options.popFirst() else { break }
+            if key == "--settings" {
+                guard let values = safeInlineSettings(value) else {
+                    throw AgentResumeConfigurationError("Custom Antigravity settings must be managed in its terminal.", blocksManualResume: true)
+                }
+                settings.merge(values) { _, latest in latest }
+            } else {
+                remaining += [key, value]
+            }
+        }
+        settings["altScreenMode"] = "always"
+        settings["showFeedbackSurvey"] = false
+        settings["agentViewOnStart"] = is16 ? false : nil
+        let data = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
+        guard let inline = String(bytes: data, encoding: .utf8) else {
+            throw AgentResumeConfigurationError("Could not encode Antigravity startup settings.", blocksManualResume: true)
+        }
+        return (is16 ? ["--no-server"] : []) + ["--settings", inline] + remaining
+    }
+
     public nonisolated func isSkippableRetryFeedback(_ lines: [String]) -> Bool {
         // The rating menu replaces the composer. Never match a survey copied into
         // the transcript above a newer prompt, dialog or draft.

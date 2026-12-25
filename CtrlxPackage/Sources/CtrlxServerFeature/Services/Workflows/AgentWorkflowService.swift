@@ -885,6 +885,96 @@ actor AgentWorkflowService {
         return try await store.snapshot().runs.first(where: { $0.id == runID }) ?? current
     }
 
+    func retryUncertainStep(runID: UUID, invocationID: UUID, expectedRevision: Int) async throws -> AgentWorkflowRun {
+        let initialArchive = try await store.snapshot()
+        guard
+            let initialRun = initialArchive.runs.first(where: { $0.id == runID }),
+            initialRun.revision == expectedRevision, initialRun.status == .paused,
+            let initialCall = initialRun.invocations.first(where: { $0.id == invocationID }),
+            initialCall.round == initialRun.round,
+            let node = initialRun.definition.nodes.first(where: { $0.id == initialCall.nodeID }),
+            node.kind == .agent else {
+            throw AgentWorkflowError("This step is no longer eligible to be marked for retry. Reload the workflow.")
+        }
+        guard !initialRun.definition.requiresApproval(node.id) else {
+            throw AgentWorkflowError("Protected approval actions cannot be marked for retry. Verify the original turn directly or start a new run.")
+        }
+        guard initialRun.pendingApproval == nil else {
+            throw AgentWorkflowError("Resolve the pending approval before marking a step for retry.")
+        }
+        guard initialCall.status == .uncertain || (initialCall.status == .running && initialCall.interruptedTurnID != nil) else {
+            throw AgentWorkflowError("This step is no longer awaiting verification or interruption recovery.")
+        }
+        if !initialRun.instances.isEmpty || initialRun.provisionedRoles?.isEmpty == false {
+            _ = try await refreshInstancesCatalog()
+        }
+        if let backgroundRecovery {
+            try await backgroundRecovery.synchronizeIngress()
+        }
+        let archive = try await store.snapshot()
+        guard
+            let current = archive.runs.first(where: { $0.id == runID }),
+            current.revision == expectedRevision, current.status == .paused,
+            current.pendingApproval == nil,
+            let call = current.invocations.first(where: { $0.id == invocationID }),
+            call.round == current.round,
+            current.invocations.last(where: { $0.nodeID == call.nodeID && $0.round == current.round })?.id == call.id,
+            call.status == .uncertain || (call.status == .running && call.interruptedTurnID != nil),
+            let original = current.instance(for: call) else {
+            throw AgentWorkflowError("The workflow changed. Reload before marking this step for retry.")
+        }
+        guard !archive.hasActiveApproval(for: call.id, agentID: original.agentID, in: current) else {
+            throw AgentWorkflowError("Resolve the pending approval before marking this step for retry.")
+        }
+        let receipt = archive.pendingReceipts?[call.id]
+        let earlyCompletions = archive.earlyCompletions?[call.id]
+        guard
+            !archive.hasPendingFinalCompletion(for: call),
+            !(call.nativeTurnID == nil && archive.hasUnresolvedBackgroundCompletion(for: call)),
+            receipt?.continuationFailure == nil,
+            receipt?.continuations?.contains(where: { $0.isRetired != true }) != true else {
+            throw AgentWorkflowError("This step already has a completion event awaiting verification. Reload before acting.")
+        }
+        var allowSupersededBackgroundTurn = false
+        if let receipt, let bgTurn = archive.unresolvedBackgroundTurn(for: call) {
+            if let backgroundRecovery {
+                let status = await backgroundRecovery.backgroundReplyStatus(for: call, in: current, receipt: receipt, turn: bgTurn, bound: original, archive: archive)
+                guard case .provenSuperseded = status else {
+                    throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to exit before marking this step for retry.")
+                }
+                allowSupersededBackgroundTurn = true
+            } else {
+                throw AgentWorkflowError("Review the saved background reply before marking this step for retry.")
+            }
+        }
+        if let backgroundRecovery {
+            let live = try await backgroundRecovery.verifyIdleForRetry(original: original, in: archive)
+            try await backgroundRecovery.synchronizeIngress()
+            if let live {
+                let rechecked = try await backgroundRecovery.liveReadiness(live)
+                guard
+                    rechecked.matchesBinding(live),
+                    rechecked.capabilityIssue == nil,
+                    AgentWorkflowResultRecovery.isIdleForOperatorAction(rechecked.readiness) else {
+                    throw AgentWorkflowError("\(live.displayName) is currently working, awaiting approval, or unavailable. Wait for it to finish before marking this step for retry.")
+                }
+            }
+        } else if
+            let live = archive.instances.first(where: { $0.matchesBinding(original) || $0.matchesConversation(original) || ($0.agentID == original.agentID && $0.pluginID == original.pluginID) }),
+            live.capabilityIssue != nil || !AgentWorkflowResultRecovery.isIdleForOperatorAction(live.readiness) {
+            throw AgentWorkflowError("\(live.displayName) is currently working, awaiting approval, or unavailable. Wait for it to finish before marking this step for retry.")
+        }
+        return try await store.retryUncertainStep(
+            runID: runID,
+            invocationID: invocationID,
+            expectedRevision: expectedRevision,
+            expectedReceipt: receipt,
+            expectedEarlyCompletions: earlyCompletions,
+            allowSupersededBackgroundTurn: allowSupersededBackgroundTurn,
+            reason: "Marked for retry by operator. Choose Continue to rerun this step."
+        )
+    }
+
     func resume(runID: UUID, expectedRevision: Int, roundLimit: Int? = nil, authorizationExpiresAt: Date? = nil, automaticRetry: AgentWorkflowRetryPolicy.Candidate? = nil) async throws -> AgentWorkflowRun {
         let configuration = await retryConfiguration()
         guard
@@ -907,9 +997,23 @@ actor AgentWorkflowService {
         if !original.instances.isEmpty || original.provisionedRoles?.isEmpty == false {
             try await refreshInstancesCatalog()
         }
+        let initialArchive = try await store.snapshot()
+        let hadBackgroundTurns = Set(
+            original.invocations.compactMap { call in
+                initialArchive.unresolvedBackgroundTurn(for: call) != nil ? call.id : nil
+            }
+        )
         let recovered = try await recoverResults(original)
-        let alreadyFailed = Set(original.invocations.lazy.filter { $0.status == .failed }.map(\.id))
-        if recovered.invocations.contains(where: { $0.status == .failed && !alreadyFailed.contains($0.id) }) {
+        if recovered.hasNewFailure(since: original) || recovered.hasNewInterruption(since: original) {
+            return recovered
+        }
+        let postRecoveryArchive = try await store.snapshot()
+        let clearedBackgroundTurn = recovered.invocations.contains { call in
+            call.round == recovered.round && [.uncertain, .running].contains(call.status)
+                && hadBackgroundTurns.contains(call.id)
+                && postRecoveryArchive.unresolvedBackgroundTurn(for: call) == nil
+        }
+        if clearedBackgroundTurn {
             return recovered
         }
         for invocation in recovered.invocations where invocation.round == recovered.round
@@ -920,7 +1024,7 @@ actor AgentWorkflowService {
         guard let verified = preflight.runs.first(where: { $0.id == runID }) else {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
-        if verified.invocations.contains(where: { $0.status == .failed && !alreadyFailed.contains($0.id) }) {
+        if verified.hasNewFailure(since: original) || verified.hasNewInterruption(since: original) {
             return verified
         }
         var comparable = verified
@@ -931,13 +1035,35 @@ actor AgentWorkflowService {
             throw AgentWorkflowError("The workflow changed. Reload before continuing.")
         }
         let instances = preflight.instances
+        var reboundInterrupted: [UUID: AgentWorkflowInstance] = [:]
         for call in verified.invocations where call.round == verified.round && call.status == .running && call.interruptedTurnID != nil {
             guard call.interruptionContinued != true || call.stepTurn?.stopped == true else { continue }
-            guard
-                let bound = verified.instance(for: call),
-                let live = instances.first(where: { $0.matchesBinding(bound) }), live.readiness == .ready else {
+            guard let bound = verified.instance(for: call) else {
                 throw AgentWorkflowError("Restore the interrupted Agent and clear any draft, question or approval before continuing. Nothing was sent.")
             }
+            if let live = instances.first(where: { $0.matchesBinding(bound) }) {
+                guard live.readiness == .ready else {
+                    throw AgentWorkflowError("Restore the interrupted Agent and clear any draft, question or approval before continuing. Nothing was sent.")
+                }
+                continue
+            }
+            guard
+                let backgroundRecovery,
+                !verified.definition.requiresApproval(call.nodeID),
+                backgroundRecovery.originalProcessHasExited(bound),
+                let replacement = instances.first(where: { $0.matchesConversation(bound) }),
+                replacement.capabilityIssue == nil else {
+                throw AgentWorkflowError("Restore the interrupted Agent and clear any draft, question or approval before continuing. Nothing was sent.")
+            }
+            let inspected = try await backgroundRecovery.liveReadiness(replacement)
+            guard
+                inspected.matchesBinding(replacement),
+                inspected.matchesConversation(bound),
+                inspected.capabilityIssue == nil,
+                inspected.readiness == .ready else {
+                throw AgentWorkflowError("Restore the interrupted Agent and clear any draft, question or approval before continuing. Nothing was sent.")
+            }
+            reboundInterrupted[call.id] = inspected
         }
         if let automaticRetry {
             let configuration = await retryConfiguration()
@@ -947,11 +1073,21 @@ actor AgentWorkflowService {
                 retryBlocker(in: verified, candidate: automaticRetry, instances: instances) == nil else { return verified }
         }
         try Task.checkCancellation()
-        if let call = verified.invocations.first(where: { $0.status == .uncertain && preflight.pendingReceipts?[$0.id]?.backgroundTurn != nil }) {
+        if
+            let call = verified.invocations.first(where: {
+                $0.status == .uncertain && preflight.hasUnresolvedBackgroundCompletion(for: $0)
+            }) {
             let name = verified.instance(for: call)?.displayName ?? "The Agent"
             throw AgentWorkflowError("\(name): The original background task has no verified completion. Open this run's details to review its saved reply. Nothing was resent.")
         }
-        let run = try await store.resume(runID: runID, expectedRevision: verified.revision, roundLimit: roundLimit, now: now(), retry: automaticRetry)
+        let run = try await store.resume(
+            runID: runID,
+            expectedRevision: verified.revision,
+            roundLimit: roundLimit,
+            now: now(),
+            retry: automaticRetry,
+            reboundInterrupted: reboundInterrupted
+        )
         guard run.status != .paused else { return run }
         do {
             try await resumeMonitoring(run)
@@ -966,7 +1102,9 @@ actor AgentWorkflowService {
             guard
                 run.status == .running,
                 let turn = invocation.stepTurn, !turn.completionRequested,
-                let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }), node.completion == .explicit || invocation.interruptedTurnID != nil,
+                let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
+                !run.definition.requiresApproval(node.id),
+                node.completion == .explicit || invocation.interruptedTurnID != nil,
                 let instance = run.definition.instance(for: node.agentInstanceID, in: instances) else { continue }
             if invocation.interruptionContinued == true, !turn.stopped {
                 continue // A verified manual continuation is already running, even if catalog readiness lags.
@@ -980,6 +1118,7 @@ actor AgentWorkflowService {
                     current.controlRevision == run.controlRevision,
                     let call = current.invocations.first(where: { $0.id == invocation.id }),
                     call.status == .running, call.round == current.round,
+                    latest.unresolvedBackgroundTurn(for: call) == nil,
                     let turn = call.stepTurn, !turn.completionRequested, call.continuationTurnID != turn.id,
                     call.interruptionContinued != true || turn.stopped,
                     let agent = current.definition.instance(for: node.agentInstanceID, in: latest.instances), agent.readiness == .ready else { continue }
