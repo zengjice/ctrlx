@@ -43,9 +43,18 @@ extension OrbiterRecord {
         return context.joined(separator: "\n\n")
     }
 
-    mutating func updateBotResults(_ recent: [AgentMessage]) {
+    mutating func updateBotResults(_ recent: [AgentMessage], settledScheduled: AgentMessage? = nil) {
+        if let settledScheduled, scheduledMessageID != nil, !settledScheduled.isPending {
+            switch settledScheduled.botResult {
+            case .changed,
+                 .unchanged: scheduleIssue = nil
+            case .failed,
+                 nil: scheduleIssue = settledScheduled.issue ?? "Scheduled check was unsuccessful or unconfirmed. Review the Bot reply."
+            }
+            updateBaselineIfNewer(settledScheduled)
+        }
         for message in recent {
-            if message.id == scheduledMessageID || message.retryOf == scheduledMessageID && scheduledMessageID != nil {
+            if settledScheduled == nil, let scheduledMessageID, message.id == scheduledMessageID || message.retryOf == scheduledMessageID || message.retryRootID == scheduledMessageID {
                 if message.isPending {
                     continue
                 }
@@ -56,18 +65,21 @@ extension OrbiterRecord {
                      nil: scheduleIssue = message.issue ?? "Scheduled check was unsuccessful or unconfirmed. Review the Bot reply."
                 }
             }
-            if
-                message.id != baselineMessageID, message.botResult == .changed, let answer = message.verifiedBotReply,
-                let candidate = messageIDs.lastIndex(of: message.id),
-                baselineMessageID.flatMap({ messageIDs.lastIndex(of: $0) }).map({ $0 < candidate }) ?? true {
-                let nextBaseline = OrbieAgentCatalog.replyExcerpt(
-                    Self.sanitizedBaseline(OrbieAgentCatalog.displayAnswer(answer)).trimmingCharacters(in: .whitespacesAndNewlines)
-                )
-                if !nextBaseline.isEmpty {
-                    baseline = nextBaseline
-                    baselineMessageID = message.id
-                }
-            }
+            updateBaselineIfNewer(message)
+        }
+    }
+
+    private mutating func updateBaselineIfNewer(_ message: AgentMessage) {
+        guard
+            message.id != baselineMessageID, message.botResult == .changed, let answer = message.verifiedBotReply,
+            let candidate = messageIDs.lastIndex(of: message.id),
+            baselineMessageID.flatMap({ messageIDs.lastIndex(of: $0) }).map({ $0 < candidate }) ?? true else { return }
+        let nextBaseline = OrbieAgentCatalog.replyExcerpt(
+            Self.sanitizedBaseline(OrbieAgentCatalog.displayAnswer(answer)).trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        if !nextBaseline.isEmpty {
+            baseline = nextBaseline
+            baselineMessageID = message.id
         }
     }
 
@@ -519,9 +531,9 @@ extension OrbiterService {
     }
 
     func checkBotIdle(_ record: OrbiterRecord) async throws {
-        if
-            let last = record.messageIDs.last, let message = try await interaction.store.message(last),
-            message.isPending || message.recovery?.phase == .restarting || message.recovery?.phase == .resending {
+        guard let last = record.messageIDs.last, let message = try await interaction.store.message(last) else { return }
+        let checking = await interaction.store.isCheckingRecovery(last)
+        if message.isPending || message.recovery?.phase == .restarting || message.recovery?.phase == .resending || checking {
             throw AgentWorkflowError("An Orbiter request is still pending. Check its reply or approval first.")
         }
     }
@@ -570,9 +582,15 @@ extension OrbiterService {
         guard
             let record = contacts.first(where: { $0.agentID == agentID }),
             let id = record.scheduledMessageID, let last = record.messageIDs.last,
-            let message = try await interaction.store.message(last), last == id || message.retryOf == id,
+            let message = try await interaction.store.message(last),
             message.agentID == agentID, message.instance.processRuntimeID == runtimeID,
             message.instance.conversationID == conversationID else { return false }
+        let matchesScheduled = if last == id {
+            true
+        } else {
+            try await interaction.store.isRetryDescendant(message, of: id)
+        }
+        guard matchesScheduled else { return false }
         return message.isPending || MarkHandled(expectedInstance: message.instance, expectedCompletion: message.completionTurn).matches(pane)
     }
 
@@ -601,7 +619,7 @@ extension OrbiterService {
                 let target = OrbiterNotificationTarget(hostID: updated.hostID, botID: bot.id)
                 if let id = record.scheduledMessageID {
                     if record.messageIDs.contains(id), let message = try await interaction.store.settledBotResult(id) {
-                        record.updateBotResults([message])
+                        record.updateBotResults([], settledScheduled: message)
                         record.scheduleNoticePending = false
                         record.scheduledManualTrigger = nil
                         let quiet = record.scheduledChangesOnly == true && message.botResult == .unchanged
@@ -700,7 +718,7 @@ extension OrbiterService {
 extension OrbiterService {
     /// A direct chat collection always has an explicit list. Free-form discussion
     /// must never be mistaken for a set of words to add.
-    func directVocabularyContext(record: inout OrbiterRecord, text: String, id: UUID, retryOf: UUID?) async throws -> String {
+    func directVocabularyContext(record: inout OrbiterRecord, text: String, id: UUID, retryOf: UUID?, sourceRootID: UUID? = nil) async throws -> String {
         let prefixes = ["/collect ", "收词：", "收词:", "收词 "]
         guard let prefix = prefixes.first(where: { text.hasPrefix($0) }) else {
             return "\nFor collection ask the user to send /collect term1, term2. Do not change the vocabulary directly."
@@ -709,7 +727,7 @@ extension OrbiterService {
             throw VocabularyError("The original collection has changed.")
         }
         let terms = text.dropFirst(prefix.count).split(whereSeparator: { ",，\n".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) }
-        let task = VocabularyOrbiterTask(messageID: id, input: .init(sourceID: (retryOf ?? id).uuidString, terms: terms))
+        let task = VocabularyOrbiterTask(messageID: id, input: .init(sourceID: (sourceRootID ?? retryOf ?? id).uuidString, terms: terms))
         _ = try task.input.expectedCollection()
         let folder = await store.materialsDirectory(id)
         let creation = OrbiterCreation(id: id, title: VocabularyOrbiterTask.title, directory: folder, pluginID: record.bot?.engine ?? "codex", providerID: record.bot?.providerID, forkSource: nil, vocabularyTask: task)
@@ -736,14 +754,11 @@ extension OrbiterService {
 
 extension AgentMessageStore {
     func settledBotResult(_ id: UUID) throws -> AgentMessage? {
-        guard var result = try message(id), !checkingRecovery.contains(id), !result.isPending else { return nil }
-        if let recovery = result.recovery {
-            guard recovery.phase != .restarting, recovery.phase != .resending else { return nil }
-            if let retry = try verifiedRetry(of: result) {
-                guard !retry.isPending, !checkingRecovery.contains(retry.id) else { return nil }
-                result = retry
-            }
-        }
-        return result
+        guard let original = try message(id), !checkingRecovery.contains(id), !original.isPending else { return nil }
+        let chain = try verifiedRetryChain(of: original)
+        guard !chain.inProgress, !chain.failedLink else { return nil }
+        let latest = chain.latest
+        guard !latest.isPending, !checkingRecovery.contains(latest.id) else { return nil }
+        return latest
     }
 }

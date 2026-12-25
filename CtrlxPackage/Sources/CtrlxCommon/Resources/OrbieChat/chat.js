@@ -1347,7 +1347,7 @@
         if (model.recovery && JSON.stringify(previous?.recovery) !== JSON.stringify(model.recovery)) {
           const labels = {
             restarting: 'Restoring this Agent…\nI’m exiting and resuming the original conversation, then I’ll retry your last message once.',
-            resending: 'Agent resumed.\nI’m resending your last message.',
+            resending: 'Retrying your last message…',
             completed: 'Recovery completed.\nYour last message was submitted again. Its reply will appear below.',
             failed: 'Automatic recovery stopped.\nCheck the Agent terminal before trying again.',
             interrupted: 'Automatic recovery interrupted.'

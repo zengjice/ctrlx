@@ -1,3 +1,4 @@
+import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -5,6 +6,167 @@ import Foundation
 import Logging
 
 extension AppCoordinator {
+    func hasPendingLocalOrbieInput() -> Bool {
+        let draft = localOrbieDrafts.draft(host: "local", conversation: OrbieChatWire.mainConversation)
+        if !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.attachments.isEmpty || draft.attempt != nil {
+            return true
+        }
+        if let orbie, !orbie.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    func hasPendingLocalOrbiterInput(for id: String) -> Bool {
+        guard let liveOrbiters = orbiters else { return false }
+        return !liveOrbiters.effectiveLocalDraft(for: id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || liveOrbiters.hasLocalAttachments(for: id)
+            || liveOrbiters.hasUnconfirmedLocalAttempt(for: id)
+    }
+
+    func hasPendingLocalProjectAgentInput(for instance: AgentWorkflowInstance) -> Bool {
+        let host = "local:\(instance.hostID):\(instance.workspacePane.serverID):\(instance.workspacePane.paneID)"
+        var scopes = ["process:\(instance.processRuntimeID)", "unresolved"]
+        if !instance.conversationID.isEmpty {
+            scopes.append("conversation:\(instance.pluginID):\(instance.conversationID)")
+        }
+        return scopes.contains { scope in
+            let saved = localOrbieDrafts.persistedDraft(host: host, conversation: scope, namespace: "agent.chat.draft.")
+            return !saved.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !saved.attachments.isEmpty
+                || saved.attempt != nil
+        }
+    }
+
+    func resolveAutomaticRetryOwner(
+        _ message: AgentMessage,
+        allowingPendingRetryID: UUID? = nil,
+        paths: CtrlxPaths,
+        store: AgentMessageStore
+    ) async throws -> AgentMessageAutoRetry.Owner? {
+        let orbieRecord = try await OrbieStore(paths: paths, hostID: message.instance.hostID).load()
+        guard orbieRecord.enabled else { return nil }
+        guard !hasPendingLocalProjectAgentInput(for: message.instance) else { return nil }
+        let matches: (AgentWorkflowInstance?) -> Bool = { binding in
+            guard let binding else { return false }
+            return binding.matchesBinding(message.instance)
+                || (binding.conversationID.isEmpty && binding.matchesProcess(message.instance))
+        }
+        let isLatest: ([UUID]) -> Bool = { ids in
+            if ids.last == message.id {
+                return true
+            }
+            guard let pending = allowingPendingRetryID, ids.count >= 2 else { return false }
+            return ids.last == pending && ids[ids.count - 2] == message.id
+        }
+        if isLatest(orbieRecord.messageIDs), matches(orbieRecord.binding) {
+            guard !hasPendingLocalOrbieInput() else { return nil }
+            return .orbie
+        }
+        let orbitersIndex = try await OrbiterStore(paths: paths, hostID: message.instance.hostID).load()
+        if
+            let role = orbitersIndex.agents.first(where: {
+                isLatest($0.messageIDs) && $0.bot?.revision == message.botRevision && matches($0.binding)
+            }) {
+            guard !hasPendingLocalOrbiterInput(for: role.id) else { return nil }
+            if let botID = role.vocabularyBotID {
+                guard
+                    let owner = orbitersIndex.agents.first(where: { $0.bot?.id == botID }),
+                    owner.bot?.effectiveState == .active,
+                    !hasPendingLocalOrbiterInput(for: owner.id),
+                    owner.binding.map({ !hasPendingLocalProjectAgentInput(for: $0) }) ?? true else { return nil }
+            }
+            var scheduledRootID: UUID?
+            if let scheduledID = role.scheduledMessageID, try await store.isRetryDescendant(message, of: scheduledID) {
+                guard
+                    let bot = role.bot,
+                    bot.effectiveState == .active,
+                    role.scheduledManualTrigger == true || bot.schedule.frequency != .manual else { return nil }
+                scheduledRootID = scheduledID
+            }
+            return .orbiter(id: role.id, botRevision: role.bot?.revision, scheduledRootID: scheduledRootID)
+        }
+        if
+            !orbitersIndex.agents.contains(where: { $0.agentID == message.agentID }),
+            let delegated = try await store.authorizesDelegatedProjectRetry(
+                for: message,
+                orbie: orbieRecord,
+                allowingPendingRetryID: allowingPendingRetryID
+            ) {
+            return .delegatedProject(parentID: delegated.parentID, rootChildID: delegated.rootChildID)
+        }
+        return nil
+    }
+
+    func resendAutomaticRetryMessage(
+        _ message: AgentMessage,
+        owner: AgentMessageAutoRetry.Owner,
+        retryID: UUID,
+        claim: AgentWorkflowInputGate.Claim,
+        gate: AgentWorkflowInputGate,
+        validate: @escaping @Sendable () async throws -> Void
+    ) async throws {
+        try await validate()
+        try gate.validate(claim)
+        if let issue = try await agentMessages?.availability(message.agentID) {
+            throw AgentWorkflowError(issue)
+        }
+        guard let observed = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(message.instance) }) else {
+            throw AgentWorkflowError("The Agent process or conversation changed. Nothing was retried.")
+        }
+        if await windowManager.reconcileAbortedOrFailedTurns(forPane: message.instance.paneID) {
+            await windowManager.onAgentProcessReconciliationChanged?()
+        }
+        let live = try await inspectWorkflowInput(observed)
+        guard
+            live.matchesBinding(message.instance),
+            live.workingDirectory == message.instance.workingDirectory,
+            live.capabilityIssue == nil,
+            live.readiness == .ready,
+            windowManager.paneStates[live.paneID]?.agentSession?.hasPendingQuestions != true else {
+            throw AgentWorkflowError(live.inputIssue ?? "The Agent is not ready for automatic retry. Check its terminal.")
+        }
+        try await validate()
+        try gate.validate(claim)
+        switch owner {
+        case .orbie:
+            guard let orbie, orbie.record?.messageIDs.last == message.id else {
+                throw AgentWorkflowError("The Orbie role or its latest message changed. Nothing was retried.")
+            }
+            try await orbie.send(
+                text: message.text,
+                id: retryID,
+                expected: live,
+                automaticRetryOf: message.id,
+                inputClaim: claim,
+                validate: validate
+            )
+        case .orbiter:
+            guard let orbiters else {
+                throw AgentWorkflowError("Orbiters are unavailable. Nothing was retried.")
+            }
+            try await orbiters.retryMessage(
+                message,
+                retryID: retryID,
+                live: live,
+                claim: claim,
+                validate: validate
+            )
+        case let .delegatedProject(parentID, _):
+            guard let orbiters else {
+                throw AgentWorkflowError("Orbiters are unavailable. Nothing was retried.")
+            }
+            try await orbiters.retryDelegatedProjectMessage(
+                message,
+                parentID: parentID,
+                retryID: retryID,
+                live: live,
+                claim: claim,
+                validate: validate
+            )
+        }
+    }
+
     func ownsAutomaticResumeMessage(_ message: AgentMessage, paths: CtrlxPaths, afterResume: Bool = false) async throws -> Bool {
         guard
             let saved = try await agentMessages?.store.message(message.id), !saved.isPending,
@@ -14,21 +176,160 @@ extension AppCoordinator {
         return AgentMessageAutoResume.belongsToLatestRoleMessage(message, orbie: orbie, orbiters: orbiters, afterResume: afterResume)
     }
 
+    /// Skips a verified Antigravity post-error feedback survey before entering
+    /// `gate.restart` (or before resending a transient auto-retry), keeping
+    /// restart-queue validators strictly read-only to avoid same-pane self-wait.
+    /// When `deadline` is provided, polls briefly across `.busy` / transient
+    /// inspection unavailability and performs at most one `.skipFeedback` skip.
+    @discardableResult
+    func skipFeedbackBeforeAutoResumeIfPresent(
+        instance: AgentWorkflowInstance,
+        gate: AgentWorkflowInputGate,
+        claim: AgentWorkflowInputGate.Claim,
+        deadline: ContinuousClock.Instant? = nil,
+        authorize: AgentPromptAction.AuthorizeWrite? = nil,
+        checkingWorkflowAgent: AgentID? = nil,
+        inspect overrideInspect: (@MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance)? = nil,
+        captureTerminal overrideCapture: (@MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowTerminalCapture)? = nil,
+        validateOwnership: @escaping @MainActor @Sendable () async throws -> Void
+    ) async throws -> Bool {
+        guard
+            let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding,
+            let recognizer = provider as? any AgentPromptProviding,
+            !instance.conversationID.isEmpty else { return false }
+        let inspectLive: @MainActor @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance = { [weak self] target in
+            if let overrideInspect {
+                return try await overrideInspect(target)
+            }
+            guard let self else { throw CancellationError() }
+            return try await inspectWorkflowInput(target)
+        }
+        var skipped = false
+        while true {
+            try await validateOwnership()
+            guard
+                let observed = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) }) else {
+                return skipped
+            }
+            if await windowManager.reconcileAbortedOrFailedTurns(forPane: instance.paneID) {
+                await windowManager.onAgentProcessReconciliationChanged?()
+            }
+            let initial: AgentWorkflowInstance
+            do {
+                initial = try await inspectLive(observed)
+            } catch is AgentWorkflowInspectionUnavailable {
+                if let deadline, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                return skipped
+            }
+            guard initial.matchesBinding(instance), initial.capabilityIssue == nil else {
+                return skipped
+            }
+            if initial.readiness == .ready {
+                return skipped
+            }
+            if
+                initial.readiness == .unavailable,
+                !skipped,
+                windowManager.paneStates[initial.paneID]?.agentSession?.hasPendingQuestions != true {
+                do {
+                    let action = try await AgentPromptAction.handleIfPresent(
+                        original: initial,
+                        provider: recognizer,
+                        pending: [.skipFeedback],
+                        resuming: false,
+                        authorize: { _ in
+                            try await authorize?()
+                        },
+                        gate: gate,
+                        claim: claim,
+                        validate: { [weak self] in
+                            guard let self else { throw CancellationError() }
+                            try await validateOwnership()
+                            guard
+                                let current = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) }) else {
+                                throw AgentWorkflowInspectionUnavailable()
+                            }
+                            let live = try await inspectLive(current)
+                            guard
+                                live.matchesBinding(instance),
+                                live.readiness == .unavailable,
+                                live.capabilityIssue == nil,
+                                windowManager.paneStates[live.paneID]?.agentSession?.hasPendingQuestions != true else {
+                                throw AgentWorkflowInspectionUnavailable()
+                            }
+                        },
+                        capture: { [weak self] in
+                            guard let self else { throw CancellationError() }
+                            let terminal = if let overrideCapture {
+                                try await overrideCapture(initial)
+                            } else {
+                                try await tmuxService.captureAgentTerminal(paneID: initial.paneID, identity: initial.workspacePane)
+                            }
+                            guard
+                                let binding = AgentProcessBinding(
+                                    paneID: initial.paneID,
+                                    workspacePane: initial.workspacePane,
+                                    detected: .init(path: initial.workingDirectory, pluginID: initial.pluginID, processIDs: [String(initial.processID)]),
+                                    runtimeID: { _ in initial.processRuntimeID }
+                                ) else { return nil }
+                            return .init(binding: binding, directory: initial.workingDirectory, terminal: terminal)
+                        },
+                        send: { [weak self] _, snapshot, claim, authorization in
+                            guard let self else { throw CancellationError() }
+                            try await AgentPromptAction.skipFeedback.send(
+                                snapshot, tmuxService: tmuxService, gate: gate, claim: claim,
+                                authorization: authorization,
+                                checkingWorkflowAgent: checkingWorkflowAgent
+                            )
+                        }
+                    )
+                    if action == .skipFeedback {
+                        skipped = true
+                    }
+                } catch is AgentWorkflowInspectionUnavailable {
+                    // Continue polling if a preflight budget remains.
+                }
+            }
+            guard let deadline, [.busy, .unavailable].contains(initial.readiness), ContinuousClock.now < deadline else {
+                return skipped
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
     func automaticallyResumeAgent(_ message: AgentMessage, retryID: UUID, paths: CtrlxPaths, gate: AgentWorkflowInputGate, resumed: @escaping @Sendable () async throws -> Void) async throws {
         let instance = message.instance
         let claim = gate.claim(paneID: instance.paneID)
+        let validateOwnership: @MainActor @Sendable () async throws -> Void = { [weak self] in
+            guard let self else { throw CancellationError() }
+            try gate.validate(claim)
+            guard try await ownsAutomaticResumeMessage(message, paths: paths) else {
+                throw AgentRestartError("The Orbie or Orbiter message changed. Its Agent was kept running.")
+            }
+            if let issue = try await agentMessages?.availability(instance.agentID) {
+                throw AgentRestartError(issue)
+            }
+            try gate.validate(claim)
+        }
+        // Skip any post-error Antigravity feedback survey strictly BEFORE entering `gate.restart`.
+        do {
+            _ = try await skipFeedbackBeforeAutoResumeIfPresent(
+                instance: instance,
+                gate: gate,
+                claim: claim,
+                deadline: ContinuousClock.now.advanced(by: .seconds(5)),
+                checkingWorkflowAgent: instance.agentID,
+                validateOwnership: validateOwnership
+            )
+        } catch {
+            throw AgentMessageAutoResume.PreflightFailure(reason: error.localizedDescription)
+        }
         let validate: @MainActor @Sendable () async throws -> Void = { [weak self] in
             guard let self else { throw CancellationError() }
-            try await AgentMessageAutoResume.validateBeforeRestart(instance, validate: {
-                try gate.validate(claim)
-                guard try await ownsAutomaticResumeMessage(message, paths: paths) else {
-                    throw AgentRestartError("The Orbie or Orbiter message changed. Its Agent was kept running.")
-                }
-                if let issue = try await agentMessages?.availability(instance.agentID) {
-                    throw AgentRestartError(issue)
-                }
-                try gate.validate(claim)
-            }, inspect: {
+            try await AgentMessageAutoResume.validateBeforeRestart(instance, validate: validateOwnership, inspect: {
                 guard let current = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) }) else {
                     throw AgentRestartError("The Agent process or conversation changed. Nothing was restarted.")
                 }
@@ -51,20 +352,19 @@ extension AppCoordinator {
         if OrbieResumeFolderTrust.supportedPluginIDs.contains(instance.pluginID), pluginRegistry?.core(instance.pluginID) is any AgentStartupFolderTrustProviding {
             @Dependency(RoomDirectoryClient.self) var directories
             let savedOrbie = try? await OrbieStore(paths: paths, hostID: instance.hostID).load()
-            let isOrbieMessage = AgentFolderTrustPath.matches(instance.workingDirectory, paths.orbieDirectory.path)
+            let isOrbieMessage = OrbieResumeFolderTrust.isOrbiePane(
+                workspace: instance.workspacePane,
+                directory: instance.workingDirectory,
+                paths: paths,
+                liveRecord: orbie?.record,
+                savedRecord: savedOrbie
+            )
                 || orbie?.record?.messageIDs.last == message.id
                 || savedOrbie?.messageIDs.last == message.id
-                || savedOrbie?.creation?.pane?.isSamePane(as: instance.workspacePane) == true
             if isOrbieMessage {
-                let required = [paths.ctrlxRoot.path, paths.orbieDirectory.deletingLastPathComponent().path, paths.orbieDirectory.path]
-                var pinned: [String: RoomDirectoryClient.FolderIdentity] = [:]
-                for path in required {
-                    if let identity = await directories.folderTrustIdentity(path) {
-                        pinned[path] = identity
-                    }
-                }
-                if pinned.count == required.count, AgentFolderTrustPath.matches(instance.workingDirectory, paths.orbieDirectory.path) {
-                    let pinnedFolders = pinned
+                if
+                    AgentFolderTrustPath.matches(instance.workingDirectory, paths.orbieDirectory.path),
+                    let pinnedFolders = await OrbieResumeFolderTrust.pinOrbieFolders(in: paths) {
                     authorizeFolder = { binding in
                         let store = OrbieStore(paths: paths, hostID: instance.hostID)
                         return try await recovery?.claimFolderTrust(for: message, process: binding, orbie: store, pinnedFolders: pinnedFolders) == true
@@ -74,11 +374,7 @@ extension AppCoordinator {
                         return try await recovery?.verifyFolderTrust(for: message, process: binding, orbie: store, pinnedFolders: pinnedFolders) == true
                     }
                     checkFolder = {
-                        for (path, identity) in pinnedFolders {
-                            guard RoomDirectoryResolver.verifyFolderTrustIdentity(path) == identity else {
-                                throw AgentPromptTrustRevokedError()
-                            }
-                        }
+                        try OrbieResumeFolderTrust.verifyPinnedFolders(pinnedFolders)
                     }
                 }
             } else if let pinnedFolder = await directories.folderTrustIdentity(instance.workingDirectory) {
@@ -133,7 +429,9 @@ extension AppCoordinator {
         let folderAuthorization = authorizeFolder
         let folderVerification = verifyFolder
         let folderSyncCheck = checkFolder
-        let prompts: Set<AgentPromptAction> = folderAuthorization == nil ? [.skipUpdate, .skipFeedback] : [.skipUpdate, .skipFeedback, .trustFolder]
+        let prompts: Set<AgentPromptAction> = folderAuthorization == nil
+            ? [.skipUpdate, .skipFeedback, .skipHookReview]
+            : [.skipUpdate, .skipFeedback, .skipHookReview, .trustFolder]
         let promptGuard = AgentResumePromptGuard(onRevoke: { action in
             if action == .trustFolder {
                 await recovery?.revokeFolderTrust(for: message)
@@ -208,11 +506,7 @@ extension AppCoordinator {
                     try await recovery.verifyFolderTrust(for: message, process: process, orbie: store, startup: startup)
                 },
                 checkFolder: {
-                    for (path, identity) in pinnedFolders {
-                        guard RoomDirectoryResolver.verifyFolderTrustIdentity(path) == identity else {
-                            throw AgentPromptTrustRevokedError()
-                        }
-                    }
+                    try OrbieResumeFolderTrust.verifyPinnedFolders(pinnedFolders)
                 },
                 onRevoke: { action in
                     if action == .trustFolder {
@@ -270,19 +564,27 @@ extension AppCoordinator {
                 }
             }
         }
+        let authorizeHookReview: AgentPromptAction.AuthorizeHookReview = { [weak self] binding in
+            guard let self else { return nil }
+            return await authorizeCodexStartupHookReview(binding)
+        }
         do {
             if let promptGuard {
                 return try await promptGuard.handleIfPresent(
                     original: original, provider: provider, pending: pending,
                     folderTrustMode: .resume(conversationID: original.conversationID),
-                    authorizeFolder: authorizeFolder, verifyFolder: verifyFolder, authorize: authorizeAction,
+                    authorizeFolder: authorizeFolder, verifyFolder: verifyFolder,
+                    authorizeHookReview: authorizeHookReview,
+                    authorize: authorizeAction,
                     gate: gate, claim: claim, validate: validateWithDeadline, capture: capture, send: send
                 )
             }
             return try await AgentPromptAction.handleIfPresent(
                 original: original, provider: provider, pending: pending,
                 folderTrustMode: .resume(conversationID: original.conversationID),
-                authorizeFolder: authorizeFolder, verifyFolder: verifyFolder, authorize: authorizeAction,
+                authorizeFolder: authorizeFolder, verifyFolder: verifyFolder,
+                authorizeHookReview: authorizeHookReview,
+                authorize: authorizeAction,
                 onRevoke: onRevoke,
                 gate: gate, claim: claim, validate: validateWithDeadline, capture: capture, send: send
             )

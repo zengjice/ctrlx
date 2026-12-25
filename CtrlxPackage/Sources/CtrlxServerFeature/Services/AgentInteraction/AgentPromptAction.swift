@@ -91,6 +91,7 @@ final class AgentResumePromptGuard {
         folderTrustMode: AgentFolderTrustLaunchMode? = nil,
         authorizeFolder: AgentPromptAction.AuthorizeFolder? = nil,
         verifyFolder: AgentPromptAction.AuthorizeFolder? = nil,
+        authorizeHookReview: AgentPromptAction.AuthorizeHookReview? = nil,
         authorize: @escaping @MainActor @Sendable (AgentPromptAction) async throws -> AgentWorkflowWriteAuthorization? = { _ in nil },
         gate: AgentWorkflowInputGate,
         claim: AgentWorkflowInputGate.Claim,
@@ -131,6 +132,7 @@ final class AgentResumePromptGuard {
             initial: initial,
             authorizeFolder: authorizeFolder,
             verifyFolder: verifyFolder,
+            authorizeHookReview: authorizeHookReview,
             authorize: authorize,
             onRevoke: { [weak self] action in
                 await self?.revoke(action)
@@ -146,9 +148,16 @@ final class AgentResumePromptGuard {
 
 /// Menus may precede conversation discovery. Their keys never submit a message.
 extension AgentPromptAction {
+    struct HookReviewAuthorization: Sendable {
+        let checkWrite: CheckWrite
+        let markAttempted: @MainActor @Sendable () -> Void
+    }
+
     typealias AuthorizeFolder = @Sendable (AgentProcessBinding) async throws -> Bool
+    typealias AuthorizeHookReview = @MainActor @Sendable (AgentProcessBinding) async throws -> HookReviewAuthorization?
     typealias AuthorizeWrite = @Sendable () async throws -> AgentWorkflowWriteAuthorization
     typealias CheckWrite = @MainActor @Sendable () throws -> Void
+    @TaskLocal static var hookReviewCheck: CheckWrite?
 
     struct Snapshot: Sendable {
         let binding: AgentProcessBinding
@@ -182,6 +191,7 @@ extension AgentPromptAction {
         initial: Snapshot? = nil,
         authorizeFolder: AuthorizeFolder? = nil,
         verifyFolder: AuthorizeFolder? = nil,
+        authorizeHookReview: AuthorizeHookReview? = nil,
         authorize: @escaping @MainActor @Sendable (Self) async throws -> AgentWorkflowWriteAuthorization? = { _ in nil },
         onRevoke: (@MainActor @Sendable (Self) async -> Void)? = nil,
         gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
@@ -209,6 +219,8 @@ extension AgentPromptAction {
             if let workflow = provider as? any AgentWorkflowProviding {
                 guard first.terminal.cursorX != workflow.workflowComposer.prompt.count || !first.terminal.cursorVisible else { return nil }
             }
+        } else if action == .skipHookReview {
+            guard authorizeHookReview != nil, first.terminal.bracketedPaste != false, !first.terminal.cursorVisible else { return nil }
         } else {
             guard !first.terminal.cursorVisible else { return nil }
         }
@@ -277,11 +289,24 @@ extension AgentPromptAction {
             try await validate()
             let authorization = try await authorize(action)
             try await validate()
-            // Slow readiness checks finish before the final menu comparison.
+            var hookAuth: HookReviewAuthorization?
+            if action == .skipHookReview {
+                guard let verified = try await authorizeHookReview?(first.binding) else { return nil }
+                hookAuth = verified
+            }
+            // Slow readiness and native binding checks finish before the final menu comparison.
             guard let current = try await capture(), matchesFirst(current) else { return nil }
             try Task.checkCancellation()
             try gate.validate(claim)
-            try await send(action, current, claim, authorization)
+            if let hookAuth {
+                try hookAuth.checkWrite()
+                hookAuth.markAttempted()
+                try await Self.$hookReviewCheck.withValue(hookAuth.checkWrite) {
+                    try await send(action, current, claim, authorization)
+                }
+            } else {
+                try await send(action, current, claim, authorization)
+            }
             return action
         }
     }
@@ -289,18 +314,23 @@ extension AgentPromptAction {
     @MainActor
     func send(
         _ snapshot: Snapshot, tmuxService: TmuxService, gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
-        authorization: AgentWorkflowWriteAuthorization? = nil, checkWrite: @escaping CheckWrite = { }
+        authorization: AgentWorkflowWriteAuthorization? = nil,
+        checkingWorkflowAgent: AgentID? = nil,
+        checkWrite: @escaping CheckWrite = { }
     ) async throws {
         let commands = try commands(paneID: snapshot.binding.paneID, capture: snapshot.terminal)
+        let extraCheck = Self.hookReviewCheck
         try checkWrite()
+        try extraCheck?()
         let result = try await tmuxService.runWorkspaceCommand(commands, target: snapshot.binding.paneID, identity: snapshot.binding.workspacePane) { launch in
             @Dependency(AgentSessionIdentityClient.self) var identities
             try Task.checkCancellation()
-            try gate.perform(claim) {
+            try gate.perform(claim, checkingWorkflowAgent: checkingWorkflowAgent) {
                 guard identities.runtimeID(snapshot.binding.processID) == snapshot.binding.runtimeID else {
                     throw AgentRestartError("The Agent process changed before handling its startup prompt.")
                 }
                 try checkWrite()
+                try extraCheck?()
                 if let authorization {
                     try authorization.perform(launch)
                 } else {
@@ -322,6 +352,11 @@ extension AgentPromptAction {
             )
         case .skipUpdate:
             key = "Escape"
+        case .skipHookReview:
+            guard capture.bracketedPaste != false else {
+                throw AgentRestartError("Cannot safely verify the foreground Agent's input mode.")
+            }
+            key = "Escape"
         case .trustFolder:
             key = "Enter"
         }
@@ -335,6 +370,9 @@ extension AgentPromptAction {
             "#{==:#{cursor_x},\(capture.cursorX)}", "#{==:#{cursor_y},\(capture.cursorY)}",
             "#{==:#{pane_width},\(capture.width)}", "#{==:#{pane_height},\(capture.height)}",
         ]
+        if self == .skipHookReview {
+            conditions.insert(capture.bracketedPaste == nil ? "#{==:#{bracket_paste_flag},}" : "#{bracket_paste_flag}", at: 0)
+        }
         if self == .trustFolder {
             conditions.append("#{==:#{alternate_on},1}")
         }

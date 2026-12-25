@@ -2956,7 +2956,7 @@ navigation.
 
 Maintain built-in CLI ranges only in
 [`AgentCLIVersionPolicy`](../CtrlxPackage/Sources/CtrlxCommon/Constants/AgentCLIVersionPolicy.swift).
-Its three declarations define Codex `0.160.x–0.179.x`, Claude Code
+Its three declarations define Codex `0.160.x–0.180.x`, Claude Code
 `2.1.300–2.1.399`, and Traex `0.213.x–0.219.x`, all stable versions.
 The same numeric bounds generate the displayed support range; plugin cores no
 longer carry a separate range label or matching expression.
@@ -3447,25 +3447,75 @@ which include a different error remain manual; authentication recovery does not
 broaden the configurable transient-error retry rules.
 
 Native plugins recognize complete menus through `AgentPromptProviding.promptAction`.
-The returned `AgentPromptAction` describes skipping an update, skipping feedback,
-or trusting a folder. The Host selects allowed actions for each caller and owns
-process verification, screen recapture, input serialization and terminal writes.
-The prompt interface is independent of Workflow support.
+The returned `AgentPromptAction` describes skipping an update (`.skipUpdate`),
+skipping a feedback survey (`.skipFeedback`), skipping Codex startup hook review
+(`.skipHookReview`), or trusting a folder (`.trustFolder`). The Host selects
+allowed actions for each caller and owns process verification, screen recapture,
+input serialization and terminal writes. The prompt interface is independent of
+Workflow support.
 
 New Host-launched Agent panes (New Room, New Agent, Handoff, Native Fork,
-Workflow runtime role creation, Orbie/Orbiter creation and Role Recovery) and
-manual **Exit and Resume** watch for startup menus for up to one minute (or the
-caller's earlier lease deadline, such as 20 seconds for Handoff and 45 seconds
-for Workflow role provisioning). A watch retains the launch's input claim,
-persistent pane and authoritative intended working directory (never adopting a
-different shell `currentPath` modified by shell startup scripts), pins the first
-recognized process, and stops on process replacement, terminal input, or an
-available composer. Each action can be sent only once during that launch.
-Shutdown cancels the watches; caller timeout, cancellation, failure or loss of
-authorization immediately revokes the folder-trust lease. Opening an existing
-terminal, reusing an existing window, running a plain shell, starting an
-unsupported plugin or starting the Host does not arm folder trust (except the
+Workflow runtime role creation, Orbie/Orbiter creation and Role Recovery),
+**Workspace Recovery** (both automatic `layoutAndAgents` recovery and explicit
+manual Resume via Mac/iOS/CLI, excluding Shell recovery), and manual **Exit and
+Resume** (excluding `Log Out and Log In`, which does not arm `.trustFolder`)
+watch for startup menus for up to one minute (or the caller's earlier lease
+deadline, such as 20 seconds for Handoff and 45 seconds for Workflow role
+provisioning). A watch retains the launch's input claim, persistent pane and
+authoritative intended working directory (never adopting a different shell
+`currentPath` modified by shell startup scripts), pins the first recognized
+process, and stops on process replacement, terminal input, or an available
+composer. Each action can be sent only once during that launch. Workspace
+Recovery uses the final resolved resume descriptor (including history-recovered
+descriptors) and pins directory identity before `respawn-pane`, arming the
+monitor only after launch confirmation; cold-start Orbie recovery classifies
+only the persisted Orbie pane or managed Orbie directory as main Orbie (so
+Orbiters sharing the Orbie tmux session keep standard Orbiter folder trust) and
+establishes explicit old→new continuity via persisted `(sessionID, windowID,
+paneID)`, verified `@ctrlx-orbie-host-id` session ownership, enabled
+role/creation/binding records, `@ctrlx-recovery-agent-launch` proof, and all
+three managed paths without relaxing global `isSamePane` semantics or degrading
+to ordinary folder trust. Shutdown cancels the watches; caller timeout, cancellation, failure or
+loss of authorization immediately revokes the folder-trust lease. Opening an
+existing terminal, reusing an existing window, running a plain shell, starting
+an unsupported plugin or starting the Host does not arm folder trust (except the
 managed Orbie residual-prompt startup rule below).
+
+Codex startup hook review (`.skipHookReview`) shares one authorization and
+per-`(paneID, runtimeID)` single-Escape deduplication guard across both the
+`PipePaneReader` OSC `7501;...;id=startup/hooks` fast path and the shared
+`AgentPromptMonitor` / automatic-resume polling path (so startup Workspace
+Recovery launching before `PipePaneReader` attaches does not miss it). Both
+paths serialize through `gate.workflow(claim)` without nested queueing, require
+`resumingWithHookBypass == true && conversationID == nil`, and synchronously
+re-verify both the TUI and native server `runtimeID` before sending `Escape`.
+
+Runtime Antigravity feedback surveys (`.skipFeedback`) are also skipped using
+the same guarded single-`'0'` path before Workflow transient retries, before
+Orbie/Orbiter/delegation transient retries, and during preflight strictly
+before entering `gate.restart` for Orbie/Orbiter/Workflow authentication
+auto-resume (keeping restart-queue validators read-only so they never self-wait
+on the same pane).
+
+Orbie, Orbiters (including scheduled Bots), and verified Orbie-delegated project
+Agent tasks share `AgentWorkflowRetryPolicy` and the Host's Automatic Retry
+configuration (`10s / 30s / 60s` repeating delays and per-rule limits). Ordinary
+non-role chat tabs remain excluded. Transient retries require a verified
+non-interrupted terminal `.failed` turn with complete failure-activity drainage,
+zero recorded command, file, tool, or search execution activity (tracked
+independently of display kind and monotonically before the 18-entry display
+truncation), no pending local draft/attachment/unconfirmed send across Orbie,
+Orbiters, or delegated project Agents, no dispatched parent delegations (parent
+keeps original receipts while qualified child subtasks retry independently), and
+no follow-up instructions. Pending `.resending` retries expose **Stop Waiting**
+across UI, Feishu `/stop`, and `orbie.agents.stopWaiting`, revoke write
+authorization on cancellation, capture input claims immediately on failure
+receipt, persist a unique `retryMessageID` before releasing `checkingRecovery`,
+never replay across Host restarts (`interruptAutomaticResumes` marks
+`.interrupted`), and resolve multi-hop `retryOf` chains with cycle/identity
+guards (without an artificial hop cap) across Bot outcomes, scheduled progress,
+delegation reports, summaries, vocabulary results, suggestions, and Feishu
+snapshots.
 
 Every observed startup screen is checked for an available composer before menu
 recognition, including captures made inside the input queue and during automatic
@@ -3505,9 +3555,12 @@ folder settings), the Host applies strict guards before sending a single Enter
 in the alternate screen:
 
 - **Menu verification**: Codex requires its complete **Folder access** dialog
-  with exact directory path and `› 1. Trust and continue` selected. Antigravity
-  requires its complete `Do you trust the contents of this project?` dialog
-  with permission notice, `> Yes, I trust this folder` already selected,
+  with exact directory path (supporting narrow-pane wrapping up to 16 lines via
+  shared `AgentFolderTrustPath.matchesWrappedDirectory` while preserving
+  interior spaces), `› 1. Trust and continue` selected, and exact footer
+  (`enter continue · esc back · ^c quit` or `enter continue · esc back · ⌃c quit`).
+  Antigravity requires its complete `Do you trust the contents of this project?`
+  dialog with permission notice, `> Yes, I trust this folder` already selected,
   `No, exit`, and `↑/↓ Navigate · enter Confirm`, accepting narrow-terminal word
   wrapping, an optional `Accessing workspace:` + wrapped directory header (which
   must match the expected directory when present), and at most one right-aligned

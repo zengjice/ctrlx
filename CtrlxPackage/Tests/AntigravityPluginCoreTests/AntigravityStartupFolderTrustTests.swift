@@ -78,6 +78,23 @@ struct AntigravityStartupFolderTrustTests {
         #expect(core.isStartupFolderTrust(narrowLines, directory: "/private/tmp/agy-trust-probe4-bcq27euv/proj with space"))
         #expect(core.isStartupFolderTrust(narrowLines, directory: "/tmp/agy-trust-probe4-bcq27euv/proj with space"))
 
+        // R10: wrapped alias boundary rejects `/tmp` + `work/project` against `/private/tmpwork/project`,
+        // while accepting valid `/tmp` + `/work/project` against `/private/tmp/work/project`.
+        let validBoundaryWrap = [
+            "Accessing workspace:", "", "/tmp", "/work/project", "",
+            "Do you trust the contents of this project?", "",
+            "Antigravity CLI requires permission to read, edit, and execute files here.", "",
+            "> Yes, I trust this folder", "  No, exit", "", "  ↑/↓ Navigate · enter Confirm",
+        ]
+        #expect(core.isStartupFolderTrust(validBoundaryWrap, directory: "/private/tmp/work/project"))
+        let invalidPrefixWrap = [
+            "Accessing workspace:", "", "/tmp", "work/project", "",
+            "Do you trust the contents of this project?", "",
+            "Antigravity CLI requires permission to read, edit, and execute files here.", "",
+            "> Yes, I trust this folder", "  No, exit", "", "  ↑/↓ Navigate · enter Confirm",
+        ]
+        #expect(!core.isStartupFolderTrust(invalidPrefixWrap, directory: "/private/tmpwork/project"))
+
         // Space-boundary wrapped path.
         let spaceWrapped = [
             "Accessing workspace:",

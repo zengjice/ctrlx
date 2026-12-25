@@ -198,7 +198,7 @@ extension AppCoordinator {
                 history.issue = error.localizedDescription
                 history.invalidAnchor = error is AgentChatSourceError || (error as? CocoaError)?.code == .fileReadNoSuchFile
                 if query.before == nil {
-                    history.messages = try await messages.store.pending().filter { $0.instance.matchesConversation(current) || $0.instance.matchesBinding(current) }.map {
+                    history.messages = try await messages.store.pendingOrResending().filter { $0.instance.matchesConversation(current) || $0.instance.matchesBinding(current) }.map {
                         AgentMessagePresentation.make($0, agentTitles: [:], offersGiveToOrbie: false)
                     }
                 }
@@ -301,6 +301,7 @@ extension AppCoordinator {
         includeHistoryPageID: Bool,
         includeNavigation: Bool,
         roleBlock: String? = nil,
+        isRoleSession: Bool = false,
         allowFollowUp: Bool = false,
         supportsFollowUpParent: Bool = false,
         messages overrideMessages: AgentMessageService? = nil
@@ -329,6 +330,36 @@ extension AppCoordinator {
         let following = (roleBlock == nil && allowFollowUp && canOfferChatFollowUp(latest)) ? latest : nil
         let input = try await messages.chatInputStatus(for: latest.agentID, following: following, supportsRoleFollowUp: supportsFollowUpParent)
         snapshot.pendingMessage = input.pending
+        if !isRoleSession {
+            snapshot.messages = snapshot.messages.map { message in
+                let canStop = snapshot.pendingMessage?.id == message.id || message.recovery?.phase == .resending
+                var actions = message.actions
+                if canStop {
+                    if !actions.contains(where: { $0.id == "stop" }) {
+                        actions.append(.init(id: "stop", title: "Stop Waiting"))
+                    }
+                } else {
+                    actions.removeAll { $0.id == "stop" }
+                }
+                guard actions != message.actions else { return message }
+                return RichChatMessage(
+                    id: message.id,
+                    text: message.text,
+                    answer: message.answer,
+                    answerSegmentStarts: message.answerSegmentStarts,
+                    activity: message.activity,
+                    pending: message.pending,
+                    issue: message.issue,
+                    actions: actions,
+                    activityIDs: message.activityIDs,
+                    source: message.source,
+                    completionTurn: message.completionTurn,
+                    recovery: message.recovery,
+                    delegationReports: message.delegationReports,
+                    isVerifiedBotReply: message.isVerifiedBotReply
+                )
+            }
+        }
         snapshot.inputIssue = roleBlock ?? input.issue ?? latest.inputIssue ?? latest.capabilityIssue
         if snapshot.pendingMessage == nil, snapshot.inputIssue == nil {
             if following != nil {
@@ -589,11 +620,15 @@ extension AppCoordinator {
             if let onLedgerMatch {
                 result[index] = onLedgerMatch(row, saved)
             } else {
+                var actions = row.actions
+                if [.failed, .succeeded].contains(saved.status), saved.recovery?.phase == .resending, !actions.contains(where: { $0.id == "stop" }) {
+                    actions.append(.init(id: "stop", title: "Stop Waiting"))
+                }
                 result[index] = .init(
                     id: saved.id, text: saved.retryOf == nil ? saved.text : "",
                     answer: row.answer ?? saved.answer, answerSegmentStarts: row.answerSegmentStarts,
                     activity: row.activity, pending: saved.isPending, issue: saved.issue ?? row.issue,
-                    actions: row.actions, activityIDs: row.activityIDs, source: .init(current),
+                    actions: actions, activityIDs: row.activityIDs, source: .init(current),
                     completionTurn: saved.completionTurn, recovery: saved.recovery,
                     delegationReports: saved.delegationReports.isEmpty ? nil : saved.delegationReports.map(\.text)
                 )
@@ -604,7 +639,7 @@ extension AppCoordinator {
             result = Array(result.prefix(end))
         }
         if appendPendingReceipts, request.before == nil {
-            for pending in try await messages.store.pending() where pending.instance.matchesConversation(current) || pending.instance.matchesBinding(current) {
+            for pending in try await messages.store.pendingOrResending() where pending.instance.matchesConversation(current) || pending.instance.matchesBinding(current) {
                 guard !result.contains(where: { $0.id == pending.id }) else { continue }
                 let enriched = (try? await messages.store.messageWithReports(pending.id)) ?? pending
                 if let onPendingReceipt {

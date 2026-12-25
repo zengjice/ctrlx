@@ -32,6 +32,9 @@ extension AppCoordinator {
             return try await captureAgentPrompt(paneID: paneID)
         }, validate: { [weak self] _ in
             guard let self, tmuxService.workflowInputGate === gate else { throw CancellationError() }
+        }, authorizeHookReview: { [weak self] binding in
+            guard let self else { return nil }
+            return await authorizeCodexStartupHookReview(binding)
         }, send: { [weak self] action, snapshot, claim, authorization, checkWrite in
             guard let self else { throw CancellationError() }
             try await action.send(snapshot, tmuxService: tmuxService, gate: gate, claim: claim, authorization: authorization, checkWrite: checkWrite)
@@ -44,15 +47,73 @@ extension AppCoordinator {
                 let self,
                 OrbieResumeFolderTrust.supportedPluginIDs.contains(context.pluginID),
                 pluginRegistry?.core(context.pluginID) is any AgentStartupFolderTrustProviding else { return nil }
-            if AgentFolderTrustPath.matches(context.directory, paths.orbieDirectory.path) {
+            let orbieStore = OrbieStore(paths: paths, hostID: hostID)
+            let savedOrbie = try? await orbieStore.load()
+            if let recovery = context.workspaceRecovery {
+                let isOrbieTarget = OrbieResumeFolderTrust.isOrbieWorkspaceRecoveryTarget(
+                    workspace: workspace,
+                    directory: context.directory,
+                    paths: paths,
+                    liveRecord: orbie?.record,
+                    savedRecord: savedOrbie
+                )
+                if isOrbieTarget {
+                    do {
+                        return try await OrbieResumeFolderTrust.prepareWorkspaceRecoveryOrbie(
+                            workspace: workspace,
+                            runtimeID: paneID,
+                            directory: context.directory,
+                            descriptor: recovery.descriptor,
+                            record: recovery.record,
+                            sessionOrbieHostID: recovery.sessionOrbieHostID,
+                            hostID: hostID,
+                            store: orbieStore,
+                            currentRecord: { [weak self] in
+                                guard let self, tmuxService.workflowInputGate === gate else { return nil }
+                                return orbie?.record
+                            },
+                            checkLaunchOption: { [weak self] in
+                                guard let self else { return false }
+                                guard let state = try? await tmuxService.workspaceAgentPane(paneID) else { return false }
+                                return state.identity == workspace.paneID && state.launchID == recovery.record.id
+                            }
+                        )
+                    } catch {
+                        Logger(label: "com.ctrlx.agent-prompts").notice("Orbie workspace recovery folder trust requires manual confirmation: \(error.localizedDescription)")
+                        return nil
+                    }
+                }
+                return await OrbieResumeFolderTrust.prepareLaunch(
+                    pluginID: context.pluginID,
+                    mode: context.mode,
+                    directory: context.directory,
+                    workspace: workspace,
+                    paneID: paneID,
+                    lease: context.trustLease
+                )
+            }
+            if
+                OrbieResumeFolderTrust.isOrbiePane(
+                    workspace: workspace,
+                    directory: context.directory,
+                    paths: paths,
+                    liveRecord: orbie?.record,
+                    savedRecord: savedOrbie
+                ) {
+                guard AgentFolderTrustPath.matches(context.directory, paths.orbieDirectory.path) else { return nil }
+                if case let .resume(conversationID) = context.mode {
+                    guard
+                        let saved = savedOrbie,
+                        saved.enabled,
+                        saved.hostID == hostID,
+                        let creation = saved.creation,
+                        creation.pluginID == context.pluginID,
+                        AgentFolderTrustPath.matches(creation.directory, paths.orbieDirectory.path),
+                        saved.binding == nil || saved.binding?.conversationID.isEmpty == true || saved.binding?.conversationID == conversationID else { return nil }
+                }
+                guard let pinnedFolders = await OrbieResumeFolderTrust.pinOrbieFolders(in: paths) else { return nil }
                 @Dependency(RoomDirectoryClient.self) var directories
                 let identify = directories.folderTrustIdentity
-                var pinned: [String: RoomDirectoryClient.FolderIdentity] = [:]
-                for path in [paths.ctrlxRoot.path, paths.orbieDirectory.deletingLastPathComponent().path, paths.orbieDirectory.path] {
-                    guard let identity = await identify(path) else { return nil }
-                    pinned[path] = identity
-                }
-                let pinnedFolders = pinned
                 return .init(
                     original: nil,
                     mode: context.mode,
@@ -66,14 +127,16 @@ extension AppCoordinator {
                         for (path, identity) in pinnedFolders {
                             guard await identify(path) == identity else { return false }
                         }
+                        if case .resume = context.mode {
+                            guard
+                                let latest = try? await orbieStore.load(),
+                                latest.enabled,
+                                latest.creation == savedOrbie?.creation else { return false }
+                        }
                         return true
                     },
                     checkWrite: { _ in
-                        for (path, identity) in pinnedFolders {
-                            guard RoomDirectoryResolver.verifyFolderTrustIdentity(path) == identity else {
-                                throw AgentPromptTrustRevokedError()
-                            }
-                        }
+                        try OrbieResumeFolderTrust.verifyPinnedFolders(pinnedFolders)
                     }
                 )
             }
@@ -149,6 +212,51 @@ extension AppCoordinator {
         )
         await automaticResume.prepareStartupFolderTrust(orbie: OrbieStore(paths: paths, hostID: hostID))
         agentMessageAutoResume = automaticResume
+        let automaticRetry = AgentMessageAutoRetry(
+            store: messageStore,
+            gate: gate,
+            retryConfiguration: { [settings = self.settings] in
+                await MainActor.run { settings.workflowRetryConfiguration }
+            },
+            resolveOwner: { [weak self] message, pendingRetryID in
+                guard let self else { return nil }
+                return try await resolveAutomaticRetryOwner(
+                    message,
+                    allowingPendingRetryID: pendingRetryID,
+                    paths: paths,
+                    store: messageStore
+                )
+            },
+            checkAvailability: { [weak self] agentID, ignoringRetryID in
+                guard let self else { throw CancellationError() }
+                if let issue = try await agentMessages?.availability(agentID, ignoring: ignoringRetryID) {
+                    throw AgentWorkflowError(issue)
+                }
+            },
+            skipFeedback: { [weak self] message, claim, validate in
+                guard let self else { return false }
+                return try await skipFeedbackBeforeAutoResumeIfPresent(
+                    instance: message.instance,
+                    gate: gate,
+                    claim: claim,
+                    checkingWorkflowAgent: message.agentID,
+                    validateOwnership: validate
+                )
+            },
+            resend: { [weak self] message, owner, retryID, claim, validate in
+                guard let self else { throw CancellationError() }
+                try await resendAutomaticRetryMessage(
+                    message,
+                    owner: owner,
+                    retryID: retryID,
+                    claim: claim,
+                    gate: gate,
+                    validate: validate
+                )
+            },
+            onFailure: { Logger(label: "com.jicezeng.ctrlx.agent-auto-retry").error("\($0)") }
+        )
+        agentMessageAutoRetry = automaticRetry
         let messages = AgentMessageService(
             store: messageStore,
             catalog: catalog,
@@ -172,7 +280,19 @@ extension AppCoordinator {
                 guard let self else { throw CancellationError() }
                 try await synchronizeAgentIngress()
             },
-            onCompleted: { await automaticResume.completed($0) },
+            onCompleted: { [weak self] message in
+                let isPreRestart = await self?.agentMessages?.isPreRestartMessage(message.id) ?? false
+                let failureClaim = await self?.agentMessages?.failureInputClaim(for: message.id)
+                guard !isPreRestart else { return }
+                await automaticResume.completed(message)
+                let latest = (try? await messageStore.message(message.id)) ?? message
+                if latest.recovery == nil, !latest.authenticationFailed {
+                    await automaticRetry.completed(latest, inputClaim: failureClaim)
+                }
+            },
+            onCancelRecovery: { id in
+                await automaticRetry.cancel(id)
+            },
             onFailure: { Logger(label: "com.jicezeng.ctrlx.agent-messages").error("\($0)") }
         )
         agentMessages = messages

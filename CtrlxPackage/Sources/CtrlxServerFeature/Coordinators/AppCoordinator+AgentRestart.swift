@@ -31,27 +31,22 @@ extension AppCoordinator {
                 guard let self else { throw AgentRestartError("Host is shutting down.") }
                 let gate = tmuxService.workflowInputGate
                 var folderTrust: AgentPromptMonitor.FolderTrust?
-                if manualFolderTrust, let monitor = agentPromptMonitor, let gate {
-                    let isOrbiePane: Bool = {
-                        if let paths = ctrlxPaths, AgentFolderTrustPath.matches(proof.source.workingDirectory, paths.orbieDirectory.path) {
-                            return true
-                        }
-                        if let workspace = proof.source.workspaceIdentity, let record = orbie?.record {
-                            if record.creation?.pane?.isSamePane(as: workspace) == true || record.binding?.workspacePane.isSamePane(as: workspace) == true {
-                                return true
-                            }
-                        }
-                        return false
-                    }()
-                    let savedOrbieMatchesPane: Bool = await {
-                        guard !isOrbiePane, let paths = ctrlxPaths, let hostID = agentRuntimeCatalog?.hostID, let workspace = proof.source.workspaceIdentity else {
-                            return false
-                        }
-                        guard let saved = try? await OrbieStore(paths: paths, hostID: hostID).load() else { return false }
-                        return saved.creation?.pane?.isSamePane(as: workspace) == true
-                            || saved.binding?.workspacePane.isSamePane(as: workspace) == true
-                    }()
-                    if isOrbiePane || savedOrbieMatchesPane {
+                if manualFolderTrust, !command.logoutBeforeResume, let monitor = agentPromptMonitor, let gate {
+                    let savedOrbie: OrbieRecord? = if let paths = ctrlxPaths, let hostID = agentRuntimeCatalog?.hostID {
+                        try? await OrbieStore(paths: paths, hostID: hostID).load()
+                    } else {
+                        nil
+                    }
+                    let isOrbiePane = ctrlxPaths.map { paths in
+                        OrbieResumeFolderTrust.isOrbiePane(
+                            workspace: proof.source.workspaceIdentity,
+                            directory: proof.source.workingDirectory,
+                            paths: paths,
+                            liveRecord: orbie?.record,
+                            savedRecord: savedOrbie
+                        )
+                    } ?? false
+                    if isOrbiePane {
                         // Orbie requires its dedicated managed-role authorization; never degrade to ordinary folder trust.
                         if let paths = ctrlxPaths, let role = orbie, let hostID = role.record?.hostID {
                             do {

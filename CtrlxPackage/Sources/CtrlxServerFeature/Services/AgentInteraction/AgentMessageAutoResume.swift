@@ -266,7 +266,7 @@ actor AgentMessageAutoResume {
                 try await update(.init(retryMessageID: retryID, phase: .restarting), for: message)
                 try Task.checkCancellation()
                 try await restart(message, retryID) { [self] in
-                    try await update(.init(retryMessageID: retryID, phase: .resending), for: message)
+                    try await update(.init(retryMessageID: retryID, phase: .resending, detail: "Agent resumed. Resending your last message."), for: message)
                 }
                 let retry = try await store.message(retryID)
                 guard
@@ -320,6 +320,9 @@ actor AgentMessageAutoResume {
     private func update(_ recovery: RichChatMessage.Recovery, for original: AgentMessage) async throws {
         try await store.update(original.id) { message in
             guard message.nativeEvent == original.nativeEvent, !message.isPending else { return }
+            if let existing = message.recovery, existing.retryMessageID == recovery.retryMessageID, [.failed, .completed, .interrupted].contains(existing.phase) {
+                return
+            }
             message.recovery = recovery
         }
     }

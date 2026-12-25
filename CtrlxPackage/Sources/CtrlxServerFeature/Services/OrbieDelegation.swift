@@ -80,14 +80,17 @@ extension AgentMessageStore {
 
     /// A project tab has no Orbiter history. Verify both sides of the saved
     /// handoff, even after the tab closes or starts a different conversation.
+    /// Also resolves verified multi-hop retries of the original delegated child.
     func delegatedMessage(_ id: UUID, target: String, parents: [UUID]) throws -> AgentMessage {
         guard
             let child = try message(id), let parentID = child.delegationParentID, parents.contains(parentID),
             target == "\(child.agentID.hostID)/\(child.agentID.paneID)",
-            let link = try message(parentID)?.delegations?.first(where: { $0.messageID == id }),
-            link.target == child.agentID, link.targetRuntimeID == child.instance.processRuntimeID,
+            let (root, _) = try retryRoot(of: child),
+            root.delegationParentID == parentID,
+            let link = try message(parentID)?.delegations?.first(where: { $0.messageID == root.id }),
+            link.target == child.agentID, link.targetRuntimeID == root.instance.processRuntimeID,
             link.targetConversationID == child.instance.conversationID ||
-            (link.targetConversationID == "" && child.nativeEvent != nil && !child.instance.conversationID.isEmpty) else {
+            (link.targetConversationID == "" && root.nativeEvent != nil && !child.instance.conversationID.isEmpty) else {
             throw AgentWorkflowError("This message does not belong to the selected Agent and Orbie request.")
         }
         return child
@@ -161,14 +164,21 @@ extension AgentMessageStore {
                 return parent.isPending ? report("Preparing delegation…") : report("No delivery receipt. Check the Agent before retrying.", finished: true, attention: true)
             }
             let title = OrbieAgentCatalog.bounded(child.instance.displayName, bytes: 160) + " · \(link.messageID.uuidString.prefix(8)) · "
-            if let recovery = child.recovery {
-                if [.restarting, .resending].contains(recovery.phase) {
+            if child.recovery != nil {
+                let chain = try verifiedRetryChain(of: child)
+                if chain.inProgress {
                     return report(title + "Recovering the original conversation…")
                 }
-                guard let retry = try verifiedRetry(of: child) else {
-                    return report(title + "Retry could not be verified. Check the original conversation.", finished: true, attention: true)
+                if chain.failedLink {
+                    // Preserve a verified failure detail when automatic retry stopped without submitting another retry.
+                    if chain.latest.status == .failed, chain.latest.recovery?.phase == .failed {
+                        child = chain.latest
+                    } else {
+                        return report(title + "Retry could not be verified. Check the original conversation.", finished: true, attention: true)
+                    }
+                } else {
+                    child = chain.latest
                 }
-                child = retry
             }
             if checkingRecovery.contains(child.id) {
                 return report(title + "Checking recovery…")

@@ -111,6 +111,11 @@ final public class ChatDrafts {
         return preferences.data(forKey: key).flatMap { try? JSONDecoder().decode(OrbieChatDraft.self, from: $0) } ?? .init()
     }
 
+    public func persistedDraft(host: String, conversation: String, namespace overrideNamespace: String? = nil) -> OrbieChatDraft {
+        let storageKey = key(host, conversation, namespace: overrideNamespace)
+        return preferences.data(forKey: storageKey).flatMap { try? JSONDecoder().decode(OrbieChatDraft.self, from: $0) } ?? .init()
+    }
+
     public func setText(_ text: String, host: String, conversation: String) {
         var draft = draft(host: host, conversation: conversation)
         guard draft.text != text else { return }
@@ -308,8 +313,8 @@ final public class ChatDrafts {
         preferences.setData(value: nil, forKey: oldKey)
     }
 
-    private func key(_ host: String, _ conversation: String) -> String {
-        namespace + Data((host + "\0" + conversation).utf8).base64EncodedString()
+    private func key(_ host: String, _ conversation: String, namespace overrideNamespace: String? = nil) -> String {
+        (overrideNamespace ?? namespace) + Data((host + "\0" + conversation).utf8).base64EncodedString()
     }
 
     private func initializationKey(_ host: String, _ creationID: UUID) -> String {

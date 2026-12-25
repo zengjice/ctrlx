@@ -157,4 +157,75 @@ struct CodexStartupUpdateTests {
         #expect(!check(["fork", id, "-C", path], mode: .fork(conversationID: id), core: traex))
         #expect(!check(["resume", id, "-C", path], mode: .resume(conversationID: id), core: traex))
     }
+
+    @Test("Codex Folder access accepts ASCII ^c quit and wrapped directory lines up to 16 lines while keeping spaces and rejecting 17 lines")
+    func folderAccessAsciiCaretAndWrappedPaths() {
+        let path = "/Users/Test User/Projects/coding/ctrlx/.worktrees/network"
+        func makeMenu(pathBlock: String, footer: String = "enter continue · esc back · ^c quit") -> [String] {
+            """
+              Folder access
+            \(pathBlock)
+
+              Trust this folder? Codex can read, edit, and run files here, subject to your
+              permission settings. Folder settings can run code automatically, even without
+              a model request. Continue only if you trust these files. Your trust decision
+              will be saved.
+
+            › 1. Trust and continue
+              2. Back to Agent Command Center
+
+              \(footer)
+            """.components(separatedBy: "\n")
+        }
+        let codex = CodexPluginCore()
+        let traex = CodexPluginCore(distribution: .traex)
+
+        // Single-line path with ASCII ^c quit (codex-cli 0.180.0) and Unicode ⌃c quit.
+        #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: "  " + path, footer: "enter continue · esc back · ^c quit"), directory: path))
+        #expect(codex.promptAction(in: makeMenu(pathBlock: "  " + path, footer: "enter continue · esc back · ^c quit"), directory: path) == .trustFolder)
+        #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: "  " + path, footer: "enter continue · esc back · ⌃c quit"), directory: path))
+        #expect(!traex.isStartupFolderTrust(makeMenu(pathBlock: "  " + path, footer: "enter continue · esc back · ^c quit"), directory: path))
+
+        // Mid-token and space-boundary wrapped directory lines preserve interior spaces.
+        let wrappedSpaceAndToken = "  /Users/Test\n  User/Projects/coding/ctrlx/\n  .worktrees/network"
+        #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: wrappedSpaceAndToken), directory: path))
+        let collapsedSpace = "  /Users/TestUser/Projects/coding/ctrlx/\n  .worktrees/network"
+        #expect(!codex.isStartupFolderTrust(makeMenu(pathBlock: collapsedSpace), directory: path))
+
+        // macOS system alias equivalence applies only to full system path components, never wrapped prefixes (R10).
+        let tmpDir = "/private/tmp/ctrlx-worktree-demo/sub"
+        #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: "  /tmp/ctrlx-\n  worktree-demo/sub"), directory: tmpDir))
+        #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: "  /tmp\n  /ctrlx-worktree-demo/sub"), directory: tmpDir))
+        #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: "  /private/tmp\n  /ctrlx-worktree-demo/sub"), directory: "/tmp/ctrlx-worktree-demo/sub"))
+        #expect(!codex.isStartupFolderTrust(makeMenu(pathBlock: "  /tmp\n  work/project"), directory: "/private/tmpwork/project"))
+        #expect(!codex.isStartupFolderTrust(makeMenu(pathBlock: "  /var\n  iable/project"), directory: "/private/variable/project"))
+        #expect(!codex.isStartupFolderTrust(makeMenu(pathBlock: "  /etc\n  etera/project"), directory: "/private/etcetera/project"))
+        #expect(!AgentFolderTrustPath.matchesWrappedDirectory(["/tmp", "work/project"], expected: "/private/tmpwork/project"))
+        #expect(AgentFolderTrustPath.matchesWrappedDirectory(["/tmp", "/work/project"], expected: "/private/tmp/work/project"))
+
+        // Exact 16-line wrapped boundary accepted; 17-line wrapped directory rejected.
+        let segments16 = (0..<16).map { "/seg\($0)" }
+        let path16 = segments16.joined()
+        #expect(codex.isStartupFolderTrust(makeMenu(pathBlock: segments16.map { "  " + $0 }.joined(separator: "\n")), directory: path16))
+        let segments17 = (0..<17).map { "/seg\($0)" }
+        let path17 = segments17.joined()
+        #expect(!codex.isStartupFolderTrust(makeMenu(pathBlock: segments17.map { "  " + $0 }.joined(separator: "\n")), directory: path17))
+
+        // Unknown footer symbol stays rejected.
+        #expect(!codex.isStartupFolderTrust(makeMenu(pathBlock: "  " + path, footer: "enter continue · esc back · ctrl+c quit"), directory: path))
+    }
+
+    @Test("Codex promptAction recognizes startup hook review for Codex only and excludes Traex")
+    func promptActionRecognizesHookReviewForCodexOnly() {
+        let hookReview = """
+          Hooks need review
+          2 hooks are new or changed. Hooks can run outside the sandbox after you trust them.
+        › 1. Review hooks
+          2. Trust all and continue
+          3. Continue without trusting (hooks won't run)
+          enter confirm · esc skip
+        """.components(separatedBy: "\n")
+        #expect(CodexPluginCore().promptAction(in: hookReview, directory: "/Users/dev/project") == .skipHookReview)
+        #expect(CodexPluginCore(distribution: .traex).promptAction(in: hookReview, directory: "/Users/dev/project") == nil)
+    }
 }

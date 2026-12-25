@@ -45,8 +45,27 @@ struct AgentActivitySnapshot: Sendable {
 
     let entries: [AgentTurnActivity]
     let evictedActivityIDs: Set<String>
+    let recordedKinds: Set<AgentTurnActivity.Kind>
+    let recordedExecutionActivity: Bool
     let isComplete: Bool
     let source: Source?
+
+    init(
+        entries: [AgentTurnActivity],
+        evictedActivityIDs: Set<String>,
+        recordedKinds: Set<AgentTurnActivity.Kind>? = nil,
+        recordedExecutionActivity: Bool? = nil,
+        isComplete: Bool,
+        source: Source?
+    ) {
+        self.entries = entries
+        self.evictedActivityIDs = evictedActivityIDs
+        let kinds = recordedKinds ?? Set(entries.map(\.kind))
+        self.recordedKinds = kinds
+        self.recordedExecutionActivity = recordedExecutionActivity ?? kinds.contains { $0 != .update }
+        self.isComplete = isComplete
+        self.source = source
+    }
 
     var prefersTimestamps: Bool {
         source == .rotated
@@ -82,6 +101,8 @@ actor AgentReplyMonitor {
         var result: AgentActivitySnapshot {
             let activities = drains.map(\.activity)
             let evicted = activities.reduce(into: Set<String>()) { $0.formUnion($1.evictedActivityIDs) }
+            let recordedKinds = activities.reduce(into: Set<AgentTurnActivity.Kind>()) { $0.formUnion($1.recordedKinds) }
+            let recordedExecution = activities.contains { $0.recordedExecutionActivity }
             // Rebuild from each file, using the latest file as the base for records without timestamps.
             let entries = activities.reversed().reduce(into: [AgentTurnActivity]()) { entries, drain in
                 let retained = drain.entries.filter { !evicted.contains($0.id) }
@@ -90,7 +111,14 @@ actor AgentReplyMonitor {
             let source: AgentActivitySnapshot.Source? = activities.count > 1 ? .rotated : activities.first.map {
                 context.activitySource(in: $0.fileIdentity, entries: $0.entries, evicted: $0.evictedActivityIDs)
             }
-            return .init(entries: entries, evictedActivityIDs: evicted, isComplete: currentIsComplete && pendingReaders.isEmpty, source: source)
+            return .init(
+                entries: entries,
+                evictedActivityIDs: evicted,
+                recordedKinds: recordedKinds,
+                recordedExecutionActivity: recordedExecution,
+                isComplete: currentIsComplete && pendingReaders.isEmpty,
+                source: source
+            )
         }
 
         mutating func read(_ file: AgentWorkflowTranscriptFile) async throws -> AgentWorkflowTranscriptFile.ActivityDrain {
@@ -382,13 +410,20 @@ actor AgentReplyMonitor {
                         try await file.poll()
                     }
                     guard isCurrent(id, token: token, revision: revision) else { continue }
-                    let (entries, evicted) = if activityChanged != nil, poll.reachedEnd || poll.outcome != nil {
+                    let (entries, evicted, recordedKinds, recordedExecution) = if activityChanged != nil, poll.reachedEnd || poll.outcome != nil {
                         await file.activityWindow
                     } else {
-                        ([AgentTurnActivity](), Set<String>())
+                        ([AgentTurnActivity](), Set<String>(), Set<AgentTurnActivity.Kind>(), false)
                     }
                     let source = context.activitySource(in: file.fileIdentity, entries: entries, evicted: evicted)
-                    let activity = AgentActivitySnapshot(entries: entries, evictedActivityIDs: evicted, isComplete: poll.outcome != nil, source: source)
+                    var activity = AgentActivitySnapshot(
+                        entries: entries,
+                        evictedActivityIDs: evicted,
+                        recordedKinds: recordedKinds,
+                        recordedExecutionActivity: recordedExecution,
+                        isComplete: poll.outcome != nil,
+                        source: source
+                    )
                     if let activityChanged, !entries.isEmpty, entries != publishedActivity {
                         guard isCurrent(id, token: token, revision: revision) else { continue }
                         do {
@@ -466,6 +501,21 @@ actor AgentReplyMonitor {
                             }
                             let verified = try await final.verifiedOutcome(at: path, hasStop: !submissionOnly)
                             guard isCurrent(id, token: token, revision: revision) else { continue }
+                            if activityChanged != nil {
+                                let (finalEntries, finalEvicted, finalKinds, finalExecution) = await final.activityWindow
+                                let mergedKinds = activity.recordedKinds.union(finalKinds)
+                                let mergedExecution = activity.recordedExecutionActivity || finalExecution
+                                if final !== file || mergedKinds != activity.recordedKinds || mergedExecution != activity.recordedExecutionActivity {
+                                    activity = AgentActivitySnapshot(
+                                        entries: finalEntries.isEmpty ? activity.entries : finalEntries,
+                                        evictedActivityIDs: activity.evictedActivityIDs.union(finalEvicted),
+                                        recordedKinds: mergedKinds,
+                                        recordedExecutionActivity: mergedExecution,
+                                        isComplete: true,
+                                        source: activity.source
+                                    )
+                                }
+                            }
                             if let (latest, end) = verified {
                                 let confirmed: AgentWorkflowTranscriptOutcome
                                 if let latest {

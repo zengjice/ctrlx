@@ -32,6 +32,7 @@ final class AgentPromptMonitor {
     private let provider: (String) -> (any AgentPromptProviding)?
     private let capture: (String) async throws -> AgentPromptAction.Snapshot?
     private let validate: (AgentWorkflowInstance) async throws -> Void
+    private let authorizeHookReview: AgentPromptAction.AuthorizeHookReview?
     private let send: (AgentPromptAction, AgentPromptAction.Snapshot, AgentWorkflowInputGate.Claim, AgentWorkflowWriteAuthorization?, @escaping AgentPromptAction.CheckWrite) async throws -> Void
     private let onFailure: (Error) -> Void
     private let timeout: Duration
@@ -44,6 +45,7 @@ final class AgentPromptMonitor {
         provider: @escaping (String) -> (any AgentPromptProviding)?,
         capture: @escaping (String) async throws -> AgentPromptAction.Snapshot?,
         validate: @escaping (AgentWorkflowInstance) async throws -> Void,
+        authorizeHookReview: AgentPromptAction.AuthorizeHookReview? = nil,
         send: @escaping (AgentPromptAction, AgentPromptAction.Snapshot, AgentWorkflowInputGate.Claim, AgentWorkflowWriteAuthorization?, @escaping AgentPromptAction.CheckWrite) async throws -> Void,
         onFailure: @escaping (Error) -> Void
     ) {
@@ -52,6 +54,7 @@ final class AgentPromptMonitor {
         self.provider = provider
         self.capture = capture
         self.validate = validate
+        self.authorizeHookReview = authorizeHookReview
         self.send = send
         self.onFailure = onFailure
         self.timeout = timeout
@@ -64,6 +67,7 @@ final class AgentPromptMonitor {
         provider: @escaping (String) -> (any AgentPromptProviding)?,
         capture: @escaping (String) async throws -> AgentPromptAction.Snapshot?,
         validate: @escaping (AgentWorkflowInstance) async throws -> Void,
+        authorizeHookReview: AgentPromptAction.AuthorizeHookReview? = nil,
         send: @escaping (AgentPromptAction, AgentPromptAction.Snapshot, AgentWorkflowInputGate.Claim, @escaping AgentPromptAction.CheckWrite) async throws -> Void,
         onFailure: @escaping (Error) -> Void
     ) {
@@ -75,6 +79,7 @@ final class AgentPromptMonitor {
             provider: provider,
             capture: capture,
             validate: validate,
+            authorizeHookReview: authorizeHookReview,
             send: { action, snapshot, claim, authorization, checkWrite in
                 try await send(action, snapshot, claim) {
                     try checkWrite()
@@ -165,7 +170,7 @@ final class AgentPromptMonitor {
             }
         }
         var expected: AgentWorkflowInstance?
-        var initialPending: Set<AgentPromptAction> = [.skipUpdate, .skipFeedback]
+        var initialPending: Set<AgentPromptAction> = [.skipUpdate, .skipFeedback, .skipHookReview]
         if folderTrust != nil {
             initialPending.insert(.trustFolder)
         }
@@ -233,6 +238,7 @@ final class AgentPromptMonitor {
                                 initial: snapshot,
                                 authorizeFolder: authorizeFolder,
                                 verifyFolder: authorizeFolder,
+                                authorizeHookReview: authorizeHookReview,
                                 authorize: { action in
                                     guard action == .trustFolder else { return nil }
                                     return folderTrust?.lease?.writeAuthorization

@@ -8,8 +8,24 @@ extension AppCoordinator {
         _ invocation: AgentWorkflowInvocation, instance: AgentWorkflowInstance,
         gate: AgentWorkflowInputGate, claim: AgentWorkflowInputGate.Claim,
         authorizeTrust: @escaping AgentWorkflowAutoResume.AuthorizeTrust,
+        authorizeFeedback: AgentPromptAction.AuthorizeWrite? = nil,
         validate: @escaping @Sendable () async throws -> Void
     ) async throws -> AgentWorkflowInstance {
+        // Run any feedback-survey skip strictly BEFORE entering `gate.restart` so
+        // `validateIdle` stays read-only and never re-enters `gate.workflow` on the same pane.
+        _ = try await skipFeedbackBeforeAutoResumeIfPresent(
+            instance: instance,
+            gate: gate,
+            claim: claim,
+            deadline: ContinuousClock.now.advanced(by: .seconds(5)),
+            authorize: authorizeFeedback,
+            validateOwnership: { [weak self] in
+                guard let self else { throw CancellationError() }
+                try await validate()
+                try gate.validate(claim)
+                try await checkAgentMessageOccupancy(instance.agentID)
+            }
+        )
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         let validateIdle: @MainActor @Sendable () async throws -> Void = { [weak self] in
             guard let self else { throw CancellationError() }
@@ -63,7 +79,9 @@ extension AppCoordinator {
             try gate.validate(claim)
             try await checkAgentMessageOccupancy(instance.agentID)
         }
-        let prompts: Set<AgentPromptAction> = (authorizeFolder == nil || pinnedFolder == nil) ? [.skipUpdate, .skipFeedback] : [.skipUpdate, .skipFeedback, .trustFolder]
+        let prompts: Set<AgentPromptAction> = (authorizeFolder == nil || pinnedFolder == nil)
+            ? [.skipUpdate, .skipFeedback, .skipHookReview]
+            : [.skipUpdate, .skipFeedback, .skipHookReview, .trustFolder]
         let promptGuard = AgentResumePromptGuard()
         return try await AgentMessageAutoResume.waitForReady(
             instance,

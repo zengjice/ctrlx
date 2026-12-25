@@ -37,4 +37,83 @@ struct AgentChatPresentationTests {
         #expect(AgentChatPresentation(preferences: iosPreferences).showsChat(for: target))
         #expect(iosPreferences.optionalBool(target.preferenceKey) == nil)
     }
+
+    @Test("R1: ChatConversationView stopWaitingTarget resolves resending failed messages for both role and project chats while ignoring plain failed messages")
+    func stopWaitingTargetSupportsResendingAndPreservesPendingAndPlainFailed() {
+        let hostID = UUID()
+        let instance = AgentWorkflowInstance(
+            hostID: hostID,
+            pluginID: "codex",
+            processID: 42,
+            processRuntimeID: "rt-42",
+            workspacePane: .init(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%5",
+            conversationID: UUID().uuidString,
+            displayName: "Orbie",
+            workingDirectory: "/work",
+            capabilities: nil,
+            readiness: .ready
+        )
+        let resendingID = UUID()
+        let failedID = UUID()
+        let pendingID = UUID()
+        let resendingMsg = RichChatMessage(
+            id: resendingID,
+            text: "Check status",
+            answer: nil,
+            pending: false,
+            issue: "stream disconnected",
+            actions: [.init(id: "stop", title: "Stop Waiting")],
+            recovery: .init(retryMessageID: UUID(), phase: .resending, detail: "Retrying in 10s")
+        )
+        let plainFailedMsg = RichChatMessage(
+            id: failedID,
+            text: "Old failed",
+            answer: nil,
+            pending: false,
+            issue: "stream disconnected"
+        )
+        let pendingMsg = RichChatMessage(
+            id: pendingID,
+            text: "Running",
+            answer: nil,
+            pending: true,
+            actions: [.init(id: "stop", title: "Stop Waiting")]
+        )
+
+        let roleSnapshot = ChatPageSnapshot(
+            hostID: hostID,
+            conversationID: OrbieChatWire.mainConversation,
+            title: "Orbie",
+            creationID: UUID(),
+            instance: instance,
+            source: .saved,
+            messages: [plainFailedMsg, resendingMsg],
+            pendingMessage: nil
+        )
+        // Role session: `.resending` resolves target even when `pendingMessage == nil`; plain `.failed` stays nil.
+        let roleTarget = roleSnapshot.stopWaitingTarget(for: resendingID, isRoleSession: true)
+        #expect(roleTarget?.id == resendingID && roleTarget?.instance == instance)
+        #expect(roleSnapshot.stopWaitingTarget(for: failedID, isRoleSession: true) == nil)
+
+        // Delegated project Agent chat (`isRoleSession == false`): `.resending` also resolves target.
+        let projectTarget = roleSnapshot.stopWaitingTarget(for: resendingID, isRoleSession: false)
+        #expect(projectTarget?.id == resendingID && projectTarget?.instance == instance)
+        #expect(roleSnapshot.stopWaitingTarget(for: failedID, isRoleSession: false) == nil)
+
+        // Preserved normal pending message path.
+        let pendingEntry = AgentChatPendingMessage(id: pendingID, instance: instance)
+        let pendingSnapshot = ChatPageSnapshot(
+            hostID: hostID,
+            conversationID: OrbieChatWire.mainConversation,
+            title: "Orbie",
+            creationID: UUID(),
+            instance: instance,
+            source: .saved,
+            messages: [pendingMsg],
+            pendingMessage: pendingEntry
+        )
+        #expect(pendingSnapshot.stopWaitingTarget(for: pendingID, isRoleSession: true) == pendingEntry)
+        #expect(pendingSnapshot.stopWaitingTarget(for: pendingID, isRoleSession: false) == pendingEntry)
+    }
 }

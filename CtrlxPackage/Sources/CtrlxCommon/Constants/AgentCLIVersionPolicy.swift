@@ -1,7 +1,7 @@
 /// Built-in CLI admission ranges. Workflow and automatic resume use the same
 /// bounds; hook, native conversation and input checks remain separate.
 public struct AgentCLIVersionPolicy: Sendable {
-    public static let codex = Self(name: "codex-cli", prefix: "codex-cli ", major: 0, minor: 160...179)
+    public static let codex = Self(name: "codex-cli", prefix: "codex-cli ", major: 0, minor: 160...180)
     public static let claudeCode = Self(name: "Claude Code", suffix: " (Claude Code)", major: 2, minor: 1...1, patch: 300...399)
     public static let traex = Self(name: "traecli", prefix: "traecli ", major: 0, minor: 213...219)
 

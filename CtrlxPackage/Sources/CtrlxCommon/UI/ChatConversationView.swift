@@ -1626,10 +1626,8 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     private func action(_ id: UUID, _ action: String) {
         guard verified, !working, let state = snapshot, state.messages.contains(where: { $0.id == id }) else { return }
         if action == "stop" {
-            if let pending = state.pendingMessage, pending.id == id {
-                confirmStopWaiting(pending)
-            } else if adapter.isRoleSession, state.messages.contains(where: { $0.id == id && $0.pending }), let instance = state.instance ?? state.orbieSnapshot?.binding {
-                confirmStopWaiting(.init(id: id, instance: instance))
+            if let target = state.stopWaitingTarget(for: id, isRoleSession: adapter.isRoleSession) {
+                confirmStopWaiting(target)
             }
             return
         }

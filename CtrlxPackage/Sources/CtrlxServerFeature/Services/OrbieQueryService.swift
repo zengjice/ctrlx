@@ -330,8 +330,13 @@ actor OrbieQueryService {
             let messageID = try OrbieAPIParameters.uuid(p, "messageID")
             if !index.agents.contains(where: { ($0.id == id || $0.previousChatIDs?.contains(id) == true) && $0.messageIDs.contains(messageID) }) {
                 let message = try await interaction.store.delegatedMessage(messageID, target: id, parents: record.messageIDs)
-                try await interaction.stopWaiting(messageID, expectedInstance: message.instance)
-                return ["messageID": .string(messageID.uuidString), "nativeAgentStopped": .bool(false)]
+                let chain = try await interaction.store.verifiedRetryChain(of: message)
+                guard !chain.failedLink else {
+                    throw AgentWorkflowError("This delegated request's retry history could not be verified.")
+                }
+                let latest = chain.latest
+                try await interaction.stopWaiting(latest.id, expectedInstance: latest.instance)
+                return ["messageID": .string(latest.id.uuidString), "nativeAgentStopped": .bool(false)]
             }
         }
         if method == "orbie.workflows.start" {

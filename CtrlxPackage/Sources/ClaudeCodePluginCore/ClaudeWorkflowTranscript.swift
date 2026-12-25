@@ -18,6 +18,7 @@ public struct ClaudeWorkflowTranscript: AgentWorkflowTranscriptParser {
     private var answer: [String] = []
     private var isEndTurn = false
     private var activityLog: AgentTurnActivityLog?
+    private var hasNativeExecution = false
 
     public init(conversationID: String, nativeTurnID: String, prompt: String, candidate: String) {
         self.conversationID = conversationID
@@ -52,6 +53,14 @@ public struct ClaudeWorkflowTranscript: AgentWorkflowTranscriptParser {
 
     public var evictedActivityIDs: Set<String> {
         activityLog?.evictedActivityIDs ?? []
+    }
+
+    public var recordedActivityKinds: Set<AgentTurnActivity.Kind> {
+        activityLog?.recordedKinds ?? []
+    }
+
+    public var recordedExecutionActivity: Bool {
+        hasNativeExecution || activityLog?.recordedExecutionActivity == true
     }
 
     public mutating func trackActivityEvictions(for ids: Set<String>) {
@@ -211,6 +220,8 @@ public struct ClaudeWorkflowTranscript: AgentWorkflowTranscriptParser {
                         activityLog?.record(id: "\(id):\(index)", kind: .update, text: text, timestamp: timestamp)
                     }
                 case "tool_use":
+                    hasNativeExecution = true
+                    activityLog?.recordExecution()
                     if activityLog != nil, let toolID = block["id"] as? String, let name = block["name"] as? String {
                         activityLog?.record(id: toolID, kind: .tool, text: "Called \(name)", timestamp: timestamp)
                     }

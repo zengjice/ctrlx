@@ -205,6 +205,17 @@ public struct ChatPageSnapshot: Sendable {
     public let orbieSnapshot: OrbieChatSnapshot?
     public let openTiming: AgentChatHostTiming?
 
+    public func stopWaitingTarget(for messageID: UUID, isRoleSession: Bool) -> AgentChatPendingMessage? {
+        if let pending = pendingMessage, pending.id == messageID {
+            return pending
+        }
+        guard
+            let message = messages.first(where: { $0.id == messageID }),
+            (isRoleSession && message.pending) || message.recovery?.phase == .resending,
+            let resolved = instance ?? orbieSnapshot?.binding else { return nil }
+        return .init(id: messageID, instance: resolved)
+    }
+
     public init(
         hostID: UUID,
         conversationID: String,

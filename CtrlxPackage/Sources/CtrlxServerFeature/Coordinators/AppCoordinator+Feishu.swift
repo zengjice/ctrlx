@@ -30,16 +30,40 @@
             _ = try await feishuReply(request)
             guard
                 let store = agentMessages?.store, let record = orbie?.record,
-                var target = try await store.message(request.id) else { throw FeishuError.invalidState }
-            if target.recovery != nil {
-                guard let retry = try await store.verifiedRetry(of: target), record.messageIDs.contains(retry.id) else { throw FeishuError.invalidState }
-                target = retry
+                let live = orbie?.instance,
+                let original = try await store.message(request.id) else { throw FeishuError.invalidState }
+            let chain = try await store.verifiedRetryChain(of: original)
+            guard !chain.failedLink else { throw FeishuError.invalidState }
+            let target = chain.latest
+            if target.id != original.id {
+                guard record.messageIDs.contains(target.id) else { throw FeishuError.invalidState }
             }
             guard
-                record.creation?.id == request.creationID, orbie?.record?.creation?.id == request.creationID,
-                target.isPending, orbie?.instance?.matchesBinding(target.instance) == true,
-                orbie?.instance?.workingDirectory == target.instance.workingDirectory else { throw FeishuError.invalidState }
-            _ = try await handleOrbieChat(.init(.stop(conversationID: OrbieChatWire.mainConversation, messageID: target.id), expectedHostID: record.hostID, expectedCreationID: request.creationID, expectedInstance: target.instance))
+                record.creation?.id == request.creationID,
+                orbie?.record?.creation?.id == request.creationID,
+                live.workingDirectory == target.instance.workingDirectory else { throw FeishuError.invalidState }
+            let authorizedTarget: Bool
+            if target.isPending {
+                authorizedTarget = live.matchesBinding(target.instance)
+            } else if [.failed, .succeeded].contains(target.status), let recovery = target.recovery, recovery.phase == .resending {
+                if live.matchesBinding(target.instance) {
+                    authorizedTarget = true
+                } else if live.matchesConversation(target.instance) {
+                    if let retry = try await store.message(recovery.retryMessageID) {
+                        authorizedTarget = retry.retryOf == target.id
+                            && live.matchesBinding(retry.instance)
+                            && live.workingDirectory == retry.instance.workingDirectory
+                    } else {
+                        authorizedTarget = true
+                    }
+                } else {
+                    authorizedTarget = false
+                }
+            } else {
+                authorizedTarget = false
+            }
+            guard authorizedTarget else { throw FeishuError.invalidState }
+            _ = try await handleOrbieChat(.init(.stop(conversationID: OrbieChatWire.mainConversation, messageID: target.id), expectedHostID: record.hostID, expectedCreationID: request.creationID, expectedInstance: live))
         }
 
         func feishuReply(_ request: FeishuRequest) async throws -> FeishuReply {

@@ -518,6 +518,7 @@ actor AgentWorkflowStore {
     private let inputGate: AgentWorkflowInputGate?
     private var automaticResumeClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
     private var folderTrustWrites: [UUID: (candidate: AgentWorkflowAutoResume.Candidate, authorization: AgentWorkflowWriteAuthorization)] = [:]
+    private var resumeFeedbackWrites: [UUID: (runID: UUID, controlRevision: Int?, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var provisioningFolderTrustWrites: [UUID: (runID: UUID, roleID: UUID, expectedControlRevision: Int, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var feedbackWrites: [UUID: (revision: Int, instance: AgentWorkflowInstance, authorization: AgentWorkflowWriteAuthorization)] = [:]
     private var resumedInputs: [UUID: (controlRevision: Int?, round: Int, inputs: [UUID: AutomaticInput])] = [:]
@@ -585,6 +586,34 @@ actor AgentWorkflowStore {
         }
         let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
         folderTrustWrites[call.id] = (candidate, authorization)
+        return authorization
+    }
+
+    func authorizeResumeFeedbackSkip(
+        _ call: AgentWorkflowInvocation, now: Date = Date()
+    ) throws -> AgentWorkflowWriteAuthorization {
+        let archive = try load()
+        guard
+            let run = archive.runs.first(where: { $0.id == call.delivery.runID }),
+            run.status == .paused, run.pendingApproval == nil, !run.hasUnresolvedApprovedAction,
+            run.automaticRetrySuppressed != true, run.authorizationExpiresAt > now,
+            archive.pendingFailure(in: run) == nil,
+            let current = run.invocations.first(where: { $0.id == call.id }),
+            current.status == .failed, current.automaticResumeAttempted == true,
+            let bound = run.instance(for: current), !run.hasAskedQuestion(for: bound) else {
+            throw AgentWorkflowError("The workflow is no longer authorized to skip feedback prompts.")
+        }
+        if let pending = resumeFeedbackWrites[call.id] {
+            guard
+                pending.runID == run.id,
+                pending.controlRevision == run.controlRevision,
+                pending.authorization.isUnused else {
+                throw AgentWorkflowError("The workflow is no longer authorized to skip feedback prompts.")
+            }
+            return pending.authorization
+        }
+        let authorization = AgentWorkflowWriteAuthorization(expiresAt: run.authorizationExpiresAt)
+        resumeFeedbackWrites[call.id] = (run.id, run.controlRevision, authorization)
         return authorization
     }
 
@@ -2384,6 +2413,22 @@ actor AgentWorkflowStore {
             if !valid {
                 pending.authorization.revoke()
                 folderTrustWrites.removeValue(forKey: id)
+            }
+        }
+        for (id, pending) in resumeFeedbackWrites {
+            let valid = updated.runs.contains { run in
+                run.id == pending.runID
+                    && run.status == .paused
+                    && run.pendingApproval == nil
+                    && !run.hasUnresolvedApprovedAction
+                    && run.automaticRetrySuppressed != true
+                    && run.controlRevision == pending.controlRevision
+                    && updated.pendingFailure(in: run) == nil
+                    && run.invocations.contains { $0.id == id && $0.status == .failed && $0.automaticResumeAttempted == true }
+            }
+            if !valid {
+                pending.authorization.revoke()
+                resumeFeedbackWrites.removeValue(forKey: id)
             }
         }
         for (creationID, pending) in provisioningFolderTrustWrites {

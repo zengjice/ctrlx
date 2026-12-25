@@ -28,8 +28,8 @@ extension AppCoordinator {
             },
             recoverySource: agentIdentities.recoverySource,
             identityInvalidated: agentIdentities.isInvalidated,
-            launch: { [tmuxService] runtime, pane, record, command in
-                try await tmuxService.launchWorkspaceAgent(runtimeID: runtime, pane: pane, record: record, command: command)
+            launchWithContext: { [tmuxService] runtime, pane, record, command, context in
+                try await tmuxService.launchWorkspaceAgent(runtimeID: runtime, pane: pane, record: record, command: command, launchContext: context)
             }
         )
         let recovery = WorkspaceRecoveryController(

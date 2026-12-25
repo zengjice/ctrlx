@@ -207,7 +207,8 @@ final class OrbieService {
         origin: Origin? = nil,
         useNativeChat: Bool = false,
         allowsFollowUp: Bool = false,
-        expectedParentMessageID: UUID? = nil
+        expectedParentMessageID: UUID? = nil,
+        validate extraValidate: (@Sendable () async throws -> Void)? = nil
     ) async throws {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !preserveDraft || automaticRetryOf != nil || text.utf8.count <= OrbieChatWire.maximumInputBytes else {
             throw AgentWorkflowError("Enter a message no larger than 32 KB.")
@@ -284,8 +285,11 @@ final class OrbieService {
         }
         if let automaticRetryOf {
             guard record?.messageIDs.last == automaticRetryOf else { throw AgentWorkflowError("A newer Orbie message replaced the failed request. Nothing was retried.") }
+            guard draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw AgentWorkflowError("Orbie has an unsent draft. Review it before retrying.")
+            }
         }
-        var validate: (@Sendable () async throws -> Void)?
+        var validate: (@Sendable () async throws -> Void)? = extraValidate
         if let review {
             let messages = interaction.store
             // Transcript recovery can verify success without ever receiving a Stop event.
@@ -297,13 +301,15 @@ final class OrbieService {
                 AgentReplyEvidence.turn(event, id: turn.nativeTurnID, path: turn.transcriptPath) else {
                 throw AgentWorkflowError("The original request is no longer current. Review its replies in Orbie.")
             }
+            let prior = validate
             validate = {
+                try await prior?()
                 guard !(await messages.hasNewerChatTurn(than: parent)), review.submission.isCurrent else {
                     throw AgentWorkflowError("A newer turn or changed transcript prevented automatic review.")
                 }
             }
-            try await validate?()
         }
+        try await validate?()
         var instructions: [String] = []
         if (updated.creation?.roleRevision ?? 0) < OrbieStore.roleRevision, let reminder = try await store.roleReminder(for: instance) {
             instructions.append(reminder)
@@ -316,18 +322,45 @@ final class OrbieService {
         var message = AgentMessage(id: id, instance: instance, text: text, instructions: instructions.joined(separator: "\n\n"))
         message.summaryOf = review?.parentID
         if let automaticRetryOf {
-            message.summaryOf = try await interaction.store.message(automaticRetryOf)?.summaryOf
+            let previous = try await interaction.store.message(automaticRetryOf)
+            message.summaryOf = previous?.summaryOf
+            message.retryRootID = previous?.retryRootID ?? previous?.retryOf ?? automaticRetryOf
         }
         message.retryOf = automaticRetryOf
         if allowsFollowUp, automaticRetryOf == nil, review == nil {
             message.allowsFollowUp = true
         }
+        if automaticRetryOf != nil, await interaction.store.isWriteRevoked(message.id) {
+            throw AgentMessageStore.WriteRevokedError()
+        }
+        let previousPendingID = updated.pendingMessageID
+        let previousPreservesDraft = updated.preservesPendingDraft
+        let previousReminderID = record?.creation?.roleReminderMessageID
         updated.draft = preserveDraft ? draft : text
         updated.preservesPendingDraft = preserveDraft ? true : nil
         updated.messageIDs.append(message.id)
         updated.pendingMessageID = message.id
         try await persist(updated)
-        try await interaction.send(message, inputClaim: inputClaim, useNativeChat: nativeCodex, validate: validate)
+        do {
+            try await interaction.send(message, inputClaim: inputClaim, useNativeChat: nativeCodex, validate: validate)
+        } catch is AgentMessageStore.WriteRevokedError {
+            if (try? await interaction.store.message(message.id)) == nil {
+                if var rollback = record {
+                    rollback.messageIDs.removeAll { $0 == message.id }
+                    if rollback.pendingMessageID == message.id {
+                        rollback.pendingMessageID = previousPendingID
+                        rollback.preservesPendingDraft = previousPreservesDraft
+                    }
+                    if rollback.creation?.roleReminderMessageID == message.id {
+                        rollback.creation?.roleReminderMessageID = previousReminderID
+                    }
+                    try? await persist(rollback)
+                }
+            } else {
+                try? await reconcile(inspect: false)
+            }
+            throw AgentMessageStore.WriteRevokedError()
+        }
         try await reconcile(inspect: false)
         issue = nil
     }
@@ -368,12 +401,13 @@ final class OrbieService {
     }
 
     func endMessage(_ message: AgentMessage) async {
-        guard await beginOperation() else { return }
-        defer { finishOperation() }
         guard record?.messageIDs.contains(message.id) == true else { return }
         do {
             try await interaction.stopWaiting(message.id)
-            try await reconcile(inspect: false)
+            if !isBusy, await beginOperation() {
+                defer { finishOperation() }
+                try await reconcile(inspect: false)
+            }
             issue = nil
         } catch { issue = error.localizedDescription }
     }

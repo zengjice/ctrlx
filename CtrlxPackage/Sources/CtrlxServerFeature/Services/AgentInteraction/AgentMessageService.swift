@@ -15,12 +15,16 @@ actor AgentMessageService {
     private let synchronizeEvents: @Sendable () async throws -> Void
     private let onFailure: @Sendable (String) -> Void
     private let onCompleted: @Sendable (AgentMessage) async -> Void
+    private let onCancelRecovery: @Sendable (UUID) async -> Void
     private let verificationTimeout: Duration
     private var monitor: AgentReplyMonitor?
     private var nextCatalogRefresh = ContinuousClock.now
     private var events: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private var acknowledgements: [UUID: Task<Void, Never>] = [:]
     private var completions: [UUID: Task<Void, Never>] = [:]
+    private var completedRecoveryChecks: Set<UUID> = []
+    private var preRestartMessageIDs: Set<UUID> = []
+    private var failureInputClaims: [UUID: AgentWorkflowInputGate.Claim] = [:]
     private var activityRecoveries: Set<UUID> = []
     private var reportedActivityRecoveryErrors: Set<UUID> = []
     private var stopped = false
@@ -30,18 +34,20 @@ actor AgentMessageService {
         catalog: AgentRuntimeCatalog,
         writer: AgentInputWriter,
         temporaryDirectory: URL,
+        files: AgentInputFiles? = nil,
         inspect: @escaping @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance,
         occupied: @escaping @Sendable (AgentID) async throws -> String?,
         provider: @escaping @Sendable (String) async -> (any AgentWorkflowProviding)?,
         synchronizeEvents: @escaping @Sendable () async throws -> Void = { },
         verificationTimeout: Duration = .seconds(60),
         onCompleted: @escaping @Sendable (AgentMessage) async -> Void = { _ in },
+        onCancelRecovery: @escaping @Sendable (UUID) async -> Void = { _ in },
         onFailure: @escaping @Sendable (String) -> Void
     ) {
         self.store = store
         self.catalog = catalog
         self.writer = writer
-        self.files = AgentInputFiles(directory: temporaryDirectory)
+        self.files = files ?? AgentInputFiles(directory: temporaryDirectory)
         self.inspect = inspect
         self.occupied = occupied
         self.provider = provider
@@ -49,6 +55,7 @@ actor AgentMessageService {
         self.verificationTimeout = verificationTimeout
         self.onFailure = onFailure
         self.onCompleted = onCompleted
+        self.onCancelRecovery = onCancelRecovery
     }
 
     func inspectBinding(_ expected: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
@@ -111,16 +118,24 @@ actor AgentMessageService {
                     message.nativeEvent == context.candidate else { return }
                 switch outcome {
                 case let .succeeded(text): message.status = .succeeded
+                    message.terminalFailureKind = nil
                     message.answer = text
                     message.issue = nil
-                case let .failed(reason),
-                     let .interrupted(reason): message.status = .failed
+                case let .failed(reason): message.status = .failed
+                    message.terminalFailureKind = .failed
+                    message.issue = reason
+                case let .interrupted(reason): message.status = .failed
+                    message.terminalFailureKind = .interrupted
                     message.issue = reason
                 }
                 message.mergeActivity(activity, finalizing: true)
                 message.completedAt = Date()
             }
-            await self?.notifyCompletion(context.id)
+            if case .failed = outcome {
+                await self?.captureFailureInputClaim(for: context.id, paneID: live.paneID)
+            }
+            let isPreRestart = await self?.isPreRestartMessage(context.id) ?? true
+            await self?.notifyCompletion(context.id, allowAutomaticRecovery: !isPreRestart)
         }, waiting: { [store] context, reason, temporary in
             try await store.update(context.id) { message in
                 guard
@@ -145,6 +160,7 @@ actor AgentMessageService {
             try await store.clearInspectionIssue(for: context, instance: live)
         }, onFailure: onFailure)
         for message in try await store.recoverableReplies() {
+            preRestartMessageIDs.insert(message.id)
             // A process restart is never evidence that a saved write was unsent.
             if message.status == .pending || message.status == .writing || message.status == .awaitingAcceptance {
                 try await store.update(message.id) {
@@ -153,7 +169,7 @@ actor AgentMessageService {
                 }
             }
             if let event = message.nativeEvent {
-                await verify(message, event: event)
+                await verify(message, event: event, allowAutomaticRecovery: false)
             }
         }
     }
@@ -163,8 +179,24 @@ actor AgentMessageService {
         guard !stopped else { return }
         for message in try await store.recoverableReplies() {
             if let event = message.nativeEvent {
-                await verify(message, event: event)
+                await verify(message, event: event, allowAutomaticRecovery: !preRestartMessageIDs.contains(message.id))
             }
+        }
+    }
+
+    func isPreRestartMessage(_ id: UUID) -> Bool {
+        preRestartMessageIDs.contains(id)
+    }
+
+    func failureInputClaim(for id: UUID) -> AgentWorkflowInputGate.Claim? {
+        failureInputClaims[id]
+    }
+
+    private func captureFailureInputClaim(for id: UUID, paneID: String) {
+        guard failureInputClaims[id] == nil else { return }
+        let claim = writer.gate.claim(paneID: paneID)
+        if failureInputClaims[id] == nil {
+            failureInputClaims[id] = claim
         }
     }
 
@@ -204,24 +236,34 @@ actor AgentMessageService {
     }
 
     /// Read the reason and the recovery target from the same ledger entry.
-    func chatInputStatus(for agentID: AgentID, following instance: AgentWorkflowInstance? = nil, supportsRoleFollowUp: Bool = false) async throws -> (issue: String?, pending: AgentChatPendingMessage?, followUpParentID: UUID?) {
+    func chatInputStatus(
+        for agentID: AgentID,
+        following instance: AgentWorkflowInstance? = nil,
+        supportsRoleFollowUp: Bool = false,
+        ignoring ignoredID: UUID? = nil
+    ) async throws -> (issue: String?, pending: AgentChatPendingMessage?, followUpParentID: UUID?) {
         guard !stopped else { return ("Agent messaging is shutting down.", nil, nil) }
-        if let pending = try await store.blockingMessage(for: agentID, following: instance, supportsRoleFollowUp: supportsRoleFollowUp) {
+        if let pending = try await store.blockingMessage(for: agentID, following: instance, supportsRoleFollowUp: supportsRoleFollowUp, ignoring: ignoredID) {
             return (pending.issue, .init(id: pending.id, instance: pending.instance), nil)
         }
         if let issue = try await occupied(agentID) {
             return (issue, nil, nil)
         }
         let parentID: UUID? = if let instance, supportsRoleFollowUp {
-            try await store.followUpParent(for: agentID, following: instance)?.id
+            try await store.followUpParent(for: agentID, following: instance, ignoring: ignoredID)?.id
         } else {
             nil
         }
         return (nil, nil, parentID)
     }
 
-    func availability(_ agentID: AgentID, following instance: AgentWorkflowInstance? = nil, supportsRoleFollowUp: Bool = false) async throws -> String? {
-        let status = try await chatInputStatus(for: agentID, following: instance, supportsRoleFollowUp: supportsRoleFollowUp)
+    func availability(
+        _ agentID: AgentID,
+        following instance: AgentWorkflowInstance? = nil,
+        supportsRoleFollowUp: Bool = false,
+        ignoring ignoredID: UUID? = nil
+    ) async throws -> String? {
+        let status = try await chatInputStatus(for: agentID, following: instance, supportsRoleFollowUp: supportsRoleFollowUp, ignoring: ignoredID)
         guard status.pending != nil else { return status.issue }
         return status.issue ?? "This Agent has an unfinished message. Open its terminal for questions or approvals."
     }
@@ -257,107 +299,197 @@ actor AgentMessageService {
         let claim = if let inputClaim {
             inputClaim
         } else {
-            await writer.gate.claim(paneID: message.instance.paneID)
+            writer.gate.claim(paneID: message.instance.paneID)
         }
         guard claim.paneID == message.instance.paneID else { throw AgentWorkflowError("The original terminal changed. Nothing was sent.") }
         try await store.insert(message)
         let file: URL
         do { file = try await files.create(message.prompt) }
         catch {
-            try await store.update(message.id) { $0.status = .failed
+            try await store.update(message.id) {
+                guard $0.status == .pending || $0.status == .writing else { return }
+                $0.status = .failed
                 $0.issue = error.localizedDescription
             }
             throw error
         }
         do {
-            try await store.update(message.id) { $0.status = .writing }
-            let authorize: @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization = { [occupied, store] in
-                if let issue = try await occupied(message.agentID) {
-                    throw AgentWorkflowError(issue)
-                }
-                return try await store.authorize(message.id)
+            guard try await store.beginWriting(message.id) else {
+                throw AgentMessageStore.WriteRevokedError()
             }
-            let combinedValidate: (@Sendable () async throws -> Void)?
-            if let expectedParent = message.followUpTo {
-                let store = self.store
-                let agentID = message.agentID
-                let instance = message.instance
-                let prior = validate
-                combinedValidate = {
-                    try await prior?()
-                    guard try await store.followUpParent(for: agentID, following: instance, ignoring: message.id)?.id == expectedParent else {
-                        throw AgentWorkflowError("The previous message finished or changed. Nothing was sent.")
+            do {
+                let authorize: @MainActor @Sendable () async throws -> AgentWorkflowWriteAuthorization = { [occupied, store] in
+                    if let issue = try await occupied(message.agentID) {
+                        throw AgentWorkflowError(issue)
+                    }
+                    return try await store.authorize(message.id)
+                }
+                let combinedValidate: (@Sendable () async throws -> Void)?
+                if let expectedParent = message.followUpTo {
+                    let store = self.store
+                    let agentID = message.agentID
+                    let instance = message.instance
+                    let prior = validate
+                    combinedValidate = {
+                        try await prior?()
+                        guard try await store.followUpParent(for: agentID, following: instance, ignoring: message.id)?.id == expectedParent else {
+                            throw AgentWorkflowError("The previous message finished or changed. Nothing was sent.")
+                        }
+                    }
+                } else {
+                    combinedValidate = validate
+                }
+                let native = useNativeChat ? try await writer.writeNativeChat(
+                    instance: message.instance,
+                    id: message.id,
+                    file: file,
+                    chatFollowUp: message.chatDelivery == .followUp,
+                    inputClaim: inputClaim,
+                    checkingWorkflowAgent: message.agentID,
+                    authorize: authorize,
+                    validate: combinedValidate
+                ) : false
+                if !native {
+                    try await writer.write(
+                        instance: message.instance,
+                        file: file,
+                        images: [],
+                        claim: claim,
+                        chatFollowUp: message.chatDelivery == .followUp,
+                        checkingWorkflowAgent: message.agentID,
+                        authorize: authorize,
+                        validate: combinedValidate
+                    )
+                }
+                try await store.update(message.id) {
+                    guard $0.status == .writing else { return }
+                    if $0.chatDelivery == .followUp {
+                        // This is input acceptance, never a verified Agent answer.
+                        $0.status = .succeeded
+                        $0.completedAt = Date()
+                    } else {
+                        $0.status = .awaitingAcceptance
                     }
                 }
-            } else {
-                combinedValidate = validate
-            }
-            let native = useNativeChat ? try await writer.writeNativeChat(
-                instance: message.instance,
-                id: message.id,
-                file: file,
-                chatFollowUp: message.chatDelivery == .followUp,
-                inputClaim: inputClaim,
-                authorize: authorize,
-                validate: combinedValidate
-            ) : false
-            if !native {
-                try await writer.write(instance: message.instance, file: file, images: [], claim: claim, chatFollowUp: message.chatDelivery == .followUp, authorize: authorize, validate: combinedValidate)
-            }
-            try await store.update(message.id) {
-                guard $0.status == .writing else { return }
-                if $0.chatDelivery == .followUp {
-                    // This is input acceptance, never a verified Agent answer.
-                    $0.status = .succeeded
-                    $0.completedAt = Date()
-                } else {
-                    $0.status = .awaitingAcceptance
-                }
-            }
-            if try await store.message(message.id)?.status == .awaitingAcceptance {
-                acknowledgements[message.id] = Task {
-                    do {
-                        try await Task.sleep(for: .seconds(30))
-                        try await store.update(message.id) {
-                            if $0.status == .awaitingAcceptance {
-                                $0.status = .uncertain
-                                $0.issue = "The Agent did not confirm this message. Check its terminal before sending again."
+                if try await store.message(message.id)?.status == .awaitingAcceptance {
+                    acknowledgements[message.id] = Task {
+                        do {
+                            try await Task.sleep(for: .seconds(30))
+                            try await store.update(message.id) {
+                                if $0.status == .awaitingAcceptance {
+                                    $0.status = .uncertain
+                                    $0.issue = "The Agent did not confirm this message. Check its terminal before sending again."
+                                }
                             }
-                        }
-                    } catch is CancellationError {
-                        // A receipt or shutdown owns the next decision.
-                    } catch { onFailure(error.localizedDescription) }
-                    acknowledgements.removeValue(forKey: message.id)
+                        } catch is CancellationError {
+                            // A receipt or shutdown owns the next decision.
+                        } catch { onFailure(error.localizedDescription) }
+                        acknowledgements.removeValue(forKey: message.id)
+                    }
                 }
-            }
-        } catch let error as AgentWorkflowInputNotWritten {
-            try await store.update(message.id) { $0.status = .failed
-                $0.issue = error.localizedDescription
-            }
-        } catch {
-            try await store.update(message.id) {
-                if $0.status == .writing {
-                    $0.status = .uncertain
+            } catch let error as AgentWorkflowInputNotWritten {
+                try await store.update(message.id) {
+                    guard $0.status == .writing || $0.status == .pending else { return }
+                    $0.status = .failed
                     $0.issue = error.localizedDescription
                 }
+            } catch {
+                try await store.update(message.id) {
+                    if $0.status == .writing {
+                        $0.status = .uncertain
+                        $0.issue = error.localizedDescription
+                    }
+                }
             }
+        } catch {
+            do { try await files.remove(file) } catch { onFailure(error.localizedDescription) }
+            throw error
         }
         do { try await files.remove(file) } catch { onFailure(error.localizedDescription) }
     }
 
-    /// Stops watching; it cannot retract terminal bytes or terminate the Agent.
+    /// Stops watching or cancels a queued/backoff automatic retry; it cannot
+    /// retract terminal bytes already written or terminate the Agent.
     func stopWaiting(_ id: UUID, expectedInstance: AgentWorkflowInstance? = nil) async throws {
-        try await store.update(id) {
-            if let expectedInstance {
-                guard expectedInstance.matchesBinding($0.instance), expectedInstance.workingDirectory == $0.instance.workingDirectory else {
-                    throw AgentWorkflowError("The saved message changed. Refresh before stopping its wait.")
+        guard let initial = try await store.message(id) else {
+            throw AgentWorkflowError("The message was not found.")
+        }
+        if let expectedInstance {
+            let matchesExpected: Bool
+            if initial.isPending {
+                matchesExpected = expectedInstance.matchesBinding(initial.instance)
+                    && expectedInstance.workingDirectory == initial.instance.workingDirectory
+            } else if [.failed, .succeeded].contains(initial.status), let recovery = initial.recovery, recovery.phase == .resending {
+                if expectedInstance.matchesBinding(initial.instance) {
+                    matchesExpected = expectedInstance.workingDirectory == initial.instance.workingDirectory
+                } else if
+                    expectedInstance.matchesConversation(initial.instance),
+                    expectedInstance.workingDirectory == initial.instance.workingDirectory {
+                    if let retry = try await store.message(recovery.retryMessageID) {
+                        matchesExpected = retry.retryOf == initial.id
+                            && expectedInstance.matchesBinding(retry.instance)
+                            && expectedInstance.workingDirectory == retry.instance.workingDirectory
+                    } else {
+                        matchesExpected = true
+                    }
+                } else {
+                    matchesExpected = false
+                }
+            } else {
+                matchesExpected = expectedInstance.matchesBinding(initial.instance)
+                    && expectedInstance.workingDirectory == initial.instance.workingDirectory
+            }
+            guard matchesExpected else {
+                throw AgentWorkflowError("The saved message changed. Refresh before stopping its wait.")
+            }
+        }
+        if initial.isPending {
+            await store.revokeWriteAuthorization(for: id)
+            try await store.update(id) {
+                if let expectedInstance {
+                    guard expectedInstance.matchesBinding($0.instance), expectedInstance.workingDirectory == $0.instance.workingDirectory else {
+                        throw AgentWorkflowError("The saved message changed. Refresh before stopping its wait.")
+                    }
+                }
+                guard $0.isPending, $0.nativeEvent?.kind != .failed, $0.nativeEvent?.kind != .interrupted else { return }
+                $0.status = .cancelled
+                $0.issue = "Stopped waiting here. The Agent may still be running; continue in its terminal."
+            }
+            acknowledgements.removeValue(forKey: id)?.cancel()
+            return
+        }
+        guard [.failed, .succeeded].contains(initial.status), let recovery = initial.recovery, recovery.phase == .resending else { return }
+        let retryID = recovery.retryMessageID
+        let writeDispatched = await store.revokeWriteAuthorization(for: retryID)
+        await onCancelRecovery(id)
+        if let retry = try await store.message(retryID) {
+            let alreadySubmitted = retry.nativeEvent != nil || [.awaitingAcceptance, .running, .succeeded].contains(retry.status)
+            let submissionUncertain = !alreadySubmitted && (writeDispatched || retry.status == .uncertain)
+            if retry.isPending {
+                try await stopWaiting(retry.id)
+            }
+            try await store.update(id) {
+                guard [.failed, .succeeded].contains($0.status), $0.recovery?.retryMessageID == retryID, $0.recovery?.phase == .resending else { return }
+                if alreadySubmitted {
+                    $0.recovery?.phase = .completed
+                    $0.recovery?.detail = "Automatic retry was already submitted before stopping wait."
+                } else if submissionUncertain {
+                    $0.recovery?.phase = .failed
+                    $0.recovery?.detail = "Stopped waiting while the retry submission was already in flight. Check the Agent terminal before sending again."
+                } else {
+                    $0.recovery?.phase = .failed
+                    $0.recovery?.detail = "Stopped waiting. Automatic retry cancelled."
                 }
             }
-            guard $0.isPending, $0.nativeEvent?.kind != .failed, $0.nativeEvent?.kind != .interrupted else { return }
-            $0.status = .cancelled
-            $0.issue = "Stopped waiting here. The Agent may still be running; continue in its terminal."
+        } else {
+            try await store.update(id) {
+                guard [.failed, .succeeded].contains($0.status), $0.recovery?.retryMessageID == retryID, $0.recovery?.phase == .resending else { return }
+                $0.recovery?.phase = .failed
+                $0.recovery?.detail = writeDispatched
+                    ? "Stopped waiting while the retry submission was already in flight. Check the Agent terminal before sending again."
+                    : "Stopped waiting. Automatic retry cancelled."
+            }
         }
-        acknowledgements.removeValue(forKey: id)?.cancel()
     }
 
     func stopWaiting(_ pending: AgentChatPendingMessage, for current: AgentWorkflowInstance) async throws {
@@ -392,6 +524,9 @@ actor AgentMessageService {
                     $0.instance.conversationID = event.sessionID
                 }
                 guard message.isPending else { continue }
+            }
+            if native.kind == .failed, message.isPending {
+                captureFailureInputClaim(for: message.id, paneID: message.instance.paneID)
             }
             let previous = events[message.id]?.task
             let token = UUID()
@@ -459,7 +594,7 @@ actor AgentMessageService {
         }
     }
 
-    private func verify(_ message: AgentMessage, event: PluginWorkflowEvent) async {
+    private func verify(_ message: AgentMessage, event: PluginWorkflowEvent, allowAutomaticRecovery: Bool = true) async {
         guard !stopped else { return }
         let context = AgentReplyContext(
             id: message.id, instance: message.instance, prompt: message.prompt, candidate: event,
@@ -467,7 +602,14 @@ actor AgentMessageService {
         )
         if event.kind == .failed || event.kind == .interrupted {
             guard activityRecoveries.insert(message.id).inserted else { return }
-            defer { activityRecoveries.remove(message.id) }
+            let canAutoRecover = allowAutomaticRecovery && !preRestartMessageIDs.contains(message.id)
+            defer {
+                activityRecoveries.remove(message.id)
+                // Always run completion/recovery check AFTER failure activity finishes draining
+                // (or exits on error), so side-effect evidence is persisted before retry evaluation
+                // and `checkingRecovery` is never left wedged.
+                notifyCompletion(message.id, allowAutomaticRecovery: canAutoRecover)
+            }
             do {
                 if message.isPending {
                     // Earlier versions could persist the receipt before settling the message.
@@ -476,7 +618,6 @@ actor AgentMessageService {
                         $0.recordNativeFailure(event)
                     }
                 }
-                notifyCompletion(message.id)
                 guard
                     let monitor,
                     let saved = try await store.message(message.id),
@@ -521,18 +662,19 @@ actor AgentMessageService {
         (events.count, acknowledgements.count, await monitor?.activeCount ?? 0)
     }
 
-    private func notifyCompletion(_ id: UUID) {
-        guard !stopped, completions[id] == nil else { return }
+    private func notifyCompletion(_ id: UUID, allowAutomaticRecovery: Bool = true) {
+        guard !stopped, completions[id] == nil, completedRecoveryChecks.insert(id).inserted else { return }
         completions[id] = Task {
             do {
                 let message = try await store.message(id)
                 try Task.checkCancellation()
-                if let message, !message.isPending {
+                if allowAutomaticRecovery, let message, !message.isPending {
                     await onCompleted(message)
                 }
             } catch is CancellationError {
                 // A saved result remains available; interrupted recovery is not replayed.
             } catch { onFailure(error.localizedDescription) }
+            failureInputClaims.removeValue(forKey: id)
             await store.finishedRecoveryCheck(id)
             completions.removeValue(forKey: id)
         }
@@ -544,6 +686,7 @@ actor AgentMessageService {
         events.removeAll()
         acknowledgements.removeAll()
         completions.removeAll()
+        failureInputClaims.removeAll()
         for task in work {
             task.cancel()
         }

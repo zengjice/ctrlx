@@ -22,14 +22,18 @@ extension AgentMessageStore {
             if checkingRecovery.contains(item.id) {
                 return (item, true, false)
             }
-            guard let recovery = item.recovery else { return (item, false, false) }
-            if [.restarting, .resending].contains(recovery.phase) {
-                return (item, true, false)
+            guard item.recovery != nil else { return (item, false, false) }
+            let chain = try verifiedRetryChain(of: item)
+            guard chain.hops.allSatisfy({ ids.contains($0.id) }) else {
+                return (item, false, true)
             }
-            if let retry = try verifiedRetry(of: item), ids.contains(retry.id) {
-                return (retry, checkingRecovery.contains(retry.id), false)
+            if chain.inProgress {
+                return (chain.latest, true, false)
             }
-            return (item, false, true)
+            if chain.failedLink || [.failed, .interrupted].contains(chain.latest.recovery?.phase) {
+                return (chain.latest, false, true)
+            }
+            return (chain.latest, checkingRecovery.contains(chain.latest.id), false)
         }
 
         let resolved = try resolve(original), parent = resolved.message
