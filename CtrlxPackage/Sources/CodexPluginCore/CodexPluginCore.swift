@@ -21,7 +21,7 @@ import Foundation
 /// `docs/plugins/codex.md`.
 ///
 /// Defensive by mandate (spec §13): never trap on hostile on-disk data.
-public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswering, AgentProviderSelecting, AgentProviderForking, AgentSessionResuming, AgentPluginMaintenance, AgentAccountReporting {
+public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswering, AgentProviderSelecting, AgentSourceSessionForking, AgentProviderForking, AgentSessionResuming, AgentPluginMaintenance, AgentAccountReporting {
     public static let pluginID = "codex"
     public nonisolated let distribution: CodexDistribution
 
@@ -685,12 +685,85 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         ), vaultProxy: provider.vaultProxy)
     }
 
+    public func forkHasSideEffects(for targetProviderID: String?, inheriting: Bool) async -> Bool {
+        guard !inheriting, let targetProviderID else { return false }
+        if distribution == .codex, Self.isOfficialSubscriptionProviderID(targetProviderID) {
+            return true
+        }
+        // Custom Providers write native config.toml entries (Codex) and/or
+        // model_catalog_json files (Codex & Traex), so pre-worktree validation
+        // must use read-only `validateFork` instead of calling `commandForFork`
+        // before the worktree is created (R17).
+        return settings.providers.contains { $0.id == targetProviderID }
+    }
+
+    public func validateFork(
+        sessionID: String,
+        projectPath: String,
+        locatingWith invocation: AgentResumeInvocation?,
+        inheriting: Bool,
+        targetProviderID: String?
+    ) async throws {
+        try await validateFork(
+            sessionID: sessionID,
+            projectPath: projectPath,
+            locatingWith: invocation,
+            inheriting: inheriting,
+            targetProviderID: targetProviderID,
+            modelOptions: nil
+        )
+    }
+
+    public func validateFork(
+        sessionID: String,
+        projectPath: String,
+        locatingWith invocation: AgentResumeInvocation?,
+        inheriting: Bool,
+        targetProviderID: String?,
+        modelOptions: AgentForkModelOptions?
+    ) async throws {
+        guard UUID(uuidString: sessionID) != nil else { throw AgentForkError("Invalid Codex conversation ID.") }
+        if distribution != .codex, modelOptions?.hasExplicitCustomization == true {
+            throw AgentForkError("Custom Fork model and reasoning effort options are not supported for \(distribution.displayName).")
+        }
+        if inheriting {
+            guard modelOptions?.hasExplicitCustomization != true || modelOptions?.policy == .inheritSource && modelOptions?.selection == nil && modelOptions?.customEffort == nil else {
+                throw AgentForkError("An inherited Fork cannot override model policy or custom model settings.")
+            }
+            guard let invocation else {
+                throw AgentForkError("The source Agent process configuration is unavailable.")
+            }
+            let descriptor = try await recoveryDescriptor(
+                sessionID: sessionID,
+                projectPath: projectPath,
+                invocation: invocation,
+                preservesSourceOptions: true
+            )
+            @Dependency(AgentResumeExecutableClient.self) var executables
+            _ = try await executables.resolve(descriptor.executable, settings.commandPath)
+            try await validateCustomProviderPreflight(descriptor.providerID)
+            return
+        }
+        _ = try await prepareForkPlan(
+            sessionID: sessionID,
+            projectPath: projectPath,
+            targetProviderID: targetProviderID,
+            locatingWith: invocation,
+            modelOptions: modelOptions,
+            validateCrossRootDetails: true
+        )
+    }
+
     public func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch {
-        try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: nil)
+        try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: nil, locatingWith: nil, modelOptions: nil)
+    }
+
+    public func commandForFork(sessionID: String, projectPath: String, locatingWith invocation: AgentResumeInvocation) async throws -> AgentForkLaunch {
+        try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: nil, locatingWith: invocation, modelOptions: nil)
     }
 
     public func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?) async throws -> AgentForkLaunch {
-        try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: targetProviderID, locatingWith: nil)
+        try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: targetProviderID, locatingWith: nil, modelOptions: nil)
     }
 
     public func commandForFork(
@@ -699,7 +772,175 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         targetProviderID: String?,
         locatingWith invocation: AgentResumeInvocation?
     ) async throws -> AgentForkLaunch {
+        try await commandForFork(
+            sessionID: sessionID,
+            projectPath: projectPath,
+            targetProviderID: targetProviderID,
+            locatingWith: invocation,
+            modelOptions: nil
+        )
+    }
+
+    public func commandForFork(
+        sessionID: String,
+        projectPath: String,
+        targetProviderID: String?,
+        locatingWith invocation: AgentResumeInvocation?,
+        modelOptions: AgentForkModelOptions?
+    ) async throws -> AgentForkLaunch {
+        if distribution != .codex, modelOptions?.hasExplicitCustomization == true {
+            throw AgentForkError("Custom Fork model and reasoning effort options are not supported for \(distribution.displayName).")
+        }
+        let mightCrossRoot = distribution == .codex && targetProviderID != nil && Self.isOfficialSubscriptionProviderID(targetProviderID)
+        let plan: PreparedCodexForkPlan
+        do {
+            plan = try await prepareForkPlan(
+                sessionID: sessionID,
+                projectPath: projectPath,
+                targetProviderID: targetProviderID,
+                locatingWith: invocation,
+                modelOptions: modelOptions,
+                validateCrossRootDetails: true
+            )
+        } catch {
+            if mightCrossRoot {
+                throw AgentForkPreflightError(error)
+            }
+            throw error
+        }
+
+        if let crossRoot = plan.crossRoot {
+            let modelArgs = Self.forkModelOverrideArguments(for: plan.modelSelection)
+            let provider: CodexProviderLaunch
+            do {
+                provider = try await providerConfiguration(
+                    plan.effectiveTargetProviderID,
+                    overridingArguments: modelArgs,
+                    configurationRoot: crossRoot.targetRoot
+                )
+            } catch {
+                throw AgentForkPreflightError(error)
+            }
+            @Dependency(CodexForkClient.self) var codexFork
+            let newSessionID: String
+            do {
+                newSessionID = try await codexFork.forkThread(CodexForkRequest(
+                    command: crossRoot.executable,
+                    targetConfigRoot: crossRoot.targetRoot,
+                    sourceSessionID: sessionID,
+                    sourceRolloutPath: crossRoot.sourceRolloutPath,
+                    projectPath: projectPath,
+                    model: plan.modelSelection?.model,
+                    effort: plan.modelSelection?.effort
+                ))
+            } catch let error as CodexCrossAccountForkError {
+                switch error {
+                case .unsupportedExperimentalFork:
+                    throw AgentForkPreflightError(AgentForkError(
+                        "This Codex CLI version does not support cross-subscription native Fork (thread/fork.path). Upgrade Codex CLI or use Context Fork (--context)."
+                    ))
+                case let .modelIncompatible(detail):
+                    let described = Self.describeModelSelection(plan.modelSelection)
+                    if plan.usesInheritedDefaultModel {
+                        throw AgentForkPreflightError(AgentForkError(
+                            "The target subscription account (\(crossRoot.targetLabel)) rejected the inherited model or reasoning effort (\(described)): \(detail). Choose a custom Model / Reasoning Effort or Target Account Default in Fork and retry."
+                        ))
+                    }
+                    throw AgentForkPreflightError(AgentForkError(
+                        "The target subscription account (\(crossRoot.targetLabel)) rejected the selected model or reasoning effort (\(described)): \(detail). Choose another Model / Reasoning Effort or Target Account Default in Fork and retry."
+                    ))
+                case let .rpcFailed(_, detail):
+                    throw AgentForkPreflightError(AgentForkError(
+                        "Codex could not fork this session into \(crossRoot.targetLabel): \(detail)"
+                    ))
+                case let .outcomeUnknown(detail):
+                    // Outcome is unknown after thread/fork was dispatched; do NOT
+                    // wrap in AgentForkPreflightError so retries never duplicate.
+                    throw AgentForkError(detail)
+                }
+            } catch {
+                throw AgentForkPreflightError(error)
+            }
+
+            var environment = provider.environment
+            environment[distribution.homeVariable] = crossRoot.targetRoot
+            let recovery = Self.crossAccountRecoveryCommand(
+                executable: crossRoot.executable,
+                targetRoot: crossRoot.targetRoot,
+                sessionID: newSessionID,
+                projectPath: projectPath
+            )
+            let created = AgentForkCreatedSession(
+                pluginID: distribution.pluginID,
+                targetAccountLabel: crossRoot.targetLabel,
+                targetConfigRoot: crossRoot.targetRoot,
+                targetUsesDefaultRoot: crossRoot.usesDefaultRoot,
+                sessionID: newSessionID,
+                projectPath: projectPath,
+                recoveryCommand: recovery
+            )
+            return try AgentForkLaunch(
+                command: terminalCommand(LaunchCommand(
+                    command: settings.commandPath,
+                    args: ["resume", newSessionID, "-C", projectPath] + provider.arguments + modelArgs + terminalLaunchArguments(),
+                    env: environment,
+                    unsetEnvironment: provider.unsetEnvironment
+                ), vaultProxy: provider.vaultProxy),
+                unsetEnvironment: provider.unsetEnvironment,
+                createdSession: created
+            )
+        }
+
+        let modelArgs = Self.forkModelOverrideArguments(for: plan.modelSelection)
+        let provider = try await providerConfiguration(
+            plan.effectiveTargetProviderID,
+            overridingArguments: modelArgs,
+            configurationRoot: plan.sourceRoot
+        )
+        var environment = provider.environment
+        // Same-root or custom-API Fork reads history from the source root; Provider
+        // overrides only change how the copied conversation talks to its endpoint.
+        environment[distribution.homeVariable] = plan.sourceRoot
+        return try AgentForkLaunch(
+            command: terminalCommand(LaunchCommand(
+                command: settings.commandPath,
+                args: ["fork", sessionID, "-C", projectPath] + provider.arguments + modelArgs + terminalLaunchArguments(),
+                env: environment,
+                unsetEnvironment: provider.unsetEnvironment
+            ), vaultProxy: provider.vaultProxy),
+            unsetEnvironment: provider.unsetEnvironment
+        )
+    }
+
+    private struct CodexCrossRootPlan: Sendable {
+        let targetRoot: String
+        let targetLabel: String
+        let usesDefaultRoot: Bool
+        let sourceRolloutPath: String
+        let executable: String
+    }
+
+    private struct PreparedCodexForkPlan: Sendable {
+        let sourceRoot: String
+        let effectiveTargetProviderID: String?
+        let modelSelection: AgentModelSelection?
+        let usesInheritedDefaultModel: Bool
+        let crossRoot: CodexCrossRootPlan?
+    }
+
+    private func prepareForkPlan(
+        sessionID: String,
+        projectPath: String,
+        targetProviderID: String?,
+        locatingWith invocation: AgentResumeInvocation?,
+        modelOptions: AgentForkModelOptions?,
+        validateCrossRootDetails: Bool
+    ) async throws -> PreparedCodexForkPlan {
         guard UUID(uuidString: sessionID) != nil else { throw AgentForkError("Invalid Codex conversation ID.") }
+        // `targetProviderID == nil` explicitly means Current CLI configuration;
+        // never re-derive a source Provider from `invocation?.providerID` here
+        // (R03/R13: keeps `forkHasSideEffects` and explicit CLI-config choices aligned).
+        let effectiveTargetProviderID = targetProviderID
         @Dependency(AgentForkHistoryClient.self) var history
         var candidateRoots: [String] = []
         if let sourceHome = invocation?.configurationRoots[distribution.homeVariable], !sourceHome.isEmpty {
@@ -709,79 +950,305 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             candidateRoots.append(path)
         }
         let root = try await history.root(sessionID, candidateRoots, distribution.historyLayout)
-        try validateCrossSubscriptionFork(
-            sourceRoot: root,
-            targetProviderID: targetProviderID,
-            sourceInvocation: invocation
+        let normalizedSource = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+
+        let officialTarget = try await resolveOfficialTargetRoot(targetProviderID: effectiveTargetProviderID)
+        let isCrossRoot = officialTarget.map { $0.root != normalizedSource } ?? false
+
+        let (modelSelection, usesInheritedDefault) = try resolveForkModelPlan(
+            isCrossRoot: isCrossRoot,
+            invocation: invocation,
+            modelOptions: modelOptions
         )
-        let provider = try await providerConfiguration(targetProviderID, configurationRoot: root)
-        var environment = provider.environment
-        // The fork must read history from the source root; Provider overrides
-        // only change how the copied conversation talks to its model endpoint.
-        environment[distribution.homeVariable] = root
-        return try AgentForkLaunch(
-            command: terminalCommand(LaunchCommand(
-                command: settings.commandPath,
-                args: ["fork", sessionID, "-C", projectPath] + provider.arguments + terminalLaunchArguments(),
-                env: environment,
-                unsetEnvironment: provider.unsetEnvironment
-            ), vaultProxy: provider.vaultProxy),
-            unsetEnvironment: provider.unsetEnvironment
+
+        var crossRootPlan: CodexCrossRootPlan?
+        if isCrossRoot, let officialTarget {
+            let sourceRolloutPath: String
+            let executable: String
+            if validateCrossRootDetails {
+                let location = try await history.locate(sessionID, [root], distribution.historyLayout)
+                sourceRolloutPath = location.filePath
+                @Dependency(AgentResumeExecutableClient.self) var executables
+                executable = try await executables.resolve(nil, settings.commandPath)
+            } else {
+                sourceRolloutPath = ""
+                executable = settings.commandPath
+            }
+            crossRootPlan = CodexCrossRootPlan(
+                targetRoot: officialTarget.root,
+                targetLabel: officialTarget.label,
+                usesDefaultRoot: officialTarget.usesDefaultRoot,
+                sourceRolloutPath: sourceRolloutPath,
+                executable: executable
+            )
+        } else if let effectiveTargetProviderID {
+            try await validateCustomProviderPreflight(effectiveTargetProviderID)
+        }
+
+        return PreparedCodexForkPlan(
+            sourceRoot: root,
+            effectiveTargetProviderID: effectiveTargetProviderID,
+            modelSelection: modelSelection,
+            usesInheritedDefaultModel: usesInheritedDefault,
+            crossRoot: crossRootPlan
         )
     }
 
-    /// Rejects native Fork when switching between different official Codex
-    /// subscription roots (`CODEX_HOME`), including managed directories that
-    /// were already removed from `accounts.json` without `--purge`. Preserves
-    /// unmanaged additional config folders switching back to built-in `openai`.
-    private func validateCrossSubscriptionFork(
-        sourceRoot: String,
-        targetProviderID: String?,
-        sourceInvocation: AgentResumeInvocation?
-    ) throws {
-        guard distribution == .codex, let targetProviderID else { return }
-        let normalizedSource = URL(fileURLWithPath: sourceRoot).resolvingSymlinksInPath().path
+    /// Read-only preflight for custom API Providers shared by explicit and
+    /// inherited Worktree Fork paths (R17/R19): validates existence, profile
+    /// integrity, strict Vault URL normalization, and Vault Helper binary
+    /// presence without writing config.toml, exporting catalogs, reading
+    /// Keychain secrets, or triggering Touch ID.
+    private func validateCustomProviderPreflight(_ providerID: String?) async throws {
+        guard let providerID else { return }
+        guard await providerOptions().contains(where: { $0.id == providerID }) else {
+            throw AgentProviderError("The selected \(distribution.displayName) Provider no longer exists in Settings → Agents → \(distribution.displayName).")
+        }
+        guard let profile = settings.providers.first(where: { $0.id == providerID }) else { return }
+        guard profile.isValid else {
+            throw AgentProviderError("The selected \(distribution.displayName) Provider has invalid settings. Edit it in Settings → Agents → \(distribution.displayName) → Providers.")
+        }
         #if os(macOS)
-            let accountsRoot = accountRegistry.accountsRootDirectory().resolvingSymlinksInPath().path
-            let accountsPrefix = accountsRoot.hasSuffix("/") ? accountsRoot : accountsRoot + "/"
-            let sourceUnderManagedRoot = normalizedSource.hasPrefix(accountsPrefix)
-            let sourceUsedManagedSubscription: Bool = {
-                guard let sourceProvider = sourceInvocation?.providerID else { return false }
-                if case .managed = ManagedSubscriptionProviderID.parse(sourceProvider, pluginID: CodexPluginCore.pluginID) {
-                    return true
+            let vaultMeta: VaultProviderMetadata?
+            if distribution == .codex {
+                do {
+                    vaultMeta = try vaultMetadata.metadataThrowing(CodexPluginCore.pluginID, profile.id)
+                } catch {
+                    throw AgentProviderError("Could not read CtrlXVault metadata index (~/.ctrlx/vault/providers.json): \(error.localizedDescription)")
                 }
-                return false
-            }()
-
-            if targetProviderID == CodexSettings.builtInProviderID {
-                let managedPaths = Set(
-                    accountRegistry.allManagedRoots(CodexPluginCore.pluginID).map {
-                        $0.resolvingSymlinksInPath().path
-                    }
-                )
-                let cleanAPIPath = accountRegistry.existingCleanCodexAPIDirectory()?.resolvingSymlinksInPath().path
-                if managedPaths.contains(normalizedSource)
-                    || normalizedSource == cleanAPIPath
-                    || sourceUnderManagedRoot
-                    || sourceUsedManagedSubscription {
-                    throw AgentForkError(
-                        "Native Fork cannot switch between different official Codex subscription accounts because Codex binds login state to CODEX_HOME. Use Context Handoff (--context) to continue under OpenAI (Default)."
-                    )
-                }
-                return
+            } else {
+                vaultMeta = nil
             }
-            if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(targetProviderID, pluginID: CodexPluginCore.pluginID) {
-                guard let account = accountRegistry.account(CodexPluginCore.pluginID, shortID) else {
-                    throw AgentProviderError("The selected Codex subscription account '\(targetProviderID)' no longer exists.")
-                }
-                let targetHome = URL(fileURLWithPath: account.path).resolvingSymlinksInPath().path
-                guard normalizedSource == targetHome else {
-                    throw AgentForkError(
-                        "Native Fork cannot switch between different official Codex subscription accounts because Codex binds login state to CODEX_HOME. Use Context Handoff (--context) to continue under 'OpenAI · \(account.alias)'."
+            let isVaultBacked = distribution == .codex && (
+                profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
+                    || vaultMeta != nil
+            )
+            if isVaultBacked {
+                if let meta = vaultMeta,
+                   meta.authHeader != .authorizationBearer {
+                    throw AgentProviderError(
+                        "Codex Provider '\(profile.name)' uses an incompatible Vault auth header (\(meta.authHeader.rawValue)). Re-save it with bearer authentication."
                     )
+                }
+                do {
+                    _ = try VaultLaunchSpec.normalizedBaseURLString(profile.baseURL)
+                } catch {
+                    throw AgentProviderError(error.localizedDescription)
+                }
+                guard vaultHelper.resolveBinaryURL() != nil else {
+                    throw AgentProviderError(VaultUnavailableReason.helperNotFound.message)
                 }
             }
         #endif
+    }
+
+    private func resolveOfficialTargetRoot(
+        targetProviderID: String?
+    ) async throws -> (root: String, label: String, usesDefaultRoot: Bool)? {
+        guard distribution == .codex, let targetProviderID else { return nil }
+        if targetProviderID == CodexSettings.builtInProviderID {
+            let defaultRoot = distribution.defaultHome(environment: [:]).resolvingSymlinksInPath().path
+            return (defaultRoot, "OpenAI (Default)", true)
+        }
+        #if os(macOS)
+            if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(targetProviderID, pluginID: CodexPluginCore.pluginID) {
+                guard let account = accountRegistry.accountByID(CodexPluginCore.pluginID, shortID) else {
+                    throw AgentProviderError("The selected Codex subscription account '\(targetProviderID)' no longer exists.")
+                }
+                let targetHome = URL(fileURLWithPath: account.path).resolvingSymlinksInPath().path
+                return (targetHome, "OpenAI · \(account.alias)", false)
+            }
+        #endif
+        return nil
+    }
+
+    private static func validateCodexEffort(_ effort: String) throws {
+        guard !effort.isEmpty, CodexReasoningEffort(rawValue: effort) != nil else {
+            let supported = CodexReasoningEffort.allCases.map(\.rawValue).joined(separator: ", ")
+            throw AgentForkError("Unsupported Codex reasoning effort '\(effort)'. Choose one of: \(supported).")
+        }
+    }
+
+    private static func validateForkModelToken(_ model: String) throws {
+        guard
+            !model.isEmpty,
+            !model.hasPrefix("-"),
+            model.utf8.count <= 199,
+            !model.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) else {
+            throw AgentForkError("Choose a valid custom model ID without a leading '-' or whitespace.")
+        }
+    }
+
+    private func resolveForkModelPlan(
+        isCrossRoot: Bool,
+        invocation: AgentResumeInvocation?,
+        modelOptions: AgentForkModelOptions?
+    ) throws -> (selection: AgentModelSelection?, usesInheritedDefault: Bool) {
+        let sourceModel = invocation?.modelSelection ?? invocation.flatMap { Self.extractStartupModelSelection(from: $0.arguments) }
+
+        switch modelOptions?.policy {
+        case .custom:
+            guard let selection = modelOptions?.selection, !selection.model.isEmpty else {
+                throw AgentForkError("Choose a custom model ID to Fork with custom model settings.")
+            }
+            try Self.validateForkModelToken(selection.model)
+            if let effort = selection.effort, !effort.isEmpty {
+                try Self.validateCodexEffort(effort)
+            }
+            return (selection, false)
+        case .targetDefault:
+            return (nil, false)
+        case .inheritSource:
+            if let customEffort = modelOptions?.customEffort {
+                try Self.validateCodexEffort(customEffort)
+            }
+            guard var inherited = sourceModel else {
+                throw AgentForkError(
+                    "The source session's current model could not be determined. Choose Target Account Default or a custom Model / Reasoning Effort in Fork and retry."
+                )
+            }
+            try Self.validateForkModelToken(inherited.model)
+            if let customEffort = modelOptions?.customEffort {
+                inherited.effort = customEffort
+                return (inherited, false)
+            }
+            return (inherited, true)
+        case nil:
+            if let customEffort = modelOptions?.customEffort {
+                try Self.validateCodexEffort(customEffort)
+                guard var inherited = sourceModel else {
+                    throw AgentForkError(
+                        "The source session's current model could not be determined for --effort \(customEffort). Specify --model or choose Target Account Default and retry."
+                    )
+                }
+                try Self.validateForkModelToken(inherited.model)
+                inherited.effort = customEffort
+                return (inherited, false)
+            }
+            if isCrossRoot, let sourceModel {
+                // Legacy Viewer targeting a newer Host across subscriptions inherits
+                // the verified source model when available, or falls back cleanly to
+                // target defaults when unavailable.
+                try Self.validateForkModelToken(sourceModel.model)
+                return (sourceModel, true)
+            }
+            return (nil, false)
+        }
+    }
+
+    private static func forkModelOverrideArguments(for selection: AgentModelSelection?) -> [String] {
+        guard let selection else { return [] }
+        var args = ["-c", "model=\(tomlString(selection.model))"]
+        if let effort = selection.effort, !effort.isEmpty {
+            args += ["-c", "model_reasoning_effort=\(tomlString(effort))"]
+        }
+        return args
+    }
+
+    private static func describeModelSelection(_ selection: AgentModelSelection?) -> String {
+        guard let selection else { return "target default" }
+        if let effort = selection.effort, !effort.isEmpty {
+            return "\(selection.model) / \(effort)"
+        }
+        return selection.model
+    }
+
+    private static func shellSingleQuoted(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
+    }
+
+    private static func crossAccountRecoveryCommand(
+        executable: String,
+        targetRoot: String,
+        sessionID: String,
+        projectPath: String
+    ) -> String {
+        "env -u OPENAI_API_KEY -u OPENAI_BASE_URL -u CODEX_API_KEY CODEX_HOME=\(shellSingleQuoted(targetRoot)) \(shellSingleQuoted(executable)) resume \(sessionID) -C \(shellSingleQuoted(projectPath)) -c \(shellSingleQuoted(#"model_provider="openai""#))"
+    }
+
+    /// Extracts a confirmable startup model (and optional reasoning effort) from
+    /// Codex CLI launch arguments (`-m`/`--model`/`-m=`/`-m<v>`/`-c`/`--config`
+    /// `model=...`, `model_reasoning_effort=...`). Returns `nil` when no explicit
+    /// model can be confirmed.
+    public static func extractStartupModelSelection(from arguments: [String]) -> AgentModelSelection? {
+        var model: String?
+        var effort: String?
+        var index = 0
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--" { break }
+            if arg == "-m" || arg == "--model", index + 1 < arguments.count {
+                let candidate = arguments[index + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty { model = candidate }
+                index += 2
+                continue
+            }
+            if arg.hasPrefix("--model=") {
+                let candidate = String(arg.dropFirst("--model=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty { model = candidate }
+                index += 1
+                continue
+            }
+            if arg.hasPrefix("-m=") {
+                let candidate = String(arg.dropFirst("-m=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty { model = candidate }
+                index += 1
+                continue
+            }
+            if arg.hasPrefix("-m"), arg.count > 2 {
+                let candidate = String(arg.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty { model = candidate }
+                index += 1
+                continue
+            }
+            if arg == "-c" || arg == "--config", index + 1 < arguments.count {
+                parseConfigAssignment(arguments[index + 1], model: &model, effort: &effort)
+                index += 2
+                continue
+            }
+            if arg.hasPrefix("--config=") {
+                parseConfigAssignment(String(arg.dropFirst("--config=".count)), model: &model, effort: &effort)
+                index += 1
+                continue
+            }
+            if arg.hasPrefix("-c=") {
+                parseConfigAssignment(String(arg.dropFirst("-c=".count)), model: &model, effort: &effort)
+                index += 1
+                continue
+            }
+            if arg.hasPrefix("-c"), arg.count > 2 {
+                parseConfigAssignment(String(arg.dropFirst(2)), model: &model, effort: &effort)
+                index += 1
+                continue
+            }
+            index += 1
+        }
+        guard let model, !model.isEmpty else { return nil }
+        return AgentModelSelection(model: model, effort: effort)
+    }
+
+    private static func parseConfigAssignment(_ raw: String, model: inout String?, effort: inout String?) {
+        guard let eq = raw.firstIndex(of: "=") else { return }
+        let key = raw[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = unquoteTOMLString(String(raw[raw.index(after: eq)...]))
+        guard !value.isEmpty else { return }
+        if key == "model" {
+            model = value
+        } else if key == "model_reasoning_effort" {
+            effort = value
+        }
+    }
+
+    private static func unquoteTOMLString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 2,
+           (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
+           || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'")) {
+            return String(trimmed.dropFirst().dropLast())
+                .replacingOccurrences(of: "\\\"", with: "\"")
+                .replacingOccurrences(of: "\\\\", with: "\\")
+        }
+        return trimmed
     }
 
     public func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String? {
@@ -1012,7 +1479,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             if
                 distribution == .codex,
                 case let .managed(shortID) = ManagedSubscriptionProviderID.parse(providerID, pluginID: CodexPluginCore.pluginID) {
-                guard let account = accountRegistry.account(CodexPluginCore.pluginID, shortID) else {
+                guard let account = accountRegistry.accountByID(CodexPluginCore.pluginID, shortID) else {
                     throw AgentProviderError("The selected Codex subscription account '\(providerID)' no longer exists.")
                 }
                 var environment = [AgentProviderEnvironment.markerKey: providerID]
@@ -1034,12 +1501,22 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
         }
 
         #if os(macOS)
+            let vaultMeta: VaultProviderMetadata?
+            if distribution == .codex {
+                do {
+                    vaultMeta = try vaultMetadata.metadataThrowing(CodexPluginCore.pluginID, profile.id)
+                } catch {
+                    throw AgentProviderError("Could not read CtrlXVault metadata index (~/.ctrlx/vault/providers.json): \(error.localizedDescription)")
+                }
+            } else {
+                vaultMeta = nil
+            }
             let isVaultBacked = distribution == .codex && (
                 profile.storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue
-                    || vaultMetadata.metadata(CodexPluginCore.pluginID, profile.id) != nil
+                    || vaultMeta != nil
             )
             if isVaultBacked {
-                if let meta = vaultMetadata.metadata(CodexPluginCore.pluginID, profile.id),
+                if let meta = vaultMeta,
                    meta.authHeader != .authorizationBearer {
                     throw AgentProviderError(
                         "Codex Provider '\(profile.name)' uses an incompatible Vault auth header (\(meta.authHeader.rawValue)). Re-save it with bearer authentication."

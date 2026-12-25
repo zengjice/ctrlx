@@ -94,6 +94,8 @@ public struct AgentResumeInvocation: Sendable {
     /// Non-sensitive presence indicator for `GEMINI_API_KEY` in the live process
     /// environment. Never stores or persists secret values.
     public let hasGeminiAPIKey: Bool
+    /// Verified live working directory of the source Agent pane when available.
+    public var workingDirectory: String?
 
     public init(
         executable: String,
@@ -103,7 +105,8 @@ public struct AgentResumeInvocation: Sendable {
         version: String? = nil,
         processVersion: String? = nil,
         modelSelection: AgentModelSelection? = nil,
-        hasGeminiAPIKey: Bool = false
+        hasGeminiAPIKey: Bool = false,
+        workingDirectory: String? = nil
     ) {
         self.executable = executable
         self.arguments = arguments
@@ -113,6 +116,7 @@ public struct AgentResumeInvocation: Sendable {
         self.processVersion = processVersion
         self.modelSelection = modelSelection
         self.hasGeminiAPIKey = hasGeminiAPIKey
+        self.workingDirectory = workingDirectory
     }
 }
 

@@ -144,9 +144,10 @@ struct AntigravityAuthenticationTests {
         }
     }
 
-    @Test("Model discovery preserves source environment omissions and explicit credentials", arguments: ["adc-default", "adc-file", "cli"])
+    @Test("Model discovery preserves source environment omissions and explicit credentials", arguments: ["adc-default", "adc-file", "cli", "implicit-native"])
     func modelDiscoveryEnvironment(_ mode: String) async throws {
-        let adc = mode != "cli"
+        let adc = mode == "adc-default" || mode == "adc-file"
+        let implicitNative = mode == "implicit-native"
         var source = ["PATH": "/fixture/bin:/usr/bin", "HOME": "/fixture/agent-home", "XDG_CONFIG_HOME": "/fixture/agent-config"]
         if mode == "adc-file" || !adc {
             source["GOOGLE_APPLICATION_CREDENTIALS"] = "/fixture/agent-adc.json"
@@ -162,6 +163,7 @@ struct AntigravityAuthenticationTests {
         }
         let expectedEnvironment = expected
         let sourceEnvironment = source
+        let expectedArgs = implicitNative ? ["models"] : ["--settings", #"{"modelProvider":""}"#, "models"]
         try await withDependencies {
             $0[ProcessRunner.self].run = { _, _, _, _ in
                 Issue.record("Model discovery must not merge the Host's environment")
@@ -170,12 +172,13 @@ struct AntigravityAuthenticationTests {
             $0[ProcessRunner.self].runWithExactEnvironment = { executable, arguments, environment, _, _, _ in
                 #expect(executable == "/fixture/agy")
                 #expect(environment == expectedEnvironment)
-                #expect(arguments == (adc ? ["--settings", #"{"modelProvider":""}"#, "models"] : ["models"]))
+                #expect(arguments == expectedArgs)
                 return .init(exitCode: 0, stdout: Data("source\tSource credential catalog\n".utf8), stderr: Data())
             }
         } operation: {
             let core = AntigravityPluginCore(sidecar: AuthenticationSidecar())
-            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: adc ? "adc" : "cli", version: "1.5.27", processVersion: "1.5.27")
+            let providerID: String? = adc ? "adc" : (implicitNative ? nil : "cli")
+            let invocation = AgentResumeInvocation(executable: "/fixture/agy", arguments: [], providerID: providerID, version: "1.5.27", processVersion: "1.5.27")
             let models = try await core.modelOptions(.init(invocation: invocation, environment: sourceEnvironment, directory: "/fixture/project"))
             #expect(models.map(\.id) == ["source"])
         }
@@ -248,7 +251,13 @@ struct AntigravityAuthenticationTests {
             #expect(launch.args.suffix(2) == ["--mode", "plan"])
             let native = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: "cli"))
             #expect(native.env["GEMINI_API_KEY"] == nil)
-            #expect(native.args == AntigravityPluginCore.terminalLaunchArguments + ["--mode", "plan"])
+            #expect(native.unsetEnvironment.contains("GEMINI_API_KEY"))
+            // R04: Explicit legacy "cli" maps to Default Google and forces modelProvider="" to override persisted Gemini API config.
+            #expect(native.args.contains(#"{"altScreenMode":"always","modelProvider":"","showFeedbackSurvey":false}"#))
+            #expect(native.args.suffix(2) == ["--mode", "plan"])
+            // Unconfigured implicit launch (providerID == nil) preserves untouched native CLI args without modelProvider.
+            let implicit = try #require(try await core.commandForLaunch(projectPath: "/project", providerID: nil))
+            #expect(implicit.args == AntigravityPluginCore.terminalLaunchArguments + ["--mode", "plan"])
             await #expect(throws: AgentProviderError.self) {
                 try await core.commandForLaunch(projectPath: "/project", providerID: "arbitrary-endpoint")
             }
@@ -300,7 +309,7 @@ struct AntigravityAuthenticationTests {
             #expect(child.command.env[AgentProviderEnvironment.markerKey] == "gemini")
             let native = try await core.commandForFork(sessionID: id, projectPath: "/project", targetProviderID: "cli", locatingWith: source)
             #expect(native.command.env["GEMINI_API_KEY"] == nil)
-            #expect(!native.command.args.joined().contains("modelProvider"))
+            #expect(native.command.args.contains(#"{"altScreenMode":"always","modelProvider":"","showFeedbackSurvey":false}"#))
         }
     }
 

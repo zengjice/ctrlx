@@ -176,7 +176,10 @@ extension AppCoordinator {
                     throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): Engine does not support Provider selection.")
                 }
                 let options = await selector.providerOptions()
-                guard options.contains(where: { $0.id == providerID }) else {
+                // D02: Preserve compatibility with saved Antigravity workflows
+                // that explicitly recorded legacy `"cli"` (now mapped to `"google"`).
+                let normalizedProviderID = (spec.pluginID == "antigravity" && providerID == "cli") ? "google" : providerID
+                guard options.contains(where: { $0.id == providerID || $0.id == normalizedProviderID }) else {
                     throw AgentWorkflowStartRejection("\(role.name) (\(spec.pluginID)): Selected Provider '\(providerID)' is no longer available.")
                 }
             }

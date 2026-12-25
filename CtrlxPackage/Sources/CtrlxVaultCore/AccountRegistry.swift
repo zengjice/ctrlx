@@ -147,11 +147,21 @@ public struct AccountRegistry: Sendable {
         return try body()
     }
 
-    /// Resolves an identifier against `list` using strict precedence:
-    /// immutable short ID or full provider ID first, then case-insensitive alias.
-    private static func matchedIndex(in list: [ManagedAccountProfile], identifier: String) -> Int? {
+    /// Resolves an identifier against `list`:
+    /// - Valid scoped subscription Provider IDs (`openai:c1`, `anthropic:k1`,
+    ///   `google:g1`) match ONLY immutable `$0.id == shortID` (zero alias
+    ///   fallback, `R03`).
+    /// - Plain identifiers match immutable ID first, then case-insensitive alias.
+    private static func matchedIndex(
+        in list: [ManagedAccountProfile],
+        pluginID: String,
+        identifier: String
+    ) -> Int? {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(trimmed, pluginID: pluginID) {
+            return list.firstIndex(where: { $0.id == shortID })
+        }
         if let byID = list.firstIndex(where: { $0.id == trimmed || $0.providerID == trimmed }) {
             return byID
         }
@@ -179,10 +189,20 @@ public struct AccountRegistry: Sendable {
 
     public func account(pluginID: String, matching identifier: String) -> ManagedAccountProfile? {
         let list = accounts(for: pluginID)
-        guard let index = Self.matchedIndex(in: list, identifier: identifier) else {
+        guard let index = Self.matchedIndex(in: list, pluginID: pluginID, identifier: identifier) else {
             return nil
         }
         return list[index]
+    }
+
+    /// Strict immutable-ID lookup (`R03`): matches ONLY `$0.id == id` with zero
+    /// alias fallback, used whenever resolving scoped provider IDs (`openai:c1`,
+    /// `anthropic:k1`, `google:g1`) so deleting an account can never redirect to
+    /// another account whose alias matches the removed ID.
+    public func accountByID(pluginID: String, id: String) -> ManagedAccountProfile? {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return accounts(for: pluginID).first(where: { $0.id == trimmed })
     }
 
     public func validateAlias(_ alias: String) throws -> String {
@@ -407,7 +427,7 @@ public struct AccountRegistry: Sendable {
         return try withFileLock {
             var store = try load()
             var list = store.accounts[pluginID] ?? []
-            guard let index = Self.matchedIndex(in: list, identifier: identifier) else {
+            guard let index = Self.matchedIndex(in: list, pluginID: pluginID, identifier: identifier) else {
                 throw VaultError.notFound("Managed \(pluginID) account '\(identifier)' was not found.")
             }
             if list.contains(where: { $0.id != list[index].id && $0.alias.caseInsensitiveCompare(newAlias) == .orderedSame }) {
@@ -489,7 +509,7 @@ public struct AccountRegistry: Sendable {
         let removed: ManagedAccountProfile = try withFileLock {
             var store = try load()
             var list = store.accounts[pluginID] ?? []
-            guard let index = Self.matchedIndex(in: list, identifier: identifier) else {
+            guard let index = Self.matchedIndex(in: list, pluginID: pluginID, identifier: identifier) else {
                 throw VaultError.notFound("Managed \(pluginID) account '\(identifier)' was not found.")
             }
             let entry = list.remove(at: index)
@@ -562,7 +582,7 @@ public struct AccountRegistry: Sendable {
                 return
             }
             let list = store.accounts[pluginID] ?? []
-            guard let idx = Self.matchedIndex(in: list, identifier: trimmed) else {
+            guard let idx = Self.matchedIndex(in: list, pluginID: pluginID, identifier: trimmed) else {
                 throw VaultError.notFound("Managed \(pluginID) account '\(trimmed)' was not found.")
             }
             store.defaultAccountID[pluginID] = list[idx].id
@@ -583,7 +603,7 @@ public struct AccountRegistry: Sendable {
                 resolvedID = Self.defaultSlotID
             } else {
                 let list = store.accounts[pluginID] ?? []
-                guard let idx = Self.matchedIndex(in: list, identifier: trimmed) else {
+                guard let idx = Self.matchedIndex(in: list, pluginID: pluginID, identifier: trimmed) else {
                     throw VaultError.notFound("Managed \(pluginID) account '\(trimmed)' was not found.")
                 }
                 resolvedID = list[idx].id
@@ -659,18 +679,20 @@ public struct AccountRegistry: Sendable {
                 if trimmed.lowercased() == Self.defaultSlotID {
                     return try makeResult(for: Self.defaultSlotID, isExplicitOrConfigured: true)
                 }
-                if let idx = Self.matchedIndex(in: list, identifier: trimmed) {
+                if let idx = Self.matchedIndex(in: list, pluginID: pluginID, identifier: trimmed) {
                     return try makeResult(for: list[idx].id, isExplicitOrConfigured: true)
                 }
                 throw VaultError.notFound("Managed \(plugin.displayName) account '\(trimmed)' was not found.")
             case .providerID:
-                if trimmed.lowercased() == Self.defaultSlotID || trimmed == plugin.builtInProviderID {
+                if trimmed.lowercased() == Self.defaultSlotID
+                    || trimmed == plugin.builtInProviderID
+                    || (plugin == .antigravity && trimmed == "cli") {
                     return try makeResult(for: Self.defaultSlotID, isExplicitOrConfigured: true)
                 }
                 if case let .managed(shortID) = ManagedSubscriptionProviderID.parse(trimmed, pluginID: pluginID) {
                     return try makeResult(for: shortID, isExplicitOrConfigured: true)
                 }
-                if let idx = Self.matchedIndex(in: list, identifier: trimmed) {
+                if let idx = Self.matchedIndex(in: list, pluginID: pluginID, identifier: trimmed) {
                     return try makeResult(for: list[idx].id, isExplicitOrConfigured: true)
                 }
                 throw VaultError.notFound("Managed \(plugin.displayName) account '\(trimmed)' was not found.")

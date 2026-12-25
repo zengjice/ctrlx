@@ -1,5 +1,8 @@
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 import Dependencies
 import Foundation
 
@@ -11,8 +14,9 @@ final class AgentForkService {
     private let refresh: @MainActor () async -> Void
     private let inherit: @MainActor (AgentForkSource, String) async throws -> AgentForkLaunch
     private let sourceSettings: @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings?
-    private let sourceInvocation: @MainActor (AgentForkSource) async throws -> AgentResumeInvocation
+    private let sourceInvocation: (@MainActor (AgentForkSource) async throws -> AgentResumeInvocation)?
     private let providerOptions: (@MainActor (String) async -> [AgentProviderOption])?
+    private let providerModelOptions: (@MainActor (String) async -> [String: [AgentModelOption]])?
     private let launch: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
     private let prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffService.PreparationResult?)?
     private let executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)?
@@ -25,8 +29,9 @@ final class AgentForkService {
         refresh: @escaping @MainActor () async -> Void,
         inherit: @escaping @MainActor (AgentForkSource, String) async throws -> AgentForkLaunch = { _, _ in throw AgentForkError("Source configuration is unavailable.") },
         sourceSettings: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation.SourceSettings? = { _ in nil },
-        sourceInvocation: @escaping @MainActor (AgentForkSource) async throws -> AgentResumeInvocation = { _ in throw AgentForkError("The source Agent process configuration is unavailable.") },
+        sourceInvocation: (@MainActor (AgentForkSource) async throws -> AgentResumeInvocation)? = nil,
         providerOptions: (@MainActor (String) async -> [AgentProviderOption])? = nil,
+        providerModelOptions: (@MainActor (String) async -> [String: [AgentModelOption]])? = nil,
         launch: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String,
         prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffService.PreparationResult?)? = nil,
         executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)? = nil
@@ -38,6 +43,7 @@ final class AgentForkService {
         self.sourceSettings = sourceSettings
         self.sourceInvocation = sourceInvocation
         self.providerOptions = providerOptions
+        self.providerModelOptions = providerModelOptions
         self.launch = launch
         self.prepareHandoff = prepareHandoff
         self.executeHandoff = executeHandoff
@@ -48,21 +54,41 @@ final class AgentForkService {
         let captured = try validatedSource(expected, identity: expectedWorkspacePane)
         let settings: AgentForkPreparation.SourceSettings?
         let providers: [AgentProviderOption]?
+        let resolvedProviderModelOptions: [String: [AgentModelOption]]?
         if captured.supportsFork {
             let agent = try validate(captured)
             settings = try await sourceSettings(captured)
+            let hasSideEffects = await agent.forkHasSideEffects(for: nil, inheriting: false)
             if settings == nil {
-                if agent.forkHasSideEffects {
+                if hasSideEffects {
                     try await validateForkPreflight(
                         agent,
                         source: captured,
                         projectPath: captured.workingDirectory,
                         targetProviderID: nil,
-                        inheriting: false
+                        inheriting: false,
+                        modelOptions: nil
                     )
                 } else {
-                    _ = try await forkCommand(agent, source: captured, projectPath: captured.workingDirectory, targetProviderID: nil)
+                    _ = try await forkCommand(
+                        agent,
+                        source: captured,
+                        projectPath: captured.workingDirectory,
+                        targetProviderID: nil,
+                        modelOptions: nil
+                    )
                 }
+            } else {
+                // D05: Even when sourceSettings was captured, run non-mutating
+                // plugin preflight so missing history surfaces during prepare.
+                try await validateForkPreflight(
+                    agent,
+                    source: captured,
+                    projectPath: captured.workingDirectory,
+                    targetProviderID: nil,
+                    inheriting: false,
+                    modelOptions: nil
+                )
             }
             if let providerOptions {
                 providers = await providerOptions(captured.pluginID)
@@ -71,6 +97,12 @@ final class AgentForkService {
             } else {
                 providers = []
             }
+            if let providerModelOptions {
+                let catalog = await providerModelOptions(captured.pluginID)
+                resolvedProviderModelOptions = catalog.isEmpty ? nil : catalog
+            } else {
+                resolvedProviderModelOptions = nil
+            }
             _ = try validate(captured)
         } else {
             guard captured.supportsHandoff, prepareHandoff != nil else {
@@ -78,6 +110,7 @@ final class AgentForkService {
             }
             settings = nil
             providers = nil
+            resolvedProviderModelOptions = nil
         }
         @Dependency(AgentForkWorktreeClient.self) var worktrees
         let plan: AgentForkWorktree?
@@ -109,7 +142,8 @@ final class AgentForkService {
             handoffTargets: handoff?.targets,
             handoffPreview: handoff?.preview,
             handoffUnavailableReason: handoff?.unavailableReason,
-            handoffReturnTargets: handoff?.returnTargets
+            handoffReturnTargets: handoff?.returnTargets,
+            providerModelOptions: resolvedProviderModelOptions
         )
     }
 
@@ -152,9 +186,11 @@ final class AgentForkService {
 
     private func perform(_ request: ForkAgentSession, source: AgentForkSource, creationID: UUID?) async throws -> String {
         var createdWorktree: String?
+        var createdSession: AgentForkCreatedSession?
         var preparing = true
         let targetedFork = creationID != nil && request.inheritsSourceConfiguration == true && request.worktree == nil
         var mayHaveCopied = false
+        let requestModelOptions = Self.modelOptions(from: request)
         do {
             let agent = try validate(source)
             @Dependency(RoomDirectoryClient.self) var directories
@@ -168,15 +204,28 @@ final class AgentForkService {
                 sourceDirectory = resolved
                 directory = resolved
             }
+            let hasSideEffects = await agent.forkHasSideEffects(
+                for: request.targetProviderID,
+                inheriting: request.inheritsSourceConfiguration == true
+            )
+            // Provider-capable plugins (Codex/Traex/Claude/Antigravity) implement
+            // read-only `validateFork`; for inherited Worktree forks we validate
+            // before creating the worktree instead of running `forkCommand` twice
+            // (which would trigger config.toml / model_catalog_json writes before
+            // worktree creation while keeping non-worktree Orbie retry semantics
+            // intact via `hasSideEffects`, R17).
+            let useReadOnlyPreflightBeforeWorktree = request.worktree != nil
+                && (hasSideEffects || (request.inheritsSourceConfiguration == true && agent is any AgentProviderForking))
             let prebuiltCommand: AgentForkLaunch?
-            if agent.forkHasSideEffects {
+            if hasSideEffects || useReadOnlyPreflightBeforeWorktree {
                 if request.worktree != nil {
                     try await validateForkPreflight(
                         agent,
                         source: source,
                         projectPath: directory,
                         targetProviderID: request.targetProviderID,
-                        inheriting: request.inheritsSourceConfiguration == true
+                        inheriting: request.inheritsSourceConfiguration == true,
+                        modelOptions: requestModelOptions
                     )
                 }
                 prebuiltCommand = nil
@@ -194,7 +243,7 @@ final class AgentForkService {
             _ = try validate(source)
             // Some engines create a native conversation while building the command.
             // A later failure to open the tmux window cannot undo that Fork.
-            mayHaveCopied = agent.forkHasSideEffects
+            mayHaveCopied = hasSideEffects
             let forkCommand: AgentForkLaunch = if let prebuiltCommand, request.worktree == nil {
                 prebuiltCommand
             } else {
@@ -205,18 +254,59 @@ final class AgentForkService {
                     request: request
                 )
             }
+            createdSession = forkCommand.createdSession
             _ = try validate(source)
             let windowName = request.windowName ?? request.worktree?.name ?? (forkCommand.command.command as NSString).lastPathComponent.appending(" fork")
             preparing = false
             return try await launch(source, windowName, RoomLaunchPreparation(workingDirectory: directory, fork: forkCommand), request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
         } catch {
+            #if os(macOS)
+                let underlyingVaultError: VaultError? = if let wrapped = error as? WorktreeVaultLaunchError {
+                    wrapped.vaultError
+                } else if let wrapped = error as? VaultWrappedError {
+                    wrapped.vaultError
+                } else if let direct = error as? VaultError {
+                    direct
+                } else {
+                    nil
+                }
+            #endif
+            if let created = createdSession {
+                var lines = [error.localizedDescription]
+                if let createdWorktree {
+                    lines.append("The new worktree is kept at \(createdWorktree).")
+                }
+                lines.append("The forked session was already created in \(created.targetAccountLabel) (session ID: \(created.sessionID)) and was preserved.")
+                lines.append("Resume it directly with: \(created.recoveryCommand)")
+                let combined = lines.joined(separator: "\n")
+                #if os(macOS)
+                    if let underlyingVaultError {
+                        throw WorktreeVaultLaunchError(vaultError: underlyingVaultError, descriptionText: combined)
+                    }
+                #endif
+                throw AgentForkError(combined)
+            }
             let beforeCopy = !mayHaveCopied || (preparing && error is AgentForkPreflightError)
             if targetedFork && beforeCopy && (preparing || error is OrbieSessionPlacement.NotStarted) {
                 throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
             }
             if let createdWorktree {
-                throw AgentForkError(error.localizedDescription + "\nThe new worktree is kept at \(createdWorktree). Check it before retrying.")
+                let message = error.localizedDescription + "\nThe new worktree is kept at \(createdWorktree). Check it before retrying."
+                #if os(macOS)
+                    if let underlyingVaultError {
+                        throw WorktreeVaultLaunchError(vaultError: underlyingVaultError, descriptionText: message)
+                    }
+                #endif
+                throw AgentForkError(message)
             }
+            #if os(macOS)
+                if let wrapped = error as? VaultWrappedError {
+                    throw WorktreeVaultLaunchError(vaultError: wrapped.vaultError, descriptionText: wrapped.descriptionText)
+                }
+                if let underlyingVaultError {
+                    throw underlyingVaultError
+                }
+            #endif
             if !preparing || error is OrbieSessionPlacement.NotStarted {
                 throw AgentForkError(error.localizedDescription)
             }
@@ -224,27 +314,50 @@ final class AgentForkService {
         }
     }
 
+    private static func modelOptions(from request: ForkAgentSession) -> AgentForkModelOptions? {
+        guard request.usesForkModelCustomization else { return nil }
+        return AgentForkModelOptions(
+            policy: request.modelPolicy,
+            selection: request.modelSelection,
+            customEffort: request.customEffort
+        )
+    }
+
+    private func resolveSourceInvocation(
+        for agent: any AgentSessionForking,
+        source: AgentForkSource
+    ) async throws -> AgentResumeInvocation? {
+        guard agent is any AgentSourceSessionForking else { return nil }
+        guard let sourceInvocation else {
+            if agent is any AgentProviderForking {
+                return nil
+            }
+            throw AgentForkError("The source Agent process configuration is unavailable.")
+        }
+        // When wired (including the real Host), never swallow identity verification,
+        // host-shutdown, or process-inspection failures.
+        return try await sourceInvocation(source)
+    }
+
     private func validateForkPreflight(
         _ agent: any AgentSessionForking,
         source: AgentForkSource,
         projectPath: String,
         targetProviderID: String?,
-        inheriting: Bool
+        inheriting: Bool,
+        modelOptions: AgentForkModelOptions?
     ) async throws {
         if !(agent is any AgentProviderForking), targetProviderID != nil {
             throw AgentProviderError("This Agent does not support Forking into a different Provider.")
         }
-        let invocation: AgentResumeInvocation? = if agent is any AgentSourceSessionForking {
-            try await sourceInvocation(source)
-        } else {
-            nil
-        }
+        let invocation = try await resolveSourceInvocation(for: agent, source: source)
         try await agent.validateFork(
             sessionID: source.sessionID,
             projectPath: projectPath,
             locatingWith: invocation,
             inheriting: inheriting,
-            targetProviderID: targetProviderID
+            targetProviderID: targetProviderID,
+            modelOptions: modelOptions
         )
     }
 
@@ -260,33 +373,42 @@ final class AgentForkService {
         if request.inheritsSourceConfiguration == true {
             return try await inherit(source, projectPath)
         }
-        return try await forkCommand(agent, source: source, projectPath: projectPath, targetProviderID: request.targetProviderID)
+        return try await forkCommand(
+            agent,
+            source: source,
+            projectPath: projectPath,
+            targetProviderID: request.targetProviderID,
+            modelOptions: Self.modelOptions(from: request)
+        )
     }
 
     private func forkCommand(
         _ agent: any AgentSessionForking,
         source: AgentForkSource,
         projectPath: String,
-        targetProviderID: String?
+        targetProviderID: String?,
+        modelOptions: AgentForkModelOptions?
     ) async throws -> AgentForkLaunch {
         if let selecting = agent as? any AgentProviderForking {
-            let invocation = if agent is any AgentSourceSessionForking {
-                try await sourceInvocation(source)
-            } else {
-                nil as AgentResumeInvocation?
-            }
+            let invocation = try await resolveSourceInvocation(for: agent, source: source)
             return try await selecting.commandForFork(
                 sessionID: source.sessionID,
                 projectPath: projectPath,
                 targetProviderID: targetProviderID,
-                locatingWith: invocation
+                locatingWith: invocation,
+                modelOptions: modelOptions
             )
         }
         guard targetProviderID == nil else {
             throw AgentProviderError("This Agent does not support Forking into a different Provider.")
         }
+        if modelOptions?.hasExplicitCustomization == true {
+            throw AgentForkError("This Agent does not support customizing Model and Reasoning Effort when Forking.")
+        }
         if let locating = agent as? any AgentSourceSessionForking {
-            let invocation = try await sourceInvocation(source)
+            guard let invocation = try await resolveSourceInvocation(for: agent, source: source) else {
+                throw AgentForkError("The source Agent process configuration is unavailable.")
+            }
             return try await locating.commandForFork(sessionID: source.sessionID, projectPath: projectPath, locatingWith: invocation)
         }
         return try await agent.commandForFork(sessionID: source.sessionID, projectPath: projectPath)

@@ -4,17 +4,17 @@ import CtrlxVaultProtocol
 import Darwin
 import Foundation
 
-/// Pure local offline launch command (`ctrlx agent run <codex|claude-code>`).
+/// Pure local offline launch command (`ctrlx agent run <codex|claude-code|antigravity>`).
 /// Works identically in external terminals (Ghostty / iTerm2 / tmux) and inside
 /// CtrlX panes without requiring the CtrlX GUI Host to be running.
 struct AgentRunCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "run",
-        abstract: "Launch Codex or Claude Code locally with a managed subscription account or Tier-3 CtrlXVault provider"
+        abstract: "Launch Codex, Claude Code, or Antigravity locally with a managed subscription account or Tier-3 CtrlXVault provider"
     )
-    @Argument(help: "Plugin ID: codex or claude-code") var pluginID: String
-    @Option(name: [.short, .long], help: "Managed subscription account alias, short ID (c1/k1), or 'default'") var account: String?
-    @Option(name: .long, help: "Provider ID (e.g. openai:c1, anthropic:k1, or custom Vault provider ID)") var provider: String?
+    @Argument(help: "Plugin ID: codex, claude-code, or antigravity") var pluginID: String
+    @Option(name: [.short, .long], help: "Managed subscription account alias, short ID (c1/k1/g1), or 'default'") var account: String?
+    @Option(name: .long, help: "Provider ID (e.g. openai:c1, anthropic:k1, google:g1, adc, or custom Vault provider ID)") var provider: String?
     @OptionGroup var options: GlobalOptions
     @Argument(parsing: .postTerminator, help: "Extra arguments after `--` passed through to the CLI") var passthrough: [String] = []
 
@@ -30,7 +30,10 @@ struct AgentRunCommand: AsyncParsableCommand {
         let registry = AccountRegistry()
         let cwd = FileManager.default.currentDirectoryPath
         let pluginSettings = Self.loadPluginSettingsJSON(pluginID: plugin.pluginID)
-        let cliExecutable = (pluginSettings?["command_path"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? plugin.defaultCommand
+        let cliExecutable = Self.configuredCLICommand(plugin: plugin, pluginSettings: pluginSettings)
+        let agyStandalone16 = plugin == .antigravity
+            ? Self.detectAntigravityStandalone16Mode(executable: cliExecutable, environment: ProcessInfo.processInfo.environment)
+            : false
 
         let selection: LaunchSelection
         do {
@@ -55,21 +58,27 @@ struct AgentRunCommand: AsyncParsableCommand {
                     cliExecutable: cliExecutable,
                     pluginSettings: pluginSettings,
                     extraArgs: extraArgs,
-                    registry: registry
+                    registry: registry,
+                    antigravityStandalone16Mode: agyStandalone16
                 )
             } catch let error as VaultError {
                 try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
             }
 
         case let .subscription(resolved):
-            let plan = Self.planSubscriptionLaunch(
-                plugin: plugin,
-                resolved: resolved,
-                cliExecutable: cliExecutable,
-                extraArgs: extraArgs,
-                inheritedEnv: ProcessInfo.processInfo.environment
-            )
-            try execReplacingProcess(command: plan.command, arguments: plan.arguments, environment: plan.environment)
+            do {
+                let plan = try Self.planSubscriptionLaunch(
+                    plugin: plugin,
+                    resolved: resolved,
+                    cliExecutable: cliExecutable,
+                    extraArgs: extraArgs,
+                    inheritedEnv: ProcessInfo.processInfo.environment,
+                    antigravityStandalone16Mode: agyStandalone16
+                )
+                try execReplacingProcess(command: plan.command, arguments: plan.arguments, environment: plan.environment)
+            } catch let error as VaultError {
+                try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
+            }
         }
     }
 
@@ -79,11 +88,15 @@ struct AgentRunCommand: AsyncParsableCommand {
         let environment: [String: String]
     }
 
-    /// Plans an official subscription launch matching Host plugin semantics (`R58`):
+    /// Plans an official subscription launch matching Host plugin semantics (`R58`, `D01`, `D03`):
     /// - When explicitly selected (`-a` / `--provider`), matched via `--here`,
     ///   or configured in `accounts.json` default: switches home dir, scrubs
     ///   API keys, tags `CTRLX_AGENT_PROVIDER_ID`, and for Codex pins
     ///   `-c model_provider="openai"` unless overridden in passthrough args.
+    ///   For Antigravity managed accounts, verifies binary isolation first,
+    ///   prepends `--gemini_dir <path>` + `--no-server`, sets
+    ///   `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, and rejects conflicting passthrough
+    ///   directory/provider overrides.
     /// - When untouched (never selected/bound/configured): preserves native CLI
     ///   configuration without overriding `model_provider`.
     static func planSubscriptionLaunch(
@@ -91,23 +104,56 @@ struct AgentRunCommand: AsyncParsableCommand {
         resolved: ResolvedSubscriptionLaunch,
         cliExecutable: String,
         extraArgs: [String],
-        inheritedEnv: [String: String]
-    ) -> SubscriptionLaunchPlan {
+        inheritedEnv: [String: String],
+        antigravityStandalone16Mode: Bool = true,
+        verifyAntigravityIsolation: ((String, [String: String]) throws -> Void)? = nil
+    ) throws -> SubscriptionLaunchPlan {
         var env = inheritedEnv
         var args = extraArgs
 
         if resolved.isExplicitOrConfigured {
-            for key in plugin.unsetAPIEnvironmentKeys {
-                env.removeValue(forKey: key)
+            var preparedAntigravityArgs: [String] = []
+            if plugin == .antigravity {
+                // R07/R08: Validate & merge passthrough args BEFORE probing binary
+                // isolation so bad flags fail fast with zero subprocess spawns.
+                preparedAntigravityArgs = try prepareAntigravityArguments(
+                    passthroughArgs: extraArgs,
+                    expectedModelProvider: "",
+                    profile: nil,
+                    standalone16Mode: antigravityStandalone16Mode
+                )
+                if !resolved.usesDefaultDirectory {
+                    let verifier = verifyAntigravityIsolation ?? { executable, environment in
+                        try AntigravityAccountProbe.verifyManagedIsolation(
+                            executable: executable,
+                            environment: environment
+                        )
+                    }
+                    try verifier(cliExecutable, inheritedEnv)
+                }
             }
-            if resolved.usesDefaultDirectory {
-                env.removeValue(forKey: plugin.homeEnvironmentVariable)
-            } else {
-                env[plugin.homeEnvironmentVariable] = resolved.configDirectory.path
-            }
+            plugin.applySubscriptionEnvironment(
+                to: &env,
+                configDirectoryPath: resolved.configDirectory.path,
+                usesDefaultDirectory: resolved.usesDefaultDirectory
+            )
             env["CTRLX_AGENT_PROVIDER_ID"] = resolved.providerID
             if plugin == .codex, !CodexPassthroughArguments.hasConfigOverride("model_provider", in: extraArgs) {
                 args = ["-c", #"model_provider="openai""#] + args
+            } else if plugin == .antigravity {
+                let dirPrefix = resolved.usesDefaultDirectory
+                    ? []
+                    : plugin.managedDirectoryPrefixArguments(configDirectoryPath: resolved.configDirectory.path)
+                args = dirPrefix + preparedAntigravityArgs
+            }
+        } else {
+            // R04: Implicit unconfigured launches must never inherit stale
+            // managed-account isolation markers from a parent CtrlX pane, while
+            // preserving native API keys and ADC credentials.
+            env.removeValue(forKey: "CTRLX_AGENT_PROVIDER_ID")
+            if plugin == .antigravity {
+                env.removeValue(forKey: "ANTIGRAVITY_GEMINI_DIR")
+                env.removeValue(forKey: ManagedAccountPlugin.antigravityForceFileTokenStorageKey)
             }
         }
 
@@ -168,10 +214,35 @@ struct AgentRunCommand: AsyncParsableCommand {
         if
             let settingsDefault = (pluginSettings?["default_provider_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
             !settingsDefault.isEmpty,
-            !ManagedSubscriptionProviderID.isOfficialSubscription(settingsDefault, pluginID: plugin.pluginID),
-            let providers = pluginSettings?["providers"] as? [[String: Any]],
-            providers.contains(where: { ($0["id"] as? String) == settingsDefault }) {
-            return .customProvider(settingsDefault)
+            !ManagedSubscriptionProviderID.isOfficialSubscription(settingsDefault, pluginID: plugin.pluginID) {
+            if plugin == .antigravity && (settingsDefault == "adc" || settingsDefault == "gemini") {
+                return .customProvider(settingsDefault)
+            }
+            if let providers = pluginSettings?["providers"] as? [[String: Any]],
+               providers.contains(where: { ($0["id"] as? String) == settingsDefault }) {
+                return .customProvider(settingsDefault)
+            }
+        }
+        if plugin == .antigravity, !resolvedSub.isExplicitOrConfigured {
+            let legacy = (pluginSettings?["native_authentication"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            switch legacy {
+            case "gemini",
+                 "adc":
+                return .customProvider(legacy)
+            case "cli":
+                return .subscription(ResolvedSubscriptionLaunch(
+                    plugin: .antigravity,
+                    accountID: AccountRegistry.defaultSlotID,
+                    alias: "Default",
+                    configDirectory: plugin.defaultHomeDirectory(),
+                    usesDefaultDirectory: true,
+                    providerID: plugin.builtInProviderID,
+                    matchedProjectBinding: false,
+                    isExplicitOrConfigured: true
+                ))
+            default:
+                break
+            }
         }
         return .subscription(resolvedSub)
     }
@@ -199,19 +270,56 @@ struct AgentRunCommand: AsyncParsableCommand {
         metadata: VaultProviderMetadata?,
         inheritedEnv: [String: String],
         jsonErrorFormat: Bool,
+        antigravityStandalone16Mode: Bool = true,
         ensureCleanCodexAPI: () throws -> URL,
         resolveVaultBinary: () -> URL?,
         readLegacySecret: (String) -> String?,
         prepareCodexModelCatalog: ((_ providerID: String, _ providerName: String, _ modelIDs: [String], _ reasoningEffort: String?) throws -> URL)? = nil
     ) throws -> CustomProviderLaunchPlan {
+        if plugin == .antigravity && providerID == "adc" {
+            let args = try prepareAntigravityArguments(
+                passthroughArgs: extraArgs,
+                expectedModelProvider: "",
+                profile: nil,
+                standalone16Mode: antigravityStandalone16Mode
+            )
+            var env = inheritedEnv
+            plugin.applySubscriptionEnvironment(
+                to: &env,
+                configDirectoryPath: plugin.defaultHomeDirectory().path,
+                usesDefaultDirectory: true
+            )
+            env["AGY_ADC_AUTH"] = "true"
+            env["CTRLX_AGENT_PROVIDER_ID"] = "adc"
+            return CustomProviderLaunchPlan(
+                command: cliExecutable,
+                arguments: args,
+                environment: env,
+                usesVaultProxy: false
+            )
+        }
+
         let configuredProfile = (pluginSettings?["providers"] as? [[String: Any]])?
             .first(where: { ($0["id"] as? String) == providerID })
 
-        let baseURL = (configuredProfile?["base_url"] as? String) ?? metadata?.allowedBaseUrl
+        let fallbackLegacyGeminiURL: String? = (plugin == .antigravity && providerID == "gemini")
+            ? "https://generativelanguage.googleapis.com"
+            : nil
+        let baseURL = (configuredProfile?["base_url"] as? String) ?? metadata?.allowedBaseUrl ?? fallbackLegacyGeminiURL
         guard let baseURL, !baseURL.isEmpty else {
             throw VaultError.notFound(
                 "Provider '\(providerID)' was not found in \(plugin.displayName) settings or CtrlXVault."
             )
+        }
+        let preparedAntigravityArgs: [String] = if plugin == .antigravity {
+            try prepareAntigravityArguments(
+                passthroughArgs: extraArgs,
+                expectedModelProvider: "gemini",
+                profile: configuredProfile,
+                standalone16Mode: antigravityStandalone16Mode
+            )
+        } else {
+            []
         }
         let defaultModel = configuredProfile?["model"] as? String
         let configuredModels = configuredProfile?["models"] as? [String]
@@ -226,8 +334,17 @@ struct AgentRunCommand: AsyncParsableCommand {
         )
 
         var env = inheritedEnv
-        for key in plugin.unsetAPIEnvironmentKeys {
-            env.removeValue(forKey: key)
+        if plugin == .antigravity {
+            // Brand-new custom Gemini API sessions use the default ~/.gemini directory.
+            plugin.applySubscriptionEnvironment(
+                to: &env,
+                configDirectoryPath: plugin.defaultHomeDirectory().path,
+                usesDefaultDirectory: true
+            )
+        } else {
+            for key in plugin.unsetAPIEnvironmentKeys {
+                env.removeValue(forKey: key)
+            }
         }
         env["CTRLX_AGENT_PROVIDER_ID"] = providerID
 
@@ -265,16 +382,24 @@ struct AgentRunCommand: AsyncParsableCommand {
         }
 
         let storageMode = configuredProfile?["storage_mode"] as? String
+        let isLoopbackURL = VaultLaunchSpec.isLoopbackBaseURL(baseURL)
+        if storageMode == VaultProviderStorageMode.directLoopback.rawValue && !isLoopbackURL {
+            throw VaultError.processFailure(
+                "\(plugin.displayName) provider '\(providerID)' cannot use direct_loopback storage mode with non-loopback Base URL '\(baseURL)'."
+            )
+        }
         let isVaultBacked = storageMode == VaultProviderStorageMode.vaultDataProtection.rawValue || metadata != nil
 
         if !isVaultBacked {
             let account = VaultLaunchSpec.keychainAccount(pluginID: plugin.pluginID, providerID: providerID)
-            let isLoopback = storageMode == VaultProviderStorageMode.directLoopback.rawValue
-                || VaultLaunchSpec.isLoopbackBaseURL(baseURL)
+            if plugin == .antigravity && !isLoopbackURL {
+                // R06: Non-loopback Antigravity gateways must always use strict HTTPS.
+                _ = try VaultLaunchSpec.normalizedBaseURLString(baseURL)
+            }
             let resolvedKey: String
             if let saved = readLegacySecret(account), !saved.isEmpty {
                 resolvedKey = saved
-            } else if isLoopback {
+            } else if isLoopbackURL {
                 if let existing = inheritedEnv[envKey], !existing.isEmpty {
                     resolvedKey = existing
                 } else {
@@ -302,6 +427,9 @@ struct AgentRunCommand: AsyncParsableCommand {
                     modelCatalogPath: catalogPath,
                     passthroughArgs: extraArgs
                 ) + args
+            } else if plugin == .antigravity {
+                env["GOOGLE_GEMINI_BASE_URL"] = baseURL
+                args = preparedAntigravityArgs
             } else {
                 env["ANTHROPIC_BASE_URL"] = baseURL
                 if let defaultModel, !defaultModel.isEmpty {
@@ -350,6 +478,10 @@ struct AgentRunCommand: AsyncParsableCommand {
                 passthroughArgs: extraArgs
             ) + targetArgs
             proxyUnsetKeys = Array(Set(plugin.unsetAPIEnvironmentKeys + [envKey])).sorted()
+        } else if plugin == .antigravity {
+            baseURLEnvKey = "GOOGLE_GEMINI_BASE_URL"
+            targetArgs = preparedAntigravityArgs
+            proxyUnsetKeys = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"]
         } else {
             baseURLEnvKey = "ANTHROPIC_BASE_URL"
             if let defaultModel, !defaultModel.isEmpty {
@@ -389,15 +521,49 @@ struct AgentRunCommand: AsyncParsableCommand {
         )
     }
 
+    /// R05: Reads CtrlXVault metadata strictly so a corrupt/unreadable
+    /// `providers.json` fails closed instead of downgrading to legacy Keychain.
+    static func loadVaultMetadataStrict(
+        store: VaultMetadataStore = VaultMetadataStore(),
+        pluginID: String,
+        providerID: String
+    ) throws -> VaultProviderMetadata? {
+        do {
+            return try store.metadataThrowing(pluginID: pluginID, providerID: providerID)
+        } catch let error as VaultError {
+            throw error
+        } catch {
+            throw VaultError.processFailure(
+                "Could not read CtrlXVault metadata index (~/.ctrlx/vault/providers.json): \(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// R05/R17: Resolves CtrlXVault metadata strictly for API providers so a
+    /// corrupt `providers.json` fails closed instead of downgrading to legacy
+    /// Keychain, while bypassing Vault metadata lookup entirely for Antigravity
+    /// ADC (which never uses CtrlXVault).
+    static func resolveCustomProviderMetadata(
+        store: VaultMetadataStore = VaultMetadataStore(),
+        plugin: ManagedAccountPlugin,
+        providerID: String
+    ) throws -> VaultProviderMetadata? {
+        if plugin == .antigravity && providerID == "adc" {
+            return nil
+        }
+        return try loadVaultMetadataStrict(store: store, pluginID: plugin.pluginID, providerID: providerID)
+    }
+
     private func launchCustomProvider(
         plugin: ManagedAccountPlugin,
         providerID: String,
         cliExecutable: String,
         pluginSettings: [String: Any]?,
         extraArgs: [String],
-        registry: AccountRegistry
+        registry: AccountRegistry,
+        antigravityStandalone16Mode: Bool
     ) throws {
-        let metadata = VaultMetadataStore().metadata(pluginID: plugin.pluginID, providerID: providerID)
+        let metadata = try Self.resolveCustomProviderMetadata(plugin: plugin, providerID: providerID)
         let plan = try Self.planCustomProviderLaunch(
             plugin: plugin,
             providerID: providerID,
@@ -407,11 +573,68 @@ struct AgentRunCommand: AsyncParsableCommand {
             metadata: metadata,
             inheritedEnv: ProcessInfo.processInfo.environment,
             jsonErrorFormat: options.json,
+            antigravityStandalone16Mode: antigravityStandalone16Mode,
             ensureCleanCodexAPI: { try registry.ensureCleanCodexAPIDirectory() },
             resolveVaultBinary: { VaultHelperClient.liveValue.resolveBinaryURL() },
             readLegacySecret: { LegacyLoginKeychain.readSecret(account: $0) }
         )
         try execReplacingProcess(command: plan.command, arguments: plan.arguments, environment: plan.environment)
+    }
+
+    /// Reads the configured CLI executable path from plugin `settings.json`
+    /// (`command_path`, matching all Host plugins, `R12`), falling back to the
+    /// plugin's default command name.
+    static func configuredCLICommand(
+        plugin: ManagedAccountPlugin,
+        pluginSettings: [String: Any]? = nil
+    ) -> String {
+        let loaded = pluginSettings ?? loadPluginSettingsJSON(pluginID: plugin.pluginID)
+        let trimmed = (loaded?["command_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false ? trimmed : nil) ?? plugin.defaultCommand
+    }
+
+    private static func detectAntigravityStandalone16Mode(
+        executable: String,
+        environment: [String: String]
+    ) -> Bool {
+        let process = Process()
+        if executable.hasPrefix("/") {
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = ["--version"]
+        } else {
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = [executable, "--version"]
+        }
+        var env = environment
+        env["TMUX_PANE"] = ""
+        process.environment = env
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return true
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if process.isRunning {
+            process.terminate()
+            return true
+        }
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return true }
+        let text = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = text.wholeMatch(of: /(?:agy\s+)?([0-9]+)\.([0-9]+)\.[0-9]+/),
+              let major = Int(match.output.1),
+              let minor = Int(match.output.2) else {
+            return true
+        }
+        return major > 1 || (major == 1 && minor >= 6)
     }
 
     private static func resolveConfiguredEnvKey(plugin: ManagedAccountPlugin, profile: [String: Any]?) -> String? {
@@ -445,7 +668,8 @@ struct AgentRunCommand: AsyncParsableCommand {
                 case .xAPIKey:
                     "ANTHROPIC_API_KEY"
                 case .anthropicAuthToken,
-                     .authorizationBearer:
+                     .authorizationBearer,
+                     .xGoogAPIKey:
                     "ANTHROPIC_AUTH_TOKEN"
                 }
             }
@@ -455,7 +679,159 @@ struct AgentRunCommand: AsyncParsableCommand {
                 )
             }
             return configuredEnvKey ?? expectedFromMeta ?? "ANTHROPIC_API_KEY"
+        case .antigravity:
+            if let metadata, metadata.authHeader != .xGoogAPIKey {
+                throw VaultError.processFailure(
+                    "Antigravity provider '\(providerID)' has incompatible Vault auth header '\(metadata.authHeader.rawValue)'. Re-save with --auth x-goog-api-key."
+                )
+            }
+            return configuredEnvKey ?? "GEMINI_API_KEY"
         }
+    }
+
+    /// Validates Antigravity passthrough arguments and merges any safe user
+    /// `--settings` overrides with enforced authentication (`modelProvider`),
+    /// `customModelsConfig`, and 1.6+ standalone mode (`--no-server` +
+    /// `agentViewOnStart:false`) (`R07`, `R08`).
+    private static func prepareAntigravityArguments(
+        passthroughArgs: [String],
+        expectedModelProvider: String,
+        profile: [String: Any]?,
+        standalone16Mode: Bool
+    ) throws -> [String] {
+        var remaining: [String] = []
+        var mergedSettings: [String: Any] = [:]
+        var idx = 0
+        while idx < passthroughArgs.count {
+            let arg = passthroughArgs[idx]
+            if arg == "--" {
+                remaining.append(contentsOf: passthroughArgs[idx...])
+                break
+            }
+            if arg == "--gemini_dir" || arg.hasPrefix("--gemini_dir=")
+                || arg == "--gemini-dir" || arg.hasPrefix("--gemini-dir=")
+                || arg == "--app_data_dir" || arg.hasPrefix("--app_data_dir=")
+                || arg == "--app-data-dir" || arg.hasPrefix("--app-data-dir=") {
+                throw VaultError.processFailure(
+                    "Cannot pass \(arg) when launching Antigravity with a managed account or Provider; use `-a`/`--provider` instead."
+                )
+            }
+            if standalone16Mode {
+                if arg == "--no-server" || arg == "--no_server" {
+                    idx += 1
+                    continue
+                }
+                if arg.hasPrefix("--no-server=") || arg.hasPrefix("--no_server=") {
+                    let value = String(arg.split(separator: "=", maxSplits: 1).dropFirst().first ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    if value == "true" || value == "1" {
+                        idx += 1
+                        continue
+                    }
+                    throw VaultError.processFailure(
+                        "Cannot pass \(arg) when launching Antigravity 1.6+ in standalone mode."
+                    )
+                }
+                if arg == "--server" {
+                    throw VaultError.processFailure(
+                        "Cannot pass \(arg) when launching Antigravity 1.6+ in standalone mode."
+                    )
+                }
+                if arg.hasPrefix("--server=") {
+                    let value = String(arg.dropFirst("--server=".count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    if value == "false" || value == "0" {
+                        idx += 1
+                        continue
+                    }
+                    throw VaultError.processFailure(
+                        "Cannot pass \(arg) when launching Antigravity 1.6+ in standalone mode."
+                    )
+                }
+            }
+            if arg == "--settings" || arg.hasPrefix("--settings=") {
+                let rawSettings: String
+                if arg == "--settings" {
+                    guard idx + 1 < passthroughArgs.count else {
+                        throw VaultError.processFailure("Passthrough --settings flag is missing its JSON value.")
+                    }
+                    rawSettings = passthroughArgs[idx + 1]
+                    idx += 2
+                } else {
+                    rawSettings = String(arg.dropFirst("--settings=".count))
+                    idx += 1
+                }
+                guard
+                    let data = rawSettings.data(using: .utf8),
+                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw VaultError.processFailure("Passthrough --settings must be a valid JSON object.")
+                }
+                if let overridden = obj["modelProvider"] as? String, overridden != expectedModelProvider {
+                    throw VaultError.processFailure(
+                        "Passthrough --settings specifies conflicting modelProvider '\(overridden)'."
+                    )
+                }
+                if obj["modelProvider"] != nil && !(obj["modelProvider"] is String) {
+                    throw VaultError.processFailure("Passthrough --settings specifies an invalid modelProvider.")
+                }
+                if standalone16Mode,
+                   let rawAgentView = obj["agentViewOnStart"],
+                   (rawAgentView as? Bool) != false {
+                    throw VaultError.processFailure(
+                        "Passthrough --settings cannot enable agentViewOnStart when launching a managed Antigravity session."
+                    )
+                }
+                mergedSettings.merge(obj) { _, latest in latest }
+                continue
+            }
+            remaining.append(arg)
+            idx += 1
+        }
+
+        mergedSettings["modelProvider"] = expectedModelProvider
+        if standalone16Mode {
+            mergedSettings["agentViewOnStart"] = false
+        }
+        if let profile, (profile["custom_models_enabled"] as? Bool) == true {
+            let defaultModel = (profile["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var ordered: [String] = []
+            var seen = Set<String>()
+            if !defaultModel.isEmpty, seen.insert(defaultModel).inserted {
+                ordered.append(defaultModel)
+            }
+            if let models = profile["models"] as? [String] {
+                for raw in models {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                        ordered.append(trimmed)
+                    }
+                }
+            }
+            if !ordered.isEmpty {
+                var customModels: [String: [String: String]] = [:]
+                for id in ordered {
+                    let modelName = id.hasPrefix("gemini-api://") ? id : "gemini-api://\(id)"
+                    customModels[id] = ["modelName": modelName, "label": id]
+                }
+                mergedSettings["customModelsConfig"] = ["customModels": customModels]
+            }
+        }
+
+        var prefix: [String] = []
+        if standalone16Mode {
+            prefix.append("--no-server")
+        }
+        let encodedData = try JSONSerialization.data(withJSONObject: mergedSettings, options: [.sortedKeys])
+        prefix += ["--settings", String(decoding: encodedData, as: UTF8.self)]
+        if
+            let defaultModel = (profile?["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !defaultModel.isEmpty,
+            !hasOption("--model", in: remaining) {
+            prefix += ["--model", defaultModel]
+        }
+        return prefix + remaining
     }
 
     private static func codexProviderArgs(

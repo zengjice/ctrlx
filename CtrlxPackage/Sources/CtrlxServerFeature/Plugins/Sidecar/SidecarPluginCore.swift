@@ -7,7 +7,7 @@
     /// Marshals every `PluginCore` method to a JSON-RPC request over the sidecar
     /// transport, and translates inbound notifications/requests into `PluginHost`
     /// callbacks (spec §2 / task 6).
-    public actor SidecarPluginCore: PluginCore, SidecarTransportDelegate {
+    public actor SidecarPluginCore: PluginMaintenanceExecutableOverriding, SidecarTransportDelegate {
         private let manifest: PluginManifest
         private let layout: PluginRootLayout
         private let supervisor: SidecarSupervisor
@@ -170,24 +170,32 @@
         }
 
         public func install(configRoot: String?) async throws -> InstallResult {
+            try await install(configRoot: configRoot, commandPath: nil)
+        }
+
+        public func install(configRoot: String?, commandPath: String?) async throws -> InstallResult {
             try await maintenanceQueue.withExclusive("sidecar") {
-                try await self.performInstall(configRoot: configRoot)
+                try await self.performInstall(configRoot: configRoot, commandPath: commandPath)
             }
         }
 
         public func uninstall(configRoot: String?) async throws {
+            try await uninstall(configRoot: configRoot, commandPath: nil)
+        }
+
+        public func uninstall(configRoot: String?, commandPath: String?) async throws {
             try await maintenanceQueue.withExclusive("sidecar") {
-                try await self.performUninstall(configRoot: configRoot)
+                try await self.performUninstall(configRoot: configRoot, commandPath: commandPath)
             }
         }
 
-        private func performInstall(configRoot: String?) async throws -> InstallResult {
+        private func performInstall(configRoot: String?, commandPath: String?) async throws -> InstallResult {
             try Task.checkCancellation()
             let transport = try requireTransport()
             do {
                 let result = try await transport.request(
                     SidecarRPC.install,
-                    configRootParams(configRoot),
+                    configRootParams(configRoot, commandPath: commandPath),
                     timeout: maintenanceRequestTimeout,
                     cancelOnTaskCancellation: true
                 )
@@ -201,13 +209,13 @@
             }
         }
 
-        private func performUninstall(configRoot: String?) async throws {
+        private func performUninstall(configRoot: String?, commandPath: String?) async throws {
             try Task.checkCancellation()
             let transport = try requireTransport()
             do {
                 _ = try await transport.request(
                     SidecarRPC.uninstall,
-                    configRootParams(configRoot),
+                    configRootParams(configRoot, commandPath: commandPath),
                     timeout: maintenanceRequestTimeout,
                     cancelOnTaskCancellation: true
                 )
@@ -338,13 +346,17 @@
         }
 
         public func installStatus(configRoot: String?) async -> PluginInstallStatus {
+            await installStatus(configRoot: configRoot, commandPath: nil)
+        }
+
+        public func installStatus(configRoot: String?, commandPath: String?) async -> PluginInstallStatus {
             guard !Task.isCancelled, !isShuttingDown else { return .agentUnavailable }
             let statusStream = AsyncStream<PluginInstallStatus>.makeStream()
             let requestTask = Task<Void, Never> {
                 do {
                     try await self.maintenanceQueue.withExclusive("sidecar") {
                         try Task.checkCancellation()
-                        let status = await self.performInFlightInstallStatus(configRoot: configRoot)
+                        let status = await self.performInFlightInstallStatus(configRoot: configRoot, commandPath: commandPath)
                         statusStream.continuation.yield(status)
                         statusStream.continuation.finish()
                     }
@@ -364,7 +376,7 @@
             }
         }
 
-        private func performInFlightInstallStatus(configRoot: String?) async -> PluginInstallStatus {
+        private func performInFlightInstallStatus(configRoot: String?, commandPath: String?) async -> PluginInstallStatus {
             guard !isShuttingDown, !Task.isCancelled else { return .agentUnavailable }
             // Once dispatched to the single-threaded sidecar, drain inside an uncancelled
             // task so caller cancellation returns immediately while maintenanceQueue stays
@@ -377,7 +389,7 @@
                 do {
                     let result = try await currentTransport.request(
                         SidecarRPC.installStatus,
-                        self.configRootParams(configRoot),
+                        self.configRootParams(configRoot, commandPath: commandPath),
                         timeout: self.maintenanceRequestTimeout,
                         cancelOnTaskCancellation: false
                     )
@@ -556,8 +568,12 @@
             return transport
         }
 
-        private func configRootParams(_ root: String?) -> JSONValue {
-            .object(["configRoot": root.map { .string($0) } ?? .null])
+        private func configRootParams(_ root: String?, commandPath: String? = nil) -> JSONValue {
+            var fields: [String: JSONValue] = ["configRoot": root.map { .string($0) } ?? .null]
+            if let commandPath, !commandPath.isEmpty {
+                fields["commandPath"] = .string(commandPath)
+            }
+            return .object(fields)
         }
     }
 #endif

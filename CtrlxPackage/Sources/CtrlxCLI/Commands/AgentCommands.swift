@@ -633,14 +633,16 @@ struct AgentForkPrepareCommand: LocalRPCCommand {
 }
 
 struct AgentForkStartCommand: LocalRPCCommand {
-    static let configuration = CommandConfiguration(commandName: "start", abstract: "Create a new native fork or handoff; reuse --request-id after a timeout", discussion: "Run prepare first. --target-agent selects a cross-Agent handoff; --context uses portable history even for the same Agent. The original Agent keeps running. Current native model/effort are inherited for native forks unless --default-configuration or --provider is supplied.")
+    static let configuration = CommandConfiguration(commandName: "start", abstract: "Create a new native fork or handoff; reuse --request-id after a timeout", discussion: "Run prepare first. --target-agent selects a cross-Agent handoff; --context uses portable history even for the same Agent. The original Agent keeps running. Native Fork inherits the verified source model/effort by default (including across subscription accounts) unless --default-configuration or --model/--effort is supplied.")
     @Option(help: "Stable retry UUID, generated once for this operation") var requestID: String
     @Option(help: "Verified source sessionID from agent current/fork prepare") var conversation: String
     @Option(help: "New window name") var name: String?
     @Option(help: "Target plugin ID; omitted keeps the source Agent type") var targetAgent: String?
     @Flag(help: "Use portable context for a same-Agent fork") var context = false
     @Option(help: "Target Provider ID from prepare") var provider: String?
-    @Flag(help: "Use native CLI defaults instead of inheriting source settings") var defaultConfiguration = false
+    @Flag(help: "Use the target account/CLI default model and reasoning effort instead of inheriting source settings") var defaultConfiguration = false
+    @Option(help: "Custom model ID for native Fork") var model: String?
+    @Option(help: "Custom reasoning effort for native Fork (inherits source model when --model is omitted)") var effort: String?
     @Option(help: "Existing directory on this Host") var directory: String?
     @Option(help: "New worktree name") var worktree: String?
     @Option(help: "HEAD from prepare; required with --worktree") var expectedHead: String?
@@ -665,18 +667,42 @@ struct AgentForkStartCommand: LocalRPCCommand {
             !allowUncommitted || worktree != nil,
             returnTo == nil || UUID(uuidString: returnTo ?? "") != nil, pins.count <= 256,
             prompt == nil || prompt?.utf8.count ?? 0 <= 16 * 1_024 else { throw ValidationError("Use a stable request UUID and verified conversation. Worktree requires --expected-head and excludes --directory. Confirm only actual worktree creation.") }
+        if defaultConfiguration && (model != nil || effort != nil) {
+            throw ValidationError("--default-configuration cannot be combined with --model or --effort.")
+        }
+        // CLI cannot inspect the caller's verified pluginID offline, so only
+        // --context and --return-to are definitely handoffs here; an explicit
+        // --target-agent (which may match the source Agent for native Fork) is
+        // forwarded and adjudicated by the Host against the verified source (R15).
+        let isDefiniteHandoff = context || returnTo != nil
+        if isDefiniteHandoff && (model != nil || effort != nil) {
+            throw ValidationError("--model and --effort are only supported for native Fork, not cross-Agent or context handoff.")
+        }
         var p: [String: JSONValue] = ["request_id": .string(id.uuidString), "conversation_id": .string(conversation)]
-        for (key, value) in [("name", name), ("target_agent", targetAgent), ("provider", provider), ("directory", directory.map(localCLIPath)), ("worktree", worktree), ("expected_head", expectedHead), ("prompt", prompt), ("return_to", returnTo)] {
+        for (key, value) in [("name", name), ("target_agent", targetAgent), ("provider", provider), ("model", model), ("effort", effort), ("directory", directory.map(localCLIPath)), ("worktree", worktree), ("expected_head", expectedHead), ("prompt", prompt), ("return_to", returnTo)] {
             if let value {
                 guard !value.isEmpty else { throw ValidationError("\(key) must not be empty.") }
                 p[key] = .string(value)
             }
         }
         p["context"] = .bool(context)
-        if defaultConfiguration || provider != nil || context || returnTo != nil {
+        if !isDefiniteHandoff {
+            if model != nil {
+                p["model_policy"] = .string("custom")
+                p["inherit_configuration"] = .bool(false)
+            } else if effort != nil {
+                p["model_policy"] = .string("inherit_source")
+                p["inherit_configuration"] = .bool(false)
+            } else if defaultConfiguration {
+                p["default_configuration"] = .bool(true)
+                p["inherit_configuration"] = .bool(false)
+            } else if provider != nil {
+                p["inherit_configuration"] = .bool(false)
+            } else if targetAgent == nil {
+                p["inherit_configuration"] = .bool(true)
+            }
+        } else {
             p["inherit_configuration"] = .bool(false)
-        } else if targetAgent == nil {
-            p["inherit_configuration"] = .bool(true)
         }
         if allowUncommitted {
             p["allow_uncommitted"] = .bool(true)

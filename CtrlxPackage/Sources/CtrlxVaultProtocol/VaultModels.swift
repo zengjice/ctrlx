@@ -4,6 +4,11 @@ import Foundation
 public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
     case codex
     case claudeCode = "claude-code"
+    case antigravity
+
+    public static let antigravityForceFileTokenStorageKey = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+    public static let antigravityOfficialGeminiBaseURL = "https://generativelanguage.googleapis.com"
+    public static let antigravityGeminiDirectoryFlag = "--gemini_dir"
 
     public var pluginID: String {
         rawValue
@@ -13,6 +18,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
         switch self {
         case .codex: "Codex"
         case .claudeCode: "Claude Code"
+        case .antigravity: "Antigravity"
         }
     }
 
@@ -20,6 +26,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
         switch self {
         case .codex: "c"
         case .claudeCode: "k"
+        case .antigravity: "g"
         }
     }
 
@@ -27,6 +34,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
         switch self {
         case .codex: "openai"
         case .claudeCode: "anthropic"
+        case .antigravity: "google"
         }
     }
 
@@ -34,6 +42,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
         switch self {
         case .codex: "OpenAI"
         case .claudeCode: "Anthropic"
+        case .antigravity: "Google"
         }
     }
 
@@ -41,6 +50,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
         switch self {
         case .codex: "CODEX_HOME"
         case .claudeCode: "CLAUDE_CONFIG_DIR"
+        case .antigravity: "ANTIGRAVITY_GEMINI_DIR"
         }
     }
 
@@ -48,6 +58,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
         switch self {
         case .codex: ".codex"
         case .claudeCode: ".claude"
+        case .antigravity: ".gemini"
         }
     }
 
@@ -55,6 +66,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
         switch self {
         case .codex: "codex"
         case .claudeCode: "claude"
+        case .antigravity: "agy"
         }
     }
 
@@ -62,6 +74,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
         switch self {
         case .codex: ["login"]
         case .claudeCode: ["auth", "login"]
+        case .antigravity: ["login"]
         }
     }
 
@@ -77,11 +90,56 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
                 "ANTHROPIC_MODEL",
                 "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
             ]
+        case .antigravity:
+            [
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_GEMINI_BASE_URL",
+                "AGY_ADC_AUTH",
+            ]
         }
     }
 
     public func defaultHomeDirectory(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         home.appendingPathComponent(defaultDirectoryName, isDirectory: true).standardizedFileURL
+    }
+
+    /// Leading CLI arguments required to target an isolated managed directory.
+    /// `agy` ignores `ANTIGRAVITY_GEMINI_DIR` on interactive/CLI subcommands and
+    /// requires `--gemini_dir <path>` before the subcommand/flags (D01).
+    public func managedDirectoryPrefixArguments(configDirectoryPath: String) -> [String] {
+        switch self {
+        case .antigravity:
+            [Self.antigravityGeminiDirectoryFlag, configDirectoryPath]
+        case .codex,
+             .claudeCode:
+            []
+        }
+    }
+
+    /// Applies unified managed/default isolation environment rules for this
+    /// plugin, always clearing conflicting API/ADC vars and ensuring Default
+    /// Antigravity never inherits a managed `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`
+    /// switch or alternate `ANTIGRAVITY_GEMINI_DIR` (D01).
+    public func applySubscriptionEnvironment(
+        to environment: inout [String: String],
+        configDirectoryPath: String,
+        usesDefaultDirectory: Bool
+    ) {
+        for key in unsetAPIEnvironmentKeys {
+            environment.removeValue(forKey: key)
+        }
+        if usesDefaultDirectory {
+            environment.removeValue(forKey: homeEnvironmentVariable)
+            if self == .antigravity {
+                environment.removeValue(forKey: Self.antigravityForceFileTokenStorageKey)
+            }
+        } else {
+            environment[homeEnvironmentVariable] = configDirectoryPath
+            if self == .antigravity {
+                environment[Self.antigravityForceFileTokenStorageKey] = "1"
+            }
+        }
     }
 }
 
@@ -94,7 +152,7 @@ public enum ManagedSubscriptionTarget: Sendable, Equatable {
 }
 
 public enum ManagedSubscriptionProviderID {
-    private static let reservedPrefixes = ["openai:", "anthropic:", "account:"]
+    private static let reservedPrefixes = ["openai:", "anthropic:", "google:", "account:"]
 
     public static func make(plugin: ManagedAccountPlugin, shortID: String) -> String {
         "\(plugin.builtInProviderID):\(shortID)"
@@ -110,7 +168,7 @@ public enum ManagedSubscriptionProviderID {
         guard let providerID, !providerID.isEmpty else {
             return .defaultAccount
         }
-        if providerID == plugin.builtInProviderID {
+        if providerID == plugin.builtInProviderID || (plugin == .antigravity && providerID == "cli") {
             return .defaultAccount
         }
         let prefix = plugin.builtInProviderID + ":"
@@ -122,15 +180,17 @@ public enum ManagedSubscriptionProviderID {
 
     /// True when `providerID` represents the official built-in login or a
     /// managed official subscription account (`openai` / `openai:c1`,
-    /// `anthropic` / `anthropic:k1`), rather than a custom API Provider.
+    /// `anthropic` / `anthropic:k1`, `google` / `cli` / `google:g1`), rather
+    /// than a custom API Provider (or Antigravity `adc`).
     public static func isOfficialSubscription(_ providerID: String?, pluginID: String) -> Bool {
         parse(providerID, pluginID: pluginID) != nil
     }
 
-    /// True when `id` collides with reserved subscription prefixes/IDs for
-    /// `pluginID` and must be rejected as a custom API Provider ID.
-    /// Non-colon legacy IDs belonging to another plugin (e.g. `anthropic` on
-    /// Codex/Traex, `openai` on Claude, or bare `account`) remain allowed.
+    /// True when `id` collides with reserved subscription/built-in prefixes or
+    /// IDs for `pluginID` and must be rejected as a custom API Provider ID.
+    /// Note: `"gemini"` on `antigravity` is intentionally permitted so the
+    /// legacy single Gemini API key can migrate in place under its original ID
+    /// (D04) without breaking saved sessions or workflows.
     public static func isReservedCustomProviderID(_ id: String, pluginID: String? = nil) -> Bool {
         if id.contains(":") {
             return true
@@ -139,9 +199,12 @@ public enum ManagedSubscriptionProviderID {
             return true
         }
         if let pluginID, let plugin = ManagedAccountPlugin(rawValue: pluginID) {
+            if plugin == .antigravity {
+                return id == "google" || id == "cli" || id == "adc"
+            }
             return id == plugin.builtInProviderID
         }
-        return id == "openai" || id == "anthropic"
+        return id == "openai" || id == "anthropic" || id == "google"
     }
 
     public static func isValidShortID(_ shortID: String, for plugin: ManagedAccountPlugin) -> Bool {
@@ -251,6 +314,7 @@ public enum VaultAuthHeader: String, Codable, Sendable, CaseIterable {
     case authorizationBearer = "authorization_bearer"
     case xAPIKey = "x_api_key"
     case anthropicAuthToken = "anthropic_auth_token"
+    case xGoogAPIKey = "x_goog_api_key"
 
     public var httpHeaderName: String {
         switch self {
@@ -259,6 +323,8 @@ public enum VaultAuthHeader: String, Codable, Sendable, CaseIterable {
             "Authorization"
         case .xAPIKey:
             "x-api-key"
+        case .xGoogAPIKey:
+            "x-goog-api-key"
         }
     }
 
@@ -267,7 +333,8 @@ public enum VaultAuthHeader: String, Codable, Sendable, CaseIterable {
         case .authorizationBearer,
              .anthropicAuthToken:
             true
-        case .xAPIKey:
+        case .xAPIKey,
+             .xGoogAPIKey:
             false
         }
     }
@@ -286,6 +353,11 @@ public enum VaultAuthHeader: String, Codable, Sendable, CaseIterable {
              "auth_token",
              "anthropic_auth_token":
             .anthropicAuthToken
+        case "goog-api-key",
+             "goog_api_key",
+             "x-goog-api-key",
+             "x_goog_api_key":
+            .xGoogAPIKey
         default:
             nil
         }
@@ -395,6 +467,23 @@ public enum VaultCapabilityStatus: Codable, Sendable, Equatable {
     public var isAvailable: Bool {
         if case .available = self { return true }
         return false
+    }
+}
+
+/// Preserves an underlying `VaultError` (and its structured `errorCode`) along
+/// with enriched recovery text across module boundaries (e.g., when a plugin
+/// catches a `VaultError` after an irreversible Fork/ACP mutation, `R11`).
+public struct VaultWrappedError: Error, LocalizedError, Sendable {
+    public let vaultError: VaultError
+    public let descriptionText: String
+
+    public init(vaultError: VaultError, descriptionText: String) {
+        self.vaultError = vaultError
+        self.descriptionText = descriptionText
+    }
+
+    public var errorDescription: String? {
+        descriptionText
     }
 }
 
@@ -782,7 +871,7 @@ public enum VaultError: Error, LocalizedError, Sendable, Equatable {
         case let .sunLenExceeded(path, socketBytes, maxBytes):
             "Config directory path '\(path)' would exceed macOS Unix socket path limit (\(socketBytes) >= \(maxBytes) bytes). Use a shorter path under ~/.ctrlx/a/."
         case let .unsupportedPlugin(id):
-            "Unsupported plugin '\(id)'. Supported plugins: codex, claude-code."
+            "Unsupported plugin '\(id)'. Supported plugins: codex, claude-code, antigravity."
         case let .nonInteractiveConfirmationRequired(detail):
             detail
         case let .keychainFailure(status):

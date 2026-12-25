@@ -362,6 +362,9 @@ extension AppCoordinator {
         case ClaudeCodePluginCore.pluginID:
             let s = ClaudeCodeSettings.decode(from: data)
             return Dictionary(uniqueKeysWithValues: s.providers.map { ($0.id, ($0.model, $0.reasoningEffort?.rawValue)) })
+        case AntigravityPluginCore.pluginID:
+            let s = AntigravitySettings.decode(from: data)
+            return Dictionary(uniqueKeysWithValues: s.providers.map { ($0.id, ($0.model, nil)) })
         default:
             return [:]
         }

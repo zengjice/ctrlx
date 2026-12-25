@@ -1,12 +1,16 @@
 import ConcurrencyExtras
 import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import CtrlxVaultCore
+import CtrlxVaultProtocol
 import Dependencies
 import Foundation
 import PiPluginCore
 import Testing
 @testable import AntigravityPluginCore
+@testable import CodexPluginCore
 @testable import CtrlxServerFeature
 
 private actor ForkTestCore: AgentProviderForking {
@@ -683,6 +687,1169 @@ struct AgentForkServiceTests {
             await #expect(throws: AgentForkError.self) {
                 _ = try await service.prepare(agy)
             }
+        }
+    }
+
+    @Test("D03/D05 & Supplemental Decision 2: prepare validates without copying, pre-copy errors stay retryable, post-copy launch failure preserves session & reports recovery, outcome-unknown locks requestID")
+    func crossSubscriptionSideEffectLifecycleAndRecoveryReporting() async throws {
+        actor CrossSubMockCore: AgentSourceSessionForking, AgentProviderForking {
+            var validateCalls = 0
+            var copyCalls = 0
+            var copiedProjectPaths: [String] = []
+            var failValidate = false
+            var failMode: String?
+            var createdSessionID = UUID().uuidString.lowercased()
+
+            func setFailValidate(_ value: Bool) { failValidate = value }
+            func setFailMode(_ value: String?) { failMode = value }
+
+            func forkHasSideEffects(for targetProviderID: String?, inheriting: Bool) async -> Bool {
+                !inheriting && (targetProviderID == "openai" || targetProviderID?.hasPrefix("openai:") == true)
+            }
+
+            func validateFork(
+                sessionID _: String,
+                projectPath _: String,
+                locatingWith _: AgentResumeInvocation?,
+                inheriting _: Bool,
+                targetProviderID _: String?,
+                modelOptions _: AgentForkModelOptions?
+            ) async throws {
+                validateCalls += 1
+                if failValidate {
+                    throw AgentForkError("Preflight validation failed before copy")
+                }
+            }
+
+            func commandForFork(sessionID: String, projectPath: String) async throws -> AgentForkLaunch {
+                try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: nil, locatingWith: nil, modelOptions: nil)
+            }
+
+            func commandForFork(sessionID: String, projectPath: String, locatingWith invocation: AgentResumeInvocation) async throws -> AgentForkLaunch {
+                try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: nil, locatingWith: invocation, modelOptions: nil)
+            }
+
+            func commandForFork(sessionID: String, projectPath: String, targetProviderID: String?) async throws -> AgentForkLaunch {
+                try await commandForFork(sessionID: sessionID, projectPath: projectPath, targetProviderID: targetProviderID, locatingWith: nil, modelOptions: nil)
+            }
+
+            func commandForFork(
+                sessionID _: String,
+                projectPath: String,
+                targetProviderID: String?,
+                locatingWith _: AgentResumeInvocation?,
+                modelOptions _: AgentForkModelOptions?
+            ) async throws -> AgentForkLaunch {
+                if failMode == "preflight" {
+                    throw AgentForkPreflightError(AgentForkError("Target rejected inherited model; customize Model / Reasoning Effort and retry."))
+                }
+                copyCalls += 1
+                copiedProjectPaths.append(projectPath)
+                if failMode == "outcome_unknown" {
+                    throw AgentForkError("RPC timed out after dispatching thread/fork; will not duplicate.")
+                }
+                return AgentForkLaunch(
+                    command: LaunchCommand(command: "codex", args: ["resume", createdSessionID, "-C", projectPath], env: ["CODEX_HOME": "/target/c2"]),
+                    createdSession: .init(
+                        pluginID: "codex",
+                        targetAccountLabel: targetProviderID == "openai:c2" ? "OpenAI · Personal" : "OpenAI (Default)",
+                        targetConfigRoot: "/target/c2",
+                        targetUsesDefaultRoot: false,
+                        sessionID: createdSessionID,
+                        projectPath: projectPath,
+                        recoveryCommand: "CODEX_HOME='/target/c2' codex resume \(createdSessionID) -C '\(projectPath)'"
+                    )
+                )
+            }
+
+            func commandForLaunch(projectPath _: String) async -> LaunchCommand? { nil }
+            func initialize(_: PluginEnv, host _: any PluginHost) async throws { }
+            func handleIngress(_: IngressFrame) async -> PluginEvent? { nil }
+            func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) async { }
+            func refreshProjects() async { }
+            func install(configRoot _: String?) async throws -> InstallResult { .alreadyInstalled }
+            func uninstall(configRoot _: String?) async throws { }
+            func installStatus(configRoot _: String?) async -> PluginInstallStatus { .installed(version: "1") }
+            func applySettings(_: Data) async -> SettingsResult { .applied }
+            func shutdown() async { }
+        }
+
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%7",
+            sessionName: "work",
+            tmuxWindowId: "@7",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%7", pluginID: "codex"),
+            claudeSessionID: UUID().uuidString.lowercased()
+        )))
+        let mockCore = CrossSubMockCore()
+        let failLaunch = LockIsolated(false)
+        let worktreeCreated = LockIsolated(0)
+        let invocation = AgentResumeInvocation(
+            executable: "codex",
+            arguments: [],
+            configurationRoots: ["CODEX_HOME": "/source/c1"],
+            providerID: "openai:c1",
+            modelSelection: .init(model: "gpt-5.4", effort: "high")
+        )
+        let service = AgentForkService(
+            source: { _ in source },
+            core: { _ in mockCore },
+            refresh: { },
+            sourceSettings: { _ in
+                .init(providerID: "openai:c1", modelSelection: .init(model: "gpt-5.4", effort: "high"), modelSource: .live)
+            },
+            sourceInvocation: { _ in invocation },
+            launch: { _, _, _, _, _, _ in
+                if failLaunch.value {
+                    throw AgentForkError("tmux new-window failed")
+                }
+                return "%88"
+            }
+        )
+
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentForkWorktreeClient.self].inspect = { _ in
+                AgentForkWorktree(repositoryRoot: "/repo", primaryRoot: "/repo", head: "deadbeef", relativeDirectory: "", hasUncommittedChanges: false)
+            }
+            $0[AgentForkWorktreeClient.self].create = { _, _ in
+                worktreeCreated.withValue { $0 += 1 }
+                return "/repo/.worktrees/wt1"
+            }
+        } operation: {
+            // 1. D05: prepare() invokes validateFork even when sourceSettings != nil, with ZERO copies.
+            _ = try await service.prepare(source)
+            #expect(await mockCore.validateCalls == 1)
+            #expect(await mockCore.copyCalls == 0)
+
+            // 2. D05: Failed validateFork stops BEFORE creating a git worktree.
+            await mockCore.setFailValidate(true)
+            await #expect(throws: AgentForkError.self) {
+                _ = try await service.fork(.init(
+                    source: source,
+                    worktree: .init(name: "wt1", expectedHead: "deadbeef"),
+                    targetProviderID: "openai:c2",
+                    modelPolicy: .inheritSource
+                ))
+            }
+            #expect(worktreeCreated.value == 0)
+            #expect(await mockCore.copyCalls == 0)
+            await mockCore.setFailValidate(false)
+
+            // 3. Supplemental Decision 2: Post-copy tmux launch failure preserves session, reports target account + ID + recovery,
+            //    and retrying the same requestID NEVER triggers a duplicate copy!
+            failLaunch.setValue(true)
+            let launchFailReq = ForkAgentSession(
+                source: source,
+                targetProviderID: "openai:c2",
+                modelPolicy: .inheritSource
+            )
+            let expectedID = await mockCore.createdSessionID
+            do {
+                _ = try await service.fork(launchFailReq)
+                Issue.record("Expected post-copy launch error")
+            } catch {
+                #expect(error.localizedDescription.contains("OpenAI · Personal"))
+                #expect(error.localizedDescription.contains(expectedID))
+                #expect(error.localizedDescription.contains("CODEX_HOME='/target/c2' codex resume \(expectedID)"))
+            }
+            #expect(await mockCore.copyCalls == 1)
+            failLaunch.setValue(false)
+            // Retrying same requestID replays cached error instead of duplicating target session!
+            await #expect(throws: AgentForkError.self) {
+                _ = try await service.fork(launchFailReq)
+            }
+            #expect(await mockCore.copyCalls == 1)
+
+            // 4. D07 / Supplemental Decision 2: outcome_unknown locks requestID so retry never duplicates thread/fork.
+            await mockCore.setFailMode("outcome_unknown")
+            let unknownReq = ForkAgentSession(
+                source: source,
+                targetProviderID: "openai:c2",
+                modelPolicy: .targetDefault
+            )
+            await #expect(throws: AgentForkError.self) { _ = try await service.fork(unknownReq) }
+            await mockCore.setFailMode(nil)
+            await #expect(throws: AgentForkError.self) { _ = try await service.fork(unknownReq) }
+            #expect(await mockCore.copyCalls == 2) // incremented once for unknownReq, NOT twice on retry!
+
+            // 5. D01: AgentCLIService parses independent provider + model_policy + model + effort into ForkAgentSession.
+            let capturedFork = LockIsolated<ForkAgentSession?>(nil)
+            let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let paneWithWorkspace = try #require(AgentForkSource(pane: PaneState(
+                paneId: "%7",
+                sessionName: "work",
+                tmuxWindowId: "@7",
+                currentPath: "/repo",
+                agentSession: .init(paneId: "%7", pluginID: "codex"),
+                claudeSessionID: source.sessionID,
+                workspaceIdentity: workspace
+            )))
+            let proc = PluginIngressPeer.Process(processID: 1234, parentProcessID: 1, userID: 501, startSeconds: 1, startMicroseconds: 1)
+            let instance = AgentWorkflowInstance(
+                hostID: UUID(),
+                pluginID: "codex",
+                processID: 1234,
+                processRuntimeID: proc.runtimeID,
+                workspacePane: workspace,
+                paneID: "%7",
+                conversationID: source.sessionID,
+                displayName: "work",
+                workingDirectory: "/repo",
+                capabilities: nil,
+                readiness: .ready
+            )
+            let cliService = AgentCLIService(
+                instances: { [instance] },
+                source: { _ in paneWithWorkspace },
+                prepare: { _ in AgentForkPreparation(source: paneWithWorkspace, worktree: nil) },
+                fork: { req in
+                    capturedFork.setValue(req)
+                    return "%99"
+                }
+            )
+            let peer = try #require(PluginIngressPeer.capture(peerPID: 1234, userID: 501) { pid in pid == 1234 ? proc : nil })
+            let reqID = UUID().uuidString
+            let rpcReply = await cliService.handle(
+                JSONRPCRequest(
+                    id: "cli-1",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(reqID),
+                        "conversation_id": .string(source.sessionID),
+                        "provider": .string("openai:c2"),
+                        "model_policy": .string("target_default"),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(rpcReply.error == nil)
+            #expect(capturedFork.value?.targetProviderID == "openai:c2")
+            #expect(capturedFork.value?.modelPolicy == .targetDefault)
+            #expect(capturedFork.value?.inheritsSourceConfiguration == false)
+
+            // Effort-only RPC defaults to inheritSource + customEffort.
+            let rpcEffortReply = await cliService.handle(
+                JSONRPCRequest(
+                    id: "cli-2",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "provider": .string("openai:c2"),
+                        "effort": .string("xhigh"),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(rpcEffortReply.error == nil)
+            #expect(capturedFork.value?.modelPolicy == .inheritSource)
+            #expect(capturedFork.value?.modelSelection == nil)
+            #expect(capturedFork.value?.customEffort == "xhigh")
+
+            // 6. R05: CLI `default_configuration` and `provider` map modelPolicy only for Codex/Claude,
+            //    keeping Traex / Antigravity / Pi / OpenCode untouched (`modelPolicy == nil`).
+            let rpcDefaultFlagReply = await cliService.handle(
+                JSONRPCRequest(
+                    id: "cli-3",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "provider": .string("openai:c2"),
+                        "default_configuration": .bool(true),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(rpcDefaultFlagReply.error == nil)
+            #expect(capturedFork.value?.modelPolicy == .targetDefault)
+            #expect(capturedFork.value?.targetProviderID == "openai:c2")
+
+            // Codex official subscription `--provider openai:c2` alone defaults to `.inheritSource`,
+            // while custom API `--provider openrouter` alone leaves `modelPolicy == nil`.
+            _ = await cliService.handle(
+                JSONRPCRequest(
+                    id: "cli-4",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "provider": .string("openai:c2"),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(capturedFork.value?.modelPolicy == .inheritSource)
+            _ = await cliService.handle(
+                JSONRPCRequest(
+                    id: "cli-5",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "provider": .string("openrouter"),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(capturedFork.value?.modelPolicy == nil)
+            #expect(capturedFork.value?.targetProviderID == "openrouter")
+
+            for otherPlugin in ["traex", "antigravity", "pi", "opencode"] {
+                let otherSessionID = otherPlugin == "opencode" ? "ses_test123456" : source.sessionID
+                let otherPane = try #require(AgentForkSource(pane: PaneState(
+                    paneId: "%8",
+                    sessionName: "work",
+                    tmuxWindowId: "@8",
+                    currentPath: "/repo",
+                    agentSession: .init(paneId: "%8", pluginID: otherPlugin),
+                    claudeSessionID: otherSessionID,
+                    workspaceIdentity: workspace
+                )))
+                let otherInstance = AgentWorkflowInstance(
+                    hostID: UUID(),
+                    pluginID: otherPlugin,
+                    processID: 1234,
+                    processRuntimeID: proc.runtimeID,
+                    workspacePane: workspace,
+                    paneID: "%8",
+                    conversationID: otherSessionID,
+                    displayName: "work",
+                    workingDirectory: "/repo",
+                    capabilities: nil,
+                    readiness: .ready
+                )
+                let otherCaptured = LockIsolated<ForkAgentSession?>(nil)
+                let otherCLI = AgentCLIService(
+                    instances: { [otherInstance] },
+                    source: { _ in otherPane },
+                    prepare: { _ in AgentForkPreparation(source: otherPane, worktree: nil) },
+                    fork: { req in
+                        otherCaptured.setValue(req)
+                        return "%100"
+                    }
+                )
+                let reply = await otherCLI.handle(
+                    JSONRPCRequest(
+                        id: "other-\(otherPlugin)",
+                        method: "agent.fork",
+                        params: [
+                            "request_id": .string(UUID().uuidString),
+                            "conversation_id": .string(otherSessionID),
+                            "provider": .string("custom"),
+                            "default_configuration": .bool(true),
+                        ]
+                    ),
+                    peer: peer
+                )
+                #expect(reply.error == nil)
+                let expectedPolicy: AgentForkModelPolicy? = otherPlugin == "antigravity" ? .targetDefault : nil
+                #expect(otherCaptured.value?.modelPolicy == expectedPolicy)
+                #expect(otherCaptured.value?.targetProviderID == "custom")
+                #expect(otherCaptured.value?.inheritsSourceConfiguration == false)
+            }
+
+            // 7. R01: Wired sourceInvocation identity-verification failure MUST abort before worktree & copy.
+            let unverifiedService = AgentForkService(
+                source: { _ in source },
+                core: { _ in mockCore },
+                refresh: { },
+                sourceSettings: { _ in .init(providerID: "openai:c1", modelSelection: nil) },
+                sourceInvocation: { _ in
+                    throw AgentRestartError("Could not verify the active conversation. Wait for the Agent to finish starting or switching conversations, then try again.")
+                },
+                providerModelOptions: { _ in
+                    ["deepseek": [.init(id: "deepseek-chat", name: "deepseek-chat", efforts: ["low", "high"], defaultEffort: "high")]]
+                },
+                launch: { _, _, _, _, _, _ in "%99" }
+            )
+            let copiesBeforeUnverified = await mockCore.copyCalls
+            let worktreesBeforeUnverified = worktreeCreated.value
+            await #expect(throws: Error.self) {
+                _ = try await unverifiedService.fork(ForkAgentSession(
+                    source: source,
+                    worktree: .init(name: "unverified-wt", expectedHead: "deadbeef"),
+                    targetProviderID: "openai:c2",
+                    modelPolicy: .targetDefault
+                ))
+            }
+            #expect(await mockCore.copyCalls == copiesBeforeUnverified)
+            #expect(worktreeCreated.value == worktreesBeforeUnverified)
+
+            // 8. R10: prepare() forwards static custom Provider model options into AgentForkPreparation.
+            let catalogService = AgentForkService(
+                source: { _ in source },
+                core: { _ in mockCore },
+                refresh: { },
+                sourceSettings: { _ in .init(providerID: "openai:c1", modelSelection: nil) },
+                sourceInvocation: { _ in invocation },
+                providerModelOptions: { _ in
+                    ["deepseek": [.init(id: "deepseek-chat", name: "deepseek-chat", efforts: ["low", "high"], defaultEffort: "high")]]
+                },
+                launch: { _, _, _, _, _, _ in "%99" }
+            )
+            let preparedWithCatalog = try await catalogService.prepare(source)
+            #expect(preparedWithCatalog.providerModelOptions?["deepseek"]?.map(\.id) == ["deepseek-chat"])
+
+            // 9. R03 + R15: AgentCLIService preserves source Provider on model/effort-only Fork,
+            //    handles explicit same-type `--target-agent codex` as native Fork, and rejects
+            //    cross-Agent `--target-agent claude-code` with model/effort overrides.
+            let cliWithSourceProvider = AgentCLIService(
+                instances: { [instance] },
+                source: { _ in paneWithWorkspace },
+                prepare: { _ in AgentForkPreparation(source: paneWithWorkspace, worktree: nil) },
+                sourceProviderID: { _ in "openrouter" },
+                fork: { req in
+                    capturedFork.setValue(req)
+                    return "%99"
+                }
+            )
+            // 9a. R03: `--model` without `--provider` resolves `openrouter` upfront.
+            let modelOnlyCLI = await cliWithSourceProvider.handle(
+                JSONRPCRequest(
+                    id: "r03-model-only",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "model_policy": .string("custom"),
+                        "model": .string("openai/o3"),
+                        "effort": .string("high"),
+                        "inherit_configuration": .bool(false),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(modelOnlyCLI.error == nil)
+            #expect(capturedFork.value?.targetProviderID == "openrouter")
+            #expect(capturedFork.value?.modelPolicy == .custom)
+            #expect(capturedFork.value?.modelSelection == .init(model: "openai/o3", effort: "high"))
+
+            // 9b. R03: `--default-configuration` without `--provider` leaves `targetProviderID == nil` (Current CLI config).
+            let defaultOnlyCLI = await cliWithSourceProvider.handle(
+                JSONRPCRequest(
+                    id: "r03-default-only",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "default_configuration": .bool(true),
+                        "inherit_configuration": .bool(false),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(defaultOnlyCLI.error == nil)
+            #expect(capturedFork.value?.targetProviderID == nil)
+            #expect(capturedFork.value?.modelPolicy == .targetDefault)
+
+            // 9c. R15: Explicit same-type `--target-agent codex --provider openai:c2 --default-configuration`.
+            let sameAgentDefault = await cliWithSourceProvider.handle(
+                JSONRPCRequest(
+                    id: "r15-same-default",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "target_agent": .string("codex"),
+                        "provider": .string("openai:c2"),
+                        "default_configuration": .bool(true),
+                        "inherit_configuration": .bool(false),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(sameAgentDefault.error == nil)
+            #expect(capturedFork.value?.isCrossAgentHandoff == false)
+            #expect(capturedFork.value?.targetProviderID == "openai:c2")
+            #expect(capturedFork.value?.modelPolicy == .targetDefault)
+
+            // 9d. R15: Explicit same-type `--target-agent codex --model ...` succeeds as native Fork & preserves source Provider.
+            let sameAgentModel = await cliWithSourceProvider.handle(
+                JSONRPCRequest(
+                    id: "r15-same-model",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "target_agent": .string("codex"),
+                        "model_policy": .string("custom"),
+                        "model": .string("gpt-5.4"),
+                        "inherit_configuration": .bool(false),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(sameAgentModel.error == nil)
+            #expect(capturedFork.value?.isCrossAgentHandoff == false)
+            #expect(capturedFork.value?.targetProviderID == "openrouter")
+            #expect(capturedFork.value?.modelPolicy == .custom)
+
+            // 9e. R15: Explicit same-type `--target-agent codex` alone (omitted `inherit_configuration`) inherits source.
+            let sameAgentBare = await cliWithSourceProvider.handle(
+                JSONRPCRequest(
+                    id: "r15-same-bare",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "target_agent": .string("codex"),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(sameAgentBare.error == nil)
+            #expect(capturedFork.value?.isCrossAgentHandoff == false)
+            #expect(capturedFork.value?.inheritsSourceConfiguration == true)
+
+            // 9f. R15: Cross-Agent `--target-agent claude-code --model opus` is rejected by Host,
+            //     while `--target-agent claude-code --default-configuration` stays a valid handoff.
+            let crossAgentModel = await cliWithSourceProvider.handle(
+                JSONRPCRequest(
+                    id: "r15-cross-model",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "target_agent": .string("claude-code"),
+                        "model_policy": .string("custom"),
+                        "model": .string("opus"),
+                        "inherit_configuration": .bool(false),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(crossAgentModel.error != nil)
+            let crossAgentDefault = await cliWithSourceProvider.handle(
+                JSONRPCRequest(
+                    id: "r15-cross-default",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "target_agent": .string("claude-code"),
+                        "default_configuration": .bool(true),
+                        "inherit_configuration": .bool(false),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(crossAgentDefault.error == nil)
+            #expect(capturedFork.value?.isCrossAgentHandoff == true)
+            #expect(capturedFork.value?.modelPolicy == nil)
+            #expect(capturedFork.value?.inheritsSourceConfiguration == false)
+
+            // 10. R13: Source with official provider marker ("openai") in a manual config root
+            //     + omitted `--provider` + `--model` + `--worktree`:
+            //     worktree failure creates 0 copies; worktree success creates EXACTLY 1 copy with the final worktree path!
+            let r13CopyPaths = LockIsolated<[String]>([])
+            let r13FailWorktree = LockIsolated(true)
+            let r13Core = CrossSubMockCore()
+            let r13Service = AgentForkService(
+                source: { _ in paneWithWorkspace },
+                core: { _ in r13Core },
+                refresh: { },
+                sourceSettings: { _ in .init(providerID: "openai", modelSelection: .init(model: "gpt-5.4", effort: "high")) },
+                sourceInvocation: { _ in
+                    AgentResumeInvocation(
+                        executable: "/usr/local/bin/codex",
+                        arguments: [],
+                        configurationRoots: ["CODEX_HOME": "/manual/additional-codex"],
+                        providerID: "openai",
+                        modelSelection: .init(model: "gpt-5.4", effort: "high")
+                    )
+                },
+                launch: { _, _, prepared, _, _, _ in
+                    if let dir = prepared.workingDirectory {
+                        r13CopyPaths.withValue { $0.append(dir) }
+                    }
+                    return "%101"
+                }
+            )
+            let r13CLI = AgentCLIService(
+                instances: { [instance] },
+                source: { _ in paneWithWorkspace },
+                prepare: { src in try await r13Service.prepare(src) },
+                sourceProviderID: { _ in "openai" },
+                fork: { req in try await r13Service.fork(req) }
+            )
+            await withDependencies {
+                $0[RoomDirectoryClient.self].resolve = { $0 }
+                $0[AgentForkWorktreeClient.self].create = { _, wt in
+                    if r13FailWorktree.value {
+                        throw AgentForkError("git worktree add failed")
+                    }
+                    return "/repo/.worktrees/\(wt.name)"
+                }
+            } operation: {
+                // 10a. Worktree creation failure -> 0 cross-account copies!
+                let failReply = await r13CLI.handle(
+                    JSONRPCRequest(
+                        id: "r13-wt-fail",
+                        method: "agent.fork",
+                        params: [
+                            "request_id": .string(UUID().uuidString),
+                            "conversation_id": .string(source.sessionID),
+                            "model_policy": .string("custom"),
+                            "model": .string("o3"),
+                            "worktree": .string("wt-fail"),
+                            "expected_head": .string("deadbeef"),
+                            "inherit_configuration": .bool(false),
+                        ]
+                    ),
+                    peer: peer
+                )
+                #expect(failReply.error != nil)
+                #expect(await r13Core.copyCalls == 0)
+
+                // 10b. Worktree creation success -> exactly 1 copy using the final worktree directory!
+                r13FailWorktree.setValue(false)
+                let okReply = await r13CLI.handle(
+                    JSONRPCRequest(
+                        id: "r13-wt-ok",
+                        method: "agent.fork",
+                        params: [
+                            "request_id": .string(UUID().uuidString),
+                            "conversation_id": .string(source.sessionID),
+                            "model_policy": .string("custom"),
+                            "model": .string("o3"),
+                            "worktree": .string("wt-ok"),
+                            "expected_head": .string("deadbeef"),
+                            "inherit_configuration": .bool(false),
+                        ]
+                    ),
+                    peer: peer
+                )
+                #expect(okReply.error == nil)
+                #expect(await r13Core.copyCalls == 1)
+                #expect(await r13Core.copiedProjectPaths == ["/repo/.worktrees/wt-ok"])
+                #expect(r13CopyPaths.value == ["/repo/.worktrees/wt-ok"])
+            }
+        }
+    }
+
+    @Test("R17: Custom Codex and Traex Providers perform zero config/catalog writes when Worktree fails and write once on success")
+    func customCodexAndTraexProvidersAvoidPreWorktreeWrites() async throws {
+            let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+                .appendingPathComponent("cx-r17-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let codexStateDir = root.appendingPathComponent("codex-state", isDirectory: true)
+            let traexStateDir = root.appendingPathComponent("traex-state", isDirectory: true)
+            try FileManager.default.createDirectory(at: codexStateDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: traexStateDir, withIntermediateDirectories: true)
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let cleanAPI = try registry.ensureCleanCodexAPIDirectory()
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            try vaultStore.upsert(VaultProviderMetadata(
+                pluginID: "codex",
+                providerID: "openrouter",
+                allowedBaseUrl: "https://openrouter.ai/api/v1",
+                authHeader: .authorizationBearer
+            ))
+            let fakeVault = root.appendingPathComponent("CtrlXVault")
+            let helperURL = LockIsolated<URL?>(fakeVault)
+            let openRouter = CodexProviderProfile(
+                id: "openrouter",
+                name: "OpenRouter",
+                baseURL: "https://openrouter.ai/api/v1",
+                model: "openai/gpt-4.1",
+                environmentKey: "OPENROUTER_API_KEY",
+                reasoningEffort: .medium,
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let invalidCustom = CodexProviderProfile(
+                id: "broken-custom",
+                name: "Broken",
+                baseURL: "not-a-valid-url",
+                model: "openai/gpt-4.1",
+                environmentKey: "BROKEN_API_KEY",
+                reasoningEffort: .medium,
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let queryURLCustom = CodexProviderProfile(
+                id: "query-custom",
+                name: "Query URL",
+                baseURL: "https://openrouter.ai/api/v1?foo=bar",
+                model: "openai/gpt-4.1",
+                environmentKey: "QUERY_API_KEY",
+                reasoningEffort: .medium,
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let fragmentURLCustom = CodexProviderProfile(
+                id: "fragment-custom",
+                name: "Fragment URL",
+                baseURL: "https://openrouter.ai/api/v1#section",
+                model: "openai/gpt-4.1",
+                environmentKey: "FRAGMENT_API_KEY",
+                reasoningEffort: .medium,
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let traexCustom = CodexProviderProfile(
+                id: "traex-custom",
+                name: "Traex Custom",
+                baseURL: "https://api.example.test/v1",
+                model: "gpt-4.1",
+                environmentKey: "TRAEX_CUSTOM_KEY",
+                reasoningEffort: .medium
+            )
+            let codexSettingsData = try JSONEncoder().encode(CodexSettings(
+                commandPath: "/opt/homebrew/bin/codex",
+                autoRun: false,
+                exportTelemetry: false,
+                providers: [openRouter, invalidCustom, queryURLCustom, fragmentURLCustom]
+            ))
+            let traexSettingsData = try JSONEncoder().encode(CodexSettings(
+                commandPath: "/opt/homebrew/bin/traex",
+                autoRun: false,
+                exportTelemetry: false,
+                providers: [traexCustom]
+            ))
+            let bundledCatalog = #"{"models":[{"slug":"template-model","display_name":"Template","description":"Template","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low","description":"Low"},{"effort":"medium","description":"Medium"},{"effort":"high","description":"High"}],"shell_type":"freeform","visibility":"hide","supported_in_api":false,"priority":99,"additional_speed_tiers":[],"service_tiers":[],"availability_nux":{"message":"New"},"upgrade":{"model":"newer","migration_markdown":"upgrade"},"model_messages":{"instructions_template":"i","approvals":"a"},"base_instructions":"i","include_skills_usage_instructions":true,"include_plugin_usage_instructions":true,"include_apps_usage_instructions":true,"support_verbosity":true,"default_verbosity":"high","apply_patch_tool_type":"freeform","web_search_tool_type":"text_and_image","truncation_policy":{"mode":"tokens","limit":10000},"supports_image_detail_original":true,"context_window":1000,"max_context_window":2000,"effective_context_window_percent":80,"experimental_supported_tools":[],"input_modalities":["text"],"supports_search_tool":true,"supports_experimental_context":true,"use_responses_lite":true,"supports_reasoning_effort_updates":true,"node_repl_auto_review_required":true,"node_repl_disabled":true,"model_specialty":"cyber","tool_mode":"code_mode_only","multi_agent_version":"v2","multi_agent_reasoning_effort":"high"}]}"#
+
+            let syncCalls = LockIsolated(0)
+            let catalogExportCalls = LockIsolated(0)
+            let worktreeCalls = LockIsolated(0)
+            let failWorktree = LockIsolated(true)
+            let launchedDirs = LockIsolated<[String]>([])
+
+            let countingRunner = ProcessRunner(
+                run: { _, _, _, _ in ProcessResult(exitCode: 0, stdout: Data(), stderr: Data()) },
+                runBounded: { _, args, _, _, _ in
+                    if args.contains("models") {
+                        catalogExportCalls.withValue { $0 += 1 }
+                    }
+                    return ProcessResult(exitCode: 0, stdout: Data(bundledCatalog.utf8), stderr: Data())
+                }
+            )
+            let sessionID = UUID().uuidString.lowercased()
+            let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let codexSource = try #require(AgentForkSource(pane: PaneState(
+                paneId: "%31",
+                sessionName: "work",
+                tmuxWindowId: "@31",
+                currentPath: "/repo",
+                agentSession: .init(paneId: "%31", pluginID: "codex"),
+                claudeSessionID: sessionID,
+                workspaceIdentity: workspace
+            )))
+            let traexSource = try #require(AgentForkSource(pane: PaneState(
+                paneId: "%32",
+                sessionName: "work",
+                tmuxWindowId: "@32",
+                currentPath: "/repo",
+                agentSession: .init(paneId: "%32", pluginID: "traex"),
+                claudeSessionID: sessionID,
+                workspaceIdentity: workspace
+            )))
+            let proc = PluginIngressPeer.Process(processID: 2345, parentProcessID: 1, userID: 501, startSeconds: 1, startMicroseconds: 1)
+            let peer = try #require(PluginIngressPeer.capture(peerPID: 2345, userID: 501) { pid in pid == 2345 ? proc : nil })
+            let codexInstance = AgentWorkflowInstance(
+                hostID: UUID(),
+                pluginID: "codex",
+                processID: 2345,
+                processRuntimeID: proc.runtimeID,
+                workspacePane: workspace,
+                paneID: "%31",
+                conversationID: sessionID,
+                displayName: "work",
+                workingDirectory: "/repo",
+                capabilities: nil,
+                readiness: .ready
+            )
+
+            struct NoopPluginHost: PluginHost {
+                func emit(_: PluginEvent) async { }
+                func emit(_: PluginEvent, origin _: PluginEventOrigin?) async { }
+                func setProjects(_: [AgentProject]) async { }
+                func sendText(sessionID _: String, _: String) async { }
+                func sendKeys(sessionID _: String, _: [TmuxKey]) async { }
+                func log(_: LogLine) async { }
+                func agentPanesIfAvailable() async -> [String]? { nil }
+                func eventOrigin(paneID _: String) async -> PluginEventOrigin? { nil }
+            }
+
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[VaultHelperClient.self].resolveBinaryURL = { helperURL.value }
+                $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+                $0[ProcessRunner.self] = countingRunner
+                $0[CodexProviderConfigurationClient.self].synchronize = { _, _, _ in
+                    syncCalls.withValue { $0 += 1 }
+                }
+                $0[AgentForkHistoryClient.self].root = { _, _, _ in cleanAPI.path }
+                $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: cleanAPI.path, filePath: "\(cleanAPI.path)/sessions/rollout-\(sessionID).jsonl") }
+                $0[RoomDirectoryClient.self].resolve = { $0 }
+                $0[AgentForkWorktreeClient.self].create = { _, wt in
+                    worktreeCalls.withValue { $0 += 1 }
+                    if failWorktree.value {
+                        throw AgentForkError("branch already exists or HEAD changed")
+                    }
+                    return "/repo/.worktrees/\(wt.name)"
+                }
+                $0[SecretsService.self] = .inMemory()
+                $0[SecretsService.self].loadSecret = { _ in "sk-traex-test" }
+            } operation: {
+                let codexCore = CodexPluginCore(distribution: .codex)
+                try await codexCore.initialize(
+                    PluginEnv(pluginRoot: root, stateDir: codexStateDir, appVersion: "1.0.0", settings: codexSettingsData, marketplaceSource: root),
+                    host: NoopPluginHost()
+                )
+                let traexCore = CodexPluginCore(distribution: .traex)
+                try await traexCore.initialize(
+                    PluginEnv(pluginRoot: root, stateDir: traexStateDir, appVersion: "1.0.0", settings: traexSettingsData, marketplaceSource: root),
+                    host: NoopPluginHost()
+                )
+                // Reset startup synchronize calls; measure strictly the Fork lifecycle.
+                syncCalls.setValue(0)
+                catalogExportCalls.setValue(0)
+
+                #expect(await codexCore.forkHasSideEffects(for: "openrouter", inheriting: false) == true)
+                #expect(await codexCore.forkHasSideEffects(for: "openrouter", inheriting: true) == false)
+                #expect(await codexCore.forkHasSideEffects(for: nil, inheriting: false) == false)
+                #expect(await traexCore.forkHasSideEffects(for: "traex-custom", inheriting: false) == true)
+                #expect(await traexCore.forkHasSideEffects(for: "traex-custom", inheriting: true) == false)
+                #expect(await traexCore.forkHasSideEffects(for: "openai", inheriting: false) == false)
+
+                let codexSourceInvocation = AgentResumeInvocation(
+                    executable: "/opt/homebrew/bin/codex",
+                    arguments: [],
+                    configurationRoots: ["CODEX_HOME": cleanAPI.path],
+                    providerID: "openrouter",
+                    modelSelection: .init(model: "openai/gpt-4.1", effort: "medium")
+                )
+                let traexSourceInvocation = AgentResumeInvocation(
+                    executable: "/opt/homebrew/bin/traex",
+                    arguments: [],
+                    configurationRoots: ["TRAEX_HOME": cleanAPI.path],
+                    providerID: "traex-custom",
+                    modelSelection: .init(model: "gpt-4.1", effort: "medium")
+                )
+                let forkService = AgentForkService(
+                    source: { paneID in paneID == "%32" ? traexSource : codexSource },
+                    core: { pluginID in pluginID == "traex" ? traexCore : codexCore },
+                    refresh: { },
+                    inherit: { src, projectPath in
+                        if src.pluginID == "traex" {
+                            return try await traexCore.commandForFork(
+                                sessionID: src.sessionID,
+                                projectPath: projectPath,
+                                inheriting: traexSourceInvocation
+                            )
+                        }
+                        return try await codexCore.commandForFork(
+                            sessionID: src.sessionID,
+                            projectPath: projectPath,
+                            inheriting: codexSourceInvocation
+                        )
+                    },
+                    sourceSettings: { src in
+                        .init(
+                            providerID: src.pluginID == "traex" ? "traex-custom" : "openrouter",
+                            modelSelection: .init(model: "openai/gpt-4.1", effort: "medium")
+                        )
+                    },
+                    sourceInvocation: { src in
+                        src.pluginID == "traex" ? traexSourceInvocation : codexSourceInvocation
+                    },
+                    launch: { _, _, prepared, _, _, _ in
+                        if let dir = prepared.workingDirectory {
+                            launchedDirs.withValue { $0.append(dir) }
+                        }
+                        return "%200"
+                    }
+                )
+                let cli = AgentCLIService(
+                    instances: { [codexInstance] },
+                    source: { _ in codexSource },
+                    prepare: { src in try await forkService.prepare(src) },
+                    sourceProviderID: { _ in "openrouter" },
+                    fork: { req in try await forkService.fork(req) }
+                )
+
+                // 1. Codex custom Provider + --model + --worktree when Worktree fails:
+                //    0 config/batchWrite synchronize calls and 0 model_catalog_json writes!
+                let failedCodexWT = await cli.handle(
+                    JSONRPCRequest(
+                        id: "r17-codex-fail",
+                        method: "agent.fork",
+                        params: [
+                            "request_id": .string(UUID().uuidString),
+                            "conversation_id": .string(sessionID),
+                            "model_policy": .string("custom"),
+                            "model": .string("openai/o3"),
+                            "worktree": .string("wt-fail"),
+                            "expected_head": .string("deadbeef"),
+                            "inherit_configuration": .bool(false),
+                        ]
+                    ),
+                    peer: peer
+                )
+                #expect(failedCodexWT.error != nil)
+                #expect(syncCalls.value == 0)
+                #expect(catalogExportCalls.value == 0)
+                #expect((try FileManager.default.contentsOfDirectory(atPath: codexStateDir.path)).isEmpty)
+
+                // 2. Invalid custom Provider fails read-only preflight BEFORE touching git worktree or disk.
+                let worktreesBeforeInvalid = worktreeCalls.value
+                await #expect(throws: Error.self) {
+                    _ = try await forkService.fork(ForkAgentSession(
+                        source: codexSource,
+                        worktree: .init(name: "wt-invalid", expectedHead: "deadbeef"),
+                        targetProviderID: "broken-custom"
+                    ))
+                }
+                #expect(worktreeCalls.value == worktreesBeforeInvalid)
+                #expect(syncCalls.value == 0)
+                #expect(catalogExportCalls.value == 0)
+
+                // 3. Codex custom Provider + --model + --worktree when Worktree succeeds:
+                //    EXACTLY 1 config/batchWrite synchronize call and EXACTLY 1 catalog write!
+                failWorktree.setValue(false)
+                let okCodexWT = await cli.handle(
+                    JSONRPCRequest(
+                        id: "r17-codex-ok",
+                        method: "agent.fork",
+                        params: [
+                            "request_id": .string(UUID().uuidString),
+                            "conversation_id": .string(sessionID),
+                            "model_policy": .string("custom"),
+                            "model": .string("openai/o3"),
+                            "worktree": .string("wt-ok"),
+                            "expected_head": .string("deadbeef"),
+                            "inherit_configuration": .bool(false),
+                        ]
+                    ),
+                    peer: peer
+                )
+                #expect(okCodexWT.error == nil)
+                #expect(syncCalls.value == 1)
+                #expect(catalogExportCalls.value == 1)
+                #expect(launchedDirs.value == ["/repo/.worktrees/wt-ok"])
+                #expect(!(try FileManager.default.contentsOfDirectory(atPath: codexStateDir.path)).isEmpty)
+
+                // 4. Sibling path: Traex custom Provider + --worktree performs 0 catalog writes on fail and 1 on success!
+                syncCalls.setValue(0)
+                catalogExportCalls.setValue(0)
+                failWorktree.setValue(true)
+                await #expect(throws: Error.self) {
+                    _ = try await forkService.fork(ForkAgentSession(
+                        source: traexSource,
+                        worktree: .init(name: "traex-fail", expectedHead: "deadbeef"),
+                        targetProviderID: "traex-custom"
+                    ))
+                }
+                #expect(catalogExportCalls.value == 0)
+                #expect((try FileManager.default.contentsOfDirectory(atPath: traexStateDir.path)).isEmpty)
+
+                failWorktree.setValue(false)
+                _ = try await forkService.fork(ForkAgentSession(
+                    source: traexSource,
+                    worktree: .init(name: "traex-ok", expectedHead: "deadbeef"),
+                    targetProviderID: "traex-custom"
+                ))
+                #expect(catalogExportCalls.value == 1)
+                #expect(!(try FileManager.default.contentsOfDirectory(atPath: traexStateDir.path)).isEmpty)
+
+                // 5. R17 (inherited Worktree path): Inheriting source custom API Provider + Worktree
+                //    performs 0 synchronize/catalog writes on worktree failure, and EXACTLY 1 on success!
+                for file in try FileManager.default.contentsOfDirectory(at: codexStateDir, includingPropertiesForKeys: nil) {
+                    try FileManager.default.removeItem(at: file)
+                }
+                for file in try FileManager.default.contentsOfDirectory(at: traexStateDir, includingPropertiesForKeys: nil) {
+                    try FileManager.default.removeItem(at: file)
+                }
+                syncCalls.setValue(0)
+                catalogExportCalls.setValue(0)
+                failWorktree.setValue(true)
+                await #expect(throws: Error.self) {
+                    _ = try await forkService.fork(ForkAgentSession(
+                        source: codexSource,
+                        worktree: .init(name: "inherit-codex-fail", expectedHead: "deadbeef"),
+                        inheritsSourceConfiguration: true
+                    ))
+                }
+                #expect(syncCalls.value == 0)
+                #expect(catalogExportCalls.value == 0)
+                #expect((try FileManager.default.contentsOfDirectory(atPath: codexStateDir.path)).isEmpty)
+
+                failWorktree.setValue(false)
+                launchedDirs.setValue([])
+                _ = try await forkService.fork(ForkAgentSession(
+                    source: codexSource,
+                    worktree: .init(name: "inherit-codex-ok", expectedHead: "deadbeef"),
+                    inheritsSourceConfiguration: true
+                ))
+                #expect(syncCalls.value == 1)
+                #expect(catalogExportCalls.value == 1)
+                #expect(launchedDirs.value == ["/repo/.worktrees/inherit-codex-ok"])
+
+                // Traex inherited custom Provider + Worktree: 0 writes on fail, 1 write on success.
+                catalogExportCalls.setValue(0)
+                failWorktree.setValue(true)
+                await #expect(throws: Error.self) {
+                    _ = try await forkService.fork(ForkAgentSession(
+                        source: traexSource,
+                        worktree: .init(name: "inherit-traex-fail", expectedHead: "deadbeef"),
+                        inheritsSourceConfiguration: true
+                    ))
+                }
+                #expect(catalogExportCalls.value == 0)
+                #expect((try FileManager.default.contentsOfDirectory(atPath: traexStateDir.path)).isEmpty)
+
+                failWorktree.setValue(false)
+                _ = try await forkService.fork(ForkAgentSession(
+                    source: traexSource,
+                    worktree: .init(name: "inherit-traex-ok", expectedHead: "deadbeef"),
+                    inheritsSourceConfiguration: true
+                ))
+                #expect(catalogExportCalls.value == 1)
+
+                // 6. R19: Strict Vault URL normalization (query / fragment) and missing Vault Helper
+                //    fail read-only preflight BEFORE git worktree creation (`worktreeCalls` unchanged,
+                //    `syncCalls == 0`, `catalogExportCalls == 0`, zero Keychain/Touch ID reads).
+                syncCalls.setValue(0)
+                catalogExportCalls.setValue(0)
+                let worktreesBeforeR19 = worktreeCalls.value
+                for badVaultProviderID in ["query-custom", "fragment-custom"] {
+                    await #expect(throws: Error.self) {
+                        _ = try await forkService.fork(ForkAgentSession(
+                            source: codexSource,
+                            worktree: .init(name: "wt-\(badVaultProviderID)", expectedHead: "deadbeef"),
+                            targetProviderID: badVaultProviderID
+                        ))
+                    }
+                }
+                #expect(worktreeCalls.value == worktreesBeforeR19)
+                #expect(syncCalls.value == 0)
+                #expect(catalogExportCalls.value == 0)
+
+                // Missing Vault Helper fails preflight for BOTH explicit and inherited Worktree Fork.
+                helperURL.setValue(nil)
+                await #expect(throws: Error.self) {
+                    _ = try await forkService.fork(ForkAgentSession(
+                        source: codexSource,
+                        worktree: .init(name: "wt-no-helper-explicit", expectedHead: "deadbeef"),
+                        targetProviderID: "openrouter"
+                    ))
+                }
+                await #expect(throws: Error.self) {
+                    _ = try await forkService.fork(ForkAgentSession(
+                        source: codexSource,
+                        worktree: .init(name: "wt-no-helper-inherit", expectedHead: "deadbeef"),
+                        inheritsSourceConfiguration: true
+                    ))
+                }
+                #expect(worktreeCalls.value == worktreesBeforeR19)
+                #expect(syncCalls.value == 0)
+                #expect(catalogExportCalls.value == 0)
+            }
+    }
+
+    @Test("D09: AgentForkService and AgentCLIService preserve structured VaultError codes and recovery info")
+    func forkPreservesStructuredVaultErrorCodes() async throws {
+        let workspace = WorkspacePaneIdentity(serverID: "s", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%51",
+            sessionName: "work",
+            tmuxWindowId: "@51",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%51", pluginID: "antigravity"),
+            claudeSessionID: "11111111-1111-4111-8111-111111111111",
+            workspaceIdentity: workspace
+        )))
+        let proc = PluginIngressPeer.Process(processID: 4242, parentProcessID: 1, userID: 501, startSeconds: 1, startMicroseconds: 1)
+        let instance = AgentWorkflowInstance(
+            hostID: UUID(),
+            pluginID: "antigravity",
+            processID: 4242,
+            processRuntimeID: proc.runtimeID,
+            workspacePane: workspace,
+            paneID: "%51",
+            conversationID: source.sessionID,
+            displayName: "agy",
+            workingDirectory: "/repo",
+            capabilities: nil,
+            readiness: .ready
+        )
+        let peer = try #require(PluginIngressPeer.capture(peerPID: 4242, userID: 501) { pid in pid == 4242 ? proc : nil })
+        let testCore = ForkTestCore(forkHasSideEffects: true)
+
+        try await withDependencies {
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+        } operation: {
+            let forkService = AgentForkService(
+                source: { _ in source },
+                core: { _ in testCore },
+                refresh: { },
+                inherit: { _, _ in throw VaultError.touchIDRequired("Unlock Touch ID on this Mac to start this Vault API session.") },
+                sourceSettings: { _ in .init(providerID: "gw", modelSelection: nil) },
+                sourceInvocation: { _ in .init(executable: "/fixture/agy", arguments: [], providerID: "gw") },
+                launch: { _, _, _, _, _, _ in "%99" }
+            )
+            let cli = AgentCLIService(
+                instances: { [instance] },
+                source: { _ in source },
+                prepare: { _ in .init(source: source, worktree: nil) },
+                sourceProviderID: { _ in "gw" },
+                fork: { req in try await forkService.fork(req) }
+            )
+            let resp = await cli.handle(
+                JSONRPCRequest(
+                    id: "d09-vault",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "inherit_configuration": .bool(true),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(resp.error?.code == "vault_touch_id_required")
+            #expect(resp.error?.message.contains("Touch ID") == true)
+
+            // R11: VaultWrappedError thrown post-ACP preserves BOTH structured Vault error code AND recovery message.
+            let postCopyForkService = AgentForkService(
+                source: { _ in source },
+                core: { _ in testCore },
+                refresh: { },
+                inherit: { _, _ in
+                    throw VaultWrappedError(
+                        vaultError: .unavailable(.helperNotFound),
+                        descriptionText: "CtrlXVault helper missing.\nThe forked session was already created (session ID: 22222222-2222-4222-8222-222222222222)."
+                    )
+                },
+                sourceSettings: { _ in .init(providerID: "gw", modelSelection: nil) },
+                sourceInvocation: { _ in .init(executable: "/fixture/agy", arguments: [], providerID: "gw") },
+                launch: { _, _, _, _, _, _ in "%99" }
+            )
+            let postCopyCLI = AgentCLIService(
+                instances: { [instance] },
+                source: { _ in source },
+                prepare: { _ in .init(source: source, worktree: nil) },
+                sourceProviderID: { _ in "gw" },
+                fork: { req in try await postCopyForkService.fork(req) }
+            )
+            let postCopyResp = await postCopyCLI.handle(
+                JSONRPCRequest(
+                    id: "r11-wrapped-vault",
+                    method: "agent.fork",
+                    params: [
+                        "request_id": .string(UUID().uuidString),
+                        "conversation_id": .string(source.sessionID),
+                        "inherit_configuration": .bool(true),
+                    ]
+                ),
+                peer: peer
+            )
+            #expect(postCopyResp.error?.code == "vault_unavailable")
+            #expect(postCopyResp.error?.message.contains("22222222-2222-4222-8222-222222222222") == true)
         }
     }
 }

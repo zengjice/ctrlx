@@ -3,7 +3,7 @@
 - **状态**：设计草案（v1.3，已对齐 `v3.1.51` / `c3120c32`、全量 CLI 分级授权 `64429f0e`、控制面/身份加固与交互体验闭环）
 - **日期**：2026-12-23
 - **适用范围**：CtrlX macOS Host（`com.gravtice.ctrlx.macos`）、`CtrlXCLI`、内置 `CtrlXVault.app`（`com.gravtice.ctrlx.vault`）
-- **首批支持插件**：`CodexPluginCore`（仅 `distribution == .codex`，显式排除共用的 `traex`）、`ClaudeCodePluginCore`（`claude-code`）
+- **支持插件**：`CodexPluginCore`（仅 `distribution == .codex`，显式排除共用的 `traex`）、`ClaudeCodePluginCore`（`claude-code`）、`AntigravityPluginCore`（`antigravity` / `agy`）
 
 > **核心目标**：在不重复造轮子的前提下，基于 `CtrlX` 现有插件、控制面与 Provider 契约，补齐两块关键能力：
 > 1. **托管式多官方订阅号隔离切换**（并入现有 `AgentProviderOption` 统一 ID 模型，零改跨端 Wire 协议；不反代、不搬运原厂令牌、不打断已运行会话）；
@@ -23,7 +23,7 @@
 | **CLI 与外部终端** | `CtrlXCLI`（`~/.local/bin/ctrlx`，已在 `64429f0e` 补齐四级权限模型 `CLICallerAuthorizer`、`--host <pairID>` 跨 Host 转发、`ctrlx dashboard`、`ctrlx agent inspect/model/restart/recover`、`new-room/new-window/start-project --provider`，以及 `ctrlx ios run` 离线直启）、`CtrlxServer` tmux 控制面、`RoomLaunchPreparation`、`TmuxService` | 缺少离线原地启动与本地凭据管理入口（`ctrlx account` / `ctrlx vault` / `ctrlx agent run`）；需对齐新 CLI 的 `--json` 统一包络、`--host` 显式拒绝、四级权限安全边界，以及将当前会话 `provider_id`/`account_alias` 透出给 `agent.inspect` 与 `APIPaneInfo` |
 
 ### 明确不做与边界声明（Non-Goals）
-- **首期隔离 `Traex` 与 `Antigravity`**：`CodexPluginCore` 同时承载 `codex` 与 `traex`，`AntigravityPluginCore` 亦实现了 `AgentProviderSelecting` 并通过 `SecretsService` 注入 `GEMINI_API_KEY`。首期改造严格按 `distribution == .codex` 与 `claude-code` 门控，`traex` 与 `antigravity` 维持现有行为不受误伤（后续可按需复用同一 Vault 机制）。
+- **继续隔离 `Traex`**：`CodexPluginCore` 同时承载 `codex` 与 `traex`，严格按 `distribution == .codex` 门控，`traex` 维持现有行为不受误伤。`AntigravityPluginCore` 已在扩展阶段接入同一套托管多订阅账号（`google:gN`、`--gemini_dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`，附带二进制隔离实证门禁）、Tier-3 `CtrlXVault`（`GOOGLE_GEMINI_BASE_URL` + `x-goog-api-key` + 可选 `customModelsConfig`、保留 `adc` 与旧 `gemini` Key 迁移）以及同根原生 Fork / 三档模型策略（跨根拒绝并引导 `--context`）。
 - **与产品路线图解耦**：本能力独立于 `docs/product-roadmap-v3.2-v4.2.md` 中 v3.2 的“单轮验收复验闭环”推进，同时自然为 v4.0 的“同机多成员/多账号凭据轻隔离”打底座。
 - **不碰 Skills、MCP、Commands、Rules、主题同步**（除新增托管目录时按现有机制安装 CtrlX Plugin Hook 外，不侵入用户其他配置）。
 - **不做自动切号、不做 OAuth 本地反代/协议转换、不做常驻 HTTP 网关、不搬运/覆写官方 `auth.json` 或原厂 Keychain 槽位、不重启共享 daemon**。
@@ -203,7 +203,9 @@ flowchart LR
   - `CodexNativeChatLaunch.executable(_:)` 同步支持先剥离外层 `CtrlXVault proxy ... --` 再解析内层 `native_chat.py` / `codex` 可执行路径。
 - **Codex CLI 启动细节（新建 vs Fork/Resume 区分目录！）**：
   - 复用 `CodexPluginCore.swift` 现有的 `-c model_providers.<id>.*` 注入与默认 `--no-daemon`、`--dangerously-bypass-hook-trust`，将 `base_url` 参数写为占位令牌 `-c model_providers.<id>.base_url="__CTRLX_VAULT_BASE_URL__"`（由 `CtrlXVault` 替换为 `http://127.0.0.1:<port>`），外层包 `CtrlXVault`，内层保留 `native_chat.py` 控制面；
-  - **目录规则**：**新建**按量 API 会话将 `CODEX_HOME` 设为不含 `auth.json` 的 `~/.ctrlx/a/c-api`；**Fork / Resume** 既有会话切到自定义 API Provider 时，**必须保留源会话的 `configurationRoot`（`CODEX_HOME`）**，否则 `codex fork` / `codex resume` 找不到源 rollout 文件（已有 `requires_openai_auth=false` + `model_provider=<id>` 隔离官方登录态）；
+  - **目录规则**：**新建**按量 API 会话将 `CODEX_HOME` 设为不含 `auth.json` 的 `~/.ctrlx/a/c-api`；**同账号 Fork / Resume** 或从官方订阅 Fork 切到自定义 API Provider 时保留源会话的 `configurationRoot`（`CODEX_HOME`）；**跨官方订阅号原生 Fork**（源与目标 `CODEX_HOME` 不同，含 `Default ↔ cN`、`c1 ↔ c2`、`c-api → Default/cN`）则在目标 `CODEX_HOME` 下经 `codex app-server`（`capabilities: {"experimentalApi": true}`）调用 `thread/fork(path: <源 rollout>, cwd, modelProvider: "openai", model?, config?)` 在目标目录生成全新 UUID 分叉会话，源目录全程只读、目标目录不残留源 `sessionID`，随后以 `codex resume <newID>` 启动；旧版 Codex 不支持 `thread/fork.path` 时清晰报错提示升级或改用 Context Fork（`--context`）。
+  - **Claude Code 跨官方订阅号原生 Fork**：源与目标 `CLAUDE_CONFIG_DIR` 不同时，按 Claude 路径编码规则（含符号规范化与 >200 字符哈希后缀）原子克隆源 `.jsonl`（重写顶层 `sessionId` 为新 UUID、兼容源会话实时追加未换行尾行、同步克隆可选 `<sourceSessionID>/` 伴随目录并在失败时完整回滚），随后在目标 `CLAUDE_CONFIG_DIR`（Default 目标照旧 `unset CLAUDE_CONFIG_DIR`）下以 `claude --resume <newID>` 启动。
+  - **Fork 模型与推理强度策略及失败保护**：原生 Fork 支持三档模型策略（`inherit_source` 优先实时模型、其次可确认启动模型；`target_default` 目标账号默认；`custom` 自定义模型与推理强度），经 `SessionStateMessage.supportsAgentForkModelCustomization` 做新旧 Host 能力门控；默认继承策略下若无法确定源模型或目标拒绝模型/推理强度，报错引导用户切换目标默认或自定义后重试；若目标新会话已完整创建但后续打开 tmux 窗口失败，保留目标完整会话并向用户汇报目标账号、新会话 ID 及恢复命令，且锁定 `requestID` 不重复复制。
   - `CodexProviderConfigurationClient.synchronize` **绝不**将临时 `127.0.0.1` 端口写入任何 `config.toml`；
   - 向子进程注入 `profile.environmentKey=<placeholder>` 与 `CTRLX_AGENT_PROVIDER_ID=<providerID>`。
 - **Claude Code 启动细节**：
@@ -225,19 +227,19 @@ flowchart LR
 
 ```sh
 # 托管官方订阅账号（纯本地离线可用，无需 CtrlX Host 运行）
-ctrlx account add <codex|claude-code> <alias>
+ctrlx account add <codex|claude-code|antigravity> <alias>
 ctrlx account ls [--refresh]                  # 默认先读缓存；--refresh 触发异步拉取（Codex 超时 30s）
-ctrlx account use <codex|claude-code> <alias> [--here]
-ctrlx account rm <codex|claude-code> <alias> [--purge-dir]
+ctrlx account use <codex|claude-code|antigravity> <alias> [--here]
+ctrlx account rm <codex|claude-code|antigravity> <alias> [--purge-dir]
 
 # 档位 3 自定义 Provider（按相对真实路径转发给 CtrlXVault 执行，无 --yes 绕过）
-ctrlx vault set --plugin <codex|claude-code> --provider <id> --url <https://...> --auth <bearer|api-key>
+ctrlx vault set --plugin <codex|claude-code|antigravity> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token|x-goog-api-key>
 ctrlx vault ls                                # 仅列非敏感元数据与 Vault 绑定状态
-ctrlx vault rm --plugin <codex|claude-code> --provider <id>
-ctrlx vault migrate                           # 将旧 SecretsService (login Keychain) 中的 Provider Key 交互迁移到 CtrlXVault
+ctrlx vault rm --plugin <codex|claude-code|antigravity> --provider <id>
+ctrlx vault migrate                           # 将旧 SecretsService (login Keychain) 中的 Provider Key（含 Antigravity 旧单 gemini Key）交互迁移到 CtrlXVault
 
 # 原地启动（Ghostty / iTerm2 / tmux / CtrlX pane 通用；纯本地命令，不要求运行中 Agent 身份）
-ctrlx agent run <codex|claude-code> [-a <alias>] [--provider <id>] [-- <extra-args...>]
+ctrlx agent run <codex|claude-code|antigravity> [-a <alias>] [--provider <id>] [-- <extra-args...>]
 ```
 
 - **与 `64429f0e` 全量 CLI 体系的 4 项对齐契约**：

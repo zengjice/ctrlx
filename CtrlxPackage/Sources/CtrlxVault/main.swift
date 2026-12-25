@@ -84,13 +84,13 @@ enum CtrlxVaultMain {
     CtrlXVault — Isolated credential vault and ephemeral proxy for CtrlX
     Usage:
       CtrlXVault status [--json]
-      CtrlXVault preflight --plugin <codex|claude-code> --provider <id> --expect-url <https://...>
-      CtrlXVault exists --plugin <codex|claude-code> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token> [--expect-revision <rev>]
-      CtrlXVault set --plugin <codex|claude-code> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token> [--secret-stdin] [--if-absent] [--json]
-      CtrlXVault rm --plugin <codex|claude-code> --provider <id> [--if-revision <rev>]
-      CtrlXVault serve-session --plugin <codex|claude-code> --provider <id> --expect-url <https://...>
+      CtrlXVault preflight --plugin <codex|claude-code|antigravity> --provider <id> --expect-url <https://...>
+      CtrlXVault exists --plugin <codex|claude-code|antigravity> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token|x-goog-api-key> [--expect-revision <rev>]
+      CtrlXVault set --plugin <codex|claude-code|antigravity> --provider <id> --url <https://...> --auth <bearer|api-key|auth-token|x-goog-api-key> [--secret-stdin] [--if-absent] [--json]
+      CtrlXVault rm --plugin <codex|claude-code|antigravity> --provider <id> [--if-revision <rev>]
+      CtrlXVault serve-session --plugin <codex|claude-code|antigravity> --provider <id> --expect-url <https://...>
       CtrlXVault exec-session --socket <path> -- <cmd> [args...]
-      CtrlXVault proxy --plugin <codex|claude-code> --provider <id> --expect-url <https://...> --env-key <KEY> [--base-url-env <KEY>] [--unset <K1,K2>] [--status-file <path>] [--error-format <text|json>] -- <cmd> [args...]
+      CtrlXVault proxy --plugin <codex|claude-code|antigravity> --provider <id> --expect-url <https://...> --env-key <KEY> [--base-url-env <KEY>] [--unset <K1,K2>] [--status-file <path>] [--error-format <text|json>] -- <cmd> [args...]
     """
 
     /// Non-prompting existence + binding consistency check used by `vault migrate`

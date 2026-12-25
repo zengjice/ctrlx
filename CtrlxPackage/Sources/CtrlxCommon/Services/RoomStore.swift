@@ -144,6 +144,16 @@ final public class RoomStore {
     public private(set) var hostsSupportingAgentFork: Set<String> = []
     public private(set) var hostsSupportingAgentHandoff: Set<String> = []
     public private(set) var hostsSupportingSameAgentContextFork: Set<String> = []
+    public private(set) var hostsSupportingAgentForkModelCustomization: Set<String> = []
+    public private(set) var forkModelCustomizationPluginIDsByHost: [String: Set<String>] = [:]
+
+    /// D07: Per-plugin Fork model customization capability for a connected Host.
+    /// Older Hosts advertising `supportsAgentForkModelCustomization: true` without
+    /// `agentForkModelCustomizationPluginIDs` support Codex and Claude Code only.
+    public func forkModelCustomizationPluginIDs(for hostID: String) -> Set<String> {
+        guard hostsSupportingAgentForkModelCustomization.contains(hostID) else { return [] }
+        return forkModelCustomizationPluginIDsByHost[hostID] ?? ["codex", "claude-code"]
+    }
     public private(set) var hostsSupportingAgentRestart: Set<String> = []
     public private(set) var hostsSupportingAgentLogout: Set<String> = []
     public private(set) var hostsSupportingAgentForkDirectory: Set<String> = []
@@ -643,6 +653,15 @@ final public class RoomStore {
         }
         setCapability(\.hostsSupportingAgentFork, hostId: hostId, supported: state.supportsAgentFork == true)
         setCapability(\.hostsSupportingSameAgentContextFork, hostId: hostId, supported: state.supportsSameAgentContextFork == true)
+        setCapability(\.hostsSupportingAgentForkModelCustomization, hostId: hostId, supported: state.supportsAgentForkModelCustomization == true)
+        if state.supportsAgentForkModelCustomization == true {
+            let plugins = Set(state.agentForkModelCustomizationPluginIDs ?? ["codex", "claude-code"])
+            if forkModelCustomizationPluginIDsByHost[hostId] != plugins {
+                forkModelCustomizationPluginIDsByHost[hostId] = plugins
+            }
+        } else if forkModelCustomizationPluginIDsByHost[hostId] != nil {
+            forkModelCustomizationPluginIDsByHost.removeValue(forKey: hostId)
+        }
         setCapability(\.hostsSupportingAgentHandoff, hostId: hostId, supported: state.supportsAgentHandoff == true)
         setCapability(\.hostsSupportingAgentRestart, hostId: hostId, supported: state.supportsAgentRestart == true)
         setCapability(\.hostsSupportingAgentLogout, hostId: hostId, supported: state.supportsAgentLogout == true)
@@ -751,6 +770,8 @@ final public class RoomStore {
         setCapability(\.hostsSupportingAgentFork, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingAgentHandoff, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingSameAgentContextFork, hostId: hostId, supported: false)
+        setCapability(\.hostsSupportingAgentForkModelCustomization, hostId: hostId, supported: false)
+        forkModelCustomizationPluginIDsByHost.removeValue(forKey: hostId)
         setCapability(\.hostsSupportingAgentRestart, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingAgentLogout, hostId: hostId, supported: false)
         setCapability(\.hostsSupportingAgentForkDirectory, hostId: hostId, supported: false)
@@ -1001,7 +1022,9 @@ final public class RoomStore {
         hostID: String,
         isConnected: Bool,
         requiresDirectory: Bool = false,
-        requiresHandoff: Bool = false
+        requiresHandoff: Bool = false,
+        requiresModelCustomization: Bool = false,
+        pluginID: String? = nil
     ) -> String? {
         guard isConnected else { return "Host is offline. Reconnect before forking an Agent." }
         guard hostsSupportingAgentFork.contains(hostID) else { return "Update this Host to fork Agent conversations." }
@@ -1010,6 +1033,13 @@ final public class RoomStore {
         }
         if requiresHandoff, !hostsSupportingAgentHandoff.contains(hostID) {
             return "Update this Host to hand off conversations across Agents."
+        }
+        if requiresModelCustomization {
+            let allowed = forkModelCustomizationPluginIDs(for: hostID)
+            let supported = pluginID.map { allowed.contains($0) } ?? !allowed.isEmpty
+            if !supported {
+                return "Update this Host to customize Model and Reasoning Effort when Forking."
+            }
         }
         return nil
     }

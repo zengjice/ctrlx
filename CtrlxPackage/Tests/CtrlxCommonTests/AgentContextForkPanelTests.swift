@@ -63,6 +63,283 @@
             #expect(submitted?.useContextFork == true && submitted?.targetPluginID == "codex")
         }
 
+        @Test("D04: AgentForkPanel gates Model Policy controls behind hostSupportsForkModelCustomization", arguments: [false, true])
+        func modelPolicyControlVisibility(supported: Bool) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%2", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%2", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let preparation = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                providers: [
+                    .init(id: "openai", name: "OpenAI", kind: .officialSubscription),
+                    .init(id: "openai:c1", name: "OpenAI · Work", kind: .officialSubscription),
+                ],
+                sourceSettings: .init(
+                    providerID: "openai",
+                    modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                    modelName: "GPT-5.4",
+                    modelSource: .startup,
+                    modelOptions: [.init(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "high"], defaultEffort: "high")]
+                )
+            )
+            let configuration = AgentForkConfiguration(
+                sources: [source],
+                hostSupportsForkModelCustomization: supported,
+                prepare: { _ in preparation },
+                fork: { _ in }
+            )
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            try await wait("loaded") {
+                values(host).contains(where: { $0.contains("GPT-5.4") })
+            }
+            let allValues = values(host)
+            let hasStartupLabel = allValues.contains(where: { $0.contains("GPT-5.4 (Startup)") })
+            #expect(hasStartupLabel == supported)
+        }
+
+        @Test("R10: AgentForkPanel displays target custom API Provider model catalog instead of source model catalog")
+        func customProviderUsesTargetModelCatalog() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%3", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%3", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let preparation = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                providers: [
+                    .init(id: "openai", name: "OpenAI", kind: .officialSubscription),
+                    .init(id: "deepseek", name: "DeepSeek", kind: .customAPI),
+                ],
+                sourceSettings: .init(
+                    providerID: "deepseek",
+                    modelSelection: nil,
+                    modelName: nil,
+                    modelSource: nil,
+                    modelOptions: [.init(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "high"], defaultEffort: "high")]
+                ),
+                providerModelOptions: [
+                    "deepseek": [
+                        .init(id: "deepseek-chat", name: "DeepSeek Chat", efforts: ["low", "medium"], defaultEffort: "medium"),
+                        .init(id: "deepseek-reasoner", name: "DeepSeek Reasoner", efforts: ["high"], defaultEffort: "high"),
+                    ],
+                ]
+            )
+            var submitted: ForkAgentSession?
+            let configuration = AgentForkConfiguration(
+                sources: [source],
+                hostSupportsForkModelCustomization: true,
+                prepare: { _ in preparation },
+                fork: { submitted = $0 }
+            )
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            try await wait("loaded") {
+                values(host).contains("DeepSeek") && values(host).contains("Inherit Source")
+            }
+            @MainActor
+            final class MenuItemSelector: NSObject {
+                var targetTitle: String
+                var selected = false
+                init(_ targetTitle: String) {
+                    self.targetTitle = targetTitle
+                }
+                @objc
+                func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    if let index = menu.items.firstIndex(where: { $0.title == targetTitle }) {
+                        selected = true
+                        menu.performActionForItem(at: index)
+                    }
+                    menu.cancelTrackingWithoutAnimation()
+                }
+            }
+            let selector = MenuItemSelector("Custom")
+            NotificationCenter.default.addObserver(
+                selector,
+                selector: #selector(MenuItemSelector.opened(_:)),
+                name: NSMenu.didBeginTrackingNotification,
+                object: nil
+            )
+            defer { NotificationCenter.default.removeObserver(selector) }
+            let candidate = nodes(host).first {
+                attribute("accessibilityValue", $0) as? String == "Inherit Source"
+                    && ($0.responds(to: NSSelectorFromString("accessibilityPerformPress"))
+                        || $0.responds(to: NSSelectorFromString("accessibilityPerformShowMenu")))
+            }
+            let policyControl = try #require(candidate)
+            _ = action("accessibilityPerformPress", on: policyControl)
+            if !selector.selected {
+                _ = action("accessibilityPerformShowMenu", on: policyControl)
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(selector.selected)
+
+            // Verify DeepSeek's target catalog replaces sourceSettings.modelOptions (GPT-5.4) and submits cleanly.
+            try await wait("target custom catalog rendered") {
+                values(host).contains("DeepSeek Chat")
+            }
+            #expect(values(host).contains("DeepSeek Chat"))
+            #expect(!values(host).contains("GPT-5.4"))
+
+            let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+            name.stringValue = "deepseek-fork"
+            name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+            try await wait("enabled fork") {
+                nodes(host).contains {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                }
+            }
+            let create = try #require(nodes(host).first {
+                attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                    || attribute("accessibilityLabel", $0) as? String == "Fork"
+            })
+            #expect(action("accessibilityPerformPress", on: create))
+            try await wait("submitted") { submitted != nil }
+            #expect(submitted?.targetProviderID == "deepseek")
+            #expect(submitted?.modelPolicy == .custom)
+            #expect(submitted?.modelSelection?.model == "deepseek-chat")
+            #expect(submitted?.modelSelection?.effort == nil)
+        }
+
+        @Test("R10: resolvedModelOptions isolates incompatible provider catalogs across official and custom API targets")
+        func resolvedModelOptionsAcrossProviderKinds() throws {
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%4", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%4", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let officialModels = [AgentModelOption(id: "gpt-5.4", name: "GPT-5.4", efforts: ["low", "high"], defaultEffort: "high")]
+            let deepseekModels = [AgentModelOption(id: "deepseek-chat", name: "DeepSeek Chat", efforts: ["low", "medium"], defaultEffort: "medium")]
+            let providers: [AgentProviderOption] = [
+                .init(id: "openai", name: "OpenAI", kind: .officialSubscription),
+                .init(id: "openai:c2", name: "OpenAI · Work", kind: .officialSubscription),
+                .init(id: "deepseek", name: "DeepSeek", kind: .customAPI),
+                .init(id: "bare-proxy", name: "Bare Proxy", kind: .customAPI),
+            ]
+            let fromOfficial = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                providers: providers,
+                sourceSettings: .init(providerID: "openai", modelSelection: .init(model: "gpt-5.4", effort: "high"), modelOptions: officialModels),
+                providerModelOptions: ["deepseek": deepseekModels]
+            )
+            // Official -> Official reuses live official catalog.
+            let officialToOfficial = AgentForkPanel.resolvedModelOptions(for: "openai:c2", preparation: fromOfficial)
+            #expect(officialToOfficial.options.map(\.id) == ["gpt-5.4"])
+            #expect(officialToOfficial.compatibleWithSourceCatalog)
+            // Official -> Custom API with configured catalog uses target catalog.
+            let officialToDeepseek = AgentForkPanel.resolvedModelOptions(for: "deepseek", preparation: fromOfficial)
+            #expect(officialToDeepseek.options.map(\.id) == ["deepseek-chat"])
+            #expect(!officialToDeepseek.compatibleWithSourceCatalog)
+            // Official -> Custom API without configured catalog avoids leaking OpenAI models.
+            let officialToBareProxy = AgentForkPanel.resolvedModelOptions(for: "bare-proxy", preparation: fromOfficial)
+            #expect(officialToBareProxy.options.isEmpty)
+            #expect(!officialToBareProxy.compatibleWithSourceCatalog)
+
+            // Custom API -> Official avoids leaking custom API models into official picker.
+            let fromCustom = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                providers: providers,
+                sourceSettings: .init(providerID: "deepseek", modelSelection: .init(model: "deepseek-chat", effort: "medium"), modelOptions: deepseekModels),
+                providerModelOptions: ["deepseek": deepseekModels]
+            )
+            let customToOfficial = AgentForkPanel.resolvedModelOptions(for: "openai:c2", preparation: fromCustom)
+            #expect(customToOfficial.options.isEmpty)
+            #expect(!customToOfficial.compatibleWithSourceCatalog)
+
+            // R03 + R16: defaultModelPolicy keeps Inherit Source when staying on source Provider
+            // (including custom API sessions!), and defaults to Target Account Default when switching
+            // to a different custom API Provider or explicit Current CLI configuration (nil).
+            #expect(AgentForkPanel.defaultModelPolicy(for: "deepseek", preparation: fromCustom) == .inheritSource)
+            #expect(AgentForkPanel.defaultModelPolicy(for: "bare-proxy", preparation: fromCustom) == .targetDefault)
+            #expect(AgentForkPanel.defaultModelPolicy(for: nil, preparation: fromCustom) == .targetDefault)
+            #expect(AgentForkPanel.defaultModelPolicy(for: "openai:c2", preparation: fromCustom) == .inheritSource)
+            #expect(AgentForkPanel.defaultModelPolicy(for: "openai", preparation: fromOfficial) == .inheritSource)
+            #expect(AgentForkPanel.defaultModelPolicy(for: "openai:c2", preparation: fromOfficial) == .inheritSource)
+            #expect(AgentForkPanel.defaultModelPolicy(for: "deepseek", preparation: fromOfficial) == .targetDefault)
+            #expect(AgentForkPanel.defaultModelPolicy(for: nil, preparation: fromOfficial) == .targetDefault)
+        }
+
+        @Test("R16: Unchanged menu Fork from a custom API Provider preserves source inheritance")
+        func unchangedCustomAPIProviderPreservesSourceInheritance() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%5", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%5", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let preparation = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                providers: [
+                    .init(id: "openai", name: "OpenAI", kind: .officialSubscription),
+                    .init(id: "deepseek", name: "DeepSeek", kind: .customAPI),
+                ],
+                sourceSettings: .init(
+                    providerID: "deepseek",
+                    modelSelection: .init(model: "deepseek-reasoner", effort: "high"),
+                    modelName: "DeepSeek Reasoner",
+                    modelSource: .live
+                )
+            )
+            var submitted: ForkAgentSession?
+            let configuration = AgentForkConfiguration(
+                sources: [source],
+                hostSupportsForkModelCustomization: true,
+                prepare: { _ in preparation },
+                fork: { submitted = $0 }
+            )
+            let host = NSHostingView(rootView: AgentForkPanel(configuration: configuration).environment(\.scenePhase, .active))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 950), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            try await wait("loaded unchanged custom API") {
+                values(host).contains("DeepSeek") && values(host).contains("Inherit Source")
+            }
+            let name = try #require(nodes(host).first { $0 is NSTextField && attribute("accessibilityLabel", $0) as? String == "Fork Name" } as? NSTextField)
+            name.stringValue = "keep-deepseek"
+            name.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: name))
+            try await wait("enabled fork") {
+                nodes(host).contains {
+                    (attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                        || attribute("accessibilityLabel", $0) as? String == "Fork")
+                        && action("isAccessibilityEnabled", on: $0)
+                }
+            }
+            let create = try #require(nodes(host).first {
+                attribute("accessibilityIdentifier", $0) as? String == "agentFork.create"
+                    || attribute("accessibilityLabel", $0) as? String == "Fork"
+            })
+            #expect(action("accessibilityPerformPress", on: create))
+            try await wait("submitted") { submitted != nil }
+            #expect(submitted?.inheritsSourceConfiguration == true)
+            #expect(submitted?.targetProviderID == nil)
+            #expect(submitted?.modelPolicy == nil)
+            #expect(submitted?.modelSelection == nil)
+        }
+
         private func wait(_ stage: String, _ condition: () -> Bool) async throws {
             for _ in 0..<100 {
                 if condition() {

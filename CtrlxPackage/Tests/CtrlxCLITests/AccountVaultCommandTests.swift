@@ -8,6 +8,12 @@ import Testing
 
 @Suite(.serialized)
 struct AccountVaultCommandTests {
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = URL(fileURLWithPath: "/tmp/\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     @Test
     func accountVaultAndAgentRunParseCleanlyWithPassthroughAndLeadingGlobalOptions() throws {
         let add = try #require(CtrlxCLI.parseNormalized(["account", "add", "codex", "work", "--json"]) as? AccountAddCommand)
@@ -641,7 +647,11 @@ struct AccountVaultCommandTests {
         let fakeVaultBin = URL(fileURLWithPath: "/Applications/CtrlX.app/Contents/Helpers/CtrlXVault.app/Contents/MacOS/CtrlXVault")
 
         for plugin in ManagedAccountPlugin.allCases {
-            let envKey = plugin == .codex ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"
+            let envKey: String = switch plugin {
+            case .codex: "OPENAI_API_KEY"
+            case .claudeCode: "ANTHROPIC_API_KEY"
+            case .antigravity: "GEMINI_API_KEY"
+            }
             let settings: [String: Any] = [
                 "default_provider_id": "legacy-ext",
                 "providers": [
@@ -1138,7 +1148,7 @@ struct AccountVaultCommandTests {
             return
         }
         #expect(!bareSub.isExplicitOrConfigured)
-        let barePlan = AgentRunCommand.planSubscriptionLaunch(
+        let barePlan = try AgentRunCommand.planSubscriptionLaunch(
             plugin: .codex, resolved: bareSub, cliExecutable: "codex", extraArgs: [],
             inheritedEnv: ["OPENAI_API_KEY": "native-key"]
         )
@@ -1156,7 +1166,7 @@ struct AccountVaultCommandTests {
                 continue
             }
             #expect(sub.isExplicitOrConfigured)
-            let plan = AgentRunCommand.planSubscriptionLaunch(
+            let plan = try AgentRunCommand.planSubscriptionLaunch(
                 plugin: .codex, resolved: sub, cliExecutable: "codex", extraArgs: [],
                 inheritedEnv: ["OPENAI_API_KEY": "should-scrub"]
             )
@@ -1171,7 +1181,7 @@ struct AccountVaultCommandTests {
             workingDirectory: proj.path, pluginSettings: nil, registry: registry
         )
         if case let .subscription(sub) = boundSel {
-            let plan = AgentRunCommand.planSubscriptionLaunch(plugin: .codex, resolved: sub, cliExecutable: "codex", extraArgs: [], inheritedEnv: [:])
+            let plan = try AgentRunCommand.planSubscriptionLaunch(plugin: .codex, resolved: sub, cliExecutable: "codex", extraArgs: [], inheritedEnv: [:])
             #expect(plan.arguments == ["-c", #"model_provider="openai""#])
         }
         try registry.setDefaultAccount(pluginID: "codex", identifier: "default")
@@ -1181,10 +1191,10 @@ struct AccountVaultCommandTests {
         )
         if case let .subscription(sub) = defSel {
             #expect(sub.isExplicitOrConfigured)
-            let plan = AgentRunCommand.planSubscriptionLaunch(plugin: .codex, resolved: sub, cliExecutable: "codex", extraArgs: [], inheritedEnv: [:])
+            let plan = try AgentRunCommand.planSubscriptionLaunch(plugin: .codex, resolved: sub, cliExecutable: "codex", extraArgs: [], inheritedEnv: [:])
             #expect(plan.arguments == ["-c", #"model_provider="openai""#])
             // Explicit user passthrough `-c model_provider=...` is respected without duplicating!
-            let overridePlan = AgentRunCommand.planSubscriptionLaunch(
+            let overridePlan = try AgentRunCommand.planSubscriptionLaunch(
                 plugin: .codex, resolved: sub, cliExecutable: "codex",
                 extraArgs: ["-c", #"model_provider="custom""#], inheritedEnv: [:]
             )
@@ -1197,7 +1207,7 @@ struct AccountVaultCommandTests {
             workingDirectory: root.path, pluginSettings: nil, registry: registry
         )
         if case let .subscription(sub) = claudeSel {
-            let plan = AgentRunCommand.planSubscriptionLaunch(plugin: .claudeCode, resolved: sub, cliExecutable: "claude", extraArgs: [], inheritedEnv: [:])
+            let plan = try AgentRunCommand.planSubscriptionLaunch(plugin: .claudeCode, resolved: sub, cliExecutable: "claude", extraArgs: [], inheritedEnv: [:])
             #expect(plan.arguments.isEmpty)
             #expect(plan.environment["CLAUDE_CONFIG_DIR"] == k1.path)
         }
@@ -1943,5 +1953,774 @@ struct AccountVaultCommandTests {
 
         let sCodexDel = VaultMigrateCommand.formatTextSummary(retryableOutcome, pluginFilter: "codex", deleteLegacy: true)
         #expect(sCodexDel.contains("`ctrlx vault migrate --plugin codex --delete-legacy`"))
+    }
+
+    // MARK: - D01: Independent Provider & Model Policy Flags on `ctrlx agent fork start`
+
+    @Test
+    func agentForkStartCommandDecouplesProviderAndModelPolicyFlags() throws {
+        let reqID = UUID().uuidString
+        let convID = UUID().uuidString
+
+        // 1. `--provider openai:c2 --default-configuration` expresses BOTH independently
+        //    without blindly injecting `model_policy` (preserving R05 plugin compatibility).
+        let providerDefault = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--provider", "openai:c2",
+            "--default-configuration",
+        ]) as! AgentForkStartCommand
+        let pDefault = try providerDefault.parameters()
+        #expect(pDefault["provider"]?.stringValue == "openai:c2")
+        #expect(pDefault["default_configuration"]?.boolValue == true)
+        #expect(pDefault["model_policy"] == nil)
+        #expect(pDefault["inherit_configuration"]?.boolValue == false)
+
+        // 2. `--provider openai:c2` alone leaves `model_policy` to Host plugin resolution (R05).
+        let providerInherit = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--provider", "openai:c2",
+        ]) as! AgentForkStartCommand
+        let pInherit = try providerInherit.parameters()
+        #expect(pInherit["provider"]?.stringValue == "openai:c2")
+        #expect(pInherit["model_policy"] == nil)
+        #expect(pInherit["inherit_configuration"]?.boolValue == false)
+
+        // 2b. `--default-configuration` alone omits `model_policy` so Traex/Antigravity/Pi stay compatible.
+        let defaultOnly = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--default-configuration",
+        ]) as! AgentForkStartCommand
+        let pDefaultOnly = try defaultOnly.parameters()
+        #expect(pDefaultOnly["default_configuration"]?.boolValue == true)
+        #expect(pDefaultOnly["model_policy"] == nil)
+        #expect(pDefaultOnly["inherit_configuration"]?.boolValue == false)
+
+        // 3. `--provider openai:c2 --model gpt-5.4 --effort high` uses `custom`.
+        let customModel = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--provider", "openai:c2",
+            "--model", "gpt-5.4",
+            "--effort", "high",
+        ]) as! AgentForkStartCommand
+        let pCustom = try customModel.parameters()
+        #expect(pCustom["model_policy"]?.stringValue == "custom")
+        #expect(pCustom["model"]?.stringValue == "gpt-5.4")
+        #expect(pCustom["effort"]?.stringValue == "high")
+
+        // 4. `--effort xhigh` without `--model` uses `inherit_source` + `effort`.
+        let effortOnly = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--provider", "openai:c2",
+            "--effort", "xhigh",
+        ]) as! AgentForkStartCommand
+        let pEffort = try effortOnly.parameters()
+        #expect(pEffort["model_policy"]?.stringValue == "inherit_source")
+        #expect(pEffort["model"] == nil)
+        #expect(pEffort["effort"]?.stringValue == "xhigh")
+
+        // 5. Rejects conflicting `--default-configuration --model ...` and `--context --model ...`.
+        let conflictDefaultModel = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--default-configuration",
+            "--model", "gpt-5.4",
+        ]) as! AgentForkStartCommand
+        #expect(throws: Error.self) { _ = try conflictDefaultModel.parameters() }
+
+        let conflictContextEffort = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--context",
+            "--effort", "high",
+        ]) as! AgentForkStartCommand
+        #expect(throws: Error.self) { _ = try conflictContextEffort.parameters() }
+
+        // 6. R15: Explicit `--target-agent` forwards model policy / default-configuration to Host
+        //    so same-type native Fork (e.g. `--target-agent codex`) works identically to omitting it,
+        //    while bare `--target-agent` omits `inherit_configuration` for Host adjudication.
+        let sameTargetDefault = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--target-agent", "codex",
+            "--provider", "openai:c2",
+            "--default-configuration",
+        ]) as! AgentForkStartCommand
+        let pTargetDefault = try sameTargetDefault.parameters()
+        #expect(pTargetDefault["target_agent"]?.stringValue == "codex")
+        #expect(pTargetDefault["provider"]?.stringValue == "openai:c2")
+        #expect(pTargetDefault["default_configuration"]?.boolValue == true)
+        #expect(pTargetDefault["inherit_configuration"]?.boolValue == false)
+
+        let sameTargetModel = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--target-agent", "codex",
+            "--model", "gpt-5.4",
+            "--effort", "high",
+        ]) as! AgentForkStartCommand
+        let pTargetModel = try sameTargetModel.parameters()
+        #expect(pTargetModel["target_agent"]?.stringValue == "codex")
+        #expect(pTargetModel["model_policy"]?.stringValue == "custom")
+        #expect(pTargetModel["model"]?.stringValue == "gpt-5.4")
+        #expect(pTargetModel["effort"]?.stringValue == "high")
+        #expect(pTargetModel["inherit_configuration"]?.boolValue == false)
+
+        let bareTargetAgent = try CtrlxCLI.parseAsRoot([
+            "agent", "fork", "start",
+            "--request-id", reqID,
+            "--conversation", convID,
+            "--target-agent", "codex",
+        ]) as! AgentForkStartCommand
+        let pBareTarget = try bareTargetAgent.parameters()
+        #expect(pBareTarget["target_agent"]?.stringValue == "codex")
+        #expect(pBareTarget["inherit_configuration"] == nil)
+    }
+
+    // MARK: - Antigravity CLI Account, Agent Run & Legacy Gemini Migration (D01, D02, D03, D04)
+
+    @Test("Antigravity account use clears both default_provider_id and legacy native_authentication (D02)")
+    func antigravityAccountUseClearsLegacyNativeAuth() throws {
+        let root = try makeTempDir("cx-cli-agy-use")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let g1 = try registry.allocateAccount(pluginID: "antigravity", alias: "Work")
+        try registry.registerAccount(g1)
+
+        let settingsURL = root.appendingPathComponent("settings.json")
+        try Data(#"{"command_path":"agy","default_provider_id":"gw","native_authentication":"gemini"}"#.utf8).write(to: settingsURL)
+
+        let resolved = try AccountUseCommand.setGlobalDefault(
+            pluginID: "antigravity",
+            target: "Work",
+            registry: registry,
+            settingsURL: settingsURL
+        )
+        #expect(resolved.providerID == "google:g1")
+        let updated = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any])
+        #expect(updated["default_provider_id"] == nil)
+        #expect(updated["native_authentication"] == nil)
+        #expect(updated["command_path"] as? String == "agy")
+    }
+
+    @Test("Antigravity agent run plans managed Google, Default, ADC and Tier-3 Vault launches and rejects passthrough conflicts (D01/D02/D03)")
+    func antigravityAgentRunLaunchPlans() throws {
+        let root = try makeTempDir("cx-cli-agy-run")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let g1 = try registry.allocateAccount(pluginID: "antigravity", alias: "Work")
+        try registry.registerAccount(g1)
+        let helper = root.appendingPathComponent("CtrlXVault")
+
+        // 1. Managed subscription g1 verifies isolation, prepends --gemini_dir + --no-server, scrubs API keys.
+        let g1Sel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .antigravity,
+            explicitAccount: "Work",
+            explicitProvider: nil,
+            workingDirectory: root.path,
+            pluginSettings: nil,
+            registry: registry
+        )
+        guard case let .subscription(g1Sub) = g1Sel else {
+            Issue.record("Expected subscription selection")
+            return
+        }
+        var verifiedExecutable: String?
+        let g1Plan = try AgentRunCommand.planSubscriptionLaunch(
+            plugin: .antigravity,
+            resolved: g1Sub,
+            cliExecutable: "/fixture/agy",
+            extraArgs: ["--mode", "plan"],
+            inheritedEnv: ["GEMINI_API_KEY": "leaked", "GOOGLE_API_KEY": "leaked2", "AGY_ADC_AUTH": "true"],
+            verifyAntigravityIsolation: { exec, _ in verifiedExecutable = exec }
+        )
+        #expect(verifiedExecutable == "/fixture/agy")
+        #expect(g1Plan.arguments.prefix(3) == ["--gemini_dir", g1.path, "--no-server"])
+        #expect(g1Plan.arguments.contains("--mode") && g1Plan.arguments.contains("plan"))
+        #expect(g1Plan.environment["ANTIGRAVITY_GEMINI_DIR"] == g1.path)
+        #expect(g1Plan.environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1")
+        #expect(g1Plan.environment["GEMINI_API_KEY"] == nil)
+        #expect(g1Plan.environment["GOOGLE_API_KEY"] == nil)
+        #expect(g1Plan.environment["AGY_ADC_AUTH"] == nil)
+        #expect(g1Plan.environment["CTRLX_AGENT_PROVIDER_ID"] == "google:g1")
+
+        // Failed isolation probe blocks launch.
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.planSubscriptionLaunch(
+                plugin: .antigravity,
+                resolved: g1Sub,
+                cliExecutable: "/fixture/agy",
+                extraArgs: [],
+                inheritedEnv: [:],
+                verifyAntigravityIsolation: { _, _ in throw VaultError.processFailure("unsupported") }
+            )
+        }
+
+        // Conflicting passthrough --gemini_dir rejected (D03).
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.planSubscriptionLaunch(
+                plugin: .antigravity,
+                resolved: g1Sub,
+                cliExecutable: "/fixture/agy",
+                extraArgs: ["--gemini_dir", "/tmp/evil"],
+                inheritedEnv: [:],
+                verifyAntigravityIsolation: { _, _ in }
+            )
+        }
+
+        // 2. Legacy native_authentication == "adc" resolves to ADC and scrubs managed env vars.
+        let adcSel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .antigravity,
+            explicitAccount: nil,
+            explicitProvider: nil,
+            workingDirectory: root.path,
+            pluginSettings: ["native_authentication": "adc"],
+            registry: registry
+        )
+        #expect(adcSel == .customProvider("adc"))
+        let adcPlan = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .antigravity,
+            providerID: "adc",
+            cliExecutable: "/fixture/agy",
+            pluginSettings: nil,
+            extraArgs: [],
+            metadata: nil,
+            inheritedEnv: ["ANTIGRAVITY_GEMINI_DIR": g1.path, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1", "GEMINI_API_KEY": "leaked"],
+            jsonErrorFormat: false,
+            ensureCleanCodexAPI: { root },
+            resolveVaultBinary: { helper },
+            readLegacySecret: { _ in nil }
+        )
+        #expect(!adcPlan.usesVaultProxy)
+        #expect(adcPlan.environment["AGY_ADC_AUTH"] == "true")
+        #expect(adcPlan.environment["ANTIGRAVITY_GEMINI_DIR"] == nil)
+        #expect(adcPlan.environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == nil)
+        #expect(adcPlan.environment["GEMINI_API_KEY"] == nil)
+
+        // 3. Tier-3 Vault custom Gemini API provider wraps in CtrlXVault proxy with customModelsConfig placeholder.
+        let pluginSettings: [String: Any] = [
+            "providers": [[
+                "id": "gw",
+                "name": "Gateway",
+                "base_url": "https://gemini-gw.example",
+                "model": "gemini-2.5-pro",
+                "models": ["gemini-2.5-flash"],
+                "environment_key": "GEMINI_API_KEY",
+                "storage_mode": "vault_data_protection",
+                "custom_models_enabled": true,
+            ]],
+        ]
+        let meta = VaultProviderMetadata(
+            pluginID: "antigravity",
+            providerID: "gw",
+            allowedBaseUrl: "https://gemini-gw.example",
+            authHeader: .xGoogAPIKey
+        )
+        let vaultPlan = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .antigravity,
+            providerID: "gw",
+            cliExecutable: "/fixture/agy",
+            pluginSettings: pluginSettings,
+            extraArgs: [],
+            metadata: meta,
+            inheritedEnv: ["ANTIGRAVITY_GEMINI_DIR": g1.path],
+            jsonErrorFormat: true,
+            ensureCleanCodexAPI: { root },
+            resolveVaultBinary: { helper },
+            readLegacySecret: { _ in nil }
+        )
+        #expect(vaultPlan.usesVaultProxy)
+        #expect(vaultPlan.command == helper.path)
+        #expect(vaultPlan.arguments.contains("--base-url-env") && vaultPlan.arguments.contains("GOOGLE_GEMINI_BASE_URL"))
+        #expect(vaultPlan.arguments.contains("--env-key") && vaultPlan.arguments.contains("GEMINI_API_KEY"))
+        #expect(vaultPlan.arguments.contains(where: { $0.contains("customModelsConfig") && $0.contains("gemini-api:\\/\\/gemini-2.5-pro") }))
+        #expect(vaultPlan.environment["ANTIGRAVITY_GEMINI_DIR"] == nil)
+    }
+
+    @Test("D04: VaultMigrationEngine synthesizes legacy single Antigravity gemini key without providers[], guards concurrent conflict, and resumes checkpoints")
+    func antigravityLegacyGeminiMigrationWithoutProvidersArray() async throws {
+        let root = try makeTempDir("cx-cli-agy-mig")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settingsURL = root.appendingPathComponent("state/antigravity/settings.json")
+        let checkpointURL = root.appendingPathComponent(".migrate-pending.json")
+        try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Legacy settings file with NO providers[] array and native_authentication == "gemini".
+        try Data(#"{"command_path":"agy","native_authentication":"gemini"}"#.utf8).write(to: settingsURL)
+
+        final class MigrationState: @unchecked Sendable {
+            private let lock = NSLock()
+            var storedMeta: VaultProviderMetadata?
+            var legacySecret: String? = "AIza-LEGACY-KEY-1"
+            var deletedAccounts: [String] = []
+            var rolledBackRevisions: [String] = []
+            func withLock<T>(_ body: (MigrationState) -> T) -> T {
+                lock.withLock { body(self) }
+            }
+        }
+        let state = MigrationState()
+
+        let engine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL },
+            metadataForProvider: { _, _ in state.withLock { $0.storedMeta } },
+            verifyVaultExists: { _, _, url, auth, rev in
+                state.withLock { s in
+                    guard let m = s.storedMeta else { return false }
+                    return m.allowedBaseUrl == url && m.authHeader == auth && m.revision == rev
+                }
+            },
+            storeVaultSecret: { pluginID, providerID, url, auth, _ in
+                let m = VaultProviderMetadata(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    allowedBaseUrl: url,
+                    authHeader: auth,
+                    revision: "rev-agy-1"
+                )
+                state.withLock { $0.storedMeta = m }
+                return m
+            },
+            removeVaultSecretIfRevision: { _, _, rev in
+                state.withLock { s in
+                    s.rolledBackRevisions.append(rev)
+                    if s.storedMeta?.revision == rev {
+                        s.storedMeta = nil
+                        return true
+                    }
+                    return false
+                }
+            },
+            readLegacySecret: { _ in state.withLock { $0.legacySecret } },
+            deleteLegacySecret: { account in
+                state.withLock { s in
+                    s.deletedAccounts.append(account)
+                    s.legacySecret = nil
+                }
+                return errSecSuccess
+            },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+
+        let outcome = try await engine.migrate(plugins: [ManagedAccountPlugin.antigravity], deleteLegacy: true)
+        #expect(outcome.migrated.count == 1)
+        #expect(outcome.skipped.isEmpty)
+        #expect(state.withLock { $0.deletedAccounts } == ["agent-provider.antigravity.gemini"])
+        let committedMeta = try #require(state.withLock { $0.storedMeta })
+        #expect(committedMeta.allowedBaseUrl == "https://generativelanguage.googleapis.com")
+        #expect(committedMeta.authHeader == .xGoogAPIKey)
+
+        // settings.json now has synthesized "gemini" provider in providers[] and default_provider_id migrated!
+        let savedData = try Data(contentsOf: settingsURL)
+        let saved = try #require(try JSONSerialization.jsonObject(with: savedData) as? [String: Any])
+        #expect(saved["default_provider_id"] as? String == "gemini")
+        #expect(saved["native_authentication"] == nil)
+        let providers = try #require(saved["providers"] as? [[String: Any]])
+        #expect(providers.count == 1)
+        #expect(providers[0]["id"] as? String == "gemini")
+        #expect(providers[0]["base_url"] as? String == "https://generativelanguage.googleapis.com")
+        #expect(providers[0]["storage_mode"] as? String == "vault_data_protection")
+        #expect(!FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        // Concurrent conflict: while migrating a fresh legacy key (no providers[]), another writer adds
+        // a custom "gemini" profile pointing to a different gateway -> CAS rollback preserves legacy secret!
+        let settingsURL2 = root.appendingPathComponent("state/antigravity-conflict/settings.json")
+        try FileManager.default.createDirectory(at: settingsURL2.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"command_path":"agy"}"#.utf8).write(to: settingsURL2)
+        state.withLock { s in
+            s.storedMeta = nil
+            s.legacySecret = "AIza-LEGACY-KEY-2"
+            s.deletedAccounts.removeAll()
+            s.rolledBackRevisions.removeAll()
+        }
+        let conflictEngine = VaultMigrationEngine(
+            settingsURLForPlugin: { _ in settingsURL2 },
+            metadataForProvider: { _, _ in state.withLock { $0.storedMeta } },
+            verifyVaultExists: { _, _, url, auth, rev in
+                state.withLock { s in
+                    guard let m = s.storedMeta else { return false }
+                    return m.allowedBaseUrl == url && m.authHeader == auth && m.revision == rev
+                }
+            },
+            storeVaultSecret: { pluginID, providerID, url, auth, _ in
+                let m = VaultProviderMetadata(
+                    pluginID: pluginID,
+                    providerID: providerID,
+                    allowedBaseUrl: url,
+                    authHeader: auth,
+                    revision: "rev-agy-conflict"
+                )
+                state.withLock { $0.storedMeta = m }
+                // Simulate concurrent edit adding custom gateway under ID "gemini" during Touch ID.
+                try Data(#"{"providers":[{"id":"gemini","name":"Custom GW","base_url":"https://other-gw.example","environment_key":"GEMINI_API_KEY"}]}"#.utf8)
+                    .write(to: settingsURL2, options: .atomic)
+                return m
+            },
+            removeVaultSecretIfRevision: { _, _, rev in
+                state.withLock { s in
+                    s.rolledBackRevisions.append(rev)
+                    s.storedMeta = nil
+                    return true
+                }
+            },
+            readLegacySecret: { _ in state.withLock { $0.legacySecret } },
+            deleteLegacySecret: { _ in Issue.record("Must never delete legacy secret on conflict"); return errSecSuccess },
+            checkpointFileURL: checkpointURL,
+            logProgress: { _ in }
+        )
+        let conflictOutcome = try await conflictEngine.migrate(plugins: [ManagedAccountPlugin.antigravity], deleteLegacy: true)
+        #expect(conflictOutcome.migrated.isEmpty)
+        #expect(conflictOutcome.skipped.count == 1)
+        #expect(conflictOutcome.skipped[0].objectValue?["reason"]?.stringValue == "settings_changed_concurrently")
+        #expect(state.withLock { $0.rolledBackRevisions } == ["rev-agy-conflict"])
+        #expect(state.withLock { $0.legacySecret } == "AIza-LEGACY-KEY-2")
+    }
+
+    @Test("R06/R07/R08/R12: CLI merges Antigravity --settings safely, omits --gemini_dir on Default, emits 1.6+ standalone flags, enforces remote HTTPS, and reads command_path")
+    func antigravityCLISettingsMergeStandaloneHTTPSAndCommandPath() throws {
+        let root = try makeTempDir("cx-cli-r0612")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("CtrlXVault")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let g1 = try registry.allocateAccount(pluginID: "antigravity", alias: "Work")
+        try registry.registerAccount(g1)
+
+        // R08: Explicit Default ("google") MUST NOT emit --gemini_dir, and MUST emit --no-server + agentViewOnStart:false + modelProvider:"" on 1.6+.
+        let defaultSel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .antigravity,
+            explicitAccount: nil,
+            explicitProvider: "google",
+            workingDirectory: root.path,
+            pluginSettings: nil,
+            registry: registry
+        )
+        guard case let .subscription(defaultSub) = defaultSel else {
+            Issue.record("Expected default subscription")
+            return
+        }
+        let defaultPlan = try AgentRunCommand.planSubscriptionLaunch(
+            plugin: .antigravity,
+            resolved: defaultSub,
+            cliExecutable: "/fixture/agy",
+            extraArgs: ["--settings", #"{"altScreenMode":"never"}"#],
+            inheritedEnv: [:],
+            antigravityStandalone16Mode: true
+        )
+        #expect(!defaultPlan.arguments.contains("--gemini_dir"))
+        #expect(defaultPlan.arguments.contains("--no-server"))
+        let defSettingsArg = try #require(defaultPlan.arguments.first(where: { $0.hasPrefix("{") }))
+        #expect(defSettingsArg.contains(#""altScreenMode":"never""#))
+        #expect(defSettingsArg.contains(#""modelProvider":"""#))
+        #expect(defSettingsArg.contains(#""agentViewOnStart":false"#))
+
+        // R07/R08: Managed account merges display --settings AND emits --no-server + agentViewOnStart:false; 1.5.x omits standalone flags.
+        let g1Sel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .antigravity,
+            explicitAccount: "g1",
+            explicitProvider: nil,
+            workingDirectory: root.path,
+            pluginSettings: nil,
+            registry: registry
+        )
+        guard case let .subscription(g1Sub) = g1Sel else {
+            Issue.record("Expected g1 subscription")
+            return
+        }
+        let g1Plan16 = try AgentRunCommand.planSubscriptionLaunch(
+            plugin: .antigravity,
+            resolved: g1Sub,
+            cliExecutable: "/fixture/agy",
+            extraArgs: ["--settings", #"{"showFeedbackSurvey":false}"#],
+            inheritedEnv: [:],
+            antigravityStandalone16Mode: true,
+            verifyAntigravityIsolation: { _, _ in }
+        )
+        #expect(g1Plan16.arguments.prefix(3) == ["--gemini_dir", g1.path, "--no-server"])
+        let g1SettingsArg = try #require(g1Plan16.arguments.first(where: { $0.hasPrefix("{") }))
+        #expect(g1SettingsArg.contains(#""agentViewOnStart":false"#))
+        #expect(g1SettingsArg.contains(#""modelProvider":"""#))
+        #expect(g1SettingsArg.contains(#""showFeedbackSurvey":false"#))
+
+        let g1Plan15 = try AgentRunCommand.planSubscriptionLaunch(
+            plugin: .antigravity,
+            resolved: g1Sub,
+            cliExecutable: "/fixture/agy",
+            extraArgs: [],
+            inheritedEnv: [:],
+            antigravityStandalone16Mode: false,
+            verifyAntigravityIsolation: { _, _ in }
+        )
+        #expect(!g1Plan15.arguments.contains("--no-server"))
+        #expect(!g1Plan15.arguments.contains(where: { $0.contains("agentViewOnStart") }))
+
+        // R07: Malformed --settings JSON or agentViewOnStart:true rejected.
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.planSubscriptionLaunch(
+                plugin: .antigravity,
+                resolved: g1Sub,
+                cliExecutable: "/fixture/agy",
+                extraArgs: ["--settings", "{not-json"],
+                inheritedEnv: [:],
+                verifyAntigravityIsolation: { _, _ in }
+            )
+        }
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.planSubscriptionLaunch(
+                plugin: .antigravity,
+                resolved: g1Sub,
+                cliExecutable: "/fixture/agy",
+                extraArgs: ["--settings", #"{"agentViewOnStart":true}"#],
+                inheritedEnv: [:],
+                verifyAntigravityIsolation: { _, _ in }
+            )
+        }
+
+        // R07/R08: Custom Vault provider merges user display --settings WITHOUT dropping modelProvider:"gemini" or customModelsConfig, and adds --no-server + agentViewOnStart:false.
+        let pluginSettings: [String: Any] = [
+            "providers": [
+                [
+                    "id": "gw",
+                    "name": "Gateway",
+                    "base_url": "https://gemini-gw.example",
+                    "model": "gemini-2.5-pro",
+                    "environment_key": "GEMINI_API_KEY",
+                    "storage_mode": "vault_data_protection",
+                    "custom_models_enabled": true,
+                ],
+                [
+                    "id": "bad-http",
+                    "name": "Bad Remote HTTP",
+                    "base_url": "http://remote-gw.example",
+                    "model": "gemini-2.5-pro",
+                    "environment_key": "GEMINI_API_KEY",
+                    "storage_mode": "legacy_login_keychain",
+                ],
+            ],
+        ]
+        let meta = VaultProviderMetadata(
+            pluginID: "antigravity",
+            providerID: "gw",
+            allowedBaseUrl: "https://gemini-gw.example",
+            authHeader: .xGoogAPIKey
+        )
+        let vaultPlan = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .antigravity,
+            providerID: "gw",
+            cliExecutable: "/fixture/agy",
+            pluginSettings: pluginSettings,
+            extraArgs: ["--settings", #"{"altScreenMode":"never"}"#],
+            metadata: meta,
+            inheritedEnv: [:],
+            jsonErrorFormat: false,
+            antigravityStandalone16Mode: true,
+            ensureCleanCodexAPI: { root },
+            resolveVaultBinary: { helper },
+            readLegacySecret: { _ in nil }
+        )
+        #expect(vaultPlan.arguments.contains("--no-server"))
+        let vaultSettingsArg = try #require(vaultPlan.arguments.first(where: { $0.hasPrefix("{") }))
+        #expect(vaultSettingsArg.contains(#""altScreenMode":"never""#))
+        #expect(vaultSettingsArg.contains(#""modelProvider":"gemini""#))
+        #expect(vaultSettingsArg.contains(#""agentViewOnStart":false"#))
+        #expect(vaultSettingsArg.contains("customModelsConfig"))
+
+        // R07/R08: ADC merges user --settings and emits --no-server + agentViewOnStart:false + modelProvider:"".
+        let adcPlan = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .antigravity,
+            providerID: "adc",
+            cliExecutable: "/fixture/agy",
+            pluginSettings: nil,
+            extraArgs: ["--settings", #"{"altScreenMode":"never"}"#],
+            metadata: nil,
+            inheritedEnv: [:],
+            jsonErrorFormat: false,
+            antigravityStandalone16Mode: true,
+            ensureCleanCodexAPI: { root },
+            resolveVaultBinary: { helper },
+            readLegacySecret: { _ in nil }
+        )
+        #expect(adcPlan.arguments.contains("--no-server"))
+        let adcSettingsArg = try #require(adcPlan.arguments.first(where: { $0.hasPrefix("{") }))
+        #expect(adcSettingsArg.contains(#""altScreenMode":"never""#))
+        #expect(adcSettingsArg.contains(#""modelProvider":"""#))
+        #expect(adcSettingsArg.contains(#""agentViewOnStart":false"#))
+
+        // R06: Non-loopback HTTP remote Gemini provider rejected even without Vault.
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.planCustomProviderLaunch(
+                plugin: .antigravity,
+                providerID: "bad-http",
+                cliExecutable: "/fixture/agy",
+                pluginSettings: pluginSettings,
+                extraArgs: [],
+                metadata: nil,
+                inheritedEnv: [:],
+                jsonErrorFormat: false,
+                ensureCleanCodexAPI: { root },
+                resolveVaultBinary: { nil },
+                readLegacySecret: { _ in "AIza-LOCAL" }
+            )
+        }
+
+        // R05/R17 (CLI): Under a corrupt providers.json, Antigravity ADC bypasses Vault metadata
+        // lookup and plans cleanly, while Gemini API & custom providers still fail closed.
+        let corruptStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx-corrupt"))
+        try FileManager.default.createDirectory(at: corruptStore.fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{ invalid json".utf8).write(to: corruptStore.fileURL)
+        let adcMeta = try AgentRunCommand.resolveCustomProviderMetadata(
+            store: corruptStore,
+            plugin: .antigravity,
+            providerID: "adc"
+        )
+        #expect(adcMeta == nil)
+        let adcUnderCorruptVault = try AgentRunCommand.planCustomProviderLaunch(
+            plugin: .antigravity,
+            providerID: "adc",
+            cliExecutable: "/fixture/agy",
+            pluginSettings: nil,
+            extraArgs: [],
+            metadata: adcMeta,
+            inheritedEnv: [:],
+            jsonErrorFormat: false,
+            antigravityStandalone16Mode: true,
+            ensureCleanCodexAPI: { root },
+            resolveVaultBinary: { nil },
+            readLegacySecret: { _ in nil }
+        )
+        #expect(adcUnderCorruptVault.environment["AGY_ADC_AUTH"] == "true")
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.resolveCustomProviderMetadata(
+                store: corruptStore,
+                plugin: .antigravity,
+                providerID: "gemini"
+            )
+        }
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.resolveCustomProviderMetadata(
+                store: corruptStore,
+                plugin: .codex,
+                providerID: "openrouter"
+            )
+        }
+
+        // R04 (CLI): Implicit unconfigured `ctrlx agent run antigravity` strips inherited
+        // managed-account markers while preserving native API key & ADC credentials.
+        let implicitAgySel = try AgentRunCommand.resolveLaunchSelection(
+            plugin: .antigravity,
+            explicitAccount: nil,
+            explicitProvider: nil,
+            workingDirectory: root.path,
+            pluginSettings: nil,
+            registry: registry
+        )
+        guard case let .subscription(implicitAgySub) = implicitAgySel else {
+            Issue.record("Expected implicit subscription fallback")
+            return
+        }
+        #expect(!implicitAgySub.isExplicitOrConfigured)
+        let implicitAgyPlan = try AgentRunCommand.planSubscriptionLaunch(
+            plugin: .antigravity,
+            resolved: implicitAgySub,
+            cliExecutable: "/fixture/agy",
+            extraArgs: [],
+            inheritedEnv: [
+                "CTRLX_AGENT_PROVIDER_ID": "google:g1",
+                "ANTIGRAVITY_GEMINI_DIR": g1.path,
+                ManagedAccountPlugin.antigravityForceFileTokenStorageKey: "1",
+                "GEMINI_API_KEY": "native-key",
+                "AGY_ADC_AUTH": "true",
+            ],
+            antigravityStandalone16Mode: true
+        )
+        #expect(implicitAgyPlan.environment["CTRLX_AGENT_PROVIDER_ID"] == nil)
+        #expect(implicitAgyPlan.environment["ANTIGRAVITY_GEMINI_DIR"] == nil)
+        #expect(implicitAgyPlan.environment[ManagedAccountPlugin.antigravityForceFileTokenStorageKey] == nil)
+        #expect(implicitAgyPlan.environment["GEMINI_API_KEY"] == "native-key")
+        #expect(implicitAgyPlan.environment["AGY_ADC_AUTH"] == "true")
+
+        // R06 (CLI): Stale storage_mode="direct_loopback" with a non-loopback HTTP URL MUST be rejected!
+        let staleLoopbackSettings: [String: Any] = [
+            "providers": [
+                [
+                    "id": "stale-local",
+                    "name": "Stale Local",
+                    "base_url": "http://remote-gw.example",
+                    "model": "gemini-2.5-pro",
+                    "environment_key": "GEMINI_API_KEY",
+                    "storage_mode": "direct_loopback",
+                ],
+            ],
+        ]
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.planCustomProviderLaunch(
+                plugin: .antigravity,
+                providerID: "stale-local",
+                cliExecutable: "/fixture/agy",
+                pluginSettings: staleLoopbackSettings,
+                extraArgs: [],
+                metadata: nil,
+                inheritedEnv: [:],
+                jsonErrorFormat: false,
+                ensureCleanCodexAPI: { root },
+                resolveVaultBinary: { nil },
+                readLegacySecret: { _ in "AIza-SHOULD-NOT-SEND-OVER-HTTP" }
+            )
+        }
+
+        // R08 (CLI): Disabling standalone mode via --no-server=false / --server is rejected on 1.6+,
+        // while positive variants deduplicate to a single canonical --no-server.
+        for badFlag in ["--no-server=false", "--no-server=0", "--no_server=false", "--server", "--server=true", "--server=1"] {
+            #expect(throws: VaultError.self) {
+                _ = try AgentRunCommand.planSubscriptionLaunch(
+                    plugin: .antigravity,
+                    resolved: g1Sub,
+                    cliExecutable: "/fixture/agy",
+                    extraArgs: [badFlag],
+                    inheritedEnv: [:],
+                    antigravityStandalone16Mode: true,
+                    verifyAntigravityIsolation: { _, _ in }
+                )
+            }
+        }
+        for okFlag in ["--no-server", "--no-server=true", "--no-server=1", "--server=false"] {
+            let dedupPlan = try AgentRunCommand.planSubscriptionLaunch(
+                plugin: .antigravity,
+                resolved: g1Sub,
+                cliExecutable: "/fixture/agy",
+                extraArgs: [okFlag, "--mode", "plan"],
+                inheritedEnv: [:],
+                antigravityStandalone16Mode: true,
+                verifyAntigravityIsolation: { _, _ in }
+            )
+            #expect(dedupPlan.arguments.filter { $0 == "--no-server" }.count == 1)
+            #expect(!dedupPlan.arguments.contains(where: { $0.hasPrefix("--no-server=") || $0.hasPrefix("--server") }))
+            #expect(dedupPlan.arguments.contains("plan"))
+        }
+
+        // R12: configuredCLICommand reads "command_path" (ignoring stale "command") across all 3 plugins.
+        for plugin in ManagedAccountPlugin.allCases {
+            #expect(AgentRunCommand.configuredCLICommand(
+                plugin: plugin,
+                pluginSettings: ["command_path": "/opt/custom/\(plugin.defaultCommand)", "command": "/wrong/path"]
+            ) == "/opt/custom/\(plugin.defaultCommand)")
+            #expect(AgentRunCommand.configuredCLICommand(
+                plugin: plugin,
+                pluginSettings: ["command_path": "  "]
+            ) == plugin.defaultCommand)
+        }
     }
 }

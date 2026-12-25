@@ -140,6 +140,16 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsAgentForkInheritance = false
     public private(set) var hostSupportsAgentHandoff = false
     public private(set) var hostSupportsSameAgentContextFork = false
+    public private(set) var hostSupportsAgentForkModelCustomization = false
+    public private(set) var hostAgentForkModelCustomizationPluginIDs: Set<String> = []
+
+    /// D07: Evaluates per-plugin Fork model customization support. Older Hosts
+    /// advertising only `supportsAgentForkModelCustomization: true` without an
+    /// explicit plugin list support Codex and Claude Code (never Antigravity).
+    public func hostSupportsAgentForkModelCustomization(for pluginID: String) -> Bool {
+        guard hostSupportsAgentForkModelCustomization else { return false }
+        return hostAgentForkModelCustomizationPluginIDs.contains(pluginID)
+    }
     public private(set) var hostSupportsWorkspaceClipboard = false
     public private(set) var hostSupportsBrowserAudio = false
     public private(set) var hostSupportsBrowserSharing = false
@@ -793,6 +803,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to Fork with the source configuration."))
         case let .forkAgentSession(spec) where spec.useContextFork == true && !hostSupportsSameAgentContextFork:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to use Context Fork for the same Agent type."))
+        case let .forkAgentSession(spec) where spec.usesForkModelCustomization && !hostSupportsAgentForkModelCustomization(for: spec.source.pluginID):
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to customize Model and Reasoning Effort when Forking."))
         case let .forkAgentSession(spec) where spec.isCrossAgentHandoff && !hostSupportsAgentHandoff:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to hand off conversations across Agents."))
         case .retryAgentHandoffDelivery where !hostSupportsAgentHandoff:
@@ -1776,6 +1788,12 @@ final public class ViewerRelayClient {
             hostSupportsAgentForkInheritance = sessionState.supportsAgentForkInheritance == true
             hostSupportsAgentHandoff = sessionState.supportsAgentHandoff == true
             hostSupportsSameAgentContextFork = sessionState.supportsSameAgentContextFork == true
+            hostSupportsAgentForkModelCustomization = sessionState.supportsAgentForkModelCustomization == true
+            if sessionState.supportsAgentForkModelCustomization == true {
+                hostAgentForkModelCustomizationPluginIDs = Set(sessionState.agentForkModelCustomizationPluginIDs ?? ["codex", "claude-code"])
+            } else {
+                hostAgentForkModelCustomizationPluginIDs = []
+            }
             hostSupportsCtrlXAppUpdate = sessionState.supportsCtrlXAppUpdate == true
             hostSupportsCtrlXAppUpdateCheck = sessionState.supportsCtrlXAppUpdateCheck == true
             ctrlXAppUpdateState = sessionState.ctrlXAppUpdate
@@ -1845,6 +1863,8 @@ final public class ViewerRelayClient {
             hostSupportsAgentForkInheritance = false
             hostSupportsAgentHandoff = false
             hostSupportsSameAgentContextFork = false
+            hostSupportsAgentForkModelCustomization = false
+            hostAgentForkModelCustomizationPluginIDs = []
             logger.info("Host device connected")
             hostSubscriptionInactive = false
 
@@ -1957,6 +1977,8 @@ final public class ViewerRelayClient {
             hostSupportsAgentForkInheritance = false
             hostSupportsAgentHandoff = false
             hostSupportsSameAgentContextFork = false
+            hostSupportsAgentForkModelCustomization = false
+            hostAgentForkModelCustomizationPluginIDs = []
             quickPhraseSync?.reset()
             logger.info("Host device disconnected")
             isHostConnected = false
@@ -1981,6 +2003,8 @@ final public class ViewerRelayClient {
             hostSupportsAgentForkInheritance = false
             hostSupportsAgentHandoff = false
             hostSupportsSameAgentContextFork = false
+            hostSupportsAgentForkModelCustomization = false
+            hostAgentForkModelCustomizationPluginIDs = []
             quickPhraseSync?.reset()
             logger.info("Host blocked: subscription inactive")
             hostSubscriptionInactive = true

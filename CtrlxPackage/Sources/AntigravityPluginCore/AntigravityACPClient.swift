@@ -9,35 +9,73 @@ import Foundation
 
 @DependencyClient
 struct AntigravityACPClient: Sendable {
+    /// Task-local environment injected by `AntigravityFork` so managed accounts
+    /// pass scrubbed `--gemini_dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
+    /// without breaking unit tests that stub `AntigravityACPClient.fork`.
+    @TaskLocal static var environmentOverride: [String: String]?
     var fork: @Sendable (_ command: String, _ root: String, _ sessionID: String, _ directory: String) async throws -> String
 }
 
 extension AntigravityACPClient: DependencyKey {
-    static let liveValue = Self(fork: { command, root, sessionID, directory in
+    static let liveValue = Self(
+        fork: { command, root, sessionID, directory in
+            try await liveFork(
+                command: command,
+                root: root,
+                sessionID: sessionID,
+                directory: directory,
+                environment: AntigravityACPClient.environmentOverride
+            )
+        }
+    )
+
+    private static func liveFork(
+        command: String,
+        root: String,
+        sessionID: String,
+        directory: String,
+        environment: [String: String]?
+    ) async throws -> String {
         #if os(macOS)
-            return try await AntigravityACPProcess().run(command: command, configRoot: root, directory: directory) { server, input in
-                let data = try await server.request(2, method: "session/fork", params: ["sessionId": sessionID, "cwd": directory], input: input)
+            return try await AntigravityACPProcess().run(
+                command: command,
+                configRoot: root,
+                directory: directory,
+                environment: environment
+            ) { server, input in
+                let data: Data
+                do {
+                    data = try await server.request(2, method: "session/fork", params: ["sessionId": sessionID, "cwd": directory], input: input)
+                } catch AntigravityACPError.unavailable {
+                    throw AntigravityACPError.outcomeUnknown("Antigravity disconnected after receiving session/fork. Check saved conversations before trying again.")
+                }
                 struct Reply: Decodable { let sessionId: String }
-                let child = try JSONDecoder().decode(Reply.self, from: data).sessionId
-                guard UUID(uuidString: child) != nil, child.lowercased() != sessionID.lowercased() else { throw AntigravityACPError.invalidResponse }
+                guard
+                    let child = try? JSONDecoder().decode(Reply.self, from: data).sessionId,
+                    UUID(uuidString: child) != nil,
+                    child.lowercased() != sessionID.lowercased() else {
+                    throw AntigravityACPError.outcomeUnknown("Antigravity returned an unrecognized Fork response after session/fork was sent. Check saved conversations before trying again.")
+                }
                 return child
             }
         #else
             throw AntigravityACPError.unavailable
         #endif
-    })
+    }
 }
 
 enum AntigravityACPError: Error, LocalizedError {
     case unavailable
     case invalidResponse
     case timeout
+    case outcomeUnknown(String)
     case serverError(String)
     var errorDescription: String? {
         switch self {
         case .unavailable: "Antigravity native Fork is unavailable. Check CLI sign-in and use supported agy 1.5.26+ or 1.6.x."
         case .invalidResponse: "Antigravity returned an invalid Fork response."
         case .timeout: "Antigravity native Fork timed out. Check its saved conversations before trying again."
+        case let .outcomeUnknown(message): message
         case let .serverError(message): "Antigravity native Fork failed: \(message)"
         }
     }
@@ -194,7 +232,8 @@ enum AntigravityACPError: Error, LocalizedError {
                         }
                         throw AntigravityACPError.unavailable
                     }
-                    guard let result = message["result"] else { throw AntigravityACPError.unavailable }
+                    guard let result = message["result"] else { throw AntigravityACPError.invalidResponse }
+                    guard JSONSerialization.isValidJSONObject(result) else { throw AntigravityACPError.invalidResponse }
                     return try JSONSerialization.data(withJSONObject: result)
                 }
                 guard var reader = iterator else { throw AntigravityACPError.unavailable }

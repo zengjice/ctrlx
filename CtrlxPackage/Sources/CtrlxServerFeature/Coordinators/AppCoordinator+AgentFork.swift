@@ -1,3 +1,6 @@
+import AntigravityPluginCore
+import ClaudeCodePluginCore
+import CodexPluginCore
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -5,27 +8,28 @@ import Dependencies
 
 extension AppCoordinator {
     func agentForkSourceInvocation(_ source: AgentForkSource) async throws -> AgentResumeInvocation {
-        let identity = try await captureAgentForkIdentity(source)
-        @Dependency(WorkspaceAgentProcessClient.self) var processes
-        let invocation = try await processes.invocation(identity.processID, identity.runtimeID)
-        let current = try await captureAgentForkIdentity(source, runtimeID: identity.runtimeID)
-        guard current.processID == identity.processID else {
-            throw AgentForkError("The source Agent changed while locating its conversation.")
-        }
+        let (identity, invocation, _, _, _) = try await forkSourceInvocation(source)
+        try await validateForkProcess(identity)
         return invocation
     }
 
     func prepareAgentForkSourceSettings(_ source: AgentForkSource) async throws -> AgentForkPreparation.SourceSettings {
-        let (identity, invocation, modelName) = try await forkSourceInvocation(source)
+        let (identity, invocation, modelName, modelSource, modelOptions) = try await forkSourceInvocation(source)
         try await validateForkProcess(identity)
-        return .init(providerID: invocation.providerID, modelSelection: invocation.modelSelection, modelName: modelName)
+        return .init(
+            providerID: invocation.providerID,
+            modelSelection: invocation.modelSelection,
+            modelName: modelName,
+            modelSource: modelSource,
+            modelOptions: modelOptions
+        )
     }
 
     func inheritedAgentForkLaunch(_ source: AgentForkSource, projectPath: String) async throws -> AgentForkLaunch {
         let identity: AgentSessionIdentity
         let invocation: AgentResumeInvocation
         do {
-            (identity, invocation, _) = try await forkSourceInvocation(source)
+            (identity, invocation, _, _, _) = try await forkSourceInvocation(source)
         } catch {
             throw AgentForkPreflightError(error)
         }
@@ -39,11 +43,20 @@ extension AppCoordinator {
         return launch
     }
 
-    private func forkSourceInvocation(_ source: AgentForkSource) async throws -> (identity: AgentSessionIdentity, invocation: AgentResumeInvocation, modelName: String?) {
+    private func forkSourceInvocation(_ source: AgentForkSource) async throws -> (
+        identity: AgentSessionIdentity,
+        invocation: AgentResumeInvocation,
+        modelName: String?,
+        modelSource: AgentForkPreparation.SourceSettings.ModelSource?,
+        modelOptions: [AgentModelOption]?
+    ) {
         let identity = try await captureAgentForkIdentity(source)
         @Dependency(WorkspaceAgentProcessClient.self) var processes
         var invocation = try await processes.invocation(identity.processID, identity.runtimeID)
+        invocation.workingDirectory = identity.source.workingDirectory
         var modelName: String?
+        var modelSource: AgentForkPreparation.SourceSettings.ModelSource?
+        var modelOptions: [AgentModelOption]?
         if let workspace = identity.source.workspaceIdentity, pluginRegistry?.core(source.pluginID) is any AgentModelProviding {
             // A CLI can lack live model reporting. Its recorded startup options
             // remain available for the inherited launch.
@@ -53,11 +66,34 @@ extension AppCoordinator {
                 guard models.runtimeID == identity.runtimeID else {
                     throw AgentForkError("The source Agent changed while reading its model.")
                 }
-                invocation.modelSelection = models.selection
-                modelName = models.models.first { $0.id == models.selection?.model }?.name
+                if !models.models.isEmpty {
+                    modelOptions = models.models
+                }
+                if let selection = models.selection {
+                    invocation.modelSelection = selection
+                    modelSource = .live
+                    modelName = models.models.first { $0.id == selection.model }?.name
+                }
             }
         }
-        return (identity, invocation, modelName)
+        if invocation.modelSelection == nil {
+            let startupSelection: AgentModelSelection? = switch source.pluginID {
+            case CodexPluginCore.pluginID:
+                CodexPluginCore.extractStartupModelSelection(from: invocation.arguments)
+            case ClaudeCodePluginCore.pluginID:
+                ClaudeCodePluginCore.extractStartupModelSelection(from: invocation.arguments)
+            case AntigravityPluginCore.pluginID:
+                AntigravityPluginCore.extractStartupModelSelection(from: invocation.arguments)
+            default:
+                nil
+            }
+            if let startupSelection {
+                invocation.modelSelection = startupSelection
+                modelSource = .startup
+                modelName = modelOptions?.first { $0.id == startupSelection.model }?.name
+            }
+        }
+        return (identity, invocation, modelName, modelSource, modelOptions)
     }
 
     private func validateForkProcess(_ identity: AgentSessionIdentity) async throws {

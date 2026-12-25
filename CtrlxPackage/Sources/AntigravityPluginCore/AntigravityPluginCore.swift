@@ -3,6 +3,10 @@ import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
 import Foundation
+#if os(macOS)
+    import CtrlxVaultCore
+    import CtrlxVaultProtocol
+#endif
 
 /// Native automation capabilities around Antigravity CLI's native hooks.
 /// Installation, supervision, state and telemetry keep their existing owner.
@@ -12,7 +16,9 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     static let supportedCLIVersions = "agy 1.5.x or 1.6.x"
     public nonisolated let sidecar: any PluginCore
     let chatHistory = AntigravityContextExporter.ChatHistory()
-    var knownDefaultConversations: Set<String> = []
+    /// Maps conversationID -> standardized Gemini config root verified via
+    /// hook `artifactDirectoryPath` against allowed roots (D08).
+    var knownConversationRoots: [String: String] = [:]
     var nativeStateTask: Task<Void, Never>?
     var nativeStateNeedsPaneRefresh = false
     var host: (any PluginHost)?
@@ -20,6 +26,12 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var nativeFormSequences: [String: UInt64] = [:]
     var nativeForms: [String: AntigravityNativeForm] = [:]
     var formTasks: [String: Task<Void, Never>] = [:]
+    #if os(macOS)
+        @Dependency(AccountRegistryClient.self) var accountRegistry
+        @Dependency(VaultMetadataClient.self) var vaultMetadata
+        @Dependency(VaultHelperClient.self) var vaultHelper
+        @Dependency(AntigravityAccountProbeClient.self) var accountProbe
+    #endif
     /// Memory-only loopback ConversationService endpoints harvested from private
     /// ingress hooks, bound to process instance + sequence. Stripped before
     /// forwarding frames to the sidecar.
@@ -65,6 +77,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var lsEndpointsByPane: [String: [RegisteredLSEndpoint]] = [:]
     private var lsEndpointOrder: UInt64 = 0
     private let pluginVersion: String?
+    var settings = AntigravitySettings()
     var command = "agy"
     var additionalConfigFolders: [String] = []
     var nativeAuthentication = ""
@@ -219,13 +232,20 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         if
             let id = payload["conversationId"] as? String, UUID(uuidString: id) != nil,
             let path = payload["artifactDirectoryPath"] as? String, path.hasPrefix("/") {
-            let expected = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/brain/" + id).resolvingSymlinksInPath()
-            if URL(fileURLWithPath: path).resolvingSymlinksInPath() == expected {
-                if knownDefaultConversations.insert(id).inserted {
+            let resolvedArtifact = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            let matchedRoot = allConfigRoots().first { root in
+                let expected = URL(fileURLWithPath: root)
+                    .appendingPathComponent("antigravity-cli/brain/" + id)
+                    .resolvingSymlinksInPath()
+                return resolvedArtifact == expected
+            }
+            if let matchedRoot {
+                if knownConversationRoots[id] != matchedRoot {
+                    knownConversationRoots[id] = matchedRoot
                     nativeStateNeedsPaneRefresh = true
                 }
             } else {
-                knownDefaultConversations.remove(id)
+                knownConversationRoots.removeValue(forKey: id)
             }
         }
         if await deferNativeForm(frame, payload: payload, event: event, pane: pane, emit: emit) {
@@ -279,7 +299,15 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
 
     public func initialize(_ env: PluginEnv, host: any PluginHost) async throws {
         self.host = host
-        readSettings(env.settings)
+        // R14: Validate & decode strictly on startup (empty / legacy minimal
+        // payloads remain valid; malformed providers[] fails closed instead of
+        // silently resetting active settings on restart).
+        switch validateAndDecodeSettingsPayload(env.settings) {
+        case let .success(decoded):
+            applyDecodedSettings(decoded)
+        case let .failure(validationError):
+            throw AgentProviderError(validationError.message)
+        }
         try await sidecar.initialize(env, host: host)
         startNativeStateObservation()
     }
@@ -304,6 +332,57 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         await sidecar.refreshProjects()
     }
 
+    public func managedAccountRootsChanged() async {
+        nativeStateNeedsPaneRefresh = true
+        await sidecar.refreshProjects()
+    }
+
+    /// Returns static model options for a configured custom API Provider so
+    /// Settings → Model Shortcuts and Fork Panel never trigger `CtrlXVault` /
+    /// Touch ID during read-only preparation.
+    public func customProviderModelOptions(providerID: String) -> [AgentModelOption]? {
+        guard let profile = settings.providers.first(where: { $0.id == providerID }) else { return nil }
+        let ids = profile.modelIDs
+        guard !ids.isEmpty else { return nil }
+        return ids.map { modelID in
+            AgentModelOption(
+                id: modelID,
+                name: modelID,
+                efforts: Self.effortOrder,
+                defaultEffort: profile.reasoningEffort
+            )
+        }
+    }
+
+    func defaultConfigRootPath() -> String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini")
+            .standardizedFileURL.path
+    }
+
+    func managedConfigRootPaths() -> [String] {
+        #if os(macOS)
+            return accountRegistry.allManagedRoots(Self.pluginID).map { $0.standardizedFileURL.path }
+        #else
+            return []
+        #endif
+    }
+
+    func isManagedConfigRoot(_ root: String) -> Bool {
+        let standardized = URL(fileURLWithPath: root).standardizedFileURL.path
+        return managedConfigRootPaths().contains(standardized)
+    }
+
+    func allConfigRoots() -> [String] {
+        var seen = Set<String>()
+        let combined = [defaultConfigRootPath()] + managedConfigRootPaths() + additionalConfigFolders
+        return combined.compactMap { raw in
+            guard raw.hasPrefix("/") else { return nil }
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+            return seen.insert(std).inserted ? std : nil
+        }
+    }
+
     public func commandForLaunch(projectPath: String) async -> LaunchCommand? {
         do { return try await commandForLaunch(projectPath: projectPath, providerID: nil) }
         catch {
@@ -322,11 +401,18 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public func uninstall(configRoot: String?) async throws {
-        try await sidecar.uninstall(configRoot: configRoot)
+        let verifiedExecutable = try await verifyManagedRootIsolationIfNeeded(configRoot)
+        try await sidecarUninstall(configRoot: configRoot, commandPath: verifiedExecutable)
     }
 
     public func installStatus(configRoot: String?) async -> PluginInstallStatus {
-        await sidecar.installStatus(configRoot: configRoot)
+        let verifiedExecutable: String?
+        do {
+            verifiedExecutable = try await verifyManagedRootIsolationIfNeeded(configRoot)
+        } catch {
+            return .checkFailed(message: error.localizedDescription)
+        }
+        return await sidecarInstallStatus(configRoot: configRoot, commandPath: verifiedExecutable)
     }
 
     public func bundledPluginVersion() async throws -> String {
@@ -340,10 +426,57 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         try await synchronizePlugin(configRoot: configRoot, reinstall: true).0
     }
 
+    private func sidecarInstallStatus(configRoot: String?, commandPath: String?) async -> PluginInstallStatus {
+        if let commandPath, let pinned = sidecar as? any PluginMaintenanceExecutableOverriding {
+            return await pinned.installStatus(configRoot: configRoot, commandPath: commandPath)
+        }
+        return await sidecar.installStatus(configRoot: configRoot)
+    }
+
+    private func sidecarInstall(configRoot: String?, commandPath: String?) async throws -> InstallResult {
+        if let commandPath, let pinned = sidecar as? any PluginMaintenanceExecutableOverriding {
+            return try await pinned.install(configRoot: configRoot, commandPath: commandPath)
+        }
+        return try await sidecar.install(configRoot: configRoot)
+    }
+
+    private func sidecarUninstall(configRoot: String?, commandPath: String?) async throws {
+        if let commandPath, let pinned = sidecar as? any PluginMaintenanceExecutableOverriding {
+            try await pinned.uninstall(configRoot: configRoot, commandPath: commandPath)
+            return
+        }
+        try await sidecar.uninstall(configRoot: configRoot)
+    }
+
+    private func verifyManagedRootIsolationIfNeeded(_ configRoot: String?) async throws -> String? {
+        #if os(macOS)
+            guard let configRoot, isManagedConfigRoot(configRoot) else { return nil }
+            @Dependency(AgentResumeExecutableClient.self) var executables
+            @Dependency(LoginShellPath.self) var loginShellPath
+            // R02: Resolve the exact executable via login shell, verify its
+            // isolation off-actor, and return that exact absolute path so every
+            // maintenance RPC pins it per-request without racing global settings.
+            let executable = try await executables.resolve(nil, command)
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = ProcessRunner.effectivePath(
+                resolved: loginShellPath.resolve(),
+                inherited: env["PATH"]
+            )
+            let verify = accountProbe.verifyManagedIsolation
+            try await Task.detached(priority: .userInitiated) {
+                try verify(executable, env)
+            }.value
+            return executable
+        #else
+            return nil
+        #endif
+    }
+
     private func synchronizePlugin(configRoot: String?, reinstall: Bool) async throws -> (PluginInstallStatus, Bool) {
         try Task.checkCancellation()
+        let verifiedExecutable = try await verifyManagedRootIsolationIfNeeded(configRoot)
         let target = try await bundledPluginVersion()
-        let before = await sidecar.installStatus(configRoot: configRoot)
+        let before = await sidecarInstallStatus(configRoot: configRoot, commandPath: verifiedExecutable)
         try Task.checkCancellation()
         if case let .installed(version) = before, version == nil || !AgentPluginResourceClient.isVersion(version ?? "") {
             throw AgentPluginInstallError("Cannot verify the installed Antigravity plugin version. Check the native plugin before retrying.")
@@ -356,9 +489,9 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         }
         // The sidecar validates ownership and replaces its native cached plugin.
         // Do not uninstall first: a failed install should retain the old plugin.
-        _ = try await sidecar.install(configRoot: configRoot)
+        _ = try await sidecarInstall(configRoot: configRoot, commandPath: verifiedExecutable)
         try Task.checkCancellation()
-        let after = await sidecar.installStatus(configRoot: configRoot)
+        let after = await sidecarInstallStatus(configRoot: configRoot, commandPath: verifiedExecutable)
         try Task.checkCancellation()
         guard
             case let .installed(version) = after, let version,
@@ -405,7 +538,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     public func shutdown() async {
         nativeStateTask?.cancel()
         nativeStateTask = nil
-        knownDefaultConversations.removeAll()
+        knownConversationRoots.removeAll()
         for task in formTasks.values {
             task.cancel()
         }
@@ -423,23 +556,127 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     }
 
     public func applySettings(_ raw: Data) async -> SettingsResult {
-        let result = await sidecar.applySettings(raw)
+        let decoded: AntigravitySettings
+        switch validateAndDecodeSettingsPayload(raw) {
+        case let .success(valid):
+            decoded = valid
+        case let .failure(validationError):
+            return .error(field: validationError.field, message: validationError.message)
+        }
+        let result = await sidecar.applySettings(decoded.sidecarSettingsData())
         if case .applied = result {
-            readSettings(raw)
+            applyDecodedSettings(decoded)
         }
         return result
     }
 
-    private func readSettings(_ data: Data) {
-        let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        additionalConfigFolders = (settings?["additional_config_folders"] as? [String] ?? []).filter { $0.hasPrefix("/") }
-        nativeAuthentication = settings?["native_authentication"] as? String ?? ""
-        let value = (settings?["command_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let value, !value.isEmpty {
-            command = value
-        } else {
-            command = "agy"
+    private struct SettingsValidationFailure: Error {
+        let field: String
+        let message: String
+    }
+
+    private func validateAndDecodeSettingsPayload(_ data: Data) -> Result<AntigravitySettings, SettingsValidationFailure> {
+        guard !data.isEmpty else { return .success(AntigravitySettings()) }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failure(.init(field: "settings", message: "Antigravity settings must be a valid JSON object."))
         }
+        if let rawProviders = object["providers"] {
+            guard rawProviders is [[String: Any]] else {
+                return .failure(.init(field: "providers", message: "Providers must be an array."))
+            }
+        }
+        // R14: Strictly decode so malformed provider entries (e.g., missing
+        // name or base_url) are rejected rather than silently resetting settings.
+        let decoded: AntigravitySettings
+        do {
+            decoded = try JSONDecoder().decode(AntigravitySettings.self, from: data)
+        } catch {
+            let field = object["providers"] != nil ? "providers" : "settings"
+            return .failure(.init(
+                field: field,
+                message: "Invalid Antigravity settings payload: \(error.localizedDescription)"
+            ))
+        }
+        var seenIDs = Set<String>()
+        var seenNames = Set<String>()
+        for profile in decoded.providers {
+            guard AntigravitySettings.isValidProviderID(profile.id) else {
+                return .failure(.init(field: "providers", message: "Invalid Antigravity provider ID '\(profile.id)'."))
+            }
+            guard seenIDs.insert(profile.id).inserted else {
+                return .failure(.init(field: "providers", message: "Duplicate Antigravity provider ID '\(profile.id)'."))
+            }
+            let trimmedName = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else {
+                return .failure(.init(field: "providers", message: "Antigravity provider name cannot be empty."))
+            }
+            guard seenNames.insert(trimmedName.lowercased()).inserted else {
+                return .failure(.init(field: "providers", message: "Duplicate Antigravity provider name '\(trimmedName)'."))
+            }
+            let trimmedURL = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            #if os(macOS)
+                // R06: Loopback eligibility is determined strictly by the actual
+                // URL; reject stale `direct_loopback` paired with a remote URL
+                // and require strict HTTPS for all non-loopback gateways.
+                let isLoopbackURL = VaultLaunchSpec.isLoopbackBaseURL(trimmedURL)
+                if profile.storageMode == VaultProviderStorageMode.directLoopback.rawValue && !isLoopbackURL {
+                    return .failure(.init(
+                        field: "providers",
+                        message: "Antigravity provider '\(trimmedName)' cannot use direct_loopback storage mode with a non-loopback Base URL."
+                    ))
+                }
+                if !isLoopbackURL {
+                    do {
+                        _ = try VaultLaunchSpec.normalizedBaseURLString(trimmedURL)
+                    } catch {
+                        return .failure(.init(
+                            field: "providers",
+                            message: "Antigravity provider '\(trimmedName)' requires a valid https:// Base URL for remote gateways (plain http:// is allowed only for localhost/127.0.0.1)."
+                        ))
+                    }
+                } else {
+                    guard
+                        let url = URL(string: trimmedURL),
+                        let scheme = url.scheme?.lowercased(),
+                        scheme == "http" || scheme == "https",
+                        url.host != nil else {
+                        return .failure(.init(field: "providers", message: "Antigravity provider '\(trimmedName)' requires a valid Base URL."))
+                    }
+                }
+            #else
+                guard
+                    let url = URL(string: trimmedURL),
+                    let scheme = url.scheme?.lowercased(),
+                    scheme == "http" || scheme == "https",
+                    url.host != nil else {
+                    return .failure(.init(field: "providers", message: "Antigravity provider '\(trimmedName)' requires a valid http:// or https:// Base URL."))
+                }
+            #endif
+            if !profile.model.isEmpty || !(profile.models ?? []).isEmpty {
+                let ids = profile.modelIDs
+                guard ids.count <= 100, ids.allSatisfy(AgentProviderModels.isValidID), !ids.contains(where: { $0.hasPrefix("-") }) else {
+                    return .failure(.init(field: "providers", message: "Antigravity provider '\(trimmedName)' contains invalid model IDs."))
+                }
+            }
+            guard AntigravitySettings.isValidEnvironmentKey(profile.environmentKey) else {
+                return .failure(.init(field: "providers", message: "Invalid environment key '\(profile.environmentKey)' for provider '\(trimmedName)'."))
+            }
+            if let effort = profile.reasoningEffort, !effort.isEmpty, !AntigravitySettings.isValidEffort(effort) {
+                return .failure(.init(field: "providers", message: "Unsupported reasoning effort '\(effort)' for provider '\(trimmedName)'."))
+            }
+        }
+        return .success(decoded)
+    }
+
+    private func applyDecodedSettings(_ decoded: AntigravitySettings) {
+        settings = decoded
+        additionalConfigFolders = decoded.additionalConfigFolders.filter { $0.hasPrefix("/") }
+        nativeAuthentication = decoded.nativeAuthentication
+        command = decoded.commandPath
+    }
+
+    private func readSettings(_ data: Data) {
+        applyDecodedSettings(AntigravitySettings.decode(from: data))
     }
 
     public nonisolated var workflowCapabilities: AgentWorkflowCapabilities {
@@ -476,7 +713,68 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         output.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /(?:agy\s+)?(1\.[56]\.[0-9]+)/).map { String($0.output.1) }
     }
 
-    func verifiedCLIVersion(_ executable: String, environment: [String: String] = [:]) async throws -> String {
+    static func parsedSemver(_ output: String) -> String? {
+        output.trimmingCharacters(in: .whitespacesAndNewlines).wholeMatch(of: /(?:agy\s+)?([1-9][0-9]*\.[0-9]+\.[0-9]+)/).map { String($0.output.1) }
+    }
+
+    static func usesStandalone16Mode(_ version: String) -> Bool {
+        VersionCompatibility.compare(version, "1.6.0") != .orderedAscending
+    }
+
+    /// Non-blocking version check (`R15`): safe on `@MainActor`. Admits 1.5/1.6
+    /// statically or a newer `>= 1.6.0` executable already proven in cache.
+    nonisolated static func supportsVerifiedRuntimeVersionCached(
+        _ version: String,
+        executable: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        if supportedVersion(version) != nil {
+            return true
+        }
+        guard let newer = parsedSemver(version), usesStandalone16Mode(newer) else {
+            return false
+        }
+        #if os(macOS)
+            @Dependency(AntigravityAccountProbeClient.self) var probe
+            return probe.isIsolatedNewerVersionCached(executable, environment)
+        #else
+            return false
+        #endif
+    }
+
+    /// Async version check (`R13`, `R15`): runs empirical isolation probing off
+    /// the calling actor/main thread via `Task.detached` when not yet cached.
+    nonisolated static func supportsVerifiedRuntimeVersionAsync(
+        _ version: String,
+        executable: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async -> Bool {
+        if supportedVersion(version) != nil {
+            return true
+        }
+        guard let newer = parsedSemver(version), usesStandalone16Mode(newer) else {
+            return false
+        }
+        #if os(macOS)
+            @Dependency(AntigravityAccountProbeClient.self) var probe
+            if probe.isIsolatedNewerVersionCached(executable, environment) {
+                return true
+            }
+            let check = probe.supportsIsolatedNewerVersion
+            return await Task.detached(priority: .userInitiated) {
+                check(executable, environment)
+            }.value
+        #else
+            return false
+        #endif
+    }
+
+    func verifiedCLIVersion(
+        _ executable: String,
+        environment: [String: String] = [:],
+        requireManagedIsolation: Bool = false,
+        requireIsolationOn16: Bool = false
+    ) async throws -> String {
         @Dependency(ProcessRunner.self) var process
         var environment = environment
         environment["TMUX_PANE"] = ""
@@ -484,16 +782,34 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         guard check.isSuccess else {
             throw AgentResumeConfigurationError("Could not verify the Antigravity CLI executable (exit status \(check.exitCode)).")
         }
-        guard let version = Self.supportedVersion(check.stdoutString) else {
-            let found = check.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AgentResumeConfigurationError("Unsupported Antigravity CLI version: \(found.isEmpty ? "unknown" : String(found.prefix(128))). Supported versions: \(Self.supportedCLIVersions).")
+        if let version = Self.supportedVersion(check.stdoutString) {
+            if requireManagedIsolation || (requireIsolationOn16 && Self.usesStandalone16Mode(version)) {
+                #if os(macOS)
+                    try accountProbe.verifyManagedIsolation(executable, environment)
+                #endif
+            }
+            return version
         }
-        return version
+        // Supplementary decision #2: allow newer agy releases (>= 1.6.0) ONLY
+        // when empirical managed directory + file-token isolation succeeds.
+        if let newer = Self.parsedSemver(check.stdoutString),
+           VersionCompatibility.compare(newer, "1.6.0") != .orderedAscending {
+            #if os(macOS)
+                if accountProbe.supportsIsolatedNewerVersion(executable, environment) {
+                    if requireManagedIsolation || requireIsolationOn16 {
+                        try accountProbe.verifyManagedIsolation(executable, environment)
+                    }
+                    return newer
+                }
+            #endif
+        }
+        let found = check.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
+        throw AgentResumeConfigurationError("Unsupported Antigravity CLI version: \(found.isEmpty ? "unknown" : String(found.prefix(128))). Supported versions: \(Self.supportedCLIVersions).")
     }
 
     static func standaloneArguments(_ arguments: [String], version: String) throws -> [String] {
-        let arguments = try AgentResumeArguments.capture(arguments, values: resumeValues, flags: resumeFlags, ignoredValues: [], ignoredFlags: ["--no-server"])
-        let is16 = version.hasPrefix("1.6.")
+        let arguments = try AgentResumeArguments.capture(arguments, values: resumeValues, flags: resumeFlags, ignoredValues: ["--gemini_dir"], ignoredFlags: ["--no-server"])
+        let is16OrNewer = usesStandalone16Mode(version)
         var options = arguments[...], settings: [String: Any] = [:], remaining: [String] = []
         var hasAgentViewSetting = false
         while let key = options.popFirst() {
@@ -503,7 +819,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             }
             guard let value = options.popFirst() else { break }
             if key == "--settings" {
-                guard let values = safeInlineSettings(value) else {
+                guard let values = safeInlineSettings(value, allowCustomModels: true) else {
                     throw AgentResumeConfigurationError("Custom Antigravity settings must be managed in its terminal.")
                 }
                 hasAgentViewSetting = hasAgentViewSetting || values["agentViewOnStart"] != nil
@@ -512,15 +828,15 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
                 remaining += [key, value]
             }
         }
-        if !is16, !hasAgentViewSetting {
+        if !is16OrNewer, !hasAgentViewSetting {
             return arguments
         }
         // Agent View can still open with --no-server. Keep one conversation UI
         // per managed process, and remove this 1.6-only setting on downgrade.
-        settings["agentViewOnStart"] = is16 ? false : nil
+        settings["agentViewOnStart"] = is16OrNewer ? false : nil
         let data = try JSONSerialization.data(withJSONObject: settings, options: [.sortedKeys])
         let inline = settings.isEmpty ? [] : ["--settings", String(decoding: data, as: UTF8.self)]
-        return (is16 ? ["--no-server"] : []) + inline + remaining
+        return (is16OrNewer ? ["--no-server"] : []) + inline + remaining
     }
 
     /// Explicit manual workspace recovery guarantees safe standalone and display

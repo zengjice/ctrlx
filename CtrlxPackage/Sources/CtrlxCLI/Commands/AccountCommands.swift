@@ -7,7 +7,7 @@ import Foundation
 struct AccountCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "account",
-        abstract: "Manage isolated official subscription accounts for Codex and Claude Code (local offline)",
+        abstract: "Manage isolated official subscription accounts for Codex, Claude Code, and Antigravity (local offline)",
         subcommands: [
             AccountAddCommand.self,
             AccountListCommand.self,
@@ -22,7 +22,7 @@ struct AccountAddCommand: AsyncParsableCommand {
         commandName: "add",
         abstract: "Create an isolated subscription directory, run native CLI login, check duplicates, and install CtrlX hooks"
     )
-    @Argument(help: "Plugin ID: codex or claude-code") var pluginID: String
+    @Argument(help: "Plugin ID: codex, claude-code, or antigravity") var pluginID: String
     @Argument(help: "Human-friendly alias (e.g. work, personal)") var alias: String
     @Option(name: .long, help: "Override CLI executable path") var command: String?
     @Flag(name: .customLong("skip-login"), help: "Allocate and register without launching interactive login (for scripted verification)") var skipLogin = false
@@ -33,20 +33,33 @@ struct AccountAddCommand: AsyncParsableCommand {
         guard let plugin = ManagedAccountPlugin(rawValue: pluginID) else {
             throw ValidationError(VaultError.unsupportedPlugin(pluginID).localizedDescription)
         }
+        let cliCommand = command ?? AgentRunCommand.configuredCLICommand(plugin: plugin)
+        if !skipLogin && plugin == .antigravity {
+            do {
+                try AntigravityAccountProbe.verifyManagedIsolation(
+                    executable: cliCommand,
+                    environment: ProcessInfo.processInfo.environment
+                )
+            } catch let error as VaultError {
+                try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
+            }
+        }
         let registry = AccountRegistry()
         var profile = try registry.allocateAccount(pluginID: plugin.pluginID, alias: alias)
-        let cliCommand = command ?? plugin.defaultCommand
 
         do {
             if !skipLogin {
                 var env = ProcessInfo.processInfo.environment
-                for key in plugin.unsetAPIEnvironmentKeys {
-                    env.removeValue(forKey: key)
-                }
-                env[plugin.homeEnvironmentVariable] = profile.path
+                plugin.applySubscriptionEnvironment(
+                    to: &env,
+                    configDirectoryPath: profile.path,
+                    usesDefaultDirectory: false
+                )
+                let loginArgs = plugin.managedDirectoryPrefixArguments(configDirectoryPath: profile.path)
+                    + plugin.loginArguments
                 let loginExit = try await ForegroundProcessLauncher.runAndWait(
                     command: cliCommand,
-                    arguments: plugin.loginArguments,
+                    arguments: loginArgs,
                     environment: env,
                     redirectStdoutToStderr: options.json
                 )
@@ -131,7 +144,7 @@ struct AccountListCommand: AsyncParsableCommand {
         commandName: "ls",
         abstract: "List managed subscription accounts (offline cache by default; --refresh probes live status)"
     )
-    @Option(name: .long, help: "Filter by plugin ID: codex or claude-code") var plugin: String?
+    @Option(name: .long, help: "Filter by plugin ID: codex, claude-code, or antigravity") var plugin: String?
     @Flag(name: .long, help: "Probe live login status for each account") var refresh = false
     @OptionGroup var options: GlobalOptions
 
@@ -159,9 +172,10 @@ struct AccountListCommand: AsyncParsableCommand {
             var probesByKey: [String: ProbedAccountIdentity] = [:]
 
             if refresh {
+                let probeCommand = AgentRunCommand.configuredCLICommand(plugin: item)
                 defaultProbe = probeAccountIdentity(
                     plugin: item,
-                    command: item.defaultCommand,
+                    command: probeCommand,
                     configRoot: defaultPath,
                     isDefault: true,
                     includeQuotas: true
@@ -171,7 +185,7 @@ struct AccountListCommand: AsyncParsableCommand {
                 for acct in initialAccounts {
                     let probed = probeAccountIdentity(
                         plugin: item,
-                        command: item.defaultCommand,
+                        command: probeCommand,
                         configRoot: acct.path,
                         isDefault: false,
                         includeQuotas: true
@@ -238,15 +252,25 @@ struct AccountListCommand: AsyncParsableCommand {
     ) -> (rows: [JSONValue], humanLines: [String]) {
         let resolvedDefaultPath = defaultPath ?? plugin.defaultHomeDirectory().path
         let customAPIGlobalDefault: String? = {
-            guard
+            if
                 let candidate = (pluginSettings?["default_provider_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                 !candidate.isEmpty,
-                !ManagedSubscriptionProviderID.isOfficialSubscription(candidate, pluginID: plugin.pluginID),
-                let providers = pluginSettings?["providers"] as? [[String: Any]],
-                providers.contains(where: { ($0["id"] as? String) == candidate }) else {
-                return nil
+                !ManagedSubscriptionProviderID.isOfficialSubscription(candidate, pluginID: plugin.pluginID) {
+                if plugin == .antigravity && (candidate == "adc" || candidate == "gemini") {
+                    return candidate
+                }
+                if let providers = pluginSettings?["providers"] as? [[String: Any]],
+                   providers.contains(where: { ($0["id"] as? String) == candidate }) {
+                    return candidate
+                }
             }
-            return candidate
+            if plugin == .antigravity,
+               store.defaultAccountID[plugin.pluginID] == nil,
+               let legacy = (pluginSettings?["native_authentication"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               legacy == "gemini" || legacy == "adc" {
+                return legacy
+            }
+            return nil
         }()
 
         let effectiveSelection = try? AgentRunCommand.resolveLaunchSelection(
@@ -326,8 +350,8 @@ struct AccountUseCommand: AsyncParsableCommand {
         commandName: "use",
         abstract: "Set the global default subscription account or bind it to the current directory (--here)"
     )
-    @Argument(help: "Plugin ID: codex or claude-code") var pluginID: String
-    @Argument(help: "Account alias, short ID (c1/k1), provider ID (openai:c1), or 'default'") var target: String
+    @Argument(help: "Plugin ID: codex, claude-code, or antigravity") var pluginID: String
+    @Argument(help: "Account alias, short ID (c1/k1/g1), provider ID (openai:c1, anthropic:k1, google:g1), or 'default'") var target: String
     @Flag(name: .long, help: "Bind this account to the current working directory instead of changing the global default") var here = false
     @OptionGroup var options: GlobalOptions
 
@@ -402,7 +426,7 @@ struct AccountRemoveCommand: AsyncParsableCommand {
         commandName: "rm",
         abstract: "Remove a managed account from accounts.json (preserves files unless --purge-dir is interactively confirmed)"
     )
-    @Argument(help: "Plugin ID: codex or claude-code") var pluginID: String
+    @Argument(help: "Plugin ID: codex, claude-code, or antigravity") var pluginID: String
     @Argument(help: "Account alias, short ID, or provider ID") var target: String
     @Flag(name: .customLong("purge-dir"), help: "Also delete the isolated directory (requires interactive TTY confirmation)") var purgeDir = false
     @OptionGroup var options: GlobalOptions
@@ -494,14 +518,11 @@ func probeAccountIdentity(
     includeQuotas: Bool = false
 ) -> ProbedAccountIdentity {
     var env = ProcessInfo.processInfo.environment
-    for key in plugin.unsetAPIEnvironmentKeys {
-        env.removeValue(forKey: key)
-    }
-    if isDefault {
-        env.removeValue(forKey: plugin.homeEnvironmentVariable)
-    } else {
-        env[plugin.homeEnvironmentVariable] = configRoot
-    }
+    plugin.applySubscriptionEnvironment(
+        to: &env,
+        configDirectoryPath: configRoot,
+        usesDefaultDirectory: isDefault
+    )
 
     switch plugin {
     case .codex:
@@ -603,6 +624,22 @@ func probeAccountIdentity(
             return ProbedAccountIdentity(loggedIn: loggedIn, hint: email, identityKey: key)
         }
         return ProbedAccountIdentity(loggedIn: false, hint: nil, identityKey: nil)
+
+    case .antigravity:
+        let probed = AntigravityAccountProbe.probe(
+            command: command,
+            configRoot: configRoot,
+            isDefault: isDefault,
+            includeQuotas: includeQuotas,
+            baseEnvironment: env,
+            timeout: includeQuotas ? 30 : 15
+        )
+        return ProbedAccountIdentity(
+            loggedIn: probed.loggedIn,
+            hint: probed.hint,
+            identityKey: probed.identityKey,
+            quotaSummary: probed.quotaSummary
+        )
     }
 }
 
@@ -647,10 +684,16 @@ func clearCustomAPIDefaultInPluginSettings(pluginID: String, settingsURL: URL? =
     guard var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         throw VaultError.processFailure("Failed to parse \(pluginID) settings at \(url.path) while clearing custom API default.")
     }
-    guard root["default_provider_id"] != nil else {
+    let hasDefault = root["default_provider_id"] != nil
+    let hasLegacyNativeAuth = pluginID == ManagedAccountPlugin.antigravity.pluginID
+        && !((root["native_authentication"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    guard hasDefault || hasLegacyNativeAuth else {
         return
     }
     root.removeValue(forKey: "default_provider_id")
+    if hasLegacyNativeAuth {
+        root.removeValue(forKey: "native_authentication")
+    }
     let encoded: Data
     do {
         encoded = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
