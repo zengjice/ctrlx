@@ -59,15 +59,15 @@ flowchart LR
 
 | 场景 | 角色 | 步骤与完成策略 | 循环与退出 |
 | --- | --- | --- | --- |
-| **Feature** | Developer, Reviewer | `Define acceptance`（explicit, finish）→ `Review design`（Reviewer, explicit, textAndAttachments）→ `Implement and verify`（Dev, auto）→ `Review`（Reviewer, omit）→ `Judge findings`（Dev, explicit）-.-> `Repair`（Dev, auto） | `Review → Repair` 最多 5 轮；`exit-loop` 到 `Delivery`（auto）或 `Commit`（explicit） |
-| **Bugfix** | Developer, Reviewer | `Reproduce`（explicit, finish）-.-> `Fix and retest`（auto）；两者同连 `Review`（firstRoundOnly textAndAttachments）→ `Judge` -.-> `Repair` | 最多 5 轮；`exit-loop` 到 `Delivery` / `Commit` |
-| **Hotfix** | Developer, Reviewer | `Check affected release`（explicit, finish）-.-> `Prepare minimal patch`（auto）；两者同连 `Review` → `Judge` -.-> `Repair` | 最多 2 轮；`exit-loop` 到 `Delivery` / `Commit` |
-| **Refactor** | Developer, Reviewer | `Capture contract`（explicit, finish）-.-> `Refactor and compare`（auto）；两者同连 `Review` → `Judge` -.-> `Repair` | 最多 5 轮；`exit-loop` 到 `Delivery` / `Commit` |
-| **Performance** | Developer, Reviewer | `Measure baseline`（explicit, finish）-.-> `Optimize and measure`（auto）；两者同连 `Review` → `Judge` -.-> `Repair` | 最多 5 轮；`exit-loop` 到 `Delivery` / `Commit` |
+| **Feature** | Developer, Reviewer | `Define acceptance`（explicit, finish）→ `Review design`（Reviewer, explicit, textAndAttachments）→ `Implement and verify`（Dev, auto）→ `Review`（Reviewer, omit）→ `Judge findings`（Dev, explicit）-.-> `Repair`（Dev, auto） | `Review → Repair` 最多 30 轮；`exit-loop` 到 `Delivery`（auto）或 `Commit`（explicit） |
+| **Bugfix** | Developer, Reviewer | `Reproduce`（explicit, finish）-.-> `Fix and retest`（auto）；两者同连 `Review`（firstRoundOnly textAndAttachments）→ `Judge` -.-> `Repair` | 最多 20 轮；`exit-loop` 到 `Delivery` / `Commit` |
+| **Hotfix** | Developer, Reviewer | `Check affected release`（explicit, finish）-.-> `Prepare minimal patch`（auto）；两者同连 `Review` → `Judge` -.-> `Repair` | 最多 10 轮；`exit-loop` 到 `Delivery` / `Commit` |
+| **Refactor** | Developer, Reviewer | `Capture contract`（explicit, finish）-.-> `Refactor and compare`（auto）；两者同连 `Review` → `Judge` -.-> `Repair` | 最多 20 轮；`exit-loop` 到 `Delivery` / `Commit` |
+| **Performance** | Developer, Reviewer | `Measure baseline`（explicit, finish）-.-> `Optimize and measure`（auto）；两者同连 `Review` → `Judge` -.-> `Repair` | 最多 20 轮；`exit-loop` 到 `Delivery` / `Commit` |
 | **Investigation** | Investigator | `Collect evidence`（explicit, finish）-.-> `Test hypotheses`（auto） | 无循环 |
 | **Code Review** | Reviewer | 单步 `Review changes`（auto, textAndAttachments） | 无循环 |
 | **Release**（默认） | Release Manager, Verifier | `Confirm scope`（explicit, finish）-.-> `Prepare candidate`（auto）；两者同连 `Verify candidate`（Verifier, auto, textAndAttachments） | 无循环 |
-| **Release**（`--publish`） | Release Manager, Verifier | `Confirm scope`（explicit, finish）-.-> `[Prepare candidate → Verify candidate]`（最多 3 轮）==▶ `Approve publication`（默认 `requiresArtifacts: true`，可通过 `--no-artifacts` 或编辑器关闭）→ `Publish once` → `Verify publication` | `Verify candidate` 阻塞时回流 `Prepare candidate`；通过时 `exit-loop` 进入审批 |
+| **Release**（`--publish`） | Release Manager, Verifier | `Confirm scope`（explicit, finish）-.-> `[Prepare candidate → Verify candidate]`（最多 10 轮）==▶ `Approve publication`（默认 `requiresArtifacts: true`，可通过 `--no-artifacts` 或编辑器关闭）→ `Publish once` → `Verify publication` | `Verify candidate` 阻塞时回流 `Prepare candidate`；通过时 `exit-loop` 进入审批 |
 
 ### 2.3 场景化 `Review` 门禁与通用争议裁决闭环（Template v3，保持 ≤80 词预算）
 

@@ -3,7 +3,7 @@ import Foundation
 /// These presets expand into ordinary, editable workflows. No scenario identifier
 /// or installation-specific Agent binding is needed by the scheduler.
 public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, Sendable {
-    public static let currentVersion = 4
+    public static let currentVersion = 5
 
     case feature
     case bugfix
@@ -92,6 +92,19 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         case .development: ["commit"]
         case .delivery: ["publish", "no-artifacts"]
         case .analysis: []
+        }
+    }
+
+    public func defaultMaximumRounds(publish: Bool = false) -> Int? {
+        switch self {
+        case .feature: 30
+        case .bugfix,
+             .refactor,
+             .performance: 20
+        case .hotfix: 10
+        case .release: publish ? 10 : nil
+        case .investigation,
+             .codeReview: nil
         }
     }
 
@@ -203,7 +216,9 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
                 append(approve, includesResult: true)
                 step("Publish once", Self.releasePublishPrompt(requiresArtifacts: requiresArtifacts))
                 step("Verify publication", "Read only. Check the actual target against approved artifacts and receipts. Report verified results, uncertainty and recovery needs. Never republish.", review: true)
-                definition.loop = .init(finalNodeID: verify, maximumRounds: 3, entryNodeID: prepare, includesResult: true, exitNodeID: approve.id)
+                if let maximumRounds = defaultMaximumRounds(publish: true) {
+                    definition.loop = .init(finalNodeID: verify, maximumRounds: maximumRounds, entryNodeID: prepare, includesResult: true, exitNodeID: approve.id)
+                }
             } else {
                 let verify = step("Verify candidate", "Independently verify scope, commit, channel, applicable signatures, artifact paths and hashes, tests, risks and rollback. \(candidateOnly) \(deliverable)", review: true, task: .textAndAttachments)
                 definition.edges.append(.init(source: scope, target: verify, includesResult: true))
@@ -257,7 +272,9 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             )
             definition.nodes.append(final)
             definition.edges.append(.init(source: review, target: final.id))
-            definition.loop = .init(finalNodeID: repair, maximumRounds: self == .hotfix ? 2 : 5, entryNodeID: review, exitNodeID: final.id)
+            if let maximumRounds = defaultMaximumRounds() {
+                definition.loop = .init(finalNodeID: repair, maximumRounds: maximumRounds, entryNodeID: review, exitNodeID: final.id)
+            }
         }
         try AgentWorkflowWire.validate(definition)
         return definition

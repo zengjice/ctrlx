@@ -215,7 +215,7 @@
             try await wait { start != nil }
             let definition = try #require(saved)
             #expect(definition.initialInput == task)
-            #expect(definition.name == "Bugfix rollout" && definition.loop?.maximumRounds == 5)
+            #expect(definition.name == "Bugfix rollout" && definition.loop?.maximumRounds == 20)
             #expect(definition.template?.scenarioID == AgentWorkflowScenario.bugfix.id)
             #expect(definition.tags == [AgentWorkflowScenario.bugfix.id])
             #expect(start?.id == definition.id && start?.revision == 7 && start?.scenarioID == AgentWorkflowScenario.bugfix.id)
@@ -444,12 +444,13 @@
             try await wait { !window.sheets.isEmpty }
             let library = try #require(window.sheets.first)
             try await click("workflow-scenario-hotfix", in: library)
+            try await wait { element("Repeats for up to 10 rounds. Approval exits directly to Delivery.", in: library, attributeName: "accessibilityValue") != nil }
             try await click("workflow-apply-scenario", in: library)
             try await wait { window.sheets.isEmpty }
             try await click("workflow-editor-save", in: window)
             try await wait { saved != nil }
             let value = try #require(saved)
-            #expect(value.template?.scenarioID == AgentWorkflowScenario.hotfix.id && value.loop?.maximumRounds == 2)
+            #expect(value.template?.scenarioID == AgentWorkflowScenario.hotfix.id && value.loop?.maximumRounds == 10)
             #expect(value.instance(for: value.agents[0].id, in: agents)?.id == agents[0].id)
             #expect(value.instance(for: value.agents[1].id, in: agents)?.id == agents[1].id)
         }
@@ -1570,7 +1571,7 @@
             #expect(value.entryNodeID == nodes[0].id)
             #expect(value.entryNodeID(round: 2) == nodes[repeating ? 1 : 0].id)
             #expect(value.loop?.finalNodeID == nodes[2].id)
-            #expect(value.loop?.maximumRounds == 5)
+            #expect(value.loop?.maximumRounds == 20)
         }
 
         private func frame(_ object: NSObject) throws -> CGRect {

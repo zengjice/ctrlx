@@ -167,13 +167,21 @@ public struct AgentWorkflowEdge: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct AgentWorkflowLoop: Codable, Equatable, Sendable {
+    public static let defaultMaximumRounds = 20
+
     public var finalNodeID: UUID
     public var maximumRounds: Int
     public var entryNodeID: UUID?
     public var includesResult: Bool
     public var exitNodeID: UUID?
 
-    public init(finalNodeID: UUID, maximumRounds: Int = 5, entryNodeID: UUID? = nil, includesResult: Bool = true, exitNodeID: UUID? = nil) {
+    public init(
+        finalNodeID: UUID,
+        maximumRounds: Int = Self.defaultMaximumRounds,
+        entryNodeID: UUID? = nil,
+        includesResult: Bool = true,
+        exitNodeID: UUID? = nil
+    ) {
         self.finalNodeID = finalNodeID
         self.maximumRounds = maximumRounds
         self.entryNodeID = entryNodeID

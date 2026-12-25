@@ -441,7 +441,7 @@ struct AgentWorkflowEditor: View {
                                     ForEach(draft.nodes.filter { !draft.afterLoopNodeIDs.contains($0.id) }) { Text(stepTitle($0)).tag($0.id) }
                                 }
                                 Toggle("Include final output on repeat", isOn: Binding(get: { draft.loop?.includesResult ?? true }, set: { draft.loop?.includesResult = $0 }))
-                                TextField("Maximum rounds", value: Binding(get: { draft.loop?.maximumRounds ?? 5 }, set: { draft.loop?.maximumRounds = $0 }), format: .number)
+                                TextField("Maximum rounds", value: Binding(get: { draft.loop?.maximumRounds ?? AgentWorkflowLoop.defaultMaximumRounds }, set: { draft.loop?.maximumRounds = $0 }), format: .number)
                                 Text("Later rounds start at Repeat from. Final step ends a round. An after-loop step waits for approval. The round limit pauses the workflow.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
@@ -910,8 +910,7 @@ struct AgentWorkflowEditor: View {
         error = nil
     }
 
-    @ViewBuilder
-    private var awaitingNewAgentNotice: some View {
+    @ViewBuilder private var awaitingNewAgentNotice: some View {
         Text("Waiting for the new Agent to appear before saving. Complete any setup in its terminal, refresh Agents, or choose another Agent.")
             .font(.caption).foregroundStyle(.orange)
             .accessibilityIdentifier("workflow-editor-awaiting-new-agent")
