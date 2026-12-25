@@ -46,6 +46,7 @@ enum WorkspaceAgentCapture {
         pane.agent = nil
         pane.agentIdentity = nil
         pane.unavailableAgentReason = nil
+        pane.manualResumeBlockedReason = nil
         return true
     }
 
@@ -53,10 +54,17 @@ enum WorkspaceAgentCapture {
         pane.unavailableAgentReason = reason
     }
 
+    static func recordManualResumeBlocked(_ reason: String, in pane: inout WorkspaceRecoveryPane) {
+        pane.agent = nil
+        pane.unavailableAgentReason = reason
+        pane.manualResumeBlockedReason = reason
+    }
+
     static func record(_ descriptor: AgentResumeDescriptor, identity: AgentSessionIdentity, in pane: inout WorkspaceRecoveryPane) {
         pane.agent = descriptor
         recordIdentity(identity, in: &pane)
         pane.unavailableAgentReason = nil
+        pane.manualResumeBlockedReason = nil
     }
 
     static func recordIdentity(_ identity: AgentSessionIdentity, in pane: inout WorkspaceRecoveryPane) {

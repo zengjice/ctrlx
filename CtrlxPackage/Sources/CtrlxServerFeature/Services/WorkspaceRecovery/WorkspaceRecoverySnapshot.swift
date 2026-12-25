@@ -242,6 +242,9 @@ struct WorkspaceRecoveryPane: Codable, Equatable, Sendable {
     /// A recognized Agent whose conversation could not be verified must never silently
     /// become an auto-launched new conversation at the same directory.
     var unavailableAgentReason: String?
+    /// Non-sensitive refusal reason recorded when capture rejected an unsafe Agent
+    /// configuration; prevents history reconstruction from bypassing the refusal.
+    var manualResumeBlockedReason: String?
 }
 
 /// Geometry retains proportions; leaves use persistent identities, not recycled tmux IDs.

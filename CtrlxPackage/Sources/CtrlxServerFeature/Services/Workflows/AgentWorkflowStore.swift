@@ -180,6 +180,76 @@ struct AgentWorkflowPendingReceipt: Codable, Equatable, Sendable {
         return completion
     }
 
+    private static func completionRank(
+        _ event: PluginWorkflowEvent,
+        effectiveTimestamp: Date,
+        sequenceIndex: Int
+    ) -> (Int, TimeInterval, Int, Int, Int, String) {
+        let isFailed = event.kind == .failed ? 1 : 0
+        let isFinal = !event.hasPendingWork ? 1 : 0
+        let kindRank = switch event.kind {
+        case .failed: 3
+        case .stopCandidate: 2
+        case .interrupted: 1
+        case .submitted: 0
+        }
+        return (isFailed, effectiveTimestamp.timeIntervalSinceReferenceDate, isFinal, kindRank, sequenceIndex, event.text)
+    }
+
+    func resolvedCompletionEvidence(
+        for targetTurn: PluginWorkflowTurn
+    ) -> (event: PluginWorkflowEvent, writer: AgentWorkflowInstance?)? {
+        var candidates: [(event: PluginWorkflowEvent, writer: AgentWorkflowInstance?, effectiveTimestamp: Date, sequenceIndex: Int)] = []
+        let direct = completion(for: targetTurn)
+        let directTimestamp = direct != nil ? completionHookStartedAt : nil
+        if let direct {
+            candidates.append((direct, nil, directTimestamp ?? .distantPast, -1))
+        }
+        if let events = continuationCompletions, !events.isEmpty {
+            for (index, entry) in events.enumerated() {
+                guard
+                    entry.event.kind != .submitted,
+                    entry.writer.conversationID == conversationID,
+                    AgentReplyEvidence.turn(entry.event, id: targetTurn.nativeTurnID, path: targetTurn.transcriptPath) else {
+                    continue
+                }
+                if let resumedAt = resumedHookStartedAt {
+                    guard let startedAt = entry.startedAt, startedAt > resumedAt else { continue }
+                } else if stopBoundary?.nativeRecord == true, entry.event.kind == .stopCandidate, !entry.event.hasPendingWork {
+                    continue
+                } else if let submittedAt = submittedHookStartedAt, let startedAt = entry.startedAt {
+                    guard startedAt >= submittedAt else { continue }
+                }
+                if
+                    entry.event.kind != .failed,
+                    let directTimestamp,
+                    let startedAt = entry.startedAt,
+                    startedAt < directTimestamp {
+                    continue
+                }
+                let effectiveTimestamp = entry.startedAt ?? directTimestamp ?? .distantPast
+                candidates.append((entry.event, entry.writer, effectiveTimestamp, index))
+            }
+        }
+        guard
+            let best = candidates.max(by: {
+                Self.completionRank($0.event, effectiveTimestamp: $0.effectiveTimestamp, sequenceIndex: $0.sequenceIndex)
+                    < Self.completionRank($1.event, effectiveTimestamp: $1.effectiveTimestamp, sequenceIndex: $1.sequenceIndex)
+            }) else { return nil }
+        return (best.event, best.writer)
+    }
+
+    func resolvedCompletion(for targetTurn: PluginWorkflowTurn) -> PluginWorkflowEvent? {
+        resolvedCompletionEvidence(for: targetTurn)?.event
+    }
+
+    func hasUnresolvedBackgroundTurn(for targetTurn: PluginWorkflowTurn) -> Bool {
+        if let resolved = resolvedCompletion(for: targetTurn) {
+            return resolved.hasPendingWork && resolved.kind != .failed
+        }
+        return backgroundTurn == targetTurn
+    }
+
     func submissionReference(
         for invocation: AgentWorkflowInvocation,
         pluginID: String
@@ -392,16 +462,108 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         }
     }
 
-    /// True when the invocation's current result turn already received a non-background
-    /// completion candidate (e.g. a final `stopCandidate` awaiting transcript verification).
+    func hasActiveApproval(for invocation: AgentWorkflowInvocation, in run: AgentWorkflowRun) -> Bool {
+        if let agentID = run.instance(for: invocation)?.agentID {
+            return hasActiveApproval(for: invocation.id, agentID: agentID, in: run)
+        }
+        return activeApprovalNotifications(for: run).contains { $0.invocationID == invocation.id }
+    }
+
+    static func isSettledInterruption(
+        _ event: PluginWorkflowEvent,
+        for invocation: AgentWorkflowInvocation
+    ) -> Bool {
+        invocation.nativeTurnID != nil
+            && event.kind == .interrupted
+            && invocation.interruptedTurnID == event.nativeTurnID
+            && invocation.interruptionContinued != true
+    }
+
+    /// True when the invocation already has unresolved final completion evidence
+    /// (not merely a bare `.submitted` receipt or an already-settled interruption)
+    /// that must be reconciled rather than discarded by retry.
     func hasPendingFinalCompletion(for invocation: AgentWorkflowInvocation) -> Bool {
-        guard
-            let turnID = invocation.resultTurnID, !turnID.isEmpty,
-            let path = invocation.resultTranscriptPath, !path.isEmpty,
-            let completion = pendingReceipts?[invocation.id]?.completion(for: .init(nativeTurnID: turnID, transcriptPath: path)) else {
+        let receipt = pendingReceipts?[invocation.id]
+        if invocation.nativeTurnID == nil {
+            if let receipt {
+                if let completion = receipt.resolvedCompletion(for: receipt.turn), !completion.hasPendingWork {
+                    return true
+                }
+                if receipt.continuationFailure != nil || receipt.continuations?.contains(where: { $0.isRetired != true }) == true {
+                    return true
+                }
+            }
+            if
+                let early = earlyCompletions?[invocation.id],
+                early.contains(where: { !$0.event.hasPendingWork }) {
+                return true
+            }
             return false
         }
-        return !completion.hasPendingWork
+        guard
+            let turnID = invocation.resultTurnID, !turnID.isEmpty,
+            let path = invocation.resultTranscriptPath, !path.isEmpty else {
+            return false
+        }
+        let turn = PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
+        if
+            let completion = receipt?.resolvedCompletion(for: turn),
+            !completion.hasPendingWork,
+            !Self.isSettledInterruption(completion, for: invocation) {
+            return true
+        }
+        if
+            let early = earlyCompletions?[invocation.id],
+            early.contains(where: {
+                !$0.event.hasPendingWork
+                    && AgentReplyEvidence.turn($0.event, id: turnID, path: path)
+                    && !Self.isSettledInterruption($0.event, for: invocation)
+            }) {
+            return true
+        }
+        return false
+    }
+
+    /// Returns the invocation's active turn (`resultTurnID`/`resultTranscriptPath`
+    /// when accepted, or `receipt.turn` when unaccepted).
+    func activeTurn(for invocation: AgentWorkflowInvocation) -> PluginWorkflowTurn? {
+        if invocation.nativeTurnID == nil {
+            return pendingReceipts?[invocation.id]?.turn
+        }
+        guard
+            let turnID = invocation.resultTurnID, !turnID.isEmpty,
+            let path = invocation.resultTranscriptPath, !path.isEmpty else {
+            return nil
+        }
+        return PluginWorkflowTurn(nativeTurnID: turnID, transcriptPath: path)
+    }
+
+    /// Returns the invocation's active unresolved background turn (direct or
+    /// buffered in `continuationCompletions`), or `nil` when absent or already
+    /// superseded by a final completion or failure event.
+    func unresolvedBackgroundTurn(for invocation: AgentWorkflowInvocation) -> PluginWorkflowTurn? {
+        guard !hasPendingFinalCompletion(for: invocation) else { return nil }
+        guard let receipt = pendingReceipts?[invocation.id], let turn = activeTurn(for: invocation) else {
+            return nil
+        }
+        return receipt.hasUnresolvedBackgroundTurn(for: turn) ? turn : nil
+    }
+
+    /// True when the invocation has an active background Stop (`hasPendingWork == true`)
+    /// for its current turn (accepted or unaccepted, direct or buffered) that has
+    /// not been superseded by a final completion or failure event.
+    func hasUnresolvedBackgroundCompletion(for invocation: AgentWorkflowInvocation) -> Bool {
+        guard !hasPendingFinalCompletion(for: invocation) else { return false }
+        if unresolvedBackgroundTurn(for: invocation) != nil {
+            return true
+        }
+        if
+            invocation.nativeTurnID == nil,
+            let early = earlyCompletions?[invocation.id],
+            early.contains(where: { $0.event.hasPendingWork }) {
+            return true
+        }
+        return false
     }
 
     func existingStart(
@@ -460,7 +622,7 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             guard let id = invocation.resultTurnID, let path = invocation.resultTranscriptPath else { return nil }
             turn = .init(nativeTurnID: id, transcriptPath: path)
         }
-        guard let event = receipt.completion(for: turn), event.kind == .failed else { return nil }
+        guard let event = receipt.resolvedCompletion(for: turn), event.kind == .failed else { return nil }
         if event.nativeTurnID == invocation.interruptedTurnID, invocation.interruptionContinued != true {
             return nil
         }
@@ -868,7 +1030,7 @@ actor AgentWorkflowStore {
         try commit(archive)
     }
 
-    private func revokeWrites(in run: AgentWorkflowRun) {
+    func revokeWrites(in run: AgentWorkflowRun) {
         for call in run.invocations where call.round == run.round {
             writeAuthorizations.removeValue(forKey: call.id)?.revoke()
             continuationAuthorizations.removeValue(forKey: call.id)?.authorization.revoke()
@@ -969,12 +1131,16 @@ actor AgentWorkflowStore {
                 let invocation = execution.run.invocations.first(where: { $0.id == result.invocationID }),
                 let path = invocation.resultTranscriptPath {
                 let turn = PluginWorkflowTurn(nativeTurnID: id, transcriptPath: path)
-                guard receipt.backgroundTurn != turn, receipt.completion(for: turn)?.corroboratesAnswer(result.text) != false else {
+                let resolved = receipt.resolvedCompletion(for: turn)
+                guard
+                    !receipt.hasUnresolvedBackgroundTurn(for: turn),
+                    resolved?.kind != .failed,
+                    resolved?.corroboratesAnswer(result.text) != false else {
                     throw AgentWorkflowError("The Agent's final reply does not match its latest completion event.")
                 }
                 if receipt.resumedHookStartedAt != nil, let previous = receipt.stopBoundary {
                     guard
-                        receipt.completion(for: turn)?.corroboratesAnswer(result.text) == true,
+                        resolved?.corroboratesAnswer(result.text) == true,
                         nativeEnd?.follows(previous) == true else {
                         throw AgentWorkflowError("The Agent's final reply does not match this continuation.")
                     }
@@ -1647,7 +1813,15 @@ actor AgentWorkflowStore {
         return authorization
     }
 
-    func resume(runID: UUID, expectedRevision: Int, roundLimit: Int?, now: Date, automaticInputs: [UUID: AutomaticInput] = [:], retry: AgentWorkflowRetryPolicy.Candidate? = nil) throws -> AgentWorkflowRun {
+    func resume(
+        runID: UUID,
+        expectedRevision: Int,
+        roundLimit: Int?,
+        now: Date,
+        automaticInputs: [UUID: AutomaticInput] = [:],
+        retry: AgentWorkflowRetryPolicy.Candidate? = nil,
+        reboundInterrupted: [UUID: AgentWorkflowInstance] = [:]
+    ) throws -> AgentWorkflowRun {
         let archive = try load()
         guard let current = archive.runs.first(where: { $0.id == runID }) else {
             throw AgentWorkflowError("The workflow run does not exist.")
@@ -1683,7 +1857,12 @@ actor AgentWorkflowStore {
             if let failure = archive.pendingFailure(in: execution.run) {
                 execution.pause(reason: failure.text)
             } else {
-                try execution.resume(instances: archive.instances, roundLimit: roundLimit, now: now)
+                try execution.resume(
+                    instances: archive.instances,
+                    roundLimit: roundLimit,
+                    now: now,
+                    reboundInterrupted: reboundInterrupted
+                )
             }
         }
         // No await: schedulers cannot observe the resumed run through this actor

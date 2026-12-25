@@ -299,6 +299,14 @@ struct WorkspaceAgentProcessTests {
         #expect(parsed.arguments == argv)
         #expect(parsed.configurationRoots == ["CODEX_HOME": "/private/codex", "TRAE_HOME": "/private/traex", "CLAUDE_CONFIG_DIR": "/private/claude"])
         #expect(parsed.providerID == "custom")
+        #expect(!parsed.hasGeminiAPIKey)
+
+        let withEnvGemini = try WorkspaceAgentProcessArguments.parse(arguments(["agy"], environment: ["GEMINI_API_KEY=raw-env-secret", "PATH=/bin"], executable: "/tools/agy"))
+        #expect(withEnvGemini.hasGeminiAPIKey)
+        #expect(withEnvGemini.providerID == nil)
+        #expect(!withEnvGemini.configurationRoots.values.contains("raw-env-secret"))
+        let emptyEnvGemini = try WorkspaceAgentProcessArguments.parse(arguments(["agy"], environment: ["GEMINI_API_KEY=", "PATH=/bin"], executable: "/tools/agy"))
+        #expect(!emptyEnvGemini.hasGeminiAPIKey)
     }
 
     @Test("Relative, conflicting or truncated process evidence is rejected")

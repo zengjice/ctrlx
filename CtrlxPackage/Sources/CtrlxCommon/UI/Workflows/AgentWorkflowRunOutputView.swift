@@ -42,8 +42,9 @@ struct AgentWorkflowRunOutputView: View {
                 }
             }
             if invocation.operatorConfirmedAt != nil {
-                Text("Saved reply confirmed by operator; original background completion was not verified.")
+                Text("Reply confirmed by operator; native Stop completion was not verified.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("workflow-operator-confirmed-output-notice")
             }
             if let text {
                 if text.isEmpty {

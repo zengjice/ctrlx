@@ -105,6 +105,26 @@ extension AgentWorkflowService {
             _ = try await refreshInstancesCatalog()
             let run = try await backgroundRecovery.acceptBackgroundResult(runID: runID, invocationID: invocationID, expectedRevision: revision, sha256: sha256)
             response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+        case let .retryUncertainStep(runID, invocationID, revision):
+            let run = try await retryUncertainStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
+            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+        case let .latestReply(runID, invocationID, offset):
+            guard let backgroundRecovery else { throw AgentWorkflowError("Latest reply review is unavailable on this Host.") }
+            _ = try await refreshInstancesCatalog()
+            let proof = try await backgroundRecovery.latestReply(runID: runID, invocationID: invocationID)
+            response.latestReply = proof.descriptor
+            response.text = try Self.textPage(proof.reply.text, offset: offset)
+        case let .acceptLatestReply(runID, invocationID, revision, turnID, sha256):
+            guard let backgroundRecovery else { throw AgentWorkflowError("Latest reply review is unavailable on this Host.") }
+            _ = try await refreshInstancesCatalog()
+            let run = try await backgroundRecovery.acceptLatestReply(
+                runID: runID,
+                invocationID: invocationID,
+                expectedRevision: revision,
+                turnID: turnID,
+                sha256: sha256
+            )
+            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
         case let .resume(id, revision, roundLimit):
             let run = try await resume(runID: id, expectedRevision: revision, roundLimit: roundLimit)
             response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
@@ -132,10 +152,38 @@ extension AgentWorkflowService {
         if let runID = response.run?.summary.id {
             let current = try await snapshot()
             response.run?.notification = current.notification(for: runID)
-            if backgroundRecovery != nil, let run = current.runs.first(where: { $0.id == runID }), run.status == .paused {
-                response.backgroundResultInvocationIDs = run.invocations.filter { call in
-                    call.round == run.round && call.status == .uncertain && current.pendingReceipts?[call.id]?.backgroundTurn != nil
-                }.map(\.id)
+            if let run = current.runs.first(where: { $0.id == runID }), run.status == .paused {
+                if let backgroundRecovery {
+                    let verifiableBackgroundIDs = await backgroundRecovery.verifiableBackgroundResultInvocationIDs(in: run, archive: current)
+                    response.backgroundResultInvocationIDs = verifiableBackgroundIDs
+                    let backgroundSet = Set(verifiableBackgroundIDs)
+                    let recoverable = backgroundRecovery.recoverableUncertainInvocationIDs(
+                        in: run, archive: current, verifiableBackgroundIDs: backgroundSet
+                    )
+                    response.recoverableUncertainInvocationIDs = recoverable.isEmpty ? nil : recoverable
+                    let latestReplies = await backgroundRecovery.latestReplyInvocationIDs(
+                        in: run, archive: current, verifiableBackgroundIDs: backgroundSet
+                    )
+                    response.latestReplyInvocationIDs = latestReplies.isEmpty ? nil : latestReplies
+                } else {
+                    let recoverable: [UUID] = run.pendingApproval == nil ? run.invocations.compactMap { call -> UUID? in
+                        let receipt = current.pendingReceipts?[call.id]
+                        guard
+                            call.round == run.round,
+                            let node = run.definition.nodes.first(where: { $0.id == call.nodeID }),
+                            node.kind == .agent,
+                            !run.definition.requiresApproval(node.id),
+                            run.invocations.last(where: { $0.nodeID == call.nodeID && $0.round == run.round })?.id == call.id,
+                            call.status == .uncertain || (call.status == .running && call.interruptedTurnID != nil),
+                            !current.hasUnresolvedBackgroundCompletion(for: call),
+                            receipt?.continuationFailure == nil,
+                            receipt?.continuations?.contains(where: { $0.isRetired != true }) != true,
+                            !current.hasPendingFinalCompletion(for: call),
+                            !current.hasActiveApproval(for: call, in: run) else { return nil }
+                        return call.id
+                    } : []
+                    response.recoverableUncertainInvocationIDs = recoverable.isEmpty ? nil : recoverable
+                }
             }
         }
         guard try JSONEncoder().encode(response).count <= AgentWorkflowWire.maximumEncodedBytes else {

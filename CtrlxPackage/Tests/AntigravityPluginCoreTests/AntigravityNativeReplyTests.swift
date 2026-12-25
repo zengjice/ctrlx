@@ -224,6 +224,156 @@ struct AntigravityNativeReplyTests {
         #expect(AntigravityPluginCore.questionPosition(["Question", "Question 1/1: Which implementation", "> 1. should the developer continue?", "esc Skip"], questions: request) == nil)
     }
 
+    @Test("Latest completed reply locks to the latest explicit turn and rejects incomplete or terminal-interrupted tails", arguments: ["incomplete-tool-call", "empty-latest-turn", "terminal-interrupted", "latest-settled"])
+    func latestCompletedReplyLocksToLatestExplicitTurn(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-latest-reply-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = NativeReplyHost()
+        let id = scenario == "terminal-interrupted" ? host.conversation : UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var rows = #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Original task"}"# + "\n"
+        rows += #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Old settled answer","tool_calls":[]}"# + "\n"
+        let stepCount: Int
+        switch scenario {
+        case "incomplete-tool-call":
+            rows += #"{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Follow up"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Calling tool","tool_calls":[{"name":"run_command"}]}"# + "\n"
+            stepCount = 4
+        case "empty-latest-turn":
+            rows += #"{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Follow up without reply"}"# + "\n"
+            stepCount = 3
+        case "terminal-interrupted":
+            stepCount = 2
+        default:
+            rows += #"{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Follow up"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"New final answer","tool_calls":[]}"# + "\n"
+            stepCount = 4
+        }
+        try Data(rows.utf8).write(to: log)
+        var db: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(id)','CASCADE_RUN_STATUS_IDLE',0,\(stepCount),'r1');", nil, nil, nil) == SQLITE_OK)
+
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        if scenario == "terminal-interrupted" {
+            await core.setReplyHost(host)
+        }
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let reply = try await core.latestCompletedReply(conversationID: id, afterNativeTurnID: "step-0", transcriptPath: log.path)
+            if scenario == "latest-settled" {
+                #expect(reply == .init(turnID: "step-2", text: "New final answer", isFollowUpTurn: true))
+            } else {
+                #expect(reply == nil)
+            }
+        }
+    }
+
+    @Test("Missing or corrupted transcript steps between original turn and tail fail closed so follow-up replies cannot be misattributed", arguments: ["missing-step", "corrupted-json", "missing-step-index"])
+    func transcriptGapOrCorruptedFollowUpFailsClosed(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-gap-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var rows = #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Original task"}"# + "\n"
+        rows += #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Working","tool_calls":[{"name":"run_command"}]}"# + "\n"
+        switch scenario {
+        case "corrupted-json":
+            rows += "{corrupted-user-input-line\n"
+        case "missing-step-index":
+            rows += #"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Follow up without step_index"}"# + "\n"
+        default:
+            break
+        }
+        rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Follow-up answer that must not belong to step-0","tool_calls":[]}"# + "\n"
+        try Data(rows.utf8).write(to: log)
+        var db: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(id)','CASCADE_RUN_STATUS_IDLE',0,4,'r1');", nil, nil, nil) == SQLITE_OK)
+
+        #expect(try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: log.path) == nil)
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let reply = try await core.latestCompletedReply(conversationID: id, afterNativeTurnID: "step-0", transcriptPath: log.path)
+            #expect(reply == nil)
+        }
+    }
+
+    @Test(
+        "Contiguous records with missing, unknown, or misclassified types fail closed while known AGY non-input records remain valid",
+        arguments: [
+            "missing-type",
+            "invalid-type",
+            "non-string-type",
+            "user-source-on-non-input",
+            "unknown-type-no-source",
+            "truncated-planner-reply",
+            "valid-known-non-input",
+        ]
+    )
+    func unclassifiableOrCorruptedRecordFailsClosed(scenario: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-agy-type-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID().uuidString.lowercased()
+        let log = root.appendingPathComponent("brain/\(id)/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var rows = #"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Original task"}"# + "\n"
+        rows += #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Working","tool_calls":[{"name":"run_command"}]}"# + "\n"
+        switch scenario {
+        case "missing-type":
+            rows += #"{"step_index":2,"source":"USER_EXPLICIT","content":"Follow up missing type"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Follow-up answer","tool_calls":[]}"# + "\n"
+        case "invalid-type":
+            rows += #"{"step_index":2,"type":"CORRUPTED_INPUT","source":"USER_EXPLICIT","content":"Follow up bad type"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Follow-up answer","tool_calls":[]}"# + "\n"
+        case "non-string-type":
+            rows += #"{"step_index":2,"type":14,"source":"USER_EXPLICIT","content":"Follow up numeric type"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Follow-up answer","tool_calls":[]}"# + "\n"
+        case "user-source-on-non-input":
+            rows += #"{"step_index":2,"type":"GENERIC","source":"USER_EXPLICIT","content":"Mislabeled follow up"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Follow-up answer","tool_calls":[]}"# + "\n"
+        case "unknown-type-no-source":
+            rows += #"{"step_index":2,"type":"UNCLASSIFIABLE_STEP","content":"Opaque"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Follow-up answer","tool_calls":[]}"# + "\n"
+        case "truncated-planner-reply":
+            rows += #"{"step_index":2,"type":"GENERIC","source":"MODEL","content":"tool output"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Partial","truncated_fields":["content"],"tool_calls":[]}"# + "\n"
+        default:
+            rows += #"{"step_index":2,"type":"GENERIC","source":"MODEL","content":"tool output"}"# + "\n"
+            rows += #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Original turn answer","tool_calls":[]}"# + "\n"
+        }
+        try Data(rows.utf8).write(to: log)
+        var db: OpaquePointer?
+        try #require(sqlite3_open(root.appendingPathComponent("conversation_summaries.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, "CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time); INSERT INTO conversation_summaries VALUES('\(id)','CASCADE_RUN_STATUS_IDLE',0,4,'r1');", nil, nil, nil) == SQLITE_OK)
+
+        let snapshot = try AntigravityNativeReplyReader.read(id: id, turn: "step-0", path: log.path)
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        try await withDependencies {
+            $0[AntigravityNativeReplyClient.self] = .liveValue
+        } operation: {
+            let reply = try await core.latestCompletedReply(conversationID: id, afterNativeTurnID: "step-0", transcriptPath: log.path)
+            if scenario == "valid-known-non-input" {
+                #expect(snapshot != nil)
+                #expect(reply == .init(turnID: "step-0", text: "Original turn answer", isFollowUpTurn: false))
+            } else if scenario == "truncated-planner-reply" {
+                #expect(snapshot?.answer == nil)
+                #expect(reply == nil)
+            } else {
+                #expect(snapshot == nil)
+                #expect(reply == nil)
+            }
+        }
+    }
+
     @Test("Narrow native questions retain wrapped options when the Skip hint is truncated")
     func narrowQuestionFooter() throws {
         let request = try #require(AntigravityPluginCore.questions([["question": "Which private implementation should be selected?", "options": ["Preserve the original Agent, saved history and workspace.", "Replace the existing task."]]]))

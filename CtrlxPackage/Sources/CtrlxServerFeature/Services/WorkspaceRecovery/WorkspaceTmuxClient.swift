@@ -387,7 +387,7 @@ actor WorkspaceTmuxRecovery {
     private func createSession(_ saved: WorkspaceRecoverySession, linking linked: WorkspaceRecoveryWindow?, serverID: String?) async throws -> String {
         guard let first = saved.windows.first, let pane = first.panes.first else { throw WorkspaceRecoveryError("The saved session is empty.") }
         let directoryAvailable = system.directoryExists(pane.directory)
-        let placeholder = !directoryAvailable || pane.agent != nil || pane.unavailableAgentReason != nil
+        let placeholder = !directoryAvailable || pane.agent != nil || pane.unavailableAgentReason != nil || pane.manualResumeBlockedReason != nil
         let config = await shell()
         let target = "=\(saved.name):"
         var args = [
@@ -484,7 +484,7 @@ actor WorkspaceTmuxRecovery {
         }
         if live == nil {
             let directoryAvailable = system.directoryExists(first.directory)
-            let placeholder = !directoryAvailable || first.agent != nil || first.unavailableAgentReason != nil
+            let placeholder = !directoryAvailable || first.agent != nil || first.unavailableAgentReason != nil || first.manualResumeBlockedReason != nil
             let target = "\(session.runtimeID):\(destination)"
             var args = ["new-window", "-d", "-t", target, "-n", saved.name, "-c", directoryAvailable ? first.directory : "/"]
             args += config.environment.flatMap { ["-e", $0] }
@@ -539,7 +539,7 @@ actor WorkspaceTmuxRecovery {
         guard let source = live.panes.first else { throw WorkspaceRecoveryError("The incomplete window has no shell.") }
         for pane in saved.panes where panes[pane.id] == nil {
             let directoryAvailable = system.directoryExists(pane.directory)
-            let placeholder = !directoryAvailable || pane.agent != nil || pane.unavailableAgentReason != nil
+            let placeholder = !directoryAvailable || pane.agent != nil || pane.unavailableAgentReason != nil || pane.manualResumeBlockedReason != nil
             var args = ["split-window", "-h", "-l", "1", "-t", source.runtimeID, "-c", directoryAvailable ? pane.directory : "/", "-P", "-F", "#{pane_id}"]
             args += config.environment.flatMap { ["-e", $0] }
             args += [

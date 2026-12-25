@@ -10,6 +10,7 @@ public struct AgentWorkflowContinuationBanner: View {
     @Environment(\.agentWorkflowNavigation) private var navigation
     @State private var changing = false
     @State private var error: String?
+    @State private var pendingRetryConfirmation: AgentWorkflowRetryConfirmation?
 
     public init(
         status: AgentWorkflowPaneStatus,
@@ -136,6 +137,25 @@ public struct AgentWorkflowContinuationBanner: View {
         })) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
+        .confirmationDialog(
+            "Continue workflow and retry failed steps?",
+            isPresented: Binding(get: { pendingRetryConfirmation != nil }, set: {
+                if !$0 {
+                    pendingRetryConfirmation = nil
+                }
+            })
+        ) {
+            if let confirmation = pendingRetryConfirmation {
+                Button("Continue and retry") {
+                    pendingRetryConfirmation = nil
+                    confirmResume(confirmedRetry: confirmation)
+                }
+                .disabled(changing || !endpoint.isConnected)
+                .accessibilityIdentifier("workflow-banner-confirm-continue-retry")
+            }
+        } message: {
+            Text(pendingRetryConfirmation?.message ?? "Failed steps in this round will be retried. Already succeeded steps will not be rerun.")
+        }
     }
 
     private func resume() {
@@ -148,7 +168,29 @@ public struct AgentWorkflowContinuationBanner: View {
                     throw AgentWorkflowError("The workflow run is no longer available.")
                 }
                 guard run.summary.status == .paused else { return }
+                if let confirmation = run.retryConfirmation(hostID: status.hostID) {
+                    pendingRetryConfirmation = confirmation
+                    return
+                }
                 _ = try await endpoint.request(.resume(status.runID, expectedRevision: run.summary.revision, roundLimit: nil), hostID: status.hostID)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func confirmResume(confirmedRetry: AgentWorkflowRetryConfirmation) {
+        guard !changing else { return }
+        changing = true
+        Task {
+            defer { changing = false }
+            do {
+                let response = try await endpoint.continueWorkflow(
+                    runID: status.runID,
+                    hostID: status.hostID,
+                    confirmedRetry: confirmedRetry
+                )
+                if let updated = response.run, updated.summary.status == .paused, let fresh = updated.retryConfirmation(hostID: status.hostID), fresh != confirmedRetry {
+                    pendingRetryConfirmation = fresh
+                }
             } catch { self.error = error.localizedDescription }
         }
     }

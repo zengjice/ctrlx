@@ -221,11 +221,11 @@ struct AgentWorkflowWireTests {
             ),
             expectedHostID: hostID
         )
-        #expect(startCmd.version == 15)
+        #expect(startCmd.version == 16)
         #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(startCmd)) == startCmd)
 
         let checkInCmd = ManageAgentWorkflows(.checkInStep(runID: UUID(), invocationID: UUID(), expectedRevision: 3), expectedHostID: hostID)
-        #expect(checkInCmd.version == 15 && checkInCmd.operation.isMutation)
+        #expect(checkInCmd.version == 16 && checkInCmd.operation.isMutation)
         #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(checkInCmd)) == checkInCmd)
 
         let catalogCmd = ManageAgentWorkflows(.launchCatalog(pluginID: "codex", providerID: "openai", refresh: true), expectedHostID: hostID)
@@ -337,5 +337,26 @@ struct AgentWorkflowWireTests {
         try removable.validate()
         #expect(removable.agentLaunchSpecs?[unusedRole] == nil)
         #expect(removable.agentLaunchSpecs?[roleA] != nil && removable.agentLaunchSpecs?[roleB] != nil)
+    }
+
+    @Test
+    func wireV16OperatorRecoveryOperationsAndResponseRoundTrip() throws {
+        let hostID = UUID(), runID = UUID(), callID = UUID()
+        let retryCmd = ManageAgentWorkflows(.retryUncertainStep(runID: runID, invocationID: callID, expectedRevision: 4), expectedHostID: hostID)
+        let previewCmd = ManageAgentWorkflows(.latestReply(runID: runID, invocationID: callID, offset: 32), expectedHostID: hostID)
+        let acceptCmd = ManageAgentWorkflows(.acceptLatestReply(runID: runID, invocationID: callID, expectedRevision: 4, turnID: "step-12", sha256: "abc123"), expectedHostID: hostID)
+        #expect(retryCmd.version == 16 && retryCmd.operation.isMutation)
+        #expect(previewCmd.version == 16 && !previewCmd.operation.isMutation)
+        #expect(acceptCmd.version == 16 && acceptCmd.operation.isMutation)
+        for command in [retryCmd, previewCmd, acceptCmd] {
+            #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(command)) == command)
+        }
+        var response = AgentWorkflowResponse(hostID: hostID)
+        response.recoverableUncertainInvocationIDs = [callID]
+        response.latestReplyInvocationIDs = [callID]
+        response.latestReply = .init(invocationID: callID, revision: 4, turnID: "step-12", isFollowUpTurn: true, sha256: "abc123")
+        #expect(response.version == 16)
+        let decoded = try JSONDecoder().decode(AgentWorkflowResponse.self, from: JSONEncoder().encode(response))
+        #expect(decoded == response)
     }
 }

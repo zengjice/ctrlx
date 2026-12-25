@@ -167,8 +167,7 @@ struct AgentWorkflowExecution: Sendable {
         if !run.status.isTerminal {
             for index in self.run.invocations.indices {
                 let invocation = self.run.invocations[index]
-                let isMultiTurnStep = self.run.definition.nodes.first(where: { $0.id == invocation.nodeID })?.completion == .explicit
-                    || invocation.interruptedTurnID != nil
+                let isMultiTurnStep = self.run.isMultiTurnStep(for: invocation)
                 if isMultiTurnStep, invocation.status == .running, let turn = invocation.stepTurn, !turn.completionRequested {
                     continue // Accepted multi-reply work is waiting, not an uncertain delivery.
                 }
@@ -725,7 +724,9 @@ struct AgentWorkflowExecution: Sendable {
             turn.transcriptPath == expected.stepTurn?.transcriptPath, !turn.completionRequested,
             invocation.interruptionContinued != true || turn.stopped,
             invocation.continuationTurnID != turn.id,
-            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }), node.completion == .explicit || invocation.interruptedTurnID != nil,
+            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
+            !run.definition.requiresApproval(node.id),
+            node.completion == .explicit || invocation.interruptedTurnID != nil,
             let current = run.definition.instance(for: node.agentInstanceID, in: run.instances),
             current.matchesBinding(instance), instance.readiness == .ready else {
             throw AgentWorkflowError("The step changed or a continuation was already sent. Check the Agent tab before continuing again.")
@@ -1327,7 +1328,12 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
-    mutating func resume(instances: [AgentWorkflowInstance], roundLimit: Int? = nil, now: Date) throws {
+    mutating func resume(
+        instances: [AgentWorkflowInstance],
+        roundLimit: Int? = nil,
+        now: Date,
+        reboundInterrupted: [UUID: AgentWorkflowInstance] = [:]
+    ) throws {
         try run.checkApprovalBeforeResume()
         guard run.status == .paused, now < run.authorizationExpiresAt else {
             throw AgentWorkflowError("Only a paused workflow with valid authorization can continue.")
@@ -1354,6 +1360,21 @@ struct AgentWorkflowExecution: Sendable {
         run.roundLimit = limit
         for index in run.invocations.indices where run.invocations[index].round == run.round && run.invocations[index].interruptedTurnID != nil {
             run.invocations[index].interruptionResumeRequested = true
+            let call = run.invocations[index]
+            if let verified = reboundInterrupted[call.id] {
+                guard
+                    !run.definition.requiresApproval(call.nodeID),
+                    let bound = run.instance(for: call),
+                    let node = run.definition.nodes.first(where: { $0.id == call.nodeID }),
+                    let current = run.definition.instance(for: node.agentInstanceID, in: run.instances),
+                    current.matchesBinding(verified),
+                    current.readiness == .ready,
+                    bound.matchesConversation(current) else {
+                    throw AgentWorkflowError("The restarted Agent changed before continuing. Refresh and try again.")
+                }
+                run.invocations[index].instance = current
+                run.invocations[index].delivery.toAgentID = current.id
+            }
         }
         run.status = run.finishRequest == nil ? .running : .finishing
         run.automaticRetrySuppressed = nil
@@ -1361,6 +1382,208 @@ struct AgentWorkflowExecution: Sendable {
         settle(now: now)
         run.controlRevision = (run.controlRevision ?? 0) + 1
         changed()
+    }
+
+    mutating func clearSupersededBackgroundIssue(invocationID: UUID, reason: String) throws {
+        let index = try index(of: invocationID)
+        let invocation = run.invocations[index]
+        guard run.status == .paused, invocation.round == run.round, [.uncertain, .running].contains(invocation.status) else { return }
+        run.invocations[index].issue = reason
+        run.issue = reason
+        changed()
+    }
+
+    /// Operator action marking an uncertain or interrupted Agent step as failed
+    /// so a later Continue retries it while keeping historical records and v17 invariants intact.
+    mutating func operatorMarkStepFailedForRetry(invocationID: UUID, reason: String) throws {
+        let index = try index(of: invocationID)
+        let invocation = run.invocations[index]
+        guard run.status == .paused, !run.status.isTerminal else {
+            throw AgentWorkflowError("Only a paused workflow can mark a step for retry.")
+        }
+        guard
+            invocation.round == run.round,
+            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
+            node.kind == .agent else {
+            throw AgentWorkflowError("Only an Agent step in the current round can be marked for retry.")
+        }
+        guard !run.definition.requiresApproval(node.id) else {
+            throw AgentWorkflowError("Protected approval actions cannot be marked for retry. Verify the original turn directly or start a new run.")
+        }
+        guard self.invocation(nodeID: invocation.nodeID, round: run.round)?.id == invocationID else {
+            throw AgentWorkflowError("Only the latest attempt for this step can be marked for retry.")
+        }
+        guard invocation.status == .uncertain || (invocation.status == .running && invocation.interruptedTurnID != nil) else {
+            throw AgentWorkflowError("This step is no longer awaiting verification or interruption recovery.")
+        }
+        run.invocations[index].status = .failed
+        run.invocations[index].issue = reason
+        run.invocations[index].stepTurn = nil
+        run.invocations[index].interruptedTurnID = nil
+        run.invocations[index].interruptionResumeRequested = nil
+        run.invocations[index].interruptionContinued = nil
+        run.invocations[index].continuationTurnID = nil
+        run.invocations[index].continuationInstance = nil
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
+        run.invocations[index].hasAskedQuestion = nil
+        if run.finishRequest?.invocationID == invocationID {
+            run.finishRequest = nil
+        }
+        if run.loopExitRequest?.invocationID == invocationID {
+            run.loopExitRequest = nil
+        }
+        run.status = .paused
+        run.automaticRetrySuppressed = true
+        run.issue = "Step marked for retry by operator. Choose Continue when ready."
+        run.controlRevision = (run.controlRevision ?? 0) + 1
+        changed()
+        _ = try AgentWorkflowExecution(validating: run)
+    }
+
+    /// Prepares a tentative execution copy with the adopted turn and explicit
+    /// completion marker so candidate artifact verification runs accurately before commit.
+    mutating func prepareOperatorLatestReplyVerification(
+        invocationID: UUID,
+        turnID: String,
+        transcriptPath: String,
+        isFollowUpTurn: Bool
+    ) throws {
+        let index = try index(of: invocationID)
+        let invocation = run.invocations[index]
+        guard
+            run.status == .paused, !run.status.isTerminal,
+            invocation.round == run.round,
+            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
+            node.kind == .agent,
+            self.invocation(nodeID: invocation.nodeID, round: run.round)?.id == invocationID,
+            invocation.status == .uncertain || (invocation.status == .running && invocation.interruptedTurnID != nil),
+            let originalTurnID = invocation.nativeTurnID, !originalTurnID.isEmpty,
+            !turnID.isEmpty, !transcriptPath.isEmpty else {
+            throw AgentWorkflowError("This step is no longer eligible to adopt a latest reply.")
+        }
+        if run.definition.requiresApproval(node.id), isFollowUpTurn {
+            throw AgentWorkflowError("Protected approval actions can only verify the original task's original turn. Cross-turn replies cannot be adopted.")
+        }
+        guard let bound = run.instance(for: invocation) else {
+            throw AgentWorkflowError("This step's Agent binding is unavailable.")
+        }
+        if isFollowUpTurn {
+            if run.finishRequest?.invocationID == invocationID {
+                run.finishRequest = nil
+            }
+            if run.loopExitRequest?.invocationID == invocationID {
+                run.loopExitRequest = nil
+            }
+            run.invocations[index].interruptedTurnID = invocation.interruptedTurnID ?? originalTurnID
+            var adopted = AgentWorkflowStepTurn(
+                id: turnID,
+                transcriptPath: transcriptPath,
+                prompt: invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: bound.pluginID)
+            )
+            adopted.stopped = true
+            adopted.completionRequested = node.completion == .explicit
+            run.invocations[index].stepTurn = adopted
+        } else {
+            guard turnID == originalTurnID else {
+                throw AgentWorkflowError("The selected reply does not match the original task turn.")
+            }
+            if node.completion == .explicit {
+                var adopted = invocation.stepTurn ?? AgentWorkflowStepTurn(
+                    id: turnID,
+                    transcriptPath: transcriptPath,
+                    prompt: invocation.submissionText(pluginID: bound.pluginID)
+                )
+                if adopted.id != turnID || adopted.transcriptPath != transcriptPath {
+                    adopted = AgentWorkflowStepTurn(
+                        id: turnID,
+                        transcriptPath: transcriptPath,
+                        prompt: invocation.submissionText(pluginID: bound.pluginID)
+                    )
+                }
+                adopted.stopped = true
+                adopted.completionRequested = true
+                run.invocations[index].stepTurn = adopted
+            } else {
+                run.invocations[index].stepTurn = nil
+                run.invocations[index].interruptedTurnID = nil
+            }
+        }
+    }
+
+    mutating func operatorAcceptLatestReply(
+        invocationID: UUID,
+        turnID: String,
+        transcriptPath: String,
+        isFollowUpTurn: Bool,
+        text: String,
+        now: Date,
+        candidateVerified: Bool = false,
+        manifestFailure: String? = nil
+    ) throws {
+        try prepareOperatorLatestReplyVerification(
+            invocationID: invocationID,
+            turnID: turnID,
+            transcriptPath: transcriptPath,
+            isFollowUpTurn: isFollowUpTurn
+        )
+        let index = try index(of: invocationID)
+        if let manifestFailure {
+            run.invocations[index].status = .failed
+            run.invocations[index].issue = manifestFailure
+            run.invocations[index].stepTurn = nil
+            run.invocations[index].interruptedTurnID = nil
+            run.invocations[index].interruptionResumeRequested = nil
+            run.invocations[index].interruptionContinued = nil
+            run.invocations[index].continuationTurnID = nil
+            run.invocations[index].continuationInstance = nil
+            run.invocations[index].checkInPending = nil
+            run.invocations[index].pendingCheckInPrompt = nil
+            run.invocations[index].stalledSince = nil
+            run.invocations[index].stallReason = nil
+            run.invocations[index].hasAskedQuestion = nil
+            if run.finishRequest?.invocationID == invocationID {
+                run.finishRequest = nil
+            }
+            if run.loopExitRequest?.invocationID == invocationID {
+                run.loopExitRequest = nil
+            }
+            run.status = .paused
+            run.automaticRetrySuppressed = true
+            run.issue = manifestFailure
+            run.controlRevision = (run.controlRevision ?? 0) + 1
+            changed()
+            _ = try AgentWorkflowExecution(validating: run)
+            return
+        }
+        run.invocations[index].status = .succeeded
+        run.invocations[index].result = .init(
+            invocationID: invocationID,
+            nativeTurnID: turnID,
+            text: text,
+            completedAt: now,
+            operatorConfirmedAt: now,
+            candidateVerified: candidateVerified ? true : nil
+        )
+        run.invocations[index].issue = nil
+        run.invocations[index].interruptionResumeRequested = nil
+        run.invocations[index].continuationTurnID = nil
+        run.invocations[index].continuationInstance = nil
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
+        run.invocations[index].hasAskedQuestion = nil
+        run.status = .paused
+        run.automaticRetrySuppressed = true
+        run.issue = isFollowUpTurn
+            ? "Latest follow-up reply confirmed by operator. Continue when ready."
+            : "Latest reply confirmed by operator. Continue when ready."
+        run.controlRevision = (run.controlRevision ?? 0) + 1
+        changed()
+        _ = try AgentWorkflowExecution(validating: run)
     }
 
     mutating func requestFinish(invocationID: UUID, instance: AgentWorkflowInstance, reason: String, now: Date, exitsLoop: Bool = false) throws {

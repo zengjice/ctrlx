@@ -103,6 +103,40 @@ public extension AgentWorkflowEndpoint {
         }
     }
 
+    func latestReply(runID: UUID, invocationID: UUID, hostID: UUID) async throws -> (descriptor: AgentWorkflowLatestReply, text: String) {
+        var output = ""
+        var offset = 0
+        var descriptor: AgentWorkflowLatestReply?
+        var total: Int?
+        while true {
+            try Task.checkCancellation()
+            let response = try await request(.latestReply(runID: runID, invocationID: invocationID, offset: offset), hostID: hostID)
+            guard
+                let current = response.latestReply, current.invocationID == invocationID,
+                descriptor == nil || descriptor == current,
+                let page = response.text, (offset...AgentWorkflowWire.maximumContentBytes).contains(page.totalBytes),
+                total == nil || total == page.totalBytes,
+                page.text.utf8.count <= page.totalBytes - offset else {
+                throw AgentWorkflowError("The latest reply changed or could not be loaded completely. Review it again.")
+            }
+            descriptor = current
+            total = page.totalBytes
+            output += page.text
+            let next = offset + page.text.utf8.count
+            guard let cursor = page.nextOffset else {
+                let digest = SHA256.hash(data: Data(output.utf8)).map { String(format: "%02x", $0) }.joined()
+                guard next == page.totalBytes, current.sha256 == digest else {
+                    throw AgentWorkflowError("The latest reply is incomplete or changed. Review it again.")
+                }
+                return (current, output)
+            }
+            guard cursor == next, cursor > offset, cursor < page.totalBytes else {
+                throw AgentWorkflowError("The latest reply cursor is invalid. Review it again.")
+            }
+            offset = cursor
+        }
+    }
+
     private func pages<Item>(
         hostID: UUID?, operation: (Int) -> ManageAgentWorkflows.Operation,
         content: KeyPath<AgentWorkflowResponse, AgentWorkflowPage<Item>?>

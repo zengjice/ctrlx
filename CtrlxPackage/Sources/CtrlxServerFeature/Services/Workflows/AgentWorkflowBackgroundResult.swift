@@ -8,6 +8,7 @@ struct AgentWorkflowBackgroundResultProof: Sendable {
     let invocation: AgentWorkflowInvocation
     let receipt: AgentWorkflowPendingReceipt
     let original: AgentWorkflowInstance
+    let backgroundWriter: AgentWorkflowInstance
     let live: AgentWorkflowInstance
     let turn: PluginWorkflowTurn
     let text: String
@@ -28,7 +29,7 @@ extension AgentWorkflowResultRecovery {
             call.round == run.round, call.status == .uncertain,
             let original = run.instance(for: call),
             let receipt = archive.pendingReceipts?[call.id],
-            let turn = receipt.backgroundTurn,
+            let turn = archive.unresolvedBackgroundTurn(for: call),
             turn.nativeTurnID == call.resultTurnID, turn.transcriptPath == call.resultTranscriptPath,
             receipt.conversationID == original.conversationID,
             receipt.selectedSubmission.map({
@@ -37,11 +38,13 @@ extension AgentWorkflowResultRecovery {
             }) ?? (call.nativeTurnID == turn.nativeTurnID),
             receipt.continuationFailure == nil,
             receipt.continuations?.contains(where: { $0.isRetired != true }) != true,
-            let completion = receipt.completion(for: turn),
-            completion.kind == .stopCandidate, completion.hasPendingWork else {
+            let resolved = receipt.resolvedCompletionEvidence(for: turn),
+            resolved.event.kind == .stopCandidate, resolved.event.hasPendingWork else {
             throw AgentWorkflowError("This task has no unresolved background reply to review. Refresh the run and check its terminal; nothing was resent.")
         }
-        guard originalProcessHasExited(original) else {
+        let completion = resolved.event
+        let backgroundWriter = resolved.writer ?? original
+        guard originalProcessHasExited(original), originalProcessHasExited(backgroundWriter) else {
             throw AgentWorkflowError("The original Agent process has not been confirmed exited. Wait for its background work or check its terminal; nothing was resent.")
         }
         guard
@@ -49,7 +52,12 @@ extension AgentWorkflowResultRecovery {
             || call.stepTurn?.completionRequested == true else {
             throw AgentWorkflowError("This step has not requested completion. Its saved reply cannot be adopted as a completed result.")
         }
-        guard let current = archive.instances.first(where: { $0.matchesConversation(original) && !$0.matchesProcess(original) }) else {
+        guard
+            let current = archive.instances.first(where: {
+                $0.matchesConversation(original)
+                    && !$0.matchesProcess(original)
+                    && !$0.matchesProcess(backgroundWriter)
+            }) else {
             throw AgentWorkflowError("Restore the original conversation in the same Agent tab before reviewing its background reply. Nothing was resent.")
         }
         let live = try await inspect(current)
@@ -79,14 +87,20 @@ extension AgentWorkflowResultRecovery {
         let verified = try await inspect(live)
         let latest = try await store.snapshot()
         guard
-            verified.matchesBinding(live), originalProcessHasExited(original),
+            verified.matchesBinding(live),
+            originalProcessHasExited(original),
+            originalProcessHasExited(backgroundWriter),
+            !verified.matchesProcess(backgroundWriter),
             latest.runs.first(where: { $0.id == runID }) == run,
             latest.pendingReceipts?[call.id] == receipt,
             latest.instances.contains(where: { $0.matchesBinding(verified) }) else {
             throw AgentWorkflowError("The workflow or Agent changed while reviewing its saved reply. Refresh and review it again.")
         }
         try end.validate()
-        return .init(run: run, invocation: call, receipt: receipt, original: original, live: verified, turn: turn, text: text, nativeEnd: end)
+        return .init(
+            run: run, invocation: call, receipt: receipt, original: original,
+            backgroundWriter: backgroundWriter, live: verified, turn: turn, text: text, nativeEnd: end
+        )
     }
 
     func acceptBackgroundResult(runID: UUID, invocationID: UUID, expectedRevision: Int, sha256: String) async throws -> AgentWorkflowRun {
@@ -127,7 +141,9 @@ extension AgentWorkflowStore {
             archive.runs[index] == proof.run, proof.run.status == .paused,
             archive.pendingReceipts?[proof.invocation.id] == proof.receipt,
             archive.instances.contains(where: { $0.matchesBinding(proof.live) }),
-            originalProcessHasExited(proof.original) else {
+            originalProcessHasExited(proof.original),
+            originalProcessHasExited(proof.backgroundWriter),
+            !proof.live.matchesProcess(proof.backgroundWriter) else {
             throw AgentWorkflowError("The workflow or Agent changed before confirmation. Review the saved reply again.")
         }
         try proof.nativeEnd.validate()

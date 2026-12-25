@@ -36,7 +36,8 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         self.needsAttention = needsAttention || awaiting || isStalled
         let current = run.invocations.filter { $0.round == run.round }
         self.canContinueInterruptedStep = run.status == .paused && current.contains { call in
-            call.status == .running && call.interruptedTurnID != nil && call.interruptionResumeRequested != true
+            !run.definition.requiresApproval(call.nodeID)
+                && call.status == .running && call.interruptedTurnID != nil && call.interruptionResumeRequested != true
                 && (paneID == nil || run.instance(for: call)?.workspacePane.paneID == paneID)
         } ? true : nil
         let active = current.filter { [.writing, .running, .awaitingAcceptance, .uncertain].contains($0.status) }

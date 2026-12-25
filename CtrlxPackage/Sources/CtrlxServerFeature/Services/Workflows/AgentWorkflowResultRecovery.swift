@@ -7,6 +7,7 @@ import Foundation
 struct AgentWorkflowResultRecovery: Sendable {
     let store: AgentWorkflowStore
     let inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
+    var inspectReadiness: (@Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance)?
     let provider: @Sendable (String) async -> (any AgentWorkflowProviding)?
     var synchronizeIngress: @Sendable () async throws -> Void = { }
     let readers = AgentWorkflowTranscriptReaders()
@@ -16,12 +17,154 @@ struct AgentWorkflowResultRecovery: Sendable {
         return process.hasExited(instance.processID, instance.processRuntimeID)
     }
 
+    func liveReadiness(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+        if let inspectReadiness {
+            return try await inspectReadiness(instance)
+        }
+        return try await inspect(instance)
+    }
+
+    static func isIdleForOperatorAction(_ readiness: AgentWorkflowReadiness) -> Bool {
+        switch readiness {
+        case .ready,
+             .draft:
+            true
+        case .busy,
+             .awaitingHuman,
+             .unavailable:
+            false
+        }
+    }
+
+    enum BackgroundReplyStatus: Equatable, Sendable {
+        case pendingOrVerifiable
+        case provenSuperseded(interruptedReason: String?)
+    }
+
+    private func verifyLiveProcessIdleForInterruption(_ bound: AgentWorkflowInstance, in archive: AgentWorkflowArchive) async -> Bool {
+        guard let candidate = archive.instances.first(where: { $0.matchesBinding(bound) }) else {
+            return false
+        }
+        guard
+            let live = try? await liveReadiness(candidate),
+            live.matchesBinding(bound),
+            live.capabilityIssue == nil,
+            Self.isIdleForOperatorAction(live.readiness) else {
+            return false
+        }
+        return true
+    }
+
+    func backgroundReplyStatus(
+        for invocation: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun,
+        receipt: AgentWorkflowPendingReceipt,
+        turn: PluginWorkflowTurn,
+        bound: AgentWorkflowInstance,
+        archive: AgentWorkflowArchive
+    ) async -> BackgroundReplyStatus {
+        let resolved = receipt.resolvedCompletionEvidence(for: turn)
+        let owner = resolved?.writer ?? bound
+        let exited = originalProcessHasExited(bound) && originalProcessHasExited(owner)
+        guard let plugin = await provider(bound.pluginID) else { return .pendingOrVerifiable }
+        let savedText = resolved?.event.text ?? ""
+        if let native = plugin as? any AgentNativeReplyVerifying {
+            guard
+                let status = try? await native.backgroundReplyStatus(
+                    conversationID: bound.conversationID,
+                    nativeTurnID: turn.nativeTurnID,
+                    transcriptPath: turn.transcriptPath,
+                    savedReplyText: savedText
+                ) else { return .pendingOrVerifiable }
+            switch status {
+            case .unknown,
+                 .intact:
+                return .pendingOrVerifiable
+            case let .superseded(interruptedReason):
+                if let interruptedReason {
+                    if exited {
+                        return .provenSuperseded(interruptedReason: interruptedReason)
+                    }
+                    if await verifyLiveProcessIdleForInterruption(owner, in: archive) {
+                        return .provenSuperseded(interruptedReason: interruptedReason)
+                    }
+                    return .pendingOrVerifiable
+                }
+                // Same-turn interim reply overwrite without explicit interruption
+                // proof requires confirmed exit of both original and emitting processes.
+                return exited ? .provenSuperseded(interruptedReason: nil) : .pendingOrVerifiable
+            }
+        }
+        let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: bound.pluginID)
+        let candidate = savedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let parser = plugin.workflowTranscript(
+                conversationID: bound.conversationID,
+                nativeTurnID: turn.nativeTurnID,
+                prompt: prompt,
+                candidate: candidate
+            )
+            let file = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
+            if !parser.startMarkers.isEmpty, invocation.isOriginalDelivery(turn, receipt: receipt, pluginID: bound.pluginID) {
+                let boundary = receipt.originalSubmissionStart
+                let anchor = boundary.map { AgentWorkflowTranscriptFile.SubmissionAnchor(turnID: turn.nativeTurnID, boundary: $0, hookStartedAt: receipt.submittedHookStartedAt) }
+                let reader = try await readers.reader(turn: turn, instance: bound, prompt: prompt, provider: plugin, anchor: anchor, forDelivery: true)
+                guard let proof = try await reader.verifyDelivery(turn, input: prompt), try await file.start(at: proof) else {
+                    return .pendingOrVerifiable
+                }
+            }
+            guard let (outcome, end) = try await file.verifiedOutcome(at: turn.transcriptPath, hasStop: true), !end.hasPartialRecord else {
+                return .pendingOrVerifiable
+            }
+            switch outcome {
+            case let .interrupted(reason)?:
+                if exited {
+                    return .provenSuperseded(interruptedReason: reason)
+                }
+                if await verifyLiveProcessIdleForInterruption(owner, in: archive) {
+                    return .provenSuperseded(interruptedReason: reason)
+                }
+                return .pendingOrVerifiable
+            case .failed?:
+                return exited ? .provenSuperseded(interruptedReason: nil) : .pendingOrVerifiable
+            case let .succeeded(text)?:
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if exited, !trimmed.isEmpty, !candidate.isEmpty, trimmed != candidate {
+                    return .provenSuperseded(interruptedReason: nil)
+                }
+                return .pendingOrVerifiable
+            case nil:
+                return .pendingOrVerifiable
+            }
+        } catch {
+            return .pendingOrVerifiable
+        }
+    }
+
+    func verifiableBackgroundResultInvocationIDs(in run: AgentWorkflowRun, archive: AgentWorkflowArchive) async -> [UUID] {
+        guard run.status == .paused else { return [] }
+        var verifiable: [UUID] = []
+        for call in run.invocations where call.round == run.round && call.status == .uncertain {
+            guard
+                let receipt = archive.pendingReceipts?[call.id],
+                let turn = archive.unresolvedBackgroundTurn(for: call),
+                turn.nativeTurnID == call.resultTurnID,
+                turn.transcriptPath == call.resultTranscriptPath,
+                let bound = run.instance(for: call) else { continue }
+            let status = await backgroundReplyStatus(for: call, in: run, receipt: receipt, turn: turn, bound: bound, archive: archive)
+            if status == .pendingOrVerifiable {
+                verifiable.append(call.id)
+            }
+        }
+        return verifiable
+    }
+
     func recover(_ original: AgentWorkflowRun) async throws -> AgentWorkflowRun {
         guard original.status == .paused, !original.definition.agentInstanceIDs.isEmpty else { return original }
         try await synchronizeIngress()
         let archive = try await store.snapshot()
         var run = try archive.runAfterReceiptConfirmation(original)
-        if run.hasNewFailure(since: original) {
+        if run.hasNewFailure(since: original) || run.hasNewInterruption(since: original) {
             return run
         }
         let reconciled = run
@@ -71,18 +214,85 @@ struct AgentWorkflowResultRecovery: Sendable {
                 guard let turnID = invocation.resultTurnID, let path = invocation.resultTranscriptPath else { continue }
                 turn = .init(nativeTurnID: turnID, transcriptPath: path)
             }
+            guard !turn.nativeTurnID.isEmpty else { continue }
+            let isBackgroundTurn = receipt?.hasUnresolvedBackgroundTurn(for: turn) == true
+            if isBackgroundTurn {
+                guard let receipt else { continue }
+                let bgStatus = await backgroundReplyStatus(for: invocation, in: run, receipt: receipt, turn: turn, bound: bound, archive: archive)
+                guard case let .provenSuperseded(interruptedReason) = bgStatus else { continue }
+                try await synchronizeIngress()
+                let latestArchive = try await store.snapshot()
+                guard latestArchive.pendingReceipts?[invocation.id] == receipt else { continue }
+                let recheckStatus = await backgroundReplyStatus(for: invocation, in: run, receipt: receipt, turn: turn, bound: bound, archive: latestArchive)
+                guard recheckStatus == bgStatus else { continue }
+                let owner = receipt.resolvedCompletionEvidence(for: turn)?.writer ?? bound
+                let ownerExited = originalProcessHasExited(bound) && originalProcessHasExited(owner)
+                if interruptedReason == nil {
+                    guard ownerExited else { continue }
+                }
+                try Task.checkCancellation()
+                let message = interruptedReason
+                    ?? "\(bound.displayName)'s saved interim background reply was superseded by later native output without a verified Stop. Open the run details to review the latest reply or mark this step for retry; nothing was resent."
+                if !run.definition.requiresApproval(invocation.nodeID) {
+                    let verified: AgentWorkflowInstance
+                    if !ownerExited {
+                        guard let candidate = latestArchive.instances.first(where: { $0.matchesBinding(owner) }) else {
+                            continue
+                        }
+                        let live = try await liveReadiness(candidate)
+                        guard
+                            live.matchesBinding(owner),
+                            live.capabilityIssue == nil,
+                            Self.isIdleForOperatorAction(live.readiness) else {
+                            continue
+                        }
+                        verified = live
+                    } else if let candidate = latestArchive.instances.first(where: { $0.matchesConversation(bound) }) {
+                        let live = try await inspect(candidate)
+                        guard live.matchesBinding(candidate) else {
+                            throw AgentWorkflowError("The Agent changed while recovering its result.")
+                        }
+                        verified = live
+                    } else {
+                        verified = bound
+                    }
+                    run = try await store.recoverResult(
+                        invocation: invocation, in: run, turn: turn, instance: verified,
+                        catalogConversation: latestArchive.instances.first(where: { $0.matchesProcess(verified) })?.conversationID,
+                        completion: receipt.resolvedCompletion(for: turn), outcome: .interrupted(message), nativeEnd: nil,
+                        now: Date(), discoveredSubmission: nil, candidateVerified: false, clearSupersededBackgroundReceipt: receipt
+                    )
+                    return run
+                } else {
+                    run = try await store.clearSupersededBackgroundTurn(
+                        invocation: invocation,
+                        in: run,
+                        turn: turn,
+                        expectedReceipt: receipt,
+                        reason: message
+                    )
+                    return run
+                }
+            }
             let canSucceed = node.completion != .explicit || invocation.stepTurn?.completionRequested == true
-            let completion = receipt?.completion(for: turn)
+            let completion = receipt?.resolvedCompletion(for: turn)
+            if let completion, AgentWorkflowArchive.isSettledInterruption(completion, for: invocation) {
+                continue
+            }
             let knownFailure = completion?.kind == .failed
                 || completion.map { AgentAuthenticationFailure.matches(pluginID: bound.pluginID, text: $0.text) } == true
+            let knownInterruption = completion.map { $0.kind == .interrupted && !$0.hasPendingWork } == true
+            let canCheckNativeInterruption = (!needsAcceptance || receipt != nil)
+                && !run.definition.requiresApproval(invocation.nodeID)
+                && invocation.interruptedTurnID == nil
+                && [.uncertain, .running].contains(invocation.status)
             // Operator pause keeps accepted work running. Continue can check a
             // missing Stop without first forcing the delivery into uncertainty.
             let missingStop = original.automaticRetrySuppressed == true && !needsAcceptance
                 && completion == nil && invocation.interruptedTurnID == nil && invocation.hasAskedQuestion != true
             guard
-                !turn.nativeTurnID.isEmpty, receipt?.backgroundTurn != turn,
-                invocation.status == .uncertain || (invocation.status == .awaitingAcceptance && receipt != nil) || receipt?.needsResultRecovery == true || knownFailure || missingStop,
-                canSucceed || needsAcceptance || knownFailure else { continue }
+                invocation.status == .uncertain || (invocation.status == .awaitingAcceptance && receipt != nil) || receipt?.needsResultRecovery == true || knownFailure || knownInterruption || missingStop,
+                canSucceed || needsAcceptance || knownFailure || knownInterruption || canCheckNativeInterruption else { continue }
             let current: AgentWorkflowInstance
             if needsAcceptance {
                 if
@@ -111,8 +321,17 @@ struct AgentWorkflowResultRecovery: Sendable {
             }
             guard
                 let (outcome, nativeEnd) = try await nativeOutcome(
-                    for: invocation, turn: turn, instance: live, receipt: receipt, completion: completion, discovered: discovered
+                    for: invocation, turn: turn, instance: live, receipt: receipt, completion: completion, discovered: discovered,
+                    allowNativeInterruptionCheck: canCheckNativeInterruption
                 ) else { continue }
+            let interruptionOnly = !(canSucceed || needsAcceptance || knownFailure)
+            if interruptionOnly {
+                switch outcome {
+                case .interrupted,
+                     .failed: break
+                case .succeeded: continue
+                }
+            }
             try await synchronizeIngress()
             let verified = try await inspect(live)
             guard verified.matchesBinding(live) else { throw AgentWorkflowError("The Agent changed while recovering its result.") }
@@ -143,7 +362,7 @@ struct AgentWorkflowResultRecovery: Sendable {
                 completion: completion, outcome: result, nativeEnd: nativeEnd, now: Date(), discoveredSubmission: discovered,
                 candidateVerified: candidateVerified
             )
-            if run.hasNewFailure(since: original) {
+            if run.hasNewFailure(since: original) || run.hasNewInterruption(since: original) {
                 return run
             }
         }
@@ -152,7 +371,8 @@ struct AgentWorkflowResultRecovery: Sendable {
 
     private func nativeOutcome(
         for invocation: AgentWorkflowInvocation, turn: PluginWorkflowTurn, instance: AgentWorkflowInstance,
-        receipt: AgentWorkflowPendingReceipt?, completion: PluginWorkflowEvent?, discovered: AgentWorkflowTranscriptFile.VerifiedSubmission? = nil
+        receipt: AgentWorkflowPendingReceipt?, completion: PluginWorkflowEvent?, discovered: AgentWorkflowTranscriptFile.VerifiedSubmission? = nil,
+        allowNativeInterruptionCheck: Bool = false
     ) async throws -> (AgentWorkflowTranscriptOutcome, AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?)? {
         if let completion, completion.kind == .failed {
             return (.failed(completion.text), nil)
@@ -160,41 +380,93 @@ struct AgentWorkflowResultRecovery: Sendable {
         guard let provider = await provider(instance.pluginID) else { return nil }
         let candidate = completion?.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: instance.pluginID)
-        let file: AgentWorkflowTranscriptFile
+        var transcriptOutcome: (AgentWorkflowTranscriptOutcome, AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?)?
+        var deliveryVerifiedForTurn = invocation.nativeTurnID != nil
         do {
             let parser = provider.workflowTranscript(conversationID: instance.conversationID, nativeTurnID: turn.nativeTurnID, prompt: prompt, candidate: candidate ?? "")
             let proof: AgentWorkflowTranscriptFile.VerifiedSubmission?
             if discovered == nil, !parser.startMarkers.isEmpty, invocation.isOriginalDelivery(turn, receipt: receipt, pluginID: instance.pluginID) {
-                guard let delivery = try await readers.delivery(for: invocation, turn: turn, instance: instance, receipt: receipt, provider: provider) else { return nil }
-                proof = delivery
+                proof = try await readers.delivery(for: invocation, turn: turn, instance: instance, receipt: receipt, provider: provider)
             } else {
                 proof = nil
             }
-            file = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
-            if let proof {
-                guard try await file.start(at: proof) else { return nil }
-                try await store.rememberDelivery(proof, invocationID: invocation.id)
+            if discovered != nil || parser.startMarkers.isEmpty || !invocation.isOriginalDelivery(turn, receipt: receipt, pluginID: instance.pluginID) || proof != nil {
+                if discovered != nil || parser.startMarkers.isEmpty || proof != nil {
+                    deliveryVerifiedForTurn = true
+                }
+                let file = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
+                var ready = true
+                if let proof {
+                    ready = try await file.start(at: proof)
+                    if ready {
+                        try await store.rememberDelivery(proof, invocationID: invocation.id)
+                    }
+                }
+                if ready {
+                    let recovered = if let discovered {
+                        try await file.verifiedOutcome(for: discovered, hasStop: completion?.kind == .stopCandidate)
+                    } else {
+                        try await file.verifiedOutcome(at: turn.transcriptPath)
+                    }
+                    if let (result, end) = recovered, let outcome = result {
+                        if case let .succeeded(text) = outcome, completion?.corroboratesAnswer(text) == false {
+                            transcriptOutcome = nil
+                        } else {
+                            transcriptOutcome = (outcome, end)
+                        }
+                    }
+                }
             }
         } catch let error as CocoaError where error.code == .fileNoSuchFile {
-            return nil
+            transcriptOutcome = nil
         }
-        let recovered = if let discovered {
-            try await file.verifiedOutcome(for: discovered, hasStop: completion?.kind == .stopCandidate)
-        } else {
-            try await file.verifiedOutcome(at: turn.transcriptPath)
+        if let transcriptOutcome {
+            return transcriptOutcome
         }
-        guard let (result, end) = recovered, let outcome = result else { return nil }
-        if case let .succeeded(text) = outcome, completion?.corroboratesAnswer(text) == false {
-            return nil
+        // A persisted, unsettled `.interrupted` hook event settles once the
+        // original delivery has been verified, even when the terminal already
+        // returned to a plain prompt without a later explicit input.
+        if
+            deliveryVerifiedForTurn,
+            let completion,
+            completion.kind == .interrupted,
+            !completion.hasPendingWork {
+            let reason = completion.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (.interrupted(reason.isEmpty ? "The native turn was interrupted." : reason), nil)
         }
-        return (outcome, end)
+        // Native interruption proof stands independently of Stop hooks (including
+        // unaccepted `.submitted` receipts once original input is verified), while
+        // native success without a Stop hook never auto-completes a workflow step.
+        if allowNativeInterruptionCheck, deliveryVerifiedForTurn, let native = provider as? any AgentNativeReplyVerifying {
+            if
+                let recovered = try? await native.recoverNativeReply(
+                    conversationID: instance.conversationID,
+                    nativeTurnID: turn.nativeTurnID,
+                    transcriptPath: turn.transcriptPath
+                ),
+                case .interrupted = recovered {
+                return (recovered, nil)
+            }
+        }
+        return nil
     }
 }
 
-private extension AgentWorkflowRun {
+extension AgentWorkflowRun {
     func hasNewFailure(since previous: Self) -> Bool {
         let failed = Set(previous.invocations.lazy.filter { $0.status == .failed }.map(\.id))
         return invocations.contains { $0.status == .failed && !failed.contains($0.id) }
+    }
+
+    func hasNewInterruption(since previous: Self) -> Bool {
+        let priorInterrupted: [UUID: String] = Dictionary(uniqueKeysWithValues: previous.invocations.compactMap { call in
+            guard let turnID = call.interruptedTurnID, call.interruptionContinued != true else { return nil }
+            return (call.id, turnID)
+        })
+        return invocations.contains { call in
+            guard let turnID = call.interruptedTurnID, call.interruptionContinued != true else { return false }
+            return priorInterrupted[call.id] != turnID
+        }
     }
 }
 
@@ -265,7 +537,7 @@ private extension AgentWorkflowArchive {
                 if turn.stopped, recorded?.id != turn.id || recorded?.stopped != true || reopened {
                     if failure == nil, result == nil {
                         let stopTurn = PluginWorkflowTurn(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath)
-                        let hasHookStop = receipt?.completion(for: stopTurn).map { !$0.hasPendingWork } == true
+                        let hasHookStop = receipt?.resolvedCompletion(for: stopTurn).map { !$0.hasPendingWork } == true
                         let hasRecoveredNativeStop = receipt?.stopBoundary?.nativeRecord == true
                             && receipt?.resumedHookStartedAt == nil
                             && receipt?.backgroundTurn != stopTurn
@@ -313,7 +585,8 @@ extension AgentWorkflowStore {
         completion: PluginWorkflowEvent?, outcome: AgentWorkflowTranscriptOutcome?,
         nativeEnd: AgentWorkflowTranscriptFile.VerifiedRecoveryEnd?, now: Date,
         discoveredSubmission: AgentWorkflowTranscriptFile.VerifiedSubmission? = nil,
-        candidateVerified: Bool = false
+        candidateVerified: Bool = false,
+        clearSupersededBackgroundReceipt: AgentWorkflowPendingReceipt? = nil
     ) throws -> AgentWorkflowRun {
         var archive = try load()
         let changed = AgentWorkflowError("The workflow run changed. Reload before applying this action.")
@@ -341,7 +614,7 @@ extension AgentWorkflowStore {
             guard comparable == expected else { throw changed }
             return stored
         }
-        if current.hasNewFailure(since: expected) {
+        if current.hasNewFailure(since: expected) || current.hasNewInterruption(since: expected) {
             return current
         }
         let invocation = current.invocations[index]
@@ -361,9 +634,34 @@ extension AgentWorkflowStore {
             return current
         }
         try nativeEnd?.validate()
-        guard receipt?.completion(for: turn) == completion else { throw changed }
-        guard receipt?.backgroundTurn != turn else {
-            throw AgentWorkflowError("The Agent still has background work. Wait for it to finish before continuing.")
+        guard receipt?.resolvedCompletion(for: turn) == completion else { throw changed }
+        let hasActiveBackgroundTurn = receipt?.hasUnresolvedBackgroundTurn(for: turn) == true
+        if hasActiveBackgroundTurn {
+            guard let expectedReceipt = clearSupersededBackgroundReceipt else {
+                throw AgentWorkflowError("The Agent still has background work. Wait for it to finish before continuing.")
+            }
+            guard receipt == expectedReceipt else { throw changed }
+        }
+        let supersededByFinalCompletion = !hasActiveBackgroundTurn
+            && receipt?.backgroundTurn == turn
+            && completion.map { !$0.hasPendingWork || $0.kind == .failed } == true
+        if hasActiveBackgroundTurn || supersededByFinalCompletion, var updatedReceipt = receipt {
+            updatedReceipt.backgroundTurn = nil
+            if hasActiveBackgroundTurn {
+                updatedReceipt.completion = nil
+                updatedReceipt.completionHookStartedAt = nil
+            } else if let completion {
+                updatedReceipt.completion = completion
+            }
+            updatedReceipt.continuationCompletions?.removeAll {
+                $0.event.hasPendingWork
+                    && AgentReplyEvidence.turn($0.event, id: turn.nativeTurnID, path: turn.transcriptPath)
+            }
+            if updatedReceipt.continuationCompletions?.isEmpty == true {
+                updatedReceipt.continuationCompletions = nil
+            }
+            archive.pendingReceipts?[invocation.id] = updatedReceipt
+            receipt = updatedReceipt
         }
         if let previous = receipt?.stopBoundary, previous.nativeRecord == true {
             if let nativeEnd, !nativeEnd.follows(previous) {

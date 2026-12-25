@@ -8,6 +8,8 @@ import CtrlxPluginProtocol
 #endif
 import Dependencies
 import Foundation
+import OpenCodePluginCore
+import PiPluginCore
 import Synchronization
 import Testing
 @testable import CtrlxServerFeature
@@ -576,7 +578,8 @@ struct WorkspaceAgentRecoveryTests {
     func disabledPlugin() async throws {
         let fixture = Fixture()
         fixture.enabled = false
-        #expect(try await fixture.run(.resume(fixture.pane.id)).first?.reason.contains("disabled") == true)
+        let failure = try #require(try await fixture.run(.resume(fixture.pane.id)).first)
+        #expect(failure.reason.contains("disabled") && !failure.canResume && failure.canUseShell)
         #expect(fixture.launches.isEmpty)
         #expect(try await fixture.run(.useShell(fixture.pane.id)).isEmpty)
         #expect(fixture.launches.count == 1 && fixture.launches[0].kind == .shell)
@@ -806,5 +809,126 @@ struct WorkspaceAgentRecoveryTests {
         }
 
         func shutdown() { }
+    }
+
+    @Test("Unverified Antigravity standalone session recovers via explicit manual Resume without auto-launching")
+    func antigravityUnverifiedStandaloneManualResume() async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let fixture = Fixture(agentCore: core)
+        let id = UUID().uuidString
+        let session = fixture.snapshot.sessions[0]
+        let window = session.windows[0]
+        var state = PaneState(paneId: "%old", sessionName: "old", tmuxWindowId: "@old", currentPath: fixture.pane.directory, agentSession: .init(paneId: "%old", pluginID: "antigravity"), claudeSessionID: id)
+        state.workspaceIdentity = .init(serverID: "old-server", sessionID: session.id, windowID: window.id, paneID: fixture.pane.id)
+        let saved = try #require(AgentForkSource(pane: state))
+        fixture.snapshot.sessions[0].windows[0].panes[0].agent = nil
+        fixture.snapshot.sessions[0].windows[0].panes[0].agentIdentity = .init(source: saved, processID: "123", runtimeID: "old")
+        fixture.snapshot.sessions[0].windows[0].panes[0].unavailableAgentReason = "The source Antigravity launch was not verified as a standalone conversation. Resume this session in its original terminal."
+        fixture.durable = fixture.snapshot
+        fixture.recoverySource = { _, _, _ in saved }
+
+        try await withDependencies {
+            $0[AntigravitySessionClient.self].verify = { _, actual in #expect(actual == id) }
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data("1.6.1".utf8), stderr: Data()) }
+        } operation: {
+            let autoFailure = try #require(try await fixture.run(.automatic).first)
+            #expect(autoFailure.canResume && autoFailure.canUseShell && fixture.launches.isEmpty)
+            #expect(fixture.pane.agent?.sessionID == id)
+
+            let manual = try #require(try await fixture.run(.resume(fixture.pane.id)).first)
+            #expect(manual.reason.contains("waiting to verify"))
+            #expect(fixture.launches.count == 1 && fixture.launches.first?.kind == .resume)
+            let launched = try #require(fixture.commands.first ?? nil)
+            #expect(launched.command.args.contains("--no-server"))
+            #expect(launched.command.args.suffix(2) == ["--conversation", id])
+            let settingsJSON = try #require(launched.command.args.first { $0.hasPrefix("{") })
+            #expect(settingsJSON.contains(#""agentViewOnStart":false"#))
+            #expect(settingsJSON.contains(#""altScreenMode":"always""#))
+            #expect(settingsJSON.contains(#""showFeedbackSurvey":false"#))
+        }
+    }
+
+    @Test("Security-blocked Antigravity snapshots never bypass refusals through history reconstruction or reconciliation", arguments: ["recorded-block", "legacy-app-data", "legacy-subcommand", "legacy-unmanaged-key", "env-unmanaged-key", "unknown-provider-nil-exec"])
+    func antigravitySecurityRefusalsSurviveHistoryReconstructionAndReconciliation(scenario: String) async throws {
+        let core = AntigravityPluginCore(sidecar: EchoPluginCore())
+        let fixture = Fixture(agentCore: core)
+        let id = UUID().uuidString
+        let session = fixture.snapshot.sessions[0]
+        let window = session.windows[0]
+        var state = PaneState(paneId: "%old", sessionName: "old", tmuxWindowId: "@old", currentPath: fixture.pane.directory, agentSession: .init(paneId: "%old", pluginID: "antigravity"), claudeSessionID: id)
+        state.workspaceIdentity = .init(serverID: "old-server", sessionID: session.id, windowID: window.id, paneID: fixture.pane.id)
+        let saved = try #require(AgentForkSource(pane: state))
+        fixture.snapshot.sessions[0].windows[0].panes[0].agent = nil
+        switch scenario {
+        case "recorded-block":
+            fixture.snapshot.sessions[0].windows[0].panes[0].manualResumeBlockedReason = "Custom Antigravity app-data directories must be resumed in the terminal."
+            fixture.snapshot.sessions[0].windows[0].panes[0].unavailableAgentReason = fixture.snapshot.sessions[0].windows[0].panes[0].manualResumeBlockedReason
+        case "legacy-app-data":
+            fixture.snapshot.sessions[0].windows[0].panes[0].unavailableAgentReason = "Custom Antigravity app-data directories must be resumed in the terminal."
+        case "legacy-subcommand":
+            fixture.snapshot.sessions[0].windows[0].panes[0].unavailableAgentReason = "A native subcommand must be restored in its own terminal: server"
+        case "env-unmanaged-key":
+            fixture.snapshot.sessions[0].windows[0].panes[0].agent = try await core.recoveryDescriptor(
+                sessionID: id,
+                projectPath: fixture.pane.directory,
+                invocation: .init(executable: "/fixture/agy", arguments: ["--no-server", "--settings", #"{"agentViewOnStart":false}"#], version: "1.6.0", processVersion: "1.6.0", hasGeminiAPIKey: true)
+            )
+        case "unknown-provider-nil-exec":
+            fixture.snapshot.sessions[0].windows[0].panes[0].agent = AgentResumeDescriptor(
+                pluginID: "antigravity",
+                sessionID: id,
+                projectPath: fixture.pane.directory,
+                configurationRoot: "/fixture/.gemini",
+                usesDefaultConfiguration: false,
+                executable: nil,
+                arguments: ["--no-server", "--settings", #"{"agentViewOnStart":false}"#],
+                automaticResumeUnavailableReason: nil,
+                providerID: "unknown-provider"
+            )
+        default:
+            fixture.snapshot.sessions[0].windows[0].panes[0].agent = try await core.recoveryDescriptor(
+                sessionID: id,
+                projectPath: fixture.pane.directory,
+                invocation: .init(executable: "/fixture/agy", arguments: ["--settings", #"{"modelProvider":"gemini"}"#], version: "1.5.32", processVersion: "1.5.32")
+            )
+        }
+        fixture.durable = fixture.snapshot
+        fixture.recoverySource = { _, _, _ in saved }
+        let recovery = fixture.recovery
+        for intent in [WorkspaceAgentRecoveryIntent.automatic, .reconcile, .resume(fixture.pane.id), .reconcile] {
+            let failure = try #require(try await fixture.run(intent, using: recovery).first)
+            #expect(!failure.canResume && !failure.canRetry && failure.canUseShell && failure.blocksInput)
+            #expect(!failure.reason.contains("Choose Resume"))
+            #expect(failure.reason.contains("Use Shell"))
+            #expect(fixture.launches.isEmpty)
+        }
+    }
+
+    @Test("Pi and OpenCode unverified descriptors hide Resume and guide to Use Shell", arguments: ["pi", "opencode"])
+    func piAndOpenCodeUnverifiedDescriptorsHideManualResume(plugin: String) async throws {
+        let core: any AgentSessionResuming = plugin == "pi"
+            ? PiPluginCore(sidecar: EchoPluginCore())
+            : OpenCodePluginCore(sidecar: EchoPluginCore())
+        let fixture = Fixture(agentCore: core)
+        let id = plugin == "pi" ? UUID().uuidString : "ses_abc123"
+        fixture.snapshot.sessions[0].windows[0].panes[0].agent = AgentResumeDescriptor(
+            pluginID: plugin,
+            sessionID: id,
+            projectPath: "/tmp",
+            configurationRoot: "/fixture/\(plugin)",
+            usesDefaultConfiguration: false,
+            executable: "/fixture/\(plugin)",
+            automaticResumeUnavailableReason: plugin == "pi"
+                ? "Reload the CtrlX pi extension to confirm this session's startup options."
+                : "The OpenCode startup configuration has not been recorded."
+        )
+        fixture.durable = fixture.snapshot
+        for intent in [WorkspaceAgentRecoveryIntent.automatic, .reconcile, .resume(fixture.pane.id)] {
+            let failure = try #require(try await fixture.run(intent).first)
+            #expect(!failure.canResume && !failure.canRetry && failure.canUseShell && failure.blocksInput)
+            #expect(!failure.reason.contains("Choose Resume"))
+            #expect(failure.reason.contains("Use Shell") && failure.reason.contains(id))
+            #expect(fixture.launches.isEmpty)
+        }
     }
 }

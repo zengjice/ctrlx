@@ -764,9 +764,17 @@ actor AgentWorkflowEventRouter {
         if
             archive.runs.contains(where: { run in
                 run.invocations.contains { call in
-                    guard
-                        AgentReplyEvidence.turn(native, id: call.resultTurnID, path: call.resultTranscriptPath),
-                        let writer = run.instance(for: call), writer.conversationID == event.sessionID else { return false }
+                    guard let writer = run.instance(for: call) else { return false }
+                    let matchesAccepted = AgentReplyEvidence.turn(native, id: call.resultTurnID, path: call.resultTranscriptPath)
+                        && writer.conversationID == event.sessionID
+                    let matchesPendingReceipt: Bool = {
+                        guard
+                            call.nativeTurnID == nil,
+                            let receipt = archive.pendingReceipts?[call.id],
+                            receipt.conversationID == event.sessionID else { return false }
+                        return AgentReplyEvidence.turn(native, id: receipt.turn.nativeTurnID, path: receipt.turn.transcriptPath)
+                    }()
+                    guard matchesAccepted || matchesPendingReceipt else { return false }
                     return AgentReplyEvidence.owns(event, instance: writer, peer: peer)
                 }
             }) {

@@ -8,6 +8,10 @@ public protocol AgentSessionResuming: PluginCore {
     func commandForExitAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentRestartLaunch
     func commandForLogoutAndResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch
     func automaticResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, currentVersion: String?) async -> String?
+    func allowsHistoryRecovery(unavailableCaptureReason: String?) async -> Bool
+    func manualResumeUnavailableReason(_ descriptor: AgentResumeDescriptor, unavailableCaptureReason: String?) async -> String?
+    func canManuallyResume(_ descriptor: AgentResumeDescriptor, unavailableCaptureReason: String?) async -> Bool
+    func commandForManualResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch
 }
 
 public extension AgentSessionResuming {
@@ -27,6 +31,22 @@ public extension AgentSessionResuming {
             return "The Agent CLI changed or is unavailable. Choose Resume to reopen it explicitly."
         }
         return nil
+    }
+
+    func allowsHistoryRecovery(unavailableCaptureReason _: String?) async -> Bool {
+        true
+    }
+
+    func manualResumeUnavailableReason(_: AgentResumeDescriptor, unavailableCaptureReason _: String?) async -> String? {
+        nil
+    }
+
+    func canManuallyResume(_ descriptor: AgentResumeDescriptor, unavailableCaptureReason: String?) async -> Bool {
+        await manualResumeUnavailableReason(descriptor, unavailableCaptureReason: unavailableCaptureReason) == nil
+    }
+
+    func commandForManualResume(_ descriptor: AgentResumeDescriptor) async throws -> AgentForkLaunch {
+        try await commandForResume(descriptor)
     }
 }
 
@@ -71,6 +91,9 @@ public struct AgentResumeInvocation: Sendable {
     /// Verified live model selection for native Fork or Resume. Plugins encode
     /// only supported model/effort options into the recovery descriptor.
     public var modelSelection: AgentModelSelection?
+    /// Non-sensitive presence indicator for `GEMINI_API_KEY` in the live process
+    /// environment. Never stores or persists secret values.
+    public let hasGeminiAPIKey: Bool
 
     public init(
         executable: String,
@@ -79,7 +102,8 @@ public struct AgentResumeInvocation: Sendable {
         providerID: String? = nil,
         version: String? = nil,
         processVersion: String? = nil,
-        modelSelection: AgentModelSelection? = nil
+        modelSelection: AgentModelSelection? = nil,
+        hasGeminiAPIKey: Bool = false
     ) {
         self.executable = executable
         self.arguments = arguments
@@ -88,6 +112,7 @@ public struct AgentResumeInvocation: Sendable {
         self.version = version
         self.processVersion = processVersion
         self.modelSelection = modelSelection
+        self.hasGeminiAPIKey = hasGeminiAPIKey
     }
 }
 
@@ -207,8 +232,11 @@ public enum AgentResumeArguments {
 
 public struct AgentResumeConfigurationError: LocalizedError, Sendable {
     public let message: String
-    public init(_ message: String) {
+    public let blocksManualResume: Bool
+
+    public init(_ message: String, blocksManualResume: Bool = false) {
         self.message = message
+        self.blocksManualResume = blocksManualResume
     }
 
     public var errorDescription: String? {
