@@ -949,9 +949,13 @@
         private nonisolated(unsafe) var keyEventMonitor: Any?
 
         final private class PasteTerminalView: TerminalView {
+            var shouldIgnorePaste: (() -> Bool)?
             var pasteAction: (() -> Bool)?
 
             override func paste(_ sender: Any) {
+                if shouldIgnorePaste?() == true {
+                    return
+                }
                 if pasteAction?() != true {
                     super.paste(sender)
                 }
@@ -962,6 +966,10 @@
             let view = PasteTerminalView(frame: NSRect(origin: .zero, size: frame.size))
             self.terminalView = view
             super.init(frame: frame)
+            view.shouldIgnorePaste = { [weak self] in
+                guard let self else { return true }
+                return self.isEffectivelyHidden || self.isEditorActive
+            }
             view.pasteAction = { [weak self] in self?.pasteImageNote() ?? false }
 
             wantsLayer = true
@@ -1229,6 +1237,7 @@
         /// Direct shortcuts/paste bypass SwiftTerm.keyDown. End selection when
         /// the user sends input, not when the terminal eventually echoes it.
         private func sendUserInput(_ keys: [TmuxKey]) {
+            guard !isEffectivelyHidden else { return }
             terminalView.selectNone()
             onInput?(keys)
         }
@@ -1715,8 +1724,8 @@
         // MARK: - Keyboard Events
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            // Don't intercept keys when the prompt editor overlay is active
-            guard !isEditorActive else { return false }
+            // Don't intercept keys when hidden (including deferred hide) or when the prompt editor overlay is active
+            guard !isEffectivelyHidden, !isEditorActive else { return false }
 
             // performKeyEquivalent is dispatched depth-first across every view in
             // the window — not just the first responder — and the first view that
@@ -1756,7 +1765,7 @@
         }
 
         private func pasteImageNote() -> Bool {
-            guard !isEditorActive else { return false }
+            guard !isEffectivelyHidden, !isEditorActive else { return false }
             @Dependency(ClipboardClient.self) var clipboard
             do {
                 if let note = try clipboard.imageNoteContent(), let onNotePaste {
@@ -1773,7 +1782,7 @@
         }
 
         private func pasteClipboard() -> Bool {
-            guard !isEditorActive else { return false }
+            guard !isEffectivelyHidden, !isEditorActive else { return false }
             if pasteImageNote() {
                 return true
             }
@@ -1807,6 +1816,7 @@
             // — otherwise AppKit would show a copy cursor that's about to
             // be rejected by `prepareForDragOperation`.
             guard
+                !isEffectivelyHidden,
                 onFileDrop != nil,
                 sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: nil)
             else { return [] }
@@ -1819,7 +1829,7 @@
             // class read on every event. `draggingEntered` repeats this guard
             // — the explicit early-return here just keeps the hot path from
             // depending on that internal detail.
-            guard onFileDrop != nil else { return [] }
+            guard !isEffectivelyHidden, onFileDrop != nil else { return [] }
             return draggingEntered(sender)
         }
 
@@ -1827,11 +1837,12 @@
             // No callback wired (no pane yet) — refuse to accept the drop so
             // AppKit shows the user the "rejected" animation instead of
             // silently absorbing the drag.
-            onFileDrop != nil
+            !isEffectivelyHidden && onFileDrop != nil
         }
 
         override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
             guard
+                !isEffectivelyHidden,
                 let onFileDrop,
                 let urls = sender.draggingPasteboard.readObjects(
                     forClasses: [NSURL.self],
@@ -2041,6 +2052,7 @@
         /// Match SwiftTerm's per-event routing: Shift selects locally unless the
         /// application explicitly captures it; disabling reporting always stays local.
         fileprivate func shouldReportMouseEvent(_ event: NSEvent) -> Bool {
+            guard !isEffectivelyHidden else { return false }
             let terminal = terminalView.getTerminal()
             return terminalView.allowMouseReporting
                 && terminal.mouseMode != .off
@@ -2052,6 +2064,7 @@
         }
 
         fileprivate func shouldReportScrollEvent(_ event: NSEvent) -> Bool {
+            guard !isEffectivelyHidden else { return false }
             let terminal = terminalView.getTerminal()
             let codexVerticalScroll = isFullscreenCodex && abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX)
             // Codex owns transcript scrolling in fullscreen mode. A snapshot
@@ -2620,6 +2633,7 @@
 
     extension InteractiveTerminalView: @preconcurrency TerminalViewDelegate {
         func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            guard !isEffectivelyHidden else { return }
             // Defense-in-depth: DA queries are stripped from the feed in PipePaneReader,
             // but catch any remaining auto-responses (cursor position reports, terminal
             // parameter reports) that SwiftTerm may still generate.

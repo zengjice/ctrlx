@@ -15,102 +15,101 @@ struct QuickPhraseSyncTransportTests {
     func transport(keysKnown: Bool) async throws {
         // SPM's test runner has no CFBundleShortVersionString. Use the existing
         // E2E override so the real clients' compatibility gate remains enabled.
-        let originalVersion = VersionCompatibility.appVersionOverride
-        VersionCompatibility.appVersionOverride = "3.1.51"
-        defer { VersionCompatibility.appVersionOverride = originalVersion }
-        let relay = PhraseTestRelay()
-        let app = try await Application.make(.testing)
-        app.webSocket("api", "ws") { _, ws in
-            ws.onBinary { ws, bytes in
-                let data = Data(bytes.readableBytesView)
-                Task { await relay.receive(data, from: ws) }
+        try await TestAppVersionOverride.withVersion("3.1.51") {
+            let relay = PhraseTestRelay()
+            let app = try await Application.make(.testing)
+            app.webSocket("api", "ws") { _, ws in
+                ws.onBinary { ws, bytes in
+                    let data = Data(bytes.readableBytesView)
+                    Task { await relay.receive(data, from: ws) }
+                }
+                ws.onClose.whenComplete { _ in Task { await relay.closed(ws) } }
             }
-            ws.onClose.whenComplete { _ in Task { await relay.closed(ws) } }
-        }
-        try await app.asyncBoot()
-        try await app.server.start(address: .hostname("127.0.0.1", port: 0))
-        do {
-            let port = try #require(app.http.server.shared.localAddress?.port)
-            let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
-            let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
-            let hostStore = library(), viewerStore = library()
-            hostStore.updateSyncPairings([.init(pairID: "pair", name: "Viewer", publicKey: keysKnown ? viewerEncryption.publicKey.base64EncodedString() : "")])
-            viewerStore.updateSyncPairings([.init(pairID: "pair", name: "Host", publicKey: keysKnown ? hostEncryption.publicKey.base64EncodedString() : "")])
-            try hostStore.add("Mac-only secret")
-            try viewerStore.add("iPhone-only secret")
-            let host = ConnectedViewer(
-                pairedViewer: .init(
-                    id: "pair",
-                    deviceName: "Viewer",
-                    partnerPublicKey: keysKnown ? viewerEncryption.publicKey.base64EncodedString() : "",
-                    partnerPublicKeyId: keysKnown ? viewerEncryption.keyId : ""
-                ),
-                e2eeService: hostEncryption
-            )
-            let viewer = ViewerRelayClient()
-            host.configureQuickPhraseSync(store: hostStore)
-            viewer.configureQuickPhraseSync(store: viewerStore, pairID: "pair")
-            host.onPartnerKeyReceived = { publicKey, _ in
-                hostStore.updateSyncPairings([.init(pairID: "pair", name: "Viewer", publicKey: publicKey)])
-            }
-            viewer.onPartnerKeyReceived = { publicKey, _ in
-                viewerStore.updateSyncPairings([.init(pairID: "pair", name: "Host", publicKey: publicKey)])
-            }
-            await host.connect(
-                serverURL: url,
-                deviceId: "host",
-                deviceName: "Host",
-                username: "test",
-                publicKey: hostEncryption.publicKey.base64EncodedString(),
-                publicKeyId: hostEncryption.keyId
-            )
-            await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
+            try await app.asyncBoot()
+            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
             do {
-                try await waitUntil { host.isViewerConnected && viewer.isHostConnected }
-                #expect(hostStore.phrases.count == 1)
-                #expect(viewerStore.phrases.count == 1)
-                hostStore.setSyncEnabled(true, for: "pair")
-                viewerStore.setSyncEnabled(true, for: "pair")
-                try await waitUntil { hostStore.phrases.count == 2 && hostStore.phrases == viewerStore.phrases }
-                #expect(hostStore.syncStatus(for: hostStore.syncDevices[0].id) == .ready)
-                #expect(viewerStore.syncStatus(for: viewerStore.syncDevices[0].id) == .ready)
-                try viewerStore.add("live addition")
-                try await waitUntil { hostStore.phrases.count == 3 }
-                try viewerStore.move(viewerStore.phrases[0].id, to: viewerStore.phrases[2].id)
-                try await waitUntil { hostStore.ordering != nil && hostStore.phrases == viewerStore.phrases }
-                #expect(hostStore.ordering == viewerStore.ordering)
-                try viewerStore.update(viewerStore.phrases[1], text: "edited on iPhone")
-                try await waitUntil {
-                    hostStore.phrases[1].text == "edited on iPhone" && hostStore.phrases == viewerStore.phrases
+                let port = try #require(app.http.server.shared.localAddress?.port)
+                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
+                let hostStore = library(), viewerStore = library()
+                hostStore.updateSyncPairings([.init(pairID: "pair", name: "Viewer", publicKey: keysKnown ? viewerEncryption.publicKey.base64EncodedString() : "")])
+                viewerStore.updateSyncPairings([.init(pairID: "pair", name: "Host", publicKey: keysKnown ? hostEncryption.publicKey.base64EncodedString() : "")])
+                try hostStore.add("Mac-only secret")
+                try viewerStore.add("iPhone-only secret")
+                let host = ConnectedViewer(
+                    pairedViewer: .init(
+                        id: "pair",
+                        deviceName: "Viewer",
+                        partnerPublicKey: keysKnown ? viewerEncryption.publicKey.base64EncodedString() : "",
+                        partnerPublicKeyId: keysKnown ? viewerEncryption.keyId : ""
+                    ),
+                    e2eeService: hostEncryption
+                )
+                let viewer = ViewerRelayClient()
+                host.configureQuickPhraseSync(store: hostStore)
+                viewer.configureQuickPhraseSync(store: viewerStore, pairID: "pair")
+                host.onPartnerKeyReceived = { publicKey, _ in
+                    hostStore.updateSyncPairings([.init(pairID: "pair", name: "Viewer", publicKey: publicKey)])
                 }
-                #expect(hostStore.records == viewerStore.records)
-                await viewer.disconnect()
-                try await waitUntil { !host.isViewerConnected }
-                #expect(hostStore.syncStatus(for: hostStore.syncDevices[0].id) == .offline)
-                try hostStore.remove(hostStore.phrases[0].id)
-                try viewerStore.add("offline addition")
+                viewer.onPartnerKeyReceived = { publicKey, _ in
+                    viewerStore.updateSyncPairings([.init(pairID: "pair", name: "Host", publicKey: publicKey)])
+                }
+                await host.connect(
+                    serverURL: url,
+                    deviceId: "host",
+                    deviceName: "Host",
+                    username: "test",
+                    publicKey: hostEncryption.publicKey.base64EncodedString(),
+                    publicKeyId: hostEncryption.keyId
+                )
                 await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
-                try await waitUntil {
-                    hostStore.records == viewerStore.records && hostStore.phrases.count == 3
-                        && hostStore.phrases == viewerStore.phrases
+                do {
+                    try await waitUntil { host.isViewerConnected && viewer.isHostConnected }
+                    #expect(hostStore.phrases.count == 1)
+                    #expect(viewerStore.phrases.count == 1)
+                    hostStore.setSyncEnabled(true, for: "pair")
+                    viewerStore.setSyncEnabled(true, for: "pair")
+                    try await waitUntil { hostStore.phrases.count == 2 && hostStore.phrases == viewerStore.phrases }
+                    #expect(hostStore.syncStatus(for: hostStore.syncDevices[0].id) == .ready)
+                    #expect(viewerStore.syncStatus(for: viewerStore.syncDevices[0].id) == .ready)
+                    try viewerStore.add("live addition")
+                    try await waitUntil { hostStore.phrases.count == 3 }
+                    try viewerStore.move(viewerStore.phrases[0].id, to: viewerStore.phrases[2].id)
+                    try await waitUntil { hostStore.ordering != nil && hostStore.phrases == viewerStore.phrases }
+                    #expect(hostStore.ordering == viewerStore.ordering)
+                    try viewerStore.update(viewerStore.phrases[1], text: "edited on iPhone")
+                    try await waitUntil {
+                        hostStore.phrases[1].text == "edited on iPhone" && hostStore.phrases == viewerStore.phrases
+                    }
+                    #expect(hostStore.records == viewerStore.records)
+                    await viewer.disconnect()
+                    try await waitUntil { !host.isViewerConnected }
+                    #expect(hostStore.syncStatus(for: hostStore.syncDevices[0].id) == .offline)
+                    try hostStore.remove(hostStore.phrases[0].id)
+                    try viewerStore.add("offline addition")
+                    await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
+                    try await waitUntil {
+                        hostStore.records == viewerStore.records && hostStore.phrases.count == 3
+                            && hostStore.phrases == viewerStore.phrases
+                    }
+                    #expect(await relay.encryptedFrames > 0)
+                    #expect(await relay.unexpectedTypes.isEmpty)
+                    #expect(await relay.errors.isEmpty)
+                } catch {
+                    await viewer.disconnect()
+                    await host.disconnect()
+                    throw error
                 }
-                #expect(await relay.encryptedFrames > 0)
-                #expect(await relay.unexpectedTypes.isEmpty)
-                #expect(await relay.errors.isEmpty)
-            } catch {
                 await viewer.disconnect()
                 await host.disconnect()
+            } catch {
+                await app.server.shutdown()
+                try await app.asyncShutdown()
                 throw error
             }
-            await viewer.disconnect()
-            await host.disconnect()
-        } catch {
             await app.server.shutdown()
             try await app.asyncShutdown()
-            throw error
         }
-        await app.server.shutdown()
-        try await app.asyncShutdown()
     }
 
     private func encryption() async throws -> E2EEService {

@@ -138,7 +138,7 @@
             @Dependency(ClipboardClient.self) private var clipboard
 
             public override func paste(_ sender: Any?) {
-                guard isEditable else { return }
+                guard isEditable, !isPendingBlur else { return }
                 guard receiveImages != nil else { super.paste(sender)
                     return
                 }
@@ -170,6 +170,9 @@
             }
 
             public override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+                if item.action == #selector(paste(_:)), isPendingBlur {
+                    return false
+                }
                 if
                     item.action == #selector(paste(_:)), isEditable, receiveImages != nil,
                     clipboard.hasImage() || clipboard.hasDataTypes([RoomNoteClipboardClient.contentType, UTType.flatRTFD.identifier]) || NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
@@ -221,6 +224,7 @@
                 let accepted = super.resignFirstResponder()
                 notifyCompositionIfNeeded()
                 if accepted {
+                    isPendingBlur = false
                     onBlur?()
                 }
                 return accepted
@@ -229,6 +233,7 @@
             public override func becomeFirstResponder() -> Bool {
                 let accepted = super.becomeFirstResponder()
                 if accepted {
+                    isPendingBlur = false
                     onFocus?()
                 }
                 return accepted
@@ -239,6 +244,7 @@
             public var send: (() -> Void)?
             public var dismiss: (() -> Void)?
             private var focusSyncGeneration: UInt64 = 0
+            private var isPendingBlur = false
 
             /// Responder transitions invoke `onFocus`/`onBlur` (which mutate SwiftUI
             /// `@State`), so they must run after `updateNSView`/`viewDidMoveToWindow`.
@@ -247,11 +253,20 @@
                 let generation = focusSyncGeneration
                 let targetFocusID = focusID
                 let shouldAutoFocus = autoFocus
+                if targetFocusID == nil {
+                    isPendingBlur = window?.firstResponder === self
+                } else {
+                    isPendingBlur = false
+                }
                 guard targetFocusID == nil || shouldAutoFocus else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.focusSyncGeneration == generation, self.focusID == targetFocusID else { return }
-                    guard let window = self.window else { return }
+                    guard let window = self.window else {
+                        self.isPendingBlur = false
+                        return
+                    }
                     if targetFocusID == nil {
+                        self.isPendingBlur = false
                         if window.firstResponder === self {
                             window.makeFirstResponder(nil)
                         }
@@ -272,6 +287,7 @@
             }
 
             public override func keyDown(with event: NSEvent) {
+                guard !isPendingBlur else { return }
                 if !hasMarkedText() {
                     if event.keyCode == 36 || event.keyCode == 76 {
                         if event.modifierFlags.intersection([.shift, .option, .control, .command]).isEmpty {

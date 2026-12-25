@@ -3044,6 +3044,8 @@
                 @Bindable var box: ComposerFocusBox
                 let onFocus: () -> Void
                 let onBlur: () -> Void
+                let onSend: () -> Void
+                let onDismiss: () -> Void
 
                 var body: some View {
                     ChatTextComposer(
@@ -3052,8 +3054,8 @@
                         focusID: box.focusID,
                         onFocus: onFocus,
                         onBlur: onBlur,
-                        send: { },
-                        dismiss: { }
+                        send: onSend,
+                        dismiss: onDismiss
                     )
                 }
             }
@@ -3063,6 +3065,8 @@
             var inLayout = false
             var focusCount = 0
             var blurCount = 0
+            var sendCount = 0
+            var dismissCount = 0
             let host = NSHostingView(rootView: Harness(
                 box: box,
                 onFocus: {
@@ -3072,6 +3076,12 @@
                 onBlur: {
                     #expect(!inLayout)
                     blurCount += 1
+                },
+                onSend: {
+                    sendCount += 1
+                },
+                onDismiss: {
+                    dismissCount += 1
                 }
             ))
             let window = KeyTestWindow(
@@ -3088,6 +3098,43 @@
                 window.close()
             }
 
+            let returnEvent = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            ))
+            let escapeEvent = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "\u{1b}",
+                charactersIgnoringModifiers: "\u{1b}",
+                isARepeat: false,
+                keyCode: 53
+            ))
+            let charEvent = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "x",
+                charactersIgnoringModifiers: "x",
+                isARepeat: false,
+                keyCode: 7
+            ))
+
             inLayout = true
             host.layoutSubtreeIfNeeded()
             inLayout = false
@@ -3095,23 +3142,35 @@
             #expect(focusCount == 0)
             try await wait("deferred autoFocus") { window.firstResponder === editor && focusCount == 1 }
 
-            // Clearing focusID must not call makeFirstResponder(nil) synchronously inside updateNSView.
+            // Clearing focusID must not call makeFirstResponder(nil) synchronously inside updateNSView,
+            // and Return/Escape/typing during the deferred-blur window must not submit or mutate the draft.
             box.focusID = nil
             inLayout = true
             host.layoutSubtreeIfNeeded()
             inLayout = false
             #expect(blurCount == 0)
+            #expect(window.firstResponder === editor)
+            editor.keyDown(with: returnEvent)
+            editor.keyDown(with: escapeEvent)
+            editor.keyDown(with: charEvent)
+            #expect(sendCount == 0)
+            #expect(dismissCount == 0)
+            #expect(editor.string.isEmpty)
             try await wait("deferred blur") { window.firstResponder !== editor && blurCount == 1 }
 
-            // Re-focusing after blur runs outside updateNSView as well.
+            // Re-focusing after blur runs outside updateNSView and restores Return/Escape submission.
             box.focusID = "chat-2"
             inLayout = true
             host.layoutSubtreeIfNeeded()
             inLayout = false
             #expect(focusCount == 1)
             try await wait("deferred refocus") { window.firstResponder === editor && focusCount == 2 }
+            editor.keyDown(with: returnEvent)
+            editor.keyDown(with: escapeEvent)
+            #expect(sendCount == 1)
+            #expect(dismissCount == 1)
 
-            // Rapid focusID -> nil -> same ID before yielding cancels the stale blur task.
+            // Rapid focusID -> nil -> same ID before yielding cancels the stale blur task and restores Return.
             box.focusID = nil
             inLayout = true
             host.layoutSubtreeIfNeeded()
@@ -3122,6 +3181,8 @@
             try await Task.sleep(for: .milliseconds(30))
             #expect(window.firstResponder === editor)
             #expect(blurCount == 1)
+            editor.keyDown(with: returnEvent)
+            #expect(sendCount == 2)
         }
 
         private func mount(_ host: NSView) -> NSWindow {

@@ -15,106 +15,104 @@
     struct TerminalStreamTransportTests {
         @Test("Concurrent fan-out preserves Shell redraw bytes for every viewer", arguments: [1, 2, 7, 8_192], [false, true])
         func shellRedrawRemainsOrdered(fragmentSize: Int, backgroundRuntime: Bool) async throws {
-            let oldVersion = VersionCompatibility.appVersionOverride
-            VersionCompatibility.appVersionOverride = "3.1.51"
-            defer { VersionCompatibility.appVersionOverride = oldVersion }
-
-            try await withDependencies {
-                $0[SecretsService.self] = .inMemory()
-                $0[PreferencesService.self] = .inMemory()
-                $0[DeviceNameClient.self].current = { "Test Host" }
-            } operation: {
-                let encryption = try await E2EEService()
-                let settings = AppSettings()
-                let manager = ConnectedViewerManager(
-                    settings: settings,
-                    e2eeService: encryption,
-                    keyPair: encryption.storedKeyPair
-                )
-                if backgroundRuntime {
-                    let tmux = TmuxService(tmuxPath: "/must/not/run")
-                    let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
-                    let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
-                    let streams = TerminalStreamService(streamSender: manager.terminalConnections, paneStreamManager: panes)
-                    manager.configureTerminalRuntime(streams, executor: TmuxCommandExecutor(tmuxService: tmux))
-                }
-                var peers: [TerminalTransportPeer] = []
-                do {
-                    for pairID in ["viewer-a", "viewer-b"] {
-                        let peer = try await TerminalTransportPeer.start(pairID: pairID)
-                        peers.append(peer)
-                        settings.externalServerURL = peer.url.absoluteString
-                        await manager.connect(to: PairedViewer(
-                            id: pairID,
-                            deviceName: pairID,
-                            partnerPublicKey: peer.encryption.publicKey.base64EncodedString(),
-                            partnerPublicKeyId: peer.encryption.keyId
-                        ))
-                        await peer.viewer.connect(
-                            serverURL: peer.url,
-                            pairId: pairID,
-                            deviceId: pairID,
-                            deviceName: pairID,
-                            publicKey: peer.encryption.publicKey.base64EncodedString(),
-                            publicKeyId: peer.encryption.keyId,
-                            e2eeService: peer.encryption,
-                            partnerPublicKey: encryption.publicKey.base64EncodedString(),
-                            partnerPublicKeyId: encryption.keyId
-                        )
+            try await TestAppVersionOverride.withVersion("3.1.51") {
+                try await withDependencies {
+                    $0[SecretsService.self] = .inMemory()
+                    $0[PreferencesService.self] = .inMemory()
+                    $0[DeviceNameClient.self].current = { "Test Host" }
+                } operation: {
+                    let encryption = try await E2EEService()
+                    let settings = AppSettings()
+                    let manager = ConnectedViewerManager(
+                        settings: settings,
+                        e2eeService: encryption,
+                        keyPair: encryption.storedKeyPair
+                    )
+                    if backgroundRuntime {
+                        let tmux = TmuxService(tmuxPath: "/must/not/run")
+                        let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+                        let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+                        let streams = TerminalStreamService(streamSender: manager.terminalConnections, paneStreamManager: panes)
+                        manager.configureTerminalRuntime(streams, executor: TmuxCommandExecutor(tmuxService: tmux))
                     }
-                    try await waitUntil {
-                        peers.allSatisfy {
-                            $0.viewer.isHostConnected
-                                && manager.connection(for: $0.pairID)?.isViewerConnected == true
+                    var peers: [TerminalTransportPeer] = []
+                    do {
+                        for pairID in ["viewer-a", "viewer-b"] {
+                            let peer = try await TerminalTransportPeer.start(pairID: pairID)
+                            peers.append(peer)
+                            settings.externalServerURL = peer.url.absoluteString
+                            await manager.connect(to: PairedViewer(
+                                id: pairID,
+                                deviceName: pairID,
+                                partnerPublicKey: peer.encryption.publicKey.base64EncodedString(),
+                                partnerPublicKeyId: peer.encryption.keyId
+                            ))
+                            await peer.viewer.connect(
+                                serverURL: peer.url,
+                                pairId: pairID,
+                                deviceId: pairID,
+                                deviceName: pairID,
+                                publicKey: peer.encryption.publicKey.base64EncodedString(),
+                                publicKeyId: peer.encryption.keyId,
+                                e2eeService: peer.encryption,
+                                partnerPublicKey: encryption.publicKey.base64EncodedString(),
+                                partnerPublicKeyId: encryption.keyId
+                            )
                         }
-                    }
-
-                    // Captured from a private zsh with syntax highlighting and
-                    // autosuggestions: one typed c, two redraws, gray at, then BS×2.
-                    let prompt = "\u{1B}[H\u{1B}[2J(base) Office \u{1B}[1m\u{1B}[32m➜  \u{1B}[36mfeature-bug\u{1B}[0m \u{1B}[1m\u{1B}[34mgit:(\u{1B}[31mfeature-bug\u{1B}[34m)\u{1B}[0m "
-                    let redraw = "c\u{8}\u{1B}[1m\u{1B}[31mc\u{1B}[0m\u{1B}[39m\u{8}\u{1B}[1m\u{1B}[31mc\u{1B}[0m\u{1B}[39m\u{1B}[90mat\u{1B}[39m\u{8}\u{8}"
-                    let bytes = Array(String(repeating: prompt + redraw, count: 12).utf8)
-                    let frames = stride(from: 0, to: bytes.count, by: fragmentSize).map { offset in
-                        TerminalStreamMessage.dataChunk(
-                            paneId: "%fixture",
-                            data: Data(bytes[offset..<min(offset + fragmentSize, bytes.count)])
-                        )
-                    }
-                    let leases = ["viewer-a": UUID(), "viewer-b": UUID()]
-                    let admitted = TerminalTransportTranscript()
-                    let sendNext: @MainActor @Sendable () async -> Void = { [frames, admitted, manager] in
-                        let frame = frames[admitted.messages.count]
-                        admitted.receive(frame)
-                        await manager.sendTerminalStream(frame, to: ["viewer-a", "viewer-b"], leaseIDs: leases)
-                    }
-                    await withTaskGroup(of: Void.self) { group in
-                        for _ in frames.indices {
-                            group.addTask { await sendNext() }
+                        try await waitUntil {
+                            peers.allSatisfy {
+                                $0.viewer.isHostConnected
+                                    && manager.connection(for: $0.pairID)?.isViewerConnected == true
+                            }
                         }
+
+                        // Captured from a private zsh with syntax highlighting and
+                        // autosuggestions: one typed c, two redraws, gray at, then BS×2.
+                        let prompt = "\u{1B}[H\u{1B}[2J(base) Office \u{1B}[1m\u{1B}[32m➜  \u{1B}[36mfeature-bug\u{1B}[0m \u{1B}[1m\u{1B}[34mgit:(\u{1B}[31mfeature-bug\u{1B}[34m)\u{1B}[0m "
+                        let redraw = "c\u{8}\u{1B}[1m\u{1B}[31mc\u{1B}[0m\u{1B}[39m\u{8}\u{1B}[1m\u{1B}[31mc\u{1B}[0m\u{1B}[39m\u{1B}[90mat\u{1B}[39m\u{8}\u{8}"
+                        let bytes = Array(String(repeating: prompt + redraw, count: 12).utf8)
+                        let frames = stride(from: 0, to: bytes.count, by: fragmentSize).map { offset in
+                            TerminalStreamMessage.dataChunk(
+                                paneId: "%fixture",
+                                data: Data(bytes[offset..<min(offset + fragmentSize, bytes.count)])
+                            )
+                        }
+                        let leases = ["viewer-a": UUID(), "viewer-b": UUID()]
+                        let admitted = TerminalTransportTranscript()
+                        let sendNext: @MainActor @Sendable () async -> Void = { [frames, admitted, manager] in
+                            let frame = frames[admitted.messages.count]
+                            admitted.receive(frame)
+                            await manager.sendTerminalStream(frame, to: ["viewer-a", "viewer-b"], leaseIDs: leases)
+                        }
+                        await withTaskGroup(of: Void.self) { group in
+                            for _ in frames.indices {
+                                group.addTask { await sendNext() }
+                            }
+                        }
+                        try await waitUntil {
+                            peers.allSatisfy { $0.transcript.messages.count == frames.count }
+                        }
+                        for peer in peers {
+                            #expect(peer.transcript.messages.map(\.id) == admitted.messages.map(\.id))
+                            #expect(peer.transcript.messages.allSatisfy { $0.leaseId == leases[peer.pairID] })
+                            #expect(peer.transcript.bytes == Data(bytes))
+                            #expect(peer.transcript.firstLine == "(base) Office ➜  feature-bug git:(feature-bug) cat")
+                            #expect(peer.transcript.terminal.getCursorLocation().x == 48)
+                            #expect(peer.transcript.terminal.getCursorLocation().y == 0)
+                            #expect(await peer.relay.errors.isEmpty)
+                            #expect(await peer.relay.unexpectedTypes.isEmpty)
+                        }
+                    } catch {
+                        await manager.disconnectAll()
+                        for peer in peers {
+                            try await peer.stop()
+                        }
+                        throw error
                     }
-                    try await waitUntil {
-                        peers.allSatisfy { $0.transcript.messages.count == frames.count }
-                    }
-                    for peer in peers {
-                        #expect(peer.transcript.messages.map(\.id) == admitted.messages.map(\.id))
-                        #expect(peer.transcript.messages.allSatisfy { $0.leaseId == leases[peer.pairID] })
-                        #expect(peer.transcript.bytes == Data(bytes))
-                        #expect(peer.transcript.firstLine == "(base) Office ➜  feature-bug git:(feature-bug) cat")
-                        #expect(peer.transcript.terminal.getCursorLocation().x == 48)
-                        #expect(peer.transcript.terminal.getCursorLocation().y == 0)
-                        #expect(await peer.relay.errors.isEmpty)
-                        #expect(await peer.relay.unexpectedTypes.isEmpty)
-                    }
-                } catch {
                     await manager.disconnectAll()
                     for peer in peers {
                         try await peer.stop()
                     }
-                    throw error
-                }
-                await manager.disconnectAll()
-                for peer in peers {
-                    try await peer.stop()
                 }
             }
         }

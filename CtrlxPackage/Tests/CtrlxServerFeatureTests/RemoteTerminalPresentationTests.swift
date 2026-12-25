@@ -68,6 +68,10 @@ struct RemoteTerminalPresentationTests {
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
+            $0[ClipboardClient.self].getString = { "pasted-secret" }
+            $0[ClipboardClient.self].getImage = { nil }
+            $0[ClipboardClient.self].hasDataTypes = { _ in false }
+            $0[ClipboardClient.self].getData = { _ in nil }
             $0[ProcessRunner.self].run = { _, _, _, _ in
                 ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("isolated test".utf8))
             }
@@ -163,13 +167,18 @@ struct RemoteTerminalPresentationTests {
             #expect(window.makeFirstResponder(terminal.terminalView))
             #expect(window.firstResponder === terminal.terminalView)
 
+            var receivedInput: [TmuxKey] = []
+            var receivedRawInput: [Data] = []
+            terminal.onInput = { receivedInput.append(contentsOf: $0) }
+            terminal.onRawInput = { receivedRawInput.append($0) }
+
             // Simulate toggling Settings while main window is non-key but still
             // holds terminalView as firstResponder.
             state.chatEnabled = true
             host.layoutSubtreeIfNeeded()
 
-            // Immediately after updateNSView: logically hidden (blocks key input),
-            // but NSView.isHidden is deferred out of the AttributeGraph pass.
+            // Immediately after updateNSView: logically hidden (blocks key input & paste),
+            // while NSView.isHidden is deferred out of the AttributeGraph pass.
             #expect(terminal.isTerminalHidden)
             #expect(terminal.isEffectivelyHidden)
             #expect(!terminal.isHidden)
@@ -185,17 +194,39 @@ struct RemoteTerminalPresentationTests {
                 isARepeat: false,
                 keyCode: 0
             ))
+            let pasteEvent = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: "v",
+                charactersIgnoringModifiers: "v",
+                isARepeat: false,
+                keyCode: 9
+            ))
             #expect(!terminal.interceptTerminalKeyDown(keyEvent))
+            terminal.terminalView.keyDown(with: keyEvent)
+            #expect(!terminal.performKeyEquivalent(with: pasteEvent))
+            terminal.terminalView.paste(NSNull())
+            #expect(receivedInput.isEmpty)
+            #expect(receivedRawInput.isEmpty)
 
             try await wait { terminal.isHidden && window.firstResponder !== terminal.terminalView }
 
-            // Returning to Terminal makes the view visible and restores focus on key windows.
+            // Returning to Terminal makes the view visible, restores focus on key windows,
+            // and resumes normal keyboard and Cmd+V paste delivery.
             window.keyForTesting = true
             state.chatEnabled = false
             host.layoutSubtreeIfNeeded()
             #expect(!terminal.isTerminalHidden)
             #expect(!terminal.isHidden)
             try await wait { window.firstResponder === terminal.terminalView }
+
+            terminal.terminalView.keyDown(with: keyEvent)
+            #expect(terminal.performKeyEquivalent(with: pasteEvent))
+            #expect(receivedInput == [.text("a"), .text("pasted-secret")])
 
             // Rapid true -> false -> true before yielding must cancel the stale deferred hide.
             state.chatEnabled = true
@@ -218,197 +249,238 @@ struct RemoteTerminalPresentationTests {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
             $0[RelayCredentials.self] = .inMemory()
+            $0[ClipboardClient.self].getString = { "remote-paste" }
+            $0[ClipboardClient.self].getImage = { nil }
+            $0[ClipboardClient.self].hasDataTypes = { _ in false }
+            $0[ClipboardClient.self].getData = { _ in nil }
             $0.continuousClock = ContinuousClock()
         } operation: {
             _ = NSApplication.shared
-            let version = VersionCompatibility.appVersionOverride
-            VersionCompatibility.appVersionOverride = "3.1.51"
-            defer { VersionCompatibility.appVersionOverride = version }
-
-            let relay = PhraseTestRelay()
-            let app = try await Application.make(.testing)
-            app.webSocket("api", "ws") { _, socket in
-                socket.onBinary { socket, bytes in
-                    let data = Data(bytes.readableBytesView)
-                    Task { await relay.receive(data, from: socket) }
+            try await TestAppVersionOverride.withVersion("3.1.51") {
+                let relay = PhraseTestRelay()
+                let app = try await Application.make(.testing)
+                app.webSocket("api", "ws") { _, socket in
+                    socket.onBinary { socket, bytes in
+                        let data = Data(bytes.readableBytesView)
+                        Task { await relay.receive(data, from: socket) }
+                    }
+                    socket.onClose.whenComplete { _ in Task { await relay.closed(socket) } }
                 }
-                socket.onClose.whenComplete { _ in Task { await relay.closed(socket) } }
-            }
-            try await app.asyncBoot()
-            try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                try await app.asyncBoot()
+                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
 
-            let hostCrypto = try await E2EEService()
-            let viewerCrypto = try await E2EEService()
-            let host = ConnectedViewer(
-                pairedViewer: .init(
-                    id: "presentation-pair",
-                    deviceName: "Viewer",
-                    partnerPublicKey: viewerCrypto.publicKey.base64EncodedString(),
-                    partnerPublicKeyId: viewerCrypto.keyId
-                ),
-                e2eeService: hostCrypto
-            )
-            let connection = ViewerConnection(
-                pairedDevice: .init(
-                    id: "presentation-pair",
-                    hostName: "Host",
-                    username: "test",
-                    partnerPublicKey: hostCrypto.publicKey.base64EncodedString(),
-                    partnerPublicKeyId: hostCrypto.keyId
-                ),
-                e2eeService: viewerCrypto
-            )
-            let settings = AppSettings()
-            let state = ChatToggleHarnessState()
-            let scope = WorkspaceIdentityScope(hostID: UUID(), serverID: "presentation-server")
-            let pane = PaneState(
-                paneId: "%1",
-                sessionName: "remote-test",
-                tmuxWindowId: "@1",
-                workspaceIdentity: .init(serverID: scope.serverID ?? "", sessionID: UUID(), windowID: UUID(), paneID: UUID())
-            )
-            host.onSessionStateRequest = {
-                .init(
-                    pairId: "presentation-pair",
-                    paneStates: ["%1": pane],
-                    workspaceIdentity: scope,
-                    hasAuthoritativePaneSnapshot: true,
-                    supportsWorkspaceInputIdentity: true,
-                    supportsTerminalStreamIdentity: true
+                let hostCrypto = try await E2EEService()
+                let viewerCrypto = try await E2EEService()
+                let host = ConnectedViewer(
+                    pairedViewer: .init(
+                        id: "presentation-pair",
+                        deviceName: "Viewer",
+                        partnerPublicKey: viewerCrypto.publicKey.base64EncodedString(),
+                        partnerPublicKeyId: viewerCrypto.keyId
+                    ),
+                    e2eeService: hostCrypto
                 )
-            }
-            host.onCommand = { [weak host] command in
-                switch command.command {
-                case let .startTerminalStream(spec):
-                    await host?.sendTerminalStream(
-                        .init(
-                            paneId: command.paneId,
-                            updateType: .initialState(.init(width: 80, height: 24, content: Data("Ready %1".utf8))),
-                            leaseId: spec.leaseId
-                        )
+                let connection = ViewerConnection(
+                    pairedDevice: .init(
+                        id: "presentation-pair",
+                        hostName: "Host",
+                        username: "test",
+                        partnerPublicKey: hostCrypto.publicKey.base64EncodedString(),
+                        partnerPublicKeyId: hostCrypto.keyId
+                    ),
+                    e2eeService: viewerCrypto
+                )
+                let settings = AppSettings()
+                let state = ChatToggleHarnessState()
+                let scope = WorkspaceIdentityScope(hostID: UUID(), serverID: "presentation-server")
+                let pane = PaneState(
+                    paneId: "%1",
+                    sessionName: "remote-test",
+                    tmuxWindowId: "@1",
+                    workspaceIdentity: .init(serverID: scope.serverID ?? "", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+                )
+                host.onSessionStateRequest = {
+                    .init(
+                        pairId: "presentation-pair",
+                        paneStates: ["%1": pane],
+                        workspaceIdentity: scope,
+                        hasAuthoritativePaneSnapshot: true,
+                        supportsWorkspaceInputIdentity: true,
+                        supportsTerminalStreamIdentity: true
                     )
-                    return .success(for: command.id)
-                case .stopTerminalStream:
-                    return .success(for: command.id)
-                default:
-                    return .failure(for: command.id, error: "Unexpected command")
                 }
-            }
+                host.onCommand = { [weak host] command in
+                    switch command.command {
+                    case let .startTerminalStream(spec):
+                        await host?.sendTerminalStream(
+                            .init(
+                                paneId: command.paneId,
+                                updateType: .initialState(.init(width: 80, height: 24, content: Data("Ready %1".utf8))),
+                                leaseId: spec.leaseId
+                            )
+                        )
+                        return .success(for: command.id)
+                    case .stopTerminalStream:
+                        return .success(for: command.id)
+                    default:
+                        return .failure(for: command.id, error: "Unexpected command")
+                    }
+                }
 
-            struct RemoteHarness: SwiftUI.View {
-                let state: ChatToggleHarnessState
-                let connection: ViewerConnection
-                let settings: AppSettings
-                @State private var mode = 1
+                struct RemoteHarness: SwiftUI.View {
+                    let state: ChatToggleHarnessState
+                    let connection: ViewerConnection
+                    let settings: AppSettings
+                    @State private var mode = 1
 
-                var body: some SwiftUI.View {
-                    NavigationSplitView {
-                        VStack {
-                            Button("Remote Room") { }
-                        }
-                    } detail: {
-                        VStack(spacing: 0) {
-                            if state.chatEnabled {
-                                Picker("Mode", selection: $mode) {
-                                    Text("Terminal").tag(0)
-                                    Text("Chat").tag(1)
-                                }
-                                .pickerStyle(.segmented)
+                    var body: some SwiftUI.View {
+                        NavigationSplitView {
+                            VStack {
+                                Button("Remote Room") { }
                             }
-                            ZStack {
-                                RemoteTerminalContainerView(
-                                    paneId: "%1",
-                                    hostName: "Host",
-                                    connection: connection,
-                                    settings: settings,
-                                    showStatusBar: false,
-                                    autoFocus: true
-                                )
-                                .environment(\.agentChatTerminalVisible, !state.chatEnabled)
-                                .opacity(state.chatEnabled ? 0 : 1)
-                                .allowsHitTesting(!state.chatEnabled)
+                        } detail: {
+                            VStack(spacing: 0) {
                                 if state.chatEnabled {
-                                    Button("Chat Action") { }
+                                    Picker("Mode", selection: $mode) {
+                                        Text("Terminal").tag(0)
+                                        Text("Chat").tag(1)
+                                    }
+                                    .pickerStyle(.segmented)
+                                }
+                                ZStack {
+                                    RemoteTerminalContainerView(
+                                        paneId: "%1",
+                                        hostName: "Host",
+                                        connection: connection,
+                                        settings: settings,
+                                        showStatusBar: false,
+                                        autoFocus: true
+                                    )
+                                    .environment(\.agentChatTerminalVisible, !state.chatEnabled)
+                                    .opacity(state.chatEnabled ? 0 : 1)
+                                    .allowsHitTesting(!state.chatEnabled)
+                                    if state.chatEnabled {
+                                        Button("Chat Action") { }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            let window = PresentationTestWindow(
-                contentRect: .init(x: -10_000, y: -10_000, width: 900, height: 600),
-                styleMask: [.titled, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            window.isReleasedWhenClosed = false
-            let hosting = NSHostingView(rootView: RemoteHarness(state: state, connection: connection, settings: settings))
-            window.contentView = hosting
-            window.orderBack(nil)
-
-            do {
-                let port = try #require(app.http.server.shared.localAddress?.port)
-                let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
-                await host.connect(
-                    serverURL: url,
-                    deviceId: "host",
-                    deviceName: "Host",
-                    username: "test",
-                    publicKey: hostCrypto.publicKey.base64EncodedString(),
-                    publicKeyId: hostCrypto.keyId
+                let window = PresentationTestWindow(
+                    contentRect: .init(x: -10_000, y: -10_000, width: 900, height: 600),
+                    styleMask: [.titled, .resizable],
+                    backing: .buffered,
+                    defer: false
                 )
-                await connection.connect(
-                    serverURL: url,
-                    deviceId: "viewer",
-                    deviceName: "Viewer",
-                    publicKey: viewerCrypto.publicKey.base64EncodedString(),
-                    publicKeyId: viewerCrypto.keyId
-                )
-                try await wait { connection.isHostConnected }
-                hosting.layoutSubtreeIfNeeded()
-                try await wait { self.findTerminal(in: hosting)?.isHidden == false }
-                let terminal = try #require(findTerminal(in: hosting))
-                #expect(window.makeFirstResponder(terminal.terminalView))
-                #expect(window.firstResponder === terminal.terminalView)
+                window.isReleasedWhenClosed = false
+                let hosting = NSHostingView(rootView: RemoteHarness(state: state, connection: connection, settings: settings))
+                window.contentView = hosting
+                window.orderBack(nil)
 
-                // 1. Toggle Chat on while remote terminal is streaming and holds firstResponder.
-                state.chatEnabled = true
-                hosting.layoutSubtreeIfNeeded()
-                #expect(terminal.isTerminalHidden)
-                #expect(terminal.isEffectivelyHidden)
-                #expect(!terminal.isHidden)
-                try await wait { terminal.isHidden && window.firstResponder !== terminal.terminalView }
+                do {
+                    let port = try #require(app.http.server.shared.localAddress?.port)
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    await host.connect(
+                        serverURL: url,
+                        deviceId: "host",
+                        deviceName: "Host",
+                        username: "test",
+                        publicKey: hostCrypto.publicKey.base64EncodedString(),
+                        publicKeyId: hostCrypto.keyId
+                    )
+                    await connection.connect(
+                        serverURL: url,
+                        deviceId: "viewer",
+                        deviceName: "Viewer",
+                        publicKey: viewerCrypto.publicKey.base64EncodedString(),
+                        publicKeyId: viewerCrypto.keyId
+                    )
+                    try await wait { connection.isHostConnected }
+                    hosting.layoutSubtreeIfNeeded()
+                    try await wait { self.findTerminal(in: hosting)?.isHidden == false }
+                    let terminal = try #require(findTerminal(in: hosting))
+                    #expect(window.makeFirstResponder(terminal.terminalView))
+                    #expect(window.firstResponder === terminal.terminalView)
 
-                // 2. Toggle Chat off and verify visibility + focus restore.
-                window.keyForTesting = true
-                state.chatEnabled = false
-                hosting.layoutSubtreeIfNeeded()
-                #expect(!terminal.isTerminalHidden)
-                #expect(!terminal.isHidden)
-                try await wait { window.firstResponder === terminal.terminalView }
+                    var remoteInputs: [TmuxKey] = []
+                    let previousOnInput = terminal.onInput
+                    terminal.onInput = { keys in
+                        remoteInputs.append(contentsOf: keys)
+                        previousOnInput?(keys)
+                    }
 
-                // 3. Disconnect Host while focused (synchronizeStream -> prepareForReconnect in updateNSView).
-                await host.disconnect()
-                try await wait { !connection.isHostConnected }
-                hosting.layoutSubtreeIfNeeded()
-                #expect(terminal.isTerminalHidden)
-                try await wait { terminal.isHidden && window.firstResponder !== terminal.terminalView }
+                    // 1. Toggle Chat on while remote terminal is streaming and holds firstResponder.
+                    state.chatEnabled = true
+                    hosting.layoutSubtreeIfNeeded()
+                    #expect(terminal.isTerminalHidden)
+                    #expect(terminal.isEffectivelyHidden)
+                    #expect(!terminal.isHidden)
+                    let keyEvent = try #require(NSEvent.keyEvent(
+                        with: .keyDown,
+                        location: .zero,
+                        modifierFlags: [],
+                        timestamp: 0,
+                        windowNumber: window.windowNumber,
+                        context: nil,
+                        characters: "b",
+                        charactersIgnoringModifiers: "b",
+                        isARepeat: false,
+                        keyCode: 11
+                    ))
+                    let pasteEvent = try #require(NSEvent.keyEvent(
+                        with: .keyDown,
+                        location: .zero,
+                        modifierFlags: [.command],
+                        timestamp: 0,
+                        windowNumber: window.windowNumber,
+                        context: nil,
+                        characters: "v",
+                        charactersIgnoringModifiers: "v",
+                        isARepeat: false,
+                        keyCode: 9
+                    ))
+                    terminal.terminalView.keyDown(with: keyEvent)
+                    #expect(!terminal.performKeyEquivalent(with: pasteEvent))
+                    terminal.terminalView.paste(NSNull())
+                    #expect(remoteInputs.isEmpty)
+                    try await wait { terminal.isHidden && window.firstResponder !== terminal.terminalView }
 
-                hosting.rootView = RemoteHarness(state: state, connection: connection, settings: settings)
-                window.contentView = nil
-                window.close()
-                await connection.disconnect()
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-            } catch {
-                window.contentView = nil
-                window.close()
-                await connection.disconnect()
-                await host.disconnect()
-                await app.server.shutdown()
-                try await app.asyncShutdown()
-                throw error
+                    // 2. Toggle Chat off and verify visibility, focus restore, and normal input resume.
+                    window.keyForTesting = true
+                    state.chatEnabled = false
+                    hosting.layoutSubtreeIfNeeded()
+                    #expect(!terminal.isTerminalHidden)
+                    #expect(!terminal.isHidden)
+                    try await wait { window.firstResponder === terminal.terminalView }
+
+                    terminal.terminalView.keyDown(with: keyEvent)
+                    #expect(terminal.performKeyEquivalent(with: pasteEvent))
+                    #expect(remoteInputs == [.text("b"), .text("remote-paste")])
+
+                    // 3. Disconnect Host while focused (synchronizeStream -> prepareForReconnect in updateNSView).
+                    await host.disconnect()
+                    try await wait { !connection.isHostConnected }
+                    hosting.layoutSubtreeIfNeeded()
+                    #expect(terminal.isTerminalHidden)
+                    try await wait { terminal.isHidden && window.firstResponder !== terminal.terminalView }
+
+                    hosting.rootView = RemoteHarness(state: state, connection: connection, settings: settings)
+                    window.contentView = nil
+                    window.close()
+                    await connection.disconnect()
+                    await app.server.shutdown()
+                    try await app.asyncShutdown()
+                } catch {
+                    window.contentView = nil
+                    window.close()
+                    await connection.disconnect()
+                    await host.disconnect()
+                    await app.server.shutdown()
+                    try await app.asyncShutdown()
+                    throw error
+                }
             }
         }
     }
