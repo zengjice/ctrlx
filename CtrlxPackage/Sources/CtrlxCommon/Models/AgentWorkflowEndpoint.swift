@@ -1,5 +1,17 @@
 import CtrlxNetworking
 import Foundation
+import SwiftUI
+
+private struct AgentWorkflowNowKey: EnvironmentKey {
+    static let defaultValue: @Sendable () -> Date = Date.init
+}
+
+extension EnvironmentValues {
+    var agentWorkflowNow: @Sendable () -> Date {
+        get { self[AgentWorkflowNowKey.self] }
+        set { self[AgentWorkflowNowKey.self] = newValue }
+    }
+}
 
 /// Mac Host and both Viewers share the same operator API. The route ID belongs
 /// to the client; response.hostID is the durable identity used for mutations.
@@ -75,45 +87,312 @@ public struct AgentWorkflowEndpoint: Identifiable {
     }
 }
 
+struct AgentWorkflowRetryTarget: Equatable, Sendable {
+    let nodeID: UUID
+    let invocationID: UUID
+    let stepName: String
+}
+
 struct AgentWorkflowRetryConfirmation: Equatable, Sendable {
     let hostID: UUID
     let runID: UUID
     let revision: Int
     let retryStepNames: [String]
+    let retryTargets: [AgentWorkflowRetryTarget]
     let message: String
+
+    init(
+        hostID: UUID,
+        runID: UUID,
+        revision: Int,
+        retryStepNames: [String],
+        retryTargets: [AgentWorkflowRetryTarget] = [],
+        message: String
+    ) {
+        self.hostID = hostID
+        self.runID = runID
+        self.revision = revision
+        self.retryStepNames = retryStepNames
+        self.retryTargets = retryTargets
+        self.message = message
+    }
+}
+
+enum AgentWorkflowRoundLimitValidation: Equatable, Sendable {
+    case valid(Int)
+    case invalidFormat
+    case tooSmall(minimum: Int)
+    case tooLarge(maximum: Int)
+
+    var value: Int? {
+        if case let .valid(value) = self {
+            return value
+        }
+        return nil
+    }
+
+    func errorMessage(requiresIncrease: Bool) -> String? {
+        switch self {
+        case .valid:
+            nil
+        case .invalidFormat:
+            "Enter a whole number."
+        case let .tooSmall(minimum):
+            requiresIncrease
+                ? "Enter a round limit of at least \(minimum)."
+                : "Round limit cannot be less than \(minimum)."
+        case let .tooLarge(maximum):
+            "Round limit must be at most \(maximum)."
+        }
+    }
+}
+
+enum AgentWorkflowRoundLimitInput {
+    static let maximumAllowed = Int(Int32.max)
+    static let quickIncrementDeltas = [1, 3, 5]
+
+    static func validate(_ text: String, minimum: Int) -> AgentWorkflowRoundLimitValidation {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return .invalidFormat
+        }
+        guard let value = Int(trimmed) else {
+            return .tooLarge(maximum: maximumAllowed)
+        }
+        if value > maximumAllowed {
+            return .tooLarge(maximum: maximumAllowed)
+        }
+        if value < minimum {
+            return .tooSmall(minimum: minimum)
+        }
+        return .valid(value)
+    }
+
+    static func incremented(_ base: Int, by delta: Int) -> Int? {
+        let (value, overflow) = base.addingReportingOverflow(delta)
+        guard !overflow, value <= maximumAllowed else { return nil }
+        return value
+    }
+}
+
+struct AgentWorkflowContinuePrompt: Identifiable, Equatable, Sendable {
+    let hostID: UUID
+    let runID: UUID
+    let runName: String
+    let expectedRevision: Int
+    let currentRound: Int
+    let currentRoundLimit: Int
+    let requiresRoundLimitIncrease: Bool
+    let requiresAuthorizationRenewal: Bool
+    let initialRoundLimit: Int?
+    let confirmedRetry: AgentWorkflowRetryConfirmation?
+    let authorizationUpdatedNotice: String?
+    let authorizationExpiredNotice: String?
+    let errorMessage: String?
+
+    var id: String {
+        "\(hostID.uuidString):\(runID.uuidString)"
+    }
+
+    var showsRoundLimitEditor: Bool {
+        requiresRoundLimitIncrease || initialRoundLimit != nil
+    }
+
+    var baseRoundLimitForIncrements: Int {
+        max(currentRound, currentRoundLimit)
+    }
+
+    var minimumRoundLimit: Int {
+        requiresRoundLimitIncrease
+            ? baseRoundLimitForIncrements + 1
+            : currentRoundLimit
+    }
+
+    var defaultRoundLimit: Int {
+        if let initialRoundLimit, initialRoundLimit >= minimumRoundLimit {
+            return initialRoundLimit
+        }
+        return minimumRoundLimit
+    }
+
+    static func make(
+        from state: AgentWorkflowRunState,
+        hostID: UUID,
+        requestedRoundLimit: Int? = nil,
+        confirmedRetry: AgentWorkflowRetryConfirmation? = nil,
+        now: Date = Date()
+    ) -> Self? {
+        guard state.summary.status == .paused, !state.summary.requiresActionReview else { return nil }
+        let needsRoundLimit = state.needsHigherRoundLimit(for: requestedRoundLimit)
+        let needsRenewal = state.requiresAuthorizationRenewal(now: now)
+        guard needsRoundLimit || needsRenewal else { return nil }
+        let requiresIncrease = state.requiresRoundLimitIncreaseToContinue
+        let minimum = state.minimumRoundLimitToContinue
+        let preservedLimit = requestedRoundLimit.flatMap { value in
+            value >= minimum && value <= AgentWorkflowRoundLimitInput.maximumAllowed ? value : nil
+        }
+        return Self(
+            hostID: hostID,
+            runID: state.summary.id,
+            runName: state.summary.name,
+            expectedRevision: state.summary.revision,
+            currentRound: state.summary.round,
+            currentRoundLimit: state.summary.roundLimit,
+            requiresRoundLimitIncrease: requiresIncrease,
+            requiresAuthorizationRenewal: needsRenewal,
+            initialRoundLimit: preservedLimit,
+            confirmedRetry: confirmedRetry,
+            authorizationUpdatedNotice: nil,
+            authorizationExpiredNotice: nil,
+            errorMessage: nil
+        )
+    }
+
+    func afterAuthorizationRenewed(
+        _ latest: AgentWorkflowRunState,
+        keptRoundLimit: Int?,
+        message: String
+    ) -> Self? {
+        let refreshedRetry: AgentWorkflowRetryConfirmation?
+        if let previousRetry = confirmedRetry {
+            guard
+                let currentRetry = latest.retryConfirmation(hostID: hostID),
+                currentRetry.retryTargets == previousRetry.retryTargets else {
+                return nil
+            }
+            refreshedRetry = currentRetry
+        } else {
+            guard latest.retryableFailedSteps.isEmpty else {
+                return nil
+            }
+            refreshedRetry = nil
+        }
+        return Self(
+            hostID: hostID,
+            runID: runID,
+            runName: latest.summary.name,
+            expectedRevision: latest.summary.revision,
+            currentRound: latest.summary.round,
+            currentRoundLimit: latest.summary.roundLimit,
+            requiresRoundLimitIncrease: latest.requiresRoundLimitIncreaseToContinue,
+            requiresAuthorizationRenewal: false,
+            initialRoundLimit: keptRoundLimit ?? initialRoundLimit,
+            confirmedRetry: refreshedRetry,
+            authorizationUpdatedNotice: "Authorization was updated, but the workflow could not continue yet. Try Continue again.",
+            authorizationExpiredNotice: nil,
+            errorMessage: message
+        )
+    }
+
+    func requiringAuthorizationRenewal(
+        _ latest: AgentWorkflowRunState,
+        keptRoundLimit: Int?
+    ) -> Self {
+        Self(
+            hostID: hostID,
+            runID: runID,
+            runName: latest.summary.name,
+            expectedRevision: latest.summary.revision,
+            currentRound: latest.summary.round,
+            currentRoundLimit: latest.summary.roundLimit,
+            requiresRoundLimitIncrease: latest.requiresRoundLimitIncreaseToContinue,
+            requiresAuthorizationRenewal: true,
+            initialRoundLimit: keptRoundLimit ?? initialRoundLimit,
+            confirmedRetry: confirmedRetry,
+            authorizationUpdatedNotice: nil,
+            authorizationExpiredNotice: "Workflow authorization expired while this dialog was open. Renew authorization to continue.",
+            errorMessage: nil
+        )
+    }
+
+    func withError(_ message: String, keptRoundLimit: Int?) -> Self {
+        Self(
+            hostID: hostID,
+            runID: runID,
+            runName: runName,
+            expectedRevision: expectedRevision,
+            currentRound: currentRound,
+            currentRoundLimit: currentRoundLimit,
+            requiresRoundLimitIncrease: requiresRoundLimitIncrease,
+            requiresAuthorizationRenewal: requiresAuthorizationRenewal,
+            initialRoundLimit: keptRoundLimit ?? initialRoundLimit,
+            confirmedRetry: confirmedRetry,
+            authorizationUpdatedNotice: authorizationUpdatedNotice,
+            authorizationExpiredNotice: authorizationExpiredNotice,
+            errorMessage: message
+        )
+    }
+}
+
+enum AgentWorkflowContinueError: Error, LocalizedError, Equatable {
+    case authorizationRenewedButResumeFailed(latest: AgentWorkflowResponse, message: String)
+    case workflowChanged(latest: AgentWorkflowResponse, message: String)
+    case resumeFailed(latest: AgentWorkflowResponse?, message: String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .authorizationRenewedButResumeFailed(_, message):
+            "Authorization was updated, but continuing failed: \(message)"
+        case let .workflowChanged(_, message),
+             let .resumeFailed(_, message):
+            message
+        }
+    }
 }
 
 extension AgentWorkflowEndpoint {
+    static func staleContinueMessage(for state: AgentWorkflowRunState) -> String {
+        if state.summary.status == .paused {
+            return "The workflow changed before continuing and remains paused. Review the updated state and choose Continue again."
+        }
+        return "The workflow changed before continuing (now \(state.summary.status.title))."
+    }
+
     func continueWorkflow(
         runID: UUID,
         hostID: UUID,
+        expectedRevision: Int? = nil,
         roundLimit: Int? = nil,
         authorizationExpiresAt: Date? = nil,
-        confirmedRetry: AgentWorkflowRetryConfirmation? = nil
+        confirmedRetry: AgentWorkflowRetryConfirmation? = nil,
+        now: () -> Date = Date.init
     ) async throws -> AgentWorkflowResponse {
         let current = try await request(.run(runID), hostID: hostID)
         try Task.checkCancellation()
+        let preflightNow = now()
         guard let state = current.run, state.summary.id == runID else { throw AgentWorkflowError("The Host did not return this workflow.") }
         guard state.summary.status == .paused, !state.summary.requiresActionReview, current.backgroundResultInvocation == nil else { return current }
-        let currentRetrySteps = state.retryableFailedStepNames
+        if let expectedRevision, state.summary.revision != expectedRevision {
+            return current
+        }
+        let currentRetrySteps = state.retryableFailedSteps
         if let confirmedRetry {
             guard
                 confirmedRetry.hostID == hostID,
                 confirmedRetry.runID == runID,
                 state.summary.revision == confirmedRetry.revision,
-                currentRetrySteps == confirmedRetry.retryStepNames else {
+                currentRetrySteps == confirmedRetry.retryTargets else {
                 return current
             }
         } else if !currentRetrySteps.isEmpty {
             return current
         }
-        let expectedRevision = confirmedRetry?.revision ?? state.summary.revision
+        if let roundLimit, roundLimit < state.summary.roundLimit {
+            throw AgentWorkflowContinueError.workflowChanged(
+                latest: current,
+                message: "The workflow's round limit is already \(state.summary.roundLimit). Review the updated state and choose Continue again."
+            )
+        }
+        if state.needsHigherRoundLimit(for: roundLimit) {
+            return current
+        }
+        let targetRevision = confirmedRetry?.revision ?? expectedRevision ?? state.summary.revision
         let operation: ManageAgentWorkflows.Operation
         if let authorizationExpiresAt {
-            operation = .renewAndResume(runID, expectedRevision: expectedRevision, roundLimit: roundLimit, authorizationExpiresAt: authorizationExpiresAt)
+            operation = .renewAndResume(runID, expectedRevision: targetRevision, roundLimit: roundLimit, authorizationExpiresAt: authorizationExpiresAt)
         } else {
-            guard state.summary.authorizationExpiresAt > Date() else { return current }
-            operation = .resume(runID, expectedRevision: expectedRevision, roundLimit: roundLimit)
+            guard state.summary.authorizationExpiresAt > preflightNow else { return current }
+            operation = .resume(runID, expectedRevision: targetRevision, roundLimit: roundLimit)
         }
         do {
             let response = try await request(operation, hostID: hostID)
@@ -122,12 +401,40 @@ extension AgentWorkflowEndpoint {
             return response
         } catch {
             try Task.checkCancellation()
-            // A background Stop can become uncertain after the preflight read.
+            // Re-read authoritative Host state after a failure to distinguish
+            // background Stop review, persisted authorization renewal, concurrent
+            // state changes, and retryable resume errors.
             if
                 let latest = try? await request(.run(runID), hostID: hostID),
-                latest.run?.summary.id == runID, latest.backgroundResultInvocation != nil {
+                let latestRun = latest.run, latestRun.summary.id == runID {
                 try Task.checkCancellation()
-                return latest
+                let postErrorNow = now()
+                if latest.backgroundResultInvocation != nil {
+                    return latest
+                }
+                if
+                    let requestedExpiresAt = authorizationExpiresAt,
+                    latestRun.summary.authorizationExpiresAt > state.summary.authorizationExpiresAt,
+                    abs(latestRun.summary.authorizationExpiresAt.timeIntervalSince(requestedExpiresAt)) < 1,
+                    latestRun.summary.authorizationExpiresAt > postErrorNow,
+                    latestRun.summary.status == .paused,
+                    !latestRun.summary.requiresActionReview,
+                    latestRun.summary.round == state.summary.round,
+                    latestRun.summary.roundLimit == state.summary.roundLimit,
+                    latestRun.retryableFailedSteps == currentRetrySteps,
+                    latestRun.nodeInvocationFingerprints == state.nodeInvocationFingerprints {
+                    throw AgentWorkflowContinueError.authorizationRenewedButResumeFailed(
+                        latest: latest,
+                        message: error.localizedDescription
+                    )
+                }
+                if latestRun.summary.revision != state.summary.revision || latestRun.summary.status != .paused {
+                    throw AgentWorkflowContinueError.workflowChanged(
+                        latest: latest,
+                        message: Self.staleContinueMessage(for: latestRun)
+                    )
+                }
+                throw AgentWorkflowContinueError.resumeFailed(latest: latest, message: error.localizedDescription)
             }
             throw error
         }
@@ -171,8 +478,49 @@ extension AgentWorkflowRunSummary {
 }
 
 extension AgentWorkflowRunState {
-    /// Current-round Agent steps that Continue will retry together.
-    var retryableFailedStepNames: [String] {
+    var currentRoundSucceeded: Bool {
+        let activeNodes = nodes.filter { !$0.isSkipped && $0.waitsForLoopExit != true }
+        return !activeNodes.isEmpty
+            && activeNodes.allSatisfy { $0.invocation?.round == summary.round && $0.invocation?.status == .succeeded }
+    }
+
+    var requiresRoundLimitIncreaseToContinue: Bool {
+        summary.status == .paused
+            && !summary.requiresActionReview
+            && finishRequest == nil
+            && summary.isLooping
+            && summary.round >= summary.roundLimit
+            && currentRoundSucceeded
+    }
+
+    var minimumRoundLimitToContinue: Int {
+        requiresRoundLimitIncreaseToContinue
+            ? max(summary.round, summary.roundLimit) + 1
+            : summary.roundLimit
+    }
+
+    func needsHigherRoundLimit(for requestedRoundLimit: Int?) -> Bool {
+        guard requiresRoundLimitIncreaseToContinue else { return false }
+        let effective = requestedRoundLimit ?? summary.roundLimit
+        return effective <= summary.round || effective < summary.roundLimit
+    }
+
+    func requiresAuthorizationRenewal(now: Date = Date()) -> Bool {
+        summary.status == .paused && summary.authorizationExpiresAt <= now
+    }
+
+    struct NodeInvocationFingerprint: Equatable {
+        let nodeID: UUID
+        let invocationID: UUID?
+        let status: AgentWorkflowInvocationStatus?
+    }
+
+    var nodeInvocationFingerprints: [NodeInvocationFingerprint] {
+        nodes.map { .init(nodeID: $0.id, invocationID: $0.invocation?.id, status: $0.invocation?.status) }
+    }
+
+    /// Current-round Agent steps (with node + invocation identity) that Continue will retry together.
+    var retryableFailedSteps: [AgentWorkflowRetryTarget] {
         guard summary.status == .paused else { return [] }
         return nodes.compactMap { node in
             guard
@@ -182,8 +530,13 @@ extension AgentWorkflowRunState {
                 let invocation = node.invocation,
                 invocation.round == summary.round,
                 invocation.status == .failed else { return nil }
-            return node.name
+            return .init(nodeID: node.id, invocationID: invocation.id, stepName: node.name)
         }
+    }
+
+    /// Current-round Agent steps that Continue will retry together.
+    var retryableFailedStepNames: [String] {
+        retryableFailedSteps.map(\.stepName)
     }
 
     var succeededStepNamesInCurrentRound: [String] {
@@ -209,11 +562,13 @@ extension AgentWorkflowRunState {
 
     func retryConfirmation(hostID: UUID) -> AgentWorkflowRetryConfirmation? {
         guard let message = continueRetryConfirmationMessage else { return nil }
+        let targets = retryableFailedSteps
         return .init(
             hostID: hostID,
             runID: summary.id,
             revision: summary.revision,
-            retryStepNames: retryableFailedStepNames,
+            retryStepNames: targets.map(\.stepName),
+            retryTargets: targets,
             message: message
         )
     }

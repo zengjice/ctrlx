@@ -11,6 +11,9 @@ public struct AgentWorkflowContinuationBanner: View {
     @State private var changing = false
     @State private var error: String?
     @State private var pendingRetryConfirmation: AgentWorkflowRetryConfirmation?
+    @State private var continuePrompt: AgentWorkflowContinuePrompt?
+    @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
+    @Environment(\.agentWorkflowNow) private var now
 
     public init(
         status: AgentWorkflowPaneStatus,
@@ -148,7 +151,7 @@ public struct AgentWorkflowContinuationBanner: View {
             if let confirmation = pendingRetryConfirmation {
                 Button("Continue and retry") {
                     pendingRetryConfirmation = nil
-                    confirmResume(confirmedRetry: confirmation)
+                    continueRun(confirmedRetry: confirmation)
                 }
                 .disabled(changing || !endpoint.isConnected)
                 .accessibilityIdentifier("workflow-banner-confirm-continue-retry")
@@ -156,28 +159,45 @@ public struct AgentWorkflowContinuationBanner: View {
         } message: {
             Text(pendingRetryConfirmation?.message ?? "Failed steps in this round will be retried. Already succeeded steps will not be rerun.")
         }
-    }
-
-    private func resume() {
-        guard !changing else { return }
-        changing = true
-        Task {
-            defer { changing = false }
-            do {
-                guard let run = try await endpoint.request(.run(status.runID), hostID: status.hostID).run else {
-                    throw AgentWorkflowError("The workflow run is no longer available.")
+        .sheet(item: $reviewingBackgroundResult) { invocation in
+            NavigationStack {
+                AgentWorkflowBackgroundResultView(
+                    endpoint: endpoint,
+                    hostID: status.hostID,
+                    runID: status.runID,
+                    invocationID: invocation.id,
+                    accepted: { _ in }
+                )
+            }
+        }
+        .sheet(item: $continuePrompt) { prompt in
+            AgentWorkflowContinueSheet(
+                prompt: prompt,
+                canSubmit: !changing && endpoint.isConnected,
+                submitting: changing,
+                cancel: { continuePrompt = nil },
+                confirm: { roundLimit, expiresAt in
+                    continueRun(
+                        fromPrompt: prompt,
+                        roundLimit: roundLimit,
+                        authorizationExpiresAt: expiresAt,
+                        confirmedRetry: prompt.confirmedRetry
+                    )
                 }
-                guard run.summary.status == .paused else { return }
-                if let confirmation = run.retryConfirmation(hostID: status.hostID) {
-                    pendingRetryConfirmation = confirmation
-                    return
-                }
-                _ = try await endpoint.request(.resume(status.runID, expectedRevision: run.summary.revision, roundLimit: nil), hostID: status.hostID)
-            } catch { self.error = error.localizedDescription }
+            )
         }
     }
 
-    private func confirmResume(confirmedRetry: AgentWorkflowRetryConfirmation) {
+    private func resume() {
+        continueRun()
+    }
+
+    private func continueRun(
+        fromPrompt: AgentWorkflowContinuePrompt? = nil,
+        roundLimit: Int? = nil,
+        authorizationExpiresAt: Date? = nil,
+        confirmedRetry: AgentWorkflowRetryConfirmation? = nil
+    ) {
         guard !changing else { return }
         changing = true
         Task {
@@ -186,12 +206,90 @@ public struct AgentWorkflowContinuationBanner: View {
                 let response = try await endpoint.continueWorkflow(
                     runID: status.runID,
                     hostID: status.hostID,
-                    confirmedRetry: confirmedRetry
+                    expectedRevision: fromPrompt?.expectedRevision,
+                    roundLimit: roundLimit,
+                    authorizationExpiresAt: authorizationExpiresAt,
+                    confirmedRetry: confirmedRetry,
+                    now: { now() }
                 )
-                if let updated = response.run, updated.summary.status == .paused, let fresh = updated.retryConfirmation(hostID: status.hostID), fresh != confirmedRetry {
-                    pendingRetryConfirmation = fresh
+                try Task.checkCancellation()
+                if let invocation = response.backgroundResultInvocation {
+                    continuePrompt = nil
+                    reviewingBackgroundResult = invocation
+                } else if let updated = response.run, updated.summary.status == .paused {
+                    if
+                        let activePrompt = fromPrompt,
+                        updated.summary.revision == activePrompt.expectedRevision,
+                        !updated.summary.requiresActionReview,
+                        authorizationExpiresAt == nil,
+                        updated.requiresAuthorizationRenewal(now: now()) {
+                        continuePrompt = activePrompt.requiringAuthorizationRenewal(
+                            updated,
+                            keptRoundLimit: roundLimit
+                        )
+                    } else if fromPrompt != nil {
+                        continuePrompt = nil
+                        error = AgentWorkflowEndpoint.staleContinueMessage(for: updated)
+                    } else if updated.summary.requiresActionReview {
+                        error = "Open the workflow and review the protected action."
+                    } else if let fresh = updated.retryConfirmation(hostID: status.hostID), fresh != confirmedRetry {
+                        pendingRetryConfirmation = fresh
+                    } else if
+                        let prompt = AgentWorkflowContinuePrompt.make(
+                            from: updated,
+                            hostID: status.hostID,
+                            requestedRoundLimit: roundLimit,
+                            confirmedRetry: confirmedRetry,
+                            now: now()
+                        ) {
+                        continuePrompt = prompt
+                    }
+                } else {
+                    continuePrompt = nil
                 }
-            } catch { self.error = error.localizedDescription }
+            } catch let continueError as AgentWorkflowContinueError {
+                guard !Task.isCancelled else { return }
+                switch continueError {
+                case let .authorizationRenewedButResumeFailed(latest, message):
+                    if
+                        let activePrompt = fromPrompt,
+                        let latestRun = latest.run,
+                        let updatedPrompt = activePrompt.afterAuthorizationRenewed(
+                            latestRun,
+                            keptRoundLimit: roundLimit,
+                            message: message
+                        ) {
+                        continuePrompt = updatedPrompt
+                    } else {
+                        continuePrompt = nil
+                        if
+                            let latestRun = latest.run,
+                            let fresh = latestRun.retryConfirmation(hostID: status.hostID),
+                            fresh != confirmedRetry {
+                            pendingRetryConfirmation = fresh
+                        } else {
+                            error = continueError.localizedDescription
+                        }
+                    }
+                case let .workflowChanged(_, message):
+                    continuePrompt = nil
+                    error = message
+                case let .resumeFailed(_, message):
+                    if let activePrompt = fromPrompt {
+                        continuePrompt = activePrompt.withError(message, keptRoundLimit: roundLimit)
+                    } else {
+                        error = message
+                    }
+                }
+            } catch {
+                if !Task.isCancelled {
+                    if let activePrompt = fromPrompt {
+                        continuePrompt = activePrompt.withError(error.localizedDescription, keptRoundLimit: roundLimit)
+                    } else {
+                        self.error = error.localizedDescription
+                    }
+                }
+            }
         }
     }
 
