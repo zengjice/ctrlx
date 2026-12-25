@@ -241,6 +241,331 @@ struct RoomNotesKeyboardTests {
         }
     }
 
+    @Test("Opening a note from a scrolled Mac list and returning preserves the list scroll position")
+    func openingAndExitingNotePreservesListScrollPosition() async throws {
+        var copied: RoomNoteContent?
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { copied = $0 })
+        } operation: {
+            let f = Fixture()
+            defer { f.dispose() }
+            var noteIDs: [UUID] = []
+            for index in 0..<24 {
+                let id = try #require(try f.store.save("Scrollable Note \(index)\nLine 2 for height\nLine 3", for: f.scope))
+                noteIDs.append(id)
+            }
+            let panel = try await f.open(newNote: false)
+            try await Self.wait { Self.node("agent-notes-active-list", in: panel) != nil }
+            try await Task.sleep(for: .milliseconds(80))
+            panel.contentView?.layoutSubtreeIfNeeded()
+
+            let scrollView = try #require(Self.scrollView(panel.contentView))
+            let documentHeight = try #require(scrollView.documentView?.bounds.height)
+            let visibleHeight = scrollView.contentView.bounds.height
+            #expect(documentHeight > visibleHeight + 300)
+
+            let targetY = min(320, documentHeight - visibleHeight - 20)
+            #expect(targetY > 150)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            try await Task.sleep(for: .milliseconds(80))
+            let beforeY = scrollView.contentView.bounds.origin.y
+            #expect(abs(beforeY - targetY) < 2)
+
+            let openedID = try #require(noteIDs.dropLast(10).last)
+            try await Self.wait { Self.node("agent-note-open-\(openedID)", in: panel) != nil }
+            try Self.press("agent-note-open-\(openedID)", in: panel)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+
+            // Hidden list must not expose accessibility controls, intercept hit-testing, or scroll while editing.
+            #expect(Self.node("agent-notes-active-list", in: panel) == nil)
+            #expect(Self.node("agent-note-open-\(openedID)", in: panel) == nil)
+            let contentBounds = try #require(panel.contentView?.bounds)
+            for point in [
+                NSPoint(x: contentBounds.midX, y: contentBounds.midY),
+                NSPoint(x: contentBounds.midX, y: 24),
+            ] {
+                let hit = panel.contentView?.hitTest(point)
+                #expect(hit !== scrollView && hit?.isDescendant(of: scrollView) != true)
+            }
+            if
+                let cgEvent = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -120, wheel2: 0, wheel3: 0),
+                let wheelEvent = NSEvent(cgEvent: cgEvent) {
+                scrollView.scrollWheel(with: wheelEvent)
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            #expect(abs(scrollView.contentView.bounds.origin.y - beforeY) < 2)
+
+            try Self.press("agent-note-back", in: panel)
+            try await Self.wait { Self.editor(panel.contentView) == nil && Self.node("agent-notes-active-list", in: panel) != nil }
+            try await Task.sleep(for: .milliseconds(80))
+            panel.contentView?.layoutSubtreeIfNeeded()
+
+            let restoredScrollView = try #require(Self.scrollView(panel.contentView))
+            let afterY = restoredScrollView.contentView.bounds.origin.y
+            #expect(abs(afterY - beforeY) < 2, "Expected scroll Y ~\(beforeY), got \(afterY)")
+
+            // Returning restores list keyboard focus so shortcuts copy the selected note immediately.
+            try Self.command("c", code: 8, in: panel)
+            try await Self.wait { copied != nil }
+            #expect(copied?.plainText.contains("Scrollable Note 13") == true)
+        }
+    }
+
+    @Test("Editing, discarding, deleting, and reopening from editor keep Mac list scroll position")
+    func siblingEditorExitsPreserveListScrollPosition() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let f = Fixture()
+            defer {
+                if let sheet = f.controller.window?.attachedSheet {
+                    f.controller.window?.endSheet(sheet)
+                }
+                f.dispose()
+            }
+            var noteIDs: [UUID] = []
+            for index in 0..<24 {
+                let id = try #require(try f.store.save("Sibling Note \(index)\nLine 2\nLine 3", for: f.scope))
+                noteIDs.append(id)
+            }
+            let panel = try await f.open(newNote: false)
+            try await Self.wait { Self.node("agent-notes-active-list", in: panel) != nil }
+            try await Task.sleep(for: .milliseconds(80))
+            panel.contentView?.layoutSubtreeIfNeeded()
+
+            let scrollView = try #require(Self.scrollView(panel.contentView))
+            let documentHeight = try #require(scrollView.documentView?.bounds.height)
+            let visibleHeight = scrollView.contentView.bounds.height
+            let targetY = min(320, documentHeight - visibleHeight - 20)
+            #expect(targetY > 150)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            try await Task.sleep(for: .milliseconds(80))
+            let savedY = scrollView.contentView.bounds.origin.y
+            #expect(abs(savedY - targetY) < 2)
+
+            // 1. Edit note (moves it to index 0 on save) and exit via Cmd+J: keep scroll position instead of jumping to top.
+            let editedID = try #require(noteIDs.dropLast(10).last)
+            try await Self.wait { Self.node("agent-note-open-\(editedID)", in: panel) != nil }
+            try Self.press("agent-note-open-\(editedID)", in: panel)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            let editor = try #require(Self.editor(panel.contentView))
+            editor.insertText("Edited bottom note", replacementRange: .init(location: 0, length: (editor.string as NSString).length))
+            try Self.command("j", code: 38, in: panel)
+            try await Self.wait { Self.editor(panel.contentView) == nil && f.store.notes(for: f.scope).first?.id == editedID }
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(abs((Self.scrollView(panel.contentView)?.contentView.bounds.origin.y ?? -1) - savedY) < 2)
+
+            // 2. New Note -> type draft -> Discard: keep scroll position.
+            try Self.press("agent-note-header-new", in: panel)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            let draftEditor = try #require(Self.editor(panel.contentView))
+            draftEditor.insertText("Temporary scratch", replacementRange: .init(location: 0, length: 0))
+            try await Self.wait { Self.node("agent-note-editor-discard", in: panel) != nil }
+            try Self.press("agent-note-editor-discard", in: panel)
+            try await Self.wait { Self.editor(panel.contentView) == nil }
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(abs((Self.scrollView(panel.contentView)?.contentView.bounds.origin.y ?? -1) - savedY) < 2)
+
+            // 3. Open note -> Delete -> return to list: keep scroll position.
+            let deletedID = try #require(noteIDs.dropLast(11).last)
+            try await Self.wait { Self.node("agent-note-open-\(deletedID)", in: panel) != nil }
+            try Self.press("agent-note-open-\(deletedID)", in: panel)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            try Self.press("agent-note-editor-delete", in: panel)
+            try await Self.wait { panel.attachedSheet != nil }
+            let deleteRoot = try #require(panel.attachedSheet?.contentView)
+            try #require(Self.button(deleteRoot, title: "Delete")).performClick(nil)
+            try await Self.wait { Self.editor(panel.contentView) == nil && !f.store.notes(for: f.scope).contains(where: { $0.id == deletedID }) }
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(abs((Self.scrollView(panel.contentView)?.contentView.bounds.origin.y ?? -1) - savedY) < 2)
+
+            // 4. Open note -> hide panel while editing -> reopen in list mode: keep scroll position.
+            let reopenedID = try #require(noteIDs.dropLast(12).last)
+            try await Self.wait { Self.node("agent-note-open-\(reopenedID)", in: panel) != nil }
+            try Self.press("agent-note-open-\(reopenedID)", in: panel)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            try Self.command("w", code: 13, in: panel)
+            try await Self.wait { !panel.isVisible }
+            _ = try await f.open(newNote: false)
+            try await Self.wait { Self.editor(panel.contentView) == nil && panel.isVisible }
+            try await Self.wait { abs((Self.scrollView(panel.contentView)?.contentView.bounds.origin.y ?? -1) - savedY) < 2 }
+        }
+    }
+
+    @Test("Filter switching resets scroll between Active and Done, Done preserves its own scroll, and arrow navigation still scrolls")
+    func filterSwitchingAndKeyboardScrollWorkWithPreservedScroll() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+        } operation: {
+            let f = Fixture()
+            defer { f.dispose() }
+            var activeIDs: [UUID] = []
+            var doneIDs: [UUID] = []
+            for index in 0..<24 {
+                let activeID = try #require(try f.store.save("Active Card \(index)\nLine 2\nLine 3", for: f.scope))
+                activeIDs.append(activeID)
+                let doneID = try #require(try f.store.save("Done Card \(index)\nLine 2\nLine 3", for: f.scope))
+                _ = try f.store.apply(.setCompleted(id: doneID, completed: true), for: f.scope)
+                doneIDs.append(doneID)
+            }
+
+            // Direct New Note with warm cache must not eagerly mount the hidden list scroll view.
+            let directPanel = try await f.open(newNote: true)
+            try await Self.wait { Self.editor(directPanel.contentView)?.isEditable == true }
+            #expect(Self.scrollView(directPanel.contentView) == nil)
+
+            // Back to Active list starts at top, and Down Arrow navigation still scrolls down.
+            try Self.press("agent-note-back", in: directPanel)
+            try await Self.wait { Self.editor(directPanel.contentView) == nil && Self.node("agent-notes-active-list", in: directPanel) != nil }
+            try await Task.sleep(for: .milliseconds(80))
+            let activeScroll = try #require(Self.scrollView(directPanel.contentView))
+            #expect(activeScroll.contentView.bounds.origin.y < 2)
+
+            for _ in 0..<6 {
+                try Self.key("\u{f701}", code: 125, in: directPanel)
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            try await Self.wait { (Self.scrollView(directPanel.contentView)?.contentView.bounds.origin.y ?? 0) > 50 }
+
+            // Switching to Done resets to top instead of inheriting Active's offset.
+            try Self.press("agent-notes-done-list", in: directPanel)
+            try await Self.wait { Self.values(directPanel).contains("Done Notes") }
+            try await Task.sleep(for: .milliseconds(80))
+            let doneScroll = try #require(Self.scrollView(directPanel.contentView))
+            #expect(doneScroll.contentView.bounds.origin.y < 2)
+
+            // Scrolling Done, opening a Done note (or cancelling New Note), and returning keeps Done's scroll offset.
+            let doneDocHeight = try #require(doneScroll.documentView?.bounds.height)
+            let doneVisibleHeight = doneScroll.contentView.bounds.height
+            let doneTargetY = min(300, doneDocHeight - doneVisibleHeight - 20)
+            #expect(doneTargetY > 120)
+            doneScroll.contentView.scroll(to: NSPoint(x: 0, y: doneTargetY))
+            doneScroll.reflectScrolledClipView(doneScroll.contentView)
+            try await Task.sleep(for: .milliseconds(80))
+            let savedDoneY = doneScroll.contentView.bounds.origin.y
+            #expect(abs(savedDoneY - doneTargetY) < 2)
+
+            let openedDoneID = try #require(doneIDs.dropLast(10).last)
+            try await Self.wait { Self.node("agent-note-open-\(openedDoneID)", in: directPanel) != nil }
+            try Self.press("agent-note-open-\(openedDoneID)", in: directPanel)
+            try await Self.wait { Self.editor(directPanel.contentView)?.isEditable == true }
+            try Self.press("agent-note-back", in: directPanel)
+            try await Self.wait { Self.editor(directPanel.contentView) == nil && Self.values(directPanel).contains("Done Notes") }
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(abs((Self.scrollView(directPanel.contentView)?.contentView.bounds.origin.y ?? -1) - savedDoneY) < 2)
+
+            // Opening + New Note from scrolled Done and backing out without saving also keeps Done's scroll offset.
+            try Self.press("agent-note-header-new", in: directPanel)
+            try await Self.wait { Self.editor(directPanel.contentView)?.isEditable == true }
+            try Self.press("agent-note-back", in: directPanel)
+            try await Self.wait { Self.editor(directPanel.contentView) == nil && Self.values(directPanel).contains("Done Notes") }
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(abs((Self.scrollView(directPanel.contentView)?.contentView.bounds.origin.y ?? -1) - savedDoneY) < 2)
+        }
+    }
+
+    @Test("Cancelling a blank or discarded new note in single-filter Rooms preserves scroll position and keyboard selection", arguments: [false, true])
+    func cancellingNewNotePreservesSelectionAndScrollInSingleFilterRooms(doneOnly: Bool) async throws {
+        var copied: RoomNoteContent?
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { copied = $0 })
+        } operation: {
+            let f = Fixture()
+            defer { f.dispose() }
+            for index in 0..<24 {
+                let id = try #require(try f.store.save("Single Filter Note \(index)\nLine 2\nLine 3", for: f.scope))
+                if doneOnly {
+                    _ = try f.store.apply(.setCompleted(id: id, completed: true), for: f.scope)
+                }
+            }
+            let firstNoteText = try #require(f.store.notes(for: f.scope).first?.text)
+
+            let panel = try await f.open(newNote: false)
+            if doneOnly {
+                // Done-only Rooms auto-open New Note once; backing out enters Done Notes at top.
+                try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+                try Self.press("agent-note-back", in: panel)
+                try await Self.wait { Self.editor(panel.contentView) == nil && Self.values(panel).contains("Done Notes") }
+            } else {
+                try await Self.wait { Self.node("agent-notes-active-list", in: panel) != nil }
+            }
+            try await Task.sleep(for: .milliseconds(80))
+
+            for _ in 0..<6 {
+                try Self.key("\u{f701}", code: 125, in: panel)
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            try await Self.wait { (Self.scrollView(panel.contentView)?.contentView.bounds.origin.y ?? 0) > 50 }
+            // Wait for the 0.15s keyboard scroll animation to settle before capturing the baseline offset.
+            var lastY = try #require(Self.scrollView(panel.contentView)?.contentView.bounds.origin.y)
+            for _ in 0..<10 {
+                try await Task.sleep(for: .milliseconds(60))
+                let currentY = try #require(Self.scrollView(panel.contentView)?.contentView.bounds.origin.y)
+                if abs(currentY - lastY) < 0.5 {
+                    lastY = currentY
+                    break
+                }
+                lastY = currentY
+            }
+            let beforeY = lastY
+
+            copied = nil
+            try Self.command("c", code: 8, in: panel)
+            try await Self.wait { copied != nil }
+            let selectedBefore = try #require(copied?.plainText)
+            #expect(selectedBefore != firstNoteText)
+
+            // Cmd+N -> blank -> Cmd+J must preserve both scroll offset and the deep keyboard selection.
+            try Self.command("n", code: 45, in: panel)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            try Self.command("j", code: 38, in: panel)
+            try await Self.wait { Self.editor(panel.contentView) == nil }
+            try await Task.sleep(for: .milliseconds(80))
+
+            let afterBlankY = try #require(Self.scrollView(panel.contentView)?.contentView.bounds.origin.y)
+            #expect(abs(afterBlankY - beforeY) < 2, "Expected scroll Y ~\(beforeY), got \(afterBlankY)")
+            copied = nil
+            try Self.command("c", code: 8, in: panel)
+            try await Self.wait { copied != nil }
+            #expect(copied?.plainText == selectedBefore)
+
+            // Cmd+N -> unsaved draft -> Discard must likewise preserve scroll offset and selection.
+            try Self.command("n", code: 45, in: panel)
+            try await Self.wait { Self.editor(panel.contentView)?.isEditable == true }
+            let draftEditor = try #require(Self.editor(panel.contentView))
+            draftEditor.insertText("Unsaved scratch", replacementRange: .init(location: 0, length: 0))
+            try await Self.wait { Self.node("agent-note-editor-discard", in: panel) != nil }
+            try Self.press("agent-note-editor-discard", in: panel)
+            try await Self.wait { Self.editor(panel.contentView) == nil }
+            try await Task.sleep(for: .milliseconds(80))
+
+            let afterDiscardY = try #require(Self.scrollView(panel.contentView)?.contentView.bounds.origin.y)
+            #expect(abs(afterDiscardY - beforeY) < 2, "Expected scroll Y ~\(beforeY), got \(afterDiscardY)")
+            copied = nil
+            try Self.command("c", code: 8, in: panel)
+            try await Self.wait { copied != nil }
+            #expect(copied?.plainText == selectedBefore)
+
+            // Subsequent Down Arrow navigation continues from the deep card instead of jumping back to top.
+            try Self.key("\u{f701}", code: 125, in: panel)
+            try await Task.sleep(for: .milliseconds(80))
+            let afterArrowY = try #require(Self.scrollView(panel.contentView)?.contentView.bounds.origin.y)
+            #expect(afterArrowY >= beforeY - 2)
+            copied = nil
+            try Self.command("c", code: 8, in: panel)
+            try await Self.wait { copied != nil }
+            #expect(copied?.plainText != firstNoteText && copied?.plainText != selectedBefore)
+        }
+    }
+
     @Test("Identical Room IDs on different Hosts cannot reuse the same panel or draft")
     func hostScope() async throws {
         try await withDependencies { $0[PreferencesService.self] = .inMemory()
@@ -380,6 +705,29 @@ struct RoomNotesKeyboardTests {
     private static func editor(_ view: NSView?) -> AgentNoteNativeTextView? {
         guard let view else { return nil }
         return (view as? AgentNoteNativeTextView) ?? view.subviews.lazy.compactMap { editor($0) }.first
+    }
+
+    private static func scrollView(_ view: NSView?) -> NSScrollView? {
+        guard let view else { return nil }
+        if let scroll = view as? NSScrollView, !(scroll.documentView is AgentNoteNativeTextView) {
+            return scroll
+        }
+        return view.subviews.lazy.compactMap { scrollView($0) }.first
+    }
+
+    private static func press(_ id: String, in window: NSWindow) throws {
+        let control = try #require(node(id, in: window))
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        let method = try #require(control.method(for: selector))
+        #expect(unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector) -> Bool).self)(control, selector))
+    }
+
+    private static func button(_ view: NSView?, title: String) -> NSButton? {
+        guard let view else { return nil }
+        if let button = view as? NSButton, button.title == title {
+            return button
+        }
+        return view.subviews.lazy.compactMap { button($0, title: title) }.first
     }
 
     private static func command(_ key: String, code: UInt16, in window: NSWindow) throws {
