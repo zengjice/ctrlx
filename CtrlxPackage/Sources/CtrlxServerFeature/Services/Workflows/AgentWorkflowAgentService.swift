@@ -93,13 +93,31 @@ actor AgentWorkflowAgentService {
                 guard let provider = await provider(live.pluginID) else {
                     throw AgentWorkflowError("The Agent's workflow plugin is unavailable.")
                 }
+                let reference = archive.pendingReceipts?[invocationID]?.submissionReference(for: invocation, pluginID: live.pluginID)
                 let parser = provider.workflowTranscript(
                     conversationID: live.conversationID, nativeTurnID: requestedTurn.nativeTurnID,
                     prompt: invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: live.pluginID), candidate: ""
                 )
                 let transcript = try AgentWorkflowTranscriptFile(path: requestedTurn.transcriptPath, parser: parser)
-                guard let verified = try await transcript.verifyCurrentSubmission(requestedTurn) else {
-                    throw AgentWorkflowError("The current native record does not match this workflow step.")
+                let verified: AgentWorkflowTranscriptFile.VerifiedSubmission
+                let verifiedUniqueOwnership: Bool
+                if archive.hasUnresolvedBackgroundCompletion(for: invocation) {
+                    guard
+                        case let .current(currentProof) = try await transcript.submissionOwnership(
+                            of: requestedTurn,
+                            hookStartedAt: reference?.hookStartedAt,
+                            nativeStart: reference?.nativeStart
+                        ) else {
+                        throw AgentWorkflowError("The current native record does not match this workflow step.")
+                    }
+                    verified = currentProof
+                    verifiedUniqueOwnership = true
+                } else {
+                    guard let currentProof = try await transcript.verifyCurrentSubmission(requestedTurn) else {
+                        throw AgentWorkflowError("The current native record does not match this workflow step.")
+                    }
+                    verified = currentProof
+                    verifiedUniqueOwnership = false
                 }
                 guard try await inspect(live).matchesBinding(live) else {
                     throw AgentWorkflowError("The Agent changed while verifying the current turn.")
@@ -107,23 +125,99 @@ actor AgentWorkflowAgentService {
                 try await synchronizeEvents(invocationID)
                 updated = try await store.requestLoopExit(
                     runID: run.id, invocationID: invocationID, instance: live,
-                    verifiedTranscript: verified, reason: reason, now: now()
+                    verifiedTranscript: verified,
+                    verifiedUniqueOwnership: verifiedUniqueOwnership,
+                    reason: reason, now: now()
                 )
             } else {
-                try await synchronizeEvents(invocationID)
-                let timestamp = now()
-                updated = try await store.update(runID: run.id) {
-                    if let turn = invocation.stepTurn {
-                        guard $0.run.invocations.first(where: { $0.id == invocationID })?.stepTurn?.id == turn.id else {
-                            throw AgentWorkflowError("The Agent started another turn while verifying the completion request. Retry from the current turn.")
-                        }
+                guard
+                    await !store.isConversationSuperseded(
+                        for: live,
+                        expectedTurnID: invocation.resultTurnID,
+                        expectedPath: invocation.resultTranscriptPath
+                    ) else {
+                    throw AgentWorkflowError("The current Agent turn does not match this workflow step. Complete or finish from the active workflow turn, or pause the workflow to review replies.")
+                }
+                let hasUnresolvedBackground = archive.hasUnresolvedBackgroundCompletion(for: invocation)
+                var verifiedBackgroundCurrent: AgentWorkflowTranscriptFile.VerifiedSubmission?
+                if hasUnresolvedBackground {
+                    guard
+                        let turnID = invocation.resultTurnID, !turnID.isEmpty,
+                        let path = invocation.resultTranscriptPath, !path.isEmpty,
+                        let plugin = await provider(live.pluginID) else {
+                        throw AgentWorkflowError("The current Agent turn could not be verified while a saved background reply is pending. Pause the workflow to review replies.")
                     }
-                    if completesStep {
-                        try $0.requestStepCompletion(invocationID: invocationID, instance: live, turnID: invocation.stepTurn?.id, now: timestamp)
-                    } else {
-                        try $0.requestFinish(invocationID: invocationID, instance: live, reason: reason, now: timestamp)
+                    let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: live.pluginID)
+                    let reference = archive.pendingReceipts?[invocationID]?.submissionReference(for: invocation, pluginID: live.pluginID)
+                    let parser = plugin.workflowTranscript(
+                        conversationID: live.conversationID,
+                        nativeTurnID: turnID,
+                        prompt: prompt,
+                        candidate: ""
+                    )
+                    let transcript: AgentWorkflowTranscriptFile
+                    do {
+                        transcript = try AgentWorkflowTranscriptFile(path: path, parser: parser)
+                    } catch {
+                        throw AgentWorkflowError("The native transcript is unavailable while verifying this completion request. Pause the workflow to review replies.")
+                    }
+                    let ownership = try await transcript.submissionOwnership(
+                        of: .init(nativeTurnID: turnID, transcriptPath: path),
+                        hookStartedAt: reference?.hookStartedAt,
+                        nativeStart: reference?.nativeStart
+                    )
+                    guard case let .current(verified) = ownership else {
+                        throw AgentWorkflowError("The current Agent turn could not be proven stable and current while a saved background reply is pending. Complete or finish from the active workflow turn, or pause the workflow to review replies.")
+                    }
+                    verifiedBackgroundCurrent = verified
+                } else if
+                    let turnID = invocation.resultTurnID, !turnID.isEmpty,
+                    let path = invocation.resultTranscriptPath, !path.isEmpty,
+                    let plugin = await provider(live.pluginID) {
+                    let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: live.pluginID)
+                    let reference = archive.pendingReceipts?[invocationID]?.submissionReference(for: invocation, pluginID: live.pluginID)
+                    let parser = plugin.workflowTranscript(
+                        conversationID: live.conversationID,
+                        nativeTurnID: turnID,
+                        prompt: prompt,
+                        candidate: ""
+                    )
+                    do {
+                        let transcript = try AgentWorkflowTranscriptFile(path: path, parser: parser)
+                        let ownership = try await transcript.submissionOwnership(
+                            of: .init(nativeTurnID: turnID, transcriptPath: path),
+                            hookStartedAt: reference?.hookStartedAt,
+                            nativeStart: reference?.nativeStart
+                        )
+                        switch ownership {
+                        case .followedByLaterSubmission,
+                             .invalidated:
+                            throw AgentWorkflowError("The current Agent turn does not match this workflow step. Complete or finish from the active workflow turn, or pause the workflow to review replies.")
+                        case .current,
+                             .unstable:
+                            break
+                        }
+                    } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                        // Allow synthetic environments without a flushed transcript file when
+                        // the live conversation has not been superseded.
                     }
                 }
+                try await synchronizeEvents(invocationID)
+                guard try await inspect(live).matchesBinding(live) else {
+                    throw AgentWorkflowError("The Agent changed while verifying the completion request.")
+                }
+                updated = try await store.requestCompletionOrFinish(
+                    runID: run.id,
+                    invocationID: invocationID,
+                    instance: live,
+                    expectedResultTurnID: invocation.resultTurnID,
+                    expectedTranscriptPath: invocation.resultTranscriptPath,
+                    expectedStepTurnID: invocation.stepTurn?.id,
+                    verifiedBackgroundTurn: verifiedBackgroundCurrent,
+                    completesStep: completesStep,
+                    reason: reason,
+                    now: now()
+                )
             }
             return JSONRPCResponse(id: request.id, result: [
                 "runId": .string(updated.id.uuidString),
@@ -166,6 +260,28 @@ actor AgentWorkflowAgentService {
             }
             guard instance.matchesConversation(bound) else { return denied(request.id, "The workflow conversation changed.") }
             guard try await inspect(instance).matchesBinding(instance) else { return denied(request.id, "The Agent process or conversation changed.") }
+            let backgroundTurn: PluginWorkflowTurn? = (!run.status.isTerminal && [.running, .uncertain].contains(invocation.status))
+                ? archive.unresolvedBackgroundTurn(for: invocation)
+                : nil
+            let waitingForBackgroundWork = [.running, .finishing].contains(run.status)
+                && invocation.status == .running
+                && invocation.stepTurn?.stopped != true
+                && backgroundTurn != nil
+            let statusHint: String? = if let backgroundTurn {
+                if waitingForBackgroundWork {
+                    if run.status == .finishing {
+                        "Finish was requested and a reply was already received for turn \(backgroundTurn.nativeTurnID), but Host is waiting for unfinished background work (hasPendingWork: true) before completing the workflow. Pause the workflow to review the saved reply if a background task is stuck."
+                    } else {
+                        "Reply already received for turn \(backgroundTurn.nativeTurnID); Host is waiting for unfinished background work (hasPendingWork: true) before handoff. Pause the workflow to review the saved reply if a background task is stuck."
+                    }
+                } else if run.status == .paused {
+                    "Workflow is paused with a saved background reply for turn \(backgroundTurn.nativeTurnID) awaiting verification or operator review."
+                } else {
+                    nil
+                }
+            } else {
+                nil
+            }
             return .init(id: request.id, result: [
                 "runId": .string(run.id.uuidString), "invocationId": .string(id.uuidString),
                 "nodeId": .string(invocation.nodeID.uuidString), "round": .int(invocation.round),
@@ -175,6 +291,10 @@ actor AgentWorkflowAgentService {
                 "finishRequested": .bool(run.finishRequest?.invocationID == id),
                 "loopExitRequested": .bool(run.loopExitRequest?.invocationID == id),
                 "automaticResumeAttempted": .bool(invocation.automaticResumeAttempted == true),
+                "backgroundReplyReceived": .bool(backgroundTurn != nil),
+                "backgroundTurnId": backgroundTurn.map { .string($0.nativeTurnID) } ?? .null,
+                "waitingForBackgroundWork": .bool(waitingForBackgroundWork),
+                "statusHint": statusHint.map(JSONValue.string) ?? .null,
                 "issue": invocation.issue.map(JSONValue.string) ?? .null,
             ])
         } catch { return denied(request.id, error.localizedDescription) }

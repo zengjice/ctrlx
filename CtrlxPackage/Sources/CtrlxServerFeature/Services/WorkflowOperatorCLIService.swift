@@ -797,9 +797,36 @@
                     }
                     invocationID = only
                 }
+                let expectedTurnID = p["expected_turn_id"]?.stringValue
+                if p["expected_turn_id"] != nil {
+                    guard let expectedTurnID, !expectedTurnID.isEmpty else {
+                        throw APIError.invalidParams("expected_turn_id must be a non-empty string.")
+                    }
+                }
+                let confirmedLiveProcess = p["confirmed_live_process"]?.boolValue
+                if p["confirmed_live_process"] != nil, confirmedLiveProcess == nil {
+                    throw APIError.invalidParams("confirmed_live_process must be a boolean.")
+                }
+                let confirmedLaterConversation = p["confirmed_later_conversation"]?.boolValue
+                if p["confirmed_later_conversation"] != nil, confirmedLaterConversation == nil {
+                    throw APIError.invalidParams("confirmed_later_conversation must be a boolean.")
+                }
+                let confirmedUnrequestedCompletion = p["confirmed_unrequested_completion"]?.boolValue
+                if p["confirmed_unrequested_completion"] != nil, confirmedUnrequestedCompletion == nil {
+                    throw APIError.invalidParams("confirmed_unrequested_completion must be a boolean.")
+                }
                 let hostID = try await expectedMutationHostID()
                 let response = try await perform(
-                    .init(.acceptBackgroundResult(runID: runID, invocationID: invocationID, expectedRevision: revision, sha256: sha256), expectedHostID: hostID),
+                    .init(.acceptBackgroundResult(
+                        runID: runID,
+                        invocationID: invocationID,
+                        expectedRevision: revision,
+                        sha256: sha256,
+                        expectedTurnID: expectedTurnID,
+                        confirmedLiveProcess: confirmedLiveProcess,
+                        confirmedLaterConversation: confirmedLaterConversation,
+                        confirmedUnrequestedCompletion: confirmedUnrequestedCompletion
+                    ), expectedHostID: hostID),
                     "CLI"
                 )
                 return try encodeResponse(response)

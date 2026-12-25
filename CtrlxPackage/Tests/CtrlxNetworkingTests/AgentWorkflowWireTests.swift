@@ -354,9 +354,100 @@ struct AgentWorkflowWireTests {
         var response = AgentWorkflowResponse(hostID: hostID)
         response.recoverableUncertainInvocationIDs = [callID]
         response.latestReplyInvocationIDs = [callID]
-        response.latestReply = .init(invocationID: callID, revision: 4, turnID: "step-12", isFollowUpTurn: true, sha256: "abc123")
+        response.latestReply = .init(
+            invocationID: callID,
+            revision: 4,
+            turnID: "step-12",
+            isFollowUpTurn: true,
+            sha256: "abc123",
+            completionNotRequested: true,
+            hasBackgroundReply: true
+        )
+        response.backgroundResult = .init(
+            invocationID: callID,
+            revision: 4,
+            sha256: "def456",
+            turnID: "turn-1",
+            originalProcessStillRunning: true,
+            hasLaterConversationTurns: true,
+            completionNotRequested: true
+        )
+        #expect(response.backgroundResult?.requiresElevatedConfirmation == true)
         #expect(response.version == 16)
         let decoded = try JSONDecoder().decode(AgentWorkflowResponse.self, from: JSONEncoder().encode(response))
         #expect(decoded == response)
+
+        // Elevated acceptLatestReply round-trip AND legacy v16 JSON without confirmedUnrequestedCompletion.
+        let elevatedLatestAccept = ManageAgentWorkflows(
+            .acceptLatestReply(
+                runID: runID,
+                invocationID: callID,
+                expectedRevision: 4,
+                turnID: "step-12",
+                sha256: "abc123",
+                confirmedUnrequestedCompletion: true
+            ),
+            expectedHostID: hostID
+        )
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(elevatedLatestAccept)) == elevatedLatestAccept)
+        let legacyLatestJSON = """
+        {"acceptLatestReply":{"runID":"\(runID.uuidString)","invocationID":"\(callID.uuidString)","expectedRevision":4,"turnID":"step-12","sha256":"abc123"}}
+        """
+        let decodedLegacyLatest = try JSONDecoder().decode(ManageAgentWorkflows.Operation.self, from: Data(legacyLatestJSON.utf8))
+        #expect(decodedLegacyLatest == .acceptLatestReply(runID: runID, invocationID: callID, expectedRevision: 4, turnID: "step-12", sha256: "abc123"))
+
+        // Elevated acceptBackgroundResult round-trip AND legacy v16 JSON without new optional keys.
+        let elevatedAccept = ManageAgentWorkflows(
+            .acceptBackgroundResult(
+                runID: runID,
+                invocationID: callID,
+                expectedRevision: 4,
+                sha256: "def456",
+                expectedTurnID: "turn-1",
+                confirmedLiveProcess: true,
+                confirmedLaterConversation: true,
+                confirmedUnrequestedCompletion: true
+            ),
+            expectedHostID: hostID
+        )
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(elevatedAccept)) == elevatedAccept)
+        let legacyJSON = """
+        {"acceptBackgroundResult":{"runID":"\(runID.uuidString)","invocationID":"\(callID.uuidString)","expectedRevision":4,"sha256":"def456"}}
+        """
+        let decodedLegacy = try JSONDecoder().decode(ManageAgentWorkflows.Operation.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy == .acceptBackgroundResult(runID: runID, invocationID: callID, expectedRevision: 4, sha256: "def456"))
+
+        // R1 (round 2): Explicit `false` confirmation metadata survives wire round-trip distinctly from `nil`.
+        let explicitFalseReply = AgentWorkflowLatestReply(
+            invocationID: callID,
+            revision: 4,
+            turnID: "turn-2",
+            isFollowUpTurn: true,
+            sha256: "abc123",
+            completionNotRequested: false,
+            hasBackgroundReply: nil
+        )
+        let decodedExplicitFalseReply = try JSONDecoder().decode(AgentWorkflowLatestReply.self, from: JSONEncoder().encode(explicitFalseReply))
+        #expect(decodedExplicitFalseReply == explicitFalseReply)
+        #expect(decodedExplicitFalseReply.completionNotRequested == false)
+        let explicitFalseAccept = ManageAgentWorkflows(
+            .acceptLatestReply(
+                runID: runID,
+                invocationID: callID,
+                expectedRevision: 4,
+                turnID: "turn-2",
+                sha256: "abc123",
+                confirmedUnrequestedCompletion: false
+            ),
+            expectedHostID: hostID
+        )
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(explicitFalseAccept)) == explicitFalseAccept)
+
+        // R6 (round 2): Pane status `canCheckStalledProgress` round-trips and remains nil when decoded from legacy JSON.
+        let legacyPaneJSON = """
+        {"hostID":"\(hostID.uuidString)","runID":"\(runID.uuidString)","name":"Flow","status":"running","round":1,"verifying":false,"needsAttention":true,"stalled":true}
+        """
+        let decodedLegacyPane = try JSONDecoder().decode(AgentWorkflowPaneStatus.self, from: Data(legacyPaneJSON.utf8))
+        #expect(decodedLegacyPane.stalled == true && decodedLegacyPane.canCheckStalledProgress == nil)
     }
 }

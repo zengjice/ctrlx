@@ -26,7 +26,8 @@ public struct AgentWorkflowContinuationBanner: View {
 
     public static func shouldDisplay(for status: AgentWorkflowPaneStatus) -> Bool {
         status.canContinueInterruptedStep == true
-            || (status.status == .running && (status.awaitingStepCompletion == true || status.stalled == true))
+            || (status.status == .running && status.awaitingStepCompletion == true)
+            || ([.running, .finishing].contains(status.status) && status.stalled == true)
             || (status.status == .paused && status.needsAttention)
     }
 
@@ -79,7 +80,7 @@ public struct AgentWorkflowContinuationBanner: View {
                         .accessibilityIdentifier("workflow-banner-open-run")
                 }
             }
-        } else if status.status == .running, status.stalled == true {
+        } else if [.running, .finishing].contains(status.status), status.stalled == true {
             bannerContainer(identifier: "workflow-stalled-banner", alertTitle: "Could not check step progress") {
                 Label("\(status.name) · Step may be stuck", symbol: .exclamationmarkTriangle)
                     .font(.callout)
@@ -89,7 +90,7 @@ public struct AgentWorkflowContinuationBanner: View {
                 if changing {
                     ProgressView().controlSize(.small)
                 }
-                if paneID != nil, status.requiresApproval != true {
+                if status.status == .running, paneID != nil, status.canCheckStalledProgress ?? (status.requiresApproval != true) {
                     Button("Check progress") { checkIn() }
                         .disabled(changing || !endpoint.isConnected)
                         .accessibilityIdentifier("workflow-banner-check-in")
@@ -227,11 +228,17 @@ public struct AgentWorkflowContinuationBanner: View {
                 guard run.summary.status == .running else { return }
                 guard
                     let invocation = run.nodes.first(where: { node in
-                        node.requiresApproval != true
-                            && node.invocation?.status == .running
-                            && node.invocation?.stalledSince != nil
-                            && node.invocation?.awaitingStepCompletion == false
-                            && node.instance?.workspacePane.paneID == paneID
+                        guard
+                            node.requiresApproval != true,
+                            let call = node.invocation,
+                            call.status == .running,
+                            call.stalledSince != nil,
+                            call.awaitingStepCompletion == false,
+                            call.completionRequested != true,
+                            run.finishRequest?.invocationID != call.id,
+                            run.loopExitRequest?.invocationID != call.id,
+                            node.instance?.workspacePane.paneID == paneID else { return false }
+                        return true
                     })?.invocation else { return }
                 _ = try await endpoint.request(.checkInStep(runID: status.runID, invocationID: invocation.id, expectedRevision: run.summary.revision), hostID: status.hostID)
             } catch { self.error = error.localizedDescription }

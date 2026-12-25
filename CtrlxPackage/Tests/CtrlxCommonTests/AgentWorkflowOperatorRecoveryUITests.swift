@@ -84,7 +84,7 @@
                     #expect(run == fixture.run.id && invocation == callID && offset == 0)
                     response.latestReply = .init(invocationID: callID, revision: fixture.run.revision, turnID: "step-12", isFollowUpTurn: true, sha256: digest)
                     response.text = .init(text: replyText, nextOffset: nil, totalBytes: replyText.utf8.count)
-                case let .acceptLatestReply(run, invocation, rev, turnID, sha):
+                case let .acceptLatestReply(run, invocation, rev, turnID, sha, _):
                     #expect(run == fixture.run.id && invocation == callID && rev == fixture.run.revision && turnID == "step-12" && sha == digest)
                     latestAccepts += 1
                     fixture.run.invocations[0].status = .succeeded
@@ -422,6 +422,135 @@
                 isReady: true
             )
             #expect(resumable.allows(.resume) && resumable.allows(.useShell))
+        }
+
+        @Test("R1: Latest reply review surfaces background & unrequested-completion notices and sends confirmedUnrequestedCompletion")
+        func latestReplyViewDisplaysWarningsAndForwardsRiskConfirmation() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), runID = UUID(), callID = UUID()
+            let text = "Follow-up reply after manual check."
+            let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+            var capturedConfirmation: Bool?
+            let endpoint = AgentWorkflowEndpoint(id: "r1-latest-ui", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .latestReply:
+                    response.latestReply = .init(
+                        invocationID: callID,
+                        revision: 5,
+                        turnID: "turn-2",
+                        isFollowUpTurn: true,
+                        sha256: digest,
+                        completionNotRequested: true,
+                        hasBackgroundReply: true
+                    )
+                    response.text = .init(text: text, nextOffset: nil, totalBytes: text.utf8.count)
+                case let .acceptLatestReply(_, _, rev, turnID, sha, confirmedUnrequested):
+                    #expect(rev == 5 && turnID == "turn-2" && sha == digest)
+                    capturedConfirmation = confirmedUnrequested
+                    let node = AgentWorkflowNode(name: "Implement", content: .init(text: "Task"))
+                    var run = AgentWorkflowRun(
+                        id: runID,
+                        definition: .init(name: "Flow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+                        instances: [], createdAt: Date(), authorizationExpiresAt: .distantFuture
+                    )
+                    run.status = .paused
+                    response.run = AgentWorkflowRunState(run, currentInstances: [])
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+            var acceptedCount = 0
+            let host = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowLatestReplyView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: callID, accepted: { _ in acceptedCount += 1 })
+            }.environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 720), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+
+            for _ in 0..<100 where element("workflow-latest-reply-accept", in: window) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(element("workflow-latest-reply-followup-notice", in: window) != nil)
+            #expect(element("workflow-latest-reply-background-notice", in: window) != nil)
+            #expect(element("workflow-latest-reply-unrequested-notice", in: window) != nil)
+            _ = try press(#require(element("workflow-latest-reply-accept", in: window)))
+            _ = try press(await waitForElement("workflow-latest-reply-confirm"))
+            for _ in 0..<100 where capturedConfirmation == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(capturedConfirmation == true)
+            #expect(acceptedCount == 1)
+        }
+
+        @Test("R1 (round 2): Latest reply view sends explicit confirmedUnrequestedCompletion: false when Host signals false (e.g., replyEnded after provenSuperseded T1)")
+        func latestReplyViewForwardsExplicitFalseConfirmation() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), runID = UUID(), callID = UUID()
+            let text = "Completed T2 follow-up after superseded T1."
+            let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+            var capturedConfirmation: Bool?
+            var didCapture = false
+            let endpoint = AgentWorkflowEndpoint(id: "r1-latest-ui-false", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .latestReply:
+                    response.latestReply = .init(
+                        invocationID: callID,
+                        revision: 6,
+                        turnID: "turn-2",
+                        isFollowUpTurn: true,
+                        sha256: digest,
+                        completionNotRequested: false,
+                        hasBackgroundReply: nil
+                    )
+                    response.text = .init(text: text, nextOffset: nil, totalBytes: text.utf8.count)
+                case let .acceptLatestReply(_, _, rev, turnID, sha, confirmedUnrequested):
+                    #expect(rev == 6 && turnID == "turn-2" && sha == digest)
+                    capturedConfirmation = confirmedUnrequested
+                    didCapture = true
+                    let node = AgentWorkflowNode(name: "Implement", content: .init(text: "Task"))
+                    var run = AgentWorkflowRun(
+                        id: runID,
+                        definition: .init(name: "Flow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+                        instances: [], createdAt: Date(), authorizationExpiresAt: .distantFuture
+                    )
+                    run.status = .paused
+                    response.run = AgentWorkflowRunState(run, currentInstances: [])
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+            var acceptedResponses: [AgentWorkflowResponse] = []
+            let host = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowLatestReplyView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: callID, accepted: { acceptedResponses.append($0) })
+            }.environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 720), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+
+            for _ in 0..<100 where element("workflow-latest-reply-accept", in: window) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(element("workflow-latest-reply-followup-notice", in: window) != nil)
+            #expect(element("workflow-latest-reply-background-notice", in: window) == nil)
+            #expect(element("workflow-latest-reply-unrequested-notice", in: window) == nil)
+            _ = try press(#require(element("workflow-latest-reply-accept", in: window)))
+            _ = try press(await waitForElement("workflow-latest-reply-confirm"))
+            for _ in 0..<100 where !didCapture {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(capturedConfirmation == false)
+            #expect(acceptedResponses.count == 1)
+            #expect(acceptedResponses.first?.run?.summary.status == .paused)
         }
 
         private func element(_ id: String, in root: Any) -> NSObject? {

@@ -188,7 +188,9 @@ extension AgentWorkflowResponse {
         guard let run, run.summary.status == .paused else { return nil }
         let ids = backgroundResultInvocationIDs ?? []
         return run.nodes.compactMap(\.invocation).first {
-            $0.round == run.summary.round && $0.status == .uncertain && ids.contains($0.id)
+            $0.round == run.summary.round
+                && [.uncertain, .running].contains($0.status)
+                && ids.contains($0.id)
         }
     }
 }

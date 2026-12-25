@@ -66,11 +66,21 @@ extension AgentWorkflowService {
                 response.startRejection = rejection
                 break
             }
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            let current = try await snapshot()
+            response.run = AgentWorkflowRunState(
+                run,
+                currentInstances: current.instances,
+                backgroundWaitingInvocationIDs: current.backgroundWaitingInvocationIDs(in: run)
+            )
         case let .runs(offset):
             let configuration = await retryConfiguration()
             response.runs = try Self.page(archive.runs.reversed().map {
-                AgentWorkflowRunSummary($0, includingAgents: true, automaticRetry: retryStatus(for: $0, in: archive, configuration: configuration))
+                AgentWorkflowRunSummary(
+                    $0,
+                    includingAgents: true,
+                    automaticRetry: retryStatus(for: $0, in: archive, configuration: configuration),
+                    backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: $0)
+                )
             }, offset: offset)
         case let .run(id):
             response.run = try await runState(Self.run(id, in: archive), in: archive)
@@ -81,7 +91,12 @@ extension AgentWorkflowService {
         case let .runDefinition(id):
             response.definition = try Self.run(id, in: archive).definition
         case let .invocations(runID, offset):
-            response.invocations = try Self.page(Self.run(runID, in: archive).invocations.map(AgentWorkflowInvocationSummary.init), offset: offset)
+            let run = try Self.run(runID, in: archive)
+            let backgroundWaiting = archive.backgroundWaitingInvocationIDs(in: run)
+            response.invocations = try Self.page(
+                run.invocations.map { AgentWorkflowInvocationSummary($0, waitingForBackgroundWork: backgroundWaiting.contains($0.id)) },
+                offset: offset
+            )
         case let .text(runID, invocationID, part, offset):
             let run = try Self.run(runID, in: archive)
             guard let invocation = run.invocations.first(where: { $0.id == invocationID }) else {
@@ -97,36 +112,46 @@ extension AgentWorkflowService {
             response.text = try Self.textPage(text, offset: offset)
         case let .decideApproval(runID, invocationID, revision, approve):
             let run = try await decideApproval(runID: runID, invocationID: invocationID, expectedRevision: revision, approve: approve, operatorName: operatorName)
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            response.run = try await runState(run, in: snapshot())
         case let .pause(id, revision):
-            response.run = try AgentWorkflowRunState(await pause(runID: id, expectedRevision: revision), currentInstances: archive.instances)
+            let run = try await pause(runID: id, expectedRevision: revision)
+            response.run = try await runState(run, in: snapshot())
         case let .remindStep(runID, invocationID, revision):
             let run = try await remindStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            response.run = try await runState(run, in: snapshot())
         case let .checkInStep(runID, invocationID, revision):
             let run = try await checkInStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            response.run = try await runState(run, in: snapshot())
         case let .backgroundResult(runID, invocationID, offset):
             guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()
             let proof = try await backgroundRecovery.backgroundResult(runID: runID, invocationID: invocationID)
             response.backgroundResult = proof.descriptor
             response.text = try Self.textPage(proof.text, offset: offset)
-        case let .acceptBackgroundResult(runID, invocationID, revision, sha256):
+        case let .acceptBackgroundResult(runID, invocationID, revision, sha256, expectedTurnID, confirmedLiveProcess, confirmedLaterConversation, confirmedUnrequestedCompletion):
             guard let backgroundRecovery else { throw AgentWorkflowError("Background reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()
-            let run = try await backgroundRecovery.acceptBackgroundResult(runID: runID, invocationID: invocationID, expectedRevision: revision, sha256: sha256)
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            let run = try await backgroundRecovery.acceptBackgroundResult(
+                runID: runID,
+                invocationID: invocationID,
+                expectedRevision: revision,
+                sha256: sha256,
+                expectedTurnID: expectedTurnID,
+                confirmedLiveProcess: confirmedLiveProcess,
+                confirmedLaterConversation: confirmedLaterConversation,
+                confirmedUnrequestedCompletion: confirmedUnrequestedCompletion
+            )
+            response.run = try await runState(run, in: snapshot())
         case let .retryUncertainStep(runID, invocationID, revision):
             let run = try await retryUncertainStep(runID: runID, invocationID: invocationID, expectedRevision: revision)
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            response.run = try await runState(run, in: snapshot())
         case let .latestReply(runID, invocationID, offset):
             guard let backgroundRecovery else { throw AgentWorkflowError("Latest reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()
             let proof = try await backgroundRecovery.latestReply(runID: runID, invocationID: invocationID)
             response.latestReply = proof.descriptor
             response.text = try Self.textPage(proof.reply.text, offset: offset)
-        case let .acceptLatestReply(runID, invocationID, revision, turnID, sha256):
+        case let .acceptLatestReply(runID, invocationID, revision, turnID, sha256, confirmedUnrequestedCompletion):
             guard let backgroundRecovery else { throw AgentWorkflowError("Latest reply review is unavailable on this Host.") }
             _ = try await refreshInstancesCatalog()
             let run = try await backgroundRecovery.acceptLatestReply(
@@ -134,17 +159,19 @@ extension AgentWorkflowService {
                 invocationID: invocationID,
                 expectedRevision: revision,
                 turnID: turnID,
-                sha256: sha256
+                sha256: sha256,
+                confirmedUnrequestedCompletion: confirmedUnrequestedCompletion
             )
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            response.run = try await runState(run, in: snapshot())
         case let .resume(id, revision, roundLimit):
             let run = try await resume(runID: id, expectedRevision: revision, roundLimit: roundLimit)
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            response.run = try await runState(run, in: snapshot())
         case let .renewAndResume(id, revision, roundLimit, expiresAt):
             let run = try await resume(runID: id, expectedRevision: revision, roundLimit: roundLimit, authorizationExpiresAt: expiresAt)
-            response.run = try AgentWorkflowRunState(run, currentInstances: await snapshot().instances)
+            response.run = try await runState(run, in: snapshot())
         case let .end(id, revision):
-            response.run = try AgentWorkflowRunState(await end(runID: id, expectedRevision: revision), currentInstances: archive.instances)
+            let run = try await end(runID: id, expectedRevision: revision)
+            response.run = try await runState(run, in: snapshot())
         case let .deleteRun(id, revision):
             try await deleteRun(id: id, expectedRevision: revision)
         case let .attachments(ids):
@@ -166,15 +193,17 @@ extension AgentWorkflowService {
             response.run?.notification = current.notification(for: runID)
             if let run = current.runs.first(where: { $0.id == runID }), run.status == .paused {
                 if let backgroundRecovery {
-                    let verifiableBackgroundIDs = await backgroundRecovery.verifiableBackgroundResultInvocationIDs(in: run, archive: current)
+                    let backgroundStatuses = await backgroundRecovery.backgroundReplyStatuses(in: run, archive: current)
+                    let verifiableBackgroundIDs = await backgroundRecovery.verifiableBackgroundResultInvocationIDs(
+                        in: run, archive: current, statuses: backgroundStatuses
+                    )
                     response.backgroundResultInvocationIDs = verifiableBackgroundIDs
-                    let backgroundSet = Set(verifiableBackgroundIDs)
                     let recoverable = backgroundRecovery.recoverableUncertainInvocationIDs(
-                        in: run, archive: current, verifiableBackgroundIDs: backgroundSet
+                        in: run, archive: current, backgroundStatuses: backgroundStatuses
                     )
                     response.recoverableUncertainInvocationIDs = recoverable.isEmpty ? nil : recoverable
                     let latestReplies = await backgroundRecovery.latestReplyInvocationIDs(
-                        in: run, archive: current, verifiableBackgroundIDs: backgroundSet
+                        in: run, archive: current, backgroundStatuses: backgroundStatuses
                     )
                     response.latestReplyInvocationIDs = latestReplies.isEmpty ? nil : latestReplies
                 } else {
@@ -206,7 +235,12 @@ extension AgentWorkflowService {
 
     private func runState(_ run: AgentWorkflowRun, in archive: AgentWorkflowArchive) async -> AgentWorkflowRunState {
         let retry = run.status == .paused ? await retryStatus(for: run, in: archive, configuration: retryConfiguration()) : nil
-        return .init(run, currentInstances: archive.instances, automaticRetry: retry)
+        return .init(
+            run,
+            currentInstances: archive.instances,
+            automaticRetry: retry,
+            backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: run)
+        )
     }
 
     private static func run(_ id: UUID, in archive: AgentWorkflowArchive) throws -> AgentWorkflowRun {

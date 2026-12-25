@@ -172,13 +172,17 @@ actor AgentWorkflowService {
                 guard timestamp.timeIntervalSince(since) >= completionGrace else { continue }
                 // Verified idle also bounds an earlier pending-work hint when
                 // the final Stop is missing. It never proves success or failure.
+                let hasBackgroundReply = archive.unresolvedBackgroundTurn(for: invocation) != nil
                 try await store.update(runID: run.id) { execution in
                     guard
                         execution.run.status == run.status, execution.run.controlRevision == run.controlRevision,
                         !execution.run.hasAskedQuestion(for: bound) else { return }
+                    let reason = hasBackgroundReply
+                        ? "\(bound.displayName) already sent a reply while background work remained active, then returned to its input without a verified final Stop. Review the saved background reply or check its terminal; this task will not be resent automatically."
+                        : "\(bound.displayName) returned to its input without a verified final result. Check its terminal; this task will not be resent automatically."
                     execution.waitForResult(
                         invocationID: invocation.id, turnID: invocation.resultTurnID,
-                        reason: "\(bound.displayName) returned to its input without a verified final result. Check its terminal; this task will not be resent automatically."
+                        reason: reason
                     )
                 }
             }
@@ -208,12 +212,11 @@ actor AgentWorkflowService {
         let configuration = await stallConfiguration()
         var trackedIDs: Set<UUID> = []
 
-        for run in archive.runs where run.status == .running && run.authorizationExpiresAt > timestamp {
+        for run in archive.runs where [.running, .finishing].contains(run.status) && run.authorizationExpiresAt > timestamp {
             for invocation in run.invocations where invocation.round == run.round && invocation.status == .running {
                 guard
                     invocation.nativeTurnID != nil,
                     invocation.stepTurn?.stopped != true,
-                    invocation.stepTurn?.completionRequested != true,
                     invocation.hasAskedQuestion != true,
                     !archive.hasPendingFinalCompletion(for: invocation),
                     let bound = run.instance(for: invocation),
@@ -267,10 +270,21 @@ actor AgentWorkflowService {
                     lastAgentActivityAt: sample.lastAgentActivityAt,
                     hasAgentActivityExpectation: true
                 )
-                if run.definition.requiresApproval(invocation.nodeID) {
-                    let reason = isBackgroundWait
-                        ? "No progress for \(minutes)m on this approved action while waiting on background work. Open the Agent tab to inspect its status."
-                        : "No progress for \(minutes)m on this approved action. Open the Agent tab to inspect its status."
+                if
+                    run.definition.requiresApproval(invocation.nodeID)
+                    || run.status == .finishing
+                    || invocation.stepTurn?.completionRequested == true
+                    || run.finishRequest?.invocationID == invocation.id
+                    || run.loopExitRequest?.invocationID == invocation.id {
+                    let reason: String = if run.definition.requiresApproval(invocation.nodeID) {
+                        isBackgroundWait
+                            ? "No progress for \(minutes)m on this approved action while waiting on background work. Open the Agent tab to inspect its status."
+                            : "No progress for \(minutes)m on this approved action. Open the Agent tab to inspect its status."
+                    } else if isBackgroundWait {
+                        "No progress for \(minutes)m while waiting on background work after a completion request. Pause the workflow to review the saved reply or inspect the Agent tab."
+                    } else {
+                        "No progress for \(minutes)m after a completion request. Pause the workflow to inspect or review the Agent's reply."
+                    }
                     _ = try await recordStall(
                         runID: run.id,
                         invocation: invocation,
@@ -870,6 +884,11 @@ actor AgentWorkflowService {
         guard !original.definition.requiresApproval(call.nodeID) else {
             throw AgentWorkflowError("Protected approval actions cannot receive progress check-ins. Check the Agent tab directly.")
         }
+        guard
+            original.finishRequest?.invocationID != call.id,
+            original.loopExitRequest?.invocationID != call.id else {
+            throw AgentWorkflowError("This step already requested workflow completion or loop exit. Pause the workflow to review its saved reply instead.")
+        }
         guard call.hasAskedQuestion != true else {
             throw AgentWorkflowError("Answer the Agent's open question in its tab instead.")
         }
@@ -877,6 +896,11 @@ actor AgentWorkflowService {
             throw AgentWorkflowError("This step already finished and is awaiting verification.")
         }
         let initialReceipt = archive.pendingReceipts?[call.id]
+        let initialLatestConversationTurn: PluginWorkflowTurn? = if let bound = original.instance(for: call) {
+            await store.latestConversationTurn(for: bound)
+        } else {
+            nil
+        }
         let expectedTurn = AgentWorkflowTerminalTransport.ExpectedTurn(
             resultTurnID: call.resultTurnID,
             transcriptPath: call.resultTranscriptPath,
@@ -898,6 +922,8 @@ actor AgentWorkflowService {
         let activeReceipt = latest.pendingReceipts?[active.id]
         guard
             !latest.hasPendingFinalCompletion(for: active),
+            current.finishRequest?.invocationID != active.id,
+            current.loopExitRequest?.invocationID != active.id,
             active.resultTurnID == expectedTurn.resultTurnID,
             active.resultTranscriptPath == expectedTurn.transcriptPath,
             activeReceipt?.completionHookStartedAt == expectedTurn.completionHookStartedAt,
@@ -905,9 +931,6 @@ actor AgentWorkflowService {
             activeReceipt?.completion == expectedTurn.completion,
             activeReceipt?.backgroundTurn == expectedTurn.backgroundTurn else {
             throw AgentWorkflowError("This step already progressed to a newer turn. Reload before checking progress.")
-        }
-        guard await !store.isConversationSuperseded(for: agent, expectedTurnID: expectedTurn.resultTurnID, expectedPath: expectedTurn.transcriptPath) else {
-            throw AgentWorkflowError("Another task is active in this Agent's conversation. Check its terminal before checking progress.")
         }
         guard agent.readiness != .unavailable, agent.readiness != .awaitingHuman, agent.readiness != .draft else {
             throw AgentWorkflowError("\(agent.displayName) is not ready to receive a progress check-in (\(agent.inputIssue ?? "check its terminal")).")
@@ -926,6 +949,7 @@ actor AgentWorkflowService {
             isAutomatic: false,
             maxAutomaticCheckIns: nil,
             expectedTurn: expectedTurn,
+            initialLatestConversationTurn: initialLatestConversationTurn,
             now: now()
         )
         let outcome = try await performCheckIn(active, agent, request)
@@ -1005,7 +1029,7 @@ actor AgentWorkflowService {
             if let backgroundRecovery {
                 let status = await backgroundRecovery.backgroundReplyStatus(for: call, in: current, receipt: receipt, turn: bgTurn, bound: original, archive: archive)
                 guard case .provenSuperseded = status else {
-                    throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to exit before marking this step for retry.")
+                    throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to become idle or exit before marking this step for retry.")
                 }
                 allowSupersededBackgroundTurn = true
             } else {

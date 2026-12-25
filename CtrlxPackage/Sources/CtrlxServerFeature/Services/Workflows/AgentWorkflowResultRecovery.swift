@@ -37,7 +37,17 @@ struct AgentWorkflowResultRecovery: Sendable {
     }
 
     enum BackgroundReplyStatus: Equatable, Sendable {
-        case pendingOrVerifiable
+        /// Saved background reply is intact in the native transcript AND currently
+        /// reviewable by the operator (`backgroundResult` can succeed right now).
+        case verifiable
+        /// Saved background reply exists and is not proven superseded, but cannot be
+        /// reviewed right now (e.g. live process busy/awaiting input, approval node
+        /// awaiting process exit, or conversation tab not restored). Blocks retry.
+        case temporarilyUnreviewable
+        /// Native transcript or metadata is missing, unreadable, truncated, or incomplete.
+        /// Fail-closed: blocks retry and does not advertise an unusable review button.
+        case unavailableOrIncomplete
+        /// Positive native evidence proves later records superseded or interrupted the reply.
         case provenSuperseded(interruptedReason: String?)
     }
 
@@ -55,6 +65,122 @@ struct AgentWorkflowResultRecovery: Sendable {
         return true
     }
 
+    private func canVerifyBackgroundTranscript(
+        invocation: AgentWorkflowInvocation,
+        receipt: AgentWorkflowPendingReceipt,
+        turn: PluginWorkflowTurn,
+        bound: AgentWorkflowInstance,
+        live: AgentWorkflowInstance,
+        savedText: String,
+        plugin: any AgentWorkflowProviding
+    ) async -> Bool {
+        let trimmedSaved = savedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSaved.isEmpty else { return false }
+        let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: bound.pluginID)
+        let boundary = invocation.isOriginalDelivery(turn, receipt: receipt, pluginID: bound.pluginID)
+            ? receipt.originalSubmissionStart : receipt.selectedSubmission?.nativeStart
+        let hookStartedAt = receipt.selectedSubmission?.submittedAt ?? receipt.submittedHookStartedAt
+        let anchor = boundary.map {
+            AgentWorkflowTranscriptFile.SubmissionAnchor(
+                turnID: turn.nativeTurnID,
+                boundary: $0,
+                hookStartedAt: hookStartedAt
+            )
+        }
+        do {
+            let reader = try await readers.reader(
+                turn: turn,
+                instance: live,
+                prompt: prompt,
+                provider: plugin,
+                anchor: anchor,
+                forDelivery: true
+            )
+            guard let input = try await reader.verifyDelivery(turn, input: prompt) else { return false }
+            if let boundary {
+                guard let actual = input.nativeStart, boundary.identifies(actual) else { return false }
+            }
+            let parser = plugin.workflowTranscript(
+                conversationID: live.conversationID,
+                nativeTurnID: turn.nativeTurnID,
+                prompt: prompt,
+                candidate: trimmedSaved
+            )
+            if !parser.startMarkers.isEmpty {
+                let ownershipFile = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
+                guard
+                    case .intact = try await ownershipFile.verifyBackgroundTurnOwnership(
+                        of: turn,
+                        hookStartedAt: hookStartedAt,
+                        nativeStart: boundary ?? input.nativeStart
+                    ) else { return false }
+            }
+            let file = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
+            guard
+                let (outcome, end) = try await file.verifiedOutcome(for: input, hasStop: true),
+                case let .succeeded(text)? = outcome,
+                !end.hasPartialRecord else { return false }
+            let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmedText.isEmpty
+                && trimmedText == trimmedSaved
+                && !AgentAuthenticationFailure.matches(pluginID: bound.pluginID, text: text)
+        } catch {
+            return false
+        }
+    }
+
+    private func backgroundReviewTarget(
+        for invocation: AgentWorkflowInvocation,
+        in run: AgentWorkflowRun,
+        receipt: AgentWorkflowPendingReceipt,
+        turn: PluginWorkflowTurn,
+        bound: AgentWorkflowInstance,
+        owner: AgentWorkflowInstance,
+        exited: Bool,
+        archive: AgentWorkflowArchive
+    ) async -> AgentWorkflowInstance? {
+        guard
+            run.pendingApproval == nil,
+            !archive.hasActiveApproval(for: invocation.id, agentID: bound.agentID, in: run),
+            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
+            node.kind == .agent,
+            receipt.conversationID == bound.conversationID,
+            receipt.continuationFailure == nil,
+            receipt.continuations?.contains(where: { $0.isRetired != true }) != true,
+            let resolved = receipt.resolvedCompletionEvidence(for: turn),
+            resolved.event.kind == .stopCandidate,
+            resolved.event.hasPendingWork else {
+            return nil
+        }
+        let requiresApproval = run.definition.requiresApproval(invocation.nodeID)
+        if requiresApproval, node.completion == .explicit, invocation.stepTurn?.completionRequested != true {
+            return nil
+        }
+        if exited {
+            guard
+                let candidate = archive.instances.first(where: {
+                    $0.matchesConversation(bound)
+                        && !$0.matchesProcess(bound)
+                        && !$0.matchesProcess(owner)
+                        && $0.capabilityIssue == nil
+                }) else { return nil }
+            return candidate
+        }
+        guard !requiresApproval else { return nil }
+        let liveOwner = !originalProcessHasExited(owner) ? owner : bound
+        guard let candidate = archive.instances.first(where: { $0.matchesBinding(liveOwner) }) else {
+            return nil
+        }
+        guard
+            let live = try? await liveReadiness(candidate),
+            live.matchesBinding(liveOwner),
+            live.capabilityIssue == nil,
+            Self.isIdleForOperatorAction(live.readiness) else {
+            return nil
+        }
+        return live
+    }
+
     func backgroundReplyStatus(
         for invocation: AgentWorkflowInvocation,
         in run: AgentWorkflowRun,
@@ -66,7 +192,7 @@ struct AgentWorkflowResultRecovery: Sendable {
         let resolved = receipt.resolvedCompletionEvidence(for: turn)
         let owner = resolved?.writer ?? bound
         let exited = originalProcessHasExited(bound) && originalProcessHasExited(owner)
-        guard let plugin = await provider(bound.pluginID) else { return .pendingOrVerifiable }
+        guard let plugin = await provider(bound.pluginID) else { return .unavailableOrIncomplete }
         let savedText = resolved?.event.text ?? ""
         if let native = plugin as? any AgentNativeReplyVerifying {
             guard
@@ -75,11 +201,40 @@ struct AgentWorkflowResultRecovery: Sendable {
                     nativeTurnID: turn.nativeTurnID,
                     transcriptPath: turn.transcriptPath,
                     savedReplyText: savedText
-                ) else { return .pendingOrVerifiable }
+                ) else { return .unavailableOrIncomplete }
             switch status {
-            case .unknown,
-                 .intact:
-                return .pendingOrVerifiable
+            case .invalidated:
+                return .unavailableOrIncomplete
+            case .unknown:
+                // When original processes have already exited, verify the saved transcript
+                // directly so missing auxiliary summary metadata does not hide an intact reply,
+                // while missing or truncated transcripts remain `.unavailableOrIncomplete`.
+                if
+                    exited,
+                    let target = await backgroundReviewTarget(
+                        for: invocation, in: run, receipt: receipt, turn: turn,
+                        bound: bound, owner: owner, exited: true, archive: archive
+                    ),
+                    await canVerifyBackgroundTranscript(
+                        invocation: invocation, receipt: receipt, turn: turn,
+                        bound: bound, live: target, savedText: savedText, plugin: plugin
+                    ) {
+                    return .verifiable
+                }
+                return .unavailableOrIncomplete
+            case .intact:
+                guard
+                    let target = await backgroundReviewTarget(
+                        for: invocation, in: run, receipt: receipt, turn: turn,
+                        bound: bound, owner: owner, exited: exited, archive: archive
+                    ) else {
+                    return .temporarilyUnreviewable
+                }
+                let ok = await canVerifyBackgroundTranscript(
+                    invocation: invocation, receipt: receipt, turn: turn,
+                    bound: bound, live: target, savedText: savedText, plugin: plugin
+                )
+                return ok ? .verifiable : .unavailableOrIncomplete
             case let .superseded(interruptedReason):
                 if let interruptedReason {
                     if exited {
@@ -88,11 +243,11 @@ struct AgentWorkflowResultRecovery: Sendable {
                     if await verifyLiveProcessIdleForInterruption(owner, in: archive) {
                         return .provenSuperseded(interruptedReason: interruptedReason)
                     }
-                    return .pendingOrVerifiable
+                    return .temporarilyUnreviewable
                 }
                 // Same-turn interim reply overwrite without explicit interruption
                 // proof requires confirmed exit of both original and emitting processes.
-                return exited ? .provenSuperseded(interruptedReason: nil) : .pendingOrVerifiable
+                return exited ? .provenSuperseded(interruptedReason: nil) : .temporarilyUnreviewable
             }
         }
         let prompt = invocation.stepTurn?.prompt ?? invocation.submissionText(pluginID: bound.pluginID)
@@ -105,16 +260,36 @@ struct AgentWorkflowResultRecovery: Sendable {
                 candidate: candidate
             )
             let file = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
-            if !parser.startMarkers.isEmpty, invocation.isOriginalDelivery(turn, receipt: receipt, pluginID: bound.pluginID) {
-                let boundary = receipt.originalSubmissionStart
-                let anchor = boundary.map { AgentWorkflowTranscriptFile.SubmissionAnchor(turnID: turn.nativeTurnID, boundary: $0, hookStartedAt: receipt.submittedHookStartedAt) }
-                let reader = try await readers.reader(turn: turn, instance: bound, prompt: prompt, provider: plugin, anchor: anchor, forDelivery: true)
-                guard let proof = try await reader.verifyDelivery(turn, input: prompt), try await file.start(at: proof) else {
-                    return .pendingOrVerifiable
+            if !parser.startMarkers.isEmpty {
+                let boundary = invocation.isOriginalDelivery(turn, receipt: receipt, pluginID: bound.pluginID)
+                    ? receipt.originalSubmissionStart : receipt.selectedSubmission?.nativeStart
+                let hookStartedAt = receipt.selectedSubmission?.submittedAt ?? receipt.submittedHookStartedAt
+                var verifiedStart = boundary
+                if invocation.isOriginalDelivery(turn, receipt: receipt, pluginID: bound.pluginID) {
+                    let anchor = boundary.map { AgentWorkflowTranscriptFile.SubmissionAnchor(turnID: turn.nativeTurnID, boundary: $0, hookStartedAt: hookStartedAt) }
+                    let reader = try await readers.reader(turn: turn, instance: bound, prompt: prompt, provider: plugin, anchor: anchor, forDelivery: true)
+                    guard let proof = try await reader.verifyDelivery(turn, input: prompt), try await file.start(at: proof) else {
+                        return .unavailableOrIncomplete
+                    }
+                    if let boundary {
+                        guard let actual = proof.nativeStart, boundary.identifies(actual) else {
+                            return .unavailableOrIncomplete
+                        }
+                    }
+                    verifiedStart = boundary ?? proof.nativeStart
+                }
+                let ownershipFile = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser)
+                guard
+                    case .intact = try await ownershipFile.verifyBackgroundTurnOwnership(
+                        of: turn,
+                        hookStartedAt: hookStartedAt,
+                        nativeStart: verifiedStart
+                    ) else {
+                    return .unavailableOrIncomplete
                 }
             }
             guard let (outcome, end) = try await file.verifiedOutcome(at: turn.transcriptPath, hasStop: true), !end.hasPartialRecord else {
-                return .pendingOrVerifiable
+                return .unavailableOrIncomplete
             }
             switch outcome {
             case let .interrupted(reason)?:
@@ -124,39 +299,63 @@ struct AgentWorkflowResultRecovery: Sendable {
                 if await verifyLiveProcessIdleForInterruption(owner, in: archive) {
                     return .provenSuperseded(interruptedReason: reason)
                 }
-                return .pendingOrVerifiable
+                return .temporarilyUnreviewable
             case .failed?:
-                return exited ? .provenSuperseded(interruptedReason: nil) : .pendingOrVerifiable
+                return exited ? .provenSuperseded(interruptedReason: nil) : .temporarilyUnreviewable
             case let .succeeded(text)?:
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if exited, !trimmed.isEmpty, !candidate.isEmpty, trimmed != candidate {
                     return .provenSuperseded(interruptedReason: nil)
                 }
-                return .pendingOrVerifiable
+                if !trimmed.isEmpty, trimmed == candidate {
+                    let target = await backgroundReviewTarget(
+                        for: invocation, in: run, receipt: receipt, turn: turn,
+                        bound: bound, owner: owner, exited: exited, archive: archive
+                    )
+                    return target != nil ? .verifiable : .temporarilyUnreviewable
+                }
+                return .temporarilyUnreviewable
             case nil:
-                return .pendingOrVerifiable
+                return .unavailableOrIncomplete
             }
         } catch {
-            return .pendingOrVerifiable
+            return .unavailableOrIncomplete
         }
     }
 
-    func verifiableBackgroundResultInvocationIDs(in run: AgentWorkflowRun, archive: AgentWorkflowArchive) async -> [UUID] {
-        guard run.status == .paused else { return [] }
-        var verifiable: [UUID] = []
-        for call in run.invocations where call.round == run.round && call.status == .uncertain {
+    func backgroundReplyStatuses(in run: AgentWorkflowRun, archive: AgentWorkflowArchive) async -> [UUID: BackgroundReplyStatus] {
+        guard run.status == .paused else { return [:] }
+        var statuses: [UUID: BackgroundReplyStatus] = [:]
+        for call in run.invocations where call.round == run.round && [.uncertain, .running].contains(call.status) {
             guard
+                run.invocations.last(where: { $0.nodeID == call.nodeID && $0.round == run.round })?.id == call.id,
                 let receipt = archive.pendingReceipts?[call.id],
                 let turn = archive.unresolvedBackgroundTurn(for: call),
                 turn.nativeTurnID == call.resultTurnID,
                 turn.transcriptPath == call.resultTranscriptPath,
                 let bound = run.instance(for: call) else { continue }
-            let status = await backgroundReplyStatus(for: call, in: run, receipt: receipt, turn: turn, bound: bound, archive: archive)
-            if status == .pendingOrVerifiable {
-                verifiable.append(call.id)
-            }
+            statuses[call.id] = await backgroundReplyStatus(
+                for: call, in: run, receipt: receipt, turn: turn, bound: bound, archive: archive
+            )
         }
-        return verifiable
+        return statuses
+    }
+
+    func verifiableBackgroundResultInvocationIDs(
+        in run: AgentWorkflowRun,
+        archive: AgentWorkflowArchive,
+        statuses: [UUID: BackgroundReplyStatus]? = nil
+    ) async -> [UUID] {
+        guard run.status == .paused else { return [] }
+        let resolved: [UUID: BackgroundReplyStatus] = if let statuses {
+            statuses
+        } else {
+            await backgroundReplyStatuses(in: run, archive: archive)
+        }
+        return run.invocations.compactMap { call in
+            guard call.round == run.round, resolved[call.id] == .verifiable else { return nil }
+            return call.id
+        }
     }
 
     func recover(_ original: AgentWorkflowRun) async throws -> AgentWorkflowRun {

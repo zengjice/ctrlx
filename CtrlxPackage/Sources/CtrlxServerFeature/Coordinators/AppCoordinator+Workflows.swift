@@ -245,6 +245,13 @@ extension AppCoordinator {
                     return .ready
                 }
                 return await windowManager.rejectsConversationReplay(event, peer: peer) ? .superseded : .deferred
+            }, hasPendingQuestions: { [weak self] event in
+                await MainActor.run {
+                    guard let paneID = event.tmuxPane, let session = self?.windowManager.paneStates[paneID]?.agentSession else {
+                        return false
+                    }
+                    return session.hasPendingQuestions || session.state.openForm != nil
+                }
             }, provider: { [weak self] pluginID in
                 await self?.pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
             }, onVerified: { [weak self] context in
@@ -259,6 +266,9 @@ extension AppCoordinator {
             }, onFailure: { workflowLogger.error("\($0)") })
             tmuxService.workflowInputGate = gate
             controlClientManager.workflowInputGate = gate
+            windowManager.onQuestionsResolved = { [weak self] paneID in
+                await self?.clearWorkflowResolvedQuestionIfNeeded(forPane: paneID)
+            }
             agentWorkflowPresentationTask?.cancel()
             agentWorkflowPresentationTask = Task { @MainActor [weak self] in
                 for await _ in await store.changes() {
@@ -330,6 +340,7 @@ extension AppCoordinator {
         agentWorkflowNotifications = nil
         tmuxService.workflowInputGate = nil
         controlClientManager.workflowInputGate = nil
+        windowManager.onQuestionsResolved = nil
     }
 
     func handleAgentWorkflowEvent(_ event: PluginEvent, peer: PluginIngressPeer, unconfirmedSubmission: Bool = false) async {
@@ -417,6 +428,25 @@ extension AppCoordinator {
         })
     }
 
+    func clearWorkflowResolvedQuestionIfNeeded(forPane paneID: String) async {
+        guard
+            let store = agentWorkflowStore,
+            let pane = windowManager.paneStates[paneID],
+            pane.agentSession?.hasPendingQuestions != true,
+            pane.agentSession?.state.openForm == nil,
+            let binding = windowManager.currentAgentBinding(forPane: paneID),
+            let conversationID = pane.claudeSessionID, !conversationID.isEmpty else { return }
+        do {
+            let archive = try await store.snapshot()
+            for instance in archive.instances where
+                binding.matches(instance) && instance.conversationID == conversationID {
+                try await store.clearResolvedQuestion(for: instance)
+            }
+        } catch {
+            workflowLogger.error("Could not clear resolved workflow question: \(error)")
+        }
+    }
+
     func inspectWorkflowInput(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
         let live = try await inspectWorkflowInstance(instance)
         return try await inspectWorkflowReadiness(live)
@@ -435,6 +465,11 @@ extension AppCoordinator {
             await windowManager.reconcileFinishedTurn(forPane: live.paneID, workflowTurn: turn) {
             await windowManager.onAgentProcessReconciliationChanged?()
         }
+        if
+            CodexProcessSessionReader.supports(pluginID: live.pluginID),
+            windowManager.paneStates[live.paneID]?.agentSession?.hasPendingQuestions == true {
+            _ = await windowManager.reconcileResolvedQuestions(forPane: live.paneID)
+        }
         guard
             let pane = windowManager.paneStates[instance.paneID],
             let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
@@ -442,6 +477,8 @@ extension AppCoordinator {
         }
         if pane.agentSession?.state.openForm != nil || (chatFollowUp && pane.agentSession?.hasPendingQuestions == true) {
             live.readiness = .awaitingHuman
+        } else if pane.agentSession?.hasPendingQuestions == true {
+            live.readiness = .busy
         } else if try await agentWorkflowStore?.hasAskedQuestion(for: live) == true {
             live.readiness = .busy
         } else if try await agentWorkflowStore?.isStagingInput(for: live) == true {
@@ -619,7 +656,8 @@ extension AppCoordinator {
             : Set(windowManager.paneStates.values.compactMap { $0.workspaceIdentity?.paneID })
         let statuses = AgentWorkflowPaneStatus.presentations(
             runs: archive.runs, hostID: archive.hostID,
-            attentionRunIDs: archive.runLevelAttentionRunIDs(livePaneIDs: livePaneIDs)
+            attentionRunIDs: archive.runLevelAttentionRunIDs(livePaneIDs: livePaneIDs),
+            backgroundWaitingInvocationIDs: archive.allBackgroundWaitingInvocationIDs()
         )
         if windowManager.applyWorkflowPresentation(statuses) {
             await connectedViewerManager?.pushSessionStateToAll()

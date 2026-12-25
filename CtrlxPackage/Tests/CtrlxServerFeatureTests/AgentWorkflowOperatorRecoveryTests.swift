@@ -318,7 +318,10 @@ struct AgentWorkflowOperatorRecoveryTests {
                 #expect(savedCall.status == .running && savedCall.interruptedTurnID == "step-0")
                 #expect(try await f.store.snapshot().pendingReceipts?[f.call.id]?.backgroundTurn == nil)
             } else {
-                #expect(runResponse.backgroundResultInvocationIDs == [f.call.id])
+                let expectedReviewable = scenario != "missing-transcript" && scenario != "truncated"
+                #expect(runResponse.backgroundResultInvocationIDs == (expectedReviewable ? [f.call.id] : []))
+                #expect(runResponse.recoverableUncertainInvocationIDs == nil)
+                #expect(runResponse.latestReplyInvocationIDs == nil)
                 let rev = try #require(runResponse.run?.summary.revision)
                 await #expect(throws: AgentWorkflowError.self) {
                     _ = try await service.handle(.init(.resume(f.run.id, expectedRevision: rev, roundLimit: nil), expectedHostID: f.hostID))
@@ -907,7 +910,11 @@ struct AgentWorkflowOperatorRecoveryTests {
                 #expect(savedCall.status == .running && savedCall.interruptedTurnID == "step-0")
                 #expect(try await f.store.snapshot().pendingReceipts?[f.call.id]?.backgroundTurn == nil)
             } else {
-                #expect(runResponse.backgroundResultInvocationIDs == [f.call.id])
+                // Busy or same-turn overwritten live process is `.temporarilyUnreviewable`:
+                // hides unusable review button while keeping retry & resume fail-closed.
+                #expect(runResponse.backgroundResultInvocationIDs == [])
+                #expect(runResponse.recoverableUncertainInvocationIDs == nil)
+                #expect(runResponse.latestReplyInvocationIDs == nil)
                 let rev = try #require(runResponse.run?.summary.revision)
                 await #expect(throws: AgentWorkflowError.self) {
                     _ = try await service.handle(.init(.resume(f.run.id, expectedRevision: rev, roundLimit: nil), expectedHostID: f.hostID))
@@ -2481,8 +2488,25 @@ struct AgentWorkflowOperatorRecoveryTests {
                     provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) },
                     originalProcessHasExited: { $0.processID == 100 }
                 )
+                // Idle live emitter B can be previewed with originalProcessStillRunning=true,
+                // while legacy acceptBackgroundResult without confirmedLiveProcess is STILL rejected,
+                // and busy emitter B cannot be previewed at all.
+                let liveProof = try await recovery.backgroundResult(runID: run.id, invocationID: call.id)
+                #expect(liveProof.backgroundWriter.processID == 200)
+                #expect(liveProof.descriptor.originalProcessStillRunning == true)
+                let busyRecovery = AgentWorkflowResultRecovery(
+                    store: store,
+                    inspect: { $0 },
+                    inspectReadiness: { instance in
+                        var busy = instance
+                        busy.readiness = .busy
+                        return busy
+                    },
+                    provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) },
+                    originalProcessHasExited: { $0.processID == 100 }
+                )
                 await #expect(throws: AgentWorkflowError.self) {
-                    _ = try await recovery.backgroundResult(runID: run.id, invocationID: call.id)
+                    _ = try await busyRecovery.backgroundResult(runID: run.id, invocationID: call.id)
                 }
                 await #expect(throws: AgentWorkflowError.self) {
                     _ = try await recovery.acceptBackgroundResult(

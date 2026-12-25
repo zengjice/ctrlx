@@ -381,7 +381,7 @@ private struct AgentWorkflowHostView: View {
         if run.pendingApprovalID != nil {
             return 0
         }
-        if run.status == .running, run.awaitingStepCompletion == true || run.stalledStep == true {
+        if [.running, .finishing].contains(run.status), run.awaitingStepCompletion == true || run.stalledStep == true {
             return 1
         }
         if run.status == .paused {
@@ -403,13 +403,16 @@ private struct AgentWorkflowHostView: View {
     private func runStatusLabel(_ run: AgentWorkflowRunSummary) -> some View {
         let needsApproval = run.pendingApprovalID != nil
         let awaitingReply = run.status == .running && run.awaitingStepCompletion == true
-        let stalled = run.status == .running && run.stalledStep == true
+        let stalled = [.running, .finishing].contains(run.status) && run.stalledStep == true
+        let waitingOnBackground = [.running, .finishing].contains(run.status) && run.waitingForBackgroundWork == true
         let (symbol, color, title): (Symbols, Color, String) = if needsApproval {
             (.shield, .orange, "Needs approval")
         } else if awaitingReply {
             (.bubbleLeftAndExclamationmarkBubbleRight, .orange, "Waiting for reply")
         } else if stalled {
             (.exclamationmarkTriangle, .orange, "May be stuck")
+        } else if waitingOnBackground {
+            (.hourglass, .blue, "Waiting on background")
         } else {
             switch run.status {
             case .running: (.playFill, .blue, run.status.title)

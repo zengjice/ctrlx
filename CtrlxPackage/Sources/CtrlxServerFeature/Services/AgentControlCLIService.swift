@@ -577,6 +577,8 @@
                     "verifying": .bool(wf.verifying),
                     "needs_attention": .bool(wf.needsAttention),
                     "awaiting_step_completion": .bool(wf.awaitingStepCompletion == true),
+                    "stalled": .bool(wf.stalled == true),
+                    "waiting_for_background_work": .bool(wf.waitingForBackgroundWork == true),
                     "can_continue_interrupted_step": .bool(wf.canContinueInterruptedStep == true),
                     "blocks_input": .bool(!wf.status.isTerminal),
                 ])

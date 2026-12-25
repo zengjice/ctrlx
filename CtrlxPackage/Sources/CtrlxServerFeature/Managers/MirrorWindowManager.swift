@@ -312,6 +312,7 @@ final public class MirrorWindowManager {
     /// Called when reconciliation changes a pane's Agent state or classification.
     /// The coordinator updates connected Viewers.
     public var onAgentProcessReconciliationChanged: (@MainActor @Sendable () async -> Void)?
+    public var onQuestionsResolved: (@MainActor @Sendable (String) async -> Void)?
 
     /// Called when cold-start/background-session hydration establishes a new
     /// authoritative terminal layout, so connected Viewers receive it without
@@ -1188,9 +1189,17 @@ final public class MirrorWindowManager {
             let context = AgentEventContext(binding: binding, conversationID: conversation)
             let resolved = await turns.resolvedQuestionIDs(binding.processID, binding.runtimeID, conversation, pending)
             guard !Task.isCancelled, context.matches(paneStates[id], runtimeID: agentIdentities.runtimeID) else { continue }
+            var resolvedAnyOnPane = false
             for question in resolved where paneStates[id]?.agentSession?.pendingQuestionIDs?.contains(question) == true {
                 paneStates[id]?.agentSession?.resolveQuestion(question)
                 changed = true
+                resolvedAnyOnPane = true
+            }
+            if
+                resolvedAnyOnPane,
+                paneStates[id]?.agentSession?.hasPendingQuestions != true,
+                paneStates[id]?.agentSession?.state.openForm == nil {
+                await onQuestionsResolved?(id)
             }
         }
         return changed

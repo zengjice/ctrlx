@@ -195,7 +195,13 @@ actor OrbieQueryService {
                     let matchesDate = since.map { run.createdAt >= $0 } ?? true
                     return (definitionID == nil || run.definition.id == definitionID) && (query.isEmpty || run.definition.name.localizedStandardContains(query)) && matchesDate
                 }.sorted { $0.createdAt > $1.createdAt }
-                return try page(found.map { try OrbieAPIParameters.encode(AgentWorkflowRunSummary($0)) }, key: "runs", offset: offset, limit: limit)
+                return try page(found.map { run in
+                    try OrbieAPIParameters.encode(AgentWorkflowRunSummary(
+                        run,
+                        includingAgents: false,
+                        backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: run)
+                    ))
+                }, key: "runs", offset: offset, limit: limit)
             }
             let found = archive.definitions.filter { definition in
                 let matchesTag = tag.map { label in definition.tags?.contains { $0.caseInsensitiveCompare(label) == .orderedSame } == true } ?? true
@@ -239,20 +245,27 @@ actor OrbieQueryService {
             if method == "orbie.workflows.run", let run = archive.runs.first(where: { $0.id == id }) {
                 let nodesByID = Dictionary(uniqueKeysWithValues: run.definition.nodes.map { ($0.id, $0) })
                 let rolesByID = Dictionary(uniqueKeysWithValues: run.definition.agents.map { ($0.id, $0.name) })
-                return try ["run": OrbieAPIParameters.encode(AgentWorkflowRunState(run, currentInstances: archive.instances)), "results": .array(run.reportedInvocations.compactMap { invocation in
-                    guard invocation.approval == nil, let result = invocation.result else { return nil }
-                    let node = nodesByID[invocation.nodeID]
-                    let role = node?.agentInstanceID.flatMap { rolesByID[$0] }
-                    return .object([
-                        "invocationID": .string(invocation.id.uuidString),
-                        "nodeID": .string(invocation.nodeID.uuidString),
-                        "nodeName": .string(node?.name ?? "Step"),
-                        "roleName": role.map(JSONValue.string) ?? .null,
-                        "round": .int(invocation.round),
-                        "text": .string(OrbieAgentCatalog.replyExcerpt(result.text)),
-                        "truncated": .bool(result.text.utf8.count > 6_000),
-                    ])
-                })]
+                return try [
+                    "run": OrbieAPIParameters.encode(AgentWorkflowRunState(
+                        run,
+                        currentInstances: archive.instances,
+                        backgroundWaitingInvocationIDs: archive.backgroundWaitingInvocationIDs(in: run)
+                    )),
+                    "results": .array(run.reportedInvocations.compactMap { invocation in
+                        guard invocation.approval == nil, let result = invocation.result else { return nil }
+                        let node = nodesByID[invocation.nodeID]
+                        let role = node?.agentInstanceID.flatMap { rolesByID[$0] }
+                        return .object([
+                            "invocationID": .string(invocation.id.uuidString),
+                            "nodeID": .string(invocation.nodeID.uuidString),
+                            "nodeName": .string(node?.name ?? "Step"),
+                            "roleName": role.map(JSONValue.string) ?? .null,
+                            "round": .int(invocation.round),
+                            "text": .string(OrbieAgentCatalog.replyExcerpt(result.text)),
+                            "truncated": .bool(result.text.utf8.count > 6_000),
+                        ])
+                    }),
+                ]
             }
             throw AgentWorkflowError("Workflow or run not found on this Host.")
         }
@@ -269,7 +282,10 @@ actor OrbieQueryService {
                 let run = archive.runs.first(where: { $0.id == runID }) else {
                 throw AgentWorkflowError("Workflow run not found on this Host.")
             }
-            let summaries = try run.invocations.map { try OrbieAPIParameters.encode(AgentWorkflowInvocationSummary($0)) }
+            let backgroundWaiting = archive.backgroundWaitingInvocationIDs(in: run)
+            let summaries = try run.invocations.map {
+                try OrbieAPIParameters.encode(AgentWorkflowInvocationSummary($0, waitingForBackgroundWork: backgroundWaiting.contains($0.id)))
+            }
             return page(summaries, key: "invocations", offset: offset, limit: limit)
         }
         if method == "orbie.workflows.text" {

@@ -87,6 +87,10 @@
             var foundTurn = false
             var rejected = false
             var latestTurnID: String?
+            var latestSubmissionStart: SubmissionBoundary?
+            var seenResumedTurnIDs: Set<String> = []
+            var seenSubmittedTurnIDs: Set<String> = []
+            var latestTurnReused = false
             var firstStart: SubmissionBoundary?
             var latestStart: SubmissionBoundary?
             var nativeStart: SubmissionBoundary?
@@ -509,12 +513,18 @@
 
         enum SubmissionOwnership: Sendable {
             case current(VerifiedSubmission)
-            case superseded
+            /// The original turn (with intact boundary and no turn-ID reuse) is still
+            /// present in the stable transcript, and a distinct later turn sits at the end.
+            case followedByLaterSubmission(original: VerifiedSubmission, latest: VerifiedSubmission)
+            /// The original turn was missing, replaced, truncated, had a conflicting boundary,
+            /// or reused a turn ID. Never eligible for manual takeover.
+            case invalidated
             case unstable
         }
 
         /// Verifies whether `turn` (and its saved `nativeStart`, when known)
-        /// is still the latest submission in a stable transcript snapshot.
+        /// is still the latest submission in a stable transcript snapshot, or was
+        /// cleanly followed by a provable later distinct turn in the same file.
         func submissionOwnership(
             of turn: PluginWorkflowTurn,
             hookStartedAt: Date? = nil,
@@ -527,20 +537,82 @@
             }
             if scan.foundTurn, scan.latestTurnID == turn.nativeTurnID {
                 if let expected = nativeStart {
-                    if let latest = scan.latestStart, expected.identifies(latest) {
+                    if scan.occurrences == 1, let latest = scan.latestStart, expected.identifies(latest) {
                         return .current(VerifiedSubmission(turn: turn, submittedAt: scan.submittedAt, nativeStart: latest, revision: scan.revision))
                     }
-                    return .superseded
+                    return .invalidated
                 }
-                if let selected = scan.nativeStart, let latest = scan.latestStart, selected.identifies(latest) {
+                if scan.occurrences == 1, let selected = scan.nativeStart, let latest = scan.latestStart, selected.identifies(latest) {
                     return .current(VerifiedSubmission(turn: turn, submittedAt: scan.submittedAt, nativeStart: selected, revision: scan.revision))
                 }
-                return .superseded
+                return .invalidated
+            }
+            if
+                scan.foundTurn,
+                !scan.rejected,
+                scan.occurrences == 1,
+                !scan.latestTurnReused,
+                let latestTurnID = scan.latestTurnID,
+                latestTurnID != turn.nativeTurnID,
+                let originalStart = scan.nativeStart ?? scan.firstStart,
+                let latestStart = scan.latestSubmissionStart,
+                latestStart.identity == originalStart.identity,
+                latestStart.offset > originalStart.offset {
+                if let expected = nativeStart, !expected.identifies(originalStart) {
+                    return .invalidated
+                }
+                let original = VerifiedSubmission(
+                    turn: turn,
+                    submittedAt: originalStart.timestamp,
+                    nativeStart: originalStart,
+                    revision: scan.revision
+                )
+                let latest = VerifiedSubmission(
+                    turn: .init(nativeTurnID: latestTurnID, transcriptPath: turn.transcriptPath),
+                    submittedAt: latestStart.timestamp,
+                    nativeStart: latestStart,
+                    revision: scan.revision
+                )
+                return .followedByLaterSubmission(original: original, latest: latest)
             }
             if !scan.foundTurn, !scan.rejected, scan.latestTurnID == nil, nativeStart == nil {
                 return .unstable
             }
-            return .superseded
+            return .invalidated
+        }
+
+        enum BackgroundTurnOwnership: Sendable {
+            case intact(hasLaterTurns: Bool)
+            case reusedTurnID
+            case unstable
+        }
+
+        /// Verifies that `turn` appears exactly once at its verified boundary without
+        /// native turn-ID reuse, and reports whether distinct later turns follow it.
+        func verifyBackgroundTurnOwnership(
+            of turn: PluginWorkflowTurn,
+            hookStartedAt: Date? = nil,
+            nativeStart: SubmissionBoundary? = nil
+        ) async throws -> BackgroundTurnOwnership {
+            guard
+                let scan = try await scanSubmissions(from: turn, hookStartedAt: hookStartedAt, nativeStart: nativeStart),
+                pending.retained.isEmpty,
+                scan.foundTurn else {
+                return .unstable
+            }
+            if scan.occurrences > 1 {
+                return .reusedTurnID
+            }
+            guard let matchedStart = scan.nativeStart ?? scan.firstStart else {
+                return .unstable
+            }
+            if let expected = nativeStart, !expected.identifies(matchedStart) {
+                return .unstable
+            }
+            let isLatest = scan.latestTurnID == turn.nativeTurnID
+                && scan.latestStart.map { matchedStart.identifies($0) } == true
+                && matchedStart.nextOffset == nil
+            return .intact(hasLaterTurns: !isLatest)
         }
 
         /// A changing transcript cannot establish submission order.
@@ -747,10 +819,24 @@
                                 }
                             }
                             if let submitted = try resumed ?? parser.submittedTurnID(in: line) {
-                                if submitted == query.turn.nativeTurnID {
+                                let isNewTurnStart = resumed != nil || scan.latestTurnID != submitted
+                                var parsedPosition: SubmissionBoundary?
+                                if isNewTurnStart || submitted == query.turn.nativeTurnID {
                                     let record = try JSONSerialization.jsonObject(with: line) as? [String: Any]
                                     let timestamp = AgentTurnActivity.parseTimestamp((record?["timestamp"] ?? record?["created_at"]) as? String)
-                                    let position = SubmissionBoundary(identity: revision.identity, offset: start, end: end, timestamp: timestamp)
+                                    parsedPosition = SubmissionBoundary(identity: revision.identity, offset: start, end: end, timestamp: timestamp)
+                                }
+                                if isNewTurnStart, let position = parsedPosition {
+                                    if resumed != nil {
+                                        let reused = !scan.seenResumedTurnIDs.insert(submitted).inserted
+                                        scan.latestTurnReused = reused
+                                    } else {
+                                        let reused = !scan.seenSubmittedTurnIDs.insert(submitted).inserted
+                                        scan.latestTurnReused = reused
+                                    }
+                                    scan.latestSubmissionStart = position
+                                }
+                                if submitted == query.turn.nativeTurnID, let position = parsedPosition {
                                     if resumed != nil || !scan.foundTurn || scan.latestTurnID != submitted {
                                         if resumed != nil {
                                             if scan.actualCount == 0 {
@@ -771,7 +857,7 @@
                                                 scan.nativeStart = position
                                             }
                                         } else if query.input == nil, let hookStartedAt = query.hookStartedAt {
-                                            if let timestamp, timestamp <= hookStartedAt {
+                                            if let timestamp = position.timestamp, timestamp <= hookStartedAt {
                                                 scan.nativeStart = position
                                             }
                                         } else if query.input == nil {
@@ -947,6 +1033,8 @@
             completionOffset = nil
             var found = false
             var first = true
+            var sawResumedStart = false
+            var stoppedAtNextSubmission = false
             while true {
                 let result = try poll(through: end, turnMetadataOnly: false) { line in
                     if first {
@@ -955,6 +1043,28 @@
                         if let timestamp = start.timestamp {
                             let record = try JSONSerialization.jsonObject(with: line) as? [String: Any]
                             found = found && AgentTurnActivity.parseTimestamp((record?["timestamp"] ?? record?["created_at"]) as? String) == timestamp
+                        }
+                        if found, try parser.resumedTurnID(in: line) == proof.turn.nativeTurnID {
+                            sawResumedStart = true
+                        }
+                    } else if found, start.nextOffset == nil, let nextTurn = try parser.resumedTurnID(in: line) {
+                        if nextTurn == proof.turn.nativeTurnID, !sawResumedStart, lastOutcome == nil {
+                            sawResumedStart = true
+                        } else {
+                            stoppedAtNextSubmission = true
+                            // Same-ID reuse starts a different submission and must not reset
+                            // this segment's native outcome; distinct next turns still pass
+                            // their envelope line so interruption parsers can recognize them.
+                            if nextTurn != proof.turn.nativeTurnID {
+                                let consumed = try consumeOutcome(line)
+                                if let value = consumed.announced {
+                                    lastOutcome = value
+                                }
+                                if consumed.completion != nil {
+                                    completionOffset = offset - UInt64(buffered.count)
+                                }
+                            }
+                            return .succeeded("")
                         }
                     }
                     if found {
@@ -968,7 +1078,7 @@
                     }
                     return nil
                 }
-                if result.reachedEnd {
+                if result.reachedEnd || stoppedAtNextSubmission {
                     break
                 }
                 await Task.yield()
@@ -995,7 +1105,7 @@
                     await Task.yield()
                 }
             }
-            guard found, offset == boundaryEnd, revision.isCurrent(at: proof.turn.transcriptPath) else { return nil }
+            guard found, stoppedAtNextSubmission || offset == boundaryEnd, revision.isCurrent(at: proof.turn.transcriptPath) else { return nil }
             let partial = !pending.retained.isEmpty
             var outcome = parser.tracksCompletionAtEnd ? parser.recoveredCompletion : lastOutcome
             if partial {

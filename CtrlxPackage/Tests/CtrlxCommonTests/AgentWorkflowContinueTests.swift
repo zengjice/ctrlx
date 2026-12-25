@@ -38,14 +38,20 @@ struct WorkflowContinueFixture {
 
 @MainActor
 struct AgentWorkflowContinueTests {
-    @Test(arguments: [false, true], [false, true])
-    func reviewPrecedesResumeAndAuthorizationRenewal(expired: Bool, renewal: Bool) async throws {
-        let fixture = WorkflowContinueFixture(expired: expired)
+    @Test(arguments: ["active:uncertain", "active:running", "expired:uncertain", "expired:running"], [false, true])
+    func reviewPrecedesResumeAndAuthorizationRenewal(mode: String, renewal: Bool) async throws {
+        let parts = mode.split(separator: ":").map(String.init)
+        let expired = parts[0] == "expired"
+        let callStatus: AgentWorkflowInvocationStatus = parts[1] == "running" ? .running : .uncertain
+        var fixture = WorkflowContinueFixture(expired: expired)
+        fixture.run.invocations[0].status = callStatus
         var requests: [ManageAgentWorkflows.Operation] = []
         let endpoint = AgentWorkflowEndpoint(id: "pair", name: "Host", connected: { true }, supported: { true }) { command in
             #expect(command.expectedHostID == fixture.hostID)
             requests.append(command.operation)
-            return fixture.response
+            var response = fixture.response
+            response.backgroundResultInvocationIDs = [fixture.run.invocations[0].id]
+            return response
         }
         let result = try await endpoint.continueWorkflow(
             runID: fixture.run.id, hostID: fixture.hostID, roundLimit: 100,

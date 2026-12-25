@@ -119,4 +119,43 @@ struct WorkflowCommandTests {
         let orbieSaveParams = try orbieSave.parameters()
         #expect(orbieSaveParams["clearWorkingDirectory"] == .bool(true))
     }
+
+    @Test("accept-background omits new confirmation keys for legacy calls and forwards audited flags when supplied")
+    func acceptBackgroundConfirmationFlagsParseCorrectly() throws {
+        let runID = UUID()
+        let callID = UUID()
+        let legacy = try WorkflowAcceptBackgroundCommand.parse([
+            runID.uuidString, callID.uuidString, "--revision", "3", "--sha256", "abc123",
+        ])
+        let legacyParams = try legacy.parameters()
+        #expect(legacyParams["run_id"] == .string(runID.uuidString))
+        #expect(legacyParams["invocation_id"] == .string(callID.uuidString))
+        #expect(legacyParams["revision"] == .int(3))
+        #expect(legacyParams["sha256"] == .string("abc123"))
+        #expect(legacyParams["expected_turn_id"] == nil)
+        #expect(legacyParams["confirmed_live_process"] == nil)
+        #expect(legacyParams["confirmed_later_conversation"] == nil)
+        #expect(legacyParams["confirmed_unrequested_completion"] == nil)
+
+        let elevated = try WorkflowAcceptBackgroundCommand.parse([
+            runID.uuidString, "--invocation", callID.uuidString,
+            "--revision", "4", "--sha256", "def456",
+            "--turn-id", "turn-1",
+            "--confirm-live-process",
+            "--confirm-later-conversation",
+            "--confirm-unrequested-completion",
+        ])
+        let elevatedParams = try elevated.parameters()
+        #expect(elevatedParams["expected_turn_id"] == .string("turn-1"))
+        #expect(elevatedParams["confirmed_live_process"] == .bool(true))
+        #expect(elevatedParams["confirmed_later_conversation"] == .bool(true))
+        #expect(elevatedParams["confirmed_unrequested_completion"] == .bool(true))
+
+        let emptyTurn = try WorkflowAcceptBackgroundCommand.parse([
+            runID.uuidString, callID.uuidString, "--revision", "4", "--sha256", "def456", "--turn-id", "",
+        ])
+        #expect(throws: (any Error).self) {
+            _ = try emptyTurn.parameters()
+        }
+    }
 }

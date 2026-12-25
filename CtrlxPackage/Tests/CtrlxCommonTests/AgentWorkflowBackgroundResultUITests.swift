@@ -42,7 +42,7 @@
                     }
                     response.backgroundResult = .init(invocationID: callID, revision: fixture.run.revision, sha256: SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined())
                     response.text = .init(text: text, nextOffset: nil, totalBytes: text.utf8.count)
-                case let .acceptBackgroundResult(run, invocation, revision, _):
+                case let .acceptBackgroundResult(run, invocation, revision, _, _, _, _, _):
                     #expect(run == fixture.run.id && invocation == callID && revision == fixture.run.revision)
                     confirmations += 1
                     fixture.run.invocations[0].status = .succeeded
@@ -157,6 +157,249 @@
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 try #require(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: directory).appendingPathComponent("background-review-\(mode).png"))
             }
+        }
+
+        @Test("Elevated background review displays live/later-turn/unrequested warnings and sends audited confirmation fields")
+        func elevatedBackgroundReviewShowsWarningsAndSendsAuditedFields() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID(), runID = UUID(), callID = UUID()
+            let text = "Saved background reply from live process."
+            let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+            var captured: (turnID: String?, live: Bool?, later: Bool?, unrequested: Bool?)?
+            let endpoint = AgentWorkflowEndpoint(id: "elevated", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .backgroundResult:
+                    response.backgroundResult = .init(
+                        invocationID: callID,
+                        revision: 9,
+                        sha256: digest,
+                        turnID: "turn-1",
+                        originalProcessStillRunning: true,
+                        hasLaterConversationTurns: true,
+                        completionNotRequested: true
+                    )
+                    response.text = .init(text: text, nextOffset: nil, totalBytes: text.utf8.count)
+                case let .acceptBackgroundResult(_, _, rev, sha, turnID, live, later, unrequested):
+                    #expect(rev == 9 && sha == digest)
+                    captured = (turnID, live, later, unrequested)
+                    let node = AgentWorkflowNode(name: "Implement", content: .init(text: "Task"))
+                    var run = AgentWorkflowRun(
+                        id: runID,
+                        definition: .init(name: "Flow", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id),
+                        instances: [], createdAt: Date(), authorizationExpiresAt: .distantFuture
+                    )
+                    run.status = .paused
+                    response.run = AgentWorkflowRunState(run, currentInstances: [])
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+            var acceptedCount = 0
+            let host = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: callID, accepted: { _ in acceptedCount += 1 })
+            }.environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 720), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+
+            for _ in 0..<100 where element("workflow-background-accept", in: window) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(element("workflow-background-live-warning", in: window) != nil)
+            #expect(element("workflow-background-later-turns-warning", in: window) != nil)
+            #expect(element("workflow-background-unrequested-warning", in: window) != nil)
+            _ = try press(#require(element("workflow-background-accept", in: window)))
+            _ = try press(await waitForElement("workflow-background-confirm"))
+            for _ in 0..<100 where captured == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let sent = try #require(captured)
+            #expect(sent.turnID == "turn-1")
+            #expect(sent.live == true)
+            #expect(sent.later == true)
+            #expect(sent.unrequested == true)
+            #expect(acceptedCount == 1)
+        }
+
+        @Test("Running background-wait view offers Pause & review saved reply and hides Check progress when completion or finish is requested")
+        func runningBackgroundWaitOffersPauseAndReviewAndDisablesCheckProgressAfterCompletionRequest() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            var fixture = WorkflowContinueFixture(expired: false)
+            fixture.run.status = .running
+            fixture.run.invocations[0].status = .running
+            fixture.run.invocations[0].nativeTurnID = "turn-bg"
+            var turn = AgentWorkflowStepTurn(id: "turn-bg", transcriptPath: "/mock", prompt: "Original task")
+            turn.completionRequested = true
+            fixture.run.invocations[0].stepTurn = turn
+            let callID = fixture.run.invocations[0].id
+            let text = "Saved background reply"
+            let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+            var paused = false
+            var reviewed = 0
+            let endpoint = AgentWorkflowEndpoint(id: "bg-pause-review", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: fixture.hostID)
+                switch request.operation {
+                case .run:
+                    response.run = AgentWorkflowRunState(
+                        fixture.run,
+                        currentInstances: [fixture.instance],
+                        backgroundWaitingInvocationIDs: paused ? [] : [callID]
+                    )
+                    response.backgroundResultInvocationIDs = paused ? [callID] : nil
+                case .runDefinition:
+                    response.definition = fixture.run.definition
+                case .invocations:
+                    response.invocations = .init(items: fixture.run.invocations.map {
+                        AgentWorkflowInvocationSummary($0, waitingForBackgroundWork: !paused)
+                    }, nextOffset: nil)
+                case .pause:
+                    paused = true
+                    fixture.run.status = .paused
+                    fixture.run.revision += 1
+                    response.run = AgentWorkflowRunState(fixture.run, currentInstances: [fixture.instance])
+                    response.backgroundResultInvocationIDs = [callID]
+                case .backgroundResult:
+                    reviewed += 1
+                    response.backgroundResult = .init(
+                        invocationID: callID,
+                        revision: fixture.run.revision,
+                        sha256: digest,
+                        turnID: "turn-bg",
+                        originalProcessStillRunning: true
+                    )
+                    response.text = .init(text: text, nextOffset: nil, totalBytes: text.utf8.count)
+                default:
+                    throw AgentWorkflowError("Unexpected operation: \(request.operation)")
+                }
+                return response
+            }
+            let host = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowRunView(endpoint: endpoint, hostID: fixture.hostID, runID: fixture.run.id, openAgent: { _ in })
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 850), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+
+            let pauseReviewButton = try await waitForElement("workflow-pause-review-background-\(callID)")
+            // S3: completionRequested == true must hide row Check progress button.
+            #expect(element("workflow-row-check-in-\(callID)", in: window) == nil)
+            _ = press(pauseReviewButton)
+            for _ in 0..<100 where reviewed == 0 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(paused && reviewed == 1)
+            _ = try await waitForElement("workflow-background-accept")
+        }
+
+        @Test("R5: Clicking Pause & review saved reply on parallel step A never falls back to opening step B's review sheet")
+        func parallelPauseAndReviewNeverFallsBackToOtherBranch() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let paneA = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let paneB = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let devA = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 21, processRuntimeID: "r21",
+                workspacePane: paneA, paneID: "%1", conversationID: "cA", displayName: "Dev A", workingDirectory: "/repo",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let devB = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 22, processRuntimeID: "r22",
+                workspacePane: paneB, paneID: "%2", conversationID: "cB", displayName: "Dev B", workingDirectory: "/repo",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let rootNode = AgentWorkflowNode(name: "Start", content: .init(text: "Kickoff"))
+            let nodeA = AgentWorkflowNode(name: "Branch A", agentInstanceID: devA.id, completion: .explicit)
+            let nodeB = AgentWorkflowNode(name: "Branch B", agentInstanceID: devB.id, completion: .explicit)
+            var run = AgentWorkflowRun(
+                definition: .init(
+                    name: "Parallel BG",
+                    hostID: hostID,
+                    nodes: [rootNode, nodeA, nodeB],
+                    edges: [.init(source: rootNode.id, target: nodeA.id), .init(source: rootNode.id, target: nodeB.id)],
+                    entryNodeID: rootNode.id
+                ),
+                instances: [devA, devB], createdAt: Date(), authorizationExpiresAt: .distantFuture
+            )
+            let callAID = UUID()
+            let callBID = UUID()
+            var callA = AgentWorkflowInvocation(
+                id: callAID, nodeID: nodeA.id, round: 1,
+                delivery: .init(runID: run.id, round: 1, invocationID: callAID, toAgentID: devA.id, sources: [], input: .init()),
+                createdAt: Date()
+            )
+            callA.instance = devA
+            callA.status = .running
+            callA.nativeTurnID = "tA"
+            var callB = AgentWorkflowInvocation(
+                id: callBID, nodeID: nodeB.id, round: 1,
+                delivery: .init(runID: run.id, round: 1, invocationID: callBID, toAgentID: devB.id, sources: [], input: .init()),
+                createdAt: Date()
+            )
+            callB.instance = devB
+            callB.status = .running
+            callB.nativeTurnID = "tB"
+            run.invocations = [callA, callB]
+
+            var paused = false
+            var reviewedIDs: [UUID] = []
+            let endpoint = AgentWorkflowEndpoint(id: "parallel-bg-r5", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .run:
+                    response.run = AgentWorkflowRunState(
+                        run, currentInstances: [devA, devB],
+                        backgroundWaitingInvocationIDs: paused ? [] : [callAID, callBID]
+                    )
+                    response.backgroundResultInvocationIDs = paused ? [callBID] : nil
+                case .runDefinition:
+                    response.definition = run.definition
+                case .invocations:
+                    response.invocations = .init(items: run.invocations.map {
+                        AgentWorkflowInvocationSummary($0, waitingForBackgroundWork: !paused)
+                    }, nextOffset: nil)
+                case .pause:
+                    paused = true
+                    run.status = .paused
+                    run.revision += 1
+                    response.run = AgentWorkflowRunState(run, currentInstances: [devA, devB])
+                    // Only branch B is reviewable; branch A is not ready yet!
+                    response.backgroundResultInvocationIDs = [callBID]
+                case let .backgroundResult(_, invocationID, _):
+                    reviewedIDs.append(invocationID)
+                    throw AgentWorkflowError("Must not open branch B when clicking branch A")
+                default:
+                    throw AgentWorkflowError("Unexpected operation")
+                }
+                return response
+            }
+            let host = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: run.id, openAgent: { _ in })
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 700, height: 850), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+
+            let buttonA = try await waitForElement("workflow-pause-review-background-\(callAID)")
+            _ = press(buttonA)
+            for _ in 0..<100 where !paused {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            // Give SwiftUI a brief moment to settle any sheet presentation if it were erroneously triggered.
+            try await Task.sleep(for: .milliseconds(150))
+            #expect(paused)
+            #expect(reviewedIDs.isEmpty)
+            #expect(visibleElement("workflow-background-accept") == nil)
         }
 
         private func element(_ id: String, in root: Any) -> NSObject? {

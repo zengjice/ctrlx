@@ -3,7 +3,7 @@ import Foundation
 
 /// Room-row workflow status selector for iOS `RoomListView`.
 /// Emits one status per unfinished run while prioritizing panes that need attention
-/// (`Waiting for reply` -> `May be stuck` -> `Needs attention` -> regular state)
+/// (`Waiting for reply` -> `May be stuck` -> `Needs attention` -> `Waiting on background` -> regular state)
 /// regardless of pane ordering.
 enum RoomWorkflowPresentation {
     static func displayedStatuses(for panes: [PaneState]) -> [AgentWorkflowPaneStatus] {
@@ -32,6 +32,9 @@ enum RoomWorkflowPresentation {
         if status.needsAttention {
             return 2
         }
-        return 3
+        if [.running, .finishing].contains(status.status), status.waitingForBackgroundWork == true {
+            return 3
+        }
+        return 4
     }
 }
