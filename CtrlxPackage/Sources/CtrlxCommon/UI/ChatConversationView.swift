@@ -8,11 +8,17 @@ private let oversizedReplyIssues: Set = [
     "This reply exceeds the encrypted preview limit. Open the Agent tab to read its full reply.",
 ]
 
+private let oversizedFrameInputIssues: Set = [
+    "This message exceeds the encrypted frame limit. Open the Agent tab to read it.",
+    "This reply exceeds the encrypted frame limit. Open the Agent tab to read it.",
+]
+
 /// Shared conversation kernel for Agent Tab Chat and Orbie/Orbiter shells.
 @MainActor
 public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState: View>: View {
     let adapter: ChatSessionAdapter
     let drafts: ChatDrafts
+    let stagedAttachmentCache: ChatStagedAttachmentCache
     let externalPagination: Binding<ChatPaginationState>?
     let isVisible: Bool
     let isActive: Bool
@@ -83,6 +89,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     public init(
         adapter: ChatSessionAdapter,
         drafts: ChatDrafts,
+        stagedAttachmentCache: ChatStagedAttachmentCache = .shared,
         pagination: Binding<ChatPaginationState>? = nil,
         isVisible: Bool = true,
         isActive: Bool = true,
@@ -103,6 +110,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     ) {
         self.adapter = adapter
         self.drafts = drafts
+        self.stagedAttachmentCache = stagedAttachmentCache
         self.externalPagination = pagination
         self.isVisible = isVisible
         self.isActive = isActive
@@ -159,8 +167,10 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
 
         init(_ attempt: OrbieChatSendAttempt, draft: OrbieChatDraft) {
             self.attempt = attempt
-            let names = draft.attachments.map { "[\($0.name)]" }.joined(separator: " ")
-            self.text = [draft.text, names].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            let references = draft.attachments.map { attachment in
+                ChatStagedAttachmentParser.attachment(for: attachment.path) != nil ? "<\(attachment.path)>" : "[\(attachment.name)]"
+            }.joined(separator: " ")
+            self.text = [draft.text, references].filter { !$0.isEmpty }.joined(separator: "\n\n")
         }
 
         func shouldDisplay(in state: ChatPageSnapshot) -> Bool {
@@ -349,7 +359,6 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                     emptyState(state)
                 } else {
                     conversation(state)
-                        .allowsHitTesting(verified)
                         .onAgentReplyRead(
                             instance: state.replyInstance ?? state.instance,
                             pane: adapter.paneForInstance(state.replyInstance ?? state.instance),
@@ -715,12 +724,24 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             conversationID: state.instance?.conversationID,
             creationID: state.creationID
         )
+        let previewToken = [
+            isConnected ? "1" : "0",
+            isReady ? "1" : "0",
+            verified ? "1" : "0",
+            state.supportsStagedAttachmentPreview ? "1" : "0",
+            generation?.uuidString ?? "",
+            adapter.targetIdentityKey,
+            state.hostID.uuidString,
+            state.conversationID,
+            state.source.rawValue,
+            scope,
+        ].joined(separator: "|")
         let content = RichChatConversation(
             messages: presentedMessages(state),
             title: state.title,
             onAction: action,
             onReference: { id, path in
-                guard let current = snapshot else { return }
+                guard verified, let current = snapshot else { return }
                 if let custom = adapter.openFileReference {
                     custom(id, path, current)
                     return
@@ -729,6 +750,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 openFileLink?(.init(path: path, paneID: instance.paneID, hostID: adapter.remoteHostID(current), prefersPreview: true))
             },
             imageLoader: { id, path in try await loadArtifact(id, path: path, kind: .image) },
+            userAttachmentImageLoader: { id, path in try await loadUserAttachmentImage(id, path: path) },
             htmlLoader: { id, path in try await loadArtifact(id, path: path, kind: .html) },
             markdownLoader: { id, path in try await loadArtifact(id, path: path, kind: .markdown) },
             mermaidLoader: { id, path in try await loadArtifact(id, path: path, kind: .mermaid) },
@@ -753,6 +775,8 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             pendingStatus: .init(isConnected: isConnected, instance: state.instance),
             plainReplies: true,
             inputPreviewIDs: Set(state.textReferences.filter { $0.part == .input && textReader.value($0) == nil }.map(\.messageID))
+                .union(state.messages.filter { $0.issue.map(oversizedFrameInputIssues.contains) == true }.map(\.id)),
+            attachmentPreviewToken: previewToken
         )
         #if os(macOS)
             if let managementMenu, let instance = state.instance {
@@ -848,6 +872,15 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                     let saved = drafts.draft(host: adapter.draftScopeHost, conversation: captured.draftID)
                     guard saved.attempt == nil else { return }
                     drafts.setAttachments(saved.attachments + attachments, host: adapter.draftScopeHost, conversation: captured.draftID)
+                },
+                cacheStagedImagePreviews: { captured, previews in
+                    guard isVisible, captured.matches(snapshot?.instance, draftID: scope) else { return }
+                    for item in previews {
+                        stagedAttachmentCache.store(
+                            item.data,
+                            for: .init(hostScope: adapter.draftScopeHost, conversationScope: captured.draftID, path: item.path)
+                        )
+                    }
                 },
                 isEditing: composerFocused,
                 isComposing: composerComposing,
@@ -1194,6 +1227,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             if let orbie = state.orbieSnapshot {
                 let canonical = try drafts.synchronize(host: adapter.draftScopeHost, snapshot: orbie, requested: state.requestedConversationID)
                 if canonical != adapter.initialDraftScope {
+                    stagedAttachmentCache.migrate(hostScope: adapter.draftScopeHost, from: adapter.initialDraftScope, to: canonical)
                     adapter.onConversationRedirect?(canonical)
                 }
             }
@@ -1202,10 +1236,13 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
             }
         } else if let instance = state.instance {
             if let previous = snapshot?.instance, previous.conversationID.isEmpty, previous.matchesProcess(instance), !instance.conversationID.isEmpty {
-                try drafts.migrate(host: adapter.draftScopeHost, from: scope, to: "conversation:\(instance.pluginID):\(instance.conversationID)")
+                let destination = "conversation:\(instance.pluginID):\(instance.conversationID)"
+                try drafts.migrate(host: adapter.draftScopeHost, from: scope, to: destination)
+                stagedAttachmentCache.migrate(hostScope: adapter.draftScopeHost, from: scope, to: destination)
             } else if snapshot == nil {
                 let destination = instance.conversationID.isEmpty ? "process:\(instance.processRuntimeID)" : "conversation:\(instance.pluginID):\(instance.conversationID)"
                 try drafts.migrate(host: adapter.draftScopeHost, from: scope, to: destination)
+                stagedAttachmentCache.migrate(hostScope: adapter.draftScopeHost, from: scope, to: destination)
             }
         }
         let downgradedToV1 = adapter.isRoleSession
@@ -1669,7 +1706,7 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
     private func loadArtifact(_ id: UUID, path: String, kind: ChatArtifactKind) async throws -> Data {
         await previewRead?.value
         try Task.checkCancellation()
-        guard let state = snapshot, state.messages.contains(where: { $0.id == id }) else {
+        guard verified, let state = snapshot, state.messages.contains(where: { $0.id == id }) else {
             throw AgentWorkflowError("The original Agent workspace is unavailable.")
         }
         guard AgentChatArtifactReader.isSupported(path: path, kind: kind) else {
@@ -1698,6 +1735,80 @@ public struct ChatConversationView<TopBanner: View, StatusCard: View, EmptyState
                 adapter.isRoleSession || current.fileContext == state.fileContext else {
                 throw AgentWorkflowError("The original Agent workspace is unavailable.")
             }
+        }
+        return data
+    }
+
+    private func loadUserAttachmentImage(_ id: UUID, path: String) async throws -> Data? {
+        let currentScope = scope
+        let cacheKey = ChatStagedAttachmentCache.Key(
+            hostScope: adapter.draftScopeHost,
+            conversationScope: currentScope,
+            path: path
+        )
+        // Prefer session-scoped local memory cache even offline, on older Hosts, or while sending.
+        if let cached = stagedAttachmentCache.data(for: cacheKey) {
+            return cached
+        }
+        await previewRead?.value
+        try Task.checkCancellation()
+        guard
+            let state = snapshot,
+            state.messages.contains(where: { $0.id == id }),
+            isConnected,
+            isReady,
+            isSupported,
+            verified,
+            state.supportsStagedAttachmentPreview,
+            let loader = adapter.loadStagedAttachment else {
+            return nil
+        }
+        guard
+            let parts = ChatStagedAttachmentParser.components(for: path),
+            ChatStagedAttachmentParser.isImageFilename(parts.filename) else {
+            return nil
+        }
+        let expectedGeneration = generation
+        let expectedTarget = adapter.targetIdentityKey
+        let expectedReadID = readID
+        let expectedScope = currentScope
+        let isStillValid: @MainActor () -> Bool = {
+            guard
+                let current = snapshot,
+                loadedTargetKey == expectedTarget,
+                verifiedReadID == expectedReadID,
+                generation == expectedGeneration,
+                scope == expectedScope,
+                isConnected,
+                isReady,
+                isSupported,
+                verified,
+                current.supportsStagedAttachmentPreview,
+                current.hostID == state.hostID,
+                current.conversationID == state.conversationID,
+                current.creationID == state.creationID,
+                current.source == state.source,
+                current.messages.contains(where: { $0.id == id }) else {
+                return false
+            }
+            if let oldInstance = state.instance {
+                guard
+                    let newInstance = current.instance,
+                    newInstance.matchesBinding(oldInstance),
+                    newInstance.workingDirectory == oldInstance.workingDirectory else {
+                    return false
+                }
+            } else if current.instance != nil, !adapter.isRoleSession {
+                return false
+            }
+            return true
+        }
+        let data = try await stagedAttachmentCache.load(for: cacheKey, shouldStore: isStillValid) {
+            try await loader(id, path, state)
+        }
+        try Task.checkCancellation()
+        guard isStillValid() else {
+            return nil
         }
         return data
     }

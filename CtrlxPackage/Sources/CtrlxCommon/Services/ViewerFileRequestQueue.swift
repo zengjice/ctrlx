@@ -32,16 +32,16 @@ final class ViewerFileRequestQueue {
     func acquire(_ id: UUID, command: CommandType) async throws {
         let background = switch command {
         case let .manageAgentChat(request):
-            if case .text = request.operation {
-                true
-            } else {
-                false
+            switch request.operation {
+            case .text,
+                 .stagedAttachment: true
+            default: false
             }
         case let .manageOrbieChat(request):
-            if case .chat(_, .text) = request.operation {
-                true
-            } else {
-                false
+            switch request.operation {
+            case .chat(_, .text),
+                 .chat(_, .stagedAttachment): true
+            default: false
             }
         case let .manageRoomNotes(request):
             if case .thumbnail = request.operation {

@@ -14,6 +14,15 @@ article.expanding,article:has(.chat-menu[open]) { content-visibility:visible; }
 article:last-child { margin-bottom:0; }
 .user { width:fit-content; max-width:85%; margin:0 0 12px auto; padding:12px 18px; border-radius:22px; background:var(--user); white-space:pre-wrap; }
 .user:empty { display:none; }
+.user-attachments { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; white-space:normal; }
+.user-attachments:first-child { margin-top:0; }
+.user-attachment-slot { max-width:100%; }
+.user-attachment-image { display:block; max-width:min(240px,100%); max-height:220px; width:auto; height:auto; object-fit:contain; border-radius:12px; background:var(--surface); cursor:zoom-in; }
+.user-attachments.is-multi .user-attachment-image { max-width:min(148px,100%); max-height:148px; object-fit:cover; }
+.user-attachment-chip { display:inline-flex; align-items:center; gap:6px; max-width:100%; padding:6px 10px; border-radius:10px; background:color-mix(in srgb,var(--surface) 65%,transparent); border:1px solid color-mix(in srgb,var(--text) 12%,transparent); color:var(--text); font-size:13px; line-height:1.35; }
+.user-attachment-chip.is-loading { opacity:.72; }
+.user-attachment-chip svg { width:16px; height:16px; flex:none; color:var(--muted); }
+.user-attachment-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
 .skill { margin:8px 0; border:1px solid var(--line); border-radius:12px; background:var(--surface); white-space:normal; }
 .skill>summary { padding:10px 12px; cursor:pointer; border-radius:12px; }
 .skill-label { color:var(--muted); font-size:.8em; margin-inline-end:8px; }
@@ -99,7 +108,7 @@ iframe { display:block; width:100%; border:0; }
 .card.expanded .markdown-preview { max-height:none; overflow:visible; }
 .card.expanded img { max-height:calc(100vh - 90px); } .diagram { padding:16px; overflow-x:auto; }
 .diagram svg { display:block; max-width:100%; height:auto; margin:auto; }
-.markdown-body img.expanded-image { position:fixed; inset:12px; z-index:30; width:calc(100vw - 24px); height:calc(100vh - 24px); max-height:none; max-width:none; background:var(--surface); cursor:zoom-out; }
+.markdown-body img.expanded-image,.user img.expanded-image,.user-attachments .user-attachment-image.expanded-image { position:fixed; inset:12px; z-index:30; width:calc(100vw - 24px); height:calc(100vh - 24px); max-height:none; max-width:none; object-fit:contain; background:var(--surface); cursor:zoom-out; }
 .long-code:not([open]) pre { display:none; }
 summary { cursor:pointer; color:var(--muted); font-size:12px; padding:8px 12px; border-radius:8px; }
 .chat-menu { position:relative; flex:none; }

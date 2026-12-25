@@ -27,6 +27,7 @@ public struct OrbieChatCapability: RawRepresentable, Codable, Equatable, Hashabl
     public static let readOnlyHistory = Self(rawValue: "readOnlyHistory")
     public static let writeControls = Self(rawValue: "writeControls")
     public static let roleFollowUp = Self(rawValue: "roleFollowUp")
+    public static let stagedAttachmentPreview = Self(rawValue: "stagedAttachmentPreview")
 }
 
 public struct OrbieChatTarget: Codable, Equatable, Sendable {
@@ -278,6 +279,7 @@ public struct OrbieChatResponse: Codable, Equatable, Sendable {
     public var createdConversationID: String?
     public var text: AgentChatTextPage?
     public var attachmentPaths: [String]?
+    public var stagedAttachmentData: Data?
 
     public init(hostID: UUID, snapshot: OrbieChatSnapshot? = nil) {
         self.version = OrbieChatWire.version

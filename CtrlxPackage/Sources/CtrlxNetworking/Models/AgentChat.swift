@@ -77,6 +77,7 @@ public struct ManageAgentChat: CommandSpec, Equatable {
         case respond(requestID: String, response: AgentResponse)
         case interrupt
         case stageAttachments([DroppedFile])
+        case stagedAttachment(messageID: UUID, path: String)
         case insertCommand(String)
         case navigate(TmuxKey)
         case text(AgentChatTextReference, offset: Int)
@@ -177,6 +178,8 @@ public struct AgentChatSnapshot: Codable, Equatable, Sendable {
     public var canSendWhileBusy: Bool?
     /// True when the active verified target supports native next-turn model switching while working.
     public var supportsWorkingModelSwitch: Bool?
+    /// True when the Host supports read-only preview reads of staged temporary chat images.
+    public var supportsStagedAttachmentPreview: Bool?
     /// Required parent message ID when following up on a running role turn.
     public var followUpParentID: UUID?
     public var inputIssue: String?
@@ -295,6 +298,7 @@ public struct AgentChatResponse: Codable, Equatable, Sendable {
     public var acceptedMessageStatus: AgentWorkflowInvocationStatus?
     public var models: AgentModelSnapshot?
     public var attachmentPaths: [String]?
+    public var stagedAttachmentData: Data?
 
     public init(hostID: UUID) {
         self.version = AgentChatWire.version

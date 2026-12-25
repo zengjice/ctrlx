@@ -238,4 +238,47 @@ struct ViewerFileRequestQueueTests {
         try await fifthDownload.value
         #expect(queue.hasSlot(fifthDownloadID))
     }
+
+    @Test("Staged attachment image previews use background throttling across AgentChat and OrbieChat without starving sends")
+    func stagedAttachmentReadsUseBackgroundSlotsAndHandleCancellationAndReset() async throws {
+        let queue = ViewerFileRequestQueue()
+        defer { queue.reset() }
+        let target = AgentChatTarget(workspacePane: .init(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID()), pluginID: "codex", conversationID: "thread")
+        let agentPreview = ManageAgentChat(.stagedAttachment(messageID: UUID(), path: "/tmp/ctrlx-drop-chat-0167015B-595B-4A88-9DE6-7AEC9C41A5D0/1-a.png"), target: target).commandType
+        let orbiePreview = ManageOrbieChat(.chat(conversationID: "orbie", .stagedAttachment(messageID: UUID(), path: "/tmp/ctrlx-drop-chat-0167015B-595B-4A88-9DE6-7AEC9C41A5D0/2-b.png")), chatProtocol: AgentChatWire.version).commandType
+        let interactiveSend = ManageAgentChat(.send(id: UUID(), text: "Hello"), target: target).commandType
+
+        // Default limit = 4, reservedInteractiveSlots = 1 -> max 3 concurrent background staged attachment reads.
+        let activeIDs = [UUID(), UUID(), UUID()]
+        try await queue.acquire(activeIDs[0], command: agentPreview)
+        try await queue.acquire(activeIDs[1], command: orbiePreview)
+        try await queue.acquire(activeIDs[2], command: agentPreview)
+
+        // 4th staged preview queues, while interactive send immediately takes the reserved slot.
+        let queuedPreviewID = UUID()
+        let queuedPreview = Task { try await queue.acquire(queuedPreviewID, command: orbiePreview) }
+        try await waitForWaiter(queue)
+
+        let sendID = UUID()
+        try await queue.acquire(sendID, command: interactiveSend)
+        #expect(queue.hasSlot(sendID) && !queue.hasSlot(queuedPreviewID))
+        queue.release(sendID)
+
+        // Cancelling a queued preview releases its waiter without consuming a slot.
+        queuedPreview.cancel()
+        await #expect(throws: CancellationError.self) { try await queuedPreview.value }
+        #expect(!queue.hasSlot(queuedPreviewID))
+
+        // Queued preview during disconnect reset fails cleanly and allows subsequent requests.
+        let resetWaiterID = UUID()
+        let resetWaiter = Task { try await queue.acquire(resetWaiterID, command: agentPreview) }
+        try await waitForWaiter(queue)
+        queue.reset()
+        await #expect(throws: ViewerRelayClientError.self) { try await resetWaiter.value }
+
+        let freshID = UUID()
+        try await queue.acquire(freshID, command: agentPreview)
+        #expect(queue.hasSlot(freshID))
+        queue.release(freshID)
+    }
 }

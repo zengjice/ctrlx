@@ -1,10 +1,11 @@
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 
 extension AppCoordinator {
-    static let orbieChatCapabilities: [OrbieChatCapability] = [.readOnlyHistory, .writeControls, .roleFollowUp]
+    static let orbieChatCapabilities: [OrbieChatCapability] = [.readOnlyHistory, .writeControls, .roleFollowUp, .stagedAttachmentPreview]
     @TaskLocal static var orbieChatLocalOrigin: OrbieService.Origin?
 
     func configureLocalOrbieDrafts(orbiters overrideOrbiters: OrbiterService? = nil) async {
@@ -333,6 +334,16 @@ extension AppCoordinator {
                     try await validateRoleMutationTarget(conversationID: conversationID, request: request, hostID: hostID, catalog: resolved.catalog, orbiters: activeOrbiters)
                 }
                 return response
+            case let .stagedAttachment(messageID, path):
+                response.stagedAttachmentData = try await handleOrbieChatStagedAttachment(
+                    conversationID: conversationID,
+                    messageID: messageID,
+                    path: path,
+                    request: request,
+                    messages: messages,
+                    catalog: resolved.catalog,
+                    orbiters: activeOrbiters
+                )
             case let .models(refresh, selection, expectedSelection, runtimeID):
                 let live = try await validateRoleMutationTarget(conversationID: conversationID, request: request, hostID: hostID, catalog: resolved.catalog, orbiters: activeOrbiters)
                 if selection != nil {
@@ -648,9 +659,16 @@ extension AppCoordinator {
         }
     }
 
-    private func inspectRoleReadOnlyInstance(_ candidate: AgentWorkflowInstance, catalog: AgentRuntimeCatalog) async throws -> AgentWorkflowInstance {
+    private func inspectRoleReadOnlyInstance(
+        _ candidate: AgentWorkflowInstance,
+        catalog: AgentRuntimeCatalog,
+        fresh: Bool = false
+    ) async throws -> AgentWorkflowInstance {
         let target = AgentChatTarget(workspacePane: candidate.workspacePane, pluginID: candidate.pluginID, conversationID: candidate.conversationID)
         if windowManager.paneStates[candidate.paneID] != nil {
+            if fresh {
+                return try await inspectChatTarget(target, catalog: catalog)
+            }
             return try await agentChatReadChecks.resolve(hostID: catalog.hostID, target: target) { [self] in
                 try await inspectChatTarget(target, catalog: catalog)
             }
@@ -1212,6 +1230,122 @@ extension AppCoordinator {
         }.value
     }
 
+    private func handleOrbieChatStagedAttachment(
+        conversationID: String,
+        messageID: UUID,
+        path: String,
+        request: ManageOrbieChat,
+        messages: AgentMessageService,
+        catalog: AgentRuntimeCatalog,
+        orbiters overrideOrbiters: OrbiterService?
+    ) async throws -> Data? {
+        guard
+            path.utf8.count <= 4_096,
+            let parts = ChatStagedAttachmentParser.components(for: path),
+            ChatStagedAttachmentParser.isImageFilename(parts.filename) else {
+            return nil
+        }
+        let ids = try orbieChatMessageIDs(conversationID, orbiters: overrideOrbiters)
+        let roleIDs = Set(ids)
+        let current = try orbieChatInstance(conversationID, orbiters: overrideOrbiters)
+        let usedSavedBranch = request.historySource == .saved || current == nil
+        var usedSavedFallback = false
+        var verifiedLive: AgentWorkflowInstance?
+        let messageText: String?
+        if usedSavedBranch {
+            guard roleIDs.contains(messageID), let saved = try await messages.store.messageWithReports(messageID) else {
+                return nil
+            }
+            guard try orbieChatMessageIDs(conversationID, orbiters: overrideOrbiters).contains(messageID) else {
+                return nil
+            }
+            messageText = saved.retryOf == nil ? saved.text : ""
+        } else {
+            guard let candidate = current else { return nil }
+            if let expected = request.expectedInstance {
+                guard
+                    expected.matchesBinding(candidate) || expected.matchesConversation(candidate)
+                    || (expected.conversationID.isEmpty && expected.matchesProcess(candidate)) else {
+                    throw AgentWorkflowError("The Agent conversation changed. Refresh before loading attachment previews.")
+                }
+            }
+            let live = try await inspectRoleReadOnlyInstance(candidate, catalog: catalog)
+            var foundText: String?
+            do {
+                let history = try await agentChatMessages(
+                    live,
+                    request: .init(detail: messageID),
+                    knownPage: nil,
+                    appendPendingReceipts: true,
+                    messages: messages
+                )
+                foundText = history.messages.first(where: { $0.id == messageID })?.text
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall back to saved ledger if the message has not reached native history yet.
+            }
+            if
+                foundText == nil,
+                roleIDs.contains(messageID),
+                let saved = try await messages.store.messageWithReports(messageID) {
+                usedSavedFallback = true
+                foundText = saved.retryOf == nil ? saved.text : ""
+            }
+            let verified = try await inspectRoleReadOnlyInstance(live, catalog: catalog)
+            guard live.matchesBinding(verified), live.workingDirectory == verified.workingDirectory else {
+                throw AgentWorkflowError("The Agent changed while loading an attachment preview. Refresh before trying again.")
+            }
+            verifiedLive = live
+            messageText = foundText
+        }
+        guard
+            let text = messageText,
+            ChatStagedAttachmentParser.extractAttachments(from: text).contains(where: { $0.rawPath == path && $0.isImage }) else {
+            return nil
+        }
+        @Dependency(AgentChatAttachmentStore.self) var attachments
+        let data = try await attachments.readPreview(path)
+        try Task.checkCancellation()
+        // Final post-read authorization re-check so role binding/creation/membership changes
+        // during async file read, decode, or downscale cannot return stale image bytes (P2-9).
+        if let expectedCreationID = request.expectedCreationID {
+            let currentCreationID: UUID? = if conversationID == OrbieChatWire.mainConversation {
+                orbie?.record?.creation?.id
+            } else {
+                (overrideOrbiters ?? orbiters)?.record(forChatID: conversationID)?.creation?.id
+            }
+            guard currentCreationID == expectedCreationID else {
+                throw AgentWorkflowError("The conversation binding changed while loading an attachment preview. Reload before continuing.")
+            }
+        }
+        if usedSavedBranch {
+            guard
+                try orbieChatMessageIDs(conversationID, orbiters: overrideOrbiters).contains(messageID),
+                let refreshedSaved = try await messages.store.messageWithReports(messageID),
+                refreshedSaved.retryOf == nil else {
+                return nil
+            }
+        } else if let live = verifiedLive {
+            guard
+                let afterInstance = try orbieChatInstance(conversationID, orbiters: overrideOrbiters),
+                live.matchesBinding(afterInstance),
+                live.workingDirectory == afterInstance.workingDirectory else {
+                throw AgentWorkflowError("The Agent changed while loading an attachment preview. Refresh before trying again.")
+            }
+            let afterVerified = try await inspectRoleReadOnlyInstance(live, catalog: catalog, fresh: true)
+            guard live.matchesBinding(afterVerified), live.workingDirectory == afterVerified.workingDirectory else {
+                throw AgentWorkflowError("The Agent changed while loading an attachment preview. Refresh before trying again.")
+            }
+            if usedSavedFallback {
+                guard try orbieChatMessageIDs(conversationID, orbiters: overrideOrbiters).contains(messageID) else {
+                    return nil
+                }
+            }
+        }
+        return data
+    }
+
     private func fitNegotiatedOrbieChatResponse(_ response: OrbieChatResponse, ids: [UUID], forward: Bool, commandID: UUID, senderKeyID: String) async throws -> OrbieChatResponse {
         try await Self.fitEncryptedChatResponse(
             response,
@@ -1230,6 +1364,10 @@ extension AppCoordinator {
             },
             envelope: { CommandResponseMessage(commandId: $0, success: true, orbieChat: $1) },
             trim: { current in
+                if current.stagedAttachmentData != nil {
+                    current.stagedAttachmentData = nil
+                    return
+                }
                 guard var page = current.snapshot else {
                     throw AgentWorkflowError("This reply is too large for remote preview. Open its Agent tab.")
                 }
@@ -1295,6 +1433,10 @@ extension AppCoordinator {
                 }
                 if try frameBytes() <= OrbieChatWire.maximumResponseFrameBytes {
                     return result
+                }
+                if result.stagedAttachmentData != nil {
+                    result.stagedAttachmentData = nil
+                    continue
                 }
                 guard var page = result.snapshot else {
                     throw AgentWorkflowError("This reply is too large for remote preview. Open its Agent tab.")
