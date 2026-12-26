@@ -1,4 +1,5 @@
 import CtrlxNetworking
+import CtrlxPluginProtocol
 import Foundation
 
 enum AgentTabRenameInput {
@@ -22,7 +23,11 @@ enum AgentTabRenameInput {
         return lines[capture.cursorY].trimmingCharacters(in: .whitespaces)
     }
 
-    static func hasBusyFooter(_ capture: AgentWorkflowTerminalCapture) -> Bool {
+    @MainActor
+    static func hasBusyFooter(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer? = nil) -> Bool {
+        if let composer, !composer.busyFooterBelowHints.isEmpty {
+            return AgentWorkflowComposerInspection.hasBusyBelowFooter(capture, composer: composer)
+        }
         let lines = capture.plainLines
         let start = max(0, capture.cursorY - 8)
         let end = min(lines.count, capture.cursorY + 4)

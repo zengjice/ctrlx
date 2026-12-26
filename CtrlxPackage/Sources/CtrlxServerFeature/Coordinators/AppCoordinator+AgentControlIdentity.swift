@@ -206,6 +206,83 @@ extension AppCoordinator {
                 isNativeBindingAuthoritative: false
             )
         }
+        if detected.pluginID == "antigravity" {
+            @Dependency(AntigravityProcessSessionClient.self) var antigravity
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            let pid = captured.binding.processID
+            let runtime = captured.binding.runtimeID
+            switch await antigravity.livePresence(pid, runtime) {
+            case let .verified(liveID, configurationRoot):
+                guard
+                    identities.runtimeID(pid) == runtime,
+                    AgentControlConversationValidation.isVerifiedConversationID(liveID, pluginID: "antigravity", paneID: paneID) else {
+                    return ResolvedAgentControlIdentity(
+                        binding: captured.binding,
+                        info: captured.info,
+                        identityState: .unknown,
+                        supportsWorkingModelSwitch: false,
+                        supportsNativeRename: false,
+                        isNativeBindingAuthoritative: false
+                    )
+                }
+                if let configurationRoot {
+                    antigravityPresenceRootByPane[paneID] = (runtimeID: runtime, root: configurationRoot)
+                }
+                if
+                    let claudeID = windowManager.paneStates[paneID]?.claudeSessionID,
+                    AgentControlConversationValidation.isVerifiedConversationID(claudeID, pluginID: "antigravity", paneID: paneID),
+                    claudeID.caseInsensitiveCompare(liveID) != .orderedSame {
+                    return ResolvedAgentControlIdentity(
+                        binding: captured.binding,
+                        info: captured.info,
+                        identityState: .unknown,
+                        supportsWorkingModelSwitch: false,
+                        supportsNativeRename: false,
+                        isNativeBindingAuthoritative: false
+                    )
+                }
+                return ResolvedAgentControlIdentity(
+                    binding: captured.binding,
+                    info: captured.info,
+                    identityState: .verified(liveID),
+                    supportsWorkingModelSwitch: false,
+                    supportsNativeRename: false,
+                    isNativeBindingAuthoritative: false
+                )
+            case let .absent(configurationRoot):
+                if identities.runtimeID(pid) == runtime {
+                    antigravityPresenceRootByPane[paneID] = (runtimeID: runtime, root: configurationRoot)
+                }
+                return ResolvedAgentControlIdentity(
+                    binding: captured.binding,
+                    info: captured.info,
+                    identityState: .unknown,
+                    supportsWorkingModelSwitch: false,
+                    supportsNativeRename: false,
+                    isNativeBindingAuthoritative: false
+                )
+            case .unknown:
+                return ResolvedAgentControlIdentity(
+                    binding: captured.binding,
+                    info: captured.info,
+                    identityState: .unknown,
+                    supportsWorkingModelSwitch: false,
+                    supportsNativeRename: false,
+                    isNativeBindingAuthoritative: false
+                )
+            case .unavailable:
+                if antigravityPresenceRootByPane[paneID]?.runtimeID == runtime {
+                    return ResolvedAgentControlIdentity(
+                        binding: captured.binding,
+                        info: captured.info,
+                        identityState: .unknown,
+                        supportsWorkingModelSwitch: false,
+                        supportsNativeRename: false,
+                        isNativeBindingAuthoritative: false
+                    )
+                }
+            }
+        }
         if
             let claudeID = pane?.claudeSessionID,
             AgentControlConversationValidation.isVerifiedConversationID(claudeID, pluginID: detected.pluginID, paneID: paneID) {
@@ -278,6 +355,46 @@ extension AppCoordinator {
             }
             return
         }
+        if pluginID == "antigravity" {
+            @Dependency(AntigravityProcessSessionClient.self) var antigravity
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            let state = await antigravity.livePresence(processID, runtimeID)
+            guard identities.runtimeID(processID) == runtimeID else {
+                throw AgentModelError("The Agent process changed.")
+            }
+            let verifiedCachedID = windowManager.paneStates[paneID]?.claudeSessionID.flatMap {
+                AgentControlConversationValidation.isVerifiedConversationID($0, pluginID: "antigravity", paneID: paneID) ? $0 : nil
+            }
+            let requiresVerifiedConversation = (expectedConversationID?.isEmpty == false) || verifiedCachedID != nil
+            switch state {
+            case let .verified(liveID, configurationRoot):
+                if let configurationRoot {
+                    antigravityPresenceRootByPane[paneID] = (runtimeID: runtimeID, root: configurationRoot)
+                }
+                if
+                    let expectedConversationID, !expectedConversationID.isEmpty,
+                    liveID.caseInsensitiveCompare(expectedConversationID) != .orderedSame {
+                    throw AgentModelError("The active conversation changed. Reopen its controls.")
+                }
+                if
+                    let verifiedCachedID,
+                    verifiedCachedID.caseInsensitiveCompare(liveID) != .orderedSame {
+                    throw AgentModelError("The active conversation changed. Reopen its controls.")
+                }
+            case let .absent(configurationRoot):
+                antigravityPresenceRootByPane[paneID] = (runtimeID: runtimeID, root: configurationRoot)
+                if requiresVerifiedConversation {
+                    throw AgentModelError("Could not verify the active conversation. Wait for the Agent to finish starting or switching conversations, then try again.")
+                }
+            case .unknown:
+                throw AgentModelError("Could not verify the active conversation. Wait for the Agent to finish starting or switching conversations, then try again.")
+            case .unavailable:
+                if antigravityPresenceRootByPane[paneID]?.runtimeID == runtimeID {
+                    throw AgentModelError("Could not verify the active conversation. Wait for the Agent to finish starting or switching conversations, then try again.")
+                }
+            }
+            return
+        }
         guard !isNativeAuthoritative, CodexProcessSessionReader.supports(pluginID: pluginID) else {
             return
         }
@@ -341,6 +458,48 @@ extension AppCoordinator {
                     if openCodeControlRuntimeByPane[paneID] == runtimeID {
                         throw AgentModelError("Could not verify the active conversation before terminal input was sent.")
                     }
+                }
+            }
+            return
+        }
+        if pluginID == "antigravity" {
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            guard identities.runtimeID(processID) == runtimeID else {
+                throw AgentModelError("The Agent process changed.")
+            }
+            if let expectedConversationID, !expectedConversationID.isEmpty {
+                guard AgentControlConversationValidation.isVerifiedConversationID(expectedConversationID, pluginID: "antigravity", paneID: paneID) else {
+                    throw AgentModelError("Could not verify the active conversation. Refresh before trying again.")
+                }
+            }
+            let verifiedCachedID = windowManager.paneStates[paneID]?.claudeSessionID.flatMap {
+                AgentControlConversationValidation.isVerifiedConversationID($0, pluginID: "antigravity", paneID: paneID) ? $0 : nil
+            }
+            let requiresVerifiedConversation = (expectedConversationID?.isEmpty == false) || verifiedCachedID != nil
+            @Dependency(AntigravityProcessSessionClient.self) var antigravity
+            let cached = antigravityPresenceRootByPane[paneID]
+            let root = cached?.runtimeID == runtimeID ? cached?.root : nil
+            switch antigravity.livePresenceAtLaunch(processID, runtimeID, root) {
+            case let .verified(liveID, _):
+                if
+                    let expectedConversationID, !expectedConversationID.isEmpty,
+                    liveID.caseInsensitiveCompare(expectedConversationID) != .orderedSame {
+                    throw AgentModelError("The active conversation changed before terminal input was sent.")
+                }
+                if
+                    let verifiedCachedID,
+                    verifiedCachedID.caseInsensitiveCompare(liveID) != .orderedSame {
+                    throw AgentModelError("The active conversation changed before terminal input was sent.")
+                }
+            case .absent:
+                if requiresVerifiedConversation {
+                    throw AgentModelError("Could not verify the active conversation before terminal input was sent.")
+                }
+            case .unknown:
+                throw AgentModelError("The active conversation changed before terminal input was sent.")
+            case .unavailable:
+                if root != nil {
+                    throw AgentModelError("Could not verify the active conversation before terminal input was sent.")
                 }
             }
             return
@@ -489,6 +648,7 @@ extension AppCoordinator {
         let activePrunedWindowIDs = prunedWindowIDs.subtracting(liveWindowIDs)
         for target in activeClosedTargets {
             openCodeControlRuntimeByPane.removeValue(forKey: target.paneID)
+            antigravityPresenceRootByPane.removeValue(forKey: target.paneID)
             agentModelCatalogs.removeValue(forKey: target.paneID)
             skippedCodexHookReviews.removeValue(forKey: target.paneID)
             await clearWorkflowApprovalNotificationsIfNeeded(forPane: target.paneID)

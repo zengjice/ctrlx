@@ -11,16 +11,18 @@ final class AgentInputWriter {
     private let inspect: Inspect
     private let inspectChatFollowUp: Inspect?
     private let submit: Submit
+    private let submitChatFollowUp: Submit?
     typealias NativeSubmit = @MainActor @Sendable (AgentWorkflowInstance, UUID, URL, @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void) async throws -> Void
     private let inspectNativeChat: Inspect?
     private let submitNativeChat: NativeSubmit?
     private let nativeChatGate = AgentWorkflowInputGate()
 
-    init(gate: AgentWorkflowInputGate, inspect: @escaping Inspect, inspectChatFollowUp: Inspect? = nil, inspectNativeChat: Inspect? = nil, submitNativeChat: NativeSubmit? = nil, submit: @escaping Submit) {
+    init(gate: AgentWorkflowInputGate, inspect: @escaping Inspect, inspectChatFollowUp: Inspect? = nil, inspectNativeChat: Inspect? = nil, submitNativeChat: NativeSubmit? = nil, submit: @escaping Submit, submitChatFollowUp: Submit? = nil) {
         self.gate = gate
         self.inspect = inspect
         self.inspectChatFollowUp = inspectChatFollowUp
         self.submit = submit
+        self.submitChatFollowUp = submitChatFollowUp
         self.inspectNativeChat = inspectNativeChat
         self.submitNativeChat = submitNativeChat
     }
@@ -167,7 +169,8 @@ final class AgentInputWriter {
                 }
                 try Task.checkCancellation()
                 try self.gate.validate(claim)
-                try await self.submit(live, file, images, { launch in
+                let activeSubmit = chatFollowUp ? (self.submitChatFollowUp ?? self.submit) : self.submit
+                try await activeSubmit(live, file, images, { launch in
                     try Task.checkCancellation()
                     try self.gate.perform(claim, checkingWorkflowAgent: checkingWorkflowAgent) {
                         try authorization.perform(launch)

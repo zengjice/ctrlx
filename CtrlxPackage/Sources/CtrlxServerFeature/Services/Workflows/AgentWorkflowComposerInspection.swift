@@ -306,8 +306,30 @@ enum AgentWorkflowComposerInspection {
         }
     }
 
-    static func readiness(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer, allowUnknownBracketedPaste: Bool = true) -> AgentWorkflowReadiness {
-        inspect(capture, composer: composer, allowUnknownBracketedPaste: allowUnknownBracketedPaste).readiness
+    static func hasBusyBelowFooter(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer) -> Bool {
+        guard !composer.busyFooterBelowHints.isEmpty else { return false }
+        let lines = capture.plainLines
+        let start = max(0, min(lines.count, capture.cursorY + 1))
+        let end = max(start, min(lines.count, capture.cursorY + 4))
+        guard start < end else { return false }
+        let hints = composer.busyFooterBelowHints + ["esc to interrupt", "esc to stop"]
+        return lines[start..<end].contains { line in
+            hints.contains { line.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    static func readiness(
+        _ capture: AgentWorkflowTerminalCapture,
+        composer: AgentWorkflowComposer,
+        allowUnknownBracketedPaste: Bool = true,
+        requireIdleFooter: Bool = false
+    ) -> AgentWorkflowReadiness {
+        inspect(
+            capture,
+            composer: composer,
+            allowUnknownBracketedPaste: allowUnknownBracketedPaste,
+            requireIdleFooter: requireIdleFooter
+        ).readiness
     }
 
     static func apply(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer, to instance: inout AgentWorkflowInstance) {
@@ -316,7 +338,13 @@ enum AgentWorkflowComposerInspection {
         instance.inputIssue = inspection.issue
     }
 
-    static func inspect(_ capture: AgentWorkflowTerminalCapture, composer: AgentWorkflowComposer, allowUnknownBracketedPaste: Bool = true, forNavigation: Bool = false) -> Result {
+    static func inspect(
+        _ capture: AgentWorkflowTerminalCapture,
+        composer: AgentWorkflowComposer,
+        allowUnknownBracketedPaste: Bool = true,
+        forNavigation: Bool = false,
+        requireIdleFooter: Bool = false
+    ) -> Result {
         if capture.inCopyMode {
             return .init(readiness: .unavailable, issue: "The terminal is in tmux copy mode. Exit copy mode in the Agent tab, then try again.")
         }
@@ -355,7 +383,35 @@ enum AgentWorkflowComposerInspection {
             let value = text(index)
             return value.count >= capture.width - 1 && value.allSatisfy { $0 == "─" }
         }
-        let navigationBottom = forNavigation && composer.enclosedByRules ? ((capture.cursorY + 1)..<min(capture.height, capture.cursorY + 17)).first(where: isRule) : nil
+        func isContextDividerBottomRule(_ index: Int, topRow: Int?) -> Bool {
+            guard composer.allowsContextDividerInBottomRule, index >= 0, index < capture.height else { return false }
+            let value = text(index)
+            guard value.count >= capture.width - 1 else { return false }
+            let leading = value.prefix(while: { $0 == "─" }).count
+            let trailing = value.reversed().prefix(while: { $0 == "─" }).count
+            guard leading >= 1, trailing >= 1, leading + trailing < value.count else { return false }
+            let middle = value.dropFirst(leading).dropLast(trailing)
+            guard middle.wholeMatch(of: #/ ctx (?:0|[1-9][0-9]?|100)% /#) != nil else { return false }
+            if let topRow {
+                let lastColumn = value.count - 1
+                guard
+                    lastColumn >= 1, lastColumn < capture.width,
+                    let top = terminal.getLine(row: topRow),
+                    let bottom = terminal.getLine(row: index) else { return false }
+                guard
+                    terminal.getCharacter(for: top[0]) == "─",
+                    [0, lastColumn].allSatisfy({ column in
+                        terminal.getCharacter(for: bottom[column]) == "─" && bottom[column].attribute == top[0].attribute
+                    }) else { return false }
+            }
+            return true
+        }
+        func isBottomRule(_ index: Int, topRow: Int?) -> Bool {
+            isRule(index) || isContextDividerBottomRule(index, topRow: topRow)
+        }
+        let navigationBottom = forNavigation && composer.enclosedByRules
+            ? ((capture.cursorY + 1)..<min(capture.height, capture.cursorY + 17)).first(where: { isBottomRule($0, topRow: nil) })
+            : nil
         func isTitledTopRule(before row: Int, bottomRow: Int?) -> Bool {
             guard
                 composer.allowsTitleInTopRule, row > 0,
@@ -376,7 +432,7 @@ enum AgentWorkflowComposerInspection {
             row = (max(0, capture.cursorY - 16)...capture.cursorY).reversed().first { index in
                 let value = text(index)
                 return (value == composer.prompt.trimmingCharacters(in: .whitespaces) || value.hasPrefix(composer.prompt))
-                    && (index..<capture.cursorY).allSatisfy { !isRule($0) }
+                    && (index..<capture.cursorY).allSatisfy { !isBottomRule($0, topRow: nil) }
                     && navigationBottom != nil
                     && (isRule(index - 1) || isTitledTopRule(before: index, bottomRow: navigationBottom))
             } ?? capture.cursorY
@@ -412,9 +468,14 @@ enum AgentWorkflowComposerInspection {
         }
         if composer.enclosedByRules {
             let bottomRow = forNavigation ? navigationBottom : row + 1
-            guard bottomRow.map(isRule) == true, isRule(row - 1) || isTitledTopRule(before: row, bottomRow: bottomRow) else {
+            let topIsPlainRule = isRule(row - 1)
+            let hasBottomRule = bottomRow.map { isBottomRule($0, topRow: topIsPlainRule ? row - 1 : nil) } == true
+            guard hasBottomRule, topIsPlainRule || isTitledTopRule(before: row, bottomRow: bottomRow) else {
                 return .init(readiness: forNavigation ? .unavailable : .draft, issue: nil)
             }
+        }
+        if requireIdleFooter, !forNavigation, hasBusyBelowFooter(capture, composer: composer) {
+            return .init(readiness: .busy, issue: nil)
         }
         if composer.enclosedByLeftBorder {
             // OpenCode's textarea has padding above/below it, followed by an

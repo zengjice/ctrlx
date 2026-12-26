@@ -230,6 +230,22 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         return activeEndpoint
     }
 
+    nonisolated static func verifiedConfigurationRoot(from invocation: AgentResumeInvocation) -> String? {
+        guard invocation.configurationRoots["ANTIGRAVITY_APP_DATA_DIR"] == nil else {
+            return nil
+        }
+        if let override = invocation.configurationRoots["ANTIGRAVITY_GEMINI_DIR"] {
+            guard override.hasPrefix("/"), !override.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                return nil
+            }
+            return URL(fileURLWithPath: override).standardizedFileURL.path
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini")
+            .standardizedFileURL
+            .path
+    }
+
     public func deferIngress(_ frame: IngressFrame, emit: @escaping @Sendable (PluginEvent) async -> Void) async -> Bool {
         let strippedResult = stripLSEndpointCredentials(from: frame)
         let strippedFrame = strippedResult.stripped
@@ -812,7 +828,10 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
                 "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
                 "Plan mode: research & plan only (shift+tab to cycle)",
                 "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+                "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
             ],
+            allowsContextDividerInBottomRule: true,
+            busyFooterBelowHints: ["esc to cancel"],
             usesMediaSummary: true
         )
     }

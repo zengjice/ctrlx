@@ -1,8 +1,12 @@
 import AntigravityPluginCore
 import ClaudeCodePluginCore
 import CodexPluginCore
+import ConcurrencyExtras
+import CtrlxCommon
+import CtrlxEncryption
 import CtrlxNetworking
 import CtrlxPluginProtocol
+import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxServerFeature
@@ -42,6 +46,397 @@ struct AgentWorkflowComposerTests {
         #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> unsent draft", rule], cursor: 1, x: 2), composer: composer) == .draft)
         #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> first line", "second line", rule], cursor: 1, x: 2), composer: composer) == .draft)
         #expect(AgentWorkflowComposerInspection.readiness(capture([rule, "> ", rule], cursor: 1, x: 2, visible: false), composer: composer) == .unavailable)
+    }
+
+    @Test("Antigravity 1.6.4 Best-of-N placeholder, ctx% bottom divider, and footer-only busy check")
+    func antigravity16ComposerAndBusyFooter() {
+        let composer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let ruleColor = "\u{1b}[38;5;240m"
+        let topRule = ruleColor + String(repeating: "─", count: 80) + "\u{1b}[39m"
+        func ctxDivider(_ label: String, width: Int = 80, borderColor: String = ruleColor) -> String {
+            let left = max(1, width - label.count - 2)
+            return borderColor + String(repeating: "─", count: left) + "\u{1b}[38;5;245m\(label)" + borderColor + "──\u{1b}[39m"
+        }
+        let ctxBottom = ctxDivider(" ctx 42% ")
+        let bestOfN = "\u{1b}[38;5;111m>\u{1b}[39m \u{1b}[38;5;109mBest-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)\u{1b}[39m"
+
+        // Best-of-N colored placeholder + ctx 0%/42%/100% bottom divider must be ready.
+        for label in [" ctx 0% ", " ctx 42% ", " ctx 100% "] {
+            let bottom = ctxDivider(label)
+            #expect(AgentWorkflowComposerInspection.readiness(
+                capture([topRule, bestOfN, bottom, "? for shortcuts"], cursor: 1, x: 2),
+                composer: composer
+            ) == .ready)
+            #expect(AgentWorkflowComposerInspection.readiness(
+                capture([topRule, "> ", bottom, "? for shortcuts"], cursor: 1, x: 2),
+                composer: composer
+            ) == .ready)
+        }
+        // Narrow truncated Best-of-N placeholder also remains ready.
+        let narrowTop = ruleColor + String(repeating: "─", count: 55) + "\u{1b}[39m"
+        let narrowBottom = ctxDivider(" ctx 7% ", width: 55)
+        let narrowBestOfN = "\u{1b}[38;5;111m>\u{1b}[39m \u{1b}[38;5;109mBest-of-N mode: parallel arms, /model to pick mode...\u{1b}[39m"
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([narrowTop, narrowBestOfN, narrowBottom], cursor: 1, x: 2, width: 55),
+            composer: composer
+        ) == .ready)
+
+        // Uncolored Best-of-N text, typed draft, multiline draft, spoofed uncolored ctx rule,
+        // malformed percentages, or ctx divider in top rule remain rejected as .draft.
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([topRule, "> Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)", ctxBottom], cursor: 1, x: 2),
+            composer: composer
+        ) == .draft)
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([topRule, "> unsent draft", ctxBottom], cursor: 1, x: 2),
+            composer: composer
+        ) == .draft)
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([topRule, "> ", "unsent second line", ctxBottom], cursor: 1, x: 2),
+            composer: composer
+        ) == .draft)
+        let spoofedUncoloredBottom = String(repeating: "─", count: 69) + " ctx 42% ──"
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([topRule, "> ", spoofedUncoloredBottom, topRule], cursor: 1, x: 2),
+            composer: composer
+        ) == .draft)
+        for badLabel in [" ctx 101% ", " ctx 04% ", " ctx -1% ", " ctx 42% extra ", " ctx abc% "] {
+            #expect(AgentWorkflowComposerInspection.readiness(
+                capture([topRule, "> ", ctxDivider(badLabel)], cursor: 1, x: 2),
+                composer: composer
+            ) == .draft)
+        }
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([ctxBottom, "> ", topRule], cursor: 1, x: 2),
+            composer: composer
+        ) == .draft)
+
+        // Non-Antigravity composers (Claude) must NOT accept ctx% in bottom rule.
+        #expect(AgentWorkflowComposerInspection.readiness(
+            capture([topRule, "❯ ", ctxBottom], cursor: 1, x: 2),
+            composer: claude
+        ) == .draft)
+
+        // Navigation mode recognizes multiline drafts bounded by a ctx% bottom divider.
+        #expect(AgentWorkflowComposerInspection.inspect(
+            capture([topRule, "> first", "tail!", ctxBottom], cursor: 2, x: 5),
+            composer: composer,
+            forNavigation: true
+        ).readiness == .draft)
+
+        // Chat output mentioning "esc to interrupt" / "esc to stop" above the top rule must NOT trigger Antigravity busy footer.
+        let chatAbove = capture(
+            ["Assistant: Codex shows esc to interrupt while running.", topRule, "> ", ctxBottom, "? for shortcuts   auto · Gemini 4 Neon · xhigh"],
+            cursor: 2,
+            x: 2
+        )
+        #expect(!AgentTabRenameInput.hasBusyFooter(chatAbove, composer: composer))
+        // Preserved Codex path: "esc to interrupt" above prompt STILL triggers for Codex!
+        let codexBusyAbove = capture(
+            ["• Working (5s • esc to interrupt)", "› \u{1b}[2mAsk Codex to do anything\u{1b}[0m", ""],
+            cursor: 1,
+            x: 2
+        )
+        #expect(AgentTabRenameInput.hasBusyFooter(codexBusyAbove, composer: codex))
+
+        // Real Antigravity busy footer ("esc to cancel") below the bottom rule MUST trigger.
+        let agyBusy = capture(
+            [topRule, "> ", ctxBottom, "esc to cancel   auto · Gemini 4 Neon · xhigh"],
+            cursor: 1,
+            x: 2
+        )
+        #expect(AgentTabRenameInput.hasBusyFooter(agyBusy, composer: composer))
+        // R2: Idle-requiring inspection rejects busy agy footer as .busy, while follow-up / non-idle inspection preserves .ready.
+        #expect(AgentWorkflowComposerInspection.inspect(agyBusy, composer: composer, requireIdleFooter: true).readiness == .busy)
+        #expect(AgentWorkflowComposerInspection.inspect(agyBusy, composer: composer, requireIdleFooter: false).readiness == .ready)
+        let agyIdle = capture(
+            [topRule, "> ", ctxBottom, "? for shortcuts   auto · Gemini 4 Neon · xhigh"],
+            cursor: 1,
+            x: 2
+        )
+        #expect(AgentWorkflowComposerInspection.inspect(agyIdle, composer: composer, requireIdleFooter: true).readiness == .ready)
+    }
+
+    @Test(
+        "R2: Workflow submission blocks busy agy ctx% screen with zero writes while allowing idle dispatch and chat follow-up",
+        arguments: ["workflow-busy-blocked", "workflow-idle-sent", "chat-followup-busy-allowed"]
+    )
+    func workflowSubmitBusyFooterGuard(scenario: String) async throws {
+        let composer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let instance = AgentWorkflowInstance(
+            hostID: UUID(),
+            pluginID: "antigravity",
+            processID: 123,
+            processRuntimeID: "501:123:1000:1",
+            workspacePane: workspace,
+            paneID: "%1",
+            conversationID: UUID().uuidString.lowercased(),
+            displayName: "agy",
+            workingDirectory: "/repo",
+            capabilities: .init(maximumInputBytes: 256 * 1_024, mediaTypes: []),
+            readiness: .ready
+        )
+        let ruleColor = "\u{1b}[38;5;240m"
+        let topRule = ruleColor + String(repeating: "─", count: 80) + "\u{1b}[39m"
+        let ctxBottom = ruleColor + String(repeating: "─", count: 69) + "\u{1b}[38;5;245m ctx 42% " + ruleColor + "──\u{1b}[39m"
+        let footer = scenario == "workflow-idle-sent"
+            ? "? for shortcuts   auto · Gemini 4 Neon · xhigh"
+            : "esc to cancel   auto · Gemini 4 Neon · xhigh"
+        let capturePayload = ["80", "4", "2", "1", "1", "1", "0", "agy"].joined(separator: "\u{1f}")
+            + "\n"
+            + [topRule, "> ", ctxBottom, footer].joined(separator: "\n")
+            + "\n"
+
+        let inputFile = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r2-\(UUID()).txt")
+        try Data("Next workflow step".utf8).write(to: inputFile)
+        defer { try? FileManager.default.removeItem(at: inputFile) }
+
+        let writes = LockIsolated(0)
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                if arguments.joined(separator: " ").contains("capture-pane") {
+                    return .init(exitCode: 0, stdout: Data(capturePayload.utf8), stderr: Data())
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithLaunch = { _, _, _, _, launch in
+                try await launch { writes.withValue { $0 += 1 } }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = "/bin/sh"
+            let coordinator = AppCoordinator(settings: settings)
+            let registry = PluginRegistry()
+            let agyCore = AntigravityPluginCore(sidecar: EchoPluginCore())
+            registry.installCoreForTesting("antigravity", core: agyCore)
+            coordinator.pluginRegistry = registry
+            // Host state is stale .idle while agy's terminal footer shows `esc to cancel` (or idle `? for shortcuts`).
+            coordinator.windowManager.setPaneStatesForPreview([
+                PaneState(
+                    paneId: "%1",
+                    sessionName: "work",
+                    tmuxWindowId: "@1",
+                    currentPath: "/repo",
+                    agentSession: .init(paneId: "%1", pluginID: "antigravity", state: .idle, processRuntimeID: "501:123:1000:1"),
+                    claudeSessionID: instance.conversationID,
+                    workspaceIdentity: workspace
+                ),
+            ])
+
+            let inspected = try await coordinator.inspectWorkflowReadiness(
+                instance,
+                chatFollowUp: scenario == "chat-followup-busy-allowed"
+            )
+            let requireIdleFooter = scenario != "chat-followup-busy-allowed"
+            if scenario == "workflow-busy-blocked" {
+                #expect(inspected.readiness == .busy)
+                await #expect(throws: AgentWorkflowError.self) {
+                    try await coordinator.tmuxService.submitWorkflowInput(
+                        instance,
+                        file: inputFile,
+                        composer: composer,
+                        requireIdleFooter: requireIdleFooter,
+                        imagesReady: { _ in },
+                        launch: { try $0() }
+                    )
+                }
+                #expect(writes.value == 0)
+            } else {
+                #expect(inspected.readiness == .ready)
+                try await coordinator.tmuxService.submitWorkflowInput(
+                    instance,
+                    file: inputFile,
+                    composer: composer,
+                    requireIdleFooter: requireIdleFooter,
+                    imagesReady: { _ in },
+                    launch: { try $0() }
+                )
+                #expect(writes.value == 1)
+            }
+            await agyCore.shutdown()
+        }
+    }
+
+    @Test(
+        "R2 & R5: Workflow image submission aborts on busy footer or guard baseline drift while preserving idle multi-image and chat follow-up",
+        arguments: [
+            "busy-after-first-image",
+            "busy-during-images-ready",
+            "cursor-moved-during-images-ready",
+            "cursor-hidden-during-images-ready",
+            "command-changed-during-images-ready",
+            "idle-multi-image",
+            "chat-followup-busy-images",
+        ]
+    )
+    func workflowSubmitImagesBusyFooterGuard(scenario: String) async throws {
+        let composer = AntigravityPluginCore(sidecar: EchoPluginCore()).workflowComposer
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let instance = AgentWorkflowInstance(
+            hostID: UUID(),
+            pluginID: "antigravity",
+            processID: 123,
+            processRuntimeID: "501:123:1000:1",
+            workspacePane: workspace,
+            paneID: "%1",
+            conversationID: UUID().uuidString.lowercased(),
+            displayName: "agy",
+            workingDirectory: "/repo",
+            capabilities: .init(maximumInputBytes: 256 * 1_024, mediaTypes: ["image/png"]),
+            readiness: .ready
+        )
+        let ruleColor = "\u{1b}[38;5;240m"
+        let topRule = ruleColor + String(repeating: "─", count: 80) + "\u{1b}[39m"
+        let ctxBottom = ruleColor + String(repeating: "─", count: 69) + "\u{1b}[38;5;245m ctx 42% " + ruleColor + "──\u{1b}[39m"
+        let idleFooter = "? for shortcuts   auto · Gemini 4 Neon · xhigh"
+        let busyFooter = "esc to cancel   auto · Gemini 4 Neon · xhigh"
+
+        let makePayload: @Sendable (Int?, Bool, Int, Bool, String) -> String = { mediaCount, busy, cursorX, cursorVisible, command in
+            let header = mediaCount.map { "  ▸ 📎 \($0) media attached" } ?? ""
+            let footer = busy ? busyFooter : idleFooter
+            return ["80", "5", "\(cursorX)", "2", cursorVisible ? "1" : "0", "1", "0", command].joined(separator: "\u{1f}")
+                + "\n"
+                + [header, topRule, "> ", ctxBottom, footer].joined(separator: "\n")
+                + "\n"
+        }
+
+        let inputFile = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r2-img-body-\(UUID()).txt")
+        let image1 = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r2-img-1-\(UUID()).png")
+        let image2 = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r2-img-2-\(UUID()).png")
+        try Data("Next workflow step".utf8).write(to: inputFile)
+        try Data("img1".utf8).write(to: image1)
+        try Data("img2".utf8).write(to: image2)
+        defer {
+            try? FileManager.default.removeItem(at: inputFile)
+            try? FileManager.default.removeItem(at: image1)
+            try? FileManager.default.removeItem(at: image2)
+        }
+
+        let isDuringImagesReadyFailure = [
+            "busy-during-images-ready",
+            "cursor-moved-during-images-ready",
+            "cursor-hidden-during-images-ready",
+            "command-changed-during-images-ready",
+        ].contains(scenario)
+        let images = isDuringImagesReadyFailure ? [image1] : [image1, image2]
+        let writes = LockIsolated(0)
+        let lastSubmittedCommand = LockIsolated("")
+        let imagesReadyNumbers = LockIsolated<[Int]?>(nil)
+        let imagesReadyTriggered = LockIsolated(false)
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                if arguments.joined(separator: " ").contains("capture-pane") {
+                    let sentCount = writes.value
+                    let mutated = imagesReadyTriggered.value
+                    let payload: String
+                    switch scenario {
+                    case "busy-after-first-image":
+                        payload = sentCount == 0
+                            ? makePayload(nil, false, 2, true, "agy")
+                            : makePayload(sentCount, true, 2, true, "agy")
+                    case "busy-during-images-ready":
+                        payload = sentCount == 0
+                            ? makePayload(nil, false, 2, true, "agy")
+                            : makePayload(sentCount, mutated, 2, true, "agy")
+                    case "cursor-moved-during-images-ready":
+                        payload = sentCount == 0
+                            ? makePayload(nil, false, 2, true, "agy")
+                            : makePayload(sentCount, false, mutated ? 5 : 2, true, "agy")
+                    case "cursor-hidden-during-images-ready":
+                        payload = sentCount == 0
+                            ? makePayload(nil, false, 2, true, "agy")
+                            : makePayload(sentCount, false, 2, !mutated, "agy")
+                    case "command-changed-during-images-ready":
+                        payload = sentCount == 0
+                            ? makePayload(nil, false, 2, true, "agy")
+                            : makePayload(sentCount, false, 2, true, mutated ? "zsh" : "agy")
+                    case "idle-multi-image":
+                        payload = makePayload(sentCount == 0 ? nil : sentCount, false, 2, true, "agy")
+                    case "chat-followup-busy-images":
+                        payload = makePayload(sentCount == 0 ? nil : sentCount, true, 2, true, "agy")
+                    default:
+                        payload = makePayload(nil, false, 2, true, "agy")
+                    }
+                    return .init(exitCode: 0, stdout: Data(payload.utf8), stderr: Data())
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithLaunch = { _, arguments, _, _, launch in
+                try await launch {
+                    writes.withValue { $0 += 1 }
+                    lastSubmittedCommand.setValue(arguments.joined(separator: " "))
+                }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = "/bin/sh"
+            let coordinator = AppCoordinator(settings: settings)
+            let requireIdleFooter = scenario != "chat-followup-busy-images"
+
+            if scenario == "busy-after-first-image" {
+                await #expect(throws: AgentWorkflowError.self) {
+                    try await coordinator.tmuxService.submitWorkflowInput(
+                        instance,
+                        file: inputFile,
+                        images: images,
+                        composer: composer,
+                        requireIdleFooter: requireIdleFooter,
+                        imagesReady: { numbers in imagesReadyNumbers.setValue(numbers) },
+                        launch: { try $0() }
+                    )
+                }
+                // Only the first image was pasted; second image, imagesReady, and text/Enter were blocked.
+                #expect(writes.value == 1)
+                #expect(imagesReadyNumbers.value == nil)
+            } else if isDuringImagesReadyFailure {
+                await #expect(throws: AgentWorkflowError.self) {
+                    try await coordinator.tmuxService.submitWorkflowInput(
+                        instance,
+                        file: inputFile,
+                        images: images,
+                        composer: composer,
+                        requireIdleFooter: requireIdleFooter,
+                        imagesReady: { numbers in
+                            imagesReadyNumbers.setValue(numbers)
+                            imagesReadyTriggered.setValue(true)
+                        },
+                        launch: { try $0() }
+                    )
+                }
+                // Image 1 was confirmed before the state changed; final text/Enter submission was blocked.
+                #expect(writes.value == 1)
+                #expect(imagesReadyNumbers.value == [1])
+            } else {
+                try await coordinator.tmuxService.submitWorkflowInput(
+                    instance,
+                    file: inputFile,
+                    images: images,
+                    composer: composer,
+                    requireIdleFooter: requireIdleFooter,
+                    imagesReady: { numbers in imagesReadyNumbers.setValue(numbers) },
+                    launch: { try $0() }
+                )
+                // Both images plus the final prompt body were submitted using the confirmed baseline guard.
+                #expect(writes.value == 3)
+                #expect(imagesReadyNumbers.value == [1, 2])
+                #expect(lastSubmittedCommand.value.contains("#{==:#{pane_current_command},agy}"))
+                #expect(lastSubmittedCommand.value.contains("#{==:#{cursor_x},2}"))
+                #expect(lastSubmittedCommand.value.contains("#{==:#{cursor_y},2}"))
+                #expect(lastSubmittedCommand.value.contains("#{==:#{cursor_flag},1}"))
+            }
+        }
     }
 
     @Test("Antigravity image receipts use native media counts and preserve existing drafts")

@@ -256,6 +256,7 @@
         @ObservationIgnored var windowRenameTitles: [UUID: String] = [:]
         @ObservationIgnored var agentTabAutoTitleCoordinator: AgentTabAutoTitleCoordinator?
         @ObservationIgnored var openCodeControlRuntimeByPane: [String: String] = [:]
+        @ObservationIgnored var antigravityPresenceRootByPane: [String: (runtimeID: String, root: String)] = [:]
         @ObservationIgnored var terminalInteractionProbeTasks: [TerminalInteractionProbeKey: Task<Void, Never>] = [:]
         @ObservationIgnored var pendingTerminalInteractionProbes: Set<TerminalInteractionProbeKey> = []
         @ObservationIgnored let agentModelReads = AgentModelReadRequests()
