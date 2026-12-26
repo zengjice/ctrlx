@@ -1331,6 +1331,149 @@ import Testing
                 #expect(try Data(contentsOf: hostCatalog) == Data(contentsOf: cliCatalog))
             }
         }
+
+        @Test("Codex 0.180+ paginated rollouts (single & multi-level delta lineage) materialize to legacy for cross-account native Fork")
+        func paginatedRolloutMaterializerHandlesMultiLevelLineageErrorsAndLiveCodex() async throws {
+            let root = try makeTempDir("cx-codex-paginated-fork")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let src = root.appendingPathComponent("src", isDirectory: true)
+            let dst = root.appendingPathComponent("dst", isDirectory: true)
+            let srcSessions = src.appendingPathComponent("sessions/2026/12/25", isDirectory: true)
+            let srcArchived = src.appendingPathComponent("archived_sessions/2026/12/24", isDirectory: true)
+            try FileManager.default.createDirectory(at: srcSessions, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: srcArchived, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+
+            func writeJSONL(_ records: [[String: Any]], to url: URL, trailingRaw: String = "") throws {
+                var text = try records.map { rec in
+                    let data = try JSONSerialization.data(withJSONObject: rec, options: [.sortedKeys])
+                    return try #require(String(bytes: data, encoding: .utf8))
+                }.joined(separator: "\n") + "\n"
+                text += trailingRaw
+                try Data(text.utf8).write(to: url)
+            }
+
+            // 1. Legacy rollout returns nil (zero overhead, no temp file).
+            let legacyID = UUID().uuidString.lowercased()
+            let legacyURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-00-00-\(legacyID).jsonl")
+            try writeJSONL([
+                ["timestamp": "2026-12-25T10:00:00.000Z", "type": "session_meta", "payload": ["id": legacyID, "cwd": root.path, "history_mode": "legacy"]],
+                ["timestamp": "2026-12-25T10:00:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "legacy"]]]],
+            ], to: legacyURL)
+            #expect(try CodexPaginatedRolloutMaterializer.materializeIfPaginated(rolloutPath: legacyURL.path, sourceConfigRoot: src.path) == nil)
+
+            // 2. Three-level paginated delta chain:
+            //    A (archived_sessions, ordinals 0..5) -> B (sessions, forked_from_ordinal_exclusive=4, ordinals 4..6)
+            //    -> C (sessions, forked_from_ordinal_exclusive=6, ordinals 6..8 + trailing partial fragment at EOF).
+            let idA = "01a29d8c-0000-70f0-a00e-00000000000a"
+            let idB = "01a29d8c-0000-70f0-a00e-00000000000b"
+            let idC = "01a29d8c-0000-70f0-a00e-00000000000c"
+            let urlA = srcArchived.appendingPathComponent("rollout-2026-12-24T10-00-00-\(idA).jsonl")
+            let urlB = srcSessions.appendingPathComponent("rollout-2026-12-25T10-00-00-\(idB).jsonl")
+            let urlC = srcSessions.appendingPathComponent("rollout-2026-12-25T10-01-00-\(idC).jsonl")
+
+            try writeJSONL([
+                ["ordinal": 0, "timestamp": "2026-12-24T10:00:00.000Z", "type": "session_meta", "payload": ["id": idA, "timestamp": "2026-12-24T10:00:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "model_provider": "openai", "history_mode": "paginated"]],
+                ["ordinal": 1, "timestamp": "2026-12-24T10:00:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "ta"]],
+                ["ordinal": 2, "timestamp": "2026-12-24T10:00:01.000Z", "type": "event_msg", "payload": ["type": "user_message", "message": "MSG_FROM_A"]],
+                ["ordinal": 3, "timestamp": "2026-12-24T10:00:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "MSG_FROM_A"]]]],
+                ["ordinal": 4, "timestamp": "2026-12-24T10:05:00.000Z", "type": "event_msg", "payload": ["type": "user_message", "message": "EXCLUDED_A_POST_FORK"]],
+                ["ordinal": 5, "timestamp": "2026-12-24T10:05:00.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "EXCLUDED_A_POST_FORK"]]]],
+            ], to: urlA)
+
+            try writeJSONL([
+                ["ordinal": 4, "timestamp": "2026-12-25T10:00:00.000Z", "type": "session_meta", "payload": ["id": idB, "forked_from_id": idA, "forked_from_ordinal_exclusive": 4, "timestamp": "2026-12-25T10:00:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "model_provider": "openai", "history_mode": "paginated"]],
+                ["ordinal": 5, "timestamp": "2026-12-25T10:00:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "MSG_FROM_B"]]]],
+                ["ordinal": 6, "timestamp": "2026-12-25T10:05:00.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "EXCLUDED_B_POST_FORK"]]]],
+            ], to: urlB)
+
+            try writeJSONL([
+                ["ordinal": 6, "timestamp": "2026-12-25T10:01:00.000Z", "type": "session_meta", "payload": ["id": idC, "forked_from_id": idB, "forked_from_ordinal_exclusive": 6, "timestamp": "2026-12-25T10:01:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "model_provider": "openai", "history_mode": "paginated"]],
+                ["ordinal": 7, "timestamp": "2026-12-25T10:01:01.000Z", "type": "event_msg", "payload": ["type": "user_message", "message": "MSG_FROM_C"]],
+                ["ordinal": 8, "timestamp": "2026-12-25T10:01:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "MSG_FROM_C"]]]],
+            ], to: urlC, trailingRaw: "{\"ordinal\":9,\"type\":\"partial-unflushed")
+
+            try CodexPaginatedRolloutMaterializer.validatePreflight(rolloutPath: urlC.path, sourceConfigRoot: src.path)
+            let maybeMaterialized = try CodexPaginatedRolloutMaterializer.materializeIfPaginated(
+                rolloutPath: urlC.path,
+                sourceConfigRoot: src.path
+            )
+            let materialized = try #require(maybeMaterialized)
+            let materializedText = try String(contentsOfFile: materialized.filePath, encoding: .utf8)
+            let lines = materializedText.split(separator: "\n").map(String.init)
+            #expect(lines.count == 7)
+            let rawHeader = try JSONSerialization.jsonObject(with: Data(lines[0].utf8))
+            let header = try #require(rawHeader as? [String: Any])
+            #expect(header["ordinal"] == nil)
+            let headerPayload = try #require(header["payload"] as? [String: Any])
+            #expect(headerPayload["id"] as? String == idC)
+            #expect(headerPayload["history_mode"] as? String == "legacy")
+            #expect(headerPayload["forked_from_ordinal_exclusive"] == nil)
+            #expect(materializedText.contains("MSG_FROM_A"))
+            #expect(materializedText.contains("MSG_FROM_B"))
+            #expect(materializedText.contains("MSG_FROM_C"))
+            #expect(!materializedText.contains("EXCLUDED_A_POST_FORK"))
+            #expect(!materializedText.contains("EXCLUDED_B_POST_FORK"))
+            #expect(!materializedText.contains(#""ordinal""#))
+            materialized.cleanup()
+            #expect(!FileManager.default.fileExists(atPath: materialized.temporaryDirectoryURL.path))
+
+            // 3. Missing ancestor fails preflight cleanly before worktree or app-server spawn.
+            let missingParentID = "01a29d8c-0000-70f0-a00e-ffffffffffff"
+            let orphanID = "01a29d8c-0000-70f0-a00e-eeeeeeeeeeee"
+            let orphanURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-02-00-\(orphanID).jsonl")
+            try writeJSONL([
+                ["ordinal": 2, "timestamp": "2026-12-25T10:02:00.000Z", "type": "session_meta", "payload": ["id": orphanID, "forked_from_id": missingParentID, "forked_from_ordinal_exclusive": 2, "history_mode": "paginated"]],
+            ], to: orphanURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(rolloutPath: orphanURL.path, sourceConfigRoot: src.path)
+            }
+
+            // 4. Corrupted middle JSON line fails explicitly (never silently drops history).
+            let corruptID = "01a29d8c-0000-70f0-a00e-dddddddddddd"
+            let corruptURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-03-00-\(corruptID).jsonl")
+            let corruptHeaderData = try JSONSerialization.data(withJSONObject: [
+                "ordinal": 0, "timestamp": "2026-12-25T10:03:00.000Z", "type": "session_meta",
+                "payload": ["id": corruptID, "history_mode": "paginated"],
+            ])
+            let corruptHeader = try #require(String(bytes: corruptHeaderData, encoding: .utf8))
+            try Data("\(corruptHeader)\n{corrupt-middle-line\n{\"ordinal\":2,\"type\":\"event_msg\",\"payload\":{}}\n".utf8).write(to: corruptURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                _ = try CodexPaginatedRolloutMaterializer.materializeIfPaginated(rolloutPath: corruptURL.path, sourceConfigRoot: src.path)
+            }
+
+            // 5. Live real local `codex` binary integration check (when installed): cross-account
+            //    `CodexForkClient.liveValue.forkThread` forks a 3-level paginated chain into `dst`!
+            let realCodex = "/opt/homebrew/bin/codex"
+            if FileManager.default.isExecutableFile(atPath: realCodex) {
+                let newID = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/opt/homebrew/bin:/usr/bin:/bin" }
+                } operation: {
+                    try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                        command: realCodex,
+                        targetConfigRoot: dst.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: idC,
+                        sourceRolloutPath: urlC.path,
+                        projectPath: root.path,
+                        model: nil,
+                        effort: "max"
+                    ))
+                }
+                #expect(UUID(uuidString: newID) != nil)
+                #expect(newID.lowercased() != idC)
+                let dstSessions = dst.appendingPathComponent("sessions", isDirectory: true)
+                let createdFiles = (try? FileManager.default.subpathsOfDirectory(atPath: dstSessions.path))?.filter { $0.hasSuffix("-\(newID).jsonl") } ?? []
+                #expect(createdFiles.count == 1)
+                let createdContent = try String(contentsOf: dstSessions.appendingPathComponent(try #require(createdFiles.first)), encoding: .utf8)
+                #expect(createdContent.contains("MSG_FROM_A"))
+                #expect(createdContent.contains("MSG_FROM_B"))
+                #expect(createdContent.contains("MSG_FROM_C"))
+                #expect(!createdContent.contains("EXCLUDED_A_POST_FORK"))
+                #expect(!createdContent.contains("EXCLUDED_B_POST_FORK"))
+            }
+        }
     }
 
     private actor DummyPluginHost: PluginHost {

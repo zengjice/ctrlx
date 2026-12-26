@@ -827,6 +827,7 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 newSessionID = try await codexFork.forkThread(CodexForkRequest(
                     command: crossRoot.executable,
                     targetConfigRoot: crossRoot.targetRoot,
+                    sourceConfigRoot: plan.sourceRoot,
                     sourceSessionID: sessionID,
                     sourceRolloutPath: crossRoot.sourceRolloutPath,
                     projectPath: projectPath,
@@ -969,6 +970,17 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
             if validateCrossRootDetails {
                 let location = try await history.locate(sessionID, [root], distribution.historyLayout)
                 sourceRolloutPath = location.filePath
+                do {
+                    try CodexPaginatedRolloutMaterializer.validatePreflight(
+                        rolloutPath: sourceRolloutPath,
+                        sourceConfigRoot: normalizedSource
+                    )
+                } catch let error as CodexCrossAccountForkError {
+                    if case let .rpcFailed(_, detail) = error {
+                        throw AgentForkError(detail)
+                    }
+                    throw AgentForkError("Could not validate Codex source rollout lineage.")
+                }
                 @Dependency(AgentResumeExecutableClient.self) var executables
                 executable = try await executables.resolve(nil, settings.commandPath)
             } else {
