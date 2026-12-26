@@ -72,7 +72,28 @@ public actor OpenCodePluginCore: PluginCore, AgentWorkflowProviding, AgentSessio
         if !PluginIngressPeer.isReadOnlyPrecheck {
             recordRootSessionTransition(from: frame, peer: PluginIngressPeer.current)
         }
-        return await sidecar.handleIngress(frame)
+        guard let event = await sidecar.handleIngress(frame) else { return nil }
+        if
+            event.sessionTitleChanged == true,
+            event.state == nil,
+            event.notification == nil,
+            event.appActions.isEmpty,
+            let pane = frame.tmuxPane, !pane.isEmpty {
+            let allowed = rootSessions.withLock { table -> Bool in
+                guard let tracked = table[pane] else { return true }
+                if tracked.childIDs.contains(event.sessionID) || tracked.retiredIDs.contains(event.sessionID) {
+                    return false
+                }
+                if case let .verified(activeRoot) = tracked.state, activeRoot != event.sessionID {
+                    return false
+                }
+                return true
+            }
+            if !allowed {
+                return nil
+            }
+        }
+        return event
     }
 
     public nonisolated func nativeControlIdentity(

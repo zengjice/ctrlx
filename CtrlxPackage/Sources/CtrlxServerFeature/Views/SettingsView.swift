@@ -214,6 +214,9 @@ struct GeneralSettingsView: View {
                 Toggle("Auto-copy selected text", isOn: $settings.autoCopyOnSelect)
                     .help("Automatically copy selected text to the clipboard when the mouse is released")
 
+                Toggle("Auto-sync tab titles from Agent sessions", isOn: $settings.autoSyncAgentSessionTitle)
+                    .help("Automatically update default Agent tab titles from each Agent's native session name. Manually renamed tabs are always preserved.")
+
                 Toggle("Keep this Mac awake", isOn: $settings.preventIdleSleep)
                     .help("Prevent system idle sleep while CtrlX is running. The display can still turn off.")
             }

@@ -321,6 +321,10 @@ final public class MirrorWindowManager {
     /// Called when reconciliation changes a pane's Agent state or classification.
     /// The coordinator updates connected Viewers.
     public var onAgentProcessReconciliationChanged: (@MainActor @Sendable () async -> Void)?
+    /// Fires on every periodic (~10s) reconciliation pass, even when agent
+    /// identity/state did not change, so cache-validated background sync (such
+    /// as native session title updates) stays fresh (D4).
+    public var onPeriodicAgentReconciliationTick: (@MainActor @Sendable () async -> Void)?
     public var onQuestionsResolved: (@MainActor @Sendable (String) async -> Void)?
 
     /// Called when cold-start/background-session hydration establishes a new
@@ -1028,6 +1032,7 @@ final public class MirrorWindowManager {
                 if await self.reconcileAbortedOrFailedTurns() || questionsChanged {
                     await self.onAgentProcessReconciliationChanged?()
                 }
+                await self.onPeriodicAgentReconciliationTick?()
             }
         }
     }
@@ -1036,6 +1041,10 @@ final public class MirrorWindowManager {
     public func stopPeriodicAgentReconciliation() {
         agentReconciliationTask?.cancel()
         agentReconciliationTask = nil
+    }
+
+    func hasDetectedAgentProcess(inPane paneID: String) -> Bool {
+        lastDetectedAgentProcesses[paneID] != nil
     }
 
     func currentAgentBinding(forPane paneID: String) -> AgentProcessBinding? {
@@ -1595,6 +1604,7 @@ final public class MirrorWindowManager {
                 paneStates[paneID]?.claudeSessionID = nil
                 paneStates[paneID]?.telemetry = nil
                 rememberedAgentIdentities.removeValue(forKey: paneID)
+                clearVerifiedWriter(forPane: paneID)
                 changed = true
             }
             if verifiesWriter, verifiedSessionID == nil {

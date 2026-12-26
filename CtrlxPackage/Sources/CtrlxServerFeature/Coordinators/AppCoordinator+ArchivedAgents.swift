@@ -20,7 +20,11 @@ extension AppCoordinator {
         windowManager.onAgentSessionWillClear = { [weak self] pane in
             guard let self else { return }
             let cached = pane.workspaceIdentity.flatMap { self.recoveryAgentDescriptors[$0.paneID]?.descriptor }
-            self.archivedAgentTracker.noteAgentSessionWillClear(pane, descriptor: cached)
+            self.archivedAgentTracker.noteAgentSessionWillClear(
+                pane,
+                descriptor: cached,
+                autoFollowTitle: self.autoFollowTitleState(for: pane)
+            )
         }
 
         windowManager.onPanesWillPrune = { [weak self] prunedPanes in
@@ -90,9 +94,17 @@ extension AppCoordinator {
 
     // MARK: - Live Tracking & Background Capture
 
+    func autoFollowTitleState(for pane: PaneState) -> Bool? {
+        guard let info = tmuxService.panes.first(where: { $0.paneId == pane.paneId }) else { return nil }
+        return AgentTabAutoTitle.archivedAutoFollowTitle(
+            for: info,
+            extraPluginNames: autoTitlePluginPlaceholderNames()
+        )
+    }
+
     func observePaneForArchive(_ pane: PaneState) {
         let cached = pane.workspaceIdentity.flatMap { recoveryAgentDescriptors[$0.paneID]?.descriptor }
-        archivedAgentTracker.observeLivePane(pane, descriptor: cached)
+        archivedAgentTracker.observeLivePane(pane, descriptor: cached, autoFollowTitle: autoFollowTitleState(for: pane))
 
         guard
             let identity = pane.workspaceIdentity,
@@ -511,7 +523,12 @@ extension AppCoordinator {
             for pane in matchingPanes {
                 if let paneUUID = pane.workspaceIdentity?.paneID {
                     let cached = recoveryAgentDescriptors[paneUUID]?.descriptor
-                    archivedAgentTracker.observeLivePane(pane, descriptor: cached, now: snapshotNow)
+                    archivedAgentTracker.observeLivePane(
+                        pane,
+                        descriptor: cached,
+                        autoFollowTitle: autoFollowTitleState(for: pane),
+                        now: snapshotNow
+                    )
                 }
             }
             let beforeFingerprint = Self.closeArchiveFingerprints(for: matchingPanes, tracker: archivedAgentTracker)
@@ -626,7 +643,7 @@ extension AppCoordinator {
                 guard let paneUUID = pane.workspaceIdentity?.paneID else { continue }
                 if pane.agentSession != nil {
                     let cached = recoveryAgentDescriptors[paneUUID]?.descriptor
-                    archivedAgentTracker.observeLivePane(pane, descriptor: cached)
+                    archivedAgentTracker.observeLivePane(pane, descriptor: cached, autoFollowTitle: autoFollowTitleState(for: pane))
                 }
                 if archivedAgentTracker.trackedSession(forPane: paneUUID) != nil {
                     deferredNaturalExitPaneIDs.insert(paneUUID)
@@ -641,7 +658,7 @@ extension AppCoordinator {
             guard archivedAgentTracker.consumeNaturalExitEligibility(for: paneUUID) else { continue }
             if pane.agentSession != nil {
                 let cached = recoveryAgentDescriptors[paneUUID]?.descriptor
-                archivedAgentTracker.observeLivePane(pane, descriptor: cached)
+                archivedAgentTracker.observeLivePane(pane, descriptor: cached, autoFollowTitle: autoFollowTitleState(for: pane))
             }
             if let tracked = archivedAgentTracker.trackedSession(forPane: paneUUID) {
                 candidates.append((paneUUID, tracked))
@@ -744,7 +761,12 @@ extension AppCoordinator {
         for pane in panes {
             guard let paneUUID = pane.workspaceIdentity?.paneID else { continue }
             let cached = recoveryAgentDescriptors[paneUUID]?.descriptor
-            archivedAgentTracker.observeLivePane(pane, descriptor: cached, now: now)
+            archivedAgentTracker.observeLivePane(
+                pane,
+                descriptor: cached,
+                autoFollowTitle: autoFollowTitleState(for: pane),
+                now: now
+            )
         }
 
         // Fan out per-pane descriptor capture and transcript preview extraction concurrently
@@ -1249,12 +1271,21 @@ extension AppCoordinator {
                 ?? windowManager.paneStates.values.first(where: { $0.workspaceIdentity?.sessionID == targetRoomID })
                 .map { ($0.sessionName, $0.workspaceIdentity) }
 
+        let titleOrigin = AgentTabAutoTitle.restoreTitleOrigin(
+            windowTitle: windowTitle,
+            sourceTitle: record.summary.title,
+            autoFollowTitle: record.autoFollowTitle,
+            isFork: isFork,
+            extraPluginNames: autoTitlePluginPlaceholderNames()
+        )
+
         do {
             if let existing = existingRoomTarget {
                 createdPaneID = try await tmuxService.newWindow(
                     sessionName: existing.sessionName,
                     workingDirectory: preparation.workingDirectory,
                     windowName: windowTitle,
+                    titleOrigin: titleOrigin,
                     runCommand: agentLaunch?.command,
                     launchPayload: agentLaunch?.payload,
                     forceLoginShell: true,
@@ -1273,6 +1304,7 @@ extension AppCoordinator {
                     runCommand: agentLaunch?.command,
                     launchPayload: agentLaunch?.payload,
                     firstWindowName: windowTitle,
+                    firstWindowTitleOrigin: titleOrigin,
                     resourceSessionID: resource.id,
                     promptLaunch: promptLaunch
                 )
@@ -1292,6 +1324,7 @@ extension AppCoordinator {
                     runCommand: agentLaunch?.command,
                     launchPayload: agentLaunch?.payload,
                     firstWindowName: windowTitle,
+                    firstWindowTitleOrigin: titleOrigin,
                     restoredRoomID: targetRoomID,
                     promptLaunch: promptLaunch
                 )

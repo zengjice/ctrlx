@@ -61,6 +61,7 @@ final class AgentHandoffService {
     private let targetPlugins: @MainActor () async -> [TargetPluginInfo]
     private let launchTarget: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?) async throws -> LaunchedTarget
     private let launchTargetWithLease: (@MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?, AgentPromptFolderTrustLease?) async throws -> LaunchedTarget)?
+    private let launchTargetWithTitleOrigin: (@MainActor (AgentForkSource, String, TmuxWindowTitleOrigin, RoomLaunchPreparation, String, String?, AgentPromptFolderTrustLease?) async throws -> LaunchedTarget)?
     private let paneExists: @MainActor (String, WorkspacePaneIdentity?) async -> Bool
     private let discoverTarget: @MainActor (String, WorkspacePaneIdentity?, String) async throws -> TargetDiscovery
     private let sendMessage: @Sendable (AgentMessage, @escaping @Sendable () async throws -> Void) async throws -> AgentMessage?
@@ -86,6 +87,7 @@ final class AgentHandoffService {
         targetPlugins: @escaping @MainActor () async -> [TargetPluginInfo],
         launchTarget: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?) async throws -> LaunchedTarget,
         launchTargetWithLease: (@MainActor (AgentForkSource, String, RoomLaunchPreparation, String, String?, AgentPromptFolderTrustLease?) async throws -> LaunchedTarget)? = nil,
+        launchTargetWithTitleOrigin: (@MainActor (AgentForkSource, String, TmuxWindowTitleOrigin, RoomLaunchPreparation, String, String?, AgentPromptFolderTrustLease?) async throws -> LaunchedTarget)? = nil,
         paneExists: @escaping @MainActor (String, WorkspacePaneIdentity?) async -> Bool,
         discoverTarget: @escaping @MainActor (String, WorkspacePaneIdentity?, String) async throws -> TargetDiscovery,
         sendMessage: @escaping @Sendable (AgentMessage, @escaping @Sendable () async throws -> Void) async throws -> AgentMessage?,
@@ -103,6 +105,7 @@ final class AgentHandoffService {
         self.targetPlugins = targetPlugins
         self.launchTarget = launchTarget
         self.launchTargetWithLease = launchTargetWithLease
+        self.launchTargetWithTitleOrigin = launchTargetWithTitleOrigin
         self.paneExists = paneExists
         self.discoverTarget = discoverTarget
         self.readContext = readContext
@@ -550,6 +553,9 @@ final class AgentHandoffService {
         let windowName = request.windowName
             ?? request.worktree?.name
             ?? "\(targetInfo.displayName) \(isPortableSameAgent ? "fork" : "handoff")"
+        let titleOrigin: TmuxWindowTitleOrigin = (request.windowName?.isEmpty == false || request.worktree != nil)
+            ? .explicitManual
+            : .automaticFollowing
         do {
             let built = try AgentHandoffBuilder.build(AgentHandoffBuildInput(
                 handoffID: handoffID,
@@ -622,7 +628,17 @@ final class AgentHandoffService {
             }
             let trustLease = AgentPromptFolderTrustLease(deadline: ContinuousClock.now.advanced(by: readinessTimeout))
             folderTrustLeases[handoffID] = trustLease
-            if let launchTargetWithLease {
+            if let launchTargetWithTitleOrigin {
+                launched = try await launchTargetWithTitleOrigin(
+                    inspection.identity.source,
+                    windowName,
+                    titleOrigin,
+                    prepared,
+                    targetPluginID,
+                    request.targetProviderID,
+                    trustLease
+                )
+            } else if let launchTargetWithLease {
                 launched = try await launchTargetWithLease(
                     inspection.identity.source,
                     windowName,

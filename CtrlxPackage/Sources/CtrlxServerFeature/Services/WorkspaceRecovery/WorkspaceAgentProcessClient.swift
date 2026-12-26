@@ -425,7 +425,7 @@ enum WorkspaceAgentProcessArguments {
                 providerID = value
                 continue
             }
-            guard ["CODEX_HOME", "TRAE_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_DB", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR"].contains(name) else { continue }
+            guard ["CODEX_HOME", "TRAE_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_DB", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "PI_CODING_AGENT_DIR", "PI_CODING_AGENT_SESSION_DIR", "OMP_AGENT_DIR"].contains(name) else { continue }
             guard value.hasPrefix("/"), roots[name] == nil || roots[name] == value else {
                 throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
             }
@@ -510,6 +510,16 @@ enum WorkspaceAgentProcessArguments {
             }
         }
         let hasGeminiAPIKey = environment["GEMINI_API_KEY"]?.isEmpty == false
+        let isPi = execBase == "pi"
+            || arguments.first.map { URL(fileURLWithPath: $0).lastPathComponent == "pi" } == true
+        if isPi {
+            try applyPiArgumentRoots(arguments: arguments, roots: &roots)
+        }
+        let isOmp = execBase == "omp"
+            || arguments.first.map { URL(fileURLWithPath: $0).lastPathComponent == "omp" } == true
+        if isOmp {
+            try applyOmpArgumentRoots(arguments: arguments, environment: environment, roots: &roots)
+        }
         return Parsed(
             executable: executable,
             arguments: arguments,
@@ -518,5 +528,166 @@ enum WorkspaceAgentProcessArguments {
             environment: environment,
             hasGeminiAPIKey: hasGeminiAPIKey
         )
+    }
+
+    private static func validatedAbsoluteArgPath(_ value: String) throws -> String {
+        guard value.hasPrefix("/"), !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
+        }
+        return value
+    }
+
+    private static func recordConsistentPath(_ value: String, into current: inout String?) throws {
+        let valid = try validatedAbsoluteArgPath(value)
+        if let existing = current, URL(fileURLWithPath: existing).standardizedFileURL != URL(fileURLWithPath: valid).standardizedFileURL {
+            throw WorkspaceRecoveryError("The Agent configuration directory is not an unambiguous absolute path.")
+        }
+        current = valid
+    }
+
+    private static func applyPiArgumentRoots(arguments: [String], roots: inout [String: String]) throws {
+        var argAgentDir: String?
+        var argSessionDir: String?
+        var argIndex = 1
+        while argIndex < arguments.count {
+            let arg = arguments[argIndex]
+            if arg == "--" { break }
+            if arg == "--agent-dir" {
+                guard argIndex + 1 < arguments.count else {
+                    throw WorkspaceRecoveryError("The pi --agent-dir argument is incomplete.")
+                }
+                try recordConsistentPath(arguments[argIndex + 1], into: &argAgentDir)
+                argIndex += 2
+                continue
+            }
+            if arg.hasPrefix("--agent-dir=") {
+                try recordConsistentPath(String(arg.dropFirst("--agent-dir=".count)), into: &argAgentDir)
+                argIndex += 1
+                continue
+            }
+            if arg == "--session-dir" {
+                guard argIndex + 1 < arguments.count else {
+                    throw WorkspaceRecoveryError("The pi --session-dir argument is incomplete.")
+                }
+                try recordConsistentPath(arguments[argIndex + 1], into: &argSessionDir)
+                argIndex += 2
+                continue
+            }
+            if arg.hasPrefix("--session-dir=") {
+                try recordConsistentPath(String(arg.dropFirst("--session-dir=".count)), into: &argSessionDir)
+                argIndex += 1
+                continue
+            }
+            argIndex += 1
+        }
+        if let argAgentDir {
+            if let envAgentDir = roots["PI_CODING_AGENT_DIR"],
+               URL(fileURLWithPath: envAgentDir).standardizedFileURL != URL(fileURLWithPath: argAgentDir).standardizedFileURL {
+                throw WorkspaceRecoveryError("The pi configuration directory conflicts between --agent-dir and PI_CODING_AGENT_DIR.")
+            }
+            roots["PI_CODING_AGENT_DIR"] = argAgentDir
+        }
+        if let argSessionDir {
+            if let envSessionDir = roots["PI_CODING_AGENT_SESSION_DIR"],
+               URL(fileURLWithPath: envSessionDir).standardizedFileURL != URL(fileURLWithPath: argSessionDir).standardizedFileURL {
+                throw WorkspaceRecoveryError("The pi session directory conflicts between --session-dir and PI_CODING_AGENT_SESSION_DIR.")
+            }
+            roots["PI_CODING_AGENT_SESSION_DIR"] = argSessionDir
+        }
+    }
+
+    private static func applyOmpArgumentRoots(
+        arguments: [String],
+        environment: [String: String],
+        roots: inout [String: String]
+    ) throws {
+        var argProfile: String?
+        var argAgentDir: String?
+        var argSessionDir: String?
+        var argIndex = 1
+        while argIndex < arguments.count {
+            let arg = arguments[argIndex]
+            if arg == "--" { break }
+            if arg == "--profile" {
+                guard argIndex + 1 < arguments.count else {
+                    throw WorkspaceRecoveryError("The omp --profile argument is incomplete.")
+                }
+                let val = arguments[argIndex + 1]
+                guard val.wholeMatch(of: /[A-Za-z0-9._-]+/) != nil, val != ".", val != ".." else {
+                    throw WorkspaceRecoveryError("The omp --profile name is invalid.")
+                }
+                if let existing = argProfile, existing != val {
+                    throw WorkspaceRecoveryError("The omp --profile argument is ambiguous.")
+                }
+                argProfile = val
+                argIndex += 2
+                continue
+            }
+            if arg.hasPrefix("--profile=") {
+                let val = String(arg.dropFirst("--profile=".count))
+                guard val.wholeMatch(of: /[A-Za-z0-9._-]+/) != nil, val != ".", val != ".." else {
+                    throw WorkspaceRecoveryError("The omp --profile name is invalid.")
+                }
+                if let existing = argProfile, existing != val {
+                    throw WorkspaceRecoveryError("The omp --profile argument is ambiguous.")
+                }
+                argProfile = val
+                argIndex += 1
+                continue
+            }
+            if arg == "--agent-dir" {
+                guard argIndex + 1 < arguments.count else {
+                    throw WorkspaceRecoveryError("The omp --agent-dir argument is incomplete.")
+                }
+                try recordConsistentPath(arguments[argIndex + 1], into: &argAgentDir)
+                argIndex += 2
+                continue
+            }
+            if arg.hasPrefix("--agent-dir=") {
+                try recordConsistentPath(String(arg.dropFirst("--agent-dir=".count)), into: &argAgentDir)
+                argIndex += 1
+                continue
+            }
+            if arg == "--session-dir" {
+                guard argIndex + 1 < arguments.count else {
+                    throw WorkspaceRecoveryError("The omp --session-dir argument is incomplete.")
+                }
+                try recordConsistentPath(arguments[argIndex + 1], into: &argSessionDir)
+                argIndex += 2
+                continue
+            }
+            if arg.hasPrefix("--session-dir=") {
+                try recordConsistentPath(String(arg.dropFirst("--session-dir=".count)), into: &argSessionDir)
+                argIndex += 1
+                continue
+            }
+            argIndex += 1
+        }
+        if let argProfile {
+            let homePath: String
+            if let envHome = environment["HOME"], envHome.hasPrefix("/"), !envHome.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) {
+                homePath = envHome
+            } else {
+                homePath = FileManager.default.homeDirectoryForCurrentUser.path
+            }
+            let profileAgentDir = URL(fileURLWithPath: homePath)
+                .appendingPathComponent(".omp/profiles/\(argProfile)/agent")
+                .standardizedFileURL
+                .path
+            if let existing = argAgentDir, URL(fileURLWithPath: existing).standardizedFileURL != URL(fileURLWithPath: profileAgentDir).standardizedFileURL {
+                throw WorkspaceRecoveryError("The omp configuration directory conflicts between --profile and --agent-dir.")
+            }
+            argAgentDir = profileAgentDir
+        }
+        if let argAgentDir {
+            if let envAgentDir = roots["OMP_AGENT_DIR"],
+               URL(fileURLWithPath: envAgentDir).standardizedFileURL != URL(fileURLWithPath: argAgentDir).standardizedFileURL {
+                throw WorkspaceRecoveryError("The omp configuration directory conflicts between argv and OMP_AGENT_DIR.")
+            }
+            roots["OMP_AGENT_DIR"] = argAgentDir
+        }
+        if let argSessionDir {
+            roots["OMP_SESSION_DIR"] = argSessionDir
+        }
     }
 }

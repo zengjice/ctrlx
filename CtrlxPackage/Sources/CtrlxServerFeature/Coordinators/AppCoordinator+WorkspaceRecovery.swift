@@ -173,7 +173,7 @@ extension AppCoordinator {
                             WorkspaceAgentCapture.recordIdentity(proof, in: &pane)
                             if let cached = recoveryAgentDescriptors[pane.id], cached.source == identity, cached.runtimeID == proof.runtimeID {
                                 WorkspaceAgentCapture.record(cached.descriptor, identity: proof, in: &pane)
-                                archivedAgentTracker.observeLivePane(state, descriptor: cached.descriptor)
+                                archivedAgentTracker.observeLivePane(state, descriptor: cached.descriptor, autoFollowTitle: autoFollowTitleState(for: state))
                             } else {
                                 @Dependency(WorkspaceAgentProcessClient.self) var processes
                                 let invocation = try await processes.invocation(proof.processID, proof.runtimeID)
@@ -182,7 +182,7 @@ extension AppCoordinator {
                                     windowManager.paneStates[pane.runtimeID].flatMap(AgentForkSource.init(pane:)) == identity,
                                     identities.runtimeID(proof.processID) == proof.runtimeID else { continue }
                                 recoveryAgentDescriptors[pane.id] = (identity, proof.runtimeID, descriptor)
-                                archivedAgentTracker.observeLivePane(state, descriptor: descriptor)
+                                archivedAgentTracker.observeLivePane(state, descriptor: descriptor, autoFollowTitle: autoFollowTitleState(for: state))
                                 WorkspaceAgentCapture.record(descriptor, identity: proof, in: &pane)
                             }
                         } catch is CancellationError {

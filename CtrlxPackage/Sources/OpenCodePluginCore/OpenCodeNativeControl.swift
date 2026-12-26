@@ -24,6 +24,12 @@ public enum OpenCodeActiveSessionState: Sendable, Equatable {
     case unavailable
 }
 
+public enum OpenCodeSessionTitleReply: Sendable, Equatable {
+    case title(String)
+    case emptyOrNotFound
+    case unavailable
+}
+
 private struct OpenCodeControlStateFile: Decodable {
     let pid: Int32
     let state: String
@@ -47,6 +53,15 @@ public struct OpenCodeNativeControlClient: Sendable {
         _ processID: Int32,
         _ runtimeID: String
     ) -> OpenCodeActiveSessionState = { _, _ in
+        .unavailable
+    }
+
+    public var sessionTitle: @Sendable (
+        _ processID: Int32,
+        _ runtimeID: String,
+        _ sessionID: String,
+        _ timeout: TimeInterval
+    ) async -> OpenCodeSessionTitleReply = { _, _, _, _ in
         .unavailable
     }
 
@@ -101,6 +116,38 @@ extension OpenCodeNativeControlClient: DependencyKey {
     }, activeSessionAtLaunch: { processID, runtimeID in
         #if os(macOS)
             return readStateFileAtLaunch(processID: processID, runtimeID: runtimeID)
+        #else
+            return .unavailable
+        #endif
+    }, sessionTitle: { processID, _, sessionID, timeout in
+        #if os(macOS)
+            let dir = "/tmp/ctrlx-agent-ctl-\(getuid())"
+            let sockPath = "\(dir)/opencode-\(processID).sock"
+            guard verifyPrivateSocket(directory: dir, socketPath: sockPath) else {
+                return .unavailable
+            }
+            let effectiveTimeout = max(0.25, min(timeout, 2.0))
+            return await Task.detached(priority: .utility) {
+                guard let fd = connectVerifiedSocket(path: sockPath, expectedPID: processID, timeout: effectiveTimeout) else {
+                    return .unavailable
+                }
+                defer { close(fd) }
+                guard var payload = try? JSONSerialization.data(withJSONObject: ["action": "get", "sessionID": sessionID]) else {
+                    return .unavailable
+                }
+                payload.append(0x0A)
+                guard
+                    (try? writeAll(fd: fd, data: payload)) != nil,
+                    let data = readLine(fd: fd, maxBytes: 16_384),
+                    let reply = try? JSONDecoder().decode(OpenCodeControlReply.self, from: data) else {
+                    return .unavailable
+                }
+                guard reply.state == "ok", reply.sessionID == nil || reply.sessionID == sessionID else {
+                    return .emptyOrNotFound
+                }
+                let trimmed = reply.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return trimmed.isEmpty ? .emptyOrNotFound : .title(trimmed)
+            }.value
         #else
             return .unavailable
         #endif
@@ -194,6 +241,8 @@ extension OpenCodeNativeControlClient: DependencyKey {
     public static let testValue = Self(activeSession: { _, _, _ in
         .unavailable
     }, activeSessionAtLaunch: { _, _ in
+        .unavailable
+    }, sessionTitle: { _, _, _, _ in
         .unavailable
     }, rename: { _, _, _, _, _, _ in
         .unsupported(reason: "OpenCode native control socket is not configured.")

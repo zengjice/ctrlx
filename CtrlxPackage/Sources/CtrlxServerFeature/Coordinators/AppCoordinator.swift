@@ -185,6 +185,7 @@
         @ObservationIgnored let agentConfigWriteLock = AgentPaneConfigWriteLock()
         @ObservationIgnored var windowRenameRevisions: [UUID: UInt64] = [:]
         @ObservationIgnored var windowRenameTitles: [UUID: String] = [:]
+        @ObservationIgnored var agentTabAutoTitleCoordinator: AgentTabAutoTitleCoordinator?
         @ObservationIgnored var openCodeControlRuntimeByPane: [String: String] = [:]
         @ObservationIgnored var terminalInteractionProbeTasks: [TerminalInteractionProbeKey: Task<Void, Never>] = [:]
         @ObservationIgnored var pendingTerminalInteractionProbes: Set<TerminalInteractionProbeKey> = []
@@ -338,107 +339,27 @@
                 },
                 launch: { [weak self] source, windowName, prepared, providerID, creationID, inheritsSource in
                     guard let self else { throw OrbieSessionPlacement.NotStarted(reason: "Host is shutting down.") }
-                    if let creationID {
-                        try await validateOrbiterFork(creationID, source: source)
-                    }
-                    let sourcePreferences = source.workspaceIdentity.map {
-                        agentModelPreferences.preferences(for: .init(hostID: "local", windowID: $0.windowID))
-                    }
-                    let shortcutDefaults = inheritsSource
-                        ? sourcePreferences?.defaults ?? sourcePreferences?.hidden ?? .init()
-                        : forkAgentModelShortcuts(pluginID: source.pluginID, providerID: providerID)
-                    let vaultLaunch: TmuxService.PreparedVaultLaunch
-                    do {
-                        vaultLaunch = try await tmuxService.prepareVaultLaunch(prepared)
-                    } catch where creationID != nil {
-                        throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
-                    }
-                    let agentLaunch = vaultLaunch.agentLaunch
-                    let forkPromptLaunch: TmuxService.AgentPromptLaunchContext? = if
-                        agentLaunch != nil,
-                        let directory = prepared.workingDirectory,
-                        let forkConversationID = prepared.expectedConversationID {
-                        .init(pluginID: source.pluginID, mode: .fork(conversationID: forkConversationID), directory: directory)
-                    } else {
-                        nil
-                    }
-                    let paneID: String
-                    do {
-                        if let creationID {
-                            guard let placement = orbieSessionPlacement else { throw OrbieSessionPlacement.NotStarted(reason: "The Orbie room is unavailable.") }
-                            let identity = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
-                                try await validateOrbiterFork(creationID, source: source)
-                                let created: String
-                                let serverID: String
-                                if let session {
-                                    created = try await tmuxService.newWindow(
-                                        sessionName: session.name, workingDirectory: prepared.workingDirectory,
-                                        windowName: windowName, runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
-                                        forceLoginShell: true, expectedWorkspacePane: session.identity,
-                                        expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity, creationID: creationID,
-                                        promptLaunch: forkPromptLaunch
-                                    )
-                                    serverID = session.identity.serverID
-                                } else {
-                                    let new = try await tmuxService.createSession(
-                                        baseName: "Orbie", width: 120, height: 40, workingDirectory: prepared.workingDirectory,
-                                        runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
-                                        firstWindowName: windowName, creationID: creationID, sessionOptions: placement.sessionOptions,
-                                        expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity,
-                                        promptLaunch: forkPromptLaunch
-                                    )
-                                    created = new.paneId
-                                    serverID = new.serverID
-                                }
-                                return .init(paneID: created, scope: .init(hostID: placement.hostID, serverID: serverID), pluginID: source.pluginID)
-                            }
-                            try await vaultLaunch.awaitReady()
-                            await refreshOrbiterForkPlacement(.init(hostID: placement.hostID, paneID: identity.paneID), creationID: creationID)
-                            guard let current = tmuxService.panes.first(where: { $0.workspaceIdentity?.isSamePane(as: identity) == true }) else {
-                                throw AgentForkError("The Fork tab may have started. Refresh before retrying.")
-                            }
-                            paneID = current.paneId
-                        } else {
-                            paneID = try await tmuxService.newWindow(
-                                sessionName: source.sessionName, workingDirectory: prepared.workingDirectory,
-                                windowName: windowName, runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
-                                forceLoginShell: true, expectedWorkspacePane: source.workspaceIdentity, expectedSourcePaneID: source.paneID,
-                                creationID: creationID,
-                                promptLaunch: forkPromptLaunch
-                            )
-                            try await vaultLaunch.awaitReady()
-                        }
-                    } catch {
-                        vaultLaunch.cleanup()
-                        throw error
-                    }
-                    for attempt in 0..<PaneSurfaceRetry.attempts {
-                        let panes = await tmuxService.refreshPanes()
-                        windowManager.updatePaneStates(from: panes)
-                        if panes.contains(where: { $0.paneId == paneID }) {
-                            break
-                        }
-                        if attempt < PaneSurfaceRetry.attempts - 1 {
-                            try await Task.sleep(for: PaneSurfaceRetry.delay)
-                        }
-                    }
-                    if let captured = try? await tmuxService.captureWorkspacePane(target: paneID) {
-                        agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
-                        if inheritsSource, let sourcePreferences {
-                            agentModelPreferences.update(sourcePreferences.hidden, for: .init(hostID: "local", windowID: captured.identity.windowID))
-                        }
-                        let sourcePane = windowManager.paneStates[source.paneID]
-                        let customTitle = sourcePane?.customDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let sourceTitle = (customTitle?.isEmpty == false ? customTitle : nil) ?? sourcePane?.windowName ?? source.sessionName
-                        archivedAgentTracker.recordForkLineage(
-                            paneID: captured.identity.paneID,
-                            runtimePaneID: paneID,
-                            sourceTitle: sourceTitle,
-                            sourceSessionID: source.sessionID
-                        )
-                    }
-                    await connectedViewerManager?.pushSessionStateToAll()
-                    return paneID
+                    return try await launchForkedAgentTab(
+                        source: source,
+                        windowName: windowName,
+                        titleOrigin: creationID != nil ? .explicitManual : .automaticFollowing,
+                        prepared: prepared,
+                        providerID: providerID,
+                        creationID: creationID,
+                        inheritsSource: inheritsSource
+                    )
+                },
+                launchWithTitleOrigin: { [weak self] source, windowName, titleOrigin, prepared, providerID, creationID, inheritsSource in
+                    guard let self else { throw OrbieSessionPlacement.NotStarted(reason: "Host is shutting down.") }
+                    return try await launchForkedAgentTab(
+                        source: source,
+                        windowName: windowName,
+                        titleOrigin: titleOrigin,
+                        prepared: prepared,
+                        providerID: providerID,
+                        creationID: creationID,
+                        inheritsSource: inheritsSource
+                    )
                 },
                 prepareHandoff: { [weak self] source, expectedWorkspacePane in
                     await self?.agentHandoffService?.prepare(source, expectedWorkspacePane: expectedWorkspacePane)
@@ -451,6 +372,121 @@
                     return try await service.execute(request, expectedWorkspacePane: expectedWorkspacePane)
                 }
             )
+        }
+
+        private func launchForkedAgentTab(
+            source: AgentForkSource,
+            windowName: String,
+            titleOrigin: TmuxWindowTitleOrigin,
+            prepared: RoomLaunchPreparation,
+            providerID: String?,
+            creationID: UUID?,
+            inheritsSource: Bool
+        ) async throws -> String {
+            if let creationID {
+                try await validateOrbiterFork(creationID, source: source)
+            }
+            let sourcePreferences = source.workspaceIdentity.map {
+                agentModelPreferences.preferences(for: .init(hostID: "local", windowID: $0.windowID))
+            }
+            let shortcutDefaults = inheritsSource
+                ? sourcePreferences?.defaults ?? sourcePreferences?.hidden ?? .init()
+                : forkAgentModelShortcuts(pluginID: source.pluginID, providerID: providerID)
+            let vaultLaunch: TmuxService.PreparedVaultLaunch
+            do {
+                vaultLaunch = try await tmuxService.prepareVaultLaunch(prepared)
+            } catch where creationID != nil {
+                throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
+            }
+            let agentLaunch = vaultLaunch.agentLaunch
+            let forkPromptLaunch: TmuxService.AgentPromptLaunchContext? = if
+                agentLaunch != nil,
+                let directory = prepared.workingDirectory,
+                let forkConversationID = prepared.expectedConversationID {
+                .init(pluginID: source.pluginID, mode: .fork(conversationID: forkConversationID), directory: directory)
+            } else {
+                nil
+            }
+            let paneID: String
+            do {
+                if let creationID {
+                    guard let placement = orbieSessionPlacement else { throw OrbieSessionPlacement.NotStarted(reason: "The Orbie room is unavailable.") }
+                    let identity = try await placement.launch(anchor: orbieSessionAnchor) { [self] session in
+                        try await validateOrbiterFork(creationID, source: source)
+                        let created: String
+                        let serverID: String
+                        if let session {
+                            created = try await tmuxService.newWindow(
+                                sessionName: session.name, workingDirectory: prepared.workingDirectory,
+                                windowName: windowName, titleOrigin: .explicitManual,
+                                runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
+                                forceLoginShell: true, expectedWorkspacePane: session.identity,
+                                expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity, creationID: creationID,
+                                promptLaunch: forkPromptLaunch
+                            )
+                            serverID = session.identity.serverID
+                        } else {
+                            let new = try await tmuxService.createSession(
+                                baseName: "Orbie", width: 120, height: 40, workingDirectory: prepared.workingDirectory,
+                                runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
+                                firstWindowName: windowName, firstWindowTitleOrigin: .explicitManual,
+                                creationID: creationID, sessionOptions: placement.sessionOptions,
+                                expectedSourcePaneID: source.paneID, expectedSourceIdentity: source.workspaceIdentity,
+                                promptLaunch: forkPromptLaunch
+                            )
+                            created = new.paneId
+                            serverID = new.serverID
+                        }
+                        return .init(paneID: created, scope: .init(hostID: placement.hostID, serverID: serverID), pluginID: source.pluginID)
+                    }
+                    try await vaultLaunch.awaitReady()
+                    await refreshOrbiterForkPlacement(.init(hostID: placement.hostID, paneID: identity.paneID), creationID: creationID)
+                    guard let current = tmuxService.panes.first(where: { $0.workspaceIdentity?.isSamePane(as: identity) == true }) else {
+                        throw AgentForkError("The Fork tab may have started. Refresh before retrying.")
+                    }
+                    paneID = current.paneId
+                } else {
+                    paneID = try await tmuxService.newWindow(
+                        sessionName: source.sessionName, workingDirectory: prepared.workingDirectory,
+                        windowName: windowName, titleOrigin: titleOrigin,
+                        runCommand: agentLaunch?.command, launchPayload: agentLaunch?.payload,
+                        forceLoginShell: true, expectedWorkspacePane: source.workspaceIdentity, expectedSourcePaneID: source.paneID,
+                        creationID: creationID,
+                        promptLaunch: forkPromptLaunch
+                    )
+                    try await vaultLaunch.awaitReady()
+                }
+            } catch {
+                vaultLaunch.cleanup()
+                throw error
+            }
+            for attempt in 0..<PaneSurfaceRetry.attempts {
+                let panes = await tmuxService.refreshPanes()
+                windowManager.updatePaneStates(from: panes)
+                if panes.contains(where: { $0.paneId == paneID }) {
+                    break
+                }
+                if attempt < PaneSurfaceRetry.attempts - 1 {
+                    try await Task.sleep(for: PaneSurfaceRetry.delay)
+                }
+            }
+            if let captured = try? await tmuxService.captureWorkspacePane(target: paneID) {
+                agentModelPreferences.initialize(.init(pane: captured.identity, defaults: shortcutDefaults), hostID: "local")
+                if inheritsSource, let sourcePreferences {
+                    agentModelPreferences.update(sourcePreferences.hidden, for: .init(hostID: "local", windowID: captured.identity.windowID))
+                }
+                let sourcePane = windowManager.paneStates[source.paneID]
+                let customTitle = sourcePane?.customDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sourceTitle = (customTitle?.isEmpty == false ? customTitle : nil) ?? sourcePane?.windowName ?? source.sessionName
+                archivedAgentTracker.recordForkLineage(
+                    paneID: captured.identity.paneID,
+                    runtimePaneID: paneID,
+                    sourceTitle: sourceTitle,
+                    sourceSessionID: source.sessionID
+                )
+            }
+            await connectedViewerManager?.pushSessionStateToAll()
+            return paneID
         }
 
         func prepareAgentFork(_ source: AgentForkSource, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws -> AgentForkPreparation {
@@ -811,6 +847,7 @@
             await initializeServices()
             await setupPluginRuntime()
             setupArchivedAgents()
+            setupAgentTabAutoTitle()
             await setupAPIServer()
             await setupWorkspaceRecovery()
             await setupConnectedViewerManager()
@@ -882,6 +919,7 @@
         /// how this is invoked.
         public func shutdown() async {
             stopSleepPrevention()
+            stopAgentTabAutoTitle()
             orbiePanel.stop()
             async let ipaShutdown: Void = shutdownStage("ipa-installer") { await IPAInstaller.shared.shutdown() }
             agentWorkflowAgentService = nil
@@ -1122,6 +1160,9 @@
                 },
                 shouldSuppressAgentCompletion: { [weak self] event, peer in
                     await self?.suppressesWorkflowAgentCompletion(event, peer: peer) ?? false
+                },
+                onSessionTitleChanged: { [weak self] event, peer in
+                    await self?.handleAdvisorySessionTitleChanged(event, peer: peer)
                 },
                 nativePermissionCheck: { [weak self] event, request, eligible in
                     await self?.windowManager.nativePermissionDecision(event, request: request, eligible: eligible) ?? false
@@ -2311,6 +2352,7 @@
             } else {
                 false
             }
+            let previousSessionID = tmuxPane.flatMap { windowManager.paneStates[$0]?.claudeSessionID }
             windowManager.applyState(
                 pluginID: pluginID,
                 sessionID: sessionID,
@@ -2378,6 +2420,17 @@
                 await clearWorkflowResolvedQuestionIfNeeded(forPane: paneID)
             }
             await connectedViewerManager?.pushSessionStateToAll()
+            if let paneID = tmuxPane, !paneID.isEmpty {
+                let shouldTriggerAutoTitle: Bool = switch state {
+                case .doneWorking, .idle:
+                    true
+                default:
+                    previousSessionID != sessionID
+                }
+                if shouldTriggerAutoTitle {
+                    agentTabAutoTitleCoordinator?.scheduleForPane(paneID, withFollowUpRechecks: true)
+                }
+            }
             // The two pushes above only reach *connected* viewers over the live
             // WebSocket. When this state change CLEARS attention (the agent
             // resumed on its own, or the user answered in the Mac terminal while
@@ -3174,27 +3227,13 @@
             }
         }
 
-        /// Starts the API socket server, wires router callbacks, and configures env vars.
-        private func setupAPIServer() async {
-            let manager = editorSessionManager
-
-            // When editor sessions change, push updated state to viewers
-            manager.onSessionChanged = { [weak self] in
-                await self?.connectedViewerManager?.pushSessionStateToAll()
-            }
-
-            // Wire router callbacks to services
+        /// Builds the live CLI API request router wired to this coordinator's services.
+        func makeAPIRouter() -> LiveAPIRequestRouter {
             let tmux = tmuxService
             let winManager = windowManager
             let editorManager = editorSessionManager
-            editorManager.currentPaneIdentity = { [weak tmux] paneID in
-                tmux?.panes.first(where: { $0.paneId == paneID })?.workspaceIdentity
-            }
-            editorManager.onSessionInvalidated = { [weak self] editor, text in
-                self?.recoveredWorkspaceDrafts.retainInvalidatedEditor(editor, text: text)
-            }
             let notificationService = terminalNotificationService
-            let router = LiveAPIRequestRouter(
+            return LiveAPIRequestRouter(
                 onSessionList: { [tmux, winManager] in
                     await MainActor.run {
                         let panes = tmux.panes
@@ -3460,10 +3499,12 @@
                 onWindowCreate: { [tmux] sessionId, path, paneId, name in
                     let target = try await Self.resolveSessionTarget(sessionId: sessionId, paneId: paneId, tmux: tmux, method: "window.create", allowUnattached: true)
                     let workingDirectory = path ?? FileManager.default.homeDirectoryForCurrentUser.path
+                    let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(explicitName: name)
                     let newPaneId = try await tmux.newWindow(
                         sessionName: target.info.sessionName,
                         workingDirectory: workingDirectory,
-                        windowName: name,
+                        windowName: initialTitle.name,
+                        titleOrigin: initialTitle.origin,
                         expectedWorkspacePane: target.identity
                     )
                     let created = try await tmux.captureWorkspacePane(target: newPaneId, expectedServerID: target.identity.serverID)
@@ -3997,7 +4038,15 @@
                     )
                     let effectiveLaunch = finalPrep.launch
                     let workingDir = finalPrep.workingDirectory ?? URL(fileURLWithPath: path).standardizedFileURL.path
-                    let resolvedWindowName = windowName ?? worktree?.name ?? effectiveLaunch?.command ?? pluginID
+                    let extraPluginNames = await MainActor.run { self.autoTitlePluginPlaceholderNames() }
+                    let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(
+                        explicitName: windowName,
+                        worktreeName: worktree?.name,
+                        hasWorktree: worktree != nil,
+                        launch: effectiveLaunch,
+                        fallbackName: pluginID,
+                        extraPluginNames: extraPluginNames
+                    )
                     if let roomName, !roomName.isEmpty, let target = existingRoomTarget {
                         #if os(macOS)
                             var vaultLaunch: TmuxService.PreparedVaultLaunch?
@@ -4013,7 +4062,8 @@
                             let newPaneId = try await tmux.newWindow(
                                 sessionName: roomName,
                                 workingDirectory: workingDir,
-                                windowName: resolvedWindowName,
+                                windowName: initialTitle.name,
+                                titleOrigin: initialTitle.origin,
                                 runCommand: agentLaunch?.command,
                                 launchPayload: agentLaunch?.payload,
                                 expectedWorkspacePane: target.identity,
@@ -4063,7 +4113,8 @@
                             workingDirectory: workingDir,
                             runCommand: agentLaunch?.command,
                             launchPayload: agentLaunch?.payload,
-                            firstWindowName: resolvedWindowName,
+                            firstWindowName: initialTitle.name ?? pluginID,
+                            firstWindowTitleOrigin: initialTitle.origin,
                             promptLaunch: agentLaunch != nil ? .init(pluginID: pluginID, mode: .fresh, directory: workingDir) : nil
                         )
                         #if os(macOS)
@@ -4303,6 +4354,25 @@
                     return results
                 }
             )
+        }
+
+        /// Starts the API socket server, wires router callbacks, and configures env vars.
+        private func setupAPIServer() async {
+            let manager = editorSessionManager
+
+            // When editor sessions change, push updated state to viewers
+            manager.onSessionChanged = { [weak self] in
+                await self?.connectedViewerManager?.pushSessionStateToAll()
+            }
+
+            let editorManager = editorSessionManager
+            editorManager.currentPaneIdentity = { [weak tmuxService] paneID in
+                tmuxService?.panes.first(where: { $0.paneId == paneID })?.workspaceIdentity
+            }
+            editorManager.onSessionInvalidated = { [weak self] editor, text in
+                self?.recoveredWorkspaceDrafts.retainInvalidatedEditor(editor, text: text)
+            }
+            let router = makeAPIRouter()
             liveRouter = router
 
             // Set the router as the request handler on the socket server
@@ -5657,6 +5727,11 @@
                 await self?.reconcileWorkflowApprovalNotifications()
                 await connectionManager?.pushSessionStateToAll()
                 await self?.broadcastBadgeDecreaseIfNeeded()
+                self?.agentTabAutoTitleCoordinator?.sweepEligibleWindows()
+            }
+
+            windowManager.onPeriodicAgentReconciliationTick = { [weak self] in
+                self?.agentTabAutoTitleCoordinator?.sweepEligibleWindows()
             }
         }
 
@@ -6064,7 +6139,13 @@
                     do {
                         let agentLaunch = vaultLaunch.agentLaunch
                         let workingDirectory = preparation.workingDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
-                        let firstWindowName = worktree?.name ?? preparation.launch?.command ?? pluginID
+                        let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(
+                            explicitName: nil,
+                            worktreeName: worktree?.name,
+                            hasWorktree: worktree != nil,
+                            launch: preparation.launch,
+                            fallbackName: pluginID
+                        )
                         let created = try await tmux.createSession(
                             baseName: baseName,
                             width: 200,
@@ -6072,7 +6153,8 @@
                             workingDirectory: workingDirectory,
                             runCommand: agentLaunch?.command,
                             launchPayload: agentLaunch?.payload,
-                            firstWindowName: firstWindowName,
+                            firstWindowName: initialTitle.name ?? pluginID,
+                            firstWindowTitleOrigin: initialTitle.origin,
                             reuseIfExists: ifMissing,
                             promptLaunch: (agentLaunch != nil && preparation.launch != nil)
                                 ? .init(pluginID: pluginID, mode: .fresh, directory: workingDirectory)
@@ -6212,9 +6294,13 @@
                 // launch command so the tab matches what's running; when
                 // auto-run is off (`launch` is nil) fall back to the plugin's
                 // CLI binary name ("claude") rather than the dashed plugin id.
-                let firstWindowName = spec.windowName ?? spec.worktree?.name ?? (spec.workingDirectory != nil
-                    ? (launch?.command ?? defaultCommand ?? spec.pluginID)
-                    : "terminal 1")
+                let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(
+                    explicitName: spec.windowName,
+                    worktreeName: spec.worktree?.name,
+                    hasWorktree: spec.worktree != nil,
+                    launch: spec.workingDirectory != nil ? launch : nil,
+                    fallbackName: spec.workingDirectory != nil ? (defaultCommand ?? spec.pluginID) : "terminal 1"
+                )
                 let created = try await tmuxService.createSession(
                     baseName: spec.sessionName,
                     width: spec.width,
@@ -6223,7 +6309,8 @@
                     runCommand: agentLaunch?.command,
                     extraEnvironment: extraEnvironment,
                     launchPayload: agentLaunch?.payload,
-                    firstWindowName: firstWindowName,
+                    firstWindowName: initialTitle.name ?? "terminal 1",
+                    firstWindowTitleOrigin: initialTitle.origin,
                     reuseIfExists: spec.ifMissing == true,
                     promptLaunch: (agentLaunch != nil && launch != nil)
                         ? .init(pluginID: spec.pluginID, mode: .fresh, directory: workingDirectory)

@@ -419,6 +419,7 @@
                         sessionName: sessionName,
                         workingDirectory: windowDir,
                         windowName: windowName,
+                        titleOrigin: (windowName?.isEmpty == false) ? .explicitManual : .automaticDefault,
                         windowIndex: window.index,
                         expectedWorkspacePane: bootstrap.identity
                     )

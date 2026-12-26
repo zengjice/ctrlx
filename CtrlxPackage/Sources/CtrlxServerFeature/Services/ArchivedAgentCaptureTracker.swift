@@ -41,6 +41,7 @@ final class ArchivedAgentCaptureTracker {
         var descriptor: AgentResumeDescriptor?
         var lastActiveAt: Date
         var agentExited: Bool
+        var autoFollowTitle: Bool? = nil
     }
 
     private var trackedByPane: [UUID: TrackedSession] = [:]
@@ -82,6 +83,7 @@ final class ArchivedAgentCaptureTracker {
     func observeLivePane(
         _ pane: PaneState,
         descriptor: AgentResumeDescriptor? = nil,
+        autoFollowTitle: Bool? = nil,
         now: Date = Date()
     ) {
         guard let identity = pane.workspaceIdentity else { return }
@@ -101,7 +103,7 @@ final class ArchivedAgentCaptureTracker {
             AgentForkSource.isValidSessionID(rawSessionID, pluginID: session.pluginID) else {
             // Keep exited snapshot if the pane merely dropped back to shell; otherwise ignore empty panes.
             if var existing = trackedByPane[paneUUID], existing.agentExited {
-                updateMutableRoomMetadata(&existing, from: pane)
+                updateMutableRoomMetadata(&existing, from: pane, autoFollowTitle: autoFollowTitle)
                 trackedByPane[paneUUID] = existing
             }
             return
@@ -153,6 +155,9 @@ final class ArchivedAgentCaptureTracker {
                 existing.hasConversationEvidence = existing.hasConversationEvidence || evidence
                 existing.lastActiveAt = max(existing.lastActiveAt, pane.lastAgentActivityAt ?? now)
                 existing.agentExited = false
+                if let autoFollowTitle {
+                    existing.autoFollowTitle = autoFollowTitle
+                }
                 trackedByPane[paneUUID] = existing
                 return
             }
@@ -183,7 +188,8 @@ final class ArchivedAgentCaptureTracker {
             hasConversationEvidence: evidence,
             descriptor: validDescriptor,
             lastActiveAt: pane.lastAgentActivityAt ?? now,
-            agentExited: false
+            agentExited: false,
+            autoFollowTitle: autoFollowTitle
         )
     }
 
@@ -237,8 +243,13 @@ final class ArchivedAgentCaptureTracker {
 
     /// Invoked right BEFORE `MirrorWindowManager.clearAgentSessionState` clears `pane.agentSession`
     /// so `/exit` followed by tab close retains the verified conversation binding.
-    func noteAgentSessionWillClear(_ pane: PaneState, descriptor: AgentResumeDescriptor? = nil, now: Date = Date()) {
-        observeLivePane(pane, descriptor: descriptor, now: now)
+    func noteAgentSessionWillClear(
+        _ pane: PaneState,
+        descriptor: AgentResumeDescriptor? = nil,
+        autoFollowTitle: Bool? = nil,
+        now: Date = Date()
+    ) {
+        observeLivePane(pane, descriptor: descriptor, autoFollowTitle: autoFollowTitle, now: now)
         guard let paneUUID = pane.workspaceIdentity?.paneID else { return }
         if var tracked = trackedByPane[paneUUID] {
             tracked.agentExited = true
@@ -327,7 +338,11 @@ final class ArchivedAgentCaptureTracker {
             canResume: canResume,
             canFork: canFork
         )
-        return ArchivedAgentRecord(summary: summary, descriptor: descriptor)
+        return ArchivedAgentRecord(
+            summary: summary,
+            descriptor: descriptor,
+            autoFollowTitle: tracked.autoFollowTitle
+        )
     }
 
     // MARK: - Bounded Off-MainActor Transcript Preview Extraction
@@ -541,7 +556,7 @@ final class ArchivedAgentCaptureTracker {
 
     // MARK: - Private Helpers
 
-    private func updateMutableRoomMetadata(_ tracked: inout TrackedSession, from pane: PaneState) {
+    private func updateMutableRoomMetadata(_ tracked: inout TrackedSession, from pane: PaneState, autoFollowTitle: Bool? = nil) {
         if let identity = pane.workspaceIdentity {
             tracked.roomID = identity.sessionID
         }
@@ -554,6 +569,9 @@ final class ArchivedAgentCaptureTracker {
         }
         if let branch = pane.gitBranch, !branch.isEmpty {
             tracked.gitBranch = branch
+        }
+        if let autoFollowTitle {
+            tracked.autoFollowTitle = autoFollowTitle
         }
     }
 

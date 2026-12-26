@@ -523,7 +523,8 @@ extension AppCoordinator {
                 if let session {
                     let paneID = try await tmuxService.newWindow(
                         sessionName: session.name, workingDirectory: descriptor.projectPath,
-                        windowName: windowTitle, runCommand: launch.command, launchPayload: launch.payload,
+                        windowName: windowTitle, titleOrigin: .explicitManual,
+                        runCommand: launch.command, launchPayload: launch.payload,
                         expectedWorkspacePane: session.identity, creationID: creationID,
                         promptLaunch: promptLaunch
                     )
@@ -532,6 +533,7 @@ extension AppCoordinator {
                 let created = try await tmuxService.createSession(
                     baseName: "Orbie", width: 120, height: 40, workingDirectory: descriptor.projectPath,
                     runCommand: launch.command, launchPayload: launch.payload, firstWindowName: windowTitle,
+                    firstWindowTitleOrigin: .explicitManual,
                     creationID: creationID, sessionOptions: placement.sessionOptions,
                     promptLaunch: promptLaunch
                 )

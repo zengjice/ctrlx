@@ -81,6 +81,7 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Show status bar", tab: .general, section: .behavior),
         .init(title: "Allow external CLI write commands", tab: .general, section: .cli, keywords: "cli socket operator script write automation 命令行 脚本 写入"),
         .init(title: "Auto-copy selected text", tab: .general, section: .behavior, keywords: "clipboard 复制"),
+        .init(title: "Auto-sync tab titles from Agent sessions", tab: .general, section: .behavior, keywords: "auto rename tab title session name agent 自动 重命名 标题 会话 名称 标签页"),
         .init(title: "Keep this Mac awake", tab: .general, section: .behavior, keywords: "prevent idle sleep 防休眠 休眠 睡眠"),
         .init(title: "Workspace Recovery", tab: .general, section: .recovery, keywords: "restore startup 恢复"),
         .init(title: "tmux Configuration", tab: .general, section: .tmux, keywords: "command path socket restart 路径"),

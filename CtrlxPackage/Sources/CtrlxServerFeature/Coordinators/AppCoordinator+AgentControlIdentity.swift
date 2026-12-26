@@ -228,7 +228,7 @@ extension AppCoordinator {
         )
     }
 
-    private func queryOpenCodeActiveSession(
+    func queryOpenCodeActiveSession(
         paneID: String,
         processID: Int32,
         runtimeID: String,
@@ -496,6 +496,7 @@ extension AppCoordinator {
         for windowID in activePrunedWindowIDs {
             windowRenameRevisions.removeValue(forKey: windowID)
             windowRenameTitles.removeValue(forKey: windowID)
+            agentTabAutoTitleCoordinator?.cancel(windowID: windowID)
         }
         agentModelDisplayCache.prune(
             hostID: "local",
