@@ -188,6 +188,7 @@ public struct ChatPageSnapshot: Sendable {
     public var historyPageID: UUID?
     public let canSendWhileBusy: Bool
     public let supportsWorkingModelSwitch: Bool
+    public let supportsStagedAttachmentPreview: Bool
     public let followUpParentID: UUID?
     public let inputIssue: String?
     public let pendingMessage: AgentChatPendingMessage?
@@ -240,6 +241,7 @@ public struct ChatPageSnapshot: Sendable {
         historyPageID: UUID? = nil,
         canSendWhileBusy: Bool = false,
         supportsWorkingModelSwitch: Bool = false,
+        supportsStagedAttachmentPreview: Bool = false,
         followUpParentID: UUID? = nil,
         inputIssue: String? = nil,
         pendingMessage: AgentChatPendingMessage? = nil,
@@ -280,6 +282,7 @@ public struct ChatPageSnapshot: Sendable {
         self.historyPageID = historyPageID
         self.canSendWhileBusy = canSendWhileBusy
         self.supportsWorkingModelSwitch = supportsWorkingModelSwitch
+        self.supportsStagedAttachmentPreview = supportsStagedAttachmentPreview
         self.followUpParentID = followUpParentID
         self.inputIssue = inputIssue
         self.pendingMessage = pendingMessage
@@ -339,6 +342,7 @@ public struct ChatPageSnapshot: Sendable {
             historyPageID: agent.historyPageID,
             canSendWhileBusy: agent.canSendWhileBusy == true,
             supportsWorkingModelSwitch: agent.supportsWorkingModelSwitch == true,
+            supportsStagedAttachmentPreview: agent.supportsStagedAttachmentPreview == true,
             followUpParentID: agent.followUpParentID,
             inputIssue: agent.inputIssue,
             pendingMessage: agent.pendingMessage,
@@ -383,6 +387,7 @@ public struct ChatPageSnapshot: Sendable {
                 historyPageID: chat.historyPageID,
                 canSendWhileBusy: chat.canSendWhileBusy == true,
                 supportsWorkingModelSwitch: chat.supportsWorkingModelSwitch == true,
+                supportsStagedAttachmentPreview: orbie.supports(.stagedAttachmentPreview) || chat.supportsStagedAttachmentPreview == true,
                 followUpParentID: chat.followUpParentID,
                 inputIssue: chat.inputIssue,
                 pendingMessage: chat.pendingMessage,
@@ -435,6 +440,7 @@ public struct ChatPageSnapshot: Sendable {
             historyPageID: nil,
             canSendWhileBusy: inner?.canSendWhileBusy == true,
             supportsWorkingModelSwitch: (inner?.supportsWorkingModelSwitch ?? orbie.supportsWorkingModelSwitch) == true,
+            supportsStagedAttachmentPreview: orbie.supports(.stagedAttachmentPreview),
             followUpParentID: inner?.followUpParentID,
             inputIssue: roleIssue,
             pendingMessage: inner?.pendingMessage ?? orbie.pendingMessage,
@@ -532,6 +538,7 @@ public struct ChatSessionAdapter {
     public let openTerminal: @MainActor () -> Void
     public let openFileReference: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)?
     public let loadArtifact: @MainActor (UUID, String, ChatArtifactKind, ChatPageSnapshot) async throws -> Data
+    public let loadStagedAttachment: (@MainActor (UUID, String, ChatPageSnapshot) async throws -> Data?)?
     public let onCustomAction: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)?
     public let remoteHostID: @MainActor (ChatPageSnapshot) -> String?
     public let loadCachedPreview: @MainActor (ChatPaginationState, ChatPageSnapshot?) -> ChatPageSnapshot?
@@ -590,6 +597,7 @@ public struct ChatSessionAdapter {
         loadArtifact: @escaping @MainActor (UUID, String, ChatArtifactKind, ChatPageSnapshot) async throws -> Data = { _, _, _, _ in
             throw AgentWorkflowError("The original Agent workspace is unavailable.")
         },
+        loadStagedAttachment: (@MainActor (UUID, String, ChatPageSnapshot) async throws -> Data?)? = nil,
         onCustomAction: (@MainActor (UUID, String, ChatPageSnapshot) -> Void)? = nil,
         remoteHostID: @escaping @MainActor (ChatPageSnapshot) -> String? = { _ in nil },
         loadCachedPreview: @escaping @MainActor (ChatPaginationState, ChatPageSnapshot?) -> ChatPageSnapshot? = { _, _ in nil },
@@ -645,6 +653,7 @@ public struct ChatSessionAdapter {
         self.openTerminal = openTerminal
         self.openFileReference = openFileReference
         self.loadArtifact = loadArtifact
+        self.loadStagedAttachment = loadStagedAttachment
         self.onCustomAction = onCustomAction
         self.remoteHostID = remoteHostID
         self.loadCachedPreview = loadCachedPreview
@@ -692,6 +701,11 @@ public struct ChatSessionAdapter {
             }
             let source = try fileSource(instance)
             return try await artifactReader.load(path, messageID: id, instance: instance, context: context, source: source)
+        }
+        let loadStagedAttachment: @MainActor (UUID, String, ChatPageSnapshot) async throws -> Data? = { id, path, state in
+            guard endpoint.isReady, endpoint.isSupported, state.supportsStagedAttachmentPreview, let instance = state.instance else { return nil }
+            let response = try await endpoint.request(.stagedAttachment(messageID: id, path: path), instance: instance)
+            return response.stagedAttachmentData
         }
         let loadSnapshot: @MainActor (ChatPaginationState, ChatPageSnapshot?, UUID?, OrbieChatHistorySource?, Bool, Bool) async throws -> ChatPageSnapshot? = { pagination, previousPage, fallbackHostID, _, controlsOnly, measureOpen in
             let response = try await endpoint.request(
@@ -792,6 +806,7 @@ public struct ChatSessionAdapter {
             acknowledge: endpoint.acknowledge,
             openTerminal: openTerminal,
             loadArtifact: loadArtifact,
+            loadStagedAttachment: loadStagedAttachment,
             remoteHostID: { state in
                 guard let instance = state.instance, let fileSource, let source = try? fileSource(instance), source.id != "local" else { return nil }
                 return source.id
@@ -883,6 +898,19 @@ public struct ChatSessionAdapter {
             openTerminal: openTerminal,
             openFileReference: openFileReference,
             loadArtifact: loadArtifact,
+            loadStagedAttachment: { id, path, state in
+                negotiation.resetIfNeeded(generation: endpoint.generation)
+                guard endpoint.isReady, endpoint.isSupported, negotiation.supports(.stagedAttachmentPreview) else { return nil }
+                let response = try await endpoint.request(
+                    .chat(conversationID: conversationID, .stagedAttachment(messageID: id, path: path)),
+                    hostID: state.hostID,
+                    creationID: state.creationID,
+                    instance: state.source == .native ? state.instance : nil,
+                    chatProtocol: AgentChatWire.version,
+                    historySource: state.source
+                )
+                return response.stagedAttachmentData
+            },
             onCustomAction: onCustomAction,
             remoteHostID: { _ in endpoint.isLocal ? nil : endpoint.id },
             loadCachedPreview: { pagination, previous in

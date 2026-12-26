@@ -32,9 +32,11 @@
         let onAction: (UUID, String) -> Void
         let onReference: (UUID, String) -> Void
         let imageLoader: (UUID, String) async throws -> Data
+        let userAttachmentImageLoader: ((UUID, String) async throws -> Data?)?
         let htmlLoader: (UUID, String) async throws -> Data
         let markdownLoader: ((UUID, String) async throws -> Data)?
         let mermaidLoader: ((UUID, String) async throws -> Data)?
+        let attachmentPreviewToken: String
         let onHeight: (CGFloat) -> Void
         let onRendered: (() -> Void)?
         let onLoadEarlier: (@MainActor () async -> Void)?
@@ -56,6 +58,7 @@
             onAction: @escaping (UUID, String) -> Void,
             onReference: @escaping (UUID, String) -> Void,
             imageLoader: @escaping (UUID, String) async throws -> Data,
+            userAttachmentImageLoader: ((UUID, String) async throws -> Data?)? = nil,
             htmlLoader: @escaping (UUID, String) async throws -> Data,
             markdownLoader: ((UUID, String) async throws -> Data)? = nil,
             mermaidLoader: ((UUID, String) async throws -> Data)? = nil,
@@ -70,7 +73,8 @@
             defaultFollow: Bool = true,
             pendingStatus: RichChatPendingStatus = .working,
             plainReplies: Bool = true,
-            inputPreviewIDs: Set<UUID> = []
+            inputPreviewIDs: Set<UUID> = [],
+            attachmentPreviewToken: String = ""
         ) {
             self.messages = messages
             self.title = title
@@ -81,10 +85,12 @@
             self.defaultFollow = defaultFollow
             self.plainReplies = plainReplies
             self.inputPreviewIDs = inputPreviewIDs
+            self.attachmentPreviewToken = attachmentPreviewToken
             self.pendingStatus = pendingStatus
             self.onAction = onAction
             self.onReference = onReference
             self.imageLoader = imageLoader
+            self.userAttachmentImageLoader = userAttachmentImageLoader
             self.htmlLoader = htmlLoader
             self.markdownLoader = markdownLoader
             self.mermaidLoader = mermaidLoader
@@ -102,6 +108,7 @@
             let dark: Bool
             let pendingStatus: RichChatPendingStatus
             let inputPreviewIDs: Set<UUID>
+            let attachmentPreviewToken: String
             let latestRequestID: UUID?
             let scrollKey: String?
             let defaultFollow: Bool
@@ -110,7 +117,8 @@
         public var body: some View {
             let input = RenderInput(
                 messages: messages, title: title, dark: colorScheme == .dark, pendingStatus: pendingStatus,
-                inputPreviewIDs: inputPreviewIDs, latestRequestID: latestRequestID,
+                inputPreviewIDs: inputPreviewIDs, attachmentPreviewToken: attachmentPreviewToken,
+                latestRequestID: latestRequestID,
                 scrollKey: scrollKey, defaultFollow: defaultFollow
             )
             VStack(spacing: 0) {
@@ -124,7 +132,7 @@
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 16) {
                                 ForEach(messages) { message in
-                                    Text(message.text).font(.headline)
+                                    Text(ChatStagedAttachmentParser.displayText(for: message.text, isTruncatedPreview: inputPreviewIDs.contains(message.id))).font(.headline)
                                     Text(message.answer ?? message.issue ?? pendingStatus.notice(for: message) ?? "Waiting for a verified reply…")
                                         .textSelection(.enabled)
                                     ForEach(message.actions, id: \.id) { action in
@@ -152,6 +160,7 @@
                 renderer.onAction = onAction
                 renderer.onReference = onReference
                 renderer.imageLoader = imageLoader
+                renderer.userAttachmentImageLoader = userAttachmentImageLoader
                 renderer.htmlLoader = htmlLoader
                 renderer.markdownLoader = markdownLoader
                 renderer.mermaidLoader = mermaidLoader
@@ -164,6 +173,7 @@
                 renderer.onAction = onAction
                 renderer.onReference = onReference
                 renderer.imageLoader = imageLoader
+                renderer.userAttachmentImageLoader = userAttachmentImageLoader
                 renderer.htmlLoader = htmlLoader
                 renderer.markdownLoader = markdownLoader
                 renderer.mermaidLoader = mermaidLoader
@@ -177,6 +187,7 @@
                     dark: current.dark,
                     pendingStatus: current.pendingStatus,
                     inputPreviewIDs: current.inputPreviewIDs,
+                    attachmentPreviewToken: current.attachmentPreviewToken,
                     showLatest: showLatest,
                     scrollKey: current.scrollKey,
                     initialScrollPosition: initialScrollPosition,
@@ -225,6 +236,7 @@
         @ObservationIgnored var onAction: (UUID, String) -> Void = { _, _ in }
         @ObservationIgnored var onReference: (UUID, String) -> Void = { _, _ in }
         @ObservationIgnored var imageLoader: ((UUID, String) async throws -> Data)?
+        @ObservationIgnored var userAttachmentImageLoader: ((UUID, String) async throws -> Data?)?
         @ObservationIgnored var htmlLoader: ((UUID, String) async throws -> Data)?
         @ObservationIgnored var markdownLoader: ((UUID, String) async throws -> Data)?
         @ObservationIgnored var mermaidLoader: ((UUID, String) async throws -> Data)?
@@ -236,6 +248,7 @@
         @ObservationIgnored private var dark = false
         @ObservationIgnored private var pendingStatus = RichChatPendingStatus.working
         @ObservationIgnored private var inputPreviewIDs: Set<UUID> = []
+        @ObservationIgnored private var attachmentPreviewToken = ""
         @ObservationIgnored private var generation = UUID()
         @ObservationIgnored private var latestRequest: UUID?
         @ObservationIgnored private var currentScrollKey: String?
@@ -246,6 +259,7 @@
         @ObservationIgnored private var mermaidTask: Task<Void, Never>?
         @ObservationIgnored private var timeoutTask: Task<Void, Never>?
         @ObservationIgnored private var resourceTasks: [String: Task<Void, Never>] = [:]
+        @ObservationIgnored private var userAttachmentTasks: [String: Task<Void, Never>] = [:]
         private static let world = WKContentWorld.world(name: "OrbieNative")
         static let origin = URL(string: "https://orbie.ctrlx.invalid/")
 
@@ -311,11 +325,18 @@
             dark: Bool,
             pendingStatus: RichChatPendingStatus = .working,
             inputPreviewIDs: Set<UUID> = [],
+            attachmentPreviewToken: String = "",
             showLatest: Bool = false,
             scrollKey: String? = nil,
             initialScrollPosition: ChatScrollPosition? = nil,
             defaultFollow: Bool = true
         ) {
+            if self.attachmentPreviewToken != attachmentPreviewToken {
+                for task in userAttachmentTasks.values {
+                    task.cancel()
+                }
+                userAttachmentTasks.removeAll()
+            }
             if showLatest {
                 currentScrollKey = scrollKey
                 latestRequest = UUID()
@@ -338,6 +359,7 @@
             self.dark = dark
             self.pendingStatus = pendingStatus
             self.inputPreviewIDs = inputPreviewIDs
+            self.attachmentPreviewToken = attachmentPreviewToken
             publish()
         }
 
@@ -389,6 +411,7 @@
             let scrollKey = currentScrollKey
             let scrollOptions = scrollOptionsPayload(directive: directive, scrollKey: scrollKey, showLatest: latestRequest != nil)
             let inputPreviewIDs = inputPreviewIDs.map(\.uuidString)
+            let attachmentPreviewToken = attachmentPreviewToken
             let pendingNotices = Dictionary(uniqueKeysWithValues: messages.compactMap { message -> (String, String)? in
                 guard let notice = pendingStatus.notice(for: message) else { return nil }
                 return (message.id.uuidString, notice)
@@ -416,6 +439,7 @@
                         "dark": dark,
                         "pendingNotices": pendingNotices,
                         "inputPreviewIDs": inputPreviewIDs,
+                        "attachmentPreviewToken": attachmentPreviewToken,
                         "showLatest": latestRequest != nil,
                     ]
                     if let scrollOptions {
@@ -424,7 +448,7 @@
                         arguments["scrollOptions"] = NSNull()
                     }
                     _ = try await webView.callAsyncJavaScript(
-                        "document.documentElement.classList.toggle('agent-chat', plainReplies); document.documentElement.classList.toggle('mobile-chat', mobileResources); document.documentElement.classList.toggle('eager-layout', eagerLayout); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs, scrollOptions); if (showLatest) document.getElementById('latest')?.click();",
+                        "document.documentElement.classList.toggle('agent-chat', plainReplies); document.documentElement.classList.toggle('mobile-chat', mobileResources); document.documentElement.classList.toggle('eager-layout', eagerLayout); window.orbieChat.update(JSON.parse(messages), title, dark, pendingNotices, inputPreviewIDs, scrollOptions, attachmentPreviewToken); if (showLatest) document.getElementById('latest')?.click();",
                         arguments: arguments,
                         in: nil, contentWorld: .page
                     )
@@ -460,6 +484,10 @@
                 task.cancel()
             }
             resourceTasks.removeAll()
+            for task in userAttachmentTasks.values {
+                task.cancel()
+            }
+            userAttachmentTasks.removeAll()
             webView?.configuration.userContentController.removeScriptMessageHandler(forName: "orbie", contentWorld: Self.world)
             webView?.configuration.userContentController.removeAllUserScripts()
             webView?.stopLoading()
@@ -522,6 +550,11 @@
                 onAction(id, action)
             } else if payload.kind == "reference", let index = payload.reference, model.references.indices.contains(index) {
                 onReference(id, model.references[index].path)
+            } else if
+                payload.kind == "userAttachmentImage", let target = payload.target, let key = payload.key,
+                target.utf8.count <= 4_096, key.utf8.count <= 100 {
+                guard ChatStagedAttachmentParser.extractAttachments(from: model.text, isTruncatedPreview: inputPreviewIDs.contains(id)).contains(where: { $0.rawPath == target && $0.isImage }) else { return }
+                loadUserAttachmentImage(id: id, path: target, key: key)
             } else if
                 payload.kind == "imagePath", let target = payload.target, let key = payload.key,
                 target.utf8.count <= 4_096, key.utf8.count <= 100, model.answer != nil {
@@ -692,6 +725,43 @@
                     _ = try await webView.callAsyncJavaScript(
                         "window.orbieChat.image(key, base64, error, svg, mime);",
                         arguments: ["key": key, "base64": base64, "error": failure, "svg": svg, "mime": mime],
+                        in: nil, contentWorld: .page
+                    )
+                } catch {
+                    guard generation == token else { return }
+                    fail("The preview could not load its image. Your original reply is available below.")
+                }
+            }
+        }
+
+        private func loadUserAttachmentImage(id: UUID, path: String, key: String) {
+            guard userAttachmentTasks[key] == nil else { return }
+            let token = generation
+            let expectedPreviewToken = attachmentPreviewToken
+            userAttachmentTasks[key] = Task { [weak self] in
+                guard let self else { return }
+                var base64 = "", mime = "", svg = ""
+                var unavailable = true
+                do {
+                    if let userAttachmentImageLoader, let bytes = try await userAttachmentImageLoader(id, path), !bytes.isEmpty {
+                        (base64, mime, svg) = try await ArtifactPreviewImage.chatImage(from: bytes, path: path)
+                        unavailable = false
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    unavailable = true
+                }
+                guard
+                    generation == token,
+                    attachmentPreviewToken == expectedPreviewToken,
+                    !Task.isCancelled,
+                    let webView else { return }
+                userAttachmentTasks[key] = nil
+                do {
+                    _ = try await webView.callAsyncJavaScript(
+                        "window.orbieChat.userImage(key, base64, mime, svg, unavailable);",
+                        arguments: ["key": key, "base64": base64, "mime": mime, "svg": svg, "unavailable": unavailable],
                         in: nil, contentWorld: .page
                     )
                 } catch {

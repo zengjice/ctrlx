@@ -146,6 +146,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
     @Binding var imagePaste: AgentChatImagePaste?
     @Binding var uploading: Bool
     let receiveAttachments: (AgentChatInputScope, [ChatDraftAttachment]) -> Void
+    let cacheStagedImagePreviews: ((AgentChatInputScope, [(path: String, data: Data)]) -> Void)?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.agentChatQuickPhrases) private var sharedPhrases
     @Environment(\.agentChatVoiceCorrection) private var correction
@@ -208,6 +209,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         imagePaste: Binding<AgentChatImagePaste?> = .constant(nil),
         uploading: Binding<Bool> = .constant(false),
         receiveAttachments: @escaping (AgentChatInputScope, [ChatDraftAttachment]) -> Void = { _, _ in },
+        cacheStagedImagePreviews: ((AgentChatInputScope, [(path: String, data: Data)]) -> Void)? = nil,
         voice: VoiceInputController? = nil,
         isEditing: Bool = false,
         isComposing: Bool = false,
@@ -238,6 +240,7 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         self._imagePaste = imagePaste
         self._uploading = uploading
         self.receiveAttachments = receiveAttachments
+        self.cacheStagedImagePreviews = cacheStagedImagePreviews
         self._voice = State(initialValue: voice ?? VoiceInputController())
     }
 
@@ -831,6 +834,13 @@ struct AgentChatInputTools<Editor: View, Model: View, Refresh: View, Navigation:
         let paths = try await stageFiles(files, scope.instance)
         try Task.checkCancellation()
         guard paths.count == files.count else { throw AgentWorkflowError("The Host did not confirm the attachments.") }
+        let previews: [(path: String, data: Data)] = zip(files, paths).compactMap { file, path in
+            guard ChatStagedAttachmentParser.isImageFilename(file.name), let data = file.data, !data.isEmpty else { return nil }
+            return (path: path, data: data)
+        }
+        if !previews.isEmpty {
+            cacheStagedImagePreviews?(scope, previews)
+        }
         receiveAttachments(scope, zip(files, paths).map { ChatDraftAttachment(name: $0.0.name, path: $0.1) })
     }
 }

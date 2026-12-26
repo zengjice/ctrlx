@@ -3,10 +3,11 @@
   const root = document.getElementById("messages");
   const latest = document.getElementById("latest");
   const rows = /* @__PURE__ */ new Map(), images = /* @__PURE__ */ new Map(), waitingImages = new Map();
+  const userImages = new Map();
   const htmlFiles = new Map(), htmlResources = new Map(), markdownFiles = new Map(), mermaidFiles = new Map();
   const imagePaths = new Map();
   let imageRequestsScheduled = false;
-  let dark = false, follow = true, serial = 0, lastHeight = -1, lastAutoScrollY = null;
+  let dark = false, follow = true, serial = 0, lastHeight = -1, lastAutoScrollY = null, currentPreviewToken = '';
   let historyAnchor = null, layoutViewport = innerHeight, touchY = null;
   let pendingRestore = null, recordsScroll = false, reportScrollTimer = null, lastReportedScroll = null, activeScrollKey = null;
   const narrow = matchMedia('(max-width:600px)');
@@ -48,7 +49,9 @@
     more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     expand: '<path d="M9 4H4v5m0-5 6 6m5 10h5v-5m0 5-6-6"/>',
     stop: '<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>',
-    down: '<path d="M12 4v16m-6-6 6 6 6-6"/>'
+    down: '<path d="M12 4v16m-6-6 6 6 6-6"/>',
+    photo: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-5-5-4 4-2-2-7 7"/>',
+    file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>'
   };
   function icon(kind) {
     const el = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -71,7 +74,7 @@
     return el;
   }
   // Keep the iframe in its original DOM parent. Moving it into a sheet reloads it.
-  function resourceShell(content, row, title) {
+  function resourceShell(content, row, title, cleanup = row.cleanup) {
     const shell = node('dialog', 'resource-shell');
     shell.open = true;
     shell.setAttribute('role', 'group');
@@ -120,7 +123,7 @@
       shell.dispatchEvent(new Event('resource-toggle'));
     }
     shell.addEventListener('cancel', event => { event.preventDefault(); close(); });
-    row.cleanup.push(close);
+    cleanup.push(close);
     return {shell, open, close, get expanded() { return !!saved; }};
   }
   narrow.addEventListener('change', () => { activeResource?.close(); layout(); });
@@ -252,11 +255,11 @@
   latest.title = 'Back to latest';
   latest.setAttribute('aria-label', 'Back to latest');
   const nearBottom = () => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 28;
-  function toggleImage(image, row) {
+  function toggleImage(image, row, cleanup = row.cleanup) {
     if (compactChat() && !image.closest('.resource-modal')) {
       const copy = image.cloneNode(true);
       copy.className = 'resource-image';
-      const modal = resourceShell(copy, row, image.alt || 'Image');
+      const modal = resourceShell(copy, row, image.alt || 'Image', cleanup);
       image.after(modal.shell);
       modal.shell.addEventListener('resource-toggle', () => {
         if (!modal.expanded) modal.shell.remove();
@@ -265,7 +268,16 @@
       return;
     }
     image.classList.toggle('expanded-image');
-    row.element.classList.toggle('expanding', image.classList.contains('expanded-image'));
+    const syncExpanded = () => row.element.classList.toggle('expanding', !!row.element.querySelector('.card.expanded, img.expanded-image'));
+    syncExpanded();
+    if (image.classList.contains('expanded-image') && !image.dataset.expandCleanup) {
+      image.dataset.expandCleanup = '1';
+      cleanup.push(() => {
+        image.classList.remove('expanded-image');
+        delete image.dataset.expandCleanup;
+        syncExpanded();
+      });
+    }
   }
   function imagePlaceholder(target, alt, reference) {
     const image = node("img", "image-placeholder");
@@ -444,21 +456,427 @@
     if (!fence) return { character: match[1][0], length: match[1].length };
     return match[1][0] === fence.character && match[1].length >= fence.length && !match[2].trim() ? null : fence;
   }
-  function renderInput(row) {
-    const model = row.model, text = model.text;
-    if (!['codex', 'traex'].includes(model.source?.pluginID)) {
-      row.user.textContent = text;
+  const USER_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'heic', 'webp', 'tiff', 'tif', 'bmp', 'svg']);
+  const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const SHELL_ESCAPED = new Set([' ', '\t', '(', ')', "'", '"', '$', '\\', '`', '!', ';', '&', '|', '*', '?', '[', ']', '<', '>', '#', '{', '}', '~']);
+  const TRUNCATED_TEMP_PREFIXES = ['/var/folders/', '/private/var/folders/', '/tmp/', '/private/tmp/'];
+  const utf8Length = (value) => new TextEncoder().encode(value).length;
+  function isControlChar(str) {
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+    }
+    return false;
+  }
+  function isImageFilename(name) {
+    const dot = name.lastIndexOf('.');
+    if (dot <= 0 || dot === name.length - 1) return false;
+    return USER_IMAGE_EXTS.has(name.slice(dot + 1).toLowerCase());
+  }
+  function stagedDisplayName(filename, isChatStaged) {
+    if (!isChatStaged) return filename;
+    const match = /^[1-9][0-9]*-(.+)$/.exec(filename);
+    return match && match[1] ? match[1] : filename;
+  }
+  function isValidStagedFilename(name) {
+    return !!name && utf8Length(name) <= 255 && name !== '.' && name !== '..' && !name.includes('/') && !isControlChar(name);
+  }
+  function parseStagedPath(path) {
+    if (!path.startsWith('/') || path.includes('\0') || path.includes('\n') || path.includes('\r')) return null;
+    const lastSlash = path.lastIndexOf('/');
+    if (lastSlash <= 0) return null;
+    const filename = path.slice(lastSlash + 1);
+    if (!isValidStagedFilename(filename)) return null;
+    const dirPath = path.slice(0, lastSlash);
+    const dirSlash = dirPath.lastIndexOf('/');
+    if (dirSlash < 0) return null;
+    const dirName = dirPath.slice(dirSlash + 1);
+    const parentDir = dirSlash === 0 ? '/' : dirPath.slice(0, dirSlash);
+    const parts = parentDir.split('/').filter(Boolean);
+    if (parts.includes('..') || parts.includes('.')) return null;
+    let isChatStaged = false;
+    let suffix = null;
+    if (dirName.startsWith('ctrlx-drop-chat-')) {
+      isChatStaged = true;
+      suffix = dirName.slice('ctrlx-drop-chat-'.length);
+    } else if (dirName.startsWith('ctrlx-drop-')) {
+      suffix = dirName.slice('ctrlx-drop-'.length);
+    }
+    if (!suffix || !STRICT_UUID_RE.test(suffix)) return null;
+    return {
+      rawPath: path,
+      displayName: stagedDisplayName(filename, isChatStaged),
+      isImage: isImageFilename(filename),
+      isTruncated: false
+    };
+  }
+  function isPartialUUID(value) {
+    if (value.length > 36) return false;
+    const hyphens = new Set([8, 13, 18, 23]);
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i];
+      if (hyphens.has(i)) {
+        if (ch !== '-') return false;
+      } else if (!/[0-9a-f]/i.test(ch)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  function hasFileExtension(name) {
+    const dot = name.lastIndexOf('.');
+    if (dot <= 0) return false;
+    return /^[A-Za-z0-9]{1,10}$/.test(name.slice(dot + 1));
+  }
+  function isAngleCloseBoundary(text, closeIndex) {
+    const next = closeIndex + 1;
+    if (next >= text.length) return true;
+    const ch = text[next];
+    if (isSpaceChar(ch)) return true;
+    return ch === '<' && next + 1 < text.length && text[next + 1] === '/';
+  }
+  function hasTraversalSegments(path) {
+    return path.split('/').some(part => part === '.' || part === '..');
+  }
+  function matchesTruncatedTempDirectory(candidate, isBracketed) {
+    if (isBracketed && candidate.length >= 5 && TRUNCATED_TEMP_PREFIXES.some(prefix => prefix.startsWith(candidate))) {
+      return true;
+    }
+    for (const prefix of ['/var/folders/', '/private/var/folders/']) {
+      if (!candidate.startsWith(prefix)) continue;
+      const rest = candidate.slice(prefix.length);
+      const trailingSlash = rest.endsWith('/');
+      const parts = rest.split('/').filter(Boolean);
+      if (parts.length <= 2) return true;
+      if (parts.length === 3) return parts[2] === 'T';
+      if (parts.length === 4) return parts[2] === 'T' && !trailingSlash && 'ctrlx-drop-chat-'.startsWith(parts[3]);
+      return false;
+    }
+    for (const prefix of ['/tmp/', '/private/tmp/']) {
+      if (!candidate.startsWith(prefix)) continue;
+      const rest = candidate.slice(prefix.length);
+      if (rest.includes('/')) return false;
+      if (!rest) return isBracketed;
+      const minLen = isBracketed ? 1 : 5;
+      return rest.length >= minLen && 'ctrlx-drop-chat-'.startsWith(rest);
+    }
+    return false;
+  }
+  function parseTruncatedStagedPath(candidate, isBracketed, isTruncatedPreview) {
+    if (!isTruncatedPreview || !candidate.startsWith('/') || candidate.includes('\0') || candidate.includes('\n') || candidate.includes('\r') || isControlChar(candidate)) {
+      return null;
+    }
+    const markerIndex = candidate.indexOf('/ctrlx-drop-');
+    if (markerIndex >= 0) {
+      const ancestor = candidate.slice(0, markerIndex);
+      if (hasTraversalSegments(ancestor)) return null;
+      const afterMarker = candidate.slice(markerIndex + '/ctrlx-drop-'.length);
+      if (afterMarker.startsWith('buf-')) return null;
+      const isChatStaged = afterMarker.startsWith('chat-');
+      const afterPrefix = isChatStaged ? afterMarker.slice('chat-'.length) : afterMarker;
+      const slash = afterPrefix.indexOf('/');
+      if (slash >= 0) {
+        const uuid = afterPrefix.slice(0, slash);
+        if (!STRICT_UUID_RE.test(uuid)) return null;
+        const partialName = afterPrefix.slice(slash + 1);
+        if (partialName.includes('/') || utf8Length(partialName) > 255) return null;
+        if (!partialName || partialName === '.' || partialName === '..') {
+          return { rawPath: candidate, displayName: 'Attachment…', isImage: false, isTruncated: true };
+        }
+        const cleaned = stagedDisplayName(partialName, isChatStaged);
+        if (!cleaned || cleaned === '.' || cleaned === '..') {
+          return { rawPath: candidate, displayName: 'Attachment…', isImage: false, isTruncated: true };
+        }
+        return {
+          rawPath: candidate,
+          displayName: cleaned + '…',
+          isImage: isImageFilename(partialName),
+          isTruncated: true
+        };
+      }
+      if ('chat-'.startsWith(afterMarker) || isPartialUUID(afterPrefix)) {
+        return { rawPath: candidate, displayName: 'Attachment…', isImage: false, isTruncated: true };
+      }
+      return null;
+    }
+    if (hasTraversalSegments(candidate)) return null;
+    if (matchesTruncatedTempDirectory(candidate, isBracketed)) {
+      return { rawPath: candidate, displayName: 'Attachment…', isImage: false, isTruncated: true };
+    }
+    const lastSlash = candidate.lastIndexOf('/');
+    if (lastSlash >= 0) {
+      const tail = candidate.slice(lastSlash + 1);
+      if (tail.length >= 6 && 'ctrlx-drop-chat-'.startsWith(tail)) {
+        return { rawPath: candidate, displayName: 'Attachment…', isImage: false, isTruncated: true };
+      }
+    }
+    return null;
+  }
+  function findClosingBackticks(text, start, length) {
+    let i = start;
+    while (i < text.length) {
+      if (text[i] === '`') {
+        let end = i;
+        while (end < text.length && text[end] === '`') end++;
+        if (end - i === length) return end;
+        i = end;
+      } else i++;
+    }
+    return -1;
+  }
+  function isSpaceChar(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+  }
+  function consumeShellEscapedToken(text, start) {
+    let out = '', i = start;
+    while (i < text.length) {
+      const ch = text[i];
+      if (isSpaceChar(ch)) break;
+      if (ch === '\\' && i + 1 < text.length && SHELL_ESCAPED.has(text[i + 1])) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return { unescaped: out, end: i };
+  }
+  function parseUserPlainText(text, isTruncatedPreview, atEndOfText) {
+    const segments = [];
+    const pushText = value => {
+      if (!value) return;
+      const last = segments[segments.length - 1];
+      if (last && last.type === 'text') last.value += value;
+      else segments.push({ type: 'text', value });
+    };
+    let i = 0, literalStart = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '`') {
+        let tickEnd = i;
+        while (tickEnd < text.length && text[tickEnd] === '`') tickEnd++;
+        const closeEnd = findClosingBackticks(text, tickEnd, tickEnd - i);
+        i = closeEnd >= 0 ? closeEnd : tickEnd;
+        continue;
+      }
+      if (ch === '<' && i + 1 < text.length && text[i + 1] === '/') {
+        let scan = i + 1, closedAt = -1;
+        while (scan < text.length) {
+          const c = text[scan];
+          if (c === '>') { closedAt = scan; break; }
+          if (c === '\n' || c === '\r') break;
+          if (c === '<' && scan + 1 < text.length && text[scan + 1] === '/') break;
+          scan++;
+        }
+        if (closedAt >= 0) {
+          let chosenClose = closedAt;
+          const firstCandidate = text.slice(i + 1, closedAt);
+          const firstParsed = parseStagedPath(firstCandidate);
+          if (firstParsed && !hasFileExtension(firstCandidate.slice(firstCandidate.lastIndexOf('/') + 1))) {
+            let lookahead = closedAt + 1, extendedClose = -1;
+            while (lookahead < text.length) {
+              const c = text[lookahead];
+              if (c === '\n' || c === '\r' || c === '<' || c === '/') break;
+              if (c === '>' && isAngleCloseBoundary(text, lookahead)) {
+                const candidate = text.slice(i + 1, lookahead);
+                if (parseStagedPath(candidate) && hasFileExtension(candidate.slice(candidate.lastIndexOf('/') + 1))) {
+                  extendedClose = lookahead;
+                }
+              }
+              lookahead++;
+            }
+            if (extendedClose >= 0) chosenClose = extendedClose;
+          }
+          const parsed = chosenClose === closedAt ? firstParsed : parseStagedPath(text.slice(i + 1, chosenClose));
+          if (parsed) {
+            pushText(text.slice(literalStart, i));
+            segments.push({ type: 'attachment', ...parsed });
+            i = chosenClose + 1;
+            literalStart = i;
+            continue;
+          }
+        } else if (atEndOfText && scan === text.length && isTruncatedPreview) {
+          const truncated = parseTruncatedStagedPath(text.slice(i + 1), true, isTruncatedPreview);
+          if (truncated) {
+            pushText(text.slice(literalStart, i));
+            segments.push({ type: 'attachment', ...truncated });
+            i = text.length;
+            literalStart = i;
+            break;
+          }
+        }
+        i++;
+        continue;
+      }
+      if (ch === '/' && (i === 0 || isSpaceChar(text[i - 1]))) {
+        const { unescaped, end } = consumeShellEscapedToken(text, i);
+        if (atEndOfText && end === text.length && isTruncatedPreview) {
+          const truncated = parseTruncatedStagedPath(unescaped, false, true);
+          if (truncated) {
+            pushText(text.slice(literalStart, i));
+            segments.push({ type: 'attachment', ...truncated });
+            i = end;
+            literalStart = i;
+            break;
+          }
+        } else {
+          const parsed = parseStagedPath(unescaped);
+          if (parsed) {
+            pushText(text.slice(literalStart, i));
+            segments.push({ type: 'attachment', ...parsed });
+            i = end;
+            literalStart = i;
+            continue;
+          }
+        }
+        i = end;
+        continue;
+      }
+      i++;
+    }
+    pushText(text.slice(literalStart));
+    return segments;
+  }
+  function makeUserAttachmentChip(displayName, isImage, loading = false) {
+    const chip = node('span', 'user-attachment-chip' + (isImage ? ' is-image' : ' is-file') + (loading ? ' is-loading' : ''));
+    chip.title = displayName;
+    chip.append(icon(isImage ? 'photo' : 'file'), node('span', 'user-attachment-name', displayName));
+    return chip;
+  }
+  function makeUserThumbnailImage(src, alt, row) {
+    const img = node('img', 'user-attachment-image');
+    img.src = src;
+    img.alt = alt;
+    img.title = alt;
+    img.addEventListener('click', () => toggleImage(img, row, row.inputCleanup));
+    return img;
+  }
+  function requestUserAttachmentPreview(row, slot, placeholder, item) {
+    const key = String(++serial);
+    const token = currentPreviewToken;
+    const version = row.inputRenderVersion;
+    placeholder.classList.add('is-loading');
+    const entry = { row, version, previewToken: token, rawPath: item.rawPath, displayName: item.displayName, slot, placeholder };
+    userImages.set(key, entry);
+    row.inputCleanup.push(() => { userImages.delete(key); });
+    send({ kind: 'userAttachmentImage', messageID: row.model.id, target: item.rawPath, key });
+  }
+  function retryPendingUserAttachments(row) {
+    if (!row.retryableUserAttachments?.length) return;
+    // Cancel obsolete in-flight requests from prior connection/capability tokens for this row.
+    for (const [key, entry] of userImages) {
+      if (entry.row === row && entry.previewToken !== currentPreviewToken) {
+        userImages.delete(key);
+      }
+    }
+    const stillPending = [];
+    for (const pending of row.retryableUserAttachments) {
+      if (!pending.slot.isConnected) continue;
+      const cached = row.loadedUserImages.get(pending.rawPath);
+      if (cached) {
+        pending.slot.replaceChildren(makeUserThumbnailImage(cached, pending.displayName, row));
+        continue;
+      }
+      stillPending.push(pending);
+      requestUserAttachmentPreview(row, pending.slot, pending.placeholder, pending);
+    }
+    row.retryableUserAttachments = stillPending;
+  }
+  function appendUserPlainSegmentNodes(text, row, isTruncatedPreview, atEndOfText, out) {
+    const segments = parseUserPlainText(text, isTruncatedPreview, atEndOfText);
+    if (!segments.some(seg => seg.type === 'attachment')) {
+      if (text) out.push(document.createTextNode(text));
       return;
     }
-    const opened = new Set([...row.user.querySelectorAll('.skill[open]')].map(element => element.dataset.skillKey));
+    const groups = [];
+    for (const seg of segments) {
+      const prev = groups[groups.length - 1];
+      if (seg.type === 'attachment') {
+        if (prev && prev.type === 'attachments') prev.items.push(seg);
+        else groups.push({ type: 'attachments', items: [seg] });
+      } else if (prev && prev.type === 'attachments' && !seg.value.trim()) {
+        // Collapse pure whitespace between adjacent attachments in one strip.
+        groups.push({ type: 'gap', value: seg.value });
+      } else {
+        groups.push(seg);
+      }
+    }
+    // Restore trailing gap if not followed by another attachment.
+    const collapsed = [];
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (g.type === 'gap') {
+        if (groups[i + 1]?.type === 'attachments') {
+          continue;
+        }
+        collapsed.push({ type: 'text', value: g.value });
+      } else if (g.type === 'attachments' && collapsed[collapsed.length - 1]?.type === 'attachments') {
+        collapsed[collapsed.length - 1].items.push(...g.items);
+      } else {
+        collapsed.push(g);
+      }
+    }
+    for (let i = 0; i < collapsed.length; i++) {
+      const block = collapsed[i];
+      if (block.type === 'text') {
+        let value = block.value;
+        if (collapsed[i - 1]?.type === 'attachments') value = value.replace(/^(?:[ \t]*\r?\n)+/, '');
+        if (collapsed[i + 1]?.type === 'attachments') value = value.replace(/(?:\r?\n[ \t]*)+$/, '');
+        if (value) out.push(document.createTextNode(value));
+      } else {
+        const container = node('div', 'user-attachments');
+        container.classList.toggle('is-multi', block.items.length > 1);
+        for (const item of block.items) {
+          if (item.isTruncated || !item.isImage) {
+            container.append(makeUserAttachmentChip(item.displayName, item.isImage, false));
+          } else {
+            const slot = node('div', 'user-attachment-slot');
+            slot.dataset.attachmentPath = item.rawPath;
+            const cached = row.loadedUserImages.get(item.rawPath);
+            if (cached) {
+              slot.append(makeUserThumbnailImage(cached, item.displayName, row));
+            } else {
+              const placeholder = makeUserAttachmentChip(item.displayName, true, true);
+              slot.append(placeholder);
+              const pending = { rawPath: item.rawPath, displayName: item.displayName, slot, placeholder };
+              row.retryableUserAttachments.push(pending);
+              requestUserAttachmentPreview(row, slot, placeholder, pending);
+            }
+            container.append(slot);
+          }
+        }
+        out.push(container);
+      }
+    }
+  }
+  function renderInput(row) {
+    row.inputCleanup.forEach(fn => fn());
+    row.inputCleanup = [];
+    row.retryableUserAttachments = [];
+    row.inputRenderVersion = (row.inputRenderVersion || 0) + 1;
+    const model = row.model, text = model.text;
+    const isCodex = ['codex', 'traex'].includes(model.source?.pluginID);
+    const opened = isCodex ? new Set([...row.user.querySelectorAll('.skill[open]')].map(element => element.dataset.skillKey)) : new Set();
     const lines = text.match(/[^\n]*\n|[^\n]+$/g) || [], content = [];
     const canLoad = row.inputPreview && model.actions.some(action => action.id === 'load-text');
     let plain = '', fence = null, skillIndex = 0;
+    const flushPlain = (atEndOfText, trimLeadingAfterSkill = false) => {
+      if (!plain) return;
+      const value = trimLeadingAfterSkill ? plain.replace(/^(?:[ \t]*\r?\n)+/, '') : plain;
+      plain = '';
+      if (value) appendUserPlainSegmentNodes(value, row, row.inputPreview, atEndOfText, content);
+    };
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index], nextFence = inputFence(line, fence);
-      if (fence || nextFence || !/^<skill>[ \t]*\r?\n?$/.test(line)) {
-        plain += line;
+      if (fence || nextFence) {
+        flushPlain(false, false);
+        content.push(document.createTextNode(line));
         fence = nextFence;
+        continue;
+      }
+      if (!isCodex || !/^<skill>[ \t]*\r?\n?$/.test(line)) {
+        plain += line;
         continue;
       }
       const name = /^<name>([^<>\r\n]+)<\/name>[ \t]*\r?\n?$/.exec(lines[index + 1] || '')?.[1].trim();
@@ -477,8 +895,8 @@
         break;
       }
       const before = plain.replace(/(?:\r?\n[ \t]*)+$/, '');
-      if (before) content.push(document.createTextNode(before));
       plain = '';
+      if (before) appendUserPlainSegmentNodes(before, row, false, false, content);
       const details = node('details', 'skill'), summary = node('summary');
       details.dataset.skillKey = JSON.stringify([skillIndex++, name, path]);
       details.open = opened.has(details.dataset.skillKey);
@@ -491,7 +909,7 @@
       content.push(details);
       index = end;
     }
-    if (plain) content.push(document.createTextNode(skillIndex ? plain.replace(/^(?:[ \t]*\r?\n)+/, '') : plain));
+    flushPlain(true, skillIndex > 0);
     row.user.replaceChildren(...content);
   }
   function codeBlock(source, language, row, preview = false) {
@@ -1234,12 +1652,16 @@
   function dispose(row) {
     row.observer.disconnect();
     row.cleanup.forEach((fn) => fn());
+    row.inputCleanup.forEach((fn) => fn());
+    row.loadedUserImages?.clear();
     row.element.remove();
   }
   window.orbieChat = {
     mermaidReady: error => completeMermaid?.(error),
     activeWidgets: () => [...rows.values()].reduce((n, row) => n + row.widgets.size, 0),
-    update(messages, title, isDark, pendingNotices = {}, inputPreviewIDs = [], scrollOptions = null) {
+    update(messages, title, isDark, pendingNotices = {}, inputPreviewIDs = [], scrollOptions = null, attachmentPreviewToken = '') {
+      const previewTokenChanged = currentPreviewToken !== attachmentPreviewToken;
+      currentPreviewToken = attachmentPreviewToken;
       const eagerLayout = document.documentElement.classList.contains('eager-layout');
       const inputPreviews = new Set(inputPreviewIDs);
       const isTransition = scrollOptions?.mode === 'restore' || scrollOptions?.mode === 'reset';
@@ -1290,7 +1712,7 @@
         if (!row) {
           const element = node("article");
           element.dataset.messageId = model.id;
-          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), status: node("div", "pending-status"), statusActions: node("div", "pending-actions"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), delegations: node("div", "delegations"), recovery: node("div", "reply automatic-recovery"), cleanup: [], widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
+          row = { element, model: null, user: node("div", "user"), author: node("div", "author"), reply: node("div", "reply"), activity: node("div", "activity"), status: node("div", "pending-status"), statusActions: node("div", "pending-actions"), body: node("div", "markdown-body"), actions: node("div", "actions"), issue: node("div", "issue"), delegations: node("div", "delegations"), recovery: node("div", "reply automatic-recovery"), cleanup: [], inputCleanup: [], retryableUserAttachments: [], loadedUserImages: new Map(), widgets: /* @__PURE__ */ new Map(), codes: [], diagramCount: 0, redrawDiagrams: [] };
           row.visible = false;
           row.observer = new IntersectionObserver(entries => {
             row.visible = entries.some(entry => entry.isIntersecting);
@@ -1318,6 +1740,7 @@
           else row.element.append(row.activity);
         }
         if(!previous || previous.text !== model.text || previous.source?.pluginID !== model.source?.pluginID || previousPreview !== row.inputPreview) renderInput(row);
+        else if (previewTokenChanged) retryPendingUserAttachments(row);
         if(row.author.textContent !== "\u2726 " + title) row.author.textContent = "\u2726 " + title;
         if (!previous || previous.answer !== model.answer || JSON.stringify(previous.answerSegmentStarts) !== JSON.stringify(model.answerSegmentStarts)) {
           if (eagerLayout || row.visible) renderAnswer(row);
@@ -1572,6 +1995,31 @@
           image.replaceWith(node('small', 'issue', failure));
         } else image.classList.remove('image-placeholder');
       }));
+    },
+    async userImage(key, base64, mime, svg, unavailable) {
+      const entry = userImages.get(key);
+      if (!entry) return;
+      userImages.delete(key);
+      if (entry.version !== entry.row.inputRenderVersion || entry.previewToken !== currentPreviewToken || !entry.slot.isConnected) return;
+      let source = null;
+      if (!unavailable) {
+        try {
+          source = svg ? svgImageURL(sanitizeSVG(svg)) : (mime === 'image/jpeg' ? "data:image/jpeg;base64," : "data:image/png;base64,") + base64;
+          const img = makeUserThumbnailImage(source, entry.displayName, entry.row);
+          img.decoding = 'async';
+          await img.decode();
+          if (entry.version !== entry.row.inputRenderVersion || entry.previewToken !== currentPreviewToken || !entry.slot.isConnected) return;
+          entry.row.loadedUserImages.set(entry.rawPath, source);
+          entry.row.retryableUserAttachments = entry.row.retryableUserAttachments.filter(item => item.slot !== entry.slot);
+          entry.slot.replaceChildren(img);
+          layout();
+          return;
+        } catch {
+          source = null;
+        }
+      }
+      if (entry.version !== entry.row.inputRenderVersion || entry.previewToken !== currentPreviewToken || !entry.slot.isConnected) return;
+      entry.placeholder.classList.remove('is-loading');
     }
   };
   document.addEventListener("keydown", (event) => {

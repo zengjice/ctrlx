@@ -81,6 +81,16 @@ extension AppCoordinator {
             }
             recordRoomUserInteraction(paneID: current.paneID, sessionID: current.workspacePane.sessionID)
             return response
+        case let .stagedAttachment(messageID, path):
+            response.stagedAttachmentData = try await performChatReadStagedAttachment(
+                messageID: messageID,
+                path: path,
+                current: current,
+                target: request.target,
+                catalog: catalog,
+                messages: messages
+            )
+            return try await fitAgentChatResponse(response, commandID: commandID, senderKeyID: senderKeyID)
         case let .insertCommand(text):
             let terminal = try await inspectWorkflowInput(current)
             guard
@@ -259,6 +269,64 @@ extension AppCoordinator {
         return paths
     }
 
+    func performChatReadStagedAttachment(
+        messageID: UUID,
+        path: String,
+        current: AgentWorkflowInstance,
+        target: AgentChatTarget,
+        catalog: AgentRuntimeCatalog,
+        messages: AgentMessageService
+    ) async throws -> Data? {
+        guard
+            path.utf8.count <= 4_096,
+            let parts = ChatStagedAttachmentParser.components(for: path),
+            ChatStagedAttachmentParser.isImageFilename(parts.filename) else {
+            return nil
+        }
+        var messageText: String?
+        do {
+            let history = try await agentChatMessages(current, request: .init(detail: messageID), knownPage: nil)
+            if let row = history.messages.first(where: { $0.id == messageID }) {
+                messageText = row.text
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Fall back to the local ledger for pending or unindexed messages in this conversation.
+        }
+        if
+            messageText == nil,
+            let saved = try await messages.store.message(messageID),
+            saved.instance.matchesConversation(current) || saved.instance.matchesBinding(current) {
+            messageText = saved.retryOf == nil ? saved.text : ""
+        }
+        guard
+            let text = messageText,
+            ChatStagedAttachmentParser.extractAttachments(from: text).contains(where: { $0.rawPath == path && $0.isImage }) else {
+            return nil
+        }
+        let beforeRead = try await agentChatReadChecks.resolve(hostID: catalog.hostID, target: target) { [self] in
+            try await inspectChatTarget(target, catalog: catalog)
+        }
+        try Task.checkCancellation()
+        guard current.matchesBinding(beforeRead), current.workingDirectory == beforeRead.workingDirectory else {
+            throw AgentWorkflowError("The Agent changed while loading an attachment preview. Refresh the conversation.")
+        }
+        try validateChatTarget(target, instance: beforeRead)
+        @Dependency(AgentChatAttachmentStore.self) var attachments
+        let data = try await attachments.readPreview(path)
+        try Task.checkCancellation()
+        // Final post-read authorization re-check (bypassing the short read cache) so binding or
+        // conversation changes during file read/decode/downscale cannot return stale image bytes (P2-9).
+        let afterRead = try await inspectChatTarget(target, catalog: catalog)
+        try Task.checkCancellation()
+        guard current.matchesBinding(afterRead), current.workingDirectory == afterRead.workingDirectory else {
+            throw AgentWorkflowError("The Agent changed while loading an attachment preview. Refresh the conversation.")
+        }
+        try validateChatTarget(target, instance: afterRead)
+        return data
+    }
+
     func performChatRespond(requestID: String, value: AgentResponse, current: AgentWorkflowInstance) async throws {
         if
             let session = windowManager.paneStates[current.paneID]?.agentSession,
@@ -378,6 +446,7 @@ extension AppCoordinator {
         if roleBlock == nil, supportsWorkingModelSwitch(forPane: latest.paneID) {
             snapshot.supportsWorkingModelSwitch = true
         }
+        snapshot.supportsStagedAttachmentPreview = true
         if includeNavigation, snapshot.workflowID == nil, agentWorkflowStore != nil, tmuxService.workflowInputGate != nil {
             if let navigation = try? await navigationCapture(latest) {
                 snapshot.canNavigate = true
@@ -727,6 +796,10 @@ extension AppCoordinator {
             senderKeyID: senderKeyID,
             envelope: { CommandResponseMessage(commandId: $0, success: true, agentChat: $1) },
             trim: { current in
+                if current.stagedAttachmentData != nil {
+                    current.stagedAttachmentData = nil
+                    return
+                }
                 guard var page = current.snapshot else { throw AgentWorkflowError("This Agent chat response exceeds the transport limit.") }
                 guard Self.trimAgentChatSnapshot(&page, replaceOversizedSingle: false) else {
                     throw AgentWorkflowError("This Agent message exceeds the transport limit. Open the terminal to view it.")

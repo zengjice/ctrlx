@@ -120,6 +120,7 @@
 
             func attach(hostView: RoomNotesGridHostView) {
                 self.hostView = hostView
+                hostView.isInteractive = configuration.isActive
                 hostView.collectionView.dataSource = self
                 hostView.collectionView.delegate = self
                 hostView.collectionView.reloadData()
@@ -136,6 +137,7 @@
                 self.callbacks = callbacks
 
                 guard let hostView else { return }
+                hostView.isInteractive = next.isActive
                 let collectionView = hostView.collectionView
 
                 let filterChanged = previous.showingDone != next.showingDone
@@ -554,10 +556,36 @@
         }
     }
 
+    final class RoomNotesScrollView: NSScrollView {
+        var isScrollEnabled = true
+
+        override func scrollWheel(with event: NSEvent) {
+            guard isScrollEnabled else { return }
+            super.scrollWheel(with: event)
+        }
+    }
+
     final class RoomNotesGridHostView: NSView {
-        let scrollView = NSScrollView()
+        let scrollView = RoomNotesScrollView()
         let collectionView = NonFocusingNotesCollectionView()
         private weak var coordinator: RoomNotesCollectionView.Coordinator?
+        var isInteractive = true {
+            didSet {
+                scrollView.isScrollEnabled = isInteractive
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            isInteractive ? super.hitTest(point) : nil
+        }
+
+        override func isAccessibilityElement() -> Bool {
+            isInteractive ? super.isAccessibilityElement() : false
+        }
+
+        override func accessibilityChildren() -> [Any]? {
+            isInteractive ? super.accessibilityChildren() : []
+        }
 
         init(coordinator: RoomNotesCollectionView.Coordinator) {
             self.coordinator = coordinator

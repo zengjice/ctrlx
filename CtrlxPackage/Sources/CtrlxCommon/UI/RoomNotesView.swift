@@ -50,6 +50,7 @@ public struct RoomNotesView: View {
     }
 
     private struct ListFocusID: Equatable {
+        let editing: Bool
         let showingDone: Bool
         let presented: Bool
         let hasNotes: Bool
@@ -76,6 +77,7 @@ public struct RoomNotesView: View {
 
     @State private var loading: Bool
     @State private var didLoad: Bool
+    @State private var hasShownList: Bool
     @State private var didApplyInitialEmptyAutoNew: Bool
     @State private var contentRequest: ContentRequest?
     @State private var terminalSendRequest: PendingTerminalSend?
@@ -130,11 +132,13 @@ public struct RoomNotesView: View {
             _didLoad = State(initialValue: true)
             _loading = State(initialValue: false)
             _editing = State(initialValue: newNote || !hasActive)
+            _hasShownList = State(initialValue: !(newNote || !hasActive))
             _didApplyInitialEmptyAutoNew = State(initialValue: true)
         } else {
             _didLoad = State(initialValue: false)
             _loading = State(initialValue: !newNote)
             _editing = State(initialValue: newNote)
+            _hasShownList = State(initialValue: false)
             _didApplyInitialEmptyAutoNew = State(initialValue: newNote)
         }
     }
@@ -203,20 +207,45 @@ public struct RoomNotesView: View {
     public var body: some View {
         VStack(spacing: 0) {
             headerBar
-            if !editing, didLoad {
-                filterBar
-            }
-            if let issue = error ?? copyError ?? loadError {
-                errorBanner(issue)
-            }
-            if editing {
-                editor
-            } else if loading {
-                ProgressView("Loading Room notes…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !didLoad {
-                ContentUnavailableView("Notes unavailable", symbol: .exclamationmarkTriangle, description: "Connect to an updated Host to load this Room's notes.")
-            } else {
-                cardsList.disabled(contentRequest != nil)
+            ZStack {
+                if didLoad, !loading, !editing || hasShownList {
+                    VStack(spacing: 0) {
+                        filterBar
+                        if !editing, let issue = error ?? copyError ?? loadError {
+                            errorBanner(issue)
+                        }
+                        cardsList.disabled(contentRequest != nil)
+                    }
+                    .disabled(editing)
+                    .opacity(editing ? 0 : 1)
+                    .allowsHitTesting(!editing)
+                    .accessibilityHidden(editing)
+                    .onAppear {
+                        hasShownList = true
+                    }
+                }
+                if editing {
+                    VStack(spacing: 0) {
+                        if let issue = error ?? copyError ?? loadError {
+                            errorBanner(issue)
+                        }
+                        editor
+                    }
+                } else if loading {
+                    VStack(spacing: 0) {
+                        if let issue = error ?? copyError ?? loadError {
+                            errorBanner(issue)
+                        }
+                        ProgressView("Loading Room notes…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else if !didLoad {
+                    VStack(spacing: 0) {
+                        if let issue = error ?? copyError ?? loadError {
+                            errorBanner(issue)
+                        }
+                        ContentUnavailableView("Notes unavailable", symbol: .exclamationmarkTriangle, description: "Connect to an updated Host to load this Room's notes.")
+                    }
+                }
             }
         }
         .background {
@@ -845,10 +874,12 @@ public struct RoomNotesView: View {
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 6)
                             }
-                            .onChange(of: scrollSelectionNonce, initial: true) { previous, current in
-                                guard currentVisible.indices.contains(selectedIndex), current > 0 || selectedIndex > 0 else { return }
+                            .id(showingDone)
+                            .scrollDisabled(editing)
+                            .onChange(of: scrollSelectionNonce) { _, _ in
+                                guard !editing, currentVisible.indices.contains(selectedIndex) else { return }
                                 let targetID = currentVisible[selectedIndex].id
-                                if reduceMotion || previous == current {
+                                if reduceMotion {
                                     proxy.scrollTo(targetID)
                                 } else {
                                     withAnimation(.easeOut(duration: 0.15)) {
@@ -861,37 +892,46 @@ public struct RoomNotesView: View {
                 }
                 listFooterBar
             }
-            .focusable().focused($listFocused).focusEffectDisabled()
+            .focusable(!editing).focused($listFocused).focusEffectDisabled()
             .onKeyPress(.leftArrow) {
+                guard !editing else { return .ignored }
                 moveSelection(.left, columns: columns)
                 return .handled
             }
             .onKeyPress(.rightArrow) {
+                guard !editing else { return .ignored }
                 moveSelection(.right, columns: columns)
                 return .handled
             }
             .onKeyPress(.upArrow) {
+                guard !editing else { return .ignored }
                 moveSelection(.up, columns: columns)
                 return .handled
             }
             .onKeyPress(.downArrow) {
+                guard !editing else { return .ignored }
                 moveSelection(.down, columns: columns)
                 return .handled
             }
             .onKeyPress(.return) {
-                guard !visibleNotes.isEmpty, activeAlert == nil, contentRequest == nil else { return .ignored }
+                guard !editing, !visibleNotes.isEmpty, activeAlert == nil, contentRequest == nil else { return .ignored }
                 open(visibleNotes[min(selectedIndex, visibleNotes.count - 1)])
                 return .handled
             }
             .onChange(of: columns, initial: true) { _, value in
                 gridColumns = value
             }
+            .onChange(of: editing) { _, isEditing in
+                if isEditing {
+                    listFocused = false
+                }
+            }
             .onAppear {
                 if !editing, presented, contentRequest == nil {
                     listFocused = true
                 }
             }
-            .task(id: ListFocusID(showingDone: showingDone, presented: presented, hasNotes: !visibleNotes.isEmpty, requestingContent: contentRequest != nil)) {
+            .task(id: ListFocusID(editing: editing, showingDone: showingDone, presented: presented, hasNotes: !visibleNotes.isEmpty, requestingContent: contentRequest != nil)) {
                 await Task.yield()
                 guard !Task.isCancelled, !editing, presented, contentRequest == nil else { return }
                 listFocused = true
@@ -967,8 +1007,8 @@ public struct RoomNotesView: View {
                     selectedIndex: min(selectedIndex, max(0, currentVisible.count - 1)),
                     scrollSelectionNonce: scrollSelectionNonce,
                     columns: columns,
-                    isActive: presented && !closing,
-                    isEnabled: contentRequest == nil && !busy && !closing && !sendingToTerminal,
+                    isActive: !editing && presented && !closing,
+                    isEnabled: !editing && contentRequest == nil && !busy && !closing && !sendingToTerminal,
                     canChangeStatus: canChangeStatus,
                     supportsStatus: access.supportsStatus(),
                     hasTerminalSender: terminalSender != nil,
@@ -1053,6 +1093,7 @@ public struct RoomNotesView: View {
                     Button { Task { await revertStatus(note) } } label: {
                         Label(previous.revertActionTitle, symbol: .annotationUndo)
                     }
+                    .disabled(!canChangeStatus)
                 }
                 Button("Delete", role: .destructive) { activeAlert = .delete(note) }
             }
@@ -1363,9 +1404,7 @@ public struct RoomNotesView: View {
         if notes.isEmpty {
             withAnimation(.easeOut(duration: 0.18)) { closing = true }
         } else {
-            if activeCount == 0, doneCount > 0 {
-                showingDone = true
-            }
+            reconcileListFilterAfterCancelledNewNote()
             editing = false
             listFocused = true
         }
@@ -1385,7 +1424,6 @@ public struct RoomNotesView: View {
         draftReminderDate = nil
         pendingID = UUID()
         draft = RoomNoteContent()
-        showingDone = false
         editing = true
         editorID = UUID()
         error = nil
@@ -1402,14 +1440,27 @@ public struct RoomNotesView: View {
         if editing, let note = notes.first(where: { $0.id == noteID }) {
             showingDone = note.isCompleted
             selectedIndex = visibleNotes.firstIndex(where: { $0.id == note.id }) ?? 0
-            scrollSelectionNonce &+= 1
-        } else if editing, !hasContent, activeCount == 0, doneCount > 0 {
-            showingDone = true
-            selectedIndex = 0
-            scrollSelectionNonce &+= 1
+        } else if editing, !hasContent {
+            reconcileListFilterAfterCancelledNewNote()
         }
         editing = false
         listFocused = true
+    }
+
+    private func reconcileListFilterAfterCancelledNewNote() {
+        let targetShowingDone = if activeCount == 0, doneCount > 0 {
+            true
+        } else if doneCount == 0 {
+            false
+        } else {
+            showingDone
+        }
+        if showingDone != targetShowingDone {
+            showingDone = targetShowingDone
+            selectedIndex = 0
+        } else {
+            selectedIndex = min(selectedIndex, max(0, visibleNotes.count - 1))
+        }
     }
 
     private func open(_ note: RoomNoteSummary) {
