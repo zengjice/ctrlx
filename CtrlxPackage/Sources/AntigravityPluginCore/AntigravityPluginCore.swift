@@ -26,6 +26,13 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var nativeFormSequences: [String: UInt64] = [:]
     var nativeForms: [String: AntigravityNativeForm] = [:]
     var formTasks: [String: Task<Void, Never>] = [:]
+    private var lastObservedSequence: UInt64 = 0
+
+    func nextObservedSequence() -> UInt64 {
+        lastObservedSequence = max(lastObservedSequence + 1, UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000))
+        return lastObservedSequence
+    }
+
     #if os(macOS)
         @Dependency(AccountRegistryClient.self) var accountRegistry
         @Dependency(VaultMetadataClient.self) var vaultMetadata

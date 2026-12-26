@@ -513,7 +513,7 @@ extension AntigravityPluginCore {
                         : try? await native.idleRevision(resolvedRoot, origin.conversationID)
                     guard confirmed == revision else { continue }
                     guard !Task.isCancelled else { return }
-                    let sequence = UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000)
+                    guard let sequence = await self?.nextObservedSequence() else { return }
                     var event = PluginEvent(pluginID: Self.pluginID, sessionID: origin.conversationID, state: isWorking ? .working : .idle, tmuxPane: pane, sourceSequence: sequence)
                     event.nativeStateRevision = Int(revision.prefix(while: { $0 != ":" }))
                     await host.emit(event, origin: origin)
