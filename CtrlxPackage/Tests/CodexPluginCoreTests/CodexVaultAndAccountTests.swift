@@ -569,6 +569,7 @@ import Testing
             try registry.registerAccount(c3)
             for (injectedError, expectPreflight, expectSubstring) in [
                 (CodexCrossAccountForkError.unsupportedExperimentalFork("no path"), true, "--context"),
+                (CodexCrossAccountForkError.unsupportedExperimentalFork("unknown field excludeTurns"), true, "excludeTurns"),
                 (CodexCrossAccountForkError.modelIncompatible("model unavailable"), true, "custom Model / Reasoning Effort"),
                 (CodexCrossAccountForkError.outcomeUnknown("timed out after dispatch"), false, "timed out after dispatch"),
             ] as [(CodexCrossAccountForkError, Bool, String)] {
@@ -1332,17 +1333,19 @@ import Testing
             }
         }
 
-        @Test("Codex 0.180+ paginated rollouts (single & multi-level delta lineage) materialize to legacy for cross-account native Fork")
+        @Test("Codex 0.180+ paginated rollouts clone natively with item_completed UI items, timing, and lineage preserved")
         func paginatedRolloutMaterializerHandlesMultiLevelLineageErrorsAndLiveCodex() async throws {
             let root = try makeTempDir("cx-codex-paginated-fork")
             defer { try? FileManager.default.removeItem(at: root) }
             let src = root.appendingPathComponent("src", isDirectory: true)
             let dst = root.appendingPathComponent("dst", isDirectory: true)
+            let dstLive = root.appendingPathComponent("dst-live", isDirectory: true)
             let srcSessions = src.appendingPathComponent("sessions/2026/12/25", isDirectory: true)
             let srcArchived = src.appendingPathComponent("archived_sessions/2026/12/24", isDirectory: true)
             try FileManager.default.createDirectory(at: srcSessions, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: srcArchived, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dstLive, withIntermediateDirectories: true)
 
             func writeJSONL(_ records: [[String: Any]], to url: URL, trailingRaw: String = "") throws {
                 var text = try records.map { rec in
@@ -1353,18 +1356,30 @@ import Testing
                 try Data(text.utf8).write(to: url)
             }
 
-            // 1. Legacy rollout returns nil (zero overhead, no temp file).
+            // 1. Legacy rollout returns nil (zero overhead; uses existing legacy thread/fork path).
             let legacyID = UUID().uuidString.lowercased()
             let legacyURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-00-00-\(legacyID).jsonl")
             try writeJSONL([
                 ["timestamp": "2026-12-25T10:00:00.000Z", "type": "session_meta", "payload": ["id": legacyID, "cwd": root.path, "history_mode": "legacy"]],
                 ["timestamp": "2026-12-25T10:00:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "legacy"]]]],
             ], to: legacyURL)
-            #expect(try CodexPaginatedRolloutMaterializer.materializeIfPaginated(rolloutPath: legacyURL.path, sourceConfigRoot: src.path) == nil)
+            let legacyReq = CodexForkRequest(
+                command: "/usr/bin/true",
+                targetConfigRoot: dst.path,
+                sourceConfigRoot: src.path,
+                sourceSessionID: legacyID,
+                sourceRolloutPath: legacyURL.path,
+                projectPath: root.path,
+                model: nil,
+                effort: nil
+            )
+            #expect(try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: legacyReq) == nil)
 
-            // 2. Three-level paginated delta chain:
-            //    A (archived_sessions, ordinals 0..5) -> B (sessions, forked_from_ordinal_exclusive=4, ordinals 4..6)
-            //    -> C (sessions, forked_from_ordinal_exclusive=6, ordinals 6..8 + trailing partial fragment at EOF).
+            // 2. Three-level Codex 0.180+ paginated delta chain using real `item_completed` TurnItems,
+            //    `response_item` model context, turn timing (`completed_at`/`duration_ms`), stale
+            //    `thread_settings_applied`, embedded `session_meta`, `creator_*` fields, and trailing EOF fragment:
+            //    A (archived_sessions, ordinals 0..8) -> B (sessions, bound=7, ordinals 7..12)
+            //    -> C (sessions, bound=11, ordinals 11..16 + partial EOF line).
             let idA = "01a29d8c-0000-70f0-a00e-00000000000a"
             let idB = "01a29d8c-0000-70f0-a00e-00000000000b"
             let idC = "01a29d8c-0000-70f0-a00e-00000000000c"
@@ -1373,52 +1388,92 @@ import Testing
             let urlC = srcSessions.appendingPathComponent("rollout-2026-12-25T10-01-00-\(idC).jsonl")
 
             try writeJSONL([
-                ["ordinal": 0, "timestamp": "2026-12-24T10:00:00.000Z", "type": "session_meta", "payload": ["id": idA, "timestamp": "2026-12-24T10:00:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "model_provider": "openai", "history_mode": "paginated"]],
-                ["ordinal": 1, "timestamp": "2026-12-24T10:00:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "ta"]],
-                ["ordinal": 2, "timestamp": "2026-12-24T10:00:01.000Z", "type": "event_msg", "payload": ["type": "user_message", "message": "MSG_FROM_A"]],
-                ["ordinal": 3, "timestamp": "2026-12-24T10:00:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "MSG_FROM_A"]]]],
-                ["ordinal": 4, "timestamp": "2026-12-24T10:05:00.000Z", "type": "event_msg", "payload": ["type": "user_message", "message": "EXCLUDED_A_POST_FORK"]],
-                ["ordinal": 5, "timestamp": "2026-12-24T10:05:00.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "EXCLUDED_A_POST_FORK"]]]],
+                ["ordinal": 0, "timestamp": "2026-12-24T10:00:00.000Z", "type": "session_meta", "payload": ["id": idA, "session_id": idA, "timestamp": "2026-12-24T10:00:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "source": "cli", "model_provider": "openai", "history_mode": "paginated", "creator_user_id": "src-user", "creator_account_id": "src-acct"]],
+                ["ordinal": 1, "timestamp": "2026-12-24T10:00:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "ta", "model_context_window": NSNull(), "collaboration_mode_kind": "default"]],
+                ["ordinal": 2, "timestamp": "2026-12-24T10:00:01.200Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": idA, "turn_id": "ta", "item": ["type": "UserMessage", "id": "item-a1", "content": [["type": "text", "text": "MSG_FROM_A", "text_elements": []]]], "completed_at_ms": 1_798_106_401_200]],
+                ["ordinal": 3, "timestamp": "2026-12-24T10:00:01.300Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "MSG_FROM_A"]]]],
+                ["ordinal": 4, "timestamp": "2026-12-24T10:00:02.000Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": idA, "turn_id": "ta", "item": ["type": "AgentMessage", "id": "item-a2", "content": [["type": "Text", "text": "REPLY_FROM_A"]]], "completed_at_ms": 1_798_106_402_000]],
+                ["ordinal": 5, "timestamp": "2026-12-24T10:00:02.100Z", "type": "response_item", "payload": ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "REPLY_FROM_A"]]]],
+                ["ordinal": 6, "timestamp": "2026-12-24T10:01:30.000Z", "type": "event_msg", "payload": ["type": "task_complete", "turn_id": "ta", "completed_at": 1_798_106_490, "duration_ms": 89_000, "last_agent_message": "REPLY_FROM_A"]],
+                ["ordinal": 7, "timestamp": "2026-12-24T10:05:00.000Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": idA, "turn_id": "ta2", "item": ["type": "UserMessage", "id": "item-a3", "content": [["type": "text", "text": "EXCLUDED_A_POST_FORK", "text_elements": []]]], "completed_at_ms": 1_798_106_700_000]],
             ], to: urlA)
 
             try writeJSONL([
-                ["ordinal": 4, "timestamp": "2026-12-25T10:00:00.000Z", "type": "session_meta", "payload": ["id": idB, "forked_from_id": idA, "forked_from_ordinal_exclusive": 4, "timestamp": "2026-12-25T10:00:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "model_provider": "openai", "history_mode": "paginated"]],
-                ["ordinal": 5, "timestamp": "2026-12-25T10:00:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "MSG_FROM_B"]]]],
-                ["ordinal": 6, "timestamp": "2026-12-25T10:05:00.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "EXCLUDED_B_POST_FORK"]]]],
+                ["ordinal": 7, "timestamp": "2026-12-25T10:00:00.000Z", "type": "session_meta", "payload": ["id": idB, "session_id": idB, "forked_from_id": idA, "forked_from_ordinal_exclusive": 7, "timestamp": "2026-12-25T10:00:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "source": "cli", "model_provider": "openai", "history_mode": "paginated"]],
+                ["ordinal": 8, "timestamp": "2026-12-25T10:00:00.500Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "tb", "model_context_window": NSNull(), "collaboration_mode_kind": "default"]],
+                ["ordinal": 9, "timestamp": "2026-12-25T10:00:01.000Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": idB, "turn_id": "tb", "item": ["type": "Reasoning", "id": "item-b1", "summary_text": ["REASON_FROM_B"], "raw_content": []], "completed_at_ms": 1_798_192_801_000]],
+                ["ordinal": 10, "timestamp": "2026-12-25T10:00:02.000Z", "type": "event_msg", "payload": ["type": "task_complete", "turn_id": "tb", "completed_at": 1_798_192_802, "duration_ms": 1_500, "last_agent_message": ""]],
+                ["ordinal": 11, "timestamp": "2026-12-25T10:05:00.000Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": idB, "turn_id": "tb2", "item": ["type": "UserMessage", "id": "item-b2", "content": [["type": "text", "text": "EXCLUDED_B_POST_FORK", "text_elements": []]]], "completed_at_ms": 1_798_193_100_000]],
             ], to: urlB)
 
             try writeJSONL([
-                ["ordinal": 6, "timestamp": "2026-12-25T10:01:00.000Z", "type": "session_meta", "payload": ["id": idC, "forked_from_id": idB, "forked_from_ordinal_exclusive": 6, "timestamp": "2026-12-25T10:01:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "model_provider": "openai", "history_mode": "paginated"]],
-                ["ordinal": 7, "timestamp": "2026-12-25T10:01:01.000Z", "type": "event_msg", "payload": ["type": "user_message", "message": "MSG_FROM_C"]],
-                ["ordinal": 8, "timestamp": "2026-12-25T10:01:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "MSG_FROM_C"]]]],
-            ], to: urlC, trailingRaw: "{\"ordinal\":9,\"type\":\"partial-unflushed")
+                ["ordinal": 11, "timestamp": "2026-12-25T10:01:00.000Z", "type": "session_meta", "payload": ["id": idC, "session_id": idC, "forked_from_id": idB, "forked_from_ordinal_exclusive": 11, "timestamp": "2026-12-25T10:01:00.000Z", "cwd": root.path, "originator": "codex_cli_rs", "cli_version": "0.180.1", "source": "cli", "model_provider": "openai", "history_mode": "paginated", "creator_user_id": "src-user", "creator_account_id": "src-acct"]],
+                ["ordinal": 12, "timestamp": "2026-12-25T10:01:00.500Z", "type": "event_msg", "payload": ["type": "thread_settings_applied", "thread_id": idC, "thread_settings": ["model": "stale-source-model", "model_provider_id": "stale_provider"]]],
+                ["ordinal": 13, "timestamp": "2026-12-25T10:01:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "tc", "model_context_window": NSNull(), "collaboration_mode_kind": "default"]],
+                ["ordinal": 14, "timestamp": "2026-12-25T10:01:01.200Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": idC, "turn_id": "tc", "item": ["type": "UserMessage", "id": "item-c1", "content": [["type": "text", "text": "MSG_FROM_C", "text_elements": []]]], "completed_at_ms": 1_798_192_861_200]],
+                ["ordinal": 15, "timestamp": "2026-12-25T10:01:01.300Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "MSG_FROM_C"]]]],
+                ["ordinal": 16, "timestamp": "2026-12-25T10:01:05.000Z", "type": "event_msg", "payload": ["type": "task_complete", "turn_id": "tc", "completed_at": 1_798_192_865, "duration_ms": 4_000, "last_agent_message": ""]],
+            ], to: urlC, trailingRaw: "{\"ordinal\":17,\"type\":\"partial-unflushed")
 
-            try CodexPaginatedRolloutMaterializer.validatePreflight(rolloutPath: urlC.path, sourceConfigRoot: src.path)
-            let maybeMaterialized = try CodexPaginatedRolloutMaterializer.materializeIfPaginated(
+            try CodexPaginatedRolloutMaterializer.validatePreflight(
                 rolloutPath: urlC.path,
-                sourceConfigRoot: src.path
+                sourceSessionID: idC,
+                sourceConfigRoot: src.path,
+                targetConfigRoot: dst.path
             )
-            let materialized = try #require(maybeMaterialized)
-            let materializedText = try String(contentsOfFile: materialized.filePath, encoding: .utf8)
-            let lines = materializedText.split(separator: "\n").map(String.init)
-            #expect(lines.count == 7)
-            let rawHeader = try JSONSerialization.jsonObject(with: Data(lines[0].utf8))
-            let header = try #require(rawHeader as? [String: Any])
-            #expect(header["ordinal"] == nil)
-            let headerPayload = try #require(header["payload"] as? [String: Any])
-            #expect(headerPayload["id"] as? String == idC)
-            #expect(headerPayload["history_mode"] as? String == "legacy")
-            #expect(headerPayload["forked_from_ordinal_exclusive"] == nil)
-            #expect(materializedText.contains("MSG_FROM_A"))
-            #expect(materializedText.contains("MSG_FROM_B"))
-            #expect(materializedText.contains("MSG_FROM_C"))
-            #expect(!materializedText.contains("EXCLUDED_A_POST_FORK"))
-            #expect(!materializedText.contains("EXCLUDED_B_POST_FORK"))
-            #expect(!materializedText.contains(#""ordinal""#))
-            materialized.cleanup()
-            #expect(!FileManager.default.fileExists(atPath: materialized.temporaryDirectoryURL.path))
+            let cloneReq = CodexForkRequest(
+                command: "/usr/bin/true",
+                targetConfigRoot: dst.path,
+                sourceConfigRoot: src.path,
+                sourceSessionID: idC,
+                sourceRolloutPath: urlC.path,
+                projectPath: root.path,
+                model: nil,
+                effort: "max"
+            )
+            let maybeCloned = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: cloneReq)
+            let cloned = try #require(maybeCloned)
+            #expect(UUID(uuidString: cloned.sessionID) != nil)
+            #expect(cloned.sessionID != idC)
+            #expect(cloned.filePath.hasPrefix(dst.resolvingSymlinksInPath().path + "/sessions/"))
+            let clonedText = try String(contentsOfFile: cloned.filePath, encoding: .utf8)
+            let lines = clonedText.split(separator: "\n").map(String.init)
+            // 1 session_meta + 6 from A + 3 from B + 4 from C (stale thread_settings_applied stripped) = 14 lines
+            #expect(lines.count == 14)
+            for (idx, line) in lines.enumerated() {
+                let obj = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+                #expect((obj["ordinal"] as? NSNumber)?.intValue == idx)
+                if idx == 0 {
+                    #expect(obj["type"] as? String == "session_meta")
+                    let p = try #require(obj["payload"] as? [String: Any])
+                    #expect(p["id"] as? String == cloned.sessionID)
+                    #expect(p["session_id"] as? String == cloned.sessionID)
+                    #expect(p["forked_from_id"] as? String == idC)
+                    #expect(p["history_mode"] as? String == "paginated")
+                    #expect(p["model_provider"] as? String == "openai")
+                    #expect(p["forked_from_ordinal_exclusive"] == nil)
+                    #expect(p["creator_user_id"] == nil)
+                    #expect(p["creator_account_id"] == nil)
+                } else {
+                    #expect(obj["type"] as? String != "session_meta")
+                    if obj["type"] as? String == "event_msg", let p = obj["payload"] as? [String: Any] {
+                        #expect(p["type"] as? String != "thread_settings_applied")
+                        if let tid = p["thread_id"] as? String {
+                            #expect(tid == cloned.sessionID)
+                        }
+                    }
+                }
+            }
+            #expect(clonedText.contains("MSG_FROM_A"))
+            #expect(clonedText.contains("REPLY_FROM_A"))
+            #expect(clonedText.contains("REASON_FROM_B"))
+            #expect(clonedText.contains("MSG_FROM_C"))
+            #expect(!clonedText.contains("EXCLUDED_A_POST_FORK"))
+            #expect(!clonedText.contains("EXCLUDED_B_POST_FORK"))
+            #expect(!clonedText.contains("stale-source-model"))
 
-            // 3. Missing ancestor fails preflight cleanly before worktree or app-server spawn.
+            // 3. Preflight rejects missing ancestor, compressed (.jsonl.zst) ancestor,
+            //    mismatched session_meta ID, and symlink-escaped target sessions directory.
             let missingParentID = "01a29d8c-0000-70f0-a00e-ffffffffffff"
             let orphanID = "01a29d8c-0000-70f0-a00e-eeeeeeeeeeee"
             let orphanURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-02-00-\(orphanID).jsonl")
@@ -1426,8 +1481,305 @@ import Testing
                 ["ordinal": 2, "timestamp": "2026-12-25T10:02:00.000Z", "type": "session_meta", "payload": ["id": orphanID, "forked_from_id": missingParentID, "forked_from_ordinal_exclusive": 2, "history_mode": "paginated"]],
             ], to: orphanURL)
             #expect(throws: CodexCrossAccountForkError.self) {
-                try CodexPaginatedRolloutMaterializer.validatePreflight(rolloutPath: orphanURL.path, sourceConfigRoot: src.path)
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: orphanURL.path,
+                    sourceSessionID: orphanID,
+                    sourceConfigRoot: src.path,
+                    targetConfigRoot: dst.path
+                )
             }
+            // Compressed .jsonl.zst ancestor gives an explicit error instead of silent fallback.
+            let zstParentURL = srcArchived.appendingPathComponent("rollout-2026-12-24T09-00-00-\(missingParentID).jsonl.zst")
+            try Data("zst-placeholder".utf8).write(to: zstParentURL)
+            do {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: orphanURL.path,
+                    sourceSessionID: orphanID,
+                    sourceConfigRoot: src.path,
+                    targetConfigRoot: dst.path
+                )
+                Issue.record("Expected compressed ancestor preflight to fail")
+            } catch let CodexCrossAccountForkError.rpcFailed(_, message) {
+                #expect(message.contains(".jsonl.zst"))
+            }
+            // Mismatched leaf session_meta ID fails preflight.
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: urlC.path,
+                    sourceSessionID: idA,
+                    sourceConfigRoot: src.path,
+                    targetConfigRoot: dst.path
+                )
+            }
+            // Symlinked target sessions pointing back into source root fails preflight.
+            let evilDst = root.appendingPathComponent("dst-evil", isDirectory: true)
+            try FileManager.default.createDirectory(at: evilDst, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(
+                at: evilDst.appendingPathComponent("sessions"),
+                withDestinationURL: src.appendingPathComponent("sessions")
+            )
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: urlC.path,
+                    sourceSessionID: idC,
+                    sourceConfigRoot: src.path,
+                    targetConfigRoot: evilDst.path
+                )
+            }
+
+            // R01: Ancestor filename matching forked_from_id whose session_meta belongs to
+            //      another UUID (or has conflicting id/session_id) fails preflight & clone.
+            let spoofedRoot = root.appendingPathComponent("src-spoofed", isDirectory: true)
+            let spoofedSessions = spoofedRoot.appendingPathComponent("sessions/2026/12/25", isDirectory: true)
+            try FileManager.default.createDirectory(at: spoofedSessions, withIntermediateDirectories: true)
+            let spoofedParentID = "01a29d8c-0000-70f0-a00e-111111111111"
+            let foreignID = "01a29d8c-0000-70f0-a00e-222222222222"
+            let spoofedChildID = "01a29d8c-0000-70f0-a00e-333333333333"
+            let spoofedParentURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-00-00-\(spoofedParentID).jsonl")
+            let spoofedChildURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-01-00-\(spoofedChildID).jsonl")
+            try writeJSONL([
+                ["ordinal": 0, "timestamp": "2026-12-25T10:00:00.000Z", "type": "session_meta", "payload": ["id": foreignID, "session_id": foreignID, "history_mode": "paginated"]],
+                ["ordinal": 1, "timestamp": "2026-12-25T10:00:01.000Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": foreignID, "turn_id": "t1", "item": ["type": "UserMessage", "id": "u1", "content": [["type": "text", "text": "FOREIGN_SECRET", "text_elements": []]]]]],
+            ], to: spoofedParentURL)
+            try writeJSONL([
+                ["ordinal": 2, "timestamp": "2026-12-25T10:01:00.000Z", "type": "session_meta", "payload": ["id": spoofedChildID, "session_id": spoofedChildID, "forked_from_id": spoofedParentID, "forked_from_ordinal_exclusive": 2, "history_mode": "paginated"]],
+            ], to: spoofedChildURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: spoofedChildURL.path,
+                    sourceSessionID: spoofedChildID,
+                    sourceConfigRoot: spoofedRoot.path,
+                    targetConfigRoot: dst.path
+                )
+            }
+            #expect(throws: CodexCrossAccountForkError.self) {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: spoofedRoot.path,
+                    sourceSessionID: spoofedChildID,
+                    sourceRolloutPath: spoofedChildURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+            }
+
+            // R01b: Ancestor with conflicting id vs session_id fails preflight.
+            let conflictParentID = "01a29d8c-0000-70f0-a00e-121212121212"
+            let conflictChildID = "01a29d8c-0000-70f0-a00e-343434343434"
+            let conflictParentURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-00-30-\(conflictParentID).jsonl")
+            let conflictChildURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-01-30-\(conflictChildID).jsonl")
+            try writeJSONL([
+                ["ordinal": 0, "timestamp": "2026-12-25T10:00:30.000Z", "type": "session_meta", "payload": ["id": conflictParentID, "session_id": foreignID, "history_mode": "paginated"]],
+            ], to: conflictParentURL)
+            try writeJSONL([
+                ["ordinal": 1, "timestamp": "2026-12-25T10:01:30.000Z", "type": "session_meta", "payload": ["id": conflictChildID, "session_id": conflictChildID, "forked_from_id": conflictParentID, "forked_from_ordinal_exclusive": 1, "history_mode": "paginated"]],
+            ], to: conflictChildURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: conflictChildURL.path,
+                    sourceSessionID: conflictChildID,
+                    sourceConfigRoot: spoofedRoot.path,
+                    targetConfigRoot: dst.path
+                )
+            }
+
+            // R02: Invalid forked_from_ordinal_exclusive or missing ancestor ordinal fails explicitly.
+            let invalidBoundID = "01a29d8c-0000-70f0-a00e-444444444444"
+            let invalidBoundURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-02-00-\(invalidBoundID).jsonl")
+            try writeJSONL([
+                ["ordinal": 2, "timestamp": "2026-12-25T10:02:00.000Z", "type": "session_meta", "payload": ["id": invalidBoundID, "session_id": invalidBoundID, "forked_from_id": idA, "forked_from_ordinal_exclusive": "bad-bound", "history_mode": "paginated"]],
+            ], to: invalidBoundURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: invalidBoundURL.path,
+                    sourceSessionID: invalidBoundID,
+                    sourceConfigRoot: src.path,
+                    targetConfigRoot: dst.path
+                )
+            }
+            let gapParentID = "01a29d8c-0000-70f0-a00e-555555555555"
+            let gapChildID = "01a29d8c-0000-70f0-a00e-666666666666"
+            let gapParentURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-03-00-\(gapParentID).jsonl")
+            let gapChildURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-04-00-\(gapChildID).jsonl")
+            try writeJSONL([
+                ["ordinal": 0, "timestamp": "2026-12-25T10:03:00.000Z", "type": "session_meta", "payload": ["id": gapParentID, "session_id": gapParentID, "history_mode": "paginated"]],
+                ["ordinal": 1, "timestamp": "2026-12-25T10:03:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "tg"]],
+                // Missing ordinal 2!
+                ["ordinal": 3, "timestamp": "2026-12-25T10:03:03.000Z", "type": "event_msg", "payload": ["type": "task_complete", "turn_id": "tg"]],
+            ], to: gapParentURL)
+            try writeJSONL([
+                ["ordinal": 4, "timestamp": "2026-12-25T10:04:00.000Z", "type": "session_meta", "payload": ["id": gapChildID, "session_id": gapChildID, "forked_from_id": gapParentID, "forked_from_ordinal_exclusive": 4, "history_mode": "paginated"]],
+            ], to: gapChildURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: spoofedRoot.path,
+                    sourceSessionID: gapChildID,
+                    sourceRolloutPath: gapChildURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+            }
+            // R02b: Truncated ancestor ending before required boundary fails explicitly.
+            let truncParentID = "01a29d8c-0000-70f0-a00e-777777777777"
+            let truncChildID = "01a29d8c-0000-70f0-a00e-888888888888"
+            let truncParentURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-05-00-\(truncParentID).jsonl")
+            let truncChildURL = spoofedSessions.appendingPathComponent("rollout-2026-12-25T10-06-00-\(truncChildID).jsonl")
+            try writeJSONL([
+                ["ordinal": 0, "timestamp": "2026-12-25T10:05:00.000Z", "type": "session_meta", "payload": ["id": truncParentID, "session_id": truncParentID, "history_mode": "paginated"]],
+                ["ordinal": 1, "timestamp": "2026-12-25T10:05:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "tt"]],
+            ], to: truncParentURL, trailingRaw: "{\"ordinal\":2,\"type\":\"truncated-before-bound")
+            try writeJSONL([
+                ["ordinal": 3, "timestamp": "2026-12-25T10:06:00.000Z", "type": "session_meta", "payload": ["id": truncChildID, "session_id": truncChildID, "forked_from_id": truncParentID, "forked_from_ordinal_exclusive": 3, "history_mode": "paginated"]],
+            ], to: truncChildURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: spoofedRoot.path,
+                    sourceSessionID: truncChildID,
+                    sourceRolloutPath: truncChildURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+            }
+            // R02c: Missing internal ordinal inside leaf segment (deleting ordinal 14) fails explicitly,
+            //       while trailing unflushed EOF line on complete leaf (urlC above) remains tolerated.
+            let leafGapID = "01a29d8c-0000-70f0-a00e-919191919191"
+            let leafGapURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-07-00-\(leafGapID).jsonl")
+            try writeJSONL([
+                ["ordinal": 11, "timestamp": "2026-12-25T10-07:00.000Z", "type": "session_meta", "payload": ["id": leafGapID, "session_id": leafGapID, "forked_from_id": idB, "forked_from_ordinal_exclusive": 11, "history_mode": "paginated"]],
+                ["ordinal": 12, "timestamp": "2026-12-25T10-07:00.500Z", "type": "event_msg", "payload": ["type": "thread_settings_applied", "thread_id": leafGapID, "thread_settings": [:]]],
+                ["ordinal": 13, "timestamp": "2026-12-25T10-07:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "tc"]],
+                // Missing ordinal 14 (item_completed)!
+                ["ordinal": 15, "timestamp": "2026-12-25T10-07:01.300Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "ORPHAN_RESPONSE"]]]],
+                ["ordinal": 16, "timestamp": "2026-12-25T10-07:05.000Z", "type": "event_msg", "payload": ["type": "task_complete", "turn_id": "tc", "completed_at": 1_798_192_865, "duration_ms": 4_000, "last_agent_message": ""]],
+            ], to: leafGapURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: leafGapID,
+                    sourceRolloutPath: leafGapURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+            }
+            // R02d: Header ordinal vs forked_from_ordinal_exclusive mismatch on an ancestor
+            //       (e.g. B has header ordinal 7 with bound 8, which would leak EXCLUDED_A_POST_FORK)
+            //       and non-zero root header ordinal fail in both preflight and clone.
+            let mismatchMidID = "01a29d8c-0000-70f0-a00e-929292929292"
+            let mismatchLeafID = "01a29d8c-0000-70f0-a00e-929292929293"
+            let mismatchMidURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-08-00-\(mismatchMidID).jsonl")
+            let mismatchLeafURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-08-30-\(mismatchLeafID).jsonl")
+            try writeJSONL([
+                ["ordinal": 7, "timestamp": "2026-12-25T10-08:00.000Z", "type": "session_meta", "payload": ["id": mismatchMidID, "session_id": mismatchMidID, "forked_from_id": idA, "forked_from_ordinal_exclusive": 8, "history_mode": "paginated"]],
+                ["ordinal": 8, "timestamp": "2026-12-25T10-08:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "tm"]],
+            ], to: mismatchMidURL)
+            try writeJSONL([
+                ["ordinal": 9, "timestamp": "2026-12-25T10-08:30.000Z", "type": "session_meta", "payload": ["id": mismatchLeafID, "session_id": mismatchLeafID, "forked_from_id": mismatchMidID, "forked_from_ordinal_exclusive": 9, "history_mode": "paginated"]],
+                ["ordinal": 10, "timestamp": "2026-12-25T10-08:31.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "tml"]],
+            ], to: mismatchLeafURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: mismatchLeafURL.path,
+                    sourceSessionID: mismatchLeafID,
+                    sourceConfigRoot: src.path,
+                    targetConfigRoot: dst.path
+                )
+            }
+            #expect(throws: CodexCrossAccountForkError.self) {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: mismatchLeafID,
+                    sourceRolloutPath: mismatchLeafURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+            }
+            let nonZeroRootID = "01a29d8c-0000-70f0-a00e-939393939393"
+            let nonZeroRootURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-09-00-\(nonZeroRootID).jsonl")
+            try writeJSONL([
+                ["ordinal": 1, "timestamp": "2026-12-25T10-09:00.000Z", "type": "session_meta", "payload": ["id": nonZeroRootID, "session_id": nonZeroRootID, "history_mode": "paginated"]],
+                ["ordinal": 2, "timestamp": "2026-12-25T10-09:01.000Z", "type": "event_msg", "payload": ["type": "task_started", "turn_id": "tn"]],
+            ], to: nonZeroRootURL)
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: nonZeroRootURL.path,
+                    sourceSessionID: nonZeroRootID,
+                    sourceConfigRoot: src.path,
+                    targetConfigRoot: dst.path
+                )
+            }
+            // R02e: Preserved valid truncated-into-earlier-ancestor fork (C forks from B at ordinal 5 inside A).
+            let earlierCutID = "01a29d8c-0000-70f0-a00e-949494949494"
+            let earlierCutURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-09-30-\(earlierCutID).jsonl")
+            try writeJSONL([
+                ["ordinal": 5, "timestamp": "2026-12-25T10-09:30.000Z", "type": "session_meta", "payload": ["id": earlierCutID, "session_id": earlierCutID, "forked_from_id": idB, "forked_from_ordinal_exclusive": 5, "history_mode": "paginated"]],
+                ["ordinal": 6, "timestamp": "2026-12-25T10-09:31.000Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": earlierCutID, "turn_id": "te", "item": ["type": "UserMessage", "id": "item-e1", "content": [["type": "text", "text": "MSG_FROM_EARLIER_CUT", "text_elements": []]]]]],
+            ], to: earlierCutURL)
+            let earlierDst = root.appendingPathComponent("dst-earlier-cut", isDirectory: true)
+            try FileManager.default.createDirectory(at: earlierDst, withIntermediateDirectories: true)
+            let earlierCloned = try #require(try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                command: "/usr/bin/true",
+                targetConfigRoot: earlierDst.path,
+                sourceConfigRoot: src.path,
+                sourceSessionID: earlierCutID,
+                sourceRolloutPath: earlierCutURL.path,
+                projectPath: root.path,
+                model: nil,
+                effort: nil
+            )))
+            let earlierText = try String(contentsOfFile: earlierCloned.filePath, encoding: .utf8)
+            #expect(earlierText.contains("MSG_FROM_A"))
+            #expect(earlierText.contains("REPLY_FROM_A"))
+            #expect(earlierText.contains("MSG_FROM_EARLIER_CUT"))
+            #expect(!earlierText.contains("REASON_FROM_B"))
+            #expect(!earlierText.contains("EXCLUDED_A_POST_FORK"))
+
+            // R03: Symlinked intermediate year directory under target sessions fails in
+            //      read-only validatePreflight (before Worktree creation) AND in clone.
+            let evilNestedDst = root.appendingPathComponent("dst-evil-nested", isDirectory: true)
+            let evilNestedSessions = evilNestedDst.appendingPathComponent("sessions", isDirectory: true)
+            let decoyYearTarget = root.appendingPathComponent("decoy-outside-year", isDirectory: true)
+            try FileManager.default.createDirectory(at: evilNestedSessions, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: decoyYearTarget, withIntermediateDirectories: true)
+            let currentYear = String(format: "%04d", Calendar.current.component(.year, from: Date()))
+            try FileManager.default.createSymbolicLink(
+                at: evilNestedSessions.appendingPathComponent(currentYear),
+                withDestinationURL: decoyYearTarget
+            )
+            #expect(throws: CodexCrossAccountForkError.self) {
+                try CodexPaginatedRolloutMaterializer.validatePreflight(
+                    rolloutPath: urlC.path,
+                    sourceSessionID: idC,
+                    sourceConfigRoot: src.path,
+                    targetConfigRoot: evilNestedDst.path
+                )
+            }
+            #expect(throws: CodexCrossAccountForkError.self) {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: evilNestedDst.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: idC,
+                    sourceRolloutPath: urlC.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+            }
+            #expect((try? FileManager.default.contentsOfDirectory(atPath: decoyYearTarget.path))?.isEmpty == true)
 
             // 4. Corrupted middle JSON line fails explicitly (never silently drops history).
             let corruptID = "01a29d8c-0000-70f0-a00e-dddddddddddd"
@@ -1439,11 +1791,329 @@ import Testing
             let corruptHeader = try #require(String(bytes: corruptHeaderData, encoding: .utf8))
             try Data("\(corruptHeader)\n{corrupt-middle-line\n{\"ordinal\":2,\"type\":\"event_msg\",\"payload\":{}}\n".utf8).write(to: corruptURL)
             #expect(throws: CodexCrossAccountForkError.self) {
-                _ = try CodexPaginatedRolloutMaterializer.materializeIfPaginated(rolloutPath: corruptURL.path, sourceConfigRoot: src.path)
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: corruptID,
+                    sourceRolloutPath: corruptURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
             }
 
-            // 5. Live real local `codex` binary integration check (when installed): cross-account
-            //    `CodexForkClient.liveValue.forkThread` forks a 3-level paginated chain into `dst`!
+            // 4b (R04): External rollout image blobs (@codex-rollout-image:) fail unconditionally
+            //           on image fields even WITHOUT images_1.sqlite, while ordinary chat prose
+            //           mentioning `@codex-rollout-image:deadbeef` passes even WITH images_1.sqlite.
+            let blobID = "01a29d8c-0000-70f0-a00e-cccccccccccc"
+            let blobURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-04-00-\(blobID).jsonl")
+            try writeJSONL([
+                ["ordinal": 0, "timestamp": "2026-12-25T10:04:00.000Z", "type": "session_meta", "payload": ["id": blobID, "session_id": blobID, "history_mode": "paginated"]],
+                ["ordinal": 1, "timestamp": "2026-12-25T10:04:01.000Z", "type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_image", "image_url": "@codex-rollout-image:deadbeef01234567"]]]],
+            ], to: blobURL)
+            do {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: blobID,
+                    sourceRolloutPath: blobURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+                Issue.record("Expected external image blob reference to fail even without images_1.sqlite")
+            } catch let CodexCrossAccountForkError.rpcFailed(_, message) {
+                #expect(message.contains("@codex-rollout-image:"))
+            }
+
+            // R04b: JSON unicode-escaped `\u0040codex-rollout-image:...` on image_url is also caught
+            //       (not bypassed by raw-byte pre-filtering).
+            let escapedBlobID = "01a29d8c-0000-70f0-a00e-cbcbcbcbcbcb"
+            let escapedBlobURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-04-30-\(escapedBlobID).jsonl")
+            let escapedBlobRaw = """
+            {"ordinal":0,"timestamp":"2026-12-25T10:04:30.000Z","type":"session_meta","payload":{"id":"\(escapedBlobID)","session_id":"\(escapedBlobID)","history_mode":"paginated"}}
+            {"ordinal":1,"timestamp":"2026-12-25T10:04:31.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"\\u0040codex-rollout-image:deadbeef01234567"}]}}
+            """ + "\n"
+            try Data(escapedBlobRaw.utf8).write(to: escapedBlobURL)
+            do {
+                _ = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                    command: "/usr/bin/true",
+                    targetConfigRoot: dst.path,
+                    sourceConfigRoot: src.path,
+                    sourceSessionID: escapedBlobID,
+                    sourceRolloutPath: escapedBlobURL.path,
+                    projectPath: root.path,
+                    model: nil,
+                    effort: nil
+                ))
+                Issue.record("Expected JSON-escaped external image blob reference to fail")
+            } catch let CodexCrossAccountForkError.rpcFailed(_, message) {
+                #expect(message.contains("@codex-rollout-image:"))
+            }
+
+            let proseID = "01a29d8c-0000-70f0-a00e-bbbbbbbbbbbb"
+            let proseURL = srcSessions.appendingPathComponent("rollout-2026-12-25T10-05-00-\(proseID).jsonl")
+            try writeJSONL([
+                ["ordinal": 0, "timestamp": "2026-12-25T10:05:00.000Z", "type": "session_meta", "payload": ["id": proseID, "session_id": proseID, "history_mode": "paginated"]],
+                ["ordinal": 1, "timestamp": "2026-12-25T10:05:01.000Z", "type": "event_msg", "payload": ["type": "item_completed", "thread_id": proseID, "turn_id": "tp", "item": ["type": "UserMessage", "id": "up1", "content": [["type": "text", "text": "@codex-rollout-image:deadbeef", "text_elements": []]]]]],
+            ], to: proseURL)
+            let srcImagesDB = src.appendingPathComponent("images_1.sqlite")
+            try Data("sqlite-placeholder".utf8).write(to: srcImagesDB)
+            defer { try? FileManager.default.removeItem(at: srcImagesDB) }
+            let proseDst = root.appendingPathComponent("dst-prose", isDirectory: true)
+            try FileManager.default.createDirectory(at: proseDst, withIntermediateDirectories: true)
+            let proseCloned = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: CodexForkRequest(
+                command: "/usr/bin/true",
+                targetConfigRoot: proseDst.path,
+                sourceConfigRoot: src.path,
+                sourceSessionID: proseID,
+                sourceRolloutPath: proseURL.path,
+                projectPath: root.path,
+                model: nil,
+                effort: nil
+            ))
+            #expect(proseCloned != nil)
+            try? FileManager.default.removeItem(at: srcImagesDB)
+
+            // 4c (R05): Paginated thread/resume RPC failure triggers thread/delete + deletes
+            //           the cloned target rollout when cleanup succeeds; when thread/delete
+            //           fails or disconnects, surfaces cleanup failure + cloned session ID as
+            //           outcomeUnknown; post-dispatch disconnect also preserves file + session ID.
+            let dstFail = root.appendingPathComponent("dst-rpc-fail", isDirectory: true)
+            let dstDeleteFail = root.appendingPathComponent("dst-delete-fail", isDirectory: true)
+            let dstDeleteDrop = root.appendingPathComponent("dst-delete-drop", isDirectory: true)
+            let dstDrop = root.appendingPathComponent("dst-rpc-drop", isDirectory: true)
+            try FileManager.default.createDirectory(at: dstFail, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dstDeleteFail, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dstDeleteDrop, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dstDrop, withIntermediateDirectories: true)
+            let rpcLogURL = root.appendingPathComponent("fake-codex-rpc.log")
+            func writeFakeCodex(name: String, mode: String) throws -> URL {
+                let scriptURL = root.appendingPathComponent(name)
+                let script = """
+                #!/usr/bin/env python3
+                import json, sys
+                mode = \(String(reflecting: mode))
+                log_path = \(String(reflecting: rpcLogURL.path))
+                for line in sys.stdin:
+                    msg = json.loads(line)
+                    m = msg.get("method")
+                    with open(log_path, "a") as lf:
+                        lf.write(f"{mode}:{m}\\n")
+                    if m == "initialize":
+                        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+                    elif m == "thread/resume":
+                        if mode in ("reject", "delete_reject", "delete_drop"):
+                            print(json.dumps({"id": msg["id"], "error": {"code": -32602, "message": "unsupported model gpt-bad"}}), flush=True)
+                        else:
+                            sys.exit(1)
+                    elif m == "thread/delete":
+                        if mode == "delete_reject":
+                            print(json.dumps({"id": msg["id"], "error": {"code": -32603, "message": "sqlite busy"}}), flush=True)
+                        elif mode == "delete_drop":
+                            sys.exit(1)
+                        else:
+                            print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+                """
+                try Data(script.utf8).write(to: scriptURL)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+                return scriptURL
+            }
+            let fakeReject = try writeFakeCodex(name: "fake-codex-reject", mode: "reject")
+            let fakeDeleteReject = try writeFakeCodex(name: "fake-codex-delete-reject", mode: "delete_reject")
+            let fakeDeleteDrop = try writeFakeCodex(name: "fake-codex-delete-drop", mode: "delete_drop")
+            let fakeDrop = try writeFakeCodex(name: "fake-codex-drop", mode: "drop")
+
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                } operation: {
+                    try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                        command: fakeReject.path,
+                        targetConfigRoot: dstFail.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: idC,
+                        sourceRolloutPath: urlC.path,
+                        projectPath: root.path,
+                        model: "gpt-bad",
+                        effort: nil
+                    ))
+                }
+                Issue.record("Expected modelIncompatible from fake thread/resume")
+            } catch let CodexCrossAccountForkError.modelIncompatible(detail) {
+                #expect(detail.contains("gpt-bad"))
+            }
+            let failFiles = (try? FileManager.default.subpathsOfDirectory(atPath: dstFail.path))?.filter { $0.hasSuffix(".jsonl") } ?? []
+            #expect(failFiles.isEmpty)
+            let rpcLog = try String(contentsOf: rpcLogURL, encoding: .utf8)
+            #expect(rpcLog.contains("reject:thread/resume"))
+            #expect(rpcLog.contains("reject:thread/delete"))
+
+            for (script, targetDir, expectReason) in [
+                (fakeDeleteReject, dstDeleteFail, "sqlite busy"),
+                (fakeDeleteDrop, dstDeleteDrop, "thread/delete failed"),
+            ] {
+                do {
+                    _ = try await withDependencies {
+                        $0.continuousClock = ContinuousClock()
+                        $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                    } operation: {
+                        try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                            command: script.path,
+                            targetConfigRoot: targetDir.path,
+                            sourceConfigRoot: src.path,
+                            sourceSessionID: idC,
+                            sourceRolloutPath: urlC.path,
+                            projectPath: root.path,
+                            model: "gpt-bad",
+                            effort: nil
+                        ))
+                    }
+                    Issue.record("Expected outcomeUnknown when thread/delete cleanup fails")
+                } catch let CodexCrossAccountForkError.outcomeUnknown(detail) {
+                    #expect(detail.contains("gpt-bad"))
+                    #expect(detail.contains(expectReason))
+                    #expect(detail.contains("cloned session "))
+                }
+            }
+
+            // R05b: Local rollout file removal failure after RPC rejection surfaces outcomeUnknown + session ID
+            //       for both unwritable (0500) and unsearchable (0400, where fileExists returns false / EACCES) directories.
+            for (suffix, modeLiteral) in [("0500", "0o500"), ("0400", "0o400")] {
+                let dstRemoveFail = root.appendingPathComponent("dst-remove-fail-\(suffix)", isDirectory: true)
+                try FileManager.default.createDirectory(at: dstRemoveFail, withIntermediateDirectories: true)
+                let fakeChmodReject = root.appendingPathComponent("fake-codex-chmod-reject-\(suffix)")
+                let chmodScript = """
+                #!/usr/bin/env python3
+                import json, os, sys
+                root_dir = \(String(reflecting: dstRemoveFail.path))
+                for line in sys.stdin:
+                    msg = json.loads(line)
+                    m = msg.get("method")
+                    if m == "initialize":
+                        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+                    elif m == "thread/resume":
+                        for rd, _, fns in os.walk(root_dir):
+                            if any(fn.endswith(".jsonl") for fn in fns):
+                                os.chmod(rd, \(modeLiteral))
+                        print(json.dumps({"id": msg["id"], "error": {"code": -32602, "message": "unsupported model gpt-locked"}}), flush=True)
+                    elif m == "thread/delete":
+                        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+                """
+                try Data(chmodScript.utf8).write(to: fakeChmodReject)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeChmodReject.path)
+                defer {
+                    if let subs = try? FileManager.default.subpathsOfDirectory(atPath: dstRemoveFail.path) {
+                        for rel in subs {
+                            let p = dstRemoveFail.appendingPathComponent(rel).path
+                            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: p)
+                        }
+                    }
+                }
+                do {
+                    _ = try await withDependencies {
+                        $0.continuousClock = ContinuousClock()
+                        $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                    } operation: {
+                        try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                            command: fakeChmodReject.path,
+                            targetConfigRoot: dstRemoveFail.path,
+                            sourceConfigRoot: src.path,
+                            sourceSessionID: idC,
+                            sourceRolloutPath: urlC.path,
+                            projectPath: root.path,
+                            model: "gpt-locked",
+                            effort: nil
+                        ))
+                    }
+                    Issue.record("Expected outcomeUnknown when local rollout removal fails (mode \(modeLiteral))")
+                } catch let CodexCrossAccountForkError.outcomeUnknown(detail) {
+                    #expect(detail.contains("gpt-locked"))
+                    #expect(detail.contains("rollout file removal failed"))
+                    #expect(detail.contains("cloned session "))
+                }
+            }
+            // R05c: Preserved ENOENT path — when thread/delete already removes the cloned .jsonl file,
+            //       unlink sees ENOENT and returns the retryable modelIncompatible error.
+            let dstAlreadyDeleted = root.appendingPathComponent("dst-already-deleted", isDirectory: true)
+            try FileManager.default.createDirectory(at: dstAlreadyDeleted, withIntermediateDirectories: true)
+            let fakeDeleteRemovesFile = root.appendingPathComponent("fake-codex-delete-removes-file")
+            let deleteRemovesScript = """
+            #!/usr/bin/env python3
+            import json, os, sys
+            root_dir = \(String(reflecting: dstAlreadyDeleted.path))
+            for line in sys.stdin:
+                msg = json.loads(line)
+                m = msg.get("method")
+                if m == "initialize":
+                    print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+                elif m == "thread/resume":
+                    print(json.dumps({"id": msg["id"], "error": {"code": -32602, "message": "unsupported model gpt-gone"}}), flush=True)
+                elif m == "thread/delete":
+                    for rd, _, fns in os.walk(root_dir):
+                        for fn in fns:
+                            if fn.endswith(".jsonl"):
+                                os.unlink(os.path.join(rd, fn))
+                    print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+            """
+            try Data(deleteRemovesScript.utf8).write(to: fakeDeleteRemovesFile)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeDeleteRemovesFile.path)
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                } operation: {
+                    try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                        command: fakeDeleteRemovesFile.path,
+                        targetConfigRoot: dstAlreadyDeleted.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: idC,
+                        sourceRolloutPath: urlC.path,
+                        projectPath: root.path,
+                        model: "gpt-gone",
+                        effort: nil
+                    ))
+                }
+                Issue.record("Expected retryable modelIncompatible when thread/delete already unlinked rollout")
+            } catch let CodexCrossAccountForkError.modelIncompatible(detail) {
+                #expect(detail.contains("gpt-gone"))
+            }
+
+            do {
+                _ = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/usr/bin:/bin" }
+                } operation: {
+                    try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
+                        command: fakeDrop.path,
+                        targetConfigRoot: dstDrop.path,
+                        sourceConfigRoot: src.path,
+                        sourceSessionID: idC,
+                        sourceRolloutPath: urlC.path,
+                        projectPath: root.path,
+                        model: nil,
+                        effort: nil
+                    ))
+                }
+                Issue.record("Expected outcomeUnknown from post-dispatch disconnect")
+            } catch let CodexCrossAccountForkError.outcomeUnknown(detail) {
+                let dropFiles = (try? FileManager.default.subpathsOfDirectory(atPath: dstDrop.path))?.filter { $0.hasSuffix(".jsonl") } ?? []
+                #expect(dropFiles.count == 1)
+                let filename = try #require(dropFiles.first)
+                // Verify outcomeUnknown mentions the exact cloned session UUID so user can locate it.
+                let stem = filename.replacingOccurrences(of: ".jsonl", with: "")
+                let uuidSuffix = String(stem.suffix(36))
+                #expect(detail.contains(uuidSuffix))
+            }
+
+            // 5. Live real local `codex` binary integration check (when installed):
+            //    cross-account `CodexForkClient.liveValue.forkThread` clones the 3-level paginated
+            //    chain into `dstLive`, indexes & projects via `thread/resume`, and preserves every
+            //    UI turn item (`userMessage`, `reasoning`, `agentMessage`) + timing AND supports
+            //    a subsequent native same-home `thread/fork` in `dstLive`.
             let realCodex = "/opt/homebrew/bin/codex"
             if FileManager.default.isExecutableFile(atPath: realCodex) {
                 let newID = try await withDependencies {
@@ -1452,7 +2122,7 @@ import Testing
                 } operation: {
                     try await CodexForkClient.liveValue.forkThread(CodexForkRequest(
                         command: realCodex,
-                        targetConfigRoot: dst.path,
+                        targetConfigRoot: dstLive.path,
                         sourceConfigRoot: src.path,
                         sourceSessionID: idC,
                         sourceRolloutPath: urlC.path,
@@ -1463,15 +2133,55 @@ import Testing
                 }
                 #expect(UUID(uuidString: newID) != nil)
                 #expect(newID.lowercased() != idC)
-                let dstSessions = dst.appendingPathComponent("sessions", isDirectory: true)
-                let createdFiles = (try? FileManager.default.subpathsOfDirectory(atPath: dstSessions.path))?.filter { $0.hasSuffix("-\(newID).jsonl") } ?? []
-                #expect(createdFiles.count == 1)
-                let createdContent = try String(contentsOf: dstSessions.appendingPathComponent(try #require(createdFiles.first)), encoding: .utf8)
-                #expect(createdContent.contains("MSG_FROM_A"))
-                #expect(createdContent.contains("MSG_FROM_B"))
-                #expect(createdContent.contains("MSG_FROM_C"))
-                #expect(!createdContent.contains("EXCLUDED_A_POST_FORK"))
-                #expect(!createdContent.contains("EXCLUDED_B_POST_FORK"))
+
+                // Query `thread/turns/list` + perform a subsequent native same-home `thread/fork`
+                // on `newID` in `dstLive` to prove TUI replay items and further forking both work!
+                let (turnsJSON, childTurnsJSON): (String, String) = try await withDependencies {
+                    $0.continuousClock = ContinuousClock()
+                    $0[LoginShellPath.self].resolve = { "/opt/homebrew/bin:/usr/bin:/bin" }
+                } operation: {
+                    try await CodexAppServerProcess().run(
+                        command: realCodex,
+                        configRoot: dstLive.path,
+                        directory: root.path,
+                        experimentalAPI: true
+                    ) { server, input in
+                        let turnsData = try await server.requestPreservingRPCError(
+                            2,
+                            method: "thread/turns/list",
+                            params: ["threadId": newID, "itemsView": "full"],
+                            input: input
+                        )
+                        let forkData = try await server.requestPreservingRPCError(
+                            3,
+                            method: "thread/fork",
+                            params: ["threadId": newID, "cwd": root.path, "modelProvider": "openai"],
+                            input: input
+                        )
+                        let forkObj = try #require(try JSONSerialization.jsonObject(with: forkData) as? [String: Any])
+                        let forkThread = try #require(forkObj["thread"] as? [String: Any])
+                        let childID = try #require(forkThread["id"] as? String)
+                        let childData = try await server.requestPreservingRPCError(
+                            4,
+                            method: "thread/turns/list",
+                            params: ["threadId": childID, "itemsView": "full"],
+                            input: input
+                        )
+                        return (
+                            try #require(String(bytes: turnsData, encoding: .utf8)),
+                            try #require(String(bytes: childData, encoding: .utf8))
+                        )
+                    }
+                }
+                for rendered in [turnsJSON, childTurnsJSON] {
+                    #expect(rendered.contains("MSG_FROM_A"))
+                    #expect(rendered.contains("REPLY_FROM_A"))
+                    #expect(rendered.contains("REASON_FROM_B"))
+                    #expect(rendered.contains("MSG_FROM_C"))
+                    #expect(rendered.contains("89000"))
+                    #expect(!rendered.contains("EXCLUDED_A_POST_FORK"))
+                    #expect(!rendered.contains("EXCLUDED_B_POST_FORK"))
+                }
             }
         }
     }

@@ -141,9 +141,11 @@ public enum CodexCrossAccountForkError: Error, Sendable, Equatable {
     case outcomeUnknown(String)
 }
 
-struct CodexRPCError: Error, Sendable, Equatable {
+struct CodexRPCError: LocalizedError, Sendable, Equatable {
     let code: Int?
     let message: String
+
+    var errorDescription: String? { message }
 }
 
 private final class CodexDispatchFlag: @unchecked Sendable {
@@ -167,19 +169,153 @@ struct CodexForkClient: Sendable {
 extension CodexForkClient: DependencyKey {
     static let liveValue = Self(forkThread: { request in
         #if os(macOS)
-            let materialized: CodexPaginatedRolloutMaterializer.MaterializedRollout?
+            let clonedPaginated: CodexPaginatedRolloutMaterializer.ClonedPaginatedRollout?
             do {
-                materialized = try CodexPaginatedRolloutMaterializer.materializeIfPaginated(
-                    rolloutPath: request.sourceRolloutPath,
-                    sourceConfigRoot: request.sourceConfigRoot
-                )
+                clonedPaginated = try CodexPaginatedRolloutMaterializer.clonePaginatedRolloutIfNeeded(request: request)
             } catch let error as CodexCrossAccountForkError {
                 throw error
             } catch {
                 throw CodexCrossAccountForkError.rpcFailed(code: nil, message: error.localizedDescription)
             }
-            defer { materialized?.cleanup() }
-            let effectiveRolloutPath = materialized?.filePath ?? request.sourceRolloutPath
+
+            if let cloned = clonedPaginated {
+                struct PaginatedResumeFailure: Error {
+                    let rpcError: CodexRPCError
+                    let deleteFailure: String?
+                }
+
+                func removeClonedRolloutIfPresent() -> String? {
+                    if unlink(cloned.filePath) == 0 {
+                        return nil
+                    }
+                    let code = errno
+                    if code == ENOENT {
+                        return nil
+                    }
+                    return String(cString: strerror(code))
+                }
+
+                let dispatchFlag = CodexDispatchFlag()
+                do {
+                    let data: Data = try await CodexAppServerProcess().run(
+                        command: request.command,
+                        configRoot: request.targetConfigRoot,
+                        directory: request.projectPath,
+                        experimentalAPI: true,
+                        maxLineBytes: 64 * 1_024 * 1_024
+                    ) { server, input in
+                        var params: [String: Any] = [
+                            "threadId": cloned.sessionID,
+                            "cwd": request.projectPath,
+                            "modelProvider": "openai",
+                            "excludeTurns": true,
+                        ]
+                        if let model = request.model, !model.isEmpty {
+                            params["model"] = model
+                        }
+                        if let effort = request.effort, !effort.isEmpty {
+                            params["config"] = ["model_reasoning_effort": effort]
+                        }
+                        do {
+                            return try await server.requestPreservingRPCError(
+                                2,
+                                method: "thread/resume",
+                                params: params,
+                                input: input,
+                                onDispatched: { dispatchFlag.markDispatched() }
+                            )
+                        } catch let rpcError as CodexRPCError {
+                            var deleteFailure: String?
+                            do {
+                                _ = try await server.requestPreservingRPCError(
+                                    3,
+                                    method: "thread/delete",
+                                    params: ["threadId": cloned.sessionID],
+                                    input: input
+                                )
+                            } catch {
+                                deleteFailure = error.localizedDescription
+                            }
+                            throw PaginatedResumeFailure(rpcError: rpcError, deleteFailure: deleteFailure)
+                        }
+                    }
+                    guard
+                        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                        let thread = object["thread"] as? [String: Any],
+                        let resumedID = thread["id"] as? String,
+                        resumedID.lowercased() == cloned.sessionID.lowercased() else {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex returned an unreadable reply after registering cloned session \(cloned.sessionID). Check the target account's sessions before retrying."
+                        )
+                    }
+                    return cloned.sessionID
+                } catch let failure as PaginatedResumeFailure {
+                    let fileFailure = removeClonedRolloutIfPresent()
+                    let cleanupNotes = [
+                        failure.deleteFailure.map { "thread/delete failed: \($0)" },
+                        fileFailure.map { "rollout file removal failed: \($0)" },
+                    ].compactMap { $0 }
+                    if cleanupNotes.isEmpty {
+                        throw Self.classifyRPCError(failure.rpcError, requestedModel: request.model, requestedEffort: request.effort)
+                    }
+                    throw CodexCrossAccountForkError.outcomeUnknown(
+                        "Codex rejected the forked session (\(failure.rpcError.message)), and cleanup of cloned session \(cloned.sessionID) in the target account was incomplete (\(cleanupNotes.joined(separator: "; "))). Check the target account's sessions before retrying."
+                    )
+                } catch let error as CodexCrossAccountForkError {
+                    if !dispatchFlag.isDispatched, let fileFailure = removeClonedRolloutIfPresent() {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork failed before resuming, and cleanup of cloned session \(cloned.sessionID) failed (\(fileFailure)). Check the target account's sessions before retrying."
+                        )
+                    }
+                    throw error
+                } catch let error as CodexRPCError {
+                    if let fileFailure = removeClonedRolloutIfPresent() {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex failed before resuming (\(error.message)), and cleanup of cloned session \(cloned.sessionID) failed (\(fileFailure)). Check the target account's sessions before retrying."
+                        )
+                    }
+                    throw Self.classifyRPCError(error, requestedModel: request.model, requestedEffort: request.effort)
+                } catch let error as CodexAccountError {
+                    if dispatchFlag.isDispatched {
+                        let reason = error == .timeout
+                            ? "timed out waiting for a reply"
+                            : "lost the connection or returned an invalid reply"
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork \(reason) after registering cloned session \(cloned.sessionID). Because the target account already received the cloned session, CtrlX will not duplicate it automatically. Check the target account's sessions before starting a new Fork."
+                        )
+                    }
+                    if let fileFailure = removeClonedRolloutIfPresent() {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork failed before resuming (\(error.localizedDescription)), and cleanup of cloned session \(cloned.sessionID) failed (\(fileFailure)). Check the target account's sessions before retrying."
+                        )
+                    }
+                    throw CodexCrossAccountForkError.rpcFailed(code: nil, message: error.localizedDescription)
+                } catch is CancellationError {
+                    if dispatchFlag.isDispatched {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork was cancelled after registering cloned session \(cloned.sessionID). Check the target account's sessions before starting a new Fork."
+                        )
+                    }
+                    if let fileFailure = removeClonedRolloutIfPresent() {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork was cancelled before resuming, and cleanup of cloned session \(cloned.sessionID) failed (\(fileFailure)). Check the target account's sessions before retrying."
+                        )
+                    }
+                    throw CancellationError()
+                } catch {
+                    if dispatchFlag.isDispatched {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork failed after registering cloned session \(cloned.sessionID) (\(error.localizedDescription)). Check the target account's sessions before starting a new Fork."
+                        )
+                    }
+                    if let fileFailure = removeClonedRolloutIfPresent() {
+                        throw CodexCrossAccountForkError.outcomeUnknown(
+                            "Codex cross-account Fork failed before resuming (\(error.localizedDescription)), and cleanup of cloned session \(cloned.sessionID) failed (\(fileFailure)). Check the target account's sessions before retrying."
+                        )
+                    }
+                    throw CodexCrossAccountForkError.rpcFailed(code: nil, message: error.localizedDescription)
+                }
+            }
 
             let dispatchFlag = CodexDispatchFlag()
             do {
@@ -192,7 +328,7 @@ extension CodexForkClient: DependencyKey {
                 ) { server, input in
                     var params: [String: Any] = [
                         "threadId": request.sourceSessionID,
-                        "path": effectiveRolloutPath,
+                        "path": request.sourceRolloutPath,
                         "cwd": request.projectPath,
                         "modelProvider": "openai",
                     ]
@@ -264,9 +400,10 @@ extension CodexForkClient: DependencyKey {
         if error.code == -32_601
             || lower.contains("experimentalapi")
             || lower.contains("thread/fork.path")
+            || lower.contains("excludeturns")
             || lower.contains("method not found")
-            || (lower.contains("unknown field") && lower.contains("path"))
-            || (lower.contains("unsupported") && (lower.contains("experimental") || lower.contains("thread/fork"))) {
+            || (lower.contains("unknown field") && (lower.contains("path") || lower.contains("excludeturns")))
+            || (lower.contains("unsupported") && (lower.contains("experimental") || lower.contains("thread/fork") || lower.contains("thread/resume"))) {
             return .unsupportedExperimentalFork(error.message)
         }
         let hasModelOrEffort = (requestedModel?.isEmpty == false) || (requestedEffort?.isEmpty == false)
@@ -286,32 +423,35 @@ extension CodexForkClient: DependencyKey {
     }
 }
 
-/// Flattens Codex 0.180+ `history_mode: "paginated"` rollouts (including
+/// Clones Codex 0.180+ `history_mode: "paginated"` rollouts (including
 /// delta-forked ancestor chains linked via `forked_from_id` and
-/// `forked_from_ordinal_exclusive`) into a temporary self-contained `legacy`
-/// rollout file so cross-account `thread/fork` with `path` succeeds without
-/// Codex attempting to resolve the source `threadId` inside the target
-/// `CODEX_HOME`.
+/// `forked_from_ordinal_exclusive`) into a self-contained native `paginated`
+/// rollout in the target `CODEX_HOME`, preserving all `item_completed` UI
+/// records, `response_item` model context, and turn timing metadata before
+/// `thread/resume` indexes and projects the thread in the target store.
 enum CodexPaginatedRolloutMaterializer {
-    struct MaterializedRollout: Sendable {
+    struct ClonedPaginatedRollout: Sendable {
+        let sessionID: String
         let filePath: String
-        let temporaryDirectoryURL: URL
-
-        func cleanup() {
-            try? FileManager.default.removeItem(at: temporaryDirectoryURL)
-        }
     }
 
     private struct LineageSegment {
         let filePath: String
+        let headerOrdinal: UInt64?
         let ordinalExclusiveLimit: UInt64?
         let isPaginated: Bool
+    }
+
+    private struct ResolvedLineage {
+        let segments: [LineageSegment]
+        let threadIDs: Set<String>
     }
 
     private struct ParsedSessionMeta {
         let envelope: [String: Any]
         let payload: [String: Any]
         let isPaginated: Bool
+        let headerOrdinal: UInt64?
         let threadID: String?
         let forkedFromID: String?
         let forkedFromOrdinalExclusive: UInt64?
@@ -319,81 +459,291 @@ enum CodexPaginatedRolloutMaterializer {
 
     private static let maxLineageDepth = 64
 
-    /// Fast read-only preflight (reads only `session_meta` headers) so missing
-    /// paginated ancestors fail before Worktree creation.
-    static func validatePreflight(rolloutPath: String, sourceConfigRoot: String?) throws {
+    /// Keys stripped from the cloned line-0 `session_meta.payload` so the new
+    /// self-contained paginated rollout never references source-account
+    /// identity, external delta boundaries, or subagent window offsets.
+    private static let strippedSessionMetaPayloadKeys: [String] = [
+        "forked_from_ordinal_exclusive",
+        "creator_user_id",
+        "creator_account_id",
+        "history_base",
+        "subagent_history_start_ordinal",
+        "attached_thread",
+        "window_id",
+        "end_ordinal_exclusive",
+        "end_byte_offset",
+    ]
+
+    /// Fast read-only preflight (reads only `session_meta` headers and verifies
+    /// target sessions & date directory confinement) so missing/compressed
+    /// ancestors, mismatched identities, or unsafe target paths fail before
+    /// Worktree creation.
+    static func validatePreflight(
+        rolloutPath: String,
+        sourceSessionID: String,
+        sourceConfigRoot: String?,
+        targetConfigRoot: String,
+        now: Date = Date()
+    ) throws {
         guard let meta = try readFirstSessionMeta(atPath: rolloutPath), meta.isPaginated else {
             return
         }
-        _ = try resolveLineage(leafPath: rolloutPath, leafMeta: meta, sourceConfigRoot: sourceConfigRoot)
+        let inferredSource = sourceConfigRoot ?? inferCodexRoot(fromRolloutPath: rolloutPath)
+        _ = try validateTargetDayDirectoryBoundary(
+            targetConfigRoot: targetConfigRoot,
+            sourceConfigRoot: inferredSource,
+            now: now
+        )
+        _ = try resolveLineage(
+            leafPath: rolloutPath,
+            leafSessionID: sourceSessionID,
+            leafMeta: meta,
+            sourceConfigRoot: inferredSource
+        )
     }
 
-    /// Returns `nil` for legacy rollouts (zero overhead). For paginated rollouts,
-    /// streams the full ancestor lineage into a private `0600` temporary legacy
-    /// rollout file that the caller must clean up in `defer`.
-    static func materializeIfPaginated(
-        rolloutPath: String,
-        sourceConfigRoot: String?
-    ) throws -> MaterializedRollout? {
-        guard let leafMeta = try readFirstSessionMeta(atPath: rolloutPath), leafMeta.isPaginated else {
+    /// Returns `nil` for legacy rollouts (zero overhead). For paginated
+    /// rollouts, atomically creates a self-contained `paginated` rollout in
+    /// `<targetConfigRoot>/sessions/YYYY/MM/DD/rollout-...-<newID>.jsonl` with
+    /// contiguous ordinals `0, 1, 2, ...` and rewritten `thread_id` references.
+    static func clonePaginatedRolloutIfNeeded(
+        request: CodexForkRequest,
+        now: Date = Date()
+    ) throws -> ClonedPaginatedRollout? {
+        guard let leafMeta = try readFirstSessionMeta(atPath: request.sourceRolloutPath), leafMeta.isPaginated else {
             return nil
         }
-        let segments = try resolveLineage(
-            leafPath: rolloutPath,
-            leafMeta: leafMeta,
-            sourceConfigRoot: sourceConfigRoot
+        let inferredSource = request.sourceConfigRoot ?? inferCodexRoot(fromRolloutPath: request.sourceRolloutPath)
+        let targetPlan = try validateTargetDayDirectoryBoundary(
+            targetConfigRoot: request.targetConfigRoot,
+            sourceConfigRoot: inferredSource,
+            now: now
         )
+        let lineage = try resolveLineage(
+            leafPath: request.sourceRolloutPath,
+            leafSessionID: request.sourceSessionID,
+            leafMeta: leafMeta,
+            sourceConfigRoot: inferredSource
+        )
+        var lineageThreadIDs = lineage.threadIDs
+        lineageThreadIDs.insert(request.sourceSessionID.lowercased())
 
         let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent(
-            "ctrlx-codex-fork-\(UUID().uuidString.lowercased())",
-            isDirectory: true
-        )
         try fm.createDirectory(
-            at: tempDir,
+            at: targetPlan.dayDirectoryURL,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        do {
-            let fileName = URL(fileURLWithPath: rolloutPath).lastPathComponent
-            let safeName = fileName.hasSuffix(".jsonl") ? fileName : "rollout-\(UUID().uuidString.lowercased()).jsonl"
-            let outURL = tempDir.appendingPathComponent(safeName)
-            guard fm.createFile(atPath: outURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-                throw CodexCrossAccountForkError.rpcFailed(
-                    code: nil,
-                    message: "Could not create temporary rollout file for cross-account Codex Fork."
-                )
-            }
-            let outHandle = try FileHandle(forWritingTo: outURL)
-            defer { try? outHandle.close() }
+        let resolvedDayPath = targetPlan.dayDirectoryURL.resolvingSymlinksInPath().standardizedFileURL.path
+        try assertPathInsideTargetRoot(
+            resolvedDayPath,
+            resolvedTargetRoot: targetPlan.resolvedTargetRoot,
+            resolvedSourceRoot: targetPlan.resolvedSourceRoot
+        )
 
-            // Line 0: leaf session_meta rewritten to self-contained legacy mode.
-            var cleanedEnvelope = leafMeta.envelope
-            cleanedEnvelope.removeValue(forKey: "ordinal")
-            var cleanedPayload = leafMeta.payload
-            cleanedPayload["history_mode"] = "legacy"
-            cleanedPayload.removeValue(forKey: "forked_from_ordinal_exclusive")
-            cleanedEnvelope["payload"] = cleanedPayload
-            var headerBytes = try JSONSerialization.data(withJSONObject: cleanedEnvelope)
+        let newSessionID = generateUUIDv7(excluding: request.sourceSessionID)
+        let fileName = "rollout-\(targetPlan.year)-\(targetPlan.month)-\(targetPlan.day)T\(targetPlan.hour)-\(targetPlan.minute)-\(targetPlan.second)-\(newSessionID).jsonl"
+        let finalURL = URL(fileURLWithPath: resolvedDayPath, isDirectory: true).appendingPathComponent(fileName)
+        let tempURL = URL(fileURLWithPath: resolvedDayPath, isDirectory: true)
+            .appendingPathComponent(".ctrlx-fork-\(UUID().uuidString.lowercased()).tmp")
+
+        let nowUTC = formatUTCISO8601(now)
+        var committed = false
+        defer {
+            if !committed {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
+
+        guard fm.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Could not create target Codex rollout file for cross-account Fork."
+            )
+        }
+        let outHandle = try FileHandle(forWritingTo: tempURL)
+        do {
+            // Line 0 (ordinal 0): self-contained paginated session_meta for target account.
+            var headerEnvelope = leafMeta.envelope
+            headerEnvelope["timestamp"] = nowUTC
+            headerEnvelope["ordinal"] = UInt64(0)
+            headerEnvelope["type"] = "session_meta"
+            var headerPayload = leafMeta.payload
+            headerPayload["id"] = newSessionID
+            headerPayload["session_id"] = newSessionID
+            headerPayload["forked_from_id"] = request.sourceSessionID
+            headerPayload["timestamp"] = nowUTC
+            headerPayload["cwd"] = request.projectPath
+            headerPayload["model_provider"] = "openai"
+            headerPayload["history_mode"] = "paginated"
+            headerPayload["account_scoped"] = true
+            for key in strippedSessionMetaPayloadKeys {
+                headerPayload.removeValue(forKey: key)
+            }
+            headerEnvelope["payload"] = headerPayload
+            var headerBytes = try JSONSerialization.data(
+                withJSONObject: headerEnvelope,
+                options: [.withoutEscapingSlashes]
+            )
             headerBytes.append(0x0A)
             try outHandle.write(contentsOf: headerBytes)
 
-            // Stream each segment's body records in chronological root-to-leaf order.
-            for segment in segments {
-                try streamSegmentBody(segment, into: outHandle)
+            // Stream each segment's body records in chronological root-to-leaf order,
+            // renumbering ordinals contiguously (1, 2, ...) and rewriting lineage thread IDs.
+            var nextOrdinal: UInt64 = 1
+            for segment in lineage.segments {
+                try streamSegmentBody(
+                    segment,
+                    newSessionID: newSessionID,
+                    lineageThreadIDs: lineageThreadIDs,
+                    nextOrdinal: &nextOrdinal,
+                    into: outHandle
+                )
             }
-            return MaterializedRollout(filePath: outURL.path, temporaryDirectoryURL: tempDir)
+            try outHandle.synchronize()
+            try outHandle.close()
         } catch {
-            try? fm.removeItem(at: tempDir)
+            try? outHandle.close()
             throw error
         }
+
+        try fm.moveItem(at: tempURL, to: finalURL)
+        committed = true
+        return ClonedPaginatedRollout(sessionID: newSessionID, filePath: finalURL.path)
+    }
+
+    private struct TargetDayDirectoryPlan {
+        let resolvedTargetRoot: String
+        let resolvedSourceRoot: String?
+        let dayDirectoryURL: URL
+        let year: String
+        let month: String
+        let day: String
+        let hour: String
+        let minute: String
+        let second: String
+    }
+
+    private static func verifySessionOwnership(
+        meta: ParsedSessionMeta,
+        expectedSessionID: String,
+        role: String
+    ) throws {
+        let expected = expectedSessionID.lowercased()
+        let id = (meta.payload["id"] as? String)?.lowercased()
+        let sessionID = (meta.payload["session_id"] as? String)?.lowercased()
+        guard let primary = id ?? sessionID, primary == expected else {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Codex \(role) rollout metadata does not match expected session ID '\(expectedSessionID)'."
+            )
+        }
+        if let id, let sessionID, id != sessionID {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Codex \(role) rollout metadata has conflicting id and session_id fields."
+            )
+        }
+    }
+
+    private static func validateTargetDayDirectoryBoundary(
+        targetConfigRoot: String,
+        sourceConfigRoot: String?,
+        now: Date
+    ) throws -> TargetDayDirectoryPlan {
+        let resolvedTargetRoot = resolvePathAllowingMissingTail(targetConfigRoot)
+        let resolvedSourceRoot = sourceConfigRoot.map(resolvePathAllowingMissingTail)
+        if let resolvedSourceRoot, resolvedTargetRoot == resolvedSourceRoot {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Target Codex sessions directory resolves to the source account directory."
+            )
+        }
+
+        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: now)
+        let year = String(format: "%04d", comps.year ?? 2026)
+        let month = String(format: "%02d", comps.month ?? 1)
+        let day = String(format: "%02d", comps.day ?? 1)
+        let hour = String(format: "%02d", comps.hour ?? 0)
+        let minute = String(format: "%02d", comps.minute ?? 0)
+        let second = String(format: "%02d", comps.second ?? 0)
+
+        var dirURL = URL(fileURLWithPath: resolvedTargetRoot, isDirectory: true)
+        for component in ["sessions", year, month, day] {
+            dirURL.appendPathComponent(component, isDirectory: true)
+            let resolvedComponent = resolvePathAllowingMissingTail(dirURL.path)
+            try assertPathInsideTargetRoot(
+                resolvedComponent,
+                resolvedTargetRoot: resolvedTargetRoot,
+                resolvedSourceRoot: resolvedSourceRoot
+            )
+        }
+        return TargetDayDirectoryPlan(
+            resolvedTargetRoot: resolvedTargetRoot,
+            resolvedSourceRoot: resolvedSourceRoot,
+            dayDirectoryURL: dirURL,
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second
+        )
+    }
+
+    private static func assertPathInsideTargetRoot(
+        _ resolvedPath: String,
+        resolvedTargetRoot: String,
+        resolvedSourceRoot: String?
+    ) throws {
+        guard isStrictlyInside(resolvedPath, base: resolvedTargetRoot) else {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Target Codex sessions directory resolved outside the target account directory."
+            )
+        }
+        if let resolvedSourceRoot, isSameOrInside(resolvedPath, base: resolvedSourceRoot) {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Target Codex sessions directory resolved into the source account directory."
+            )
+        }
+    }
+
+    private static func resolvePathAllowingMissingTail(_ path: String) -> String {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL
+        var current = normalized
+        var missing: [String] = []
+        let fm = FileManager.default
+        while !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            missing.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath()
+        for component in missing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL.path
+    }
+
+    private static func isStrictlyInside(_ path: String, base: String) -> Bool {
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        return path.hasPrefix(prefix)
+    }
+
+    private static func isSameOrInside(_ path: String, base: String) -> Bool {
+        path == base || isStrictlyInside(path, base: base)
     }
 
     private static func resolveLineage(
         leafPath: String,
+        leafSessionID: String,
         leafMeta: ParsedSessionMeta,
         sourceConfigRoot: String?
-    ) throws -> [LineageSegment] {
+    ) throws -> ResolvedLineage {
+        try verifySessionOwnership(meta: leafMeta, expectedSessionID: leafSessionID, role: "source")
         let inferredRoot = sourceConfigRoot ?? inferCodexRoot(fromRolloutPath: leafPath)
         var reversed: [LineageSegment] = []
         var visitedPaths: Set<String> = []
@@ -416,14 +766,38 @@ enum CodexPaginatedRolloutMaterializer {
                     message: "Detected a cyclic paginated Codex thread lineage ('\(id)') while preparing cross-account Fork."
                 )
             }
+            if currentMeta.isPaginated {
+                guard let headerOrdinal = currentMeta.headerOrdinal else {
+                    throw CodexCrossAccountForkError.rpcFailed(
+                        code: nil,
+                        message: "Paginated Codex rollout header is missing its ordinal."
+                    )
+                }
+                if let parentBound = currentMeta.forkedFromOrdinalExclusive {
+                    guard headerOrdinal == parentBound else {
+                        throw CodexCrossAccountForkError.rpcFailed(
+                            code: nil,
+                            message: "Paginated Codex rollout header ordinal (\(headerOrdinal)) does not match forked_from_ordinal_exclusive (\(parentBound))."
+                        )
+                    }
+                } else {
+                    guard headerOrdinal == 0 else {
+                        throw CodexCrossAccountForkError.rpcFailed(
+                            code: nil,
+                            message: "Root paginated Codex rollout header must have ordinal 0 (got \(headerOrdinal))."
+                        )
+                    }
+                }
+            }
             reversed.append(LineageSegment(
                 filePath: currentPath,
+                headerOrdinal: currentMeta.headerOrdinal,
                 ordinalExclusiveLimit: currentLimit,
                 isPaginated: currentMeta.isPaginated
             ))
 
             guard let parentBound = currentMeta.forkedFromOrdinalExclusive else {
-                return reversed.reversed()
+                return ResolvedLineage(segments: reversed.reversed(), threadIDs: visitedIDs)
             }
             guard let parentID = currentMeta.forkedFromID, UUID(uuidString: parentID) != nil else {
                 throw CodexCrossAccountForkError.rpcFailed(
@@ -442,6 +816,13 @@ enum CodexPaginatedRolloutMaterializer {
                 throw CodexCrossAccountForkError.rpcFailed(
                     code: nil,
                     message: "Ancestor Codex rollout '\(parentID)' does not start with valid session metadata."
+                )
+            }
+            try verifySessionOwnership(meta: parentMeta, expectedSessionID: parentID, role: "ancestor")
+            guard parentMeta.isPaginated else {
+                throw CodexCrossAccountForkError.rpcFailed(
+                    code: nil,
+                    message: "Ancestor Codex rollout '\(parentID)' is not paginated and cannot satisfy fork boundary \(parentBound)."
                 )
             }
             let nextLimit = currentLimit.map { min($0, parentBound) } ?? parentBound
@@ -474,6 +855,7 @@ enum CodexPaginatedRolloutMaterializer {
         let rootURL = URL(fileURLWithPath: sourceRoot).resolvingSymlinksInPath()
         let fm = FileManager.default
         var matches: Set<String> = []
+        var sawCompressedAncestor = false
         for subdir in ["sessions", "archived_sessions"] {
             let base = rootURL.appendingPathComponent(subdir).resolvingSymlinksInPath()
             guard base.path.hasPrefix(rootURL.path + "/") else { continue }
@@ -485,20 +867,32 @@ enum CodexPaginatedRolloutMaterializer {
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for case let url as URL in enumerator {
-                guard url.lastPathComponent.lowercased().hasSuffix("-\(normalizedID).jsonl") else { continue }
+                let lowerName = url.lastPathComponent.lowercased()
+                let isPlainMatch = lowerName.hasSuffix("-\(normalizedID).jsonl")
+                let isCompressedMatch = lowerName.hasSuffix("-\(normalizedID).jsonl.zst")
+                guard isPlainMatch || isCompressedMatch else { continue }
                 let resolved = url.resolvingSymlinksInPath()
                 guard
                     resolved.path.hasPrefix(base.path + "/"),
                     (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
                     continue
                 }
-                matches.insert(resolved.path)
+                if isCompressedMatch {
+                    sawCompressedAncestor = true
+                } else {
+                    matches.insert(resolved.path)
+                }
             }
         }
         guard matches.count == 1, let match = matches.first else {
-            let message = matches.isEmpty
-                ? "Could not locate ancestor rollout for forked paginated Codex thread '\(threadID)' in the source Codex directory."
-                : "Multiple ancestor rollouts matched forked paginated Codex thread '\(threadID)' in the source Codex directory."
+            let message: String
+            if matches.isEmpty, sawCompressedAncestor {
+                message = "Ancestor rollout for forked paginated Codex thread '\(threadID)' is compressed (.jsonl.zst) and cannot be cloned directly. Use Context Fork (--context) instead."
+            } else if matches.isEmpty {
+                message = "Could not locate ancestor rollout for forked paginated Codex thread '\(threadID)' in the source Codex directory."
+            } else {
+                message = "Multiple ancestor rollouts matched forked paginated Codex thread '\(threadID)' in the source Codex directory."
+            }
             throw CodexCrossAccountForkError.rpcFailed(code: nil, message: message)
         }
         return match
@@ -548,7 +942,30 @@ enum CodexPaginatedRolloutMaterializer {
             return nil
         }
         let historyMode = payload["history_mode"] as? String
-        let forkedOrdinal = nonNegativeUInt64(payload["forked_from_ordinal_exclusive"])
+        let forkedOrdinal: UInt64?
+        if let rawBoundary = payload["forked_from_ordinal_exclusive"], !(rawBoundary is NSNull) {
+            guard let parsed = nonNegativeUInt64(rawBoundary) else {
+                throw CodexCrossAccountForkError.rpcFailed(
+                    code: nil,
+                    message: "Paginated Codex rollout has an invalid forked_from_ordinal_exclusive boundary."
+                )
+            }
+            forkedOrdinal = parsed
+        } else {
+            forkedOrdinal = nil
+        }
+        let headerOrdinal: UInt64?
+        if let rawHeaderOrdinal = obj["ordinal"], !(rawHeaderOrdinal is NSNull) {
+            guard let parsed = nonNegativeUInt64(rawHeaderOrdinal) else {
+                throw CodexCrossAccountForkError.rpcFailed(
+                    code: nil,
+                    message: "Paginated Codex rollout header has an invalid ordinal."
+                )
+            }
+            headerOrdinal = parsed
+        } else {
+            headerOrdinal = nil
+        }
         let isPaginated = historyMode == "paginated" || forkedOrdinal != nil
         let threadID = (payload["id"] as? String) ?? (payload["session_id"] as? String)
         let forkedFromID = payload["forked_from_id"] as? String
@@ -556,13 +973,40 @@ enum CodexPaginatedRolloutMaterializer {
             envelope: obj,
             payload: payload,
             isPaginated: isPaginated,
+            headerOrdinal: headerOrdinal,
             threadID: threadID,
             forkedFromID: forkedFromID,
             forkedFromOrdinalExclusive: forkedOrdinal
         )
     }
 
-    private static func streamSegmentBody(_ segment: LineageSegment, into outHandle: FileHandle) throws {
+    private static func streamSegmentBody(
+        _ segment: LineageSegment,
+        newSessionID: String,
+        lineageThreadIDs: Set<String>,
+        nextOrdinal: inout UInt64,
+        into outHandle: FileHandle
+    ) throws {
+        guard segment.isPaginated, let startOrdinal = segment.headerOrdinal else {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Paginated Codex rollout header is missing its ordinal."
+            )
+        }
+        if let limit = segment.ordinalExclusiveLimit, limit <= startOrdinal {
+            return
+        }
+        guard startOrdinal < UInt64.max else {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Paginated Codex rollout header ordinal overflowed."
+            )
+        }
+        var expectedOrdinal = startOrdinal + 1
+        if let limit = segment.ordinalExclusiveLimit, expectedOrdinal >= limit {
+            return
+        }
+
         guard let inHandle = FileHandle(forReadingAtPath: segment.filePath) else {
             throw CodexCrossAccountForkError.rpcFailed(
                 code: nil,
@@ -571,9 +1015,11 @@ enum CodexPaginatedRolloutMaterializer {
         }
         defer { try? inHandle.close() }
 
+        let role = segment.ordinalExclusiveLimit == nil ? "source" : "ancestor"
         var buffer = Data()
         let chunkSize = 65_536
         var sawFirstNonEmptyLine = false
+        var reachedLimit = false
 
         func processLine(_ rawLine: Data, isTrailingPartial: Bool) throws {
             let trimmed = trimASCIIWhitespace(rawLine)
@@ -582,42 +1028,89 @@ enum CodexPaginatedRolloutMaterializer {
                 sawFirstNonEmptyLine = true
                 return // Skip segment's own line-0 session_meta.
             }
+            if reachedLimit {
+                return
+            }
             try autoreleasepool {
                 guard var obj = (try? JSONSerialization.jsonObject(with: trimmed)) as? [String: Any] else {
                     if isTrailingPartial {
+                        if let limit = segment.ordinalExclusiveLimit, expectedOrdinal < limit {
+                            throw CodexCrossAccountForkError.rpcFailed(
+                                code: nil,
+                                message: "Paginated Codex ancestor rollout ended with a truncated record at ordinal \(expectedOrdinal) before fork boundary \(limit)."
+                            )
+                        }
                         return
                     }
                     throw CodexCrossAccountForkError.rpcFailed(
                         code: nil,
-                        message: "Source Codex rollout contains a corrupted JSON record and could not be materialized."
+                        message: "Source Codex rollout contains a corrupted JSON record and could not be cloned."
                     )
                 }
-                if let limit = segment.ordinalExclusiveLimit {
-                    if let ord = nonNegativeUInt64(obj["ordinal"]) {
-                        if ord >= limit {
-                            return
-                        }
-                    } else if segment.isPaginated {
+                guard let ord = nonNegativeUInt64(obj["ordinal"]) else {
+                    throw CodexCrossAccountForkError.rpcFailed(
+                        code: nil,
+                        message: "Paginated Codex \(role) rollout record is missing its ordinal."
+                    )
+                }
+                if let limit = segment.ordinalExclusiveLimit, ord >= limit {
+                    if expectedOrdinal < limit {
                         throw CodexCrossAccountForkError.rpcFailed(
                             code: nil,
-                            message: "Paginated Codex ancestor rollout record is missing its ordinal."
+                            message: "Paginated Codex ancestor rollout is missing expected ordinal \(expectedOrdinal) before fork boundary \(limit) (got \(ord))."
                         )
                     }
+                    reachedLimit = true
+                    return
                 }
-                obj.removeValue(forKey: "ordinal")
-                if (obj["type"] as? String) == "session_meta",
-                   var payload = obj["payload"] as? [String: Any] {
-                    payload["history_mode"] = "legacy"
-                    payload.removeValue(forKey: "forked_from_ordinal_exclusive")
-                    obj["payload"] = payload
+                guard ord == expectedOrdinal else {
+                    throw CodexCrossAccountForkError.rpcFailed(
+                        code: nil,
+                        message: "Paginated Codex \(role) rollout is missing or out-of-order at ordinal \(expectedOrdinal) (got \(ord))."
+                    )
                 }
-                var outBytes = try JSONSerialization.data(withJSONObject: obj)
+                guard expectedOrdinal < UInt64.max else {
+                    throw CodexCrossAccountForkError.rpcFailed(
+                        code: nil,
+                        message: "Paginated Codex \(role) rollout ordinal overflowed at \(expectedOrdinal)."
+                    )
+                }
+                expectedOrdinal += 1
+                if let limit = segment.ordinalExclusiveLimit, expectedOrdinal >= limit {
+                    reachedLimit = true
+                }
+                let recordType = obj["type"] as? String
+                if recordType == "session_meta" {
+                    return // Keep only the cloned target line-0 session_meta.
+                }
+                if containsExternalImageBlobField(in: obj) {
+                    throw CodexCrossAccountForkError.rpcFailed(
+                        code: nil,
+                        message: "This paginated Codex session references external image blobs (@codex-rollout-image:) that cannot be cloned across accounts directly. Use Context Fork (--context) instead."
+                    )
+                }
+                if recordType == "event_msg", var payload = obj["payload"] as? [String: Any] {
+                    if (payload["type"] as? String) == "thread_settings_applied" {
+                        return // Stale source account settings; thread/resume writes fresh target settings.
+                    }
+                    if let rawThreadID = payload["thread_id"] as? String,
+                       lineageThreadIDs.contains(rawThreadID.lowercased()) {
+                        payload["thread_id"] = newSessionID
+                        obj["payload"] = payload
+                    }
+                }
+                obj["ordinal"] = nextOrdinal
+                nextOrdinal += 1
+                var outBytes = try JSONSerialization.data(
+                    withJSONObject: obj,
+                    options: [.withoutEscapingSlashes]
+                )
                 outBytes.append(0x0A)
                 try outHandle.write(contentsOf: outBytes)
             }
         }
 
-        while true {
+        while !reachedLimit {
             let chunk = try inHandle.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty {
                 if !buffer.isEmpty {
@@ -626,12 +1119,147 @@ enum CodexPaginatedRolloutMaterializer {
                 break
             }
             buffer.append(chunk)
-            while let nl = buffer.firstIndex(of: 0x0A) {
+            while !reachedLimit, let nl = buffer.firstIndex(of: 0x0A) {
                 let line = Data(buffer[..<nl])
                 buffer.removeSubrange(...nl)
                 try processLine(line, isTrailingPartial: false)
             }
         }
+
+        if let limit = segment.ordinalExclusiveLimit, expectedOrdinal < limit {
+            throw CodexCrossAccountForkError.rpcFailed(
+                code: nil,
+                message: "Paginated Codex ancestor rollout ended at ordinal \(expectedOrdinal) before required fork boundary \(limit)."
+            )
+        }
+    }
+
+    private static let imageBearingKeys: Set<String> = [
+        "image_url",
+        "images",
+        "input_images",
+        "local_images",
+        "image",
+        "image_data_url",
+    ]
+
+    private static let imageItemTypes: Set<String> = [
+        "image",
+        "input_image",
+        "output_image",
+        "image_url",
+        "localimage",
+        "local_image",
+        "imagegeneration",
+        "image_generation",
+        "image_generation_end",
+        "image_generation_call",
+    ]
+
+    private static let imageFieldNestedKeys: Set<String> = [
+        "image_url",
+        "url",
+        "data_url",
+        "path",
+        "image",
+        "uri",
+        "src",
+    ]
+
+    private static func containsExternalImageBlobField(in obj: [String: Any]) -> Bool {
+        containsExternalImageRef(in: obj, insideImageField: false)
+    }
+
+    private static func containsExternalImageRef(in value: Any, insideImageField: Bool) -> Bool {
+        if insideImageField {
+            if let str = value as? String {
+                return isRolloutImageBlobRef(str)
+            }
+            if let array = value as? [Any] {
+                return array.contains { containsExternalImageRef(in: $0, insideImageField: true) }
+            }
+            if let dict = value as? [String: Any] {
+                return dict.contains { key, child in
+                    imageFieldNestedKeys.contains(key.lowercased())
+                        && containsExternalImageRef(in: child, insideImageField: true)
+                }
+            }
+            return false
+        }
+        if let array = value as? [Any] {
+            return array.contains { containsExternalImageRef(in: $0, insideImageField: false) }
+        }
+        if let dict = value as? [String: Any] {
+            let itemType = (dict["type"] as? String)?.lowercased()
+            let isImageItem = itemType.map { imageItemTypes.contains($0) } ?? false
+            for (key, child) in dict {
+                let lowerKey = key.lowercased()
+                if imageBearingKeys.contains(lowerKey) {
+                    if containsExternalImageRef(in: child, insideImageField: true) {
+                        return true
+                    }
+                    continue
+                }
+                if isImageItem, lowerKey == "url" || lowerKey == "result" || lowerKey == "path" {
+                    if containsExternalImageRef(in: child, insideImageField: true) {
+                        return true
+                    }
+                    continue
+                }
+                if child is [String: Any] || child is [Any] {
+                    if containsExternalImageRef(in: child, insideImageField: false) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isRolloutImageBlobRef(_ str: String) -> Bool {
+        guard str.hasPrefix("@codex-rollout-image:") else { return false }
+        let digest = str.dropFirst("@codex-rollout-image:".count)
+        return !digest.isEmpty && digest.allSatisfy(\.isHexDigit)
+    }
+
+    private static func formatUTCISO8601(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    private static func generateUUIDv7(excluding excluded: String) -> String {
+        var rng = SystemRandomNumberGenerator()
+        let lowerExcluded = excluded.lowercased()
+        for _ in 0..<8 {
+            let ms = UInt64(max(0, Date().timeIntervalSince1970 * 1_000))
+            var bytes = [UInt8](repeating: 0, count: 16)
+            bytes[0] = UInt8((ms >> 40) & 0xFF)
+            bytes[1] = UInt8((ms >> 32) & 0xFF)
+            bytes[2] = UInt8((ms >> 24) & 0xFF)
+            bytes[3] = UInt8((ms >> 16) & 0xFF)
+            bytes[4] = UInt8((ms >> 8) & 0xFF)
+            bytes[5] = UInt8(ms & 0xFF)
+            let r1 = rng.next()
+            let r2 = rng.next()
+            bytes[6] = UInt8((r1 >> 8) & 0x0F) | 0x70
+            bytes[7] = UInt8(r1 & 0xFF)
+            bytes[8] = UInt8((r2 >> 56) & 0x3F) | 0x80
+            bytes[9] = UInt8((r2 >> 48) & 0xFF)
+            bytes[10] = UInt8((r2 >> 40) & 0xFF)
+            bytes[11] = UInt8((r2 >> 32) & 0xFF)
+            bytes[12] = UInt8((r2 >> 24) & 0xFF)
+            bytes[13] = UInt8((r2 >> 16) & 0xFF)
+            bytes[14] = UInt8((r2 >> 8) & 0xFF)
+            bytes[15] = UInt8(r2 & 0xFF)
+            let hex = bytes.map { String(format: "%02x", $0) }.joined()
+            let candidate = "\(hex.prefix(8))-\(hex.dropFirst(8).prefix(4))-\(hex.dropFirst(12).prefix(4))-\(hex.dropFirst(16).prefix(4))-\(hex.dropFirst(20))"
+            if candidate != lowerExcluded {
+                return candidate
+            }
+        }
+        return UUID().uuidString.lowercased()
     }
 
     private static func nonNegativeUInt64(_ raw: Any?) -> UInt64? {

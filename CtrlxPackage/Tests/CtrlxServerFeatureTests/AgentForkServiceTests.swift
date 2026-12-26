@@ -1852,4 +1852,90 @@ struct AgentForkServiceTests {
             #expect(postCopyResp.error?.message.contains("22222222-2222-4222-8222-222222222222") == true)
         }
     }
+
+    @Test("R03: Codex paginated cross-account Fork rejects symlinked target date directory before Worktree creation")
+    func paginatedTargetDateDirectoryEscapeStopsBeforeWorktree() async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-r03-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = AccountRegistry(homeDirectory: root.appendingPathComponent("h", isDirectory: true))
+        let srcAccount = try registry.allocateAccount(pluginID: "codex", alias: "Src")
+        try registry.registerAccount(srcAccount)
+        let dstAccount = try registry.allocateAccount(pluginID: "codex", alias: "Dst")
+        try registry.registerAccount(dstAccount)
+
+        let sessionID = "01a29d8c-0000-70f0-a00e-1234567890ab"
+        let srcDayDir = URL(fileURLWithPath: srcAccount.path, isDirectory: true)
+            .appendingPathComponent("sessions/2026/12/25", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDayDir, withIntermediateDirectories: true)
+        let rolloutURL = srcDayDir.appendingPathComponent("rollout-2026-12-25T10-00-00-\(sessionID).jsonl")
+        let header = """
+        {"ordinal":0,"timestamp":"2026-12-25T10:00:00.000Z","type":"session_meta","payload":{"id":"\(sessionID)","session_id":"\(sessionID)","history_mode":"paginated"}}
+        """
+        try Data((header + "\n").utf8).write(to: rolloutURL)
+
+        let decoyOutside = root.appendingPathComponent("decoy-outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: decoyOutside, withIntermediateDirectories: true)
+        let dstSessions = URL(fileURLWithPath: dstAccount.path, isDirectory: true)
+            .appendingPathComponent("sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: dstSessions, withIntermediateDirectories: true)
+        let currentYear = String(format: "%04d", Calendar.current.component(.year, from: Date()))
+        try FileManager.default.createSymbolicLink(
+            at: dstSessions.appendingPathComponent(currentYear),
+            withDestinationURL: decoyOutside
+        )
+
+        let worktreeCalls = LockIsolated(0)
+        let workspace = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%44",
+            sessionName: "r03",
+            tmuxWindowId: "@44",
+            currentPath: "/repo",
+            agentSession: .init(paneId: "%44", pluginID: "codex"),
+            claudeSessionID: sessionID,
+            workspaceIdentity: workspace
+        )))
+        let invocation = AgentResumeInvocation(
+            executable: "/opt/homebrew/bin/codex",
+            arguments: [],
+            configurationRoots: ["CODEX_HOME": srcAccount.path],
+            providerID: "openai:\(srcAccount.id)",
+            modelSelection: .init(model: "gpt-5.4", effort: "high")
+        )
+
+        await withDependencies {
+            $0[AccountRegistryClient.self] = .backed(by: registry)
+            $0[AgentForkHistoryClient.self].root = { _, _, _ in srcAccount.path }
+            $0[AgentForkHistoryClient.self].locate = { _, _, _ in .init(root: srcAccount.path, filePath: rolloutURL.path) }
+            $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
+            $0[RoomDirectoryClient.self].resolve = { $0 }
+            $0[AgentForkWorktreeClient.self].create = { _, _ in
+                worktreeCalls.withValue { $0 += 1 }
+                return "/repo/.worktrees/wt-r03"
+            }
+        } operation: {
+            let codexCore = CodexPluginCore(distribution: .codex)
+            let forkService = AgentForkService(
+                source: { _ in source },
+                core: { _ in codexCore },
+                refresh: { },
+                inherit: { _, _ in Issue.record("Unexpected inherit call"); throw AgentForkError("unexpected") },
+                sourceSettings: { _ in .init(providerID: "openai:\(srcAccount.id)", modelSelection: .init(model: "gpt-5.4", effort: "high")) },
+                sourceInvocation: { _ in invocation },
+                launch: { _, _, _, _, _, _ in "%201" }
+            )
+
+            await #expect(throws: Error.self) {
+                _ = try await forkService.fork(ForkAgentSession(
+                    source: source,
+                    worktree: .init(name: "wt-r03", expectedHead: "deadbeef"),
+                    targetProviderID: "openai:\(dstAccount.id)"
+                ))
+            }
+            #expect(worktreeCalls.value == 0)
+            #expect((try? FileManager.default.contentsOfDirectory(atPath: decoyOutside.path))?.isEmpty == true)
+        }
+    }
 }
