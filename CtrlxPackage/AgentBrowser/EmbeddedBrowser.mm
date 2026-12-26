@@ -3,6 +3,7 @@
 #import "../Sources/CtrlxBrowserBridge/include/CtrlxBrowserBridge.h"
 #include "AgentBrowser.h"
 #include "Ownership.h"
+#include "BrowserContextMenu.h"
 #include "ExternalApplication.h"
 #include "BrowserAudio.h"
 #include <atomic>
@@ -12,6 +13,7 @@
 #include "include/cef_application_mac.h"
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
+#include "include/cef_context_menu_handler.h"
 #include "include/cef_cookie.h"
 #include "include/cef_parser.h"
 #include "include/cef_task.h"
@@ -53,6 +55,8 @@ static std::map<int, CefRefPtr<CefBrowser>> extensionTools;
 static CefRefPtr<CefBrowser> browserSettings;
 static std::map<int, int> extensionWindows;
 static void ReleaseExtensionControlFor(NSString *identifier);
+static BrowserContextMenuPolicy contextMenuPolicy;
+static bool ShouldSuppressNativeContextMenu(CefRefPtr<CefBrowser> browser, bool recordDiagnostic = false);
 static std::map<int, std::shared_ptr<ExternalApplicationActivation>> externalActivations;
 static std::map<int, std::shared_ptr<ExternalApplicationActivation>> downloadActivations;
 #include "HumanDownloads.inc"
@@ -79,6 +83,26 @@ void AgentBrowserCancelHumanInput(CefRefPtr<CefBrowser> browser) {
   if (found != externalActivations.end()) { found->second->Cancel(); externalActivations.erase(found); }
   auto download = downloadActivations.find(browser->GetIdentifier());
   if (download != downloadActivations.end()) { download->second->Cancel(); downloadActivations.erase(download); }
+}
+
+uint64_t AgentBrowserBeginRemoteContextMenuInput(CefRefPtr<CefBrowser> browser) {
+  CEF_REQUIRE_UI_THREAD();
+  return browser ? contextMenuPolicy.BeginRemoteInput(browser->GetIdentifier()) : 0;
+}
+
+void AgentBrowserEndRemoteContextMenuInput(uint64_t token, bool acknowledged) {
+  CEF_REQUIRE_UI_THREAD();
+  contextMenuPolicy.EndRemoteInput(token, acknowledged);
+}
+
+void AgentBrowserCancelRemoteContextMenuInput(uint64_t token) {
+  CEF_REQUIRE_UI_THREAD();
+  contextMenuPolicy.CancelRemoteInput(token);
+}
+
+void AgentBrowserNoteUnacknowledgedRemoteContextMenuInput(CefRefPtr<CefBrowser> browser) {
+  CEF_REQUIRE_UI_THREAD();
+  if (browser) contextMenuPolicy.NoteUnacknowledgedRemoteInput(browser->GetIdentifier());
 }
 
 void AgentBrowserHumanInput(CefRefPtr<CefBrowser> browser, const std::string& control) {
@@ -149,9 +173,23 @@ static void RevealWindow(CefRefPtr<CefBrowser> browser) {
 
 // Chrome's own extension/settings windows have profile scope, not Agent page
 // authority. Track even native-UI-created tools through the shutdown barrier.
-class ExtensionToolClient final : public CefClient, public CefLifeSpanHandler {
+class ExtensionToolClient final : public CefClient, public CefLifeSpanHandler, public CefContextMenuHandler {
  public:
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+      CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel> model) override {
+    if (ShouldSuppressNativeContextMenu(browser, true)) model->Clear();
+  }
+  bool RunContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+      CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel>,
+      CefRefPtr<CefRunContextMenuCallback> callback) override {
+    if (ShouldSuppressNativeContextMenu(browser)) {
+      callback->Cancel();
+      return true;
+    }
+    return false;
+  }
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
     extensionTools[browser->GetIdentifier()] = browser;
@@ -159,6 +197,7 @@ class ExtensionToolClient final : public CefClient, public CefLifeSpanHandler {
   }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    contextMenuPolicy.Forget(browser->GetIdentifier());
     extensionTools.erase(browser->GetIdentifier());
     if (browserSettings == browser) browserSettings = nullptr;
   }
@@ -227,7 +266,7 @@ static bool WebURL(const std::string& raw) {
 
 class EmbeddedClient final : public CefClient, public CefLifeSpanHandler,
     public CefDisplayHandler, public CefLoadHandler, public CefRequestHandler, public CefDownloadHandler, public CefJSDialogHandler,
-    public CefPermissionHandler {
+    public CefPermissionHandler, public CefContextMenuHandler {
  #include "NetworkPermission.inc"
  public:
   EmbeddedClient(std::string owner, std::string conversation, NSView *container, NSDictionary *route, NSString *parent, bool extensionWindow = false)
@@ -238,8 +277,22 @@ class EmbeddedClient final : public CefClient, public CefLifeSpanHandler,
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefAudioHandler> GetAudioHandler() override { return extensionWindow_ ? nullptr : audio_; }
   CefRefPtr<BrowserAudio> Audio() { return audio_; }
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+      CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel> model) override {
+    if (ShouldSuppressNativeContextMenu(browser, true)) model->Clear();
+  }
+  bool RunContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+      CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel>,
+      CefRefPtr<CefRunContextMenuCallback> callback) override {
+    if (ShouldSuppressNativeContextMenu(browser)) {
+      callback->Cancel();
+      return true;
+    }
+    return false;
+  }
   bool OnJSDialog(CefRefPtr<CefBrowser> browser, const CefString&, JSDialogType type,
       const CefString& message, const CefString& defaultText, CefRefPtr<CefJSDialogCallback> callback, bool&) override {
     return AgentBrowserDialog(browser, type, message, defaultText, callback);
@@ -287,6 +340,7 @@ class EmbeddedClient final : public CefClient, public CefLifeSpanHandler,
   }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    contextMenuPolicy.Forget(browser->GetIdentifier());
     CloseHumanDownloads(browser->GetIdentifier(), identifier_);
     audio_->Close();
     FinishNetworkPermission(CEF_PERMISSION_RESULT_IGNORE);
@@ -467,6 +521,35 @@ class BrowserUITask final : public CefTask {
 
 #include "ExtensionStoreRouting.inc"
 
+static bool ShouldSuppressNativeContextMenu(CefRefPtr<CefBrowser> browser, bool recordDiagnostic) {
+  CEF_REQUIRE_UI_THREAD();
+  if (!browser) return true;
+  NSView *view = (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+  NSWindow *window = view.window;
+  const bool extensionControlled = extensionSurface && extensionSurface->Active() &&
+      ExtensionControlOwnsWindow(window);
+  const bool viewVisible = view != nil && window != nil && window.isVisible &&
+      !view.isHiddenOrHasHiddenAncestor;
+  const BrowserContextMenuPolicy::State state{
+      .closing = runtime.closing ? true : false,
+      .humanControlled = AgentBrowserHumanControlled(browser),
+      .extensionControlled = extensionControlled,
+      .viewVisible = viewVisible,
+  };
+  const bool suppressed = contextMenuPolicy.ShouldSuppress(browser->GetIdentifier(), state);
+  if (suppressed && recordDiagnostic) {
+    RecordBrowserDiagnostic(@{
+      @"event": @"context-menu-suppressed",
+      @"browserID": @(browser->GetIdentifier()),
+      @"closing": @(state.closing),
+      @"humanControlled": @(state.humanControlled),
+      @"extensionControlled": @(state.extensionControlled),
+      @"viewVisible": @(state.viewVisible),
+    });
+  }
+  return suppressed;
+}
+
 static void OpenExtensionWindow(NSString *target, bool remote, void (^reply)(NSString *, NSString *)) {
   auto source = AgentBrowserTarget(target);
   if (runtime.closing || !source || !source->IsValid() || !browsers.contains(source->GetIdentifier()) ||
@@ -583,25 +666,52 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
   TakeExtensionControlFromHost(event);
   // CDP input bypasses NSApplication. Physical Host input must not race the
   // remote controller, including a CEF field that was already first responder.
-  if (runtime.started && extensionInputDepth == 0) for (auto& [id, browser] : browsers) {
-    if (!AgentBrowserHumanControlled(browser)) {
+  if (runtime.started && extensionInputDepth == 0) {
+    const BOOL contextMenuKey =
+        event.type == NSEventTypeKeyDown &&
+        (event.keyCode == 110 ||
+         (event.keyCode == 109 && (event.modifierFlags & NSEventModifierFlagShift) != 0) ||
+         (event.charactersIgnoringModifiers.length == 1 &&
+          [event.charactersIgnoringModifiers characterAtIndex:0] == NSMenuFunctionKey));
+    const BOOL clearsContextMenuSuppression =
+        event.type == NSEventTypeRightMouseDown ||
+        (event.type == NSEventTypeLeftMouseDown && (event.modifierFlags & NSEventModifierFlagControl) != 0) ||
+        contextMenuKey;
+    for (auto& [id, browser] : browsers) {
+      if (!AgentBrowserHumanControlled(browser)) {
+        NSView *view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
+        BOOL keyboard = event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp;
+        BOOL pointer = event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeScrollWheel;
+        if (!view.isHiddenOrHasHiddenAncestor && event.window == view.window &&
+            ((keyboard && [view.window.firstResponder isKindOfClass:NSView.class] && [(NSView*)view.window.firstResponder isDescendantOf:view]) ||
+             (pointer && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds)))) {
+          AgentBrowserHumanTakeover(browser);
+          if (clearsContextMenuSuppression) contextMenuPolicy.ClearRemoteInput(browser->GetIdentifier());
+        }
+        continue;
+      }
       NSView *view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
-      BOOL keyboard = event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp;
-      BOOL pointer = event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeScrollWheel;
-      if (!view.isHiddenOrHasHiddenAncestor && event.window == view.window &&
-          ((keyboard && [view.window.firstResponder isKindOfClass:NSView.class] && [(NSView*)view.window.firstResponder isDescendantOf:view]) ||
-           (pointer && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds)))) AgentBrowserHumanTakeover(browser);
-      continue;
+      if (event.window != view.window) continue;
+      BOOL keyboard = event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp || event.type == NSEventTypeFlagsChanged;
+      if (keyboard && [view.window.firstResponder isKindOfClass:NSView.class] &&
+          [(NSView*)view.window.firstResponder isDescendantOf:view]) return;
+      BOOL pointer = event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
+        event.type == NSEventTypeLeftMouseDragged || event.type == NSEventTypeRightMouseDown ||
+        event.type == NSEventTypeRightMouseUp || event.type == NSEventTypeScrollWheel;
+      if (pointer && !view.isHiddenOrHasHiddenAncestor && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds)) return;
     }
-    NSView *view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
-    if (event.window != view.window) continue;
-    BOOL keyboard = event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp || event.type == NSEventTypeFlagsChanged;
-    if (keyboard && [view.window.firstResponder isKindOfClass:NSView.class] &&
-        [(NSView*)view.window.firstResponder isDescendantOf:view]) return;
-    BOOL pointer = event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
-      event.type == NSEventTypeLeftMouseDragged || event.type == NSEventTypeRightMouseDown ||
-      event.type == NSEventTypeRightMouseUp || event.type == NSEventTypeScrollWheel;
-    if (pointer && !view.isHiddenOrHasHiddenAncestor && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds)) return;
+    if (clearsContextMenuSuppression) {
+      for (auto& [id, browser] : extensionTools) {
+        NSView *view = (__bridge NSView*)browser->GetHost()->GetWindowHandle();
+        if (!view || view.isHiddenOrHasHiddenAncestor || event.window != view.window) continue;
+        if (extensionSurface && extensionSurface->Active() && ExtensionControlOwnsWindow(view.window)) continue;
+        if ((contextMenuKey && [view.window.firstResponder isKindOfClass:NSView.class] &&
+             [(NSView*)view.window.firstResponder isDescendantOf:view]) ||
+            (!contextMenuKey && NSPointInRect([view convertPoint:event.locationInWindow fromView:nil], view.bounds))) {
+          contextMenuPolicy.ClearRemoteInput(browser->GetIdentifier());
+        }
+      }
+    }
   }
   if (runtime.started && (event.type == NSEventTypeLeftMouseDown ||
       (event.type == NSEventTypeKeyDown && !event.isARepeat && (event.keyCode == 36 || event.keyCode == 49 || event.keyCode == 76)))) {
@@ -700,6 +810,7 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
   self.loopRunning = NO;
   [self traceShutdownStage:@"native-loop-returned"];
   CefShutdown();
+  contextMenuPolicy.ClearAll();
   self.started = NO;
   [self traceShutdownStage:@"native-shutdown-finished"];
   self.delegate = nil;
@@ -1040,6 +1151,7 @@ void RecordBrowserDiagnostic(NSDictionary* event) {
   } else {
     // Shutdown may race the deferred first entry into the native loop.
     CefShutdown();
+    contextMenuPolicy.ClearAll();
     self.started = NO;
     [self traceShutdownStage:@"native-shutdown-finished"];
     self.delegate = nil;

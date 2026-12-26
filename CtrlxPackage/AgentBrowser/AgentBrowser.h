@@ -1,5 +1,6 @@
 #pragma once
 #import <Foundation/Foundation.h>
+#include <cstdint>
 #include <functional>
 #include "include/cef_browser.h"
 #include "include/cef_download_handler.h"
@@ -37,6 +38,10 @@ bool AgentBrowserHumanControlled(CefRefPtr<CefBrowser> browser);
 std::string AgentBrowserHumanControlToken(CefRefPtr<CefBrowser> browser);
 void AgentBrowserHumanInput(CefRefPtr<CefBrowser> browser, const std::string& control = {});
 void AgentBrowserCancelHumanInput(CefRefPtr<CefBrowser> browser);
+uint64_t AgentBrowserBeginRemoteContextMenuInput(CefRefPtr<CefBrowser> browser);
+void AgentBrowserEndRemoteContextMenuInput(uint64_t token, bool acknowledged);
+void AgentBrowserCancelRemoteContextMenuInput(uint64_t token);
+void AgentBrowserNoteUnacknowledgedRemoteContextMenuInput(CefRefPtr<CefBrowser> browser);
 void RequestRemoteBrowserTab(NSString* tab, NSData* request, void (^completion)(NSData*, NSString*));
 bool AgentBrowserDownloadBegin(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, CefRefPtr<CefBeforeDownloadCallback>);
 void AgentBrowserDownloadUpdate(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, CefRefPtr<CefDownloadItemCallback>);

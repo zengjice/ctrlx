@@ -713,23 +713,37 @@
             guard FileManager.default.isWritableFile(atPath: "/Applications") else {
                 return "Administrator permission is required to update CtrlX in /Applications."
             }
-            return blockingDialogReason(modalWindow: NSApp.modalWindow, windows: NSApp.windows)
+            return blockingDialogReason(
+                modalWindow: NSApp.modalWindow,
+                windows: NSApp.windows,
+                runLoopMode: RunLoop.current.currentMode
+            )
         }
 
-        static func blockingDialogReason(modalWindow: NSWindow?, windows: [NSWindow]) -> String? {
+        static func blockingDialogReason(
+            modalWindow: NSWindow?,
+            windows: [NSWindow],
+            runLoopMode: RunLoop.Mode? = RunLoop.current.currentMode
+        ) -> String? {
             let parent = windows.first { $0.attachedSheet != nil }
-            guard let dialog = modalWindow ?? parent?.attachedSheet else { return nil }
-            let title = dialog.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let dialogParent = modalWindow == nil ? parent : dialog.sheetParent
-            let parentTitle = dialogParent?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let location = if !title.isEmpty {
-                " “\(title)”"
-            } else if !parentTitle.isEmpty {
-                " in “\(parentTitle)”"
-            } else {
-                ""
+            if let dialog = modalWindow ?? parent?.attachedSheet {
+                let title = dialog.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let dialogParent = modalWindow == nil ? parent : dialog.sheetParent
+                let parentTitle = dialogParent?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let location = if !title.isEmpty {
+                    " “\(title)”"
+                } else if !parentTitle.isEmpty {
+                    " in “\(parentTitle)”"
+                } else {
+                    ""
+                }
+                return "CtrlX cannot quit because a dialog\(location) is open on the Host Mac. Close it, then check for updates again."
             }
-            return "CtrlX cannot quit because a dialog\(location) is open on the Host Mac. Close it, then check for updates again."
+            guard let runLoopMode, runLoopMode != .default else { return nil }
+            if runLoopMode == .eventTracking {
+                return "CtrlX cannot quit while a menu or interaction is open on the Host Mac. Close it, then check for updates again."
+            }
+            return "CtrlX cannot quit while a modal interaction is active on the Host Mac. Close it, then check for updates again."
         }
 
         static func installerFailureMessage(logURL: URL, preflight: String?) -> String {
@@ -739,6 +753,8 @@
             }
             let reason: String? = if lines.contains(where: { $0.contains("execution error:") && $0.contains("(-128)") }) {
                 "macOS cancelled CtrlX's quit request. Close any open dialogs on the Host Mac, then check for updates again."
+            } else if lines.contains(where: { $0.contains("execution error:") && $0.contains("(-1712)") }) {
+                "CtrlX did not respond to macOS's quit request in time. Close any open menus or dialogs on the Host Mac, then check for updates again."
             } else if let error = lines.last(where: { $0.hasPrefix("Error:") }) {
                 String(error.dropFirst("Error:".count)).trimmingCharacters(in: .whitespaces)
             } else {

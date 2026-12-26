@@ -8,6 +8,7 @@
     Clock::time_point deadline;
     RemoteReply reply;
     size_t maximumBytes;
+    uint64_t contextMenuInputToken = 0;
   };
   struct RemoteFrame {
     uint64_t generation;
@@ -138,18 +139,23 @@
     for (auto& reply : frame->replies) reply(error ? nil : value, error);
   }
 
-  void RemoteFinish(std::pair<int, int> key, NSDictionary* value, NSString* error) {
+  void RemoteFinish(std::pair<int, int> key, NSDictionary* value, NSString* error,
+                    bool acknowledged = false, bool cancelled = false) {
     auto found = remotePending_.find(key);
     if (found == remotePending_.end()) return;
     auto pending = std::move(found->second);
     remotePending_.erase(found);
+    if (cancelled) AgentBrowserCancelRemoteContextMenuInput(pending.contextMenuInputToken);
+    else AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, acknowledged);
     pending.reply(value, error);
   }
   void DispatchRemotePointerRelease(const RemotePointer& pointer, CefRefPtr<CefBrowser> browser) {
     pointer.params[@"type"] = @"mouseReleased";
     pointer.params[@"buttons"] = @0;
     auto value = CefParseJSON(JSON(pointer.params), JSON_PARSER_RFC);
-    browser->GetHost()->ExecuteDevToolsMethod(++nextMessage_, "Input.dispatchMouseEvent", value->GetDictionary());
+    if (browser->GetHost()->ExecuteDevToolsMethod(++nextMessage_, "Input.dispatchMouseEvent", value->GetDictionary()) != 0) {
+      AgentBrowserNoteUnacknowledgedRemoteContextMenuInput(browser);
+    }
   }
   void RemoteReleasePointer(const std::string& id) {
     auto pointer = remotePressedPointers_.find(id);
@@ -172,11 +178,11 @@
     auto tab = tabs_.find(found->second.tab);
     if (tab == tabs_.end() || tab->second.generation != found->second.generation) {
       RemoteReleaseStalePointer(found->second.tab, found->second.generation);
-      RemoteFinish(key, nil, @"Page changed. Read a new frame before interacting."); return true;
+      RemoteFinish(key, nil, @"Page changed. Read a new frame before interacting.", true); return true;
     }
     id value = success && size <= found->second.maximumBytes ? Parse(data, size) : nil;
     RemoteFinish(key, [value isKindOfClass:NSDictionary.class] ? value : nil,
-      [value isKindOfClass:NSDictionary.class] ? nil : @"Browser operation failed or frame exceeded the size limit.");
+      [value isKindOfClass:NSDictionary.class] ? nil : @"Browser operation failed or frame exceeded the size limit.", true);
     return true;
   }
   void RemoteForget(int browser) {
@@ -207,10 +213,14 @@
     if (found == tabs_.end()) { reply(nil, @"Page closed."); return; }
     auto browser = found->second.browser;
     const auto key = std::pair{browser->GetIdentifier(), ++nextMessage_};
-    remotePending_[key] = {id, method, found->second.generation, Clock::now() + std::chrono::seconds(5), std::move(reply), maximumBytes};
+    const uint64_t contextMenuToken =
+        BrowserContextMenuPolicy::IsContextMenuInputMethod(method)
+            ? AgentBrowserBeginRemoteContextMenuInput(browser)
+            : 0;
+    remotePending_[key] = {id, method, found->second.generation, Clock::now() + std::chrono::seconds(5), std::move(reply), maximumBytes, contextMenuToken};
     auto parsed = CefParseJSON(JSON(params), JSON_PARSER_RFC);
     if (!browser->GetHost()->ExecuteDevToolsMethod(key.second, method, parsed->GetDictionary()))
-      RemoteFinish(key, nil, @"Browser request could not be submitted.");
+      RemoteFinish(key, nil, @"Browser request could not be submitted.", false, true);
   }
   // A hidden compositor may not acknowledge mouse moves or wheel input until
   // the next screenshot. Keep just the controlled page rendering, without
