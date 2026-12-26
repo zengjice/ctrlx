@@ -150,6 +150,94 @@ struct AntigravityProcessSessionReaderTests {
         #expect(await AntigravityProcessSessionReader().sessionID(processID: fixture.pid, runtimeID: fixture.runtime, configurationRoot: root.path) == nil)
     }
 
+    @Test("R3 sibling: AntigravityProcessSessionReader rejects a lock file exclusively locked by another process")
+    func competingProcessLockRejected() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let id = UUID().uuidString.lowercased()
+        let path = fixture.presence.appendingPathComponent(id + ".lock").path
+        _ = try fixture.open(id, flags: O_RDWR | O_CREAT, locked: false)
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        child.arguments = [
+            "-c",
+            "import fcntl, os, sys; fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print('ready', flush=True); sys.stdin.read()",
+            path,
+        ]
+        let outPipe = Pipe()
+        let inPipe = Pipe()
+        child.standardOutput = outPipe
+        child.standardInput = inPipe
+        try child.run()
+        defer {
+            try? inPipe.fileHandleForWriting.close()
+            if child.isRunning {
+                child.terminate()
+                child.waitUntilExit()
+            }
+        }
+        var line = Data()
+        while let b = try outPipe.fileHandleForReading.read(upToCount: 1), !b.isEmpty, b != Data([10]) {
+            line.append(b)
+        }
+        try #require(String(bytes: line, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == "ready")
+        #expect(await AntigravityProcessSessionReader().sessionID(processID: fixture.pid, runtimeID: fixture.runtime, configurationRoot: fixture.root.path) == nil)
+    }
+
+    @Test("R1: livePresence preserves configurationRoot when unlocked and fails closed on ANTIGRAVITY_APP_DATA_DIR")
+    func livePresenceRootAndRelocationContract() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let rootPath = fixture.root.path
+        let relocatedAppDataPath = fixture.root.appendingPathComponent("custom-app-data").path
+        let switchedID = UUID().uuidString.lowercased()
+
+        // First sync with no presence lock yet must preserve the resolved configurationRoot
+        // so launch-boundary checks can still detect a switch to another conversation.
+        let unlockedState = await withDependencies {
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(
+                    executable: "/usr/local/bin/agy",
+                    arguments: ["--no-server"],
+                    configurationRoots: ["ANTIGRAVITY_GEMINI_DIR": rootPath],
+                    version: "1.6.4"
+                )
+            }
+        } operation: {
+            await AntigravityProcessSessionClient.liveValue.livePresence(fixture.pid, fixture.runtime)
+        }
+        #expect(unlockedState == .absent(configurationRoot: rootPath))
+
+        guard case let .absent(resolvedRoot) = unlockedState else {
+            Issue.record("Expected .absent with resolved configuration root")
+            return
+        }
+        #expect(AntigravityProcessSessionClient.liveValue.livePresenceAtLaunch(fixture.pid, fixture.runtime, resolvedRoot) == .absent(configurationRoot: rootPath))
+
+        // Process acquires presence/<switchedID>.lock before terminal launch.
+        _ = try fixture.open(switchedID)
+        #expect(AntigravityProcessSessionClient.liveValue.livePresenceAtLaunch(fixture.pid, fixture.runtime, resolvedRoot) == .verified(switchedID, configurationRoot: rootPath))
+
+        // Relocated ANTIGRAVITY_APP_DATA_DIR must fail closed (.unknown), never .unavailable.
+        let relocatedState = await withDependencies {
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(
+                    executable: "/usr/local/bin/agy",
+                    arguments: ["--no-server"],
+                    configurationRoots: [
+                        "ANTIGRAVITY_GEMINI_DIR": rootPath,
+                        "ANTIGRAVITY_APP_DATA_DIR": relocatedAppDataPath,
+                    ],
+                    version: "1.6.4"
+                )
+            }
+        } operation: {
+            await AntigravityProcessSessionClient.liveValue.livePresence(fixture.pid, fixture.runtime)
+        }
+        #expect(relocatedState == .unknown)
+    }
+
     final private class Fixture {
         let root: URL
         let presence: URL

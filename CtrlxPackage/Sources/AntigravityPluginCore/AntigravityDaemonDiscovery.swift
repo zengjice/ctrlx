@@ -1,0 +1,815 @@
+import CtrlxPluginProtocol
+import Dependencies
+import DependenciesMacros
+import Foundation
+#if os(macOS)
+    import Darwin
+    import Darwin.membership
+#endif
+
+public enum AntigravityDaemonEndpointLookupResult: Sendable, Equatable {
+    case found(AntigravityLSEndpoint)
+    /// Process identity or active conversation ownership contradicted the target.
+    /// Callers must fail closed and never fall back to TUI `/rename`.
+    case conversationMismatch(reason: String)
+    /// Daemon discovery is unavailable for this process instance (e.g. shared
+    /// server mode, older CLI, or missing discovery metadata). TUI fallback is safe.
+    case unavailable(reason: String)
+}
+
+public enum AntigravityPresenceOwnershipState: Sendable, Equatable {
+    case verified(String)
+    /// Process exited/changed, holds multiple/ambiguous presence files,
+    /// another process holds a competing lock, or the FD scan could not prove uniqueness.
+    case unknown
+    /// Process is alive with matching runtimeID and holds no presence lock under
+    /// `<configurationRoot>/antigravity-cli/presence`.
+    case none
+}
+
+@DependencyClient
+public struct AntigravityLSEndpointDiscoveryClient: Sendable {
+    public var discover: @Sendable (
+        _ processID: String,
+        _ runtimeID: String,
+        _ conversationID: String,
+        _ configurationRoot: String
+    ) async -> AntigravityDaemonEndpointLookupResult = { _, _, _, _ in
+        .unavailable(reason: "Antigravity ConversationService endpoint is unavailable for this process instance.")
+    }
+
+    public var verifyAtLaunch: @Sendable (
+        _ processID: String,
+        _ runtimeID: String,
+        _ conversationID: String,
+        _ configurationRoot: String,
+        _ endpoint: AntigravityLSEndpoint
+    ) -> Bool = { _, _, _, _, _ in
+        true
+    }
+}
+
+extension AntigravityLSEndpointDiscoveryClient: DependencyKey {
+    public static let testValue = Self(
+        discover: { _, _, _, _ in
+            .unavailable(reason: "Antigravity ConversationService endpoint is unavailable for this process instance.")
+        },
+        verifyAtLaunch: { _, _, _, _, _ in
+            true
+        }
+    )
+
+    public static let liveValue = Self(
+        discover: { processID, runtimeID, conversationID, configurationRoot in
+            #if os(macOS)
+                await Task.detached(priority: .userInitiated) {
+                    AntigravityDaemonDiscovery.discover(
+                        processID: processID,
+                        runtimeID: runtimeID,
+                        conversationID: conversationID,
+                        configurationRoot: configurationRoot
+                    )
+                }.value
+            #else
+                return .unavailable(reason: "Antigravity loopback discovery is only available on macOS.")
+            #endif
+        },
+        verifyAtLaunch: { processID, runtimeID, conversationID, configurationRoot, endpoint in
+            #if os(macOS)
+                return AntigravityDaemonDiscovery.verifyAtLaunch(
+                    processID: processID,
+                    runtimeID: runtimeID,
+                    conversationID: conversationID,
+                    configurationRoot: configurationRoot,
+                    endpoint: endpoint
+                )
+            #else
+                return false
+            #endif
+        }
+    )
+}
+
+#if os(macOS)
+    public enum AntigravityDaemonDiscovery {
+        private struct DiscoveryFile: Decodable {
+            let pid: Int32
+            let httpPort: Int
+            let csrfToken: String
+            let subclientType: String?
+        }
+
+        private struct PresenceCandidate: Equatable {
+            let sessionID: String
+            let device: UInt32
+            let inode: UInt64
+            var hasFlockFlag: Bool
+
+            func sameFile(as other: Self) -> Bool {
+                sessionID == other.sessionID && device == other.device && inode == other.inode
+            }
+        }
+
+        private enum RawPresenceInspection: Equatable {
+            case unique(PresenceCandidate)
+            case none
+            case ambiguous
+        }
+
+        private enum LockOwnership {
+            case ownedByTarget
+            case unlocked
+            case competingOrAmbiguous
+        }
+
+        private struct ProcessFDInspection: Equatable {
+            let loopbackHosts: Set<String>
+            let presence: RawPresenceInspection
+        }
+
+        private enum FDScanResult {
+            case snapshot(ProcessFDInspection)
+            case retryable
+            case failed
+        }
+
+        /// XNU `FHASLOCK` (`fg_flag` in `sys/fcntl.h`): set on an open file description
+        /// once it has acquired a BSD `flock`. Combined with `F_GETLK == F_WRLCK` and
+        /// `proc_listpidspath` competitor verification, proves exclusive lock ownership.
+        private static let fhaslockFlag: UInt32 = 0x4000
+        private static let maxDiscoveryFileBytes = 65_536
+        private static let maxFileDescriptors = 65_536
+        private static let unavailableReason = "Antigravity ConversationService endpoint is unavailable for this process instance."
+
+        /// Verifies the exclusive active conversation owned by `processID`/`runtimeID`
+        /// via kernel FD and lock-holder checks. Used by both daemon discovery and
+        /// Channel B / process session identity checks.
+        public static func livePresenceOwnership(
+            processID: String,
+            runtimeID: String,
+            configurationRoot: String
+        ) -> AntigravityPresenceOwnershipState {
+            verifyPresenceOwnership(
+                processID: processID,
+                runtimeID: runtimeID,
+                configurationRoot: configurationRoot,
+                attempts: 8,
+                pauseMicroseconds: 500,
+                requireStableReinspection: true
+            )
+        }
+
+        /// Fast synchronous launch-boundary presence ownership check.
+        public static func livePresenceOwnershipAtLaunch(
+            processID: String,
+            runtimeID: String,
+            configurationRoot: String
+        ) -> AntigravityPresenceOwnershipState {
+            verifyPresenceOwnership(
+                processID: processID,
+                runtimeID: runtimeID,
+                configurationRoot: configurationRoot,
+                attempts: 4,
+                pauseMicroseconds: 0,
+                requireStableReinspection: false
+            )
+        }
+
+        private static func verifyPresenceOwnership(
+            processID: String,
+            runtimeID: String,
+            configurationRoot: String,
+            attempts: Int,
+            pauseMicroseconds: useconds_t,
+            requireStableReinspection: Bool
+        ) -> AntigravityPresenceOwnershipState {
+            guard
+                !Task.isCancelled,
+                let pid = Int32(processID), pid > 1,
+                configurationRoot.hasPrefix("/"),
+                !configurationRoot.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                processRuntimeID(pid: pid) == runtimeID else {
+                return .unknown
+            }
+            let presenceDir = URL(fileURLWithPath: configurationRoot)
+                .resolvingSymlinksInPath()
+                .appendingPathComponent("antigravity-cli/presence")
+                .resolvingSymlinksInPath()
+            guard
+                let before = stableInspectProcessFDs(
+                    pid: pid,
+                    expectedPort: nil,
+                    presenceDirectory: presenceDir,
+                    attempts: attempts,
+                    pauseMicroseconds: pauseMicroseconds
+                ) else {
+                return .unknown
+            }
+            let resolved: AntigravityPresenceOwnershipState
+            switch before.presence {
+            case let .unique(candidate):
+                let lockPath = presenceDir.appendingPathComponent(candidate.sessionID + ".lock").path
+                switch verifyExclusiveLockOwner(
+                    pid: pid,
+                    path: lockPath,
+                    device: candidate.device,
+                    inode: candidate.inode,
+                    targetHasFlockFlag: candidate.hasFlockFlag
+                ) {
+                case .ownedByTarget:
+                    resolved = .verified(candidate.sessionID)
+                case .unlocked:
+                    resolved = .none
+                case .competingOrAmbiguous:
+                    return .unknown
+                }
+            case .none:
+                resolved = .none
+            case .ambiguous:
+                return .unknown
+            }
+            guard !Task.isCancelled, processRuntimeID(pid: pid) == runtimeID else {
+                return .unknown
+            }
+            if requireStableReinspection {
+                guard
+                    let after = stableInspectProcessFDs(
+                        pid: pid,
+                        expectedPort: nil,
+                        presenceDirectory: presenceDir,
+                        attempts: attempts,
+                        pauseMicroseconds: pauseMicroseconds
+                    ), after == before else {
+                    return .unknown
+                }
+            }
+            return resolved
+        }
+
+        static func discover(
+            processID: String,
+            runtimeID: String,
+            conversationID: String,
+            configurationRoot: String
+        ) -> AntigravityDaemonEndpointLookupResult {
+            guard
+                !Task.isCancelled,
+                let pid = Int32(processID), pid > 1,
+                UUID(uuidString: conversationID) != nil,
+                configurationRoot.hasPrefix("/"),
+                !configurationRoot.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                return .unavailable(reason: unavailableReason)
+            }
+            guard processRuntimeID(pid: pid) == runtimeID else {
+                return .conversationMismatch(reason: "The Agent process changed.")
+            }
+
+            let resolvedRoot = URL(fileURLWithPath: configurationRoot).resolvingSymlinksInPath()
+            let daemonDir = resolvedRoot.appendingPathComponent("antigravity-cli/daemon")
+            let presenceDir = resolvedRoot.appendingPathComponent("antigravity-cli/presence").resolvingSymlinksInPath()
+
+            // Read daemon metadata without early-returning so conversation ownership
+            // is ALWAYS verified before allowing fallback to Channel B TUI `/rename` (R1).
+            let candidate = readMatchingDiscoveryFile(pid: pid, daemonDirectory: daemonDir)
+            guard
+                let before = stableInspectProcessFDs(
+                    pid: pid,
+                    expectedPort: candidate.map { UInt16($0.httpPort) },
+                    presenceDirectory: presenceDir,
+                    attempts: 8,
+                    pauseMicroseconds: 500
+                ) else {
+                return .conversationMismatch(reason: "The active Antigravity conversation could not be verified.")
+            }
+
+            switch before.presence {
+            case let .unique(presence):
+                let lockPath = presenceDir.appendingPathComponent(presence.sessionID + ".lock").path
+                switch verifyExclusiveLockOwner(
+                    pid: pid,
+                    path: lockPath,
+                    device: presence.device,
+                    inode: presence.inode,
+                    targetHasFlockFlag: presence.hasFlockFlag
+                ) {
+                case .ownedByTarget:
+                    guard presence.sessionID.caseInsensitiveCompare(conversationID) == .orderedSame else {
+                        return .conversationMismatch(reason: "The active Antigravity conversation changed.")
+                    }
+                case .unlocked:
+                    if candidate != nil, !before.loopbackHosts.isEmpty {
+                        return .conversationMismatch(reason: "The active Antigravity conversation could not be verified.")
+                    }
+                    guard !Task.isCancelled, processRuntimeID(pid: pid) == runtimeID else {
+                        return .conversationMismatch(reason: "The Agent process changed.")
+                    }
+                    return .unavailable(reason: unavailableReason)
+                case .competingOrAmbiguous:
+                    return .conversationMismatch(reason: "The active Antigravity conversation could not be verified.")
+                }
+            case .ambiguous:
+                return .conversationMismatch(reason: "The active Antigravity conversation could not be verified.")
+            case .none:
+                if candidate != nil, !before.loopbackHosts.isEmpty {
+                    return .conversationMismatch(reason: "The active Antigravity conversation could not be verified.")
+                }
+                guard !Task.isCancelled, processRuntimeID(pid: pid) == runtimeID else {
+                    return .conversationMismatch(reason: "The Agent process changed.")
+                }
+                return .unavailable(reason: unavailableReason)
+            }
+
+            guard let candidate, !before.loopbackHosts.isEmpty else {
+                guard !Task.isCancelled, processRuntimeID(pid: pid) == runtimeID else {
+                    return .conversationMismatch(reason: "The Agent process changed.")
+                }
+                return .unavailable(reason: unavailableReason)
+            }
+
+            guard
+                !Task.isCancelled,
+                processRuntimeID(pid: pid) == runtimeID,
+                let after = stableInspectProcessFDs(
+                    pid: pid,
+                    expectedPort: UInt16(candidate.httpPort),
+                    presenceDirectory: presenceDir,
+                    attempts: 8,
+                    pauseMicroseconds: 500
+                ),
+                after == before else {
+                return .conversationMismatch(reason: "The active Antigravity conversation or process changed.")
+            }
+            let host = before.loopbackHosts.contains("127.0.0.1") ? "127.0.0.1" : "[::1]"
+            guard let endpoint = AntigravityLSEndpoint(address: "\(host):\(candidate.httpPort)", csrfToken: candidate.csrfToken) else {
+                return .unavailable(reason: unavailableReason)
+            }
+            return .found(endpoint)
+        }
+
+        static func verifyAtLaunch(
+            processID: String,
+            runtimeID: String,
+            conversationID: String,
+            configurationRoot: String,
+            endpoint: AntigravityLSEndpoint
+        ) -> Bool {
+            guard
+                let pid = Int32(processID), pid > 1,
+                UUID(uuidString: conversationID) != nil,
+                configurationRoot.hasPrefix("/"),
+                !configurationRoot.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                let expected = parseEndpointHostAndPort(endpoint.address),
+                processRuntimeID(pid: pid) == runtimeID else {
+                return false
+            }
+            let presenceDir = URL(fileURLWithPath: configurationRoot)
+                .resolvingSymlinksInPath()
+                .appendingPathComponent("antigravity-cli/presence")
+                .resolvingSymlinksInPath()
+            guard
+                let inspection = stableInspectProcessFDs(
+                    pid: pid,
+                    expectedPort: expected.port,
+                    presenceDirectory: presenceDir,
+                    attempts: 4,
+                    pauseMicroseconds: 0
+                ),
+                inspection.loopbackHosts.contains(expected.host),
+                case let .unique(presence) = inspection.presence,
+                presence.sessionID.caseInsensitiveCompare(conversationID) == .orderedSame else {
+                return false
+            }
+            let lockPath = presenceDir.appendingPathComponent(presence.sessionID + ".lock").path
+            guard
+                verifyExclusiveLockOwner(
+                    pid: pid,
+                    path: lockPath,
+                    device: presence.device,
+                    inode: presence.inode,
+                    targetHasFlockFlag: presence.hasFlockFlag
+                ) == .ownedByTarget,
+                processRuntimeID(pid: pid) == runtimeID else {
+                return false
+            }
+            return true
+        }
+
+        private static func parseEndpointHostAndPort(_ address: String) -> (host: String, port: UInt16)? {
+            guard
+                let components = URLComponents(string: "http://\(address)"),
+                let rawHost = components.host?.lowercased(),
+                let portInt = components.port,
+                let port = UInt16(exactly: portInt),
+                port > 0 else {
+                return nil
+            }
+            switch rawHost {
+            case "127.0.0.1":
+                return ("127.0.0.1", port)
+            case "::1",
+                 "[::1]":
+                return ("[::1]", port)
+            default:
+                return nil
+            }
+        }
+
+        private static func readMatchingDiscoveryFile(pid: Int32, daemonDirectory: URL) -> DiscoveryFile? {
+            let owner = getuid()
+            let dirFD = Darwin.open(daemonDirectory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            guard dirFD >= 0 else { return nil }
+            defer { Darwin.close(dirFD) }
+
+            var dirStat = stat()
+            guard
+                fstat(dirFD, &dirStat) == 0,
+                dirStat.st_mode & S_IFMT == S_IFDIR,
+                dirStat.st_uid == owner,
+                dirStat.st_mode & 0o077 == 0,
+                onlyOwnerCanAccess(dirFD, owner: owner) else {
+                return nil
+            }
+
+            let dupFD = dup(dirFD)
+            guard dupFD >= 0 else { return nil }
+            guard let dirStream = fdopendir(dupFD) else {
+                Darwin.close(dupFD)
+                return nil
+            }
+            defer { closedir(dirStream) }
+
+            var matched: DiscoveryFile?
+            while let entryPtr = readdir(dirStream) {
+                var nameBuf = entryPtr.pointee.d_name
+                let name = withUnsafePointer(to: &nameBuf) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) {
+                        String(cString: $0)
+                    }
+                }
+                guard let filePort = parseCLIDiscoveryFilenamePort(name) else { continue }
+
+                let fileFD = openat(dirFD, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+                guard fileFD >= 0 else { continue }
+                defer { Darwin.close(fileFD) }
+
+                var fileStat = stat()
+                guard
+                    fstat(fileFD, &fileStat) == 0,
+                    fileStat.st_mode & S_IFMT == S_IFREG,
+                    fileStat.st_uid == owner,
+                    fileStat.st_mode & 0o077 == 0,
+                    onlyOwnerCanAccess(fileFD, owner: owner),
+                    fileStat.st_size > 0,
+                    fileStat.st_size <= maxDiscoveryFileBytes else {
+                    continue
+                }
+
+                guard let data = readBoundedFile(fd: fileFD, limit: maxDiscoveryFileBytes) else { continue }
+                guard let decoded = try? JSONDecoder().decode(DiscoveryFile.self, from: data) else { continue }
+                guard decoded.pid == pid else { continue }
+
+                let token = decoded.csrfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard
+                    decoded.subclientType == "cli",
+                    decoded.httpPort == filePort,
+                    !token.isEmpty,
+                    !token.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                    return nil
+                }
+                guard matched == nil else {
+                    // Ambiguous: more than one discovery file claims this PID.
+                    return nil
+                }
+                matched = DiscoveryFile(
+                    pid: decoded.pid,
+                    httpPort: decoded.httpPort,
+                    csrfToken: token,
+                    subclientType: decoded.subclientType
+                )
+            }
+            return matched
+        }
+
+        static func parseCLIDiscoveryFilenamePort(_ name: String) -> Int? {
+            guard name.hasPrefix("cli_"), name.hasSuffix(".json") else { return nil }
+            let digits = name.dropFirst(4).dropLast(5)
+            guard !digits.isEmpty, digits.allSatisfy(\.isASCII), digits.allSatisfy(\.isNumber) else { return nil }
+            guard let port = Int(digits), (1...65_535).contains(port), String(port) == digits else { return nil }
+            return port
+        }
+
+        private static func readBoundedFile(fd: Int32, limit: Int) -> Data? {
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4_096)
+            while true {
+                let count = Darwin.read(fd, &buffer, buffer.count)
+                if count < 0 {
+                    if errno == EINTR {
+                        continue
+                    }
+                    return nil
+                }
+                if count == 0 {
+                    break
+                }
+                if data.count + count > limit {
+                    return nil
+                }
+                data.append(contentsOf: buffer.prefix(count))
+            }
+            return data.isEmpty ? nil : data
+        }
+
+        private static func stableInspectProcessFDs(
+            pid: Int32,
+            expectedPort: UInt16?,
+            presenceDirectory: URL,
+            attempts: Int,
+            pauseMicroseconds: useconds_t
+        ) -> ProcessFDInspection? {
+            for attempt in 0..<max(1, attempts) {
+                switch inspectProcessFDs(pid: pid, expectedPort: expectedPort, presenceDirectory: presenceDirectory) {
+                case let .snapshot(inspection):
+                    return inspection
+                case .retryable:
+                    if pauseMicroseconds > 0, attempt + 1 < attempts {
+                        usleep(pauseMicroseconds)
+                    }
+                    continue
+                case .failed:
+                    return nil
+                }
+            }
+            return nil
+        }
+
+        private static func inspectProcessFDs(
+            pid: Int32,
+            expectedPort: UInt16?,
+            presenceDirectory: URL
+        ) -> FDScanResult {
+            let stride = MemoryLayout<proc_fdinfo>.stride
+            let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard needed > 0 else { return .failed }
+            let slotCount = min(max(Int(needed) / stride * 2, 4_096), maxFileDescriptors)
+            var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: slotCount)
+            let capacity = descriptors.count * stride
+            let size = descriptors.withUnsafeMutableBytes {
+                proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+            }
+            guard size > 0, size < capacity, Int(size) % stride == 0 else { return .failed }
+
+            let count = Int(size) / stride
+            var loopbackHosts = Set<String>()
+            var foundPresence: PresenceCandidate?
+            var presenceAmbiguous = false
+
+            for descriptor in descriptors.prefix(count) {
+                if let expectedPort, descriptor.proc_fdtype == PROX_FDTYPE_SOCKET {
+                    var sock = socket_fdinfo()
+                    let sockSize = Int32(MemoryLayout<socket_fdinfo>.size)
+                    guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDSOCKETINFO, &sock, sockSize) == sockSize else {
+                        continue
+                    }
+                    if let host = matchingLoopbackListenHost(sock, expectedPort: expectedPort) {
+                        loopbackHosts.insert(host)
+                    }
+                } else if descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
+                    var info = vnode_fdinfowithpath()
+                    let infoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+                    // A concurrently closed vnode makes uniqueness unprovable in this
+                    // pass; retry the whole FD table rather than skipping the entry.
+                    guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, infoSize) == infoSize else {
+                        return .retryable
+                    }
+                    guard
+                        info.pfi.fi_openflags & UInt32(FWRITE) != 0,
+                        info.pvip.vip_vi.vi_stat.vst_mode & UInt16(S_IFMT) == UInt16(S_IFREG),
+                        let path = withUnsafeBytes(of: info.pvip.vip_path, {
+                            String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8)
+                        }) else {
+                        continue
+                    }
+                    let file = URL(fileURLWithPath: path)
+                    let stem = file.deletingPathExtension().lastPathComponent
+                    guard
+                        file.pathExtension == "lock",
+                        UUID(uuidString: stem) != nil,
+                        file.deletingLastPathComponent().resolvingSymlinksInPath().path == presenceDirectory.path else {
+                        continue
+                    }
+                    let candidate = PresenceCandidate(
+                        sessionID: stem,
+                        device: info.pvip.vip_vi.vi_stat.vst_dev,
+                        inode: info.pvip.vip_vi.vi_stat.vst_ino,
+                        hasFlockFlag: (info.pfi.fi_openflags & fhaslockFlag) != 0
+                    )
+                    if var existing = foundPresence {
+                        if existing.sameFile(as: candidate) {
+                            existing.hasFlockFlag = existing.hasFlockFlag || candidate.hasFlockFlag
+                            foundPresence = existing
+                        } else {
+                            presenceAmbiguous = true
+                        }
+                    } else {
+                        foundPresence = candidate
+                    }
+                }
+            }
+
+            let presence: RawPresenceInspection
+            if presenceAmbiguous {
+                presence = .ambiguous
+            } else if let foundPresence {
+                presence = .unique(foundPresence)
+            } else {
+                presence = .none
+            }
+            return .snapshot(ProcessFDInspection(loopbackHosts: loopbackHosts, presence: presence))
+        }
+
+        private static func matchingLoopbackListenHost(_ info: socket_fdinfo, expectedPort: UInt16) -> String? {
+            guard info.psi.soi_kind == SOCKINFO_TCP else { return nil }
+            let tcp = info.psi.soi_proto.pri_tcp
+            guard tcp.tcpsi_state == TSI_S_LISTEN else { return nil }
+            let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport))
+            guard localPort == expectedPort else { return nil }
+
+            let family = info.psi.soi_family
+            if family == AF_INET {
+                let addr = tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr
+                return addr == in_addr_t(INADDR_LOOPBACK).bigEndian ? "127.0.0.1" : nil
+            }
+            if family == AF_INET6 {
+                let bytes: [UInt8] = withUnsafeBytes(of: tcp.tcpsi_ini.insi_laddr.ina_6) { Array($0) }
+                guard bytes.count == 16 else { return nil }
+                // Exact IPv6 loopback (::1)
+                if bytes.prefix(15).allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+                    return "[::1]"
+                }
+                // IPv4-mapped IPv6 loopback (::ffff:127.0.0.1)
+                if
+                    bytes.prefix(10).allSatisfy({ $0 == 0 }) &&
+                    bytes[10] == 0xFF && bytes[11] == 0xFF &&
+                    bytes[12] == 127 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 1 {
+                    return "127.0.0.1"
+                }
+            }
+            return nil
+        }
+
+        /// Proves that `pid` itself is the exclusive `F_WRLCK` owner of `path` (`device`, `inode`) (R3):
+        /// - POSIX `fcntl` record locks (`l_pid > 0`): directly verifies `l_pid == pid`.
+        /// - BSD `flock` OFD locks (`l_pid == -1`, used by `agy`): requires both `FHASLOCK`
+        ///   on `pid`'s open file description AND `proc_listpidspath` proving no other
+        ///   process holds a `FHASLOCK` file description on `(device, inode)`.
+        private static func verifyExclusiveLockOwner(
+            pid: Int32,
+            path: String,
+            device: UInt32,
+            inode: UInt64,
+            targetHasFlockFlag: Bool
+        ) -> LockOwnership {
+            var lock = flock()
+            let observed: Bool = {
+                let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+                guard fd >= 0 else { return false }
+                defer { Darwin.close(fd) }
+                var info = stat()
+                guard
+                    fstat(fd, &info) == 0,
+                    info.st_mode & S_IFMT == S_IFREG,
+                    UInt32(bitPattern: info.st_dev) == device,
+                    info.st_ino == inode else {
+                    return false
+                }
+                lock.l_type = Int16(F_RDLCK)
+                lock.l_whence = Int16(SEEK_SET)
+                return fcntl(fd, F_GETLK, &lock) == 0
+            }()
+            guard observed else { return .unlocked }
+            guard lock.l_type == F_WRLCK else { return .unlocked }
+
+            if lock.l_pid > 0 {
+                return lock.l_pid == pid ? .ownedByTarget : .competingOrAmbiguous
+            }
+            // BSD `flock` OFD lock (`l_pid == -1`): target FD must have FHASLOCK set.
+            guard targetHasFlockFlag else { return .competingOrAmbiguous }
+
+            // Close the sticky-FHASLOCK (LOCK_EX -> LOCK_UN) competitor loophole:
+            // confirm no other live process holds a FHASLOCK FD on this (device, inode).
+            guard let holders = pidsHoldingPath(path), holders.contains(pid) else {
+                return .competingOrAmbiguous
+            }
+            for otherPID in holders where otherPID != pid {
+                if otherProcessMayHoldFlock(pid: otherPID, device: device, inode: inode) {
+                    return .competingOrAmbiguous
+                }
+            }
+            return .ownedByTarget
+        }
+
+        private static func pidsHoldingPath(_ path: String) -> [Int32]? {
+            let pidStride = MemoryLayout<pid_t>.stride
+            var slotCount = 64
+            while slotCount <= 4_096 {
+                var pids = [pid_t](repeating: 0, count: slotCount)
+                let capacity = Int32(pids.count * pidStride)
+                let bytes = pids.withUnsafeMutableBytes {
+                    proc_listpidspath(
+                        UInt32(PROC_ALL_PIDS),
+                        0,
+                        path,
+                        UInt32(PROC_LISTPIDSPATH_EXCLUDE_EVTONLY),
+                        $0.baseAddress,
+                        capacity
+                    )
+                }
+                guard bytes > 0, Int(bytes) % pidStride == 0 else { return nil }
+                if bytes < capacity {
+                    return Array(pids.prefix(Int(bytes) / pidStride))
+                }
+                slotCount *= 2
+            }
+            return nil
+        }
+
+        /// Returns `true` if `pid` holds an FD for `(device, inode)` with `FHASLOCK` set,
+        /// or if `pid`'s FDs cannot be safely inspected (fail closed).
+        private static func otherProcessMayHoldFlock(pid: Int32, device: UInt32, inode: UInt64) -> Bool {
+            let stride = MemoryLayout<proc_fdinfo>.stride
+            let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            if needed <= 0 {
+                // Only ignore if the process has already exited.
+                return !(kill(pid, 0) == -1 && errno == ESRCH)
+            }
+            let slotCount = min(max(Int(needed) / stride * 2, 256), maxFileDescriptors)
+            var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: slotCount)
+            let capacity = descriptors.count * stride
+            let size = descriptors.withUnsafeMutableBytes {
+                proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+            }
+            guard size > 0, size < capacity, Int(size) % stride == 0 else {
+                return !(kill(pid, 0) == -1 && errno == ESRCH)
+            }
+            for descriptor in descriptors.prefix(Int(size) / stride) where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
+                var info = vnode_fdinfowithpath()
+                let infoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+                guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, infoSize) == infoSize else {
+                    // Fail closed if another process's vnode FD is unreadable.
+                    return true
+                }
+                guard
+                    info.pvip.vip_vi.vi_stat.vst_dev == device,
+                    info.pvip.vip_vi.vi_stat.vst_ino == inode else {
+                    continue
+                }
+                if (info.pfi.fi_openflags & fhaslockFlag) != 0 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private static func onlyOwnerCanAccess(_ fd: Int32, owner: uid_t) -> Bool {
+            // Darwin returns ENOENT when no extended ACL is attached.
+            guard let acl = acl_get_fd(fd) else { return errno == ENOENT }
+            defer { acl_free(UnsafeMutableRawPointer(acl)) }
+            var position = ACL_FIRST_ENTRY
+            var entry: acl_entry_t?
+            while acl_get_entry(acl, position.rawValue, &entry) == 0 {
+                position = ACL_NEXT_ENTRY
+                var tag = ACL_UNDEFINED_TAG
+                guard let entry, acl_get_tag_type(entry, &tag) == 0 else { return false }
+                if tag == ACL_EXTENDED_DENY {
+                    continue
+                }
+                guard tag == ACL_EXTENDED_ALLOW else { return false }
+                guard let principal = acl_get_qualifier(entry) else { return false }
+                defer { acl_free(principal) }
+                var id: id_t = 0
+                var type: Int32 = 0
+                guard
+                    mbr_uuid_to_id(principal.assumingMemoryBound(to: UInt8.self), &id, &type) == 0,
+                    type == ID_TYPE_UID,
+                    uid_t(id) == owner else {
+                    return false
+                }
+            }
+            return true
+        }
+
+        public static func processRuntimeID(pid: Int32) -> String? {
+            guard pid > 1 else { return nil }
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard
+                proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+                info.pbi_uid == getuid(),
+                info.pbi_start_tvsec > 0 else {
+                return nil
+            }
+            return "\(info.pbi_uid):\(pid):\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"
+        }
+    }
+#endif

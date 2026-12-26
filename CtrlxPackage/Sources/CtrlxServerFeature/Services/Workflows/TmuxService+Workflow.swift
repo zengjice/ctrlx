@@ -22,15 +22,19 @@ extension TmuxService {
 
     func submitWorkflowInput(
         _ instance: AgentWorkflowInstance, file: URL, images: [URL] = [], composer: AgentWorkflowComposer,
+        requireIdleFooter: Bool = true,
         imagesReady: @escaping @MainActor @Sendable ([Int]) async throws -> Void,
         launch: @escaping @MainActor @Sendable (@Sendable () throws -> Void) throws -> Void
     ) async throws {
         var capture = try await captureWorkflowTerminal(instance, composer: composer)
-        guard AgentWorkflowComposerInspection.readiness(capture, composer: composer) == .ready else {
+        guard AgentWorkflowComposerInspection.readiness(capture, composer: composer, requireIdleFooter: requireIdleFooter) == .ready else {
             throw AgentWorkflowError("The terminal input changed before submission. Nothing was sent.")
         }
         var imageNumbers: [Int] = []
         for (index, image) in images.enumerated() {
+            if requireIdleFooter, AgentWorkflowComposerInspection.hasBusyBelowFooter(capture, composer: composer) {
+                throw AgentWorkflowError("The Agent became busy while preparing images. Check the draft before continuing.")
+            }
             let commands = try AgentWorkflowTmuxSubmission.commands(instance: instance, file: image, capture: capture, submit: false)
             let result = try await runWorkspaceCommand(commands, target: instance.paneID, identity: instance.workspacePane, launch: launch)
             guard result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != AgentWorkflowTmuxSubmission.rejection else {
@@ -41,6 +45,9 @@ extension TmuxService {
                 try Task.checkCancellation()
                 try await Task.sleep(for: .milliseconds(100))
                 capture = try await captureAgentTerminal(paneID: instance.paneID, identity: instance.workspacePane)
+                if requireIdleFooter, AgentWorkflowComposerInspection.hasBusyBelowFooter(capture, composer: composer) {
+                    throw AgentWorkflowError("The Agent became busy while preparing images. Check the draft before continuing.")
+                }
                 if let numbers = AgentWorkflowComposerInspection.imageNumbers(capture, composer: composer), numbers.count == index + 1, numbers.starts(with: imageNumbers) {
                     imageNumbers = numbers
                     break
@@ -52,6 +59,25 @@ extension TmuxService {
         }
         if !images.isEmpty {
             try await imagesReady(imageNumbers)
+            if requireIdleFooter, !composer.busyFooterBelowHints.isEmpty {
+                let refreshed = try await captureAgentTerminal(paneID: instance.paneID, identity: instance.workspacePane)
+                guard
+                    !AgentWorkflowComposerInspection.hasBusyBelowFooter(refreshed, composer: composer),
+                    AgentWorkflowComposerInspection.imageNumbers(refreshed, composer: composer) == imageNumbers,
+                    refreshed.foregroundCommand == capture.foregroundCommand,
+                    refreshed.inCopyMode == capture.inCopyMode,
+                    refreshed.bracketedPaste == capture.bracketedPaste,
+                    refreshed.cursorX == capture.cursorX,
+                    refreshed.cursorY == capture.cursorY,
+                    refreshed.cursorVisible == capture.cursorVisible,
+                    refreshed.width == capture.width,
+                    refreshed.height == capture.height else {
+                    throw AgentWorkflowError("The terminal changed while preparing images. Check the draft before continuing.")
+                }
+            }
+        }
+        guard !requireIdleFooter || !AgentWorkflowComposerInspection.hasBusyBelowFooter(capture, composer: composer) else {
+            throw AgentWorkflowError("The Agent became busy while preparing images. Check the draft before continuing.")
         }
         let commands = try AgentWorkflowTmuxSubmission.commands(instance: instance, file: file, capture: capture)
         let result = try await runWorkspaceCommand(commands, target: instance.paneID, identity: instance.workspacePane, launch: launch)

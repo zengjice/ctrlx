@@ -9,6 +9,8 @@ public struct AgentWorkflowComposer: Sendable {
     public let allowsAnyDimPlaceholder: Bool
     public let enclosedByRules: Bool
     public let allowsTitleInTopRule: Bool
+    public let allowsContextDividerInBottomRule: Bool
+    public let busyFooterBelowHints: [String]
     public let enclosedByLeftBorder: Bool
     public let drawsInverseCursor: Bool
     public let pendingInputHints: [String]
@@ -20,13 +22,15 @@ public struct AgentWorkflowComposer: Sendable {
     public let startupHeaderBusyLine: String?
     public let startupBodyBusyLines: [String]
 
-    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil, coloredPlaceholders: [String] = [], allowsTitleInTopRule: Bool = false, usesMediaSummary: Bool = false, startupBannerPrefix: String? = nil, startupHeaderBusyLine: String? = nil, startupBodyBusyLines: [String] = []) {
+    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil, coloredPlaceholders: [String] = [], allowsTitleInTopRule: Bool = false, allowsContextDividerInBottomRule: Bool = false, busyFooterBelowHints: [String] = [], usesMediaSummary: Bool = false, startupBannerPrefix: String? = nil, startupHeaderBusyLine: String? = nil, startupBodyBusyLines: [String] = []) {
         self.usesMediaSummary = usesMediaSummary
         self.prompt = prompt
         self.dimPlaceholder = dimPlaceholder
         self.allowsAnyDimPlaceholder = allowsAnyDimPlaceholder
         self.enclosedByRules = enclosedByRules
         self.allowsTitleInTopRule = allowsTitleInTopRule
+        self.allowsContextDividerInBottomRule = allowsContextDividerInBottomRule
+        self.busyFooterBelowHints = busyFooterBelowHints
         self.enclosedByLeftBorder = enclosedByLeftBorder
         self.drawsInverseCursor = drawsInverseCursor
         self.pendingInputHints = pendingInputHints

@@ -679,7 +679,11 @@ extension AppCoordinator {
                 return (live, false)
             }
             let capture = try await tmuxService.captureWorkflowTerminal(instance, composer: provider.workflowComposer)
-            let inspection = AgentWorkflowComposerInspection.inspect(capture, composer: provider.workflowComposer)
+            let inspection = AgentWorkflowComposerInspection.inspect(
+                capture,
+                composer: provider.workflowComposer,
+                requireIdleFooter: !chatFollowUp
+            )
             live.readiness = inspection.readiness
             live.inputIssue = inspection.issue
             isStartupSplashSkeleton = inspection.isStartupSplashSkeleton

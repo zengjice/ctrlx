@@ -29,7 +29,7 @@ public struct AntigravityLSEndpoint: Sendable, Equatable {
             components.path.isEmpty, components.query == nil, components.fragment == nil else {
             return false
         }
-        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
     }
 
     func url(method: String) -> URL? {
@@ -276,6 +276,14 @@ extension AntigravityConversationClient: DependencyKey {
     }
 }
 
+private struct AntigravityLaunchVerificationError: Error, LocalizedError {
+    let message: String
+
+    var errorDescription: String? {
+        message
+    }
+}
+
 public extension AntigravityPluginCore {
     func renameSessionNative(
         _ title: String,
@@ -285,14 +293,44 @@ public extension AntigravityPluginCore {
         guard case let .verified(conversationID) = context.identityState, UUID(uuidString: conversationID) != nil else {
             return .notSent(reason: "The active Antigravity conversation could not be verified.", fallbackEligible: false)
         }
-        guard
-            let endpoint = resolvedLSEndpoint(
+        let endpoint: AntigravityLSEndpoint
+        let discoveredRoot: String?
+        if
+            let hookEndpoint = resolvedLSEndpoint(
                 paneID: context.paneID,
                 processID: context.processID,
                 runtimeID: context.runtimeID,
                 conversationID: conversationID
-            ) else {
-            return .notSent(reason: "Antigravity ConversationService endpoint is unavailable for this process instance.", fallbackEligible: true)
+            ) {
+            endpoint = hookEndpoint
+            discoveredRoot = nil
+        } else {
+            guard let host else {
+                return .notSent(reason: "Antigravity ConversationService endpoint is unavailable for this process instance.", fallbackEligible: true)
+            }
+            let origin = PluginEventOrigin(
+                pluginID: Self.pluginID,
+                paneID: context.paneID,
+                workspacePane: context.workspacePane,
+                conversationID: conversationID,
+                processID: context.processID,
+                runtimeID: context.runtimeID
+            )
+            guard
+                let invocation = await host.processInvocation(matching: origin),
+                let root = Self.verifiedConfigurationRoot(from: invocation) else {
+                return .notSent(reason: "Antigravity ConversationService endpoint is unavailable for this process instance.", fallbackEligible: true)
+            }
+            @Dependency(AntigravityLSEndpointDiscoveryClient.self) var discovery
+            switch await discovery.discover(context.processID, context.runtimeID, conversationID, root) {
+            case let .found(discovered):
+                endpoint = discovered
+                discoveredRoot = root
+            case let .conversationMismatch(reason):
+                return .notSent(reason: reason, fallbackEligible: false)
+            case let .unavailable(reason):
+                return .notSent(reason: reason, fallbackEligible: true)
+            }
         }
         let timeoutSeconds: TimeInterval = {
             guard let duration = context.timeout else { return 7.0 }
@@ -303,6 +341,23 @@ public extension AntigravityPluginCore {
             return .notSent(reason: "The session rename timed out before sending.", fallbackEligible: false)
         }
         @Dependency(AntigravityConversationClient.self) var client
-        return await client.rename(endpoint, conversationID, title, timeoutSeconds, beforeWrite)
+        let guardedBeforeWrite: AgentControlBeforeWrite
+        if let discoveredRoot {
+            @Dependency(AntigravityLSEndpointDiscoveryClient.self) var discovery
+            let verifyAtLaunch = discovery.verifyAtLaunch
+            let processID = context.processID
+            let runtimeID = context.runtimeID
+            guardedBeforeWrite = { launch in
+                try beforeWrite {
+                    guard verifyAtLaunch(processID, runtimeID, conversationID, discoveredRoot, endpoint) else {
+                        throw AntigravityLaunchVerificationError(message: "The active Antigravity conversation or process changed before syncing.")
+                    }
+                    try launch()
+                }
+            }
+        } else {
+            guardedBeforeWrite = beforeWrite
+        }
+        return await client.rename(endpoint, conversationID, title, timeoutSeconds, guardedBeforeWrite)
     }
 }

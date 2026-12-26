@@ -629,7 +629,7 @@ extension AppCoordinator {
                 }
                 let capture = try await readSettled()
                 guard
-                    !AgentTabRenameInput.hasBusyFooter(capture),
+                    !AgentTabRenameInput.hasBusyFooter(capture, composer: renaming.workflowComposer),
                     AgentWorkflowComposerInspection.readiness(capture, composer: renaming.workflowComposer) == .ready else {
                     throw AgentTabRenameDeferredError("Retry syncing when the Agent is idle and its input is empty.")
                 }

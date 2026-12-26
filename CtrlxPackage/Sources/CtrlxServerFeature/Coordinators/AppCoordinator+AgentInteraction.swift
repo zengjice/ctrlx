@@ -181,7 +181,18 @@ extension AppCoordinator {
             guard let self, let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
                 throw AgentWorkflowError("The Agent plugin is unavailable.")
             }
-            try await tmuxService.submitWorkflowInput(instance, file: file, images: images, composer: provider.workflowComposer, imagesReady: imagesReady) { launch in
+            try await tmuxService.submitWorkflowInput(instance, file: file, images: images, composer: provider.workflowComposer, requireIdleFooter: true, imagesReady: imagesReady) { launch in
+                @Dependency(AgentSessionIdentityClient.self) var identities
+                guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
+                    throw AgentWorkflowError("The Agent process exited before submission. Nothing was sent.")
+                }
+                try beforeWrite(launch)
+            }
+        }, submitChatFollowUp: { [weak self] instance, file, images, beforeWrite, imagesReady in
+            guard let self, let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
+                throw AgentWorkflowError("The Agent plugin is unavailable.")
+            }
+            try await tmuxService.submitWorkflowInput(instance, file: file, images: images, composer: provider.workflowComposer, requireIdleFooter: false, imagesReady: imagesReady) { launch in
                 @Dependency(AgentSessionIdentityClient.self) var identities
                 guard identities.runtimeID(String(instance.processID)) == instance.processRuntimeID else {
                     throw AgentWorkflowError("The Agent process exited before submission. Nothing was sent.")
