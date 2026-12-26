@@ -31,6 +31,7 @@
                 notes != other.notes
                     || colorIndexByID != other.colorIndexByID
                     || showingDone != other.showingDone
+                    || isActive != other.isActive
                     || isEnabled != other.isEnabled
                     || canChangeStatus != other.canChangeStatus
                     || supportsStatus != other.supportsStatus
@@ -161,7 +162,7 @@
                     }
                     collectionView.reloadData()
                     if filterChanged {
-                        scrollToTop(in: hostView.scrollView)
+                        scrollToTop(in: hostView)
                     } else if next.scrollSelectionNonce == previous.scrollSelectionNonce {
                         clampAndRestoreScrollOffset(savedOffset, in: hostView)
                     }
@@ -182,6 +183,7 @@
 
                 if
                     next.scrollSelectionNonce != previous.scrollSelectionNonce,
+                    !(filterChanged && next.selectedIndex == 0),
                     next.notes.indices.contains(next.selectedIndex) {
                     pendingScrollRequest = (next.selectedIndex, !next.reduceMotion && !filterChanged)
                 }
@@ -443,6 +445,7 @@
                     colorIndex: colorIndex,
                     isSelected: isSelected,
                     isDue: isDue,
+                    isActive: configuration.isActive,
                     isEnabled: configuration.isEnabled,
                     formattedDate: formattedDate(for: note.updatedAt),
                     nextStatusTitle: next.actionTitle,
@@ -474,9 +477,16 @@
                 }
             }
 
-            private func scrollToTop(in scrollView: NSScrollView) {
-                scrollView.contentView.scroll(to: .zero)
-                scrollView.reflectScrolledClipView(scrollView.contentView)
+            private func scrollToTop(in hostView: RoomNotesGridHostView) {
+                let clipView = hostView.scrollView.contentView
+                clipView.layer?.removeAllAnimations()
+                hostView.collectionView.layoutSubtreeIfNeeded()
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    clipView.animator().setBoundsOrigin(.zero)
+                }
+                clipView.scroll(to: .zero)
+                hostView.scrollView.reflectScrolledClipView(clipView)
             }
 
             private func clampAndRestoreScrollOffset(_ origin: NSPoint, in hostView: RoomNotesGridHostView) {
@@ -636,6 +646,7 @@
             let colorIndex: Int
             let isSelected: Bool
             let isDue: Bool
+            let isActive: Bool
             let isEnabled: Bool
             let formattedDate: String
             let nextStatusTitle: String
@@ -932,10 +943,10 @@
                 revertButton.isHidden = false
                 revertButton.isEnabled = model.isEnabled
                 revertButton.toolTip = previous.revertActionTitle
-                revertButton.setAccessibilityIdentifier("agent-note-revert-\(note.id)")
-                revertButton.setAccessibilityLabel("Previous Status")
-                revertButton.setAccessibilityValue(previous.title)
-                revertButton.setAccessibilityHelp(previous.revertActionTitle)
+                revertButton.setAccessibilityIdentifier(model.isActive ? "agent-note-revert-\(note.id)" : "")
+                revertButton.setAccessibilityLabel(model.isActive ? "Previous Status" : "")
+                revertButton.setAccessibilityValue(model.isActive ? previous.title : "")
+                revertButton.setAccessibilityHelp(model.isActive ? previous.revertActionTitle : "")
             } else {
                 revertButton.isHidden = true
                 revertButton.setAccessibilityIdentifier("")
@@ -950,11 +961,15 @@
             doneButton.isEnabled = model.canChangeStatus
             let statusHelp = model.canChangeStatus ? model.nextStatusTitle : "Update the Host Mac to change Room note status."
             doneButton.toolTip = statusHelp
-            doneButton.setAccessibilityIdentifier("agent-note-done-\(note.id)")
-            doneButton.setAccessibilityLabel("Note Status")
-            doneButton.setAccessibilityValue(note.status.title)
-            doneButton.setAccessibilityHelp(statusHelp)
+            doneButton.setAccessibilityIdentifier(model.isActive ? "agent-note-done-\(note.id)" : "")
+            doneButton.setAccessibilityLabel(model.isActive ? "Note Status" : "")
+            doneButton.setAccessibilityValue(model.isActive ? note.status.title : "")
+            doneButton.setAccessibilityHelp(model.isActive ? statusHelp : "")
 
+            if !model.isActive {
+                cardView.resetHover()
+                reminderBadge.clearAccessibility()
+            }
             updateCardAccessibility(for: model)
             cardView.isInteractionEnabled = model.isEnabled
             cardView.configureHandlers(
@@ -980,6 +995,7 @@
                 colorIndex: model.colorIndex,
                 isSelected: selected,
                 isDue: model.isDue,
+                isActive: model.isActive,
                 isEnabled: model.isEnabled,
                 formattedDate: model.formattedDate,
                 nextStatusTitle: model.nextStatusTitle,
@@ -994,6 +1010,10 @@
         }
 
         private func updateCardAccessibility(for model: ViewModel) {
+            guard model.isActive else {
+                cardView.configureAccessibility(id: "", label: "", value: "", customActions: [])
+                return
+            }
             let note = model.note
             var value = note.status.title
             if let date = note.reminderDate {

@@ -672,13 +672,16 @@ struct RoomNotesPerformanceTests {
             host.layoutSubtreeIfNeeded()
             try await press("agent-note-open-\(deepNote.id)", in: window)
 
-            // Wait for the editor to mount (and list grid to unmount).
+            // Wait for the editor to mount while the list grid remains mounted (hidden/non-interactive) to preserve scroll offset.
             _ = try await waitFor("agent-note-back", in: window)
-            #expect(findCollectionView(host) == nil)
+            let hiddenCV = try #require(findCollectionView(host))
+            #expect(ObjectIdentifier(hiddenCV) == initialCollectionViewID)
+            #expect(element("agent-note-open-\(deepNote.id)", in: window) == nil)
 
-            // Return to the list: fresh Coordinator must consume its pending scroll once layout has non-zero size.
+            // Return to the list: the retained NSCollectionView keeps the deep note visible without jumping to top.
             try await press("agent-note-back", in: window)
             let returnedCV = try await waitForCollectionView(in: host)
+            #expect(ObjectIdentifier(returnedCV) == initialCollectionViewID)
             let returnedScrollView = try #require(returnedCV.enclosingScrollView)
             var visibleAfterReturn = false
             for _ in 0..<60 {
