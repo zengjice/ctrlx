@@ -1887,8 +1887,10 @@ exposed to the Mac app, Viewer, and iOS clients.
 - Re-fetches and re-verifies the installer immediately before launching it.
   Sparkle supplies the signing key and release signing tools; there is no
   in-process Sparkle updater.
-- Installation preflight checks for Host modal windows and attached sheets,
-  including another check after installer verification. A blocking dialog is
+- Installation preflight checks for Host modal windows, attached sheets, and
+  non-default main RunLoop modes (such as an open `NSMenu` tracking session in
+  `NSEventTrackingRunLoopMode` or `NSModalPanelRunLoopMode`), including another
+  check after installer verification. A blocking dialog or active menu is
   reported to local and remote clients with its title (or parent window title
   when available), before starting the installer. Close it on the Host and use
   **Check Again** to restore installation availability.
@@ -1934,7 +1936,8 @@ exposed to the Mac app, Viewer, and iOS clients.
   template and Host must both be updated for this protection.
 - If the installer exits while CtrlX is still running, the error includes its
   explicit failure reason and the log path. AppleScript cancellation (`-128`)
-  points users to open Host dialogs. The reader examines at most the last
+  points users to open Host dialogs, and AppleEvent timeout (`-1712`) points
+  users to open Host menus or dialogs. The reader examines at most the last
   64 KiB of the log and limits the displayed reason to 1,024 characters; missing
   or unrecognized logs keep the generic failure message and log path. Retry
   availability is rechecked against the Host's current installation preflight.

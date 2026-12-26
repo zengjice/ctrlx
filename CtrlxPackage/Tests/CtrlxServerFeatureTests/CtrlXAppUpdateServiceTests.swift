@@ -307,10 +307,85 @@
             #expect(CtrlXAppUpdateService.blockingDialogReason(modalWindow: nil, windows: [parent]) == nil)
         }
 
+        @Test
+        func detectsActiveMenuTrackingRunLoopWithoutModalOrSheet() throws {
+            _ = NSApplication.shared
+            var observedReason: String?
+            var observedMode: RunLoop.Mode?
+            let timer = CFRunLoopTimerCreateWithHandler(
+                kCFAllocatorDefault,
+                CFAbsoluteTimeGetCurrent(),
+                0,
+                0,
+                0
+            ) { _ in
+                observedMode = RunLoop.current.currentMode
+                observedReason = CtrlXAppUpdateService.blockingDialogReason(modalWindow: nil, windows: [])
+                CFRunLoopStop(CFRunLoopGetCurrent())
+            }
+            CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString))
+            CFRunLoopRunInMode(CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString), 1, false)
+            CFRunLoopTimerInvalidate(timer)
+
+            #expect(observedMode == .eventTracking)
+            let reason = try #require(observedReason)
+            #expect(reason.contains("menu"))
+            #expect(reason.contains("Host Mac"))
+
+            // Preserved working path: normal default RunLoop mode allows updates.
+            var defaultModeReason: String? = "sentinel"
+            var defaultObservedMode: RunLoop.Mode?
+            let defaultTimer = CFRunLoopTimerCreateWithHandler(
+                kCFAllocatorDefault,
+                CFAbsoluteTimeGetCurrent(),
+                0,
+                0,
+                0
+            ) { _ in
+                defaultObservedMode = RunLoop.current.currentMode
+                defaultModeReason = CtrlXAppUpdateService.blockingDialogReason(modalWindow: nil, windows: [])
+                CFRunLoopStop(CFRunLoopGetCurrent())
+            }
+            CFRunLoopAddTimer(CFRunLoopGetCurrent(), defaultTimer, .defaultMode)
+            CFRunLoopRunInMode(.defaultMode, 1, false)
+            CFRunLoopTimerInvalidate(defaultTimer)
+
+            #expect(defaultObservedMode == .default)
+            #expect(defaultModeReason == nil)
+        }
+
+        @Test
+        func blockingDialogReasonHandlesRunLoopModesAndDialogPrecedence() throws {
+            _ = NSApplication.shared
+            #expect(CtrlXAppUpdateService.blockingDialogReason(modalWindow: nil, windows: [], runLoopMode: nil) == nil)
+            #expect(CtrlXAppUpdateService.blockingDialogReason(modalWindow: nil, windows: [], runLoopMode: .default) == nil)
+
+            let tracking = try #require(
+                CtrlXAppUpdateService.blockingDialogReason(modalWindow: nil, windows: [], runLoopMode: .eventTracking)
+            )
+            #expect(tracking.contains("menu"))
+
+            let modalMode = try #require(
+                CtrlXAppUpdateService.blockingDialogReason(modalWindow: nil, windows: [], runLoopMode: .modalPanel)
+            )
+            #expect(modalMode.contains("modal"))
+
+            // A concrete modal window title remains more specific than the RunLoop mode.
+            let dialog = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+            dialog.isReleasedWhenClosed = false
+            defer { dialog.close() }
+            dialog.title = "Choose IPA"
+            let dialogReason = try #require(
+                CtrlXAppUpdateService.blockingDialogReason(modalWindow: dialog, windows: [], runLoopMode: .modalPanel)
+            )
+            #expect(dialogReason.contains("Choose IPA"))
+        }
+
         @Test(arguments: [
             ("Downloading...\nError: DMG checksum mismatch\nInstallation details:\n+ cleanup\n", "DMG checksum mismatch"),
             ("curl: (6) Could not resolve host: updates.example.com\n", "Could not resolve host"),
             ("Error: CtrlX did not finish its cleanup; existing app was not replaced\nInstallation details:\n46:50: execution error: 用户已取消。 (-128)\n+ cleanup\n", "macOS cancelled CtrlX's quit request"),
+            ("Error: CtrlX did not finish its cleanup; existing app was not replaced\nInstallation details:\n77:125: execution error: “CtrlX”遇到一个错误：AppleEvent已超时。 (-1712)\n+ cleanup\n", "did not respond to macOS's quit request in time"),
             ("46:50: execution error: Not authorized. (-1743)\n", "Not authorized"),
             ("Downloading...\n+ cleanup\n", "installer stopped before completing"),
             ("", "installer stopped before completing"),

@@ -2,7 +2,7 @@
 // Same-UID software remains trusted. Credentials never enter page JavaScript.
  private:
   struct EngineGrant { std::string run, tab; uint64_t authorization; };
-  struct EnginePending { int connection; NSNumber* wireID; std::string token; uint64_t generation; Clock::time_point deadline; bool navigation; NSString* session; NSString* method; int tree = 0; int mobile = -1; };
+  struct EnginePending { int connection; NSNumber* wireID; std::string token; uint64_t generation; Clock::time_point deadline; bool navigation; NSString* session; NSString* method; int tree = 0; int mobile = -1; uint64_t contextMenuInputToken = 0; };
   struct EngineFrameTree { EnginePending pending; NSMutableDictionary* root; NSMutableArray* children; size_t remaining; };
   std::map<std::pair<int, int>, EngineFrameTree> engineTrees_;
   CefRefPtr<CefServer> engineServer_;
@@ -40,8 +40,11 @@
   }
   void EngineForget(CefRefPtr<CefBrowser> browser) {
     const int id = browser->GetIdentifier();
-    for (const auto& [key, pending] : enginePending_) if (key.first == id && !pending.tree)
-      EngineError(pending.connection, pending.wireID, @"Page renderer detached; operation not retried.");
+    for (const auto& [key, pending] : enginePending_) if (key.first == id) {
+      AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, false);
+      if (!pending.tree)
+        EngineError(pending.connection, pending.wireID, @"Page renderer detached; operation not retried.");
+    }
     std::erase_if(enginePending_, [id](auto& entry) { return entry.first.first == id; });
     std::erase_if(engineTrees_, [id](auto& entry) { return entry.first.first == id; });
     std::erase_if(engineFrames_, [id](auto& entry) { return entry.first.first == id; });
@@ -108,7 +111,10 @@
       // Retain only registrations whose late success must be undone after
       // disconnect; otherwise an in-flight init hook/capture can outlive its lease.
       std::erase_if(self->enginePending_, [id](auto& pair) {
-        return pair.second.connection == id && ![@[@"Page.addScriptToEvaluateOnNewDocument", @"Target.attachToTarget"] containsObject:pair.second.method];
+        const bool remove = pair.second.connection == id &&
+            ![@[@"Page.addScriptToEvaluateOnNewDocument", @"Target.attachToTarget"] containsObject:pair.second.method];
+        if (remove) AgentBrowserEndRemoteContextMenuInput(pair.second.contextMenuInputToken, false);
+        return remove;
       });
       std::erase_if(self->engineTrees_, [id](auto& pair) { return pair.second.pending.connection == id; });
     };
@@ -295,7 +301,11 @@
     // never stale document reads or an earlier step of the click sequence.
     bool navigation = [@[@"Page.navigate", @"Page.reload", @"Page.navigateToHistoryEntry"] containsObject:method] ||
       ([method isEqual:@"Input.dispatchMouseEvent"] && [params[@"type"] isEqual:@"mouseReleased"]);
-    enginePending_[{tab.browser->GetIdentifier(), message}] = {connection, wireID, token, tab.generation, Clock::now() + std::chrono::seconds(10), navigation, session, method};
+    const uint64_t contextMenuToken =
+        BrowserContextMenuPolicy::IsContextMenuInputMethod(method.UTF8String)
+            ? AgentBrowserBeginRemoteContextMenuInput(tab.browser)
+            : 0;
+    enginePending_[{tab.browser->GetIdentifier(), message}] = {connection, wireID, token, tab.generation, Clock::now() + std::chrono::seconds(10), navigation, session, method, 0, -1, contextMenuToken};
     if (!session.length && [method isEqual:@"Emulation.setDeviceMetricsOverride"])
       enginePending_.at({browserID, message}).mobile = [params[@"mobile"] isKindOfClass:NSNumber.class] && [params[@"mobile"] boolValue] ? 1 : 0;
     if (!session.length && [method isEqual:@"Emulation.clearDeviceMetricsOverride"])
@@ -308,7 +318,9 @@
     } else sent = tab.browser->GetHost()->ExecuteDevToolsMethod(message, method.UTF8String, parsed->GetDictionary()) != 0;
     if (!sent) {
       if ([method isEqual:@"Target.attachToTarget"]) engineCaptureAttaching_.erase(browserID);
-      enginePending_.erase({tab.browser->GetIdentifier(), message});
+      if (enginePending_.erase({tab.browser->GetIdentifier(), message}) > 0) {
+        AgentBrowserCancelRemoteContextMenuInput(contextMenuToken);
+      }
       EngineError(connection, wireID, @"Page operation was not submitted.");
     }
   }
@@ -316,6 +328,7 @@
     auto found = enginePending_.find({browser->GetIdentifier(), message});
     if (found == enginePending_.end()) return false;
     const auto pending = found->second; enginePending_.erase(found);
+    AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, true);
     const auto connection = engineConnections_.find(pending.connection);
     if (connection == engineConnections_.end() || connection->second != pending.token) {
       id value = success && size <= kMaxResponse ? Parse(data, size) : nil;
@@ -421,9 +434,13 @@
     std::vector<int> cancelDialogs;
     for (auto& [browser, dialog] : engineDialogs_) if (!EngineAlive(dialog.token)) cancelDialogs.push_back(browser);
     for (int browser : cancelDialogs) DialogCancel(browser);
+    const auto now = Clock::now();
     for (const auto& [key, pending] : enginePending_)
-      if (Clock::now() > pending.deadline) EngineError(pending.connection, pending.wireID, @"Page operation timed out; outcome unknown. Not retried.");
-    std::erase_if(enginePending_, [](auto& pair) { return Clock::now() > pair.second.deadline; });
+      if (now > pending.deadline) {
+        AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, false);
+        EngineError(pending.connection, pending.wireID, @"Page operation timed out; outcome unknown. Not retried.");
+      }
+    std::erase_if(enginePending_, [now](auto& pair) { return now > pair.second.deadline; });
     std::erase_if(engineTrees_, [this](auto& pair) { return !EngineAlive(pair.second.pending.token) || Clock::now() > pair.second.pending.deadline; });
     // A crashed CLI cannot leave a recorder capturing indefinitely.
     auto captures = engineCaptures_;

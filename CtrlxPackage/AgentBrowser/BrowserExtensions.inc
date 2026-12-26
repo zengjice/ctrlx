@@ -62,7 +62,8 @@ static CefRefPtr<CefBrowser> OpenExtensionOptionsWindow(NSString *url) {
 }
 
 class ExtensionManagerClient final : public CefClient, public CefLifeSpanHandler,
-    public CefLoadHandler, public CefRequestHandler, public CefDevToolsMessageObserver {
+    public CefLoadHandler, public CefRequestHandler, public CefDevToolsMessageObserver,
+    public CefContextMenuHandler {
  public:
   using Completion = void (^)(NSData *, NSString *);
   using OptionsPresenter = std::function<NSString *(NSString *)>;
@@ -86,6 +87,20 @@ class ExtensionManagerClient final : public CefClient, public CefLifeSpanHandler
   }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+      CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel> model) override {
+    if (ShouldSuppressNativeContextMenu(browser, true)) model->Clear();
+  }
+  bool RunContextMenu(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>,
+      CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel>,
+      CefRefPtr<CefRunContextMenuCallback> callback) override {
+    if (ShouldSuppressNativeContextMenu(browser)) {
+      callback->Cancel();
+      return true;
+    }
+    return false;
+  }
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
     extensionManager = browser;
@@ -96,6 +111,7 @@ class ExtensionManagerClient final : public CefClient, public CefLifeSpanHandler
   }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    contextMenuPolicy.Forget(browser->GetIdentifier());
     Finish(nil, @"Extension management was closed.");
     observer_ = nullptr;
     extensionTools.erase(browser->GetIdentifier());

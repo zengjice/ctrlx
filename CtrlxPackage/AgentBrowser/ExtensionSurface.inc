@@ -28,16 +28,21 @@ class ExtensionOptionsInput final : public CefDevToolsMessageObserver {
     if (!registration_) { completion(@"Could not observe extension input."); return; }
     completion_ = [completion copy];
     const auto serial = ++serial_;
+    if (BrowserContextMenuPolicy::IsContextMenuInputMethod(method)) {
+      if (auto browser = host->GetBrowser()) {
+        contextMenuInputToken_ = AgentBrowserBeginRemoteContextMenuInput(browser);
+      }
+    }
     message_ = Submit(host, method, params);
     // Submit both halves of a key press to the same focused renderer.
     // The operation completes after Chromium acknowledges both messages.
     if (message_ && keyUp) keyUpMessage_ = Submit(host, method, keyUp);
     if (!message_ || (keyUp && !keyUpMessage_)) {
-      Finish(@"Could not submit extension input."); return;
+      Finish(@"Could not submit extension input.", false, !message_); return;
     }
     CefRefPtr<ExtensionOptionsInput> self = this;
     CefPostDelayedTask(TID_UI, new BrowserUITask([self, serial] {
-      if (self->serial_ == serial) self->Finish(@"Extension input timed out.");
+      if (self->serial_ == serial) self->Finish(@"Extension input timed out.", false);
     }), 5000);
   }
 
@@ -51,8 +56,9 @@ class ExtensionOptionsInput final : public CefDevToolsMessageObserver {
       if (self->message_ == message) self->message_ = 0;
       else if (self->keyUpMessage_ == message) self->keyUpMessage_ = 0;
       else return;
-      if (!success || !browser->IsValid()) self->Finish(@"Chromium rejected extension input.");
-      else if (!self->message_ && !self->keyUpMessage_) self->Finish(nil);
+      const bool allAcknowledged = !self->message_ && !self->keyUpMessage_;
+      if (!success || !browser->IsValid()) self->Finish(@"Chromium rejected extension input.", allAcknowledged);
+      else if (allAcknowledged) self->Finish(nil, true);
     }));
   }
 
@@ -60,13 +66,13 @@ class ExtensionOptionsInput final : public CefDevToolsMessageObserver {
     CefRefPtr<ExtensionOptionsInput> self = this;
     const auto serial = serial_;
     CefPostTask(TID_UI, new BrowserUITask([self, serial] {
-      if (self->serial_ == serial) self->Finish(@"The extension renderer disconnected.");
+      if (self->serial_ == serial) self->Finish(@"The extension renderer disconnected.", false);
     }));
   }
 
   void Cancel() {
     registration_ = nullptr;
-    Finish(@"Extension control changed before input completed.");
+    Finish(@"Extension control changed before input completed.", false);
   }
 
  private:
@@ -76,11 +82,15 @@ class ExtensionOptionsInput final : public CefDevToolsMessageObserver {
     return value ? host->ExecuteDevToolsMethod(0, method, value->GetDictionary()) : 0;
   }
 
-  void Finish(NSString *error) {
+  void Finish(NSString *error, bool acknowledged = false, bool cancelled = false) {
     Completion completion = completion_;
     completion_ = nil;
     message_ = 0;
     keyUpMessage_ = 0;
+    const uint64_t token = contextMenuInputToken_;
+    contextMenuInputToken_ = 0;
+    if (cancelled) AgentBrowserCancelRemoteContextMenuInput(token);
+    else AgentBrowserEndRemoteContextMenuInput(token, acknowledged);
     if (completion) completion(error);
   }
 
@@ -89,6 +99,7 @@ class ExtensionOptionsInput final : public CefDevToolsMessageObserver {
   uint64_t serial_ = 0;
   int message_ = 0;
   int keyUpMessage_ = 0;
+  uint64_t contextMenuInputToken_ = 0;
   IMPLEMENT_REFCOUNTING(ExtensionOptionsInput);
 };
 

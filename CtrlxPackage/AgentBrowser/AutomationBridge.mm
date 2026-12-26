@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #include "AgentBrowser.h"
+#include "BrowserContextMenu.h"
 #include <optional>
 #include "Ownership.h"
 #include "PageActions.h"
@@ -140,6 +141,9 @@ class Bridge final : public CefDevToolsMessageObserver {
     engineServer_ = nullptr;
     engineConnections_.clear();
     engineGrants_.clear();
+    for (const auto& [key, pending] : enginePending_) {
+      AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, false);
+    }
     enginePending_.clear();
     engineFrames_.clear();
     engineScripts_.clear();
@@ -151,6 +155,9 @@ class Bridge final : public CefDevToolsMessageObserver {
     engineDialogs_.clear();
     for (auto& [id, client] : clients_) close(client.fd);
     clients_.clear();
+    for (const auto& [key, pending] : pending_) {
+      AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, false);
+    }
     pending_.clear();
     tabs_.clear();
     NSString* endpoint = [state_ stringByAppendingPathComponent:@"endpoint.json"];
@@ -173,6 +180,7 @@ class Bridge final : public CefDevToolsMessageObserver {
     if (it == pending_.end()) return;
     auto pending = std::move(it->second);
     pending_.erase(it);
+    AgentBrowserEndRemoteContextMenuInput(pending.contextMenuInputToken, true);
     if (!clients_.contains(pending.client)) return;
     if (!Authorized(pending.client)) return;
     // A read-only wait may span navigation. Never accept an old document's
@@ -399,7 +407,7 @@ class Bridge final : public CefDevToolsMessageObserver {
     Clock::time_point waitUntil;
     std::string waitScript;
   };
-  struct Pending { int client; uint64_t generation; std::function<void(NSDictionary*)> done; };
+  struct Pending { int client; uint64_t generation; std::function<void(NSDictionary*)> done; uint64_t contextMenuInputToken = 0; };
   int listener_ = -1, nextClient_ = 0, nextMessage_ = 0;
   std::string path_, directory_;
   std::map<std::string, Tab> tabs_;
@@ -468,7 +476,11 @@ class Bridge final : public CefDevToolsMessageObserver {
     for (int id : closed) {
       close(clients_.at(id).fd);
       clients_.erase(id);
-      std::erase_if(pending_, [id](const auto& pair) { return pair.second.client == id; });
+      std::erase_if(pending_, [id](const auto& pair) {
+        if (pair.second.client != id) return false;
+        AgentBrowserEndRemoteContextMenuInput(pair.second.contextMenuInputToken, false);
+        return true;
+      });
     }
     CefRefPtr<Bridge> self = this;
     CefPostDelayedTask(TID_UI, new Action([self] { self->Tick(); }), 10);
@@ -484,7 +496,11 @@ class Bridge final : public CefDevToolsMessageObserver {
     client.output = JSON(error ? @{ @"ok": @NO, @"error": error }
                                : @{ @"ok": @YES, @"result": result ?: @{} }) + "\n";
     client.deadline = Clock::now() + std::chrono::seconds(5);
-    std::erase_if(pending_, [id](const auto& pair) { return pair.second.client == id; });
+    std::erase_if(pending_, [id](const auto& pair) {
+      if (pair.second.client != id) return false;
+      AgentBrowserEndRemoteContextMenuInput(pair.second.contextMenuInputToken, false);
+      return true;
+    });
   }
 
   void Call(int id, const char* method, NSDictionary* params,
@@ -497,9 +513,17 @@ class Bridge final : public CefDevToolsMessageObserver {
     AgentBrowserCancelHumanInput(browser);
     const int message = ++nextMessage_;
     auto parsed = CefParseJSON(JSON(params), JSON_PARSER_RFC);
-    pending_.emplace(std::pair{browser->GetIdentifier(), message}, Pending{id, it->second.generation, std::move(done)});
-    if (!browser->GetHost()->ExecuteDevToolsMethod(message, method, parsed->GetDictionary()))
+    const uint64_t contextMenuToken =
+        BrowserContextMenuPolicy::IsContextMenuInputMethod(method)
+            ? AgentBrowserBeginRemoteContextMenuInput(browser)
+            : 0;
+    pending_.emplace(std::pair{browser->GetIdentifier(), message}, Pending{id, it->second.generation, std::move(done), contextMenuToken});
+    if (!browser->GetHost()->ExecuteDevToolsMethod(message, method, parsed->GetDictionary())) {
+      if (pending_.erase({browser->GetIdentifier(), message}) > 0) {
+        AgentBrowserCancelRemoteContextMenuInput(contextMenuToken);
+      }
       Reply(id, nil, @"CDP request could not be submitted.");
+    }
   }
 
   void Evaluate(int id, const std::string& expression, std::function<void(::id)> done) {
