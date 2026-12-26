@@ -559,6 +559,583 @@ struct AgentChatRespondTests {
     }
 
     @Test
+    func codexDetachedUnshadedPendingQuestionExpandsAndSubmitsInPlace() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-codex-detached-orbie-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let workspace = WorkspacePaneIdentity(serverID: "123:456", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let conversationID = "codex-orbie-session"
+        let requestID = "\(conversationID):call-orbie"
+        let hostID = UUID()
+        let separator = String(PaneInfo.fieldSeparator)
+        let question = "如果手边有报价单，能发张照片，或补充两套各多少钱、换前轮还是后轮或四轮、第一套哪个品牌是盘哪个是片吗？有产品型号更好，车牌和车架号可遮住。我先按现有信息查。"
+        let width = 120
+        let height = 25
+        let rule = "\u{1b}[38;2;128;128;128m" + String(repeating: "─", count: width) + "\u{1b}[0m"
+        let expandedState = LockIsolated(false)
+        let draftState = LockIsolated<String?>(nil)
+        let submitted = LockIsolated(false)
+        let tick = LockIsolated(0)
+
+        let captureScreen: @Sendable () -> String = {
+            let seconds = tick.withValue { value -> Int in
+                value += 1
+                return value
+            }
+            var rows = Array(repeating: "", count: height)
+            rows[4] = "\u{1b}[48;2;68;68;68m" + String(repeating: " ", count: width)
+            rows[5] = "\u{1b}[1;2m\u{1b}[38;2;238;238;238m› \u{1b}[0m\u{1b}[38;2;238;238;238m\u{1b}[48;2;68;68;68mhello\u{1b}[39m" + String(repeating: " ", count: width - 7)
+            rows[11] = "\u{1b}[1m\u{1b}[38;2;138;138;138m•\u{1b}[0m \u{1b}[2mWorking\u{1b}[0m \u{1b}[2m(\(seconds)s • \u{1b}[0;1mesc\u{1b}[0;2m to interrupt)\u{1b}[0m"
+            if submitted.value {
+                rows[16] = rule
+                rows[17] = "\u{1b}[1m\u{1b}[39m›\u{1b}[0m \u{1b}[2mAsk Codex to do anything\u{1b}[0m"
+                rows[18] = rule
+                return ["\(width)", "\(height)", "2", "17", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+            }
+            if !expandedState.value {
+                rows[13] = "\u{1b}[2m• \u{1b}[0mQueued follow-up inputs"
+                rows[14] = "  ? 1 question"
+                rows[15] = "    ⇧← to answer"
+                rows[16] = rule
+                rows[17] = "\u{1b}[1m\u{1b}[39m›\u{1b}[0m \u{1b}[2mAsk Codex to do anything\u{1b}[0m"
+                rows[18] = rule
+                rows[19] = "  GPT-6.3 Astra default · /repo"
+                rows[20] = "  ← for agents · ? for shortcuts"
+                return ["\(width)", "\(height)", "2", "17", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+            }
+            rows[13] = "\u{1b}[2m• \u{1b}[0mQueued follow-up inputs"
+            rows[15] = "  \u{1b}[38;2;99;168;248m如果手边有报价单，能发张照片，或补充两套各多少钱、换前轮还是后轮或四轮、第一套哪个品牌是盘哪个是片吗？有产品型号更\u{1b}[39m"
+            rows[16] = "  \u{1b}[38;2;99;168;248m好，车牌和车架号可遮住。我先按现有信息查。\u{1b}[39m"
+            let cursorX: Int
+            if let draft = draftState.value {
+                rows[18] = "  \(draft)"
+                cursorX = 2 + draft.count * 2
+            } else {
+                rows[18] = "  \u{1b}[2mType your answer\u{1b}[0m"
+                cursorX = 2
+            }
+            rows[20] = "  \u{1b}[1menter\u{1b}[0m submit   \u{1b}[1m⌃]\u{1b}[0m skip   \u{1b}[1m⇧→\u{1b}[0m main prompt"
+            return ["\(width)", "\(height)", "\(cursorX)", "18", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+        }
+        let sentCommands = LockIsolated<[[String]]>([])
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self] = .previewValue
+            $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime" }
+            $0[ProcessRunner.self] = .previewValue
+            let row = ["%0", "Orbie", "0", "0", "codex", "/repo", "\(width)", "\(height)", "1", "", "", "", "1", "", "", "", "@1", workspace.serverID, workspace.sessionID.uuidString, workspace.windowID.uuidString, workspace.paneID.uuidString, "$1"].joined(separator: separator)
+            $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                if executable == "/bin/ps" {
+                    return .init(exitCode: 0, stdout: Data("100 1 zsh\n123 100 codex".utf8), stderr: Data())
+                }
+                if arguments.joined(separator: " ").contains("capture-pane") {
+                    return .init(exitCode: 0, stdout: Data(captureScreen().utf8), stderr: Data())
+                }
+                if arguments.last?.contains("#{pane_pid}") == true {
+                    return .init(exitCode: 0, stdout: Data(["%0", "100", "/repo"].joined(separator: separator).utf8), stderr: Data())
+                }
+                if arguments.contains("list-panes") || arguments.contains("display-message") {
+                    return .init(exitCode: 0, stdout: Data(row.utf8), stderr: Data())
+                }
+                throw AgentWorkflowError("Unexpected command: \(arguments)")
+            }
+            $0[ProcessRunner.self].runWithLaunch = { _, arguments, _, _, launch in
+                sentCommands.withValue { $0.append(arguments) }
+                let joined = arguments.joined(separator: " ")
+                if joined.contains("S-Left") {
+                    expandedState.setValue(true)
+                } else if
+                    let start = joined.range(of: "\u{1b}[200~")?.upperBound,
+                    let end = joined[start...].range(of: "\u{1b}[201~")?.lowerBound {
+                    draftState.setValue(String(joined[start..<end]))
+                } else if joined.contains("Enter") {
+                    submitted.setValue(true)
+                }
+                try await launch { }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = "/test/tmux"
+            settings.tmuxSocket = "/private-test"
+            let coordinator = AppCoordinator(settings: settings)
+            coordinator.tmuxService.workflowInputGate = AgentWorkflowInputGate()
+
+            let registry = PluginRegistry()
+            let codexSettings = CodexSettings(exportTelemetry: false)
+            try await registry.enable(
+                "codex",
+                host: MockPluginHost(),
+                env: .init(pluginRoot: root, stateDir: root, appVersion: "test", settings: JSONEncoder().encode(codexSettings), marketplaceSource: root)
+            )
+            defer { Task { await registry.disable("codex") } }
+            let codexCore = try #require(registry.core("codex") as? CodexPluginCore)
+            coordinator.pluginRegistry = registry
+
+            let framePayload: [String: Any] = [
+                "hook_event_name": "PreToolUse",
+                "session_id": conversationID,
+                "tool_name": "request_user_input_async",
+                "tool_use_id": "call-orbie",
+                "cwd": "/repo",
+                "tool_input": [
+                    "questions": [["title": question]],
+                ],
+            ]
+            let frame = try IngressFrame(
+                pluginID: "codex",
+                context: ["TMUX_PANE": "%0"],
+                payload: JSONSerialization.data(withJSONObject: framePayload)
+            )
+            let event = try #require(await codexCore.handleIngress(frame))
+            #expect(event.notification?.questionID == requestID)
+
+            var session = AgentSession(paneId: "%0", pluginID: "codex", state: .working)
+            session.processRuntimeID = "runtime"
+            session.recordQuestion(requestID)
+            let pane = PaneState(
+                paneId: "%0",
+                sessionName: "Orbie",
+                tmuxWindowId: "@1",
+                currentPath: "/repo",
+                agentSession: session,
+                claudeSessionID: conversationID,
+                workspaceIdentity: workspace
+            )
+            coordinator.windowManager.setPaneStatesForPreview([pane])
+            await coordinator.windowManager.refreshDetectedAgentSessions(
+                processNamesByPlugin: registry.processNamesByPlugin,
+                refreshSnapshot: true
+            )
+            coordinator.windowManager.applyQuestions(event)
+
+            let instance = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 123,
+                processRuntimeID: "runtime",
+                workspacePane: workspace,
+                paneID: "%0",
+                conversationID: conversationID,
+                displayName: "Orbie",
+                workingDirectory: "/repo",
+                capabilities: nil,
+                readiness: .awaitingHuman
+            )
+
+            try await coordinator.performChatRespond(
+                requestID: requestID,
+                value: .askUserQuestion(answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "不用考虑报价")]),
+                current: instance
+            )
+            let commands = sentCommands.value.map { $0.joined(separator: " ") }
+            #expect(commands.count == 3)
+            #expect(commands[0].contains("S-Left"))
+            #expect(commands[1].contains("\u{1b}[200~不用考虑报价\u{1b}[201~"))
+            #expect(commands[2].contains("Enter"))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func codexCollapsedPreSendGuardRejectsQueueOrShortcutChangeAndAllowsTimerTicks(shaded: Bool) async throws {
+        enum Mutation {
+            case queueCountChanged
+            case shortcutChanged
+            case timerTickOnly
+        }
+        for mutation in [Mutation.queueCountChanged, .shortcutChanged, .timerTickOnly] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-codex-presend-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let workspace = WorkspacePaneIdentity(serverID: "123:456", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let conversationID = "codex-presend-session"
+            let requestID = "\(conversationID):call-presend"
+            let hostID = UUID()
+            let separator = String(PaneInfo.fieldSeparator)
+            let width = 80
+            let height = 16
+            let rule = "\u{1b}[38;2;128;128;128m" + String(repeating: "─", count: width) + "\u{1b}[0m"
+            let bg = "\u{1b}[48;2;57;57;57m"
+            let captureCount = LockIsolated(0)
+            let expandedState = LockIsolated(false)
+            let draftState = LockIsolated<String?>(nil)
+            let submitted = LockIsolated(false)
+
+            let captureScreen: @Sendable () -> String = {
+                let step = captureCount.withValue { value -> Int in
+                    value += 1
+                    return value
+                }
+                var rows = Array(repeating: "", count: height)
+                rows[2] = "• Working (\(step)s • esc to interrupt)"
+                if submitted.value {
+                    rows[8] = "  Done"
+                    return ["\(width)", "\(height)", "2", "8", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+                }
+                if expandedState.value {
+                    if shaded {
+                        rows[5] = bg + "\u{1b}[2K  Share details."
+                        rows[6] = bg + "\u{1b}[2K"
+                        rows[7] = draftState.value.map { "\(bg)\u{1b}[2K  \($0)" } ?? "\(bg)\u{1b}[2K  \u{1b}[2mType your answer\u{1b}[22m"
+                        rows[8] = bg + "\u{1b}[2K"
+                        rows[9] = bg + "\u{1b}[2K  enter submit   ⌃] skip   ⇧→ main prompt"
+                        rows[10] = "\u{1b}[0m\u{1b}[2K"
+                    } else {
+                        rows[4] = "• Queued follow-up inputs"
+                        rows[5] = "  Share details."
+                        rows[7] = draftState.value.map { "  \($0)" } ?? "  \u{1b}[2mType your answer\u{1b}[0m"
+                        rows[9] = "  enter submit   ⌃] skip   ⇧→ main prompt"
+                    }
+                    let cursorX = draftState.value.map { 2 + $0.count } ?? 2
+                    return ["\(width)", "\(height)", "\(cursorX)", "7", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+                }
+
+                // Collapsed composer: first capture matches 1 question; second capture (inside send recheck) applies mutation.
+                rows[4] = "• Queued follow-up inputs"
+                if step >= 2 {
+                    switch mutation {
+                    case .queueCountChanged:
+                        rows[5] = "  ? 2 questions · 15s"
+                        rows[6] = "    ⇧← to answer"
+                    case .shortcutChanged:
+                        rows[5] = "  ? 1 question · 15s"
+                        rows[6] = "    ⌃⇧← to answer"
+                    case .timerTickOnly:
+                        rows[5] = "  ? 1 question · 15s"
+                        rows[6] = "    ⇧← to answer"
+                    }
+                } else {
+                    rows[5] = "  ? 1 question · 14s"
+                    rows[6] = "    ⇧← to answer"
+                }
+                if shaded {
+                    rows[8] = bg + "\u{1b}[2K"
+                    rows[9] = bg + "\u{1b}[2K› \u{1b}[2mAsk Codex to do anything\u{1b}[22m"
+                    rows[10] = bg + "\u{1b}[2K"
+                    rows[11] = "\u{1b}[0m\u{1b}[2K"
+                } else {
+                    rows[8] = rule
+                    rows[9] = "› \u{1b}[2mAsk Codex to do anything\u{1b}[0m"
+                    rows[10] = rule
+                }
+                return ["\(width)", "\(height)", "2", "9", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+            }
+            let sentCommands = LockIsolated<[[String]]>([])
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SecretsService.self] = .inMemory()
+                $0[LoginItemService.self] = .previewValue
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AgentSessionIdentityClient.self] = .previewValue
+                $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime" }
+                $0[ProcessRunner.self] = .previewValue
+                let row = ["%0", "Orbie", "0", "0", "codex", "/repo", "\(width)", "\(height)", "1", "", "", "", "1", "", "", "", "@1", workspace.serverID, workspace.sessionID.uuidString, workspace.windowID.uuidString, workspace.paneID.uuidString, "$1"].joined(separator: separator)
+                $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                    if executable == "/bin/ps" {
+                        return .init(exitCode: 0, stdout: Data("100 1 zsh\n123 100 codex".utf8), stderr: Data())
+                    }
+                    if arguments.joined(separator: " ").contains("capture-pane") {
+                        return .init(exitCode: 0, stdout: Data(captureScreen().utf8), stderr: Data())
+                    }
+                    if arguments.last?.contains("#{pane_pid}") == true {
+                        return .init(exitCode: 0, stdout: Data(["%0", "100", "/repo"].joined(separator: separator).utf8), stderr: Data())
+                    }
+                    if arguments.contains("list-panes") || arguments.contains("display-message") {
+                        return .init(exitCode: 0, stdout: Data(row.utf8), stderr: Data())
+                    }
+                    throw AgentWorkflowError("Unexpected command: \(arguments)")
+                }
+                $0[ProcessRunner.self].runWithLaunch = { _, arguments, _, _, launch in
+                    sentCommands.withValue { $0.append(arguments) }
+                    let joined = arguments.joined(separator: " ")
+                    if joined.contains("S-Left") {
+                        expandedState.setValue(true)
+                    } else if
+                        let start = joined.range(of: "\u{1b}[200~")?.upperBound,
+                        let end = joined[start...].range(of: "\u{1b}[201~")?.lowerBound {
+                        draftState.setValue(String(joined[start..<end]))
+                    } else if joined.contains("Enter") {
+                        submitted.setValue(true)
+                    }
+                    try await launch { }
+                    return .init(exitCode: 0, stdout: Data(), stderr: Data())
+                }
+            } operation: {
+                let settings = AppSettings()
+                settings.tmuxPath = "/test/tmux"
+                settings.tmuxSocket = "/private-test"
+                let coordinator = AppCoordinator(settings: settings)
+                coordinator.tmuxService.workflowInputGate = AgentWorkflowInputGate()
+
+                let registry = PluginRegistry()
+                let codexSettings = CodexSettings(exportTelemetry: false)
+                try await registry.enable(
+                    "codex",
+                    host: MockPluginHost(),
+                    env: .init(pluginRoot: root, stateDir: root, appVersion: "test", settings: JSONEncoder().encode(codexSettings), marketplaceSource: root)
+                )
+                defer { Task { await registry.disable("codex") } }
+                let codexCore = try #require(registry.core("codex") as? CodexPluginCore)
+                coordinator.pluginRegistry = registry
+
+                let framePayload: [String: Any] = [
+                    "hook_event_name": "PreToolUse",
+                    "session_id": conversationID,
+                    "tool_name": "request_user_input_async",
+                    "tool_use_id": "call-presend",
+                    "cwd": "/repo",
+                    "tool_input": ["questions": [["title": "Share details."]]],
+                ]
+                let frame = try IngressFrame(
+                    pluginID: "codex",
+                    context: ["TMUX_PANE": "%0"],
+                    payload: JSONSerialization.data(withJSONObject: framePayload)
+                )
+                let event = try #require(await codexCore.handleIngress(frame))
+
+                var session = AgentSession(paneId: "%0", pluginID: "codex", state: .working)
+                session.processRuntimeID = "runtime"
+                session.recordQuestion(requestID)
+                let pane = PaneState(
+                    paneId: "%0",
+                    sessionName: "Orbie",
+                    tmuxWindowId: "@1",
+                    currentPath: "/repo",
+                    agentSession: session,
+                    claudeSessionID: conversationID,
+                    workspaceIdentity: workspace
+                )
+                coordinator.windowManager.setPaneStatesForPreview([pane])
+                await coordinator.windowManager.refreshDetectedAgentSessions(
+                    processNamesByPlugin: registry.processNamesByPlugin,
+                    refreshSnapshot: true
+                )
+                coordinator.windowManager.applyQuestions(event)
+
+                let instance = AgentWorkflowInstance(
+                    hostID: hostID,
+                    pluginID: "codex",
+                    processID: 123,
+                    processRuntimeID: "runtime",
+                    workspacePane: workspace,
+                    paneID: "%0",
+                    conversationID: conversationID,
+                    displayName: "Orbie",
+                    workingDirectory: "/repo",
+                    capabilities: nil,
+                    readiness: .awaitingHuman
+                )
+
+                switch mutation {
+                case .queueCountChanged, .shortcutChanged:
+                    do {
+                        try await coordinator.performChatRespond(
+                            requestID: requestID,
+                            value: .askUserQuestion(answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "Answer")]),
+                            current: instance
+                        )
+                        Issue.record("Expected collapsed pre-send rejection for \(mutation)")
+                    } catch {
+                        #expect(error.localizedDescription == "The question changed before delivery. Check its terminal before trying again.")
+                    }
+                    #expect(sentCommands.value.isEmpty)
+                case .timerTickOnly:
+                    try await coordinator.performChatRespond(
+                        requestID: requestID,
+                        value: .askUserQuestion(answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "Answer")]),
+                        current: instance
+                    )
+                    let commands = sentCommands.value.map { $0.joined(separator: " ") }
+                    #expect(commands.count == 3)
+                    #expect(commands[0].contains("S-Left"))
+                    #expect(commands[1].contains("\u{1b}[200~Answer\u{1b}[201~"))
+                    #expect(commands[2].contains("Enter"))
+                }
+            }
+        }
+    }
+
+    @Test
+    func codexDetachedNarrowTerminalExpandsAndSubmitsWrappedHeader() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-codex-narrow-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let workspace = WorkspacePaneIdentity(serverID: "123:456", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let conversationID = "codex-narrow-session"
+        let requestID = "\(conversationID):call-narrow"
+        let hostID = UUID()
+        let separator = String(PaneInfo.fieldSeparator)
+        let width = 24
+        let height = 18
+        let rule = String(repeating: "─", count: width)
+        let expandedState = LockIsolated(false)
+        let draftState = LockIsolated<String?>(nil)
+        let submitted = LockIsolated(false)
+
+        let captureScreen: @Sendable () -> String = {
+            var rows = Array(repeating: "", count: height)
+            rows[1] = "• Working (1s)"
+            if submitted.value {
+                rows[10] = rule
+                rows[11] = "›"
+                rows[12] = rule
+                return ["\(width)", "\(height)", "2", "11", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+            }
+            if !expandedState.value {
+                rows[4] = "• Queued follow-up"
+                rows[5] = "  inputs"
+                rows[6] = "  ? 1 question"
+                rows[7] = "    ⇧← to answer"
+                rows[8] = rule
+                rows[9] = "› "
+                rows[10] = rule
+                return ["\(width)", "\(height)", "2", "9", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+            }
+            rows[4] = "• Queued follow-up"
+            rows[5] = "  inputs"
+            rows[7] = "  Share details."
+            let cursorX: Int
+            if let draft = draftState.value {
+                rows[9] = "  \(draft)"
+                cursorX = 2 + draft.count
+            } else {
+                rows[9] = "  \u{1b}[2mType your answer\u{1b}[0m"
+                cursorX = 2
+            }
+            rows[11] = "  enter submit"
+            rows[12] = "  ⌃] skip"
+            rows[13] = "  ⇧→ main prompt"
+            return ["\(width)", "\(height)", "\(cursorX)", "9", "1", "1", "0", "codex"].joined(separator: separator) + "\n" + rows.joined(separator: "\n")
+        }
+        let sentCommands = LockIsolated<[[String]]>([])
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[AgentSessionIdentityClient.self] = .previewValue
+            $0[AgentSessionIdentityClient.self].runtimeID = { _ in "runtime" }
+            $0[ProcessRunner.self] = .previewValue
+            let row = ["%0", "Orbie", "0", "0", "codex", "/repo", "\(width)", "\(height)", "1", "", "", "", "1", "", "", "", "@1", workspace.serverID, workspace.sessionID.uuidString, workspace.windowID.uuidString, workspace.paneID.uuidString, "$1"].joined(separator: separator)
+            $0[ProcessRunner.self].run = { executable, arguments, _, _ in
+                if executable == "/bin/ps" {
+                    return .init(exitCode: 0, stdout: Data("100 1 zsh\n123 100 codex".utf8), stderr: Data())
+                }
+                if arguments.joined(separator: " ").contains("capture-pane") {
+                    return .init(exitCode: 0, stdout: Data(captureScreen().utf8), stderr: Data())
+                }
+                if arguments.last?.contains("#{pane_pid}") == true {
+                    return .init(exitCode: 0, stdout: Data(["%0", "100", "/repo"].joined(separator: separator).utf8), stderr: Data())
+                }
+                if arguments.contains("list-panes") || arguments.contains("display-message") {
+                    return .init(exitCode: 0, stdout: Data(row.utf8), stderr: Data())
+                }
+                throw AgentWorkflowError("Unexpected command: \(arguments)")
+            }
+            $0[ProcessRunner.self].runWithLaunch = { _, arguments, _, _, launch in
+                sentCommands.withValue { $0.append(arguments) }
+                let joined = arguments.joined(separator: " ")
+                if joined.contains("S-Left") {
+                    expandedState.setValue(true)
+                } else if
+                    let start = joined.range(of: "\u{1b}[200~")?.upperBound,
+                    let end = joined[start...].range(of: "\u{1b}[201~")?.lowerBound {
+                    draftState.setValue(String(joined[start..<end]))
+                } else if joined.contains("Enter") {
+                    submitted.setValue(true)
+                }
+                try await launch { }
+                return .init(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let settings = AppSettings()
+            settings.tmuxPath = "/test/tmux"
+            settings.tmuxSocket = "/private-test"
+            let coordinator = AppCoordinator(settings: settings)
+            coordinator.tmuxService.workflowInputGate = AgentWorkflowInputGate()
+
+            let registry = PluginRegistry()
+            let codexSettings = CodexSettings(exportTelemetry: false)
+            try await registry.enable(
+                "codex",
+                host: MockPluginHost(),
+                env: .init(pluginRoot: root, stateDir: root, appVersion: "test", settings: JSONEncoder().encode(codexSettings), marketplaceSource: root)
+            )
+            defer { Task { await registry.disable("codex") } }
+            let codexCore = try #require(registry.core("codex") as? CodexPluginCore)
+            coordinator.pluginRegistry = registry
+
+            let framePayload: [String: Any] = [
+                "hook_event_name": "PreToolUse",
+                "session_id": conversationID,
+                "tool_name": "request_user_input_async",
+                "tool_use_id": "call-narrow",
+                "cwd": "/repo",
+                "tool_input": ["questions": [["title": "Share details."]]],
+            ]
+            let frame = try IngressFrame(
+                pluginID: "codex",
+                context: ["TMUX_PANE": "%0"],
+                payload: JSONSerialization.data(withJSONObject: framePayload)
+            )
+            let event = try #require(await codexCore.handleIngress(frame))
+
+            var session = AgentSession(paneId: "%0", pluginID: "codex", state: .working)
+            session.processRuntimeID = "runtime"
+            session.recordQuestion(requestID)
+            let pane = PaneState(
+                paneId: "%0",
+                sessionName: "Orbie",
+                tmuxWindowId: "@1",
+                currentPath: "/repo",
+                agentSession: session,
+                claudeSessionID: conversationID,
+                workspaceIdentity: workspace
+            )
+            coordinator.windowManager.setPaneStatesForPreview([pane])
+            await coordinator.windowManager.refreshDetectedAgentSessions(
+                processNamesByPlugin: registry.processNamesByPlugin,
+                refreshSnapshot: true
+            )
+            coordinator.windowManager.applyQuestions(event)
+
+            let instance = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 123,
+                processRuntimeID: "runtime",
+                workspacePane: workspace,
+                paneID: "%0",
+                conversationID: conversationID,
+                displayName: "Orbie",
+                workingDirectory: "/repo",
+                capabilities: nil,
+                readiness: .awaitingHuman
+            )
+
+            try await coordinator.performChatRespond(
+                requestID: requestID,
+                value: .askUserQuestion(answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "Done")]),
+                current: instance
+            )
+            let commands = sentCommands.value.map { $0.joined(separator: " ") }
+            #expect(commands.count == 3)
+            #expect(commands[0].contains("S-Left"))
+            #expect(commands[1].contains("\u{1b}[200~Done\u{1b}[201~"))
+            #expect(commands[2].contains("Enter"))
+        }
+    }
+
+    @Test
     func openFormRespondThrowsWhenPluginCoreIsUnavailable() async {
         await withDependencies {
             $0[PreferencesService.self] = .inMemory()

@@ -338,6 +338,7 @@
         @State private var showingDashboard = false
         @State private var dashboardDestination: RoomNavigation?
         @State private var showingAttention = false
+        @State private var completedAttentionClear = CompletedAttentionClearController()
         @State private var pendingWorkflowHostRoute: String?
         @State private var workflowNavigation: AgentWorkflowNavigation
         @State private var agentSheetWorkflowNavigation: AgentWorkflowNavigation
@@ -521,8 +522,14 @@
                 openPendingWorkflowHost()
                 completeNotificationSheetDismissal()
             }) {
-                IOSPendingAttentionView(open: openAttentionItem)
-                    .presentationDetents([.medium, .large])
+                IOSPendingAttentionView(
+                    open: openAttentionItem,
+                    isClearingCompleted: completedAttentionClear.isClearing,
+                    clearCompletedError: completedAttentionClear.errorMessage,
+                    onMarkCompletedRead: markCompletedAttentionRead,
+                    onDismissClearError: completedAttentionClear.dismissError
+                )
+                .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $agentSheetWorkflowNavigation.isPresented, onDismiss: {
                 agentSheetWorkflowNavigation.transferUnconfirmedStartDrafts(to: workflowNavigation)
@@ -779,6 +786,31 @@
                 openAttentionItem(item)
             } else {
                 showingAttention = true
+            }
+        }
+
+        private func markCompletedAttentionRead() {
+            let pairedHosts = settings.pairedHosts
+            let manager = connectionManager
+            let store = roomStore
+            let plan = CompletedAttentionClearPlan.remote(
+                hosts: pairedHosts,
+                paneStates: store.paneStates,
+                catalogs: store.workspaceCatalogsByHost,
+                completedWorkflows: store.unreadCompletedWorkflowsByHost,
+                completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost,
+                completedWorkflowWatermarks: store.unreadCompletedWorkflowWatermarkByHost
+            )
+            completedAttentionClear.clear(plan: plan) { target in
+                guard let host = pairedHosts.first(where: { $0.id == target.pairID }) else {
+                    return []
+                }
+                let client = CompletedAttentionRemoteHostClient.live(
+                    host: host,
+                    manager: manager,
+                    roomStore: store
+                )
+                return await CompletedAttentionClearExecutor.clearRemoteHost(target, client: client)
             }
         }
 

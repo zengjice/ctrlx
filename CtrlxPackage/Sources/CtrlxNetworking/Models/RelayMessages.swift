@@ -172,12 +172,19 @@ public struct SessionStateMessage: Codable, Sendable {
     public let supportsFileTabInitialDirectory: Bool?
     public let supportsWorkflowStartAttachmentMerge: Bool?
     public let supportsWorkflowStartNotify: Bool?
+    /// Host accepts bulk acknowledgement of unread completed workflows up to a
+    /// snapshot watermark sequence. Optional for wire compatibility with older Hosts.
+    public let supportsAcknowledgeCompletedWorkflows: Bool?
     public let supportsWorkflowDirectoryGuard: Bool?
     /// Unread completed workflow runs on this Host. Optional for wire compatibility with older Hosts.
     public let unreadCompletedWorkflows: [AgentWorkflowCompletedAlert]?
     /// Total unread completed workflow count when larger than `unreadCompletedWorkflows`
     /// after applying snapshot byte/count budgets. Optional for wire compatibility.
     public let unreadCompletedWorkflowCount: Int?
+    /// Exact Host-assigned completion sequence watermark covered by this snapshot's
+    /// unread completed workflows (including count-only snapshots). Absent when
+    /// there are no unread completed workflows or on older Hosts.
+    public let unreadCompletedWorkflowWatermark: UInt64?
     public let supportsArchivedAgents: Bool?
     public let archivedAgentsRevision: UUID?
 
@@ -284,9 +291,11 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsFileTabInitialDirectory
         case supportsWorkflowStartAttachmentMerge
         case supportsWorkflowStartNotify
+        case supportsAcknowledgeCompletedWorkflows
         case supportsWorkflowDirectoryGuard
         case unreadCompletedWorkflows
         case unreadCompletedWorkflowCount
+        case unreadCompletedWorkflowWatermark
         case supportsArchivedAgents
         case archivedAgentsRevision
     }
@@ -378,9 +387,11 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsFileTabInitialDirectory: Bool? = nil,
         supportsWorkflowStartAttachmentMerge: Bool? = nil,
         supportsWorkflowStartNotify: Bool? = nil,
+        supportsAcknowledgeCompletedWorkflows: Bool? = nil,
         supportsWorkflowDirectoryGuard: Bool? = nil,
         unreadCompletedWorkflows: [AgentWorkflowCompletedAlert]? = nil,
         unreadCompletedWorkflowCount: Int? = nil,
+        unreadCompletedWorkflowWatermark: UInt64? = nil,
         supportsArchivedAgents: Bool? = nil,
         archivedAgentsRevision: UUID? = nil
     ) {
@@ -471,9 +482,11 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsFileTabInitialDirectory = supportsFileTabInitialDirectory
         self.supportsWorkflowStartAttachmentMerge = supportsWorkflowStartAttachmentMerge
         self.supportsWorkflowStartNotify = supportsWorkflowStartNotify
+        self.supportsAcknowledgeCompletedWorkflows = supportsAcknowledgeCompletedWorkflows
         self.supportsWorkflowDirectoryGuard = supportsWorkflowDirectoryGuard
         self.unreadCompletedWorkflows = unreadCompletedWorkflows
         self.unreadCompletedWorkflowCount = unreadCompletedWorkflowCount
+        self.unreadCompletedWorkflowWatermark = unreadCompletedWorkflowWatermark
         self.supportsArchivedAgents = supportsArchivedAgents
         self.archivedAgentsRevision = archivedAgentsRevision
     }
@@ -486,7 +499,8 @@ public struct SessionStateMessage: Codable, Sendable {
         copy(
             pairId: pairId,
             unreadCompletedWorkflows: unreadCompletedWorkflows,
-            unreadCompletedWorkflowCount: unreadCompletedWorkflowCount
+            unreadCompletedWorkflowCount: unreadCompletedWorkflowCount,
+            unreadCompletedWorkflowWatermark: unreadCompletedWorkflowWatermark
         )
     }
 
@@ -495,14 +509,21 @@ public struct SessionStateMessage: Codable, Sendable {
     /// accumulated unread completions can never block core session-state sync.
     public func fittingUnreadCompletedWorkflows(
         _ alerts: [AgentWorkflowCompletedAlert],
+        watermark: UInt64? = nil,
         maximumFrameBytes: Int = RelayPlaintextCodec.maximumBytes,
         maximumAlertBytes: Int = AgentWorkflowCompletedAlert.maximumSnapshotBytes,
         maximumAlertCount: Int = AgentWorkflowCompletedAlert.maximumSnapshotItems
     ) -> SessionStateMessage {
         let normalized = alerts.normalizedCompletedWorkflowAlerts()
         guard !normalized.isEmpty else {
-            return copy(pairId: pairId, unreadCompletedWorkflows: nil, unreadCompletedWorkflowCount: nil)
+            return copy(
+                pairId: pairId,
+                unreadCompletedWorkflows: nil,
+                unreadCompletedWorkflowCount: nil,
+                unreadCompletedWorkflowWatermark: nil
+            )
         }
+        let effectiveWatermark = watermark ?? unreadCompletedWorkflowWatermark
         let effectiveFrameLimit = maximumFrameBytes - AgentWorkflowCompletedAlert.frameHeadroomMarginBytes
         let (bounded, totalCount) = AgentWorkflowCompletedAlert.boundedForSnapshot(
             normalized,
@@ -512,18 +533,29 @@ public struct SessionStateMessage: Codable, Sendable {
         let initial = copy(
             pairId: pairId,
             unreadCompletedWorkflows: bounded.isEmpty ? nil : bounded,
-            unreadCompletedWorkflowCount: totalCount > bounded.count ? totalCount : nil
+            unreadCompletedWorkflowCount: totalCount > bounded.count ? totalCount : nil,
+            unreadCompletedWorkflowWatermark: effectiveWatermark
         )
         if
             let initialSize = try? RelayPayloadLimits.encodeFrame(.sessionState(initial)).count,
             initialSize <= effectiveFrameLimit {
             return initial
         }
-        let base = copy(pairId: pairId, unreadCompletedWorkflows: nil, unreadCompletedWorkflowCount: totalCount)
+        let base = copy(
+            pairId: pairId,
+            unreadCompletedWorkflows: nil,
+            unreadCompletedWorkflowCount: totalCount,
+            unreadCompletedWorkflowWatermark: effectiveWatermark
+        )
         guard
             let baseSize = try? RelayPayloadLimits.encodeFrame(.sessionState(base)).count,
             baseSize <= effectiveFrameLimit else {
-            return copy(pairId: pairId, unreadCompletedWorkflows: nil, unreadCompletedWorkflowCount: nil)
+            return copy(
+                pairId: pairId,
+                unreadCompletedWorkflows: nil,
+                unreadCompletedWorkflowCount: nil,
+                unreadCompletedWorkflowWatermark: nil
+            )
         }
         let fieldOverhead = 32
         let remaining = max(0, effectiveFrameLimit - baseSize - fieldOverhead)
@@ -536,7 +568,8 @@ public struct SessionStateMessage: Codable, Sendable {
             let candidate = copy(
                 pairId: pairId,
                 unreadCompletedWorkflows: kept,
-                unreadCompletedWorkflowCount: totalCount > kept.count ? totalCount : nil
+                unreadCompletedWorkflowCount: totalCount > kept.count ? totalCount : nil,
+                unreadCompletedWorkflowWatermark: effectiveWatermark
             )
             if
                 let size = try? RelayPayloadLimits.encodeFrame(.sessionState(candidate)).count,
@@ -550,24 +583,43 @@ public struct SessionStateMessage: Codable, Sendable {
 
     /// Trims `unreadCompletedWorkflows` so a single-frame legacy encrypted
     /// `.sessionState` WebSocket message fits within `maximumEncryptedFrameBytes`.
-    /// Preserves any existing higher `unreadCompletedWorkflowCount` when dropping details.
+    /// Preserves any existing higher `unreadCompletedWorkflowCount` and watermark
+    /// when dropping details.
     public func fittingUnreadCompletedWorkflowsForLegacyFrame(
         senderKeyID: String,
         maximumEncryptedFrameBytes: Int = RelayPayloadLimits.maxWebSocketFrameBytes
     ) -> SessionStateMessage {
         let currentAlerts = (unreadCompletedWorkflows ?? []).normalizedCompletedWorkflowAlerts()
         let totalCount = max(currentAlerts.count, max(0, unreadCompletedWorkflowCount ?? 0))
-        guard totalCount > 0 else { return self }
+        guard totalCount > 0 else {
+            guard unreadCompletedWorkflowWatermark != nil else { return self }
+            return copy(
+                pairId: pairId,
+                unreadCompletedWorkflows: nil,
+                unreadCompletedWorkflowCount: nil,
+                unreadCompletedWorkflowWatermark: nil
+            )
+        }
         if
             let currentSize = try? RelayPayloadLimits.encryptedFrameBytes(.sessionState(self), senderKeyID: senderKeyID),
             currentSize <= maximumEncryptedFrameBytes {
             return self
         }
-        let countOnly = copy(pairId: pairId, unreadCompletedWorkflows: nil, unreadCompletedWorkflowCount: totalCount)
+        let countOnly = copy(
+            pairId: pairId,
+            unreadCompletedWorkflows: nil,
+            unreadCompletedWorkflowCount: totalCount,
+            unreadCompletedWorkflowWatermark: unreadCompletedWorkflowWatermark
+        )
         guard
             let countOnlySize = try? RelayPayloadLimits.encryptedFrameBytes(.sessionState(countOnly), senderKeyID: senderKeyID),
             countOnlySize <= maximumEncryptedFrameBytes else {
-            return copy(pairId: pairId, unreadCompletedWorkflows: nil, unreadCompletedWorkflowCount: nil)
+            return copy(
+                pairId: pairId,
+                unreadCompletedWorkflows: nil,
+                unreadCompletedWorkflowCount: nil,
+                unreadCompletedWorkflowWatermark: nil
+            )
         }
         guard !currentAlerts.isEmpty else { return countOnly }
         var low = 0
@@ -579,7 +631,8 @@ public struct SessionStateMessage: Codable, Sendable {
             let candidate = copy(
                 pairId: pairId,
                 unreadCompletedWorkflows: kept,
-                unreadCompletedWorkflowCount: totalCount > kept.count ? totalCount : nil
+                unreadCompletedWorkflowCount: totalCount > kept.count ? totalCount : nil,
+                unreadCompletedWorkflowWatermark: unreadCompletedWorkflowWatermark
             )
             if
                 let size = try? RelayPayloadLimits.encryptedFrameBytes(.sessionState(candidate), senderKeyID: senderKeyID),
@@ -596,7 +649,8 @@ public struct SessionStateMessage: Codable, Sendable {
     private func copy(
         pairId: String,
         unreadCompletedWorkflows: [AgentWorkflowCompletedAlert]?,
-        unreadCompletedWorkflowCount: Int?
+        unreadCompletedWorkflowCount: Int?,
+        unreadCompletedWorkflowWatermark: UInt64?
     ) -> SessionStateMessage {
         SessionStateMessage(
             pairId: pairId,
@@ -685,9 +739,11 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsFileTabInitialDirectory: supportsFileTabInitialDirectory,
             supportsWorkflowStartAttachmentMerge: supportsWorkflowStartAttachmentMerge,
             supportsWorkflowStartNotify: supportsWorkflowStartNotify,
+            supportsAcknowledgeCompletedWorkflows: supportsAcknowledgeCompletedWorkflows,
             supportsWorkflowDirectoryGuard: supportsWorkflowDirectoryGuard,
             unreadCompletedWorkflows: unreadCompletedWorkflows,
             unreadCompletedWorkflowCount: unreadCompletedWorkflowCount,
+            unreadCompletedWorkflowWatermark: unreadCompletedWorkflowWatermark,
             supportsArchivedAgents: supportsArchivedAgents,
             archivedAgentsRevision: archivedAgentsRevision
         )

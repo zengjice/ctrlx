@@ -375,6 +375,7 @@
             guard #available(iOS 26.0, *) else { return }
             let fixture = Fixture("codex")
             fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
+            fixture.preferences.setBool(value: true, forKey: VoiceCorrectionSettings.debugCopyBannerKey)
             let drafts = ChatDrafts(preferences: fixture.preferences, namespace: "test.ios.voice.ime.")
             let draftHost = "ios-host-ime"
             let draftConversation = dormant ? "orbiter-dormant" : "main"

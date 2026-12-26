@@ -313,6 +313,7 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     var pendingReceipts: [UUID: AgentWorkflowPendingReceipt]?
     var earlyCompletions: [UUID: [AgentWorkflowContinuationCompletion]]?
     var notifications: [UUID: AgentWorkflowNotification]?
+    var completedNotificationSequence: UInt64?
     var approvalNotifications: [UUID: [AgentWorkflowNotification]]?
     var suppressedApprovalRunIDs: Set<UUID>?
 
@@ -396,10 +397,28 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             guard
                 run.status == .completed,
                 let notice = notifications?[run.id],
-                notice.isUnreadCompletion else { return nil }
+                notice.isUnreadCompletion,
+                notice.approvalRequestID == nil,
+                notice.action == nil else { return nil }
             return AgentWorkflowCompletedAlert(notification: notice)
         }
         .normalizedCompletedWorkflowAlerts()
+    }
+
+    /// Maximum `completionSequence` (0 for pre-upgrade records) among currently
+    /// unread completed workflow runs, or `nil` when none are unread.
+    var unreadCompletedWatermark: UInt64? {
+        var maximum: UInt64?
+        for run in runs where run.status == .completed {
+            guard
+                let notice = notifications?[run.id],
+                notice.isUnreadCompletion,
+                notice.approvalRequestID == nil,
+                notice.action == nil else { continue }
+            let sequence = notice.completionSequence ?? 0
+            maximum = maximum.map { max($0, sequence) } ?? sequence
+        }
+        return maximum
     }
 
     /// Runs that need run-level workflow attention across their panes (paused/failed runs,
@@ -2827,7 +2846,7 @@ actor AgentWorkflowStore {
                     } else {
                         nil
                     }
-                    let notification = AgentWorkflowNotification(
+                    var notification = AgentWorkflowNotification(
                         run: run,
                         hostID: updated.hostID,
                         kind: kind,
@@ -2837,6 +2856,15 @@ actor AgentWorkflowStore {
                         stalledStep: awaitingInvocation == nil && stalledInvocation != nil,
                         detail: detail
                     )
+                    if kind == .completed {
+                        let currentMax = max(
+                            updated.completedNotificationSequence ?? 0,
+                            updated.notifications?.values.compactMap(\.completionSequence).max() ?? 0
+                        )
+                        let nextSequence = currentMax == UInt64.max ? currentMax : currentMax + 1
+                        updated.completedNotificationSequence = nextSequence
+                        notification.completionSequence = nextSequence
+                    }
                     updated.notifications?[run.id] = notification
                     addedNotification = true
                 }

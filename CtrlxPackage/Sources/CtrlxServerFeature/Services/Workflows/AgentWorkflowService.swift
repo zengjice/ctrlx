@@ -1271,6 +1271,11 @@ actor AgentWorkflowService {
         try await store.acknowledgeNotification(runID: runID, eventID: eventID, now: now())
     }
 
+    @discardableResult
+    func acknowledgeCompletedNotifications(upToSequence: UInt64) async throws -> Int {
+        try await store.acknowledgeCompletedNotifications(upToSequence: upToSequence, now: now())
+    }
+
     func attachments(_ ids: [UUID]) async throws -> [AgentWorkflowAttachment] {
         try await store.attachmentMetadata(ids)
     }

@@ -153,6 +153,213 @@ struct CodexQuestionNativeRenderingTests {
         #expect(await fixture.inputs.isEmpty)
     }
 
+    @Test("Detached bordered collapsed Orbie question expands and submits free text")
+    func detachedBorderedOrbieFreeText() async throws {
+        let question = "如果手边有报价单，能发张照片，或补充两套各多少钱、换前轮还是后轮或四轮、第一套哪个品牌是盘哪个是片吗？有产品型号更好，车牌和车架号可遮住。我先按现有信息查。"
+        let fixture = DetachedOrbieEditor(
+            wrappedTitle: [
+                "如果手边有报价单，能发张照片，或补充两套各多少钱、换前轮还是后轮或四轮、第一套哪个品牌是盘哪个是片吗？有产品型号更",
+                "好，车牌和车架号可遮住。我先按现有信息查。",
+            ]
+        )
+        let core = try await core(titles: [question])
+        try await core.answerQuestion(sessionID: "%7", requestID: "session:call", answers: [answer(0, "不用考虑报价")], terminal: fixture.terminal)
+        #expect(await fixture.inputs == [.key("S-Left"), .paste("不用考虑报价"), .key("Enter")])
+        #expect(await fixture.submitted == "不用考虑报价")
+    }
+
+    @Test("Async options accept Codex 0.180 dimmed Other placeholder and leave literal Other drafts untouched")
+    func asyncOptionsOtherPlaceholder() async throws {
+        let fixture = OtherChoice()
+        let firstCore = try await core(titles: ["Choose an option?"], options: ["First", "Second"])
+        try await firstCore.answerQuestion(
+            sessionID: "%7", requestID: "session:call",
+            answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "不用考虑报价")],
+            terminal: fixture.terminal
+        )
+        #expect(await fixture.inputs == [.key("Down"), .key("Down"), .paste("不用考虑报价"), .key("Enter")])
+        #expect(await fixture.submitted == "不用考虑报价")
+
+        // A user-typed literal "Other" (not dimmed) must remain fail-closed.
+        let literalDraft = OtherChoice(selected: 2, draft: "Other", dimmedDraft: false)
+        let secondCore = try await core(titles: ["Choose an option?"], options: ["First", "Second"])
+        await #expect(throws: (any Error).self) {
+            try await secondCore.answerQuestion(
+                sessionID: "%7", requestID: "session:call",
+                answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "不用考虑报价")],
+                terminal: literalDraft.terminal
+            )
+        }
+        #expect(await literalDraft.inputs.isEmpty)
+    }
+
+    @Test("Existing custom Other draft blocks preset option and cross-question navigation, while empty dimmed Other still allows both")
+    func otherDraftNavigationGuards() async throws {
+        // 1. Non-empty custom draft in Other blocks selecting a preset option (0 keys).
+        for draft in ["Unsaved draft", "Other"] {
+            let presetBlocked = OtherChoice(selected: 2, draft: draft, dimmedDraft: false)
+            let presetCore = try await core(titles: ["Choose an option?"], options: ["First", "Second"])
+            await #expect(throws: (any Error).self) {
+                try await presetCore.answerQuestion(
+                    sessionID: "%7", requestID: "session:call",
+                    answers: [.init(questionID: "q0", selectedOptionIDs: ["q0-o0"])],
+                    terminal: presetBlocked.terminal
+                )
+            }
+            #expect(await presetBlocked.inputs.isEmpty)
+        }
+
+        // 2. Non-empty custom draft in Other blocks navigating to another question in the queue (0 keys).
+        let queueBlocked = OtherChoice(selected: 2, draft: "Unsaved draft", dimmedDraft: false, hasNextQuestion: true)
+        let first = AskUserQuestionRequest.Question(
+            id: "q0", question: "Choose an option?", header: "",
+            options: [.init(id: "q0-o0", label: "First", description: ""), .init(id: "q0-o1", label: "Second", description: "")],
+            multiSelect: false
+        )
+        let second = AskUserQuestionRequest.Question(id: "q1", question: "Second question?", header: "", options: [], multiSelect: false)
+        await #expect(throws: (any Error).self) {
+            try await CodexQuestionAnswer.submit(
+                .init(questions: [second]),
+                answers: [answer(1, "Second answer")],
+                allQuestions: [first, second],
+                terminal: queueBlocked.terminal
+            )
+        }
+        #expect(await queueBlocked.inputs.isEmpty)
+
+        // 3. Preserved path: empty dimmed Other still allows navigating up to a preset option.
+        let emptyOther = OtherChoice(selected: 2, draft: nil)
+        let emptyPresetCore = try await core(titles: ["Choose an option?"], options: ["First", "Second"])
+        try await emptyPresetCore.answerQuestion(
+            sessionID: "%7", requestID: "session:call",
+            answers: [.init(questionID: "q0", selectedOptionIDs: ["q0-o0"])],
+            terminal: emptyOther.terminal
+        )
+        #expect(await emptyOther.inputs == [.key("Up"), .key("Up"), .key("Enter")])
+
+        // 4. Preserved path: empty dimmed Other still allows navigating to another question in the queue.
+        let emptyQueue = OtherChoice(selected: 2, draft: nil, hasNextQuestion: true)
+        try await CodexQuestionAnswer.submit(
+            .init(questions: [second]),
+            answers: [answer(1, "Second answer")],
+            allQuestions: [first, second],
+            terminal: emptyQueue.terminal
+        )
+        #expect(await emptyQueue.inputs == [.key("S-Left"), .paste("Second answer"), .key("Enter")])
+        #expect(await emptyQueue.submitted == "Second answer")
+    }
+
+    @Test("Multi-line Other draft with cursor on a blank continuation row blocks paste, preset selection and queue navigation")
+    func otherDraftBlankContinuationLineBlocksAllActions() async throws {
+        // 1. Submitting a new custom answer must not paste over a multi-line Other draft.
+        let customBlocked = OtherChoice(selected: 2, draft: "Unsaved draft\n", dimmedDraft: false)
+        let customCore = try await core(titles: ["Choose an option?"], options: ["First", "Second"])
+        await #expect(throws: (any Error).self) {
+            try await customCore.answerQuestion(
+                sessionID: "%7", requestID: "session:call",
+                answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "New custom")],
+                terminal: customBlocked.terminal
+            )
+        }
+        #expect(await customBlocked.inputs.isEmpty)
+
+        // 2. Submitting a preset option must also send zero keys.
+        let presetBlocked = OtherChoice(selected: 2, draft: "Unsaved draft\n", dimmedDraft: false)
+        let presetCore = try await core(titles: ["Choose an option?"], options: ["First", "Second"])
+        await #expect(throws: (any Error).self) {
+            try await presetCore.answerQuestion(
+                sessionID: "%7", requestID: "session:call",
+                answers: [.init(questionID: "q0", selectedOptionIDs: ["q0-o0"])],
+                terminal: presetBlocked.terminal
+            )
+        }
+        #expect(await presetBlocked.inputs.isEmpty)
+
+        // 3. Submitting another question in the queue must send zero keys.
+        let queueBlocked = OtherChoice(selected: 2, draft: "Unsaved draft\n", dimmedDraft: false, hasNextQuestion: true)
+        let first = AskUserQuestionRequest.Question(
+            id: "q0", question: "Choose an option?", header: "",
+            options: [.init(id: "q0-o0", label: "First", description: ""), .init(id: "q0-o1", label: "Second", description: "")],
+            multiSelect: false
+        )
+        let second = AskUserQuestionRequest.Question(id: "q1", question: "Second question?", header: "", options: [], multiSelect: false)
+        await #expect(throws: (any Error).self) {
+            try await CodexQuestionAnswer.submit(
+                .init(questions: [second]),
+                answers: [answer(1, "Second answer")],
+                allQuestions: [first, second],
+                terminal: queueBlocked.terminal
+            )
+        }
+        #expect(await queueBlocked.inputs.isEmpty)
+    }
+
+    @Test("Synchronous notes multi-line draft with blank continuation row blocks paste while empty Add notes stays working")
+    func synchronousNotesBlankContinuationLineAndPreservedPath() async throws {
+        // 1. Multi-line synchronous notes draft with cursor on blank continuation row -> 0 keys.
+        let blocked = SyncOptionNotes(selected: 2, notesOpen: true, draft: "Unsaved note\n")
+        let blockedCore = try await core(titles: ["Choose one?"], synchronous: true, options: ["Opt A", "Opt B"])
+        await #expect(throws: (any Error).self) {
+            try await blockedCore.answerQuestion(
+                sessionID: "%7", requestID: "session:call",
+                answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "Sync custom")],
+                terminal: blocked.terminal
+            )
+        }
+        #expect(await blocked.inputs.isEmpty)
+
+        // 2. Preserved path: synchronous option 3 -> Tab opens empty dimmed Add notes -> paste -> Enter.
+        let working = SyncOptionNotes(selected: 2, notesOpen: false, draft: nil)
+        let workingCore = try await core(titles: ["Choose one?"], synchronous: true, options: ["Opt A", "Opt B"])
+        try await workingCore.answerQuestion(
+            sessionID: "%7", requestID: "session:call",
+            answers: [.init(questionID: "q0", selectedOptionIDs: [], freeText: "Sync custom")],
+            terminal: working.terminal
+        )
+        #expect(await working.inputs == [.key("Tab"), .paste("Sync custom"), .key("Enter")])
+        #expect(await working.submitted == "Sync custom")
+    }
+
+    @Test("Literal prompt glyph in async free-text draft blocks submission and queue navigation while bare sync prompt stays empty")
+    func literalChevronDraftInAsyncFreeTextBlocksAllActions() async throws {
+        // 1. Same-question submit with cursor at start (col 2) over literal "›" draft -> 0 keys.
+        let sameQuestion = Editor(titles: ["Share details."], draft: "›")
+        let sameCore = try await core(titles: ["Share details."])
+        await #expect(throws: (any Error).self) {
+            try await sameCore.answerQuestion(
+                sessionID: "%7", requestID: "session:call",
+                answers: [answer(0, "New answer")],
+                terminal: sameQuestion.terminal
+            )
+        }
+        #expect(await sameQuestion.inputs.isEmpty)
+        #expect(await sameQuestion.draft == "›")
+
+        // 2. Cross-question submit while active async question has literal "›" draft -> 0 keys.
+        let crossQuestion = Editor(titles: ["First?", "Second?"], index: 1, draft: "›")
+        let crossCore = try await core(titles: ["First?", "Second?"])
+        await #expect(throws: (any Error).self) {
+            try await crossCore.answerQuestion(
+                sessionID: "%7", requestID: "session:call",
+                answers: [answer(0, "First answer"), answer(1, "Second answer")],
+                terminal: crossQuestion.terminal
+            )
+        }
+        #expect(await crossQuestion.inputs.isEmpty)
+        #expect(await crossQuestion.draft == "›")
+
+        // 3. Preserved path: synchronous bare "›" prompt (empty without placeholder) remains recognized as empty.
+        let bareSync = Editor(titles: ["Share details."], synchronous: true, draft: "")
+        let bareSyncCore = try await core(titles: ["Share details."], synchronous: true)
+        try await bareSyncCore.answerQuestion(
+            sessionID: "%7", requestID: "session:call",
+            answers: [answer(0, "Sync answer")],
+            terminal: bareSync.terminal
+        )
+        #expect(await bareSync.inputs == [.paste("Sync answer"), .key("Enter")])
+        #expect(await bareSync.submissions == ["Sync answer"])
+    }
+
     private func answer(_ index: Int, _ text: String) -> QuestionAnswer {
         .init(questionID: "q\(index)", selectedOptionIDs: [], freeText: text)
     }
@@ -276,6 +483,233 @@ struct CodexQuestionNativeRenderingTests {
             inputs.append(input)
             if input == .key("Down") {
                 selected += 1
+            }
+        }
+    }
+
+    private actor DetachedOrbieEditor {
+        let wrappedTitle: [String]
+        var collapsed = true
+        var draft: String?
+        var submitted: String?
+        var inputs: [PluginQuestionTerminal.Input] = []
+
+        init(wrappedTitle: [String]) {
+            self.wrappedTitle = wrappedTitle
+        }
+
+        nonisolated var terminal: PluginQuestionTerminal {
+            .init(capture: { await self.capture() }, send: { input, screen in
+                #expect(await self.capture() == screen)
+                await self.send(input)
+            })
+        }
+
+        func capture() -> PluginQuestionTerminal.Screen {
+            if collapsed {
+                let rule = String(repeating: "─", count: 120)
+                let lines = [
+                    "• Working (0s • esc to interrupt)",
+                    "",
+                    "• Queued follow-up inputs",
+                    "  ? 1 question",
+                    "    ⇧← to answer",
+                    rule,
+                    "› Ask Codex to do anything",
+                    rule,
+                    "  GPT-6.3 Astra default · /repo",
+                ]
+                return .init(lines: lines, cursorX: 2, cursorY: 6, inputSurface: 5..<8, dimmedInput: true, cursorVisible: true)
+            }
+            let lines = [
+                "• Working (1s • esc to interrupt)",
+                "",
+                "• Queued follow-up inputs",
+                "",
+            ] + wrappedTitle.map { "  " + $0 } + [
+                "",
+                "  " + (draft ?? "Type your answer"),
+                "",
+                "  enter submit   ⌃] skip   ⇧→ main prompt",
+            ]
+            let cursorY = 5 + wrappedTitle.count
+            let cursorX = draft.map { 2 + $0.count * 2 } ?? 2
+            return .init(lines: lines, cursorX: cursorX, cursorY: cursorY, inputSurface: 3..<lines.count, dimmedInput: draft == nil, cursorVisible: true)
+        }
+
+        func send(_ input: PluginQuestionTerminal.Input) {
+            inputs.append(input)
+            switch input {
+            case .key("S-Left"):
+                collapsed = false
+            case let .paste(text):
+                draft = text
+            case .key("Enter"):
+                submitted = draft
+                draft = nil
+            default:
+                break
+            }
+        }
+    }
+
+    private actor OtherChoice {
+        var selected: Int
+        var draft: String?
+        let dimmedDraft: Bool
+        let hasNextQuestion: Bool
+        var onSecondQuestion = false
+        var submitted: String?
+        var inputs: [PluginQuestionTerminal.Input] = []
+
+        init(selected: Int = 0, draft: String? = nil, dimmedDraft: Bool = false, hasNextQuestion: Bool = false) {
+            self.selected = selected
+            self.draft = draft
+            self.dimmedDraft = dimmedDraft
+            self.hasNextQuestion = hasNextQuestion
+        }
+
+        nonisolated var terminal: PluginQuestionTerminal {
+            .init(capture: { await self.capture() }, send: { input, screen in
+                #expect(await self.capture() == screen)
+                await self.send(input)
+            })
+        }
+
+        func capture() -> PluginQuestionTerminal.Screen {
+            if onSecondQuestion {
+                let lines = [
+                    "",
+                    "  2 of 2",
+                    "  Second question?",
+                    "",
+                    "  " + (draft ?? "Type your answer"),
+                    "",
+                    "  enter submit   ⌃] skip   ⇧→ prev question",
+                ]
+                return .init(
+                    lines: lines,
+                    cursorX: draft.map { 2 + $0.count } ?? 2,
+                    cursorY: 4,
+                    inputSurface: 0..<lines.count,
+                    dimmedInput: draft == nil,
+                    cursorVisible: true
+                )
+            }
+            let draftLines = (draft ?? "Other").components(separatedBy: "\n")
+            let labels = ["First", "Second", draftLines[0]]
+            var lines = [""]
+            if hasNextQuestion {
+                lines.append("  1 of 2")
+            }
+            lines += ["  Choose an option?", ""]
+            let optionsStart = lines.count
+            lines += labels.enumerated().map { offset, text in
+                (selected == offset ? "  › " : "    ") + "\(offset + 1). \(text)"
+            }
+            let continuationLines = Array(draftLines.dropFirst())
+            lines += continuationLines.map { $0.isEmpty ? "" : "       \($0)" }
+            lines += ["", "  enter submit   ⌃] skip   ⇧→ main prompt" + (hasNextQuestion ? "   ⇧← next question" : "")]
+            let isOther = selected == 2
+            let isDimmed = isOther && (draft == nil ? true : dimmedDraft)
+            let lastDraftLine = draftLines.last ?? ""
+            let cursorX = isOther ? (draft == nil ? 7 : (continuationLines.isEmpty ? 7 + lastDraftLine.count * 2 : 7 + lastDraftLine.count)) : 1
+            let cursorY = isOther ? optionsStart + 2 + continuationLines.count : 0
+            return .init(
+                lines: lines,
+                cursorX: cursorX,
+                cursorY: cursorY,
+                inputSurface: 0..<lines.count,
+                dimmedInput: isDimmed,
+                cursorVisible: isOther
+            )
+        }
+
+        func send(_ input: PluginQuestionTerminal.Input) {
+            inputs.append(input)
+            switch input {
+            case .key("Down"):
+                selected += 1
+            case .key("Up"):
+                selected = max(0, selected - 1)
+            case .key("S-Left"):
+                onSecondQuestion = true
+            case let .paste(text):
+                draft = text
+            case .key("Enter"):
+                submitted = draft
+                draft = nil
+            default:
+                break
+            }
+        }
+    }
+
+    private actor SyncOptionNotes {
+        var selected: Int
+        var notesOpen: Bool
+        var draft: String?
+        var submitted: String?
+        var inputs: [PluginQuestionTerminal.Input] = []
+
+        init(selected: Int = 2, notesOpen: Bool = false, draft: String? = nil) {
+            self.selected = selected
+            self.notesOpen = notesOpen
+            self.draft = draft
+        }
+
+        nonisolated var terminal: PluginQuestionTerminal {
+            .init(capture: { await self.capture() }, send: { input, screen in
+                #expect(await self.capture() == screen)
+                await self.send(input)
+            })
+        }
+
+        func capture() -> PluginQuestionTerminal.Screen {
+            let labels = ["Opt A  Desc A", "Opt B  Desc B", "None of the above  Optionally, add details in notes (tab)"]
+            var lines = ["", "  Question 1/1 (1 unanswered)", "  Choose one?", ""]
+            lines += labels.enumerated().map { offset, text in
+                (selected == offset ? "  › " : "    ") + "\(offset + 1). \(text)"
+            }
+            let cursorY: Int
+            let cursorX: Int
+            let footer: String
+            if notesOpen {
+                let draftLines = (draft ?? "Add notes").components(separatedBy: "\n")
+                lines.append("  › " + draftLines[0])
+                let continuations = Array(draftLines.dropFirst())
+                lines += continuations.map { $0.isEmpty ? "" : "    \($0)" }
+                cursorY = lines.count - 1
+                cursorX = draft == nil ? 4 : 4 + (draftLines.last?.count ?? 0)
+                footer = "  tab or esc to clear notes | enter to submit answer | esc to interrupt"
+            } else {
+                cursorY = 0
+                cursorX = 1
+                footer = "  tab to add notes | enter to submit answer | esc to interrupt"
+            }
+            lines += ["", footer]
+            return .init(
+                lines: lines,
+                cursorX: cursorX,
+                cursorY: cursorY,
+                inputSurface: 0..<lines.count,
+                dimmedInput: notesOpen && draft == nil,
+                cursorVisible: notesOpen
+            )
+        }
+
+        func send(_ input: PluginQuestionTerminal.Input) {
+            inputs.append(input)
+            switch input {
+            case .key("Tab"):
+                notesOpen = true
+            case let .paste(text):
+                draft = text
+            case .key("Enter"):
+                submitted = draft
+                draft = nil
+            default:
+                break
             }
         }
     }

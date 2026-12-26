@@ -54,15 +54,40 @@ struct MacPendingAttentionButton: View {
         .help("Needs Attention")
         .popover(isPresented: $showingList) {
             let items = currentItems()
+            let waitingItems = items.filter { $0.status != .completed }
+            let completedItems = items.filter { $0.status == .completed }
             VStack(alignment: .leading, spacing: 0) {
                 Text("Needs Attention").font(.headline).padding()
                 Divider()
+                if let errorMessage = coordinator.completedAttentionClear.errorMessage {
+                    HStack(alignment: .top, spacing: 8) {
+                        Symbols.exclamationmarkTriangle.image
+                            .foregroundStyle(.orange)
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            coordinator.completedAttentionClear.dismissError()
+                        } label: {
+                            Symbols.xmark.image
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss error")
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    Divider()
+                }
                 if items.isEmpty {
                     ContentUnavailableView { Label("Nothing needs attention", symbol: .bellFill) }
                 } else {
                     List {
-                        section("Waiting for You", items: items.filter { $0.status != .completed })
-                        section("Completed", items: items.filter { $0.status == .completed })
+                        section("Waiting for You", items: waitingItems, isCompletedSection: false)
+                        section("Completed", items: completedItems, isCompletedSection: true)
                     }
                     .listStyle(.inset)
                 }
@@ -72,9 +97,9 @@ struct MacPendingAttentionButton: View {
     }
 
     @ViewBuilder
-    private func section(_ title: String, items: [PendingAttentionItem]) -> some View {
+    private func section(_ title: String, items: [PendingAttentionItem], isCompletedSection: Bool) -> some View {
         if !items.isEmpty {
-            Section(title) {
+            Section {
                 ForEach(items) { item in
                     Button { open(item) } label: {
                         HStack {
@@ -99,6 +124,25 @@ struct MacPendingAttentionButton: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!item.canOpen || !connectedHosts.contains(item.id.pairId))
+                }
+            } header: {
+                HStack(spacing: 8) {
+                    Text(title)
+                    Spacer()
+                    if isCompletedSection {
+                        if coordinator.completedAttentionClear.isClearing {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Button("Mark All Read") {
+                            coordinator.clearCompletedAttention()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.tint)
+                        .disabled(coordinator.completedAttentionClear.isClearing)
+                        .accessibilityIdentifier("attention-mark-completed-read")
+                    }
                 }
             }
         }

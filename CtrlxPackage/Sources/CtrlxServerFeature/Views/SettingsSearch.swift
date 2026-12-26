@@ -38,6 +38,8 @@ enum SettingsSection: String {
     case agentBehavior
     case agentUpdates
     case agentAdvanced
+    case voiceInput
+    case voiceDebugDiagnostics
     case workflowRetry
     case updates
     case updateReminders
@@ -107,7 +109,8 @@ struct SettingsSearchItem: Identifiable {
         .init(title: "Relay Access Key & Traffic", tab: .relay, section: .relayAccess, keywords: "account quota allowance Remote Hosts Relay Traffic 流量 配额"),
         .init(title: "Relay Authorization", tab: .relay, section: .relayAuthorization, keywords: "license activation key 授权 激活"),
         .init(title: "Quick Phrase Sync", tab: .quickPhraseSync, section: nil, keywords: "devices sharing 快捷短语 同步"),
-        .init(title: "Voice Input", tab: .voiceInput, section: nil, keywords: "microphone dictation language correction provider API key model 语音 语言"),
+        .init(title: "Voice Input", tab: .voiceInput, section: .voiceInput, keywords: "microphone dictation language correction provider API key model 语音 语音输入 语言 听写 纠错 麦克风"),
+        .init(title: "Voice Input Debug Logs", tab: .voiceInput, section: .voiceDebugDiagnostics, keywords: "debug diagnostics copy banner jsonl path clear finder 调试 日志 路径 复制 语音 语音日志 语音调试日志 调试日志 复制横幅 日志路径 清除日志 清空日志"),
         .init(title: "CtrlX Plugin Status", tab: .agents, section: .agentStatus, keywords: "install setup Agent 状态 安装"),
         .init(title: "Agent Command Path", tab: .agents, section: .agentCommand, keywords: "apply browse CLI executable 命令 路径"),
         .init(title: "Launch Default Provider", tab: .agents, section: .agentProviders, keywords: "subscription OpenAI Anthropic API key model shortcuts 订阅"),

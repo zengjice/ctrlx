@@ -126,6 +126,10 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
     public let round: Int
     public let issue: String?
     public let createdAt: Date
+    /// Monotonic Host-assigned sequence for `.completed` notifications so bulk
+    /// acknowledgement clears an exact snapshot boundary without whole-second
+    /// timestamp skew. Absent on pre-upgrade notifications (treated as 0).
+    public var completionSequence: UInt64?
     public var viewedAt: Date?
     public var nodeName: String?
     public var invocationID: UUID?

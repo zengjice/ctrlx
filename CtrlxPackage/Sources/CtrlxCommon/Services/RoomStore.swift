@@ -96,6 +96,10 @@ final public class RoomStore {
         }
     }
 
+    /// Exact completion sequence watermark reported by each paired Host for its
+    /// unread completed workflow snapshot (including count-only snapshots).
+    public private(set) var unreadCompletedWorkflowWatermarkByHost: [String: UInt64] = [:]
+
     /// Scalar attention count across all Hosts, updated only when the count changes.
     public private(set) var pendingSessionCount = 0
     /// Per-Host attention summary (count + question flag), updated only when changed.
@@ -535,6 +539,11 @@ final public class RoomStore {
         session.pluginID = status.pluginId
         session.state = status.state
         session.completionTurn = status.completionTurn
+        if case .doneWorking = status.state {
+            session.completionID = status.completionID
+        } else {
+            session.completionID = nil
+        }
 
         if paneStates[key] != nil {
             paneStates[key]?.agentSession = session
@@ -645,8 +654,20 @@ final public class RoomStore {
             if unreadCompletedWorkflowCountByHost[hostId] != nil {
                 unreadCompletedWorkflowCountByHost.removeValue(forKey: hostId)
             }
-        } else if unreadCompletedWorkflowCountByHost[hostId] != incomingCompletedCount {
-            unreadCompletedWorkflowCountByHost[hostId] = incomingCompletedCount
+            if unreadCompletedWorkflowWatermarkByHost[hostId] != nil {
+                unreadCompletedWorkflowWatermarkByHost.removeValue(forKey: hostId)
+            }
+        } else {
+            if unreadCompletedWorkflowCountByHost[hostId] != incomingCompletedCount {
+                unreadCompletedWorkflowCountByHost[hostId] = incomingCompletedCount
+            }
+            if let watermark = state.unreadCompletedWorkflowWatermark {
+                if unreadCompletedWorkflowWatermarkByHost[hostId] != watermark {
+                    unreadCompletedWorkflowWatermarkByHost[hostId] = watermark
+                }
+            } else if unreadCompletedWorkflowWatermarkByHost[hostId] != nil {
+                unreadCompletedWorkflowWatermarkByHost.removeValue(forKey: hostId)
+            }
         }
         deferringDerivedSync = false
         syncDerivedPaneState()
@@ -806,6 +827,7 @@ final public class RoomStore {
         paneStates = paneStates.filter { $0.key.pairId != hostId }
         unreadCompletedWorkflowsByHost.removeValue(forKey: hostId)
         unreadCompletedWorkflowCountByHost.removeValue(forKey: hostId)
+        unreadCompletedWorkflowWatermarkByHost.removeValue(forKey: hostId)
         deferringDerivedSync = false
         syncDerivedPaneState()
         lastTurnSummaryByPane = lastTurnSummaryByPane.filter { $0.key.pairId != hostId }
@@ -988,10 +1010,23 @@ final public class RoomStore {
     /// response so it survives viewing — the guard now lives inside
     /// `AgentSession.markHandled`.
     @discardableResult
-    public func markRoomHandled(paneId: String, hostId: String, completion: MarkHandled? = nil) -> Bool {
+    public func markRoomHandled(
+        paneId: String,
+        hostId: String,
+        expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+        completion: MarkHandled? = nil
+    ) -> Bool {
         let key = PaneKey(pairId: hostId, paneId: paneId)
-        guard let pane = paneStates[key], completion?.matches(pane) != false else { return false }
+        guard let pane = paneStates[key] else { return false }
+        if let expectedWorkspacePane, pane.workspaceIdentity?.isSamePane(as: expectedWorkspacePane) != true {
+            return false
+        }
+        guard completion?.matches(pane) != false else { return false }
+        let previousState = pane.agentSession?.state
         paneStates[key]?.agentSession?.markHandled()
+        if completion?.completedAttentionOnly == true {
+            return paneStates[key]?.agentSession?.state != previousState
+        }
         return true
     }
 

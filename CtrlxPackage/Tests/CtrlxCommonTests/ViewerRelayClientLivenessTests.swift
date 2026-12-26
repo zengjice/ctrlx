@@ -309,6 +309,121 @@ struct ViewerRelayClientLivenessTests {
         }
     }
 
+    @Test("Bulk completed workflow acknowledgement requires Host capability while legacy completed-only MarkHandled still reaches older Hosts")
+    func bulkWorkflowAcknowledgeRequiresHostCapability() async throws {
+        let upgrades = UpgradeCounter()
+        let server = try await MuteRelay.start(countingUpgradesInto: upgrades)
+        defer { server.stop() }
+        let e2ee = try await E2EEService()
+        let hostKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let connection = ViewerConnection(
+            pairedDevice: .init(
+                id: "bulk-ack-pair",
+                hostName: "Host",
+                username: "test",
+                partnerPublicKey: hostKey.base64EncodedString(),
+                partnerPublicKeyId: "host-key"
+            ),
+            e2eeService: e2ee
+        )
+        let client = connection.relayClient
+        try await connection.connect(
+            serverURL: #require(URL(string: "ws://127.0.0.1:\(server.port)")),
+            deviceId: "viewer",
+            deviceName: "Viewer",
+            publicKey: e2ee.publicKey.base64EncodedString(),
+            publicKeyId: e2ee.keyId
+        )
+        defer { Task { await connection.disconnect() } }
+        try #require(await waitUntil { upgrades.value == 1 && client.state.isConnected })
+
+        let hostID = UUID()
+        let pane = PaneState(paneId: "%1", sessionName: "work", agentSession: .init(paneId: "%1", state: .doneWorking(summary: "Done")))
+        let bulkCommand = ManageAgentWorkflows(.acknowledgeCompletedNotifications(upToSequence: 7), expectedHostID: hostID)
+        let hello = WebSocketMessage.peerHello(.init(appVersion: "3.1.54", minRequiredPartnerVersion: ""))
+        try await upgrades.send(hello)
+
+        for support in [nil, false, true, nil] as [Bool?] {
+            let state = SessionStateMessage(
+                pairId: connection.id,
+                paneStates: [pane.paneId: pane],
+                agentWorkflowVersion: AgentWorkflowWire.version,
+                supportsAcknowledgeCompletedWorkflows: support
+            )
+            try await upgrades.send(.sessionState(state))
+            try #require(await waitUntil {
+                client.isHostConnected
+                    && client.hostAgentWorkflowVersion == AgentWorkflowWire.version
+                    && client.hostSupportsAcknowledgeCompletedWorkflows == (support == true)
+            })
+            let framesBefore = upgrades.inboundFrames
+            let result = await client.sendCommand(bulkCommand, paneId: "", timeout: 0.2)
+            if support == true {
+                if case .failure(ViewerRelayClientError.timeout) = result { } else {
+                    Issue.record("A capable Host should receive bulk completed workflow acknowledgement")
+                }
+                #expect(await waitUntil { upgrades.inboundFrames > framesBefore })
+            } else if
+                case let .failure(error as ViewerRelayClientError) = result,
+                case let .commandFailed(message) = error {
+                #expect(message.contains("Update the Host Mac"))
+                #expect(upgrades.inboundFrames == framesBefore)
+            } else {
+                Issue.record("Bulk completed workflow acknowledgement reached a Host without capability support")
+            }
+        }
+
+        // P2-3: completionID-guarded MarkHandled is blocked on older Hosts lacking capability,
+        // while unconditional MarkHandled(completedAttentionOnly: true) still reaches older Hosts.
+        let framesBeforeGuardedMark = upgrades.inboundFrames
+        let guardedMarkResult = await client.sendCommand(
+            MarkHandled(expectedCompletionID: UUID(), completedAttentionOnly: true),
+            paneId: pane.paneId,
+            timeout: 0.2
+        )
+        if
+            case let .failure(error as ViewerRelayClientError) = guardedMarkResult,
+            case let .commandFailed(message) = error {
+            #expect(message.contains("Update the Host Mac"))
+            #expect(upgrades.inboundFrames == framesBeforeGuardedMark)
+        } else {
+            Issue.record("completionID-guarded MarkHandled reached a Host without capability support")
+        }
+
+        let framesBeforeLegacyMark = upgrades.inboundFrames
+        let legacyMarkResult = await client.sendCommand(
+            MarkHandled(completedAttentionOnly: true),
+            paneId: pane.paneId,
+            timeout: 0.2
+        )
+        if case .failure(ViewerRelayClientError.timeout) = legacyMarkResult { } else {
+            Issue.record("Unconditional completed-only MarkHandled should reach an older Host")
+        }
+        #expect(await waitUntil { upgrades.inboundFrames > framesBeforeLegacyMark })
+
+        // Capable Host accepts completionID-guarded MarkHandled, and disconnect resets capability cleanly.
+        try await upgrades.send(.sessionState(.init(
+            pairId: connection.id,
+            paneStates: [pane.paneId: pane],
+            agentWorkflowVersion: AgentWorkflowWire.version,
+            supportsAcknowledgeCompletedWorkflows: true
+        )))
+        try #require(await waitUntil { client.hostSupportsAcknowledgeCompletedWorkflows })
+        let framesBeforeCapableGuardedMark = upgrades.inboundFrames
+        let capableGuardedResult = await client.sendCommand(
+            MarkHandled(expectedCompletionID: UUID(), completedAttentionOnly: true),
+            paneId: pane.paneId,
+            timeout: 0.2
+        )
+        if case .failure(ViewerRelayClientError.timeout) = capableGuardedResult { } else {
+            Issue.record("A capable Host should receive completionID-guarded MarkHandled")
+        }
+        #expect(await waitUntil { upgrades.inboundFrames > framesBeforeCapableGuardedMark })
+        try await upgrades.send(.hostDisconnected)
+        try #require(await waitUntil { !client.isHostConnected })
+        #expect(!client.hostSupportsAcknowledgeCompletedWorkflows)
+    }
+
     @Test("A half-open (mute) socket is detected and the client reconnects")
     func muteSocketTriggersReconnect() async throws {
         let upgrades = UpgradeCounter()

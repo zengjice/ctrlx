@@ -53,7 +53,6 @@ enum AgentWorkflowComposerInspection {
         for (row, text) in capture.ansi.components(separatedBy: "\n").prefix(capture.height).enumerated() {
             terminal.feed(text: "\u{1b}[\(row + 1);1H\(text)")
         }
-        var surface: Range<Int>?
         var dimmed = false
         if let line = terminal.getLine(row: capture.cursorY), capture.cursorVisible {
             let textCells = (capture.cursorX..<capture.width).filter {
@@ -62,12 +61,33 @@ enum AgentWorkflowComposerInspection {
             }
             dimmed = !textCells.isEmpty && textCells.allSatisfy { line[$0].attribute.style.contains(.dim) }
         }
+        let lines = (0..<capture.height).map { row in
+            terminal.getLine(row: row)?.translateToString(trimRight: true, skipNullCellsFollowingWide: true, characterProvider: {
+                let character = terminal.getCharacter(for: $0)
+                return character == "\0" || character == "\u{a0}" ? " " : character
+            }) ?? ""
+        }
+        let surface = questionInputSurface(terminal: terminal, lines: lines, capture: capture)
+        return .init(lines: lines, cursorX: capture.cursorX, cursorY: capture.cursorY, inputSurface: surface, dimmedInput: dimmed, cursorVisible: capture.cursorVisible)
+    }
+
+    private static func questionInputSurface(
+        terminal: Terminal,
+        lines: [String],
+        capture: AgentWorkflowTerminalCapture
+    ) -> Range<Int>? {
+        guard capture.height > 0, !lines.isEmpty else { return nil }
+
+        func isShadedRow(_ row: Int) -> Bool {
+            guard capture.width >= 3, row >= 0, row < capture.height, let line = terminal.getLine(row: row) else { return false }
+            let background = line[1].attribute.bg
+            return background != .defaultColor && background != .defaultInvertedColor && line[capture.width - 2].attribute.bg == background
+        }
+
+        var shadedSurface: Range<Int>?
         if
-            let anchor = (0..<capture.height).reversed().first(where: { row in
-                guard let line = terminal.getLine(row: row) else { return false }
-                let background = line[1].attribute.bg
-                return background != .defaultColor && background != .defaultInvertedColor && line[capture.width - 2].attribute.bg == background
-            }), let line = terminal.getLine(row: anchor) {
+            let anchor = (0..<capture.height).reversed().first(where: isShadedRow),
+            let line = terminal.getLine(row: anchor) {
             let background = line[1].attribute.bg
             func matches(_ row: Int) -> Bool {
                 guard let line = terminal.getLine(row: row) else { return false }
@@ -80,15 +100,151 @@ enum AgentWorkflowComposerInspection {
             while last + 1 < capture.height, matches(last + 1) {
                 last += 1
             }
-            surface = first..<(last + 1)
+            shadedSurface = first..<(last + 1)
         }
-        let lines = (0..<capture.height).map { row in
-            terminal.getLine(row: row)?.translateToString(trimRight: true, skipNullCellsFollowingWide: true, characterProvider: {
-                let character = terminal.getCharacter(for: $0)
-                return character == "\0" || character == "\u{a0}" ? " " : character
-            }) ?? ""
+
+        if capture.cursorVisible, let shadedSurface, shadedSurface.contains(capture.cursorY) {
+            return shadedSurface
         }
-        return .init(lines: lines, cursorX: capture.cursorX, cursorY: capture.cursorY, inputSurface: surface, dimmedInput: dimmed, cursorVisible: capture.cursorVisible)
+
+        let trimmed = lines.map { $0.trimmingCharacters(in: .whitespaces) }
+
+        func isRule(_ row: Int) -> Bool {
+            guard row >= 0, row < lines.count else { return false }
+            let value = lines[row]
+            return value.count >= max(20, capture.width - 1) && value.allSatisfy { $0 == "─" }
+        }
+
+        func footerKind(in range: Range<Int>) -> (synchronous: Bool, footerRow: Int)? {
+            guard !range.isEmpty, range.lowerBound >= 0, range.upperBound <= trimmed.count else { return nil }
+            guard let lastNonEmpty = trimmed[range].lastIndex(where: { !$0.isEmpty }) else { return nil }
+            let tailStart = max(range.lowerBound, lastNonEmpty - 3)
+            let tail = trimmed[tailStart...lastNonEmpty]
+            let footer = tail.joined(separator: " ")
+            let hints = tail.flatMap { $0.components(separatedBy: "|") }.map { $0.trimmingCharacters(in: .whitespaces) }
+            let synchronous = hints.contains("enter to submit answer") || hints.contains("enter to submit all")
+            let asynchronous = tail.contains { $0 == "enter submit" || $0.hasPrefix("enter submit ") }
+                && footer.contains("skip")
+                && (footer.contains("main prompt") || footer.contains("prev question"))
+            guard synchronous || asynchronous else { return nil }
+            guard let footerRow = (tailStart...lastNonEmpty).last(where: {
+                trimmed[$0].contains(synchronous ? "to submit" : " submit")
+            }) else { return nil }
+            return (synchronous, footerRow)
+        }
+
+        func isSyncQuestionProgress(_ row: Int) -> Bool {
+            guard !lines[row].hasPrefix("   ") else { return false }
+            let words = trimmed[row].split(separator: " ")
+            guard words.count >= 2, words[0] == "Question" else { return false }
+            let numbers = words[1].split(separator: "/")
+            guard
+                numbers.count == 2,
+                numbers.allSatisfy({ $0.first != "0" && $0.utf8.allSatisfy { (48...57).contains($0) } }),
+                let current = Int(numbers[0]), let total = Int(numbers[1]),
+                current > 0, current <= total else { return false }
+            return true
+        }
+
+        func isSelectedOption(_ line: String) -> Bool {
+            guard line.hasPrefix("› ") else { return false }
+            let value = line.dropFirst(2)
+            guard let dot = value.range(of: ". ") else { return false }
+            let digits = value[..<dot.lowerBound]
+            return !digits.isEmpty && digits.first != "0" && digits.utf8.allSatisfy { (48...57).contains($0) }
+        }
+
+        func asyncHeaderEndRow(before anchorRow: Int) -> Int? {
+            var scanFloor = 0
+            for row in stride(from: anchorRow - 1, through: 0, by: -1) {
+                if isShadedRow(row) || isRule(row) {
+                    scanFloor = row + 1
+                    break
+                }
+            }
+            for endRow in stride(from: anchorRow - 1, through: scanFloor, by: -1) {
+                guard !trimmed[endRow].isEmpty else { continue }
+                let minStart = max(scanFloor, endRow - 2)
+                for startRow in stride(from: endRow, through: minStart, by: -1) {
+                    guard !trimmed[startRow].isEmpty else { break }
+                    guard lines[startRow].first?.isWhitespace == false else { continue }
+                    var words = trimmed[startRow...endRow].joined(separator: " ").split(whereSeparator: \.isWhitespace)
+                    if words.first == "•" {
+                        words.removeFirst()
+                    }
+                    if words == ["Queued", "follow-up", "inputs"] {
+                        return endRow
+                    }
+                }
+            }
+            return nil
+        }
+
+        // Detached terminals (e.g. Orbie) do not answer Codex's OSC 11 query,
+        // so Codex draws expanded questions unshaded and wraps the collapsed
+        // composer in full-width horizontal rules. Earlier user message bubbles
+        // can still be shaded above, so unshaded detection never crosses a
+        // shaded row or horizontal rule.
+        if let lastNonEmpty = trimmed.lastIndex(where: { !$0.isEmpty }) {
+            let end = lastNonEmpty + 1
+            if let (synchronous, footerRow) = footerKind(in: 0..<end), (footerRow..<end).allSatisfy({ !isShadedRow($0) && !isRule($0) }) {
+                let anchorRow: Int?
+                if capture.cursorVisible {
+                    let validCursor = capture.cursorY >= 0 && capture.cursorY < footerRow && capture.cursorX >= 2
+                        && (capture.cursorY..<footerRow).allSatisfy { !isShadedRow($0) && !isRule($0) }
+                    anchorRow = validCursor ? capture.cursorY : nil
+                } else {
+                    var selectedRow: Int?
+                    for row in stride(from: footerRow - 1, through: 0, by: -1) {
+                        if isShadedRow(row) || isRule(row) { break }
+                        if isSelectedOption(trimmed[row]) {
+                            selectedRow = row
+                            break
+                        }
+                    }
+                    anchorRow = selectedRow
+                }
+                if let anchorRow {
+                    let headerEndRow: Int?
+                    if synchronous {
+                        var found: Int?
+                        for row in stride(from: anchorRow - 1, through: 0, by: -1) {
+                            if isShadedRow(row) || isRule(row) { break }
+                            if isSyncQuestionProgress(row) {
+                                found = row
+                                break
+                            }
+                        }
+                        headerEndRow = found
+                    } else {
+                        headerEndRow = asyncHeaderEndRow(before: anchorRow)
+                    }
+                    if let headerEndRow {
+                        let start = synchronous ? headerEndRow : headerEndRow + 1
+                        if headerEndRow + 1 < anchorRow, trimmed[(headerEndRow + 1)..<anchorRow].contains(where: { !$0.isEmpty }) {
+                            return start..<end
+                        }
+                    }
+                }
+            }
+        }
+
+        if
+            !capture.cursorVisible,
+            let shadedSurface,
+            trimmed[shadedSurface.upperBound...].allSatisfy(\.isEmpty) || footerKind(in: shadedSurface) != nil {
+            return shadedSurface
+        }
+
+        if
+            capture.cursorVisible,
+            isRule(capture.cursorY - 1),
+            isRule(capture.cursorY + 1),
+            lines[capture.cursorY - 1] == lines[capture.cursorY + 1] {
+            return (capture.cursorY - 1)..<(capture.cursorY + 2)
+        }
+
+        return nil
     }
 
     static func settledCapture(

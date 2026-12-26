@@ -22,9 +22,14 @@
         }
 
         static let providerConsentKey = "voiceCorrectionAllowsProviderText"
+        public static let debugCopyBannerKey = "voiceInputDebugCopyBannerEnabled"
 
         public var allowsProviderCorrection = false {
             didSet { preferences.setString(allowsProviderCorrection ? provider.rawValue : nil, Self.providerConsentKey) }
+        }
+
+        public var showsDebugCopyBanner = false {
+            didSet { preferences.setBool(showsDebugCopyBanner, Self.debugCopyBannerKey) }
         }
 
         public var modelID = "" {
@@ -43,6 +48,7 @@
             ) ?? .volcengineArk
             self.modelID = preferences.string("voiceCorrectionModelID") ?? ""
             self.allowsProviderCorrection = approvedProvider == provider.rawValue
+            self.showsDebugCopyBanner = preferences.optionalBool(Self.debugCopyBannerKey) ?? false
             if
                 let data = preferences.data("voiceCorrectionTestedModelIDsByProvider"),
                 let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {

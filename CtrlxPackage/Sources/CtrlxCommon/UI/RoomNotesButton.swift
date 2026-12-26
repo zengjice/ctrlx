@@ -93,32 +93,22 @@ public struct RoomNotesButton: View {
 
     private func buttonView(badge: RoomNotesBadge?) -> some View {
         Button(action: action) {
-            Label("Show Notes", symbol: .noteText)
-        }
-        .overlay(alignment: .topTrailing) {
-            if let badge, badge.isVisible {
-                if let text = badge.labelText {
-                    Text(text)
-                        .font(.system(size: 9, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4)
-                        .frame(minWidth: 14, minHeight: 14)
-                        .background(badge.hasDueReminder ? Color.red : Color.accentColor, in: Capsule())
-                        .offset(x: 4, y: -4)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                } else {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 7, height: 7)
-                        .offset(x: 2, y: -2)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
+            Label {
+                Text("Show Notes")
+            } icon: {
+                ToolbarBadgedSymbol(symbol: .noteText, badge: toolbarBadge(for: badge))
             }
         }
         .accessibilityValue(badge?.accessibilitySummary ?? "")
         .accessibilityIdentifier("room-notes-open")
+    }
+
+    private func toolbarBadge(for badge: RoomNotesBadge?) -> ToolbarBadgedSymbol.Badge? {
+        guard let badge, badge.isVisible else { return nil }
+        if let text = badge.labelText {
+            return .count(text, tint: badge.hasDueReminder ? .red : .accentColor)
+        }
+        return .dot(tint: .red)
     }
 }
 

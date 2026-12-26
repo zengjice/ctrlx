@@ -55,7 +55,7 @@ enum CodexQuestionAnswer {
         let footer = lines.prefix(end).suffix(4).joined(separator: " ")
         let hints = lines.prefix(end).suffix(4).flatMap { $0.components(separatedBy: "|") }.map { $0.trimmingCharacters(in: .whitespaces) }
         let synchronous = hints.contains("enter to submit answer") || hints.contains("enter to submit all")
-        let asynchronous = lines.prefix(end).suffix(4).contains { $0.hasPrefix("enter submit ") } && footer.contains("skip")
+        let asynchronous = lines.prefix(end).suffix(4).contains { $0 == "enter submit" || $0.hasPrefix("enter submit ") } && footer.contains("skip")
             && (footer.contains("main prompt") || footer.contains("prev question"))
         guard
             synchronous || asynchronous,
@@ -80,16 +80,29 @@ enum CodexQuestionAnswer {
         }
         let title = titleLines.joined(separator: " ").trimmingCharacters(in: .whitespaces)
         let inputLine = lines[cursorY]
+        let selectedOption = options.first(where: \.selected)
         let answer: String
-        if let selected = options.first(where: { $0.selected }), selected.row == cursorY {
-            answer = selected.label
+        let atEmptyInputStart: Bool
+        if let selectedOption, selectedOption.row == cursorY {
+            answer = selectedOption.label
+            atEmptyInputStart = !synchronous
+        } else if synchronous {
+            let startsWithPrompt = inputLine == "›" || inputLine.hasPrefix("› ")
+            answer = inputLine == "›" ? "" : (inputLine.hasPrefix("› ") ? String(inputLine.dropFirst(2)) : inputLine)
+            let noPriorNoteLines = selectedOption.map {
+                cursorY > $0.row && lines[($0.row + 1)..<cursorY].allSatisfy(\.isEmpty)
+            } ?? true
+            atEmptyInputStart = startsWithPrompt && noPriorNoteLines
         } else {
-            answer = inputLine.hasPrefix("› ") ? String(inputLine.dropFirst(2)) : inputLine
+            answer = inputLine
+            atEmptyInputStart = options.isEmpty
         }
-        let placeholders = ["Type your answer", "Type your answer (optional)", "Type another answer", "Add notes"]
-        let empty = screen.cursorVisible && (answer.isEmpty || (screen.dimmedInput && placeholders.contains(answer)))
+        let placeholders = ["Type your answer", "Type your answer (optional)", "Type another answer", "Add notes", "Other"]
+        let empty = screen.cursorVisible && atEmptyInputStart
+            && (answer.isEmpty || (screen.dimmedInput && placeholders.contains(answer)))
             && lines[(cursorY + 1)..<footerRow].allSatisfy { $0.isEmpty || $0.contains("tab or esc to clear notes") }
-        let selecting = options.first(where: \.selected)?.row == cursorY
+        let selecting = selectedOption?.row == cursorY
+            && (!screen.cursorVisible || empty)
             && !footer.contains("clear notes") && !footer.contains("edit notes")
         return .init(title: title, selected: options.firstIndex(where: \.selected), optionLabels: options.map(\.label), emptyAnswer: empty, answerText: answer, synchronous: synchronous, selectingOption: selecting, canAdvance: asynchronous && footer.contains("next question"), canRetreat: asynchronous && footer.contains("prev question"))
     }

@@ -30,7 +30,136 @@ extension AppCoordinator {
         guard let agentWorkflowService else {
             throw AgentWorkflowError(agentWorkflowStartupError ?? "Workflows are still starting on this Mac. Try again shortly.")
         }
-        return try await agentWorkflowService.handle(request, operatorName: operatorName)
+        let response = try await agentWorkflowService.handle(request, operatorName: operatorName)
+        if case .acknowledgeCompletedNotifications = request.operation {
+            await refreshWorkflowPresentation()
+        }
+        return response
+    }
+
+    func completedAttentionClearPlan() -> CompletedAttentionClearPlan {
+        var targets: [CompletedAttentionClearPlan.HostTarget] = []
+        if
+            let local = CompletedAttentionClearPlan.hostTarget(
+                pairID: "local",
+                hostName: "This Mac",
+                hostID: workspaceRecovery?.hostID,
+                panes: Array(windowManager.presentedPaneStates.values),
+                completedWorkflows: windowManager.unreadCompletedWorkflows,
+                totalCompletedWorkflowCount: windowManager.unreadCompletedWorkflows.count,
+                completedWorkflowWatermark: windowManager.unreadCompletedWorkflowWatermark
+            ) {
+            targets.append(local)
+        }
+        if let remoteRoomStore {
+            let remote = CompletedAttentionClearPlan.remote(
+                hosts: settings.pairedHosts,
+                paneStates: remoteRoomStore.paneStates,
+                catalogs: remoteRoomStore.workspaceCatalogsByHost,
+                completedWorkflows: remoteRoomStore.unreadCompletedWorkflowsByHost,
+                completedWorkflowCounts: remoteRoomStore.unreadCompletedWorkflowCountByHost,
+                completedWorkflowWatermarks: remoteRoomStore.unreadCompletedWorkflowWatermarkByHost
+            )
+            targets.append(contentsOf: remote.hosts)
+        }
+        return CompletedAttentionClearPlan(hosts: targets)
+    }
+
+    func clearCompletedAttention() {
+        let plan = completedAttentionClearPlan()
+        completedAttentionClear.clear(plan: plan) { [weak self] target in
+            guard let self else { return [] }
+            if target.pairID == "local" {
+                return await clearLocalCompletedAttention(target)
+            }
+            guard let host = settings.pairedHosts.first(where: { $0.id == target.pairID }) else {
+                return []
+            }
+            let client = CompletedAttentionRemoteHostClient.live(
+                host: host,
+                manager: viewerConnectionManager,
+                roomStore: remoteRoomStore
+            )
+            return await CompletedAttentionClearExecutor.clearRemoteHost(target, client: client)
+        }
+    }
+
+    func clearLocalCompletedAttention(_ target: CompletedAttentionClearPlan.HostTarget) async -> [String] {
+        var errors: [String] = []
+        if target.hasUnreadCompletedWorkflows {
+            if let service = agentWorkflowService {
+                if let watermark = target.workflowWatermark {
+                    do {
+                        _ = try await service.acknowledgeCompletedNotifications(upToSequence: watermark)
+                        await refreshWorkflowPresentation()
+                    } catch {
+                        errors.append("This Mac: \(error.localizedDescription)")
+                    }
+                } else {
+                    for workflowTarget in target.visibleWorkflowTargets {
+                        do {
+                            try await service.acknowledgeNotification(
+                                runID: workflowTarget.runID,
+                                eventID: workflowTarget.eventID
+                            )
+                        } catch {
+                            errors.append("This Mac: \(error.localizedDescription)")
+                            break
+                        }
+                    }
+                    await refreshWorkflowPresentation()
+                }
+            } else {
+                errors.append(agentWorkflowStartupError ?? "Workflows are still starting on this Mac. Try again shortly.")
+            }
+        }
+        if !target.completedAgentPanes.isEmpty {
+            var changedAny = false
+            var unverifiedPane = false
+            windowManager.batchingDerivedSync {
+                for paneTarget in target.completedAgentPanes {
+                    guard let currentPane = windowManager.presentedPaneState(for: paneTarget.paneId) else {
+                        continue
+                    }
+                    if
+                        let expectedIdentity = paneTarget.workspaceIdentity,
+                        currentPane.workspaceIdentity?.isSamePane(as: expectedIdentity) != true {
+                        continue
+                    }
+                    guard paneTarget.isSameCompletionEvent(as: currentPane), currentPane.isCompletedAgentAttention else {
+                        continue
+                    }
+                    let effectiveTarget = CompletedAttentionClearPlan.AgentPaneTarget.make(
+                        pane: currentPane,
+                        hostID: target.hostID ?? workspaceRecovery?.hostID
+                    )
+                    guard
+                        let command = effectiveTarget.markHandledCommand(
+                            supportsConditionalMarkHandled: true,
+                            supportsCompletionID: true
+                        ) else {
+                        unverifiedPane = true
+                        continue
+                    }
+                    if
+                        windowManager.markRoomHandled(
+                            paneId: paneTarget.paneId,
+                            expectedWorkspacePane: paneTarget.workspaceIdentity,
+                            completion: command
+                        ) {
+                        changedAny = true
+                    }
+                }
+            }
+            if unverifiedPane {
+                errors.append("This Mac: Some completed tabs could not be verified yet. Try again shortly.")
+            }
+            if changedAny {
+                await connectedViewerManager?.pushSessionStateToAll()
+                await broadcastBadgeDecreaseIfNeeded()
+            }
+        }
+        return errors
     }
 
     func setupAgentWorkflows() async {
@@ -320,7 +449,7 @@ extension AppCoordinator {
         await stopAgentHandoff()
         agentWorkflowPresentationTask?.cancel()
         agentWorkflowPresentationTask = nil
-        _ = windowManager.applyWorkflowPresentation([:], completedAlerts: [])
+        _ = windowManager.applyWorkflowPresentation([:], completedAlerts: [], completedWatermark: .some(nil))
         orbiterScheduleTask?.cancel()
         await orbiterScheduleTask?.value
         orbiterScheduleTask = nil
@@ -721,7 +850,12 @@ extension AppCoordinator {
             attentionRunIDs: archive.runLevelAttentionRunIDs(livePaneIDs: livePaneIDs),
             backgroundWaitingInvocationIDs: archive.allBackgroundWaitingInvocationIDs()
         )
-        if windowManager.applyWorkflowPresentation(statuses, completedAlerts: archive.unreadCompletedAlerts) {
+        if
+            windowManager.applyWorkflowPresentation(
+                statuses,
+                completedAlerts: archive.unreadCompletedAlerts,
+                completedWatermark: .some(archive.unreadCompletedWatermark)
+            ) {
             await connectedViewerManager?.pushSessionStateToAll()
         }
         await broadcastBadgeDecreaseIfNeeded()

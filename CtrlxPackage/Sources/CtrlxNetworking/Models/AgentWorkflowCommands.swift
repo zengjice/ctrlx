@@ -62,6 +62,7 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case runs(offset: Int)
         case run(UUID)
         case acknowledgeNotification(runID: UUID, eventID: UUID)
+        case acknowledgeCompletedNotifications(upToSequence: UInt64)
         case runDefinition(UUID)
         case invocations(runID: UUID, offset: Int)
         case text(runID: UUID, invocationID: UUID, part: TextPart, offset: Int)
@@ -117,11 +118,19 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
                  .end,
                  .deleteRun,
                  .acknowledgeNotification,
+                 .acknowledgeCompletedNotifications,
                  .uploadAttachment,
                  .discardAttachments,
                  .linkConversion: true
             default: false
             }
+        }
+
+        public var requiresAcknowledgeCompletedCapability: Bool {
+            if case .acknowledgeCompletedNotifications = self {
+                return true
+            }
+            return false
         }
     }
 
@@ -517,6 +526,7 @@ public struct AgentWorkflowResponse: Codable, Equatable, Sendable {
     public var attachments: [AgentWorkflowAttachment]?
     public var supportsAttachmentReading: Bool?
     public var supportsNotificationRead: Bool?
+    public var acknowledgedNotificationCount: Int?
     public var attachmentChunk: AgentWorkflowAttachmentChunk?
     public var uploadedOffset: Int?
     public var modelSnapshot: AgentModelSnapshot?

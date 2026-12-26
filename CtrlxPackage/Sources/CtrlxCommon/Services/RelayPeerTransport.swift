@@ -225,7 +225,7 @@ public actor RelayPeerTransport {
         var plaintext = try RelayPayloadLimits.encodeFrame(effectiveMessage)
         if
             case let .sessionState(state) = effectiveMessage,
-            state.unreadCompletedWorkflows != nil || state.unreadCompletedWorkflowCount != nil {
+            state.unreadCompletedWorkflows != nil || state.unreadCompletedWorkflowCount != nil || state.unreadCompletedWorkflowWatermark != nil {
             let senderKeyID = service.keyId
             let encryptedSize = try? RelayPayloadLimits.encryptedFrameBytes(
                 plaintextBytes: plaintext.count,

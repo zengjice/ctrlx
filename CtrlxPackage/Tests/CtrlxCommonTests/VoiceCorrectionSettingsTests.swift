@@ -27,6 +27,25 @@
             }
         }
 
+        @Test("Secondary debug copy banner toggle defaults off, persists, and survives Debug Mode or language changes")
+        func debugCopyBannerTogglePersists() {
+            withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+            } operation: {
+                @Dependency(PreferencesService.self) var preferences
+                let settings = VoiceCorrectionSettings()
+                #expect(!settings.showsDebugCopyBanner)
+                settings.showsDebugCopyBanner = true
+                #expect(VoiceCorrectionSettings().showsDebugCopyBanner)
+                preferences.setBool(false, "debugModeEnabled")
+                settings.language = .english
+                #expect(settings.showsDebugCopyBanner)
+                #expect(VoiceCorrectionSettings().showsDebugCopyBanner)
+                settings.showsDebugCopyBanner = false
+                #expect(!VoiceCorrectionSettings().showsDebugCopyBanner)
+            }
+        }
+
         @Test("Revoking sharing during a Keychain lookup preserves local text without a provider request")
         func revocationDuringKeychainLookup() async throws {
             let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()

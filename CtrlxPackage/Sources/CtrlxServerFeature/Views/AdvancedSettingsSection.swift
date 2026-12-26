@@ -35,7 +35,7 @@ struct AdvancedSettingsSection: View {
             DisclosureGroup("Diagnostics", isExpanded: $diagnosticsExpanded) {
                 Toggle("Debug Mode", isOn: $settings.debugModeEnabled)
                     .accessibilityIdentifier("debug-mode-toggle")
-                Text("Show additional diagnostic information across CtrlX. Off by default on this device. Browser recording diagnostics stay local; turning this off keeps existing logs.")
+                Text("Show additional diagnostic information across CtrlX. Off by default on this device. Browser and voice input diagnostic logs stay local; turning this off keeps existing logs.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -452,12 +452,13 @@ struct IOSDashboardStatusTests {
         #expect(items.last?.opensWorkflowHost == true && items.last?.canOpen == true)
         #expect(IOSPendingAttention.directTarget(in: items, connectedHostIDs: [office.id]) == nil)
 
-        // Count-only snapshot (when paneStates filled the frame): opens Host Workflows directly.
+        // Count-only snapshot (when paneStates filled the frame): opens Needs Attention list (P2-1) so Mark All Read is accessible.
         store.handleStateUpdate(.init(
             pairId: office.id,
             paneStates: [:],
             unreadCompletedWorkflows: nil,
-            unreadCompletedWorkflowCount: 5
+            unreadCompletedWorkflowCount: 5,
+            unreadCompletedWorkflowWatermark: 5
         ))
         let countOnlyStatus = IOSDashboardStatus(
             pairedHostIDs: [office.id],
@@ -479,8 +480,163 @@ struct IOSDashboardStatusTests {
             completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost
         )
         #expect(countOnlyItems.count == 1)
-        let direct = try #require(IOSPendingAttention.directTarget(in: countOnlyItems, connectedHostIDs: [office.id]))
-        #expect(direct.opensWorkflowHost && direct.tabName == "5 completed workflows")
+        let summaryRow = try #require(countOnlyItems.first)
+        #expect(summaryRow.opensWorkflowHost && summaryRow.canOpen && summaryRow.tabName == "5 completed workflows")
+        #expect(IOSPendingAttention.directTarget(in: countOnlyItems, connectedHostIDs: [office.id]) == nil)
+    }
+
+    @Test("Completed Mark All Read clears workflows and completed Agent tabs on iOS while preserving Waiting for You and updating badges")
+    @MainActor
+    func completedMarkAllReadClearsCompletedSectionAndBadgesWhilePreservingWaitingForYou() async {
+        let store = RoomStore()
+        let office = pairedHost("office")
+        let hostID = UUID()
+        let sessionID = UUID()
+        let doneIdentity = WorkspacePaneIdentity(serverID: "srv", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+        let manualWaitingIdentity = WorkspacePaneIdentity(serverID: "srv", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+        let questionIdentity = WorkspacePaneIdentity(serverID: "srv", sessionID: sessionID, windowID: UUID(), paneID: UUID())
+
+        let donePane = PaneState(
+            paneId: "%1",
+            sessionName: "work",
+            windowIndex: 0,
+            tmuxWindowId: "@1",
+            windowName: "done-tab",
+            agentSession: .init(
+                paneId: "%1",
+                pluginID: "codex",
+                state: .doneWorking(summary: "Done"),
+                processRuntimeID: "rt-1",
+                completionTurn: .init(nativeTurnID: "turn-1", transcriptPath: "/tmp/t.jsonl"),
+                completionID: UUID()
+            ),
+            claudeSessionID: "conv-1",
+            workspaceIdentity: doneIdentity
+        )
+        let manualWaitingDonePane = PaneState(
+            paneId: "%2",
+            sessionName: "work",
+            windowIndex: 1,
+            tmuxWindowId: "@2",
+            windowName: "pinned-waiting",
+            agentSession: .init(paneId: "%2", pluginID: "codex", state: .doneWorking(summary: "Done")),
+            cliSessionState: .waiting,
+            workspaceIdentity: manualWaitingIdentity
+        )
+        let questionPane = PaneState(
+            paneId: "%3",
+            sessionName: "work",
+            windowIndex: 2,
+            tmuxWindowId: "@3",
+            windowName: "question-tab",
+            agentSession: .init(paneId: "%3", pluginID: "codex", state: .awaitingReplies(.init(questions: []), requestID: "q-1")),
+            workspaceIdentity: questionIdentity
+        )
+        let completedAlert = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+            name: "Bugfix",
+            round: 2,
+            completedAt: now
+        )
+
+        let initialSnapshot = SessionStateMessage(
+            pairId: office.id,
+            paneStates: ["%1": donePane, "%2": manualWaitingDonePane, "%3": questionPane],
+            workspaceIdentity: .init(hostID: hostID, serverID: "srv"),
+            supportsWorkspaceInputIdentity: true,
+            supportsConditionalMarkHandled: true,
+            supportsAcknowledgeCompletedWorkflows: true,
+            unreadCompletedWorkflows: [completedAlert],
+            unreadCompletedWorkflowCount: 99,
+            unreadCompletedWorkflowWatermark: 99
+        )
+        store.handleStateUpdate(initialSnapshot)
+        var inputState = ViewerWorkspaceInputState()
+        inputState.update(initialSnapshot)
+        let capturedInputState = inputState
+
+        let initialItems = IOSPendingAttention.items(
+            hosts: [office],
+            paneStates: store.paneStates,
+            catalogs: store.workspaceCatalogsByHost,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost
+        )
+        #expect(Set(initialItems.filter { $0.status != .completed }.map(\.id.paneId)) == ["%2", "%3"])
+        #expect(initialItems.filter { $0.status == .completed }.count == 3) // donePane + completedAlert + overflow row
+        #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: [office.id], refreshedHostIDs: [office.id], store: store) == 102)
+
+        let plan = CompletedAttentionClearPlan.remote(
+            hosts: [office],
+            paneStates: store.paneStates,
+            catalogs: store.workspaceCatalogsByHost,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost,
+            completedWorkflowWatermarks: store.unreadCompletedWorkflowWatermarkByHost
+        )
+        let controller = CompletedAttentionClearController()
+        let client = CompletedAttentionRemoteHostClient(
+            pairID: office.id,
+            hostName: office.displayName,
+            isHostConnected: { true },
+            hasReceivedSessionState: { true },
+            hostAgentWorkflowVersion: { AgentWorkflowWire.version },
+            supportsAcknowledgeCompletedWorkflows: { true },
+            supportsConditionalMarkHandled: { true },
+            supportsWorkspaceInputIdentity: { true },
+            workspaceHostID: { hostID },
+            paneBinding: { capturedInputState.binding(paneID: $0) },
+            currentPaneState: { store.paneState(for: $0, hostId: office.id) },
+            requestWorkflow: { op, _ in
+                #expect(op == .acknowledgeCompletedNotifications(upToSequence: 99))
+                // Simulate Host publishing updated snapshot with unread completed workflows cleared.
+                store.handleStateUpdate(SessionStateMessage(
+                    pairId: office.id,
+                    paneStates: ["%1": donePane, "%2": manualWaitingDonePane, "%3": questionPane],
+                    workspaceIdentity: .init(hostID: hostID, serverID: "srv"),
+                    supportsWorkspaceInputIdentity: true,
+                    supportsConditionalMarkHandled: true,
+                    supportsAcknowledgeCompletedWorkflows: true
+                ))
+                return AgentWorkflowResponse(hostID: hostID)
+            },
+            sendMarkHandled: { _, _, _ in .success(.success(for: UUID())) },
+            applyLocalMarkHandled: { paneID, expectedWorkspacePane, completion in
+                store.markRoomHandled(
+                    paneId: paneID,
+                    hostId: office.id,
+                    expectedWorkspacePane: expectedWorkspacePane,
+                    completion: completion
+                )
+            }
+        )
+
+        await controller.clearAndWait(plan: plan) { target in
+            await CompletedAttentionClearExecutor.clearRemoteHost(target, client: client)
+        }
+        #expect(controller.errorMessage == nil)
+
+        let remainingItems = IOSPendingAttention.items(
+            hosts: [office],
+            paneStates: store.paneStates,
+            catalogs: store.workspaceCatalogsByHost,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost
+        )
+        #expect(remainingItems.filter { $0.status == .completed }.isEmpty)
+        #expect(Set(remainingItems.filter { $0.status != .completed }.map(\.id.paneId)) == ["%2", "%3"])
+        let remainingStatus = IOSDashboardStatus(
+            pairedHostIDs: [office.id],
+            connectedHostIDs: [office.id],
+            isConnecting: false,
+            paneStates: store.paneStates,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost,
+            dashboardHosts: [],
+            at: now
+        )
+        #expect(remainingStatus.pendingCount == 2 && remainingStatus.attentionSymbol == .questionmarkCircle)
+        #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: [office.id], refreshedHostIDs: [office.id], store: store) == 2)
     }
 
     private func status(

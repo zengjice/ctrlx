@@ -88,6 +88,29 @@ extension AgentWorkflowStore {
         try commit(archive)
     }
 
+    @discardableResult
+    func acknowledgeCompletedNotifications(upToSequence: UInt64, now: Date = Date()) throws -> Int {
+        var archive = try snapshot()
+        guard var notifications = archive.notifications, !notifications.isEmpty else { return 0 }
+        let completedRunIDs = Set(archive.runs.lazy.filter { $0.status == .completed }.map(\.id))
+        var acknowledged = 0
+        for (runID, var event) in notifications {
+            guard
+                completedRunIDs.contains(runID),
+                event.isUnreadCompletion,
+                event.approvalRequestID == nil,
+                event.action == nil,
+                (event.completionSequence ?? 0) <= upToSequence else { continue }
+            event.viewedAt = now
+            notifications[runID] = event
+            acknowledged += 1
+        }
+        guard acknowledged > 0 else { return 0 }
+        archive.notifications = notifications
+        try commit(archive)
+        return acknowledged
+    }
+
     struct NotificationContext: Sendable {
         let run: AgentWorkflowRun
         let invocation: AgentWorkflowInvocation

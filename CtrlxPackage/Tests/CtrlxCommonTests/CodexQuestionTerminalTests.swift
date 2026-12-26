@@ -106,4 +106,100 @@ struct CodexQuestionTerminalTests {
             try CodexQuestionPrompt(validating: [], cursorRow: 0, cursorColumn: 2)
         }
     }
+
+    @Test("Detached unshaded bordered composer recognizes collapsed Questions", arguments: [false, true])
+    func detachedBorderedComposer(warning: Bool) throws {
+        let delegate = Delegate()
+        defer { withExtendedLifetime(delegate) { } }
+        let terminal = Terminal(delegate: delegate, options: .init(cols: 80, rows: 14))
+        let rule = String(repeating: "─", count: 80)
+        terminal.feed(text: "\u{1B}[2J\u{1B}[2;1H• Queued follow-up inputs")
+        terminal.feed(text: "\u{1B}[3;1H  ? 1 question")
+        terminal.feed(text: "\u{1B}[4;1H    ⇧← to answer")
+        if warning {
+            terminal.feed(text: "\u{1B}[5;1H⚠ weekly limit: 8% left · /status")
+        }
+        terminal.feed(text: "\u{1B}[7;1H\(rule)")
+        terminal.feed(text: "\u{1B}[8;1H› Ask Codex to do anything")
+        terminal.feed(text: "\u{1B}[9;1H\(rule)")
+        terminal.feed(text: "\u{1B}[10;1H  GPT-6.3 Astra default · /repo")
+        terminal.feed(text: "\u{1B}[8;3H")
+        #expect(try CodexQuestionPrompt(terminal: terminal).count == 1)
+
+        // Idle bordered composer resets queue count to 0.
+        terminal.feed(text: "\u{1B}[2;1H\u{1B}[2K\u{1B}[3;1H\u{1B}[2K\u{1B}[4;1H\u{1B}[2K\u{1B}[5;1H\u{1B}[2K\u{1B}[8;3H")
+        #expect(try CodexQuestionPrompt(terminal: terminal).count == 0)
+    }
+
+    @Test("Detached bordered composer fails closed on drafts, mismatched rules and stray footer text")
+    func detachedBorderedComposerFailClosed() {
+        let rule = String(repeating: "─", count: 80)
+        // Multi-line draft starting with an empty first line (`› `) lacks bottom rule on cursorRow + 1.
+        let multilineDraft = [
+            "• Queued follow-up inputs",
+            "  ? 1 question",
+            "    ⇧← to answer",
+            rule,
+            "› ",
+            "  second line of draft",
+            rule,
+        ]
+        #expect(throws: CodexQuestionPrompt.RecognitionError.unrecognizedFooter) {
+            try CodexQuestionPrompt(validating: multilineDraft, cursorRow: 4, cursorColumn: 2)
+        }
+
+        // Indented horizontal rule inside a multi-line draft is not a composer border.
+        let indentedRuleDraft = [
+            "• Queued follow-up inputs",
+            "  ? 1 question",
+            "    ⇧← to answer",
+            rule,
+            "› ",
+            "  " + String(repeating: "─", count: 78),
+            rule,
+        ]
+        #expect(throws: CodexQuestionPrompt.RecognitionError.unrecognizedFooter) {
+            try CodexQuestionPrompt(validating: indentedRuleDraft, cursorRow: 4, cursorColumn: 2)
+        }
+
+        // Mismatched border widths fail closed.
+        let mismatchedRules = [
+            "• Queued follow-up inputs",
+            "  ? 1 question",
+            "    ⇧← to answer",
+            rule,
+            "› Ask Codex to do anything",
+            String(repeating: "─", count: 60),
+        ]
+        #expect(throws: CodexQuestionPrompt.RecognitionError.unrecognizedFooter) {
+            try CodexQuestionPrompt(validating: mismatchedRules, cursorRow: 4, cursorColumn: 2)
+        }
+
+        // Stray text between answer hint and top border fails closed.
+        let strayText = [
+            "• Queued follow-up inputs",
+            "  ? 1 question",
+            "    ⇧← to answer",
+            "  unexpected notice",
+            rule,
+            "› Ask Codex to do anything",
+            rule,
+        ]
+        #expect(throws: CodexQuestionPrompt.RecognitionError.unrecognizedFooter) {
+            try CodexQuestionPrompt(validating: strayText, cursorRow: 5, cursorColumn: 2)
+        }
+
+        // Single-line draft inside borders fails closed.
+        let singleLineDraft = [
+            "• Queued follow-up inputs",
+            "  ? 1 question",
+            "    ⇧← to answer",
+            rule,
+            "› hello",
+            rule,
+        ]
+        #expect(throws: CodexQuestionPrompt.RecognitionError.unrecognizedComposer) {
+            try CodexQuestionPrompt(validating: singleLineDraft, cursorRow: 4, cursorColumn: 2)
+        }
+    }
 }

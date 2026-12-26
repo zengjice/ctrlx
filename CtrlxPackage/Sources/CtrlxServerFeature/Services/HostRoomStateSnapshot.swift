@@ -37,6 +37,33 @@
             return .init(hostID: hostID, serverID: servers.first)
         }
 
+        struct WindowSnapshot: Sendable {
+            let paneStates: [String: PaneState]
+            let authoritativePanes: Bool
+            let unreadCompletedWorkflows: [AgentWorkflowCompletedAlert]
+            let unreadCompletedWorkflowWatermark: UInt64?
+        }
+
+        static func capture(
+            windowManager: MirrorWindowManager,
+            editorManager: EditorSessionManager,
+            recovery: WorkspaceRecoveryController? = nil,
+            tmux: TmuxService? = nil
+        ) -> WindowSnapshot {
+            let paneStates = make(
+                windowManager: windowManager,
+                editorManager: editorManager,
+                recovery: recovery
+            )
+            let authoritativePanes = isAuthoritative(paneStates, tmux: tmux)
+            return WindowSnapshot(
+                paneStates: paneStates,
+                authoritativePanes: authoritativePanes,
+                unreadCompletedWorkflows: windowManager.unreadCompletedWorkflows,
+                unreadCompletedWorkflowWatermark: windowManager.unreadCompletedWorkflowWatermark
+            )
+        }
+
         static func make(
             windowManager: MirrorWindowManager,
             editorManager: EditorSessionManager,
