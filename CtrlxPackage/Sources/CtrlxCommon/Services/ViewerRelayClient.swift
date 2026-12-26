@@ -333,6 +333,7 @@ final public class ViewerRelayClient {
     /// Type-erased response handlers keyed by command ID.
     private var pendingCommands: [UUID: @MainActor (Result<Any, Error>) -> Void] = [:]
     private let fileRequests = ViewerFileRequestQueue()
+    private let directoryRequests = ViewerDirectoryRequestQueue()
 
     /// Timeout tasks keyed by command ID (for cancellation on response).
     /// These MUST be cancelled when responses arrive to prevent timeout handlers
@@ -721,7 +722,7 @@ final public class ViewerRelayClient {
                 coalesce: true
             )
             guard
-                command.commandType.usesFileRequestQueue,
+                command.commandType.usesFileRequestQueue || command.commandType.usesDirectoryRequestQueue,
                 case let .failure(error as ViewerRelayClientError) = result,
                 case let .commandFailed(message) = error,
                 message == FileBrowserLimits.busyError else { return result }
@@ -1098,7 +1099,15 @@ final public class ViewerRelayClient {
 
                 self.commandSendTasks[commandMessage.id] = Task {
                     defer { self.commandSendTasks.removeValue(forKey: commandMessage.id) }
-                    if commandMessage.command.usesFileRequestQueue {
+                    if case let .listSessionDirectories(spec) = commandMessage.command {
+                        do { try await self.directoryRequests.acquire(commandMessage.id, spec: spec) }
+                        catch {
+                            self.directoryRequests.release(commandMessage.id)
+                            self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
+                            self.pendingCommands.removeValue(forKey: commandMessage.id)?(.failure(error))
+                            return
+                        }
+                    } else if commandMessage.command.usesFileRequestQueue {
                         do { try await self.fileRequests.acquire(commandMessage.id, command: commandMessage.command) }
                         catch {
                             self.fileRequests.release(commandMessage.id)
@@ -1111,6 +1120,7 @@ final public class ViewerRelayClient {
                         !Task.isCancelled, self.pendingCommands[commandMessage.id] != nil,
                         self.hostConnectionEpoch == readEpoch else {
                         self.fileRequests.release(commandMessage.id)
+                        self.directoryRequests.release(commandMessage.id)
                         self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
                         self.pendingCommands.removeValue(forKey: commandMessage.id)?(.failure(ViewerRelayClientError.notConnected))
                         return
@@ -1124,6 +1134,7 @@ final public class ViewerRelayClient {
                             legacyRenameBinding: legacyRenameBinding
                         ) else {
                         self.fileRequests.release(commandMessage.id)
+                        self.directoryRequests.release(commandMessage.id)
                         self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
                         if let handler = self.pendingCommands.removeValue(forKey: commandMessage.id) {
                             handler(.failure(ViewerRelayClientError.commandFailed("Unable to send relay message")))
@@ -1139,6 +1150,7 @@ final public class ViewerRelayClient {
                     self.timeoutTasks.removeValue(forKey: commandId)
                     self.commandSendTasks.removeValue(forKey: commandId)?.cancel()
                     self.fileRequests.release(commandId)
+                    self.directoryRequests.release(commandId)
                     if let handler = self.pendingCommands.removeValue(forKey: commandId) {
                         handler(.failure(ViewerRelayClientError.timeout))
                     }
@@ -1146,7 +1158,7 @@ final public class ViewerRelayClient {
             }
         } onCancel: {
             Task { @MainActor in
-                if !self.fileRequests.hasSlot(commandMessage.id) {
+                if !self.fileRequests.hasSlot(commandMessage.id), !self.directoryRequests.hasSlot(commandMessage.id) {
                     self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
                 }
                 self.commandSendTasks.removeValue(forKey: commandMessage.id)?.cancel()
@@ -1816,6 +1828,7 @@ final public class ViewerRelayClient {
         case let .commandResponse(response):
             logger.info("Received command response from host")
             fileRequests.release(response.commandId)
+            directoryRequests.release(response.commandId)
             timeoutTasks[response.commandId]?.cancel()
             timeoutTasks.removeValue(forKey: response.commandId)
             if let updateState = response.ctrlXAppUpdate {
@@ -2539,6 +2552,7 @@ final public class ViewerRelayClient {
     private func resetFileUploads(resetTransport: Bool = true) {
         if resetTransport {
             fileRequests.reset()
+            directoryRequests.reset()
             roomNotesRevision = nil
             hostSupportsRoomNoteImages = false
             hostSupportsRoomNoteCompletion = false

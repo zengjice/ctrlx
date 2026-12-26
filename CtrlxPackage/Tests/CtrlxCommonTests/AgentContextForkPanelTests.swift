@@ -340,6 +340,134 @@
             #expect(submitted?.modelSelection == nil)
         }
 
+        @Test("Fork sheet directory browser loads once without ViewThatFits oscillation across window heights", arguments: [850.0, 1_000.0])
+        func forkSheetDirectoryBrowserLoadsWithoutOscillation(windowHeight: Double) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let source = try #require(AgentForkSource(pane: .init(
+                paneId: "%6", sessionName: "fixture", currentPath: "/repo",
+                agentSession: .init(paneId: "%6", pluginID: "codex"), claudeSessionID: UUID().uuidString
+            )))
+            let preparation = AgentForkPreparation(
+                source: source,
+                worktree: nil,
+                providers: [
+                    .init(id: "openai", name: "OpenAI", kind: .officialSubscription),
+                    .init(id: "openai:c2", name: "OpenAI · Work", kind: .officialSubscription),
+                ],
+                sourceSettings: .init(
+                    providerID: "openai",
+                    modelSelection: .init(model: "gpt-5.4", effort: "high"),
+                    modelName: "GPT-5.4",
+                    modelSource: .live
+                ),
+                handoffTargets: [
+                    .init(pluginID: "codex", displayName: "Codex", isNativeFork: true),
+                    .init(pluginID: "claude-code", displayName: "Claude Code", isNativeFork: false),
+                ]
+            )
+            var listRequests: [ListRoomDirectories] = []
+            let directorySource = RoomDirectorySource(id: "host") { request in
+                listRequests.append(request)
+                try await Task.sleep(for: .milliseconds(5))
+                if request.path.hasPrefix("/repo/child-0") {
+                    return RoomDirectoryListing(
+                        directory: "/repo/child-0",
+                        parentDirectory: "/repo",
+                        isExactDirectory: true,
+                        entries: [.init(name: "nested-leaf", path: "/repo/child-0/nested-leaf")]
+                    )
+                }
+                let entries = (0..<10).map { RoomDirectoryEntry(name: "child-\($0)", path: "/repo/child-\($0)") }
+                return RoomDirectoryListing(directory: "/repo", parentDirectory: "/", isExactDirectory: true, entries: entries)
+            }
+            let configuration = AgentForkConfiguration(
+                sources: [source],
+                directorySource: directorySource,
+                hostSupportsHandoff: true,
+                hostSupportsSameAgentContextFork: true,
+                hostSupportsForkModelCustomization: true,
+                prepare: { _ in preparation },
+                fork: { _ in }
+            )
+
+            struct SheetContainer: View {
+                let configuration: AgentForkConfiguration
+                let windowHeight: CGFloat
+                @State private var presented = true
+                var body: some View {
+                    Color.clear
+                        .frame(width: 960, height: windowHeight)
+                        .sheet(isPresented: $presented) {
+                            AgentForkPanel(configuration: configuration)
+                                .environment(\.scenePhase, .active)
+                        }
+                }
+            }
+
+            let host = NSHostingView(rootView: SheetContainer(configuration: configuration, windowHeight: windowHeight))
+            let window = NSWindow(
+                contentRect: .init(x: -10_000, y: -10_000, width: 960, height: windowHeight),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer {
+                if let sheet = window.attachedSheet {
+                    window.endSheet(sheet)
+                }
+                window.close()
+            }
+
+            try await wait("attached sheet loaded") {
+                guard let sheetView = window.attachedSheet?.contentView else { return false }
+                return values(sheetView).contains("Inherit Source")
+            }
+            let sheetView = try #require(window.attachedSheet?.contentView)
+            // Let the sheet settle at its collapsed natural height before expanding the browser.
+            try await Task.sleep(for: .milliseconds(250))
+
+            let disclosure = try #require(nodes(sheetView).first {
+                (attribute("accessibilityIdentifier", $0) as? String == "agentFork.chooseDirectory"
+                    || attribute("accessibilityLabel", $0) as? String == "Choose Other Directory")
+                    && ($0.responds(to: NSSelectorFromString("accessibilityPerformPress")))
+            })
+            let expandStarted = ContinuousClock.now
+            #expect(action("accessibilityPerformPress", on: disclosure))
+
+            try await wait("directory listing rendered") {
+                values(sheetView).contains("Folders in /repo") && values(sheetView).contains("child-0")
+            }
+            let firstLoadElapsed = expandStarted.duration(to: .now)
+            #expect(firstLoadElapsed < .milliseconds(500))
+            #expect(listRequests.count == 1)
+
+            // Wait past the old 330ms oscillation period to confirm the sheet stays settled.
+            try await Task.sleep(for: .milliseconds(600))
+            #expect(listRequests.count == 1)
+            #expect(!values(sheetView).contains("Loading directories…"))
+            #expect(values(sheetView).contains("Folders in /repo"))
+
+            // Clicking a child folder must navigate immediately with exactly one additional list call.
+            let childButton = try #require(nodes(sheetView).first {
+                attribute("accessibilityIdentifier", $0) as? String == "session-directory-/repo/child-0"
+                    && $0.responds(to: NSSelectorFromString("accessibilityPerformPress"))
+            })
+            let navStarted = ContinuousClock.now
+            #expect(action("accessibilityPerformPress", on: childButton))
+            try await wait("child folder listing rendered") {
+                values(sheetView).contains("Folders in /repo/child-0") && values(sheetView).contains("nested-leaf")
+            }
+            let navElapsed = navStarted.duration(to: .now)
+            #expect(navElapsed < .milliseconds(500))
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(listRequests.count == 2)
+            #expect(listRequests.last == ListRoomDirectories(path: "/repo/child-0/", includeHidden: false))
+        }
+
         private func wait(_ stage: String, _ condition: () -> Bool) async throws {
             for _ in 0..<100 {
                 if condition() {

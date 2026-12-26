@@ -392,10 +392,11 @@ public struct AgentForkPanel: View {
                     actions.padding().background(.bar)
                 }
             #else
-                ViewThatFits(in: .vertical) {
+                ScrollView {
                     fields
-                    ScrollView { fields }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollBounceBehavior(.basedOnSize)
                 .safeAreaInset(edge: .bottom) {
                     actions.padding(.top, 12).background(.background)
                 }

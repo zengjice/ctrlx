@@ -116,3 +116,104 @@ final class ViewerFileRequestQueue {
         }
     }
 }
+
+/// Separate per-Viewer budget for read-only `.listSessionDirectories` requests.
+/// Repeated requests for the same `(path, includeHidden)` share one slot, matching
+/// the Host's coalescing queue, so hung refreshes cannot exhaust `ViewerFileRequestQueue`
+/// or block switching to healthy directories.
+@MainActor
+final class ViewerDirectoryRequestQueue {
+    private struct Key: Hashable {
+        let path: String
+        let includeHidden: Bool
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let key: Key
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private var activeKeys: [Key: Set<UUID>] = [:]
+    private var commandKey: [UUID: Key] = [:]
+    private var waiting: [Waiter] = []
+    private let limit: Int
+
+    init(limit: Int = 4) {
+        self.limit = max(1, limit)
+    }
+
+    func hasSlot(_ id: UUID) -> Bool {
+        commandKey[id] != nil
+    }
+
+    var activeSlotCount: Int {
+        activeKeys.count
+    }
+
+    var waitingCount: Int {
+        waiting.count
+    }
+
+    func acquire(_ id: UUID, spec: ListRoomDirectories) async throws {
+        let key = Key(path: spec.path, includeHidden: spec.includeHidden)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else if activeKeys[key] != nil || activeKeys.count < limit {
+                    activeKeys[key, default: []].insert(id)
+                    commandKey[id] = key
+                    continuation.resume()
+                } else {
+                    waiting.append(Waiter(id: id, key: key, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.cancelWaiting(id) }
+        }
+    }
+
+    func release(_ id: UUID) {
+        guard let key = commandKey.removeValue(forKey: id) else { return }
+        if var ids = activeKeys[key] {
+            ids.remove(id)
+            if ids.isEmpty {
+                activeKeys.removeValue(forKey: key)
+            } else {
+                activeKeys[key] = ids
+            }
+        }
+        drainWaiters()
+    }
+
+    private func drainWaiters() {
+        var index = 0
+        while index < waiting.count {
+            let waiter = waiting[index]
+            if activeKeys[waiter.key] != nil || activeKeys.count < limit {
+                waiting.remove(at: index)
+                activeKeys[waiter.key, default: []].insert(waiter.id)
+                commandKey[waiter.id] = waiter.key
+                waiter.continuation.resume()
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    private func cancelWaiting(_ id: UUID) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        waiting.remove(at: index).continuation.resume(throwing: CancellationError())
+    }
+
+    func reset() {
+        activeKeys.removeAll()
+        commandKey.removeAll()
+        let previous = waiting
+        waiting.removeAll()
+        for waiter in previous {
+            waiter.continuation.resume(throwing: ViewerRelayClientError.notConnected)
+        }
+    }
+}

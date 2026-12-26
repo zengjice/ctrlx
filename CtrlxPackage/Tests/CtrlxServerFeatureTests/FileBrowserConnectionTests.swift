@@ -1094,6 +1094,610 @@ struct FileBrowserConnectionTests {
                 try await app.asyncShutdown()
             }
         }
+
+        @Test("Slow directory listing runs on the Host file-request queue without head-of-line blocking other commands")
+        func slowDirectoryListingDoesNotHeadOfLineBlockOtherCommands() async throws {
+            try await TestAppVersionOverride.withVersion("3.1.51") {
+                let relay = PhraseTestRelay()
+                let app = try await Application.make(.testing)
+                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
+                    ws.onBinary { ws, bytes in
+                        let data = Data(bytes.readableBytesView)
+                        Task { await relay.receive(data, from: ws) }
+                    }
+                }
+                try await app.asyncBoot()
+                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                do {
+                    let port = try #require(app.http.server.shared.localAddress?.port)
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
+                    let host = ConnectedViewer(pairedViewer: .init(
+                        id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
+                    ), e2eeService: hostEncryption)
+                    let connection = ViewerConnection(pairedDevice: .init(
+                        id: "pair", hostName: "Host", username: "test", partnerPublicKey: hostEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: hostEncryption.keyId
+                    ), e2eeService: viewerEncryption)
+                    let viewer = connection.relayClient
+                    let (slowGate, releaseSlow) = AsyncStream<Void>.makeStream()
+                    defer { releaseSlow.finish() }
+                    var slowStarted = false
+                    var fastFinishedWhileSlowBlocked = false
+                    host.onSessionStateRequest = {
+                        .init(pairId: "", paneStates: [:], supportsDirectoryBrowsing: true)
+                    }
+                    host.onCommand = { command in
+                        guard case let .listSessionDirectories(spec) = command.command else {
+                            return .success(for: command.id)
+                        }
+                        if spec.path == "/Host/slow" {
+                            slowStarted = true
+                            for await _ in slowGate {
+                                break
+                            }
+                            return .init(
+                                commandId: command.id,
+                                success: true,
+                                directoryListing: .init(directory: "/Host/slow", parentDirectory: "/Host", isExactDirectory: true, entries: [])
+                            )
+                        }
+                        fastFinishedWhileSlowBlocked = slowStarted
+                        return .init(
+                            commandId: command.id,
+                            success: true,
+                            directoryListing: .init(directory: spec.path, parentDirectory: "/Host", isExactDirectory: true, entries: [])
+                        )
+                    }
+                    await host.connect(serverURL: url, deviceId: "host", deviceName: "Host", username: "test", publicKey: hostEncryption.publicKey.base64EncodedString(), publicKeyId: hostEncryption.keyId)
+                    do {
+                        await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
+                        try await waitUntil { host.isViewerConnected && viewer.isHostConnected }
+                        let slowTask = Task {
+                            await viewer.sendCommand(ListRoomDirectories(path: "/Host/slow"), paneId: "", timeout: 10)
+                        }
+                        try await waitUntil { slowStarted }
+                        // A second directory lookup must overtake the stalled slow scan instead of blocking on RelayMessageInbox.
+                        let fastResponse = try await viewer.sendCommand(ListRoomDirectories(path: "/Host/fast"), paneId: "", timeout: 10).get()
+                        #expect(fastResponse.success)
+                        #expect(fastResponse.directoryListing?.directory == "/Host/fast")
+                        #expect(fastFinishedWhileSlowBlocked)
+                        releaseSlow.finish()
+                        let slowResponse = try await slowTask.value.get()
+                        #expect(slowResponse.success)
+                        #expect(slowResponse.directoryListing?.directory == "/Host/slow")
+                    } catch {
+                        await viewer.disconnect()
+                        await host.disconnect()
+                        throw error
+                    }
+                    await viewer.disconnect()
+                    await host.disconnect()
+                } catch {
+                    await app.server.shutdown()
+                    try await app.asyncShutdown()
+                    throw error
+                }
+                await app.server.shutdown()
+                try await app.asyncShutdown()
+            }
+        }
+
+        @Test(
+            "Hung directory scans coalesce on both Viewer and Host and never starve healthy directories, Files, or Fork before timeout",
+            arguments: [false, true]
+        )
+        func hungDirectoryScansDoNotExhaustSharedFileRequests(expandedConcurrency: Bool) async throws {
+            try await TestAppVersionOverride.withVersion("3.1.51") {
+                let relay = PhraseTestRelay()
+                let app = try await Application.make(.testing)
+                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
+                    ws.onBinary { ws, bytes in
+                        let data = Data(bytes.readableBytesView)
+                        Task { await relay.receive(data, from: ws) }
+                    }
+                }
+                try await app.asyncBoot()
+                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                do {
+                    let port = try #require(app.http.server.shared.localAddress?.port)
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
+                    let host = ConnectedViewer(pairedViewer: .init(
+                        id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
+                    ), e2eeService: hostEncryption)
+                    let tmux = TmuxService(tmuxPath: "/must/not/run")
+                    let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+                    let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+                    let connections = HostTerminalConnections()
+                    let streams = TerminalStreamService(streamSender: connections, paneStreamManager: panes)
+                    let executor = TmuxCommandExecutor(tmuxService: tmux)
+                    host.configureTerminalRuntime(streams, executor: executor, connections: connections)
+
+                    let connection = ViewerConnection(pairedDevice: .init(
+                        id: "pair", hostName: "Host", username: "test", partnerPublicKey: hostEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: hostEncryption.keyId
+                    ), e2eeService: viewerEncryption)
+                    let viewer = connection.relayClient
+
+                    let forkSource = try #require(AgentForkSource(pane: .init(
+                        paneId: "%1",
+                        sessionName: "fixture",
+                        currentPath: "/Host/repo",
+                        agentSession: .init(paneId: "%1", pluginID: "codex", state: .idle),
+                        claudeSessionID: UUID().uuidString
+                    )))
+
+                    var hungInvocationCounts: [String: Int] = [:]
+                    var cancelledHungScans = 0
+                    host.onSessionStateRequest = {
+                        .init(
+                            pairId: "",
+                            paneStates: [:],
+                            supportsDirectoryBrowsing: true,
+                            supportsFileBrowsing: true,
+                            fileRequestConcurrencyLimit: expandedConcurrency ? FileBrowserLimits.expandedConcurrentRequests : nil
+                        )
+                    }
+                    host.onCommand = { command in
+                        switch command.command {
+                        case let .listSessionDirectories(spec):
+                            if spec.path.hasPrefix("/mnt/hung") {
+                                hungInvocationCounts[spec.path, default: 0] += 1
+                                do {
+                                    try await Task.sleep(for: .seconds(30))
+                                } catch {
+                                    cancelledHungScans += 1
+                                    return nil
+                                }
+                            }
+                            return .init(
+                                commandId: command.id,
+                                success: true,
+                                directoryListing: .init(directory: spec.path, parentDirectory: "/", isExactDirectory: true, entries: [])
+                            )
+                        case .browseFiles:
+                            return .init(
+                                commandId: command.id,
+                                success: true,
+                                fileBrowser: .listing(.init(directory: "/Host/files", homeDirectory: "/Host", entries: [], nextOffset: nil, revision: "1"))
+                            )
+                        case .prepareAgentFork:
+                            return .init(
+                                commandId: command.id,
+                                success: true,
+                                forkPreparation: .init(source: forkSource, worktree: nil)
+                            )
+                        default:
+                            return .success(for: command.id)
+                        }
+                    }
+
+                    await host.connect(serverURL: url, deviceId: "host", deviceName: "Host", username: "test", publicKey: hostEncryption.publicKey.base64EncodedString(), publicKeyId: hostEncryption.keyId)
+                    do {
+                        await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
+                        try await waitUntil { host.isViewerConnected && viewer.isHostConnected && viewer.hostSupportsFileBrowsing }
+
+                        // Six rapid refreshes (cancel after send + resend) with real 10s timeouts must coalesce
+                        // onto 1 Viewer directory slot and 1 Host scan without touching shared fileRequests.
+                        var lastRefreshTask: Task<Result<CommandResponseMessage, Error>, Never>?
+                        defer { lastRefreshTask?.cancel() }
+                        for attempt in 1...6 {
+                            let task = Task {
+                                await viewer.sendCommand(ListRoomDirectories(path: "/mnt/hung"), paneId: "", timeout: 10)
+                            }
+                            if attempt == 1 {
+                                try await waitUntil { hungInvocationCounts["/mnt/hung"] == 1 }
+                            } else {
+                                try await Task.sleep(for: .milliseconds(25))
+                            }
+                            if attempt < 6 {
+                                task.cancel()
+                                _ = await task.value
+                            } else {
+                                lastRefreshTask = task
+                            }
+                        }
+                        #expect(hungInvocationCounts["/mnt/hung"] == 1)
+
+                        // Healthy directory, Files, and Fork must all finish well BEFORE the 10s hung timeout.
+                        let phase1Start = ContinuousClock.now
+                        let healthyDir = try await viewer.sendCommand(ListRoomDirectories(path: "/Host/healthy"), paneId: "", timeout: 2).get()
+                        #expect(healthyDir.directoryListing?.directory == "/Host/healthy")
+
+                        let files = try await viewer.sendCommand(BrowseFiles(.list(path: "/Host/files", offset: 0, includeHidden: false)), paneId: "", timeout: 2).get()
+                        #expect(files.success)
+
+                        let forkPrep = try await viewer.sendCommand(PrepareAgentFork(source: forkSource), paneId: "%1", timeout: 2).get()
+                        #expect(forkPrep.forkPreparation?.source == forkSource)
+                        #expect(phase1Start.duration(to: .now) < .seconds(2))
+                        #expect(cancelledHungScans == 0)
+
+                        // Fill the remaining 3 directory slots (total 4 distinct hung paths, all 10s timeout),
+                        // cancelling each on Viewer after Host admits it so all 4 directory slots stay held.
+                        lastRefreshTask?.cancel()
+                        for index in 1...3 {
+                            let path = "/mnt/hung-\(index)"
+                            let task = Task {
+                                await viewer.sendCommand(ListRoomDirectories(path: path), paneId: "", timeout: 10)
+                            }
+                            try await waitUntil { hungInvocationCounts[path] == 1 }
+                            task.cancel()
+                            _ = await task.value
+                        }
+
+                        // Even with all 4 directory slots full on both Viewer and Host (10s timeouts still active),
+                        // Files and Fork complete immediately without waiting for directory timeouts.
+                        let phase2Start = ContinuousClock.now
+                        let filesWhileFull = try await viewer.sendCommand(BrowseFiles(.list(path: "/Host/files", offset: 0, includeHidden: false)), paneId: "", timeout: 2).get()
+                        #expect(filesWhileFull.success)
+                        let forkWhileFull = try await viewer.sendCommand(PrepareAgentFork(source: forkSource), paneId: "%1", timeout: 2).get()
+                        #expect(forkWhileFull.forkPreparation?.source == forkSource)
+                        #expect(phase2Start.duration(to: .now) < .seconds(2))
+                        #expect(cancelledHungScans == 0)
+                    } catch {
+                        await viewer.disconnect()
+                        await host.disconnect()
+                        throw error
+                    }
+                    await viewer.disconnect()
+                    await host.disconnect()
+                } catch {
+                    await app.server.shutdown()
+                    try await app.asyncShutdown()
+                    throw error
+                }
+                await app.server.shutdown()
+                try await app.asyncShutdown()
+            }
+        }
+
+        @Test("Expired hung directory scans cancel on readDeadline and recover without reconnecting")
+        func expiredHungDirectoryScansReleaseHostSlotsWithoutReconnect() async throws {
+            try await TestAppVersionOverride.withVersion("3.1.51") {
+                let relay = PhraseTestRelay()
+                let app = try await Application.make(.testing)
+                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
+                    ws.onBinary { ws, bytes in
+                        let data = Data(bytes.readableBytesView)
+                        Task { await relay.receive(data, from: ws) }
+                    }
+                }
+                try await app.asyncBoot()
+                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                do {
+                    let port = try #require(app.http.server.shared.localAddress?.port)
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
+                    let host = ConnectedViewer(pairedViewer: .init(
+                        id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
+                    ), e2eeService: hostEncryption)
+                    let tmux = TmuxService(tmuxPath: "/must/not/run")
+                    let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+                    let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+                    let connections = HostTerminalConnections()
+                    let streams = TerminalStreamService(streamSender: connections, paneStreamManager: panes)
+                    let executor = TmuxCommandExecutor(tmuxService: tmux)
+                    host.configureTerminalRuntime(streams, executor: executor, connections: connections)
+
+                    let connection = ViewerConnection(pairedDevice: .init(
+                        id: "pair", hostName: "Host", username: "test", partnerPublicKey: hostEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: hostEncryption.keyId
+                    ), e2eeService: viewerEncryption)
+                    let viewer = connection.relayClient
+
+                    var hungInvocationCounts: [String: Int] = [:]
+                    var cancelledHungScans = 0
+                    host.onSessionStateRequest = {
+                        .init(pairId: "", paneStates: [:], supportsDirectoryBrowsing: true)
+                    }
+                    host.onCommand = { command in
+                        guard case let .listSessionDirectories(spec) = command.command else {
+                            return .success(for: command.id)
+                        }
+                        if spec.path.hasPrefix("/mnt/hung") {
+                            hungInvocationCounts[spec.path, default: 0] += 1
+                            do {
+                                try await Task.sleep(for: .seconds(30))
+                            } catch {
+                                cancelledHungScans += 1
+                                return nil
+                            }
+                        }
+                        return .init(
+                            commandId: command.id,
+                            success: true,
+                            directoryListing: .init(directory: spec.path, parentDirectory: "/", isExactDirectory: true, entries: [])
+                        )
+                    }
+
+                    await host.connect(serverURL: url, deviceId: "host", deviceName: "Host", username: "test", publicKey: hostEncryption.publicKey.base64EncodedString(), publicKeyId: hostEncryption.keyId)
+                    do {
+                        await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
+                        try await waitUntil { host.isViewerConnected && viewer.isHostConnected }
+
+                        for index in 1...4 {
+                            let path = "/mnt/hung-\(index)"
+                            let task = Task {
+                                await viewer.sendCommand(ListRoomDirectories(path: path), paneId: "", timeout: 0.3)
+                            }
+                            try await waitUntil { hungInvocationCounts[path] == 1 }
+                            task.cancel()
+                            _ = await task.value
+                        }
+
+                        try await waitUntil { cancelledHungScans == 4 }
+                        let recovered = try await viewer.sendCommand(ListRoomDirectories(path: "/Host/after-timeout"), paneId: "", timeout: 2).get()
+                        #expect(recovered.directoryListing?.directory == "/Host/after-timeout")
+                    } catch {
+                        await viewer.disconnect()
+                        await host.disconnect()
+                        throw error
+                    }
+                    await viewer.disconnect()
+                    await host.disconnect()
+                } catch {
+                    await app.server.shutdown()
+                    try await app.asyncShutdown()
+                    throw error
+                }
+                await app.server.shutdown()
+                try await app.asyncShutdown()
+            }
+        }
+
+        @Test("Six uncancelled same-path directory requests share one Host scan and overflow rejects explicitly without silent drops")
+        func samePathDirectoryCoalescingRepliesToAllAndRejectsOverflowExplicitly() async throws {
+            // Direct queue check: overflow rejects explicitly (returns false) and never drops earlier waiters.
+            let queue = DirectoryListingCommandQueue(limit: 4, maxWaitersPerKey: 2)
+            let spec = ListRoomDirectories(path: "/Host/shared")
+            let (unitGate, releaseUnit) = AsyncStream<Void>.makeStream()
+            defer { releaseUnit.finish() }
+            var unitExecutions = 0
+            var receivedIDs: [UUID] = []
+            let first = CommandMessage(paneId: "", command: spec.commandType)
+            let second = CommandMessage(paneId: "", command: spec.commandType)
+            let overflow = CommandMessage(paneId: "", command: spec.commandType)
+            let admittedFirst = queue.enqueue(first, spec: spec, deadline: .now + .seconds(5), execute: { command in
+                unitExecutions += 1
+                for await _ in unitGate {
+                    break
+                }
+                return CommandResponseMessage(
+                    commandId: command.id,
+                    success: true,
+                    directoryListing: .init(directory: "/Host/shared", parentDirectory: "/Host", isExactDirectory: true, entries: [])
+                )
+            }, reply: { receivedIDs.append($0.commandId) })
+            let admittedSecond = queue.enqueue(second, spec: spec, deadline: .now + .seconds(5), execute: { _ in
+                Issue.record("Coalesced second waiter must not start a duplicate scan")
+                return nil
+            }, reply: { receivedIDs.append($0.commandId) })
+            let admittedOverflow = queue.enqueue(overflow, spec: spec, deadline: .now + .seconds(5), execute: { _ in
+                Issue.record("Rejected overflow waiter must not start a scan")
+                return nil
+            }, reply: { _ in
+                Issue.record("Rejected overflow waiter must not receive a coalesced reply")
+            })
+            #expect(admittedFirst)
+            #expect(admittedSecond)
+            #expect(!admittedOverflow)
+            try await waitUntil { unitExecutions == 1 }
+            releaseUnit.finish()
+            try await waitUntil { receivedIDs.count == 2 }
+            #expect(receivedIDs == [first.id, second.id])
+
+            // End-to-end check: 6 concurrent uncancelled requests for the same path share 1 Host scan and all 6 succeed.
+            try await TestAppVersionOverride.withVersion("3.1.51") {
+                let relay = PhraseTestRelay()
+                let app = try await Application.make(.testing)
+                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
+                    ws.onBinary { ws, bytes in
+                        let data = Data(bytes.readableBytesView)
+                        Task { await relay.receive(data, from: ws) }
+                    }
+                }
+                try await app.asyncBoot()
+                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                do {
+                    let port = try #require(app.http.server.shared.localAddress?.port)
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
+                    let host = ConnectedViewer(pairedViewer: .init(
+                        id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
+                    ), e2eeService: hostEncryption)
+                    let tmux = TmuxService(tmuxPath: "/must/not/run")
+                    let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+                    let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+                    let connections = HostTerminalConnections()
+                    let streams = TerminalStreamService(streamSender: connections, paneStreamManager: panes)
+                    let executor = TmuxCommandExecutor(tmuxService: tmux)
+                    host.configureTerminalRuntime(streams, executor: executor, connections: connections)
+
+                    let connection = ViewerConnection(pairedDevice: .init(
+                        id: "pair", hostName: "Host", username: "test", partnerPublicKey: hostEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: hostEncryption.keyId
+                    ), e2eeService: viewerEncryption)
+                    let viewer = connection.relayClient
+
+                    let (scanGate, releaseScan) = AsyncStream<Void>.makeStream()
+                    defer { releaseScan.finish() }
+                    var hostScanCount = 0
+                    host.onSessionStateRequest = {
+                        .init(
+                            pairId: "",
+                            paneStates: [:],
+                            supportsDirectoryBrowsing: true,
+                            fileRequestConcurrencyLimit: FileBrowserLimits.expandedConcurrentRequests
+                        )
+                    }
+                    host.onCommand = { command in
+                        guard case let .listSessionDirectories(spec) = command.command else {
+                            return .success(for: command.id)
+                        }
+                        hostScanCount += 1
+                        for await _ in scanGate {
+                            break
+                        }
+                        return .init(
+                            commandId: command.id,
+                            success: true,
+                            directoryListing: .init(directory: spec.path, parentDirectory: "/Host", isExactDirectory: true, entries: [])
+                        )
+                    }
+
+                    await host.connect(serverURL: url, deviceId: "host", deviceName: "Host", username: "test", publicKey: hostEncryption.publicKey.base64EncodedString(), publicKeyId: hostEncryption.keyId)
+                    do {
+                        await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
+                        try await waitUntil { host.isViewerConnected && viewer.isHostConnected }
+
+                        let tasks = (0..<6).map { _ in
+                            Task {
+                                await viewer.sendCommand(ListRoomDirectories(path: "/Host/shared"), paneId: "", timeout: 5)
+                            }
+                        }
+                        try await waitUntil { hostScanCount == 1 }
+                        try await Task.sleep(for: .milliseconds(80))
+                        #expect(hostScanCount == 1)
+
+                        releaseScan.finish()
+                        for task in tasks {
+                            let response = try await task.value.get()
+                            #expect(response.success)
+                            #expect(response.directoryListing?.directory == "/Host/shared")
+                        }
+                        #expect(hostScanCount == 1)
+                    } catch {
+                        releaseScan.finish()
+                        await viewer.disconnect()
+                        await host.disconnect()
+                        throw error
+                    }
+                    await viewer.disconnect()
+                    await host.disconnect()
+                } catch {
+                    await app.server.shutdown()
+                    try await app.asyncShutdown()
+                    throw error
+                }
+                await app.server.shutdown()
+                try await app.asyncShutdown()
+            }
+        }
+
+        @Test("Slow ordinary commands on HostTerminalConnection do not head-of-line block directory listings")
+        func slowOrdinaryCommandDoesNotHeadOfLineBlockDirectoryListing() async throws {
+            try await TestAppVersionOverride.withVersion("3.1.51") {
+                let relay = PhraseTestRelay()
+                let app = try await Application.make(.testing)
+                app.webSocket("api", "ws", maxFrameSize: .init(integerLiteral: RelayPayloadLimits.maxWebSocketFrameBytes)) { _, ws in
+                    ws.onBinary { ws, bytes in
+                        let data = Data(bytes.readableBytesView)
+                        Task { await relay.receive(data, from: ws) }
+                    }
+                }
+                try await app.asyncBoot()
+                try await app.server.start(address: .hostname("127.0.0.1", port: 0))
+                do {
+                    let port = try #require(app.http.server.shared.localAddress?.port)
+                    let url = try #require(URL(string: "ws://127.0.0.1:\(port)"))
+                    let hostEncryption = try await encryption(), viewerEncryption = try await encryption()
+                    let host = ConnectedViewer(pairedViewer: .init(
+                        id: "pair", deviceName: "Viewer", partnerPublicKey: viewerEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: viewerEncryption.keyId
+                    ), e2eeService: hostEncryption)
+                    let tmux = TmuxService(tmuxPath: "/must/not/run")
+                    let controls = TmuxControlClientManager(tmuxPath: "/must/not/run")
+                    let panes = PaneStreamManager(tmuxService: tmux, controlClientManager: controls)
+                    let connections = HostTerminalConnections()
+                    let streams = TerminalStreamService(streamSender: connections, paneStreamManager: panes)
+                    let executor = TmuxCommandExecutor(tmuxService: tmux)
+                    host.configureTerminalRuntime(streams, executor: executor, connections: connections)
+
+                    let connection = ViewerConnection(pairedDevice: .init(
+                        id: "pair", hostName: "Host", username: "test", partnerPublicKey: hostEncryption.publicKey.base64EncodedString(), partnerPublicKeyId: hostEncryption.keyId
+                    ), e2eeService: viewerEncryption)
+                    let viewer = connection.relayClient
+
+                    var currentRelease: AsyncStream<Void>.Continuation?
+                    var blockedCommandID: UUID?
+                    var finishedCommandIDs: Set<UUID> = []
+                    host.onSessionStateRequest = {
+                        .init(pairId: "", paneStates: [:], supportsDirectoryBrowsing: true)
+                    }
+                    host.onCommand = { command in
+                        if case let .listSessionDirectories(spec) = command.command {
+                            return .init(
+                                commandId: command.id,
+                                success: true,
+                                directoryListing: .init(directory: spec.path, parentDirectory: "/Host", isExactDirectory: true, entries: [])
+                            )
+                        }
+                        let (gate, release) = AsyncStream<Void>.makeStream()
+                        currentRelease = release
+                        blockedCommandID = command.id
+                        for await _ in gate {
+                            break
+                        }
+                        finishedCommandIDs.insert(command.id)
+                        return .success(for: command.id)
+                    }
+
+                    await host.connect(serverURL: url, deviceId: "host", deviceName: "Host", username: "test", publicKey: hostEncryption.publicKey.base64EncodedString(), publicKeyId: hostEncryption.keyId)
+                    do {
+                        await connect(viewer, url: url, encryption: viewerEncryption, hostEncryption: hostEncryption)
+                        try await waitUntil { host.isViewerConnected && viewer.isHostConnected }
+
+                        let ordinaryCommands: [(String, @MainActor () async -> Result<CommandResponseMessage, Error>)] = [
+                            ("createTmuxSession", {
+                                await viewer.sendCommand(
+                                    CreateTmuxSession(sessionName: "slow-room", width: 80, height: 24, workingDirectory: "/Host"),
+                                    paneId: "",
+                                    timeout: 10
+                                )
+                            }),
+                            ("checkRunningProcesses", {
+                                await viewer.sendCommand(CheckRunningProcesses(target: .session("slow-room")), paneId: "", timeout: 10)
+                            }),
+                            ("sendDroppedFiles", {
+                                await viewer.sendCommand(SendDroppedFiles(files: [.init(name: "drop.txt", data: Data("hi".utf8))]), paneId: "%1", timeout: 10)
+                            }),
+                        ]
+
+                        for (label, sendOrdinary) in ordinaryCommands {
+                            blockedCommandID = nil
+                            let slowTask = Task { await sendOrdinary() }
+                            try await waitUntil { blockedCommandID != nil }
+                            let stalledID = try #require(blockedCommandID)
+
+                            // Directory listing must overtake the blocked ordinary command on HostTerminalConnection.
+                            let dirResponse = try await viewer.sendCommand(
+                                ListRoomDirectories(path: "/Host/\(label)"),
+                                paneId: "",
+                                timeout: 5
+                            ).get()
+                            #expect(dirResponse.success)
+                            #expect(dirResponse.directoryListing?.directory == "/Host/\(label)")
+                            #expect(!finishedCommandIDs.contains(stalledID))
+
+                            currentRelease?.finish()
+                            currentRelease = nil
+                            let slowResponse = try await slowTask.value.get()
+                            #expect(slowResponse.success)
+                            #expect(finishedCommandIDs.contains(stalledID))
+                        }
+                    } catch {
+                        currentRelease?.finish()
+                        await viewer.disconnect()
+                        await host.disconnect()
+                        throw error
+                    }
+                    await viewer.disconnect()
+                    await host.disconnect()
+                } catch {
+                    await app.server.shutdown()
+                    try await app.asyncShutdown()
+                    throw error
+                }
+                await app.server.shutdown()
+                try await app.asyncShutdown()
+            }
+        }
     #endif
 
     private func connect(_ viewer: ViewerRelayClient, url: URL, encryption: E2EEService, hostEncryption: E2EEService) async {

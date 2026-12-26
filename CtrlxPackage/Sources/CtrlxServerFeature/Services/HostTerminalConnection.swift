@@ -12,6 +12,7 @@ actor HostTerminalConnection {
     private let streams: TerminalStreamService?
     private let executor: TmuxCommandExecutor?
     private let deliver: @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?, ContinuousClock.Instant) async -> Void
+    private let deliverDirectory: @MainActor @Sendable (CommandMessage, ListRoomDirectories, UUID, ContinuousClock.Instant?) async -> Void
     private let failed: @MainActor @Sendable () async -> Void
     private var active = true
     private var suspension: Task<Void, Never>?
@@ -47,6 +48,7 @@ actor HostTerminalConnection {
     private var uiBytes = 0
     private var maxUIBytes = 4 * 1_024 * 1_024
     private var uiWorker: Task<Void, Never>?
+    private var directoryDeliveries: [UUID: Task<Void, Never>] = [:]
     private var commands: [(CommandMessage, ContinuousClock.Instant, Int, Bool)] = []
     private var commandBytes = 0
     private var commandWorker: Task<Void, Never>?
@@ -66,6 +68,7 @@ actor HostTerminalConnection {
         pingInterval: Int,
         pongTimeout: Int,
         deliver: @escaping @MainActor @Sendable (WebSocketMessage, UUID, ContinuousClock.Instant?, ContinuousClock.Instant) async -> Void,
+        deliverDirectory: @escaping @MainActor @Sendable (CommandMessage, ListRoomDirectories, UUID, ContinuousClock.Instant?) async -> Void = { _, _, _, _ in },
         failed: @escaping @MainActor @Sendable () async -> Void,
         fitCommitted: @escaping @MainActor @Sendable () async -> Void,
         selectionCommitted: @escaping @MainActor @Sendable () async -> Void = { }
@@ -79,6 +82,7 @@ actor HostTerminalConnection {
         self.streams = streams
         self.executor = executor
         self.deliver = deliver
+        self.deliverDirectory = deliverDirectory
         self.failed = failed
         self.fitCommitted = fitCommitted
         self.selectionCommitted = selectionCommitted
@@ -164,6 +168,24 @@ actor HostTerminalConnection {
                     commandBytes += size
                     commands.append((command, receivedAt, size, executor.admitTerminalInput(command, receivedAt: receivedAt)))
                     startCommands()
+                } else if
+                    authenticated, ready, case let .command(command) = decrypted,
+                    case let .listSessionDirectories(spec) = command.command {
+                    // Read-only directory listings bypass the serial UI worker so an earlier
+                    // slow ordinary command cannot head-of-line block directory browsing.
+                    guard directoryDeliveries.count < 64, directoryDeliveries[command.id] == nil else {
+                        _ = enqueueEncrypted(.commandResponse(.failure(for: command.id, error: FileBrowserLimits.busyError)))
+                        continue
+                    }
+                    let requestEpoch = epoch
+                    let deadline = command.readDeadline
+                    let deliveryID = command.id
+                    directoryDeliveries[deliveryID] = Task { [weak self, deliverDirectory] in
+                        if !Task.isCancelled, await self?.isReadyForDirectory(epoch: requestEpoch) == true {
+                            await deliverDirectory(command, spec, requestEpoch, deadline)
+                        }
+                        await self?.finishDirectoryDelivery(deliveryID)
+                    }
                 } else {
                     let size = try RelayPayloadLimits.encodeFrame(message).count
                     guard uiMessages.count < 1_024, uiBytes + size <= maxUIBytes else {
@@ -281,6 +303,14 @@ actor HostTerminalConnection {
         if commandToken == token {
             commandWorker = nil
         }
+    }
+
+    private func finishDirectoryDelivery(_ id: UUID) {
+        directoryDeliveries.removeValue(forKey: id)
+    }
+
+    private func isReadyForDirectory(epoch requestEpoch: UUID) -> Bool {
+        active && ready && epoch == requestEpoch
     }
 
     private func startUI() {
@@ -454,6 +484,10 @@ actor HostTerminalConnection {
         commandWorker = nil
         pendingFit = nil
         fitWorker?.cancel()
+        for task in directoryDeliveries.values {
+            task.cancel()
+        }
+        directoryDeliveries.removeAll()
         let cleanup = Task {
             await transport.reset()
             await streams?.stopStreams(for: viewerID)

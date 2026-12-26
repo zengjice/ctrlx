@@ -12,6 +12,7 @@ public struct RoomDirectoryBrowser: View {
     @State private var includeHidden = false
     @State private var retry = 0
     @State private var state = RoomDirectoryBrowseState()
+    @State private var pendingImmediatePath: String?
     @State private var creation = RoomDirectoryCreationState()
     @State private var showsFolderPrompt = false
     @State private var folderName = ""
@@ -187,16 +188,27 @@ public struct RoomDirectoryBrowser: View {
     }
 
     private func navigate(to directory: String) {
-        path = directory.hasSuffix("/") ? directory : directory + "/"
+        let normalized = directory.hasSuffix("/") ? directory : directory + "/"
+        guard normalized != path else { return }
+        pendingImmediatePath = normalized
+        path = normalized
     }
 
     private func load() async {
         let requestedQuery = query
+        let shouldDebounce = RoomDirectoryBrowseState.shouldDebounce(
+            previous: state.query,
+            next: requestedQuery,
+            immediatePath: pendingImmediatePath
+        )
+        pendingImmediatePath = nil
         let id = state.begin(requestedQuery)
-        guard source.unavailableReason == nil, RoomDirectoryPath.isValid(path) else { return }
+        guard source.unavailableReason == nil, RoomDirectoryPath.isValid(requestedQuery.path) else { return }
         do {
-            // Debounce typing, and let SwiftUI cancel when query/Host changes.
-            try await Task.sleep(for: .milliseconds(250))
+            if shouldDebounce {
+                // Debounce free-form typing; let SwiftUI cancel when query/Host changes.
+                try await Task.sleep(for: .milliseconds(250))
+            }
             let result = try await source.list(.init(path: requestedQuery.path, includeHidden: requestedQuery.includeHidden))
             try Task.checkCancellation()
             state.finish(id, listing: result)

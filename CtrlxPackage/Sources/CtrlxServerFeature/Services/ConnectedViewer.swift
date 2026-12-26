@@ -190,6 +190,7 @@ final public class ConnectedViewer: Identifiable {
     private var pendingInputCommand: Task<Void, Never>?
     @ObservationIgnored private let fileRequests = FileBrowserCommandQueue(limit: FileBrowserLimits.expandedConcurrentRequests)
     @ObservationIgnored private var fileUploads = HostFileUploads()
+    @ObservationIgnored private let directoryRequests = DirectoryListingCommandQueue(limit: 4)
     @ObservationIgnored private let browserRequests = FileBrowserCommandQueue(limit: 4)
 
     /// Serial chain for outbound encrypted messages. Encrypted sends have multiple
@@ -882,6 +883,16 @@ final public class ConnectedViewer: Identifiable {
                     self.terminalMessageEpoch = epoch
                     await self.handleWebSocketMessage(message, receivedAt: receivedAt, admittedReadDeadline: deadline)
                 },
+                deliverDirectory: { [weak self, weak task] command, spec, epoch, deadline in
+                    guard
+                        let self, let task,
+                        self.webSocketTask === task,
+                        self.isViewerConnected,
+                        self.terminalMessageEpoch == epoch
+                    else { return }
+                    self.awaitingPong = false
+                    await self.handleDirectoryListingCommand(command, spec: spec, admittedReadDeadline: deadline)
+                },
                 failed: { [weak self, weak task] in
                     guard let self, let task else { return }
                     await self.handleDisconnection(failedTask: task)
@@ -1015,6 +1026,36 @@ final public class ConnectedViewer: Identifiable {
         }
     }
 
+    private func handleDirectoryListingCommand(
+        _ command: CommandMessage,
+        spec: ListRoomDirectories,
+        admittedReadDeadline: ContinuousClock.Instant?
+    ) async {
+        guard let onCommand else { return }
+        let generation = connectionGeneration.current
+        let effectiveDeadline = admittedReadDeadline ?? command.readDeadline ?? (ContinuousClock.now + .seconds(30))
+        let replyIsCurrent: @MainActor () -> Bool = { ContinuousClock.now < effectiveDeadline }
+        if
+            !directoryRequests.enqueue(
+                command,
+                spec: spec,
+                deadline: effectiveDeadline,
+                execute: { command in
+                    guard !Task.isCancelled else { return nil }
+                    return await onCommand(command)
+                },
+                reply: { [weak self] response in
+                    guard let self, self.connectionGeneration.isCurrent(generation), replyIsCurrent() else { return }
+                    await self.enqueueEncrypted(.commandResponse(response), isValid: replyIsCurrent).value
+                }
+            ) {
+            await enqueueEncrypted(
+                .commandResponse(.failure(for: command.id, error: FileBrowserLimits.busyError)),
+                isValid: replyIsCurrent
+            ).value
+        }
+    }
+
     private func handleWebSocketMessage(_ message: WebSocketMessage, receivedAt: ContinuousClock.Instant, admittedReadDeadline: ContinuousClock.Instant? = nil) async {
         let generation = connectionGeneration.current
         // Decrypt encrypted messages first
@@ -1117,6 +1158,10 @@ final public class ConnectedViewer: Identifiable {
                     }) {
                     await sendEncrypted(.commandResponse(.failure(for: command.id, error: "Too many preview requests.")))
                 }
+                return
+            }
+            if case let .listSessionDirectories(spec) = command.command {
+                await handleDirectoryListingCommand(command, spec: spec, admittedReadDeadline: readDeadline)
                 return
             }
             if command.command.usesFileRequestQueue, let onCommand {
@@ -1763,6 +1808,7 @@ final public class ConnectedViewer: Identifiable {
         let oldUploads = fileUploads
         fileUploads = HostFileUploads()
         Task { await oldUploads.shutdown() }
+        directoryRequests.cancelAll()
         browserRequests.cancelAll()
         quickPhraseSync?.reset()
         pendingInputCommand?.cancel()
