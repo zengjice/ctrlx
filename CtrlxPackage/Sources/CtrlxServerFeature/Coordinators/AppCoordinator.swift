@@ -113,6 +113,7 @@
         @ObservationIgnored var vaultDirectoryWatcher: VaultDirectoryWatcher?
         @ObservationIgnored var hasLegacyAntigravityGeminiKey = false
         @ObservationIgnored let dashboardRefreshCoalescer = DashboardRefreshCoalescer()
+        @ObservationIgnored let managedAccountLoginGate = ManagedAccountLoginCleanupGate()
 
         public func dashboardEndpoints() -> [DashboardEndpoint] {
             dashboardEndpoints(forceRefresh: false)

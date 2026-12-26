@@ -2872,4 +2872,403 @@ struct AccountVaultCommandTests {
             )
         }
     }
+
+    @Test
+    func antigravityAccountAddInteractiveTTYFallbackAndCleanupGuards() async throws {
+        // 1. Prompt gating matrix: ONLY Antigravity default login failure on interactive TTY without --json,
+        //    excluding 0, 126/127 (exec/launch failure), and >= 128 (signal exits such as SIGHUP/SIGINT/SIGKILL/SIGTERM).
+        #expect(AccountAddCommand.shouldPromptForAntigravityLegacyFallback(
+            plugin: .antigravity, exitCode: 1, usedLegacyConsumerLogin: false,
+            jsonOutput: false, stdinIsTTY: true, stderrIsTTY: true
+        ))
+        for blockedCode in [Int32(0), 126, 127, 129, 130, 137, 143] {
+            #expect(!AccountAddCommand.shouldPromptForAntigravityLegacyFallback(
+                plugin: .antigravity, exitCode: blockedCode, usedLegacyConsumerLogin: false,
+                jsonOutput: false, stdinIsTTY: true, stderrIsTTY: true
+            ))
+        }
+        #expect(!AccountAddCommand.shouldPromptForAntigravityLegacyFallback(
+            plugin: .antigravity, exitCode: 1, usedLegacyConsumerLogin: true,
+            jsonOutput: false, stdinIsTTY: true, stderrIsTTY: true
+        ))
+        #expect(!AccountAddCommand.shouldPromptForAntigravityLegacyFallback(
+            plugin: .antigravity, exitCode: 1, usedLegacyConsumerLogin: false,
+            jsonOutput: true, stdinIsTTY: true, stderrIsTTY: true
+        ))
+        #expect(!AccountAddCommand.shouldPromptForAntigravityLegacyFallback(
+            plugin: .antigravity, exitCode: 1, usedLegacyConsumerLogin: false,
+            jsonOutput: false, stdinIsTTY: false, stderrIsTTY: true
+        ))
+        #expect(!AccountAddCommand.shouldPromptForAntigravityLegacyFallback(
+            plugin: .antigravity, exitCode: 1, usedLegacyConsumerLogin: false,
+            jsonOutput: false, stdinIsTTY: true, stderrIsTTY: false
+        ))
+        for otherPlugin in [ManagedAccountPlugin.codex, .claudeCode] {
+            #expect(!AccountAddCommand.shouldPromptForAntigravityLegacyFallback(
+                plugin: otherPlugin, exitCode: 1, usedLegacyConsumerLogin: false,
+                jsonOutput: false, stdinIsTTY: true, stderrIsTTY: true
+            ))
+        }
+
+        // Yes/No parser: plain Enter, "n", EOF, garbage all decline; only explicit y/yes accept.
+        #expect(AccountAddCommand.parseYesNoConfirmation("y"))
+        #expect(AccountAddCommand.parseYesNoConfirmation(" YES \n"))
+        #expect(!AccountAddCommand.parseYesNoConfirmation(""))
+        #expect(!AccountAddCommand.parseYesNoConfirmation("\n"))
+        #expect(!AccountAddCommand.parseYesNoConfirmation(nil))
+        #expect(!AccountAddCommand.parseYesNoConfirmation("n"))
+        #expect(!AccountAddCommand.parseYesNoConfirmation("maybe"))
+
+        let root = URL(fileURLWithPath: "/tmp/cx-agy-cli-tty-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 2. TTY failure + user presses Enter (empty) -> cleans up first dir BEFORE prompt, no retry!
+        let regDecline = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx-dec"), homeDirectory: root)
+        var declineAllocs = 0
+        var declineRuns = 0
+        var dirExistedAtPrompt = true
+        let declineOutcome = try await AccountAddCommand.performLoginWithOptionalFallback(
+            plugin: .antigravity,
+            cliCommand: "/fixture/agy",
+            inheritedEnv: ["PATH": "/usr/bin:/bin"],
+            initialUseLegacyConsumerLogin: false,
+            jsonOutput: false,
+            stdinIsTTY: true,
+            stderrIsTTY: true,
+            allocateAccount: {
+                declineAllocs += 1
+                return try regDecline.allocateAccount(pluginID: "antigravity", alias: "Gravtice")
+            },
+            runLogin: { _, _, _ in
+                declineRuns += 1
+                return 1
+            },
+            verifyLegacyConsumerIsolation: { _, _ in
+                Issue.record("Must not run legacy isolation probe when user declines")
+            },
+            promptConfirmation: { _ in
+                dirExistedAtPrompt = FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent(".cx-dec/a/g1").path
+                )
+                return ""
+            }
+        )
+        #expect(!dirExistedAtPrompt)
+        #expect(declineAllocs == 1)
+        #expect(declineRuns == 1)
+        if case let .failed(code, message) = declineOutcome {
+            #expect(code == "login_failed")
+            #expect(message.contains("--no-unified-login"))
+        } else {
+            Issue.record("Expected failed outcome when declining fallback")
+        }
+
+        // 3. TTY failure + user confirms "y" -> cleans up first dir, verifies legacy isolation (stripping
+        //    ANTIGRAVITY_GEMINI_DIR), allocates fresh dir, retries ONCE with AGY_UNIFIED_LOGIN=0, succeeds!
+        let regAccept = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx-acc"), homeDirectory: root)
+        var acceptAllocs = 0
+        var observedUnifiedEnvValues: [String?] = []
+        var legacyProbeEnvDir: String? = "sentinel"
+        var legacyProbeCalls = 0
+        let acceptOutcome = try await AccountAddCommand.performLoginWithOptionalFallback(
+            plugin: .antigravity,
+            cliCommand: "/fixture/agy",
+            inheritedEnv: ["PATH": "/usr/bin:/bin", "ANTIGRAVITY_GEMINI_DIR": "/stale/dir"],
+            initialUseLegacyConsumerLogin: false,
+            jsonOutput: false,
+            stdinIsTTY: true,
+            stderrIsTTY: true,
+            allocateAccount: {
+                acceptAllocs += 1
+                return try regAccept.allocateAccount(pluginID: "antigravity", alias: "Gravtice")
+            },
+            runLogin: { _, _, env in
+                observedUnifiedEnvValues.append(env[ManagedAccountPlugin.antigravityUnifiedLoginKey])
+                return observedUnifiedEnvValues.count == 1 ? 1 : 0
+            },
+            verifyLegacyConsumerIsolation: { _, env in
+                legacyProbeCalls += 1
+                legacyProbeEnvDir = env["ANTIGRAVITY_GEMINI_DIR"]
+            },
+            promptConfirmation: { _ in "y" }
+        )
+        #expect(acceptAllocs == 2)
+        #expect(legacyProbeCalls == 1)
+        #expect(legacyProbeEnvDir == nil)
+        #expect(observedUnifiedEnvValues == [nil, "0"])
+        if case let .succeeded(profile, usedLegacy) = acceptOutcome {
+            #expect(usedLegacy)
+            #expect(FileManager.default.fileExists(atPath: profile.path))
+        } else {
+            Issue.record("Expected succeeded outcome after accepting TTY fallback")
+        }
+
+        // 4. TTY failure + user confirms "y" + legacy isolation fails -> blocks BEFORE second allocation!
+        let regIsoFail = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx-isofail"), homeDirectory: root)
+        var isoFailAllocs = 0
+        let isoFailOutcome = try await AccountAddCommand.performLoginWithOptionalFallback(
+            plugin: .antigravity,
+            cliCommand: "/fixture/agy",
+            inheritedEnv: ["PATH": "/usr/bin:/bin"],
+            initialUseLegacyConsumerLogin: false,
+            jsonOutput: false,
+            stdinIsTTY: true,
+            stderrIsTTY: true,
+            allocateAccount: {
+                isoFailAllocs += 1
+                return try regIsoFail.allocateAccount(pluginID: "antigravity", alias: "Gravtice")
+            },
+            runLogin: { _, _, _ in 1 },
+            verifyLegacyConsumerIsolation: { _, _ in
+                throw VaultError.processFailure("legacy consumer isolation failed")
+            },
+            promptConfirmation: { _ in "yes" }
+        )
+        #expect(isoFailAllocs == 1)
+        if case let .failed(code, message) = isoFailOutcome {
+            #expect(code == VaultError.processFailure("").errorCode)
+            #expect(code == "vault_process_error")
+            #expect(message.contains("legacy consumer isolation failed"))
+        } else {
+            Issue.record("Expected isolation failure to block fallback allocation")
+        }
+
+        // 5. TTY failure + user confirms "y" + retry ALSO fails -> cleans up retry dir, strictly 1 retry (no loop)!
+        let regRetryFail = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx-rf"), homeDirectory: root)
+        var retryFailRuns = 0
+        var promptCalls = 0
+        let retryFailOutcome = try await AccountAddCommand.performLoginWithOptionalFallback(
+            plugin: .antigravity,
+            cliCommand: "/fixture/agy",
+            inheritedEnv: ["PATH": "/usr/bin:/bin"],
+            initialUseLegacyConsumerLogin: false,
+            jsonOutput: false,
+            stdinIsTTY: true,
+            stderrIsTTY: true,
+            allocateAccount: { try regRetryFail.allocateAccount(pluginID: "antigravity", alias: "Gravtice") },
+            runLogin: { _, _, _ in
+                retryFailRuns += 1
+                return 1
+            },
+            verifyLegacyConsumerIsolation: { _, _ in },
+            promptConfirmation: { _ in
+                promptCalls += 1
+                return "y"
+            }
+        )
+        #expect(promptCalls == 1)
+        #expect(retryFailRuns == 2)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".cx-rf/a/g1").path))
+        if case let .failed(code, message) = retryFailOutcome {
+            #expect(code == "login_failed")
+            #expect(!message.contains("--no-unified-login"))
+        } else {
+            Issue.record("Expected failed outcome when retry fails")
+        }
+
+        // 6. Cleanup failure after first attempt MUST stop immediately without prompting or retrying!
+        let regCleanupFail = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx-cf"), homeDirectory: root)
+        var cleanupFailAllocs = 0
+        var cleanupFailPrompts = 0
+        var cleanupFailRuns = 0
+        let cleanupFailOutcome = try await AccountAddCommand.performLoginWithOptionalFallback(
+            plugin: .antigravity,
+            cliCommand: "/fixture/agy",
+            inheritedEnv: ["PATH": "/usr/bin:/bin"],
+            initialUseLegacyConsumerLogin: false,
+            jsonOutput: false,
+            stdinIsTTY: true,
+            stderrIsTTY: true,
+            allocateAccount: {
+                cleanupFailAllocs += 1
+                return try regCleanupFail.allocateAccount(pluginID: "antigravity", alias: "Gravtice")
+            },
+            runLogin: { _, _, _ in
+                cleanupFailRuns += 1
+                return 1
+            },
+            verifyLegacyConsumerIsolation: { _, _ in
+                Issue.record("Must not verify or retry after cleanup failure")
+            },
+            cleanupDirectory: { _ in "Operation not permitted" },
+            promptConfirmation: { _ in
+                cleanupFailPrompts += 1
+                return "y"
+            }
+        )
+        #expect(cleanupFailAllocs == 1)
+        #expect(cleanupFailRuns == 1)
+        #expect(cleanupFailPrompts == 0)
+        if case let .failed(code, message) = cleanupFailOutcome {
+            #expect(code == "login_failed")
+            #expect(message.contains("Operation not permitted"))
+            #expect(message.contains("Remove it manually"))
+        } else {
+            Issue.record("Expected failed outcome on cleanup error")
+        }
+
+        // 6b. Thrown launch error + cleanup failure also surfaces the leftover path cleanly without retrying.
+        let regThrowCleanup = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx-tc"), homeDirectory: root)
+        let throwCleanupOutcome = try await AccountAddCommand.performLoginWithOptionalFallback(
+            plugin: .antigravity,
+            cliCommand: "/fixture/agy",
+            inheritedEnv: ["PATH": "/usr/bin:/bin"],
+            initialUseLegacyConsumerLogin: false,
+            jsonOutput: false,
+            stdinIsTTY: true,
+            stderrIsTTY: true,
+            allocateAccount: { try regThrowCleanup.allocateAccount(pluginID: "antigravity", alias: "Gravtice") },
+            runLogin: { _, _, _ in throw VaultError.processFailure("spawn failed") },
+            verifyLegacyConsumerIsolation: { _, _ in Issue.record("Must not verify after launch error") },
+            cleanupDirectory: { _ in "Directory busy" },
+            promptConfirmation: { _ in Issue.record("Must not prompt after launch error"); return "y" }
+        )
+        if case let .failed(code, message) = throwCleanupOutcome {
+            #expect(code == "login_failed")
+            #expect(message.contains("spawn failed"))
+            #expect(message.contains("Directory busy"))
+            #expect(message.contains("Remove it manually"))
+        } else {
+            Issue.record("Expected failed outcome surfacing cleanup error after thrown launch error")
+        }
+
+        // 7. Non-TTY and --json modes NEVER prompt even on Antigravity exit code 1.
+        for (isJSON, isTTY) in [(true, true), (false, false)] {
+            let regNoPrompt = AccountRegistry(
+                ctrlxRootDirectory: root.appendingPathComponent(".cx-np-\(isJSON)-\(isTTY)"),
+                homeDirectory: root
+            )
+            var prompts = 0
+            let noPromptOutcome = try await AccountAddCommand.performLoginWithOptionalFallback(
+                plugin: .antigravity,
+                cliCommand: "/fixture/agy",
+                inheritedEnv: ["PATH": "/usr/bin:/bin"],
+                initialUseLegacyConsumerLogin: false,
+                jsonOutput: isJSON,
+                stdinIsTTY: isTTY,
+                stderrIsTTY: isTTY,
+                allocateAccount: { try regNoPrompt.allocateAccount(pluginID: "antigravity", alias: "Gravtice") },
+                runLogin: { _, _, _ in 1 },
+                verifyLegacyConsumerIsolation: { _, _ in },
+                promptConfirmation: { _ in
+                    prompts += 1
+                    return "y"
+                }
+            )
+            #expect(prompts == 0)
+            if case let .failed(code, _) = noPromptOutcome {
+                #expect(code == "login_failed")
+            } else {
+                Issue.record("Expected failed outcome without prompt")
+            }
+        }
+
+        // 8. R01: Registration failure for BOTH non-VaultError (Foundation I/O / DecodingError) and VaultError
+        //    surfaces the original error, leftover directory path, and cleanup failure reason without swallowing it,
+        //    while preserving clean VaultError codes and single cleanup on !probe.loggedIn.
+        let regProfile = ManagedAccountProfile(
+            id: "g9",
+            pluginID: "antigravity",
+            alias: "Gravtice",
+            path: root.appendingPathComponent("reg-dir").path
+        )
+        let signedInProbe = ProbedAccountIdentity(
+            loggedIn: true,
+            hint: "org-free@example.test",
+            identityKey: "google::org-free@example.test"
+        )
+        let defaultProbe = ProbedAccountIdentity(loggedIn: false, hint: nil, identityKey: nil)
+
+        // 8a. Non-VaultError (e.g. corrupt accounts.json DecodingError / I/O error) + cleanup failure.
+        var nonVaultCleanups = 0
+        let nonVaultOutcome = AccountAddCommand.finalizeAccountRegistration(
+            plugin: .antigravity,
+            profile: regProfile,
+            skipLogin: false,
+            probeProfile: { signedInProbe },
+            probeDefault: { defaultProbe },
+            register: { _, _ in
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileWriteNoPermissionError,
+                    userInfo: [NSLocalizedDescriptionKey: "accounts.json is read-only"]
+                )
+            },
+            cleanupDirectory: { path in
+                nonVaultCleanups += 1
+                #expect(path == regProfile.path)
+                return "Operation not permitted"
+            }
+        )
+        #expect(nonVaultCleanups == 1)
+        if case let .failed(code, message) = nonVaultOutcome {
+            #expect(code == "account_registration_failed")
+            #expect(message.contains("accounts.json is read-only"))
+            #expect(message.contains(regProfile.path))
+            #expect(message.contains("Operation not permitted"))
+        } else {
+            Issue.record("Expected non-VaultError registration failure to surface cleanup error")
+        }
+
+        // 8b. Non-VaultError with clean removal reports original error cleanly.
+        let nonVaultCleanOutcome = AccountAddCommand.finalizeAccountRegistration(
+            plugin: .antigravity,
+            profile: regProfile,
+            skipLogin: true,
+            probeProfile: { signedInProbe },
+            probeDefault: { defaultProbe },
+            register: { _, _ in
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "corrupt accounts.json"))
+            },
+            cleanupDirectory: { _ in nil }
+        )
+        if case let .failed(code, message) = nonVaultCleanOutcome {
+            #expect(code == "account_registration_failed")
+            #expect(!message.contains("could not clean up"))
+        } else {
+            Issue.record("Expected failed outcome on corrupt accounts.json")
+        }
+
+        // 8c. Preserved paths: VaultError.duplicateAccount keeps its exact errorCode,
+        //     and !probe.loggedIn cleans up exactly once with code "login_not_verified".
+        let dupOutcome = AccountAddCommand.finalizeAccountRegistration(
+            plugin: .antigravity,
+            profile: regProfile,
+            skipLogin: false,
+            probeProfile: { signedInProbe },
+            probeDefault: { defaultProbe },
+            register: { _, _ in
+                throw VaultError.duplicateAccount(existingAlias: "Default", existingPath: "/tmp/default")
+            },
+            cleanupDirectory: { _ in "Directory busy" }
+        )
+        if case let .failed(code, message) = dupOutcome {
+            #expect(code == VaultError.duplicateAccount(existingAlias: "Default", existingPath: "/tmp/default").errorCode)
+            #expect(message.contains(regProfile.path))
+            #expect(message.contains("Directory busy"))
+        } else {
+            Issue.record("Expected duplicateAccount failure")
+        }
+
+        var unverifiedCleanups = 0
+        let unverifiedOutcome = AccountAddCommand.finalizeAccountRegistration(
+            plugin: .antigravity,
+            profile: regProfile,
+            skipLogin: false,
+            probeProfile: { ProbedAccountIdentity(loggedIn: false, hint: nil, identityKey: nil) },
+            probeDefault: { defaultProbe },
+            register: { _, _ in Issue.record("Must not register when not logged in") },
+            cleanupDirectory: { _ in
+                unverifiedCleanups += 1
+                return nil
+            }
+        )
+        #expect(unverifiedCleanups == 1)
+        if case let .failed(code, _) = unverifiedOutcome {
+            #expect(code == "login_not_verified")
+        } else {
+            Issue.record("Expected login_not_verified outcome")
+        }
+    }
 }

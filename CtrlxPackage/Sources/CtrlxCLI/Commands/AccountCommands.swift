@@ -26,7 +26,7 @@ struct AccountAddCommand: AsyncParsableCommand {
     @Argument(help: "Human-friendly alias (e.g. work, personal)") var alias: String
     @Option(name: .long, help: "Override CLI executable path") var command: String?
     @Flag(name: .customLong("skip-login"), help: "Allocate and register without launching interactive login (for scripted verification)") var skipLogin = false
-    @Flag(name: .customLong("no-unified-login"), help: "Antigravity only: use standard consumer Google OAuth (AGY_UNIFIED_LOGIN=0) for free personal accounts without a paid plan") var noUnifiedLogin = false
+    @Flag(name: .customLong("no-unified-login"), help: "Antigravity only: use standard Google OAuth (AGY_UNIFIED_LOGIN=0) for free personal or unlicensed Workspace accounts without a paid plan") var noUnifiedLogin = false
     @OptionGroup var options: GlobalOptions
 
     static func shouldUseAntigravityLegacyConsumerLogin(
@@ -70,9 +70,253 @@ struct AccountAddCommand: AsyncParsableCommand {
         usedAntigravityLegacyConsumerLogin: Bool
     ) -> String {
         if plugin == .antigravity && !usedAntigravityLegacyConsumerLogin {
-            return "\(plugin.displayName) login exited with status \(exitCode). Directory was cleaned up. If this Google account has no paid Antigravity plan (free tier), retry with --no-unified-login."
+            return "\(plugin.displayName) login exited with status \(exitCode). Directory was cleaned up. If this Google account has no paid/Workspace Antigravity plan (or organization plan lookup failed), retry with --no-unified-login."
         }
         return "\(plugin.displayName) login exited with status \(exitCode). Directory was cleaned up."
+    }
+
+    static func shouldPromptForAntigravityLegacyFallback(
+        plugin: ManagedAccountPlugin,
+        exitCode: Int32,
+        usedLegacyConsumerLogin: Bool,
+        jsonOutput: Bool,
+        stdinIsTTY: Bool,
+        stderrIsTTY: Bool
+    ) -> Bool {
+        guard plugin == .antigravity,
+              !usedLegacyConsumerLogin,
+              !jsonOutput,
+              stdinIsTTY,
+              stderrIsTTY else {
+            return false
+        }
+        // Exclude success (0), exec/launch failures (126/127), and signal exits (>= 128, e.g. SIGHUP/SIGINT/SIGTERM).
+        return exitCode > 0 && exitCode < 126
+    }
+
+    static func parseYesNoConfirmation(_ input: String?) -> Bool {
+        guard let trimmed = input?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return trimmed == "y" || trimmed == "yes"
+    }
+
+    static func cleanupFailedDirectory(
+        at path: String,
+        removeItem: (String) throws -> Void = { try FileManager.default.removeItem(atPath: $0) }
+    ) -> String? {
+        do {
+            try removeItem(path)
+            return nil
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+                return nil
+            }
+            if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+                return nil
+            }
+            return error.localizedDescription
+        }
+    }
+
+    enum LoginAttemptOutcome: Equatable {
+        case succeeded(profile: ManagedAccountProfile, usedLegacyConsumerLogin: Bool)
+        case failed(code: String, message: String)
+    }
+
+    enum RegistrationOutcome: Equatable {
+        case registered(ManagedAccountProfile)
+        case failed(code: String, message: String)
+    }
+
+    private static func registrationFailureMessage(
+        originalError: Error,
+        directoryPath: String,
+        cleanupError: String?
+    ) -> String {
+        if let cleanupError {
+            return "\(originalError.localizedDescription) Additionally, CtrlX could not clean up the temporary directory at \(directoryPath) (\(cleanupError)). Remove it manually."
+        }
+        return originalError.localizedDescription
+    }
+
+    static func finalizeAccountRegistration(
+        plugin: ManagedAccountPlugin,
+        profile: ManagedAccountProfile,
+        skipLogin: Bool,
+        probeProfile: () -> ProbedAccountIdentity,
+        probeDefault: () -> ProbedAccountIdentity,
+        register: (_ profile: ManagedAccountProfile, _ defaultIdentityKey: String?) throws -> Void,
+        cleanupDirectory: (_ path: String) -> String? = { cleanupFailedDirectory(at: $0) }
+    ) -> RegistrationOutcome {
+        var updatedProfile = profile
+        do {
+            if !skipLogin {
+                let probe = probeProfile()
+                guard probe.loggedIn else {
+                    let cleanupError = cleanupDirectory(updatedProfile.path)
+                    let message: String = if let cleanupError {
+                        "Could not verify an active \(plugin.displayName) sign-in in \(updatedProfile.path), and cleanup failed (\(cleanupError)). Remove that directory manually before retrying."
+                    } else {
+                        "Could not verify an active \(plugin.displayName) sign-in in \(updatedProfile.path). Directory was cleaned up."
+                    }
+                    return .failed(code: "login_not_verified", message: message)
+                }
+                let defaultProbe = probeDefault()
+                updatedProfile.accountHint = probe.hint
+                updatedProfile.accountIdentityKey = probe.identityKey
+                updatedProfile.lastVerifiedAt = probe.identityKey != nil ? Date() : nil
+                try register(updatedProfile, defaultProbe.identityKey)
+            } else {
+                try register(updatedProfile, nil)
+            }
+            return .registered(updatedProfile)
+        } catch let error as VaultError {
+            return .failed(
+                code: error.errorCode,
+                message: registrationFailureMessage(
+                    originalError: error,
+                    directoryPath: updatedProfile.path,
+                    cleanupError: cleanupDirectory(updatedProfile.path)
+                )
+            )
+        } catch {
+            return .failed(
+                code: "account_registration_failed",
+                message: registrationFailureMessage(
+                    originalError: error,
+                    directoryPath: updatedProfile.path,
+                    cleanupError: cleanupDirectory(updatedProfile.path)
+                )
+            )
+        }
+    }
+
+    static func performLoginWithOptionalFallback(
+        plugin: ManagedAccountPlugin,
+        cliCommand: String,
+        inheritedEnv: [String: String],
+        initialUseLegacyConsumerLogin: Bool,
+        jsonOutput: Bool,
+        stdinIsTTY: Bool,
+        stderrIsTTY: Bool,
+        allocateAccount: () throws -> ManagedAccountProfile,
+        runLogin: (_ command: String, _ arguments: [String], _ environment: [String: String]) async throws -> Int32,
+        verifyLegacyConsumerIsolation: (_ executable: String, _ environment: [String: String]) throws -> Void,
+        cleanupDirectory: (_ path: String) -> String? = { cleanupFailedDirectory(at: $0) },
+        promptConfirmation: (_ prompt: String) -> String?
+    ) async throws -> LoginAttemptOutcome {
+        let firstProfile = try allocateAccount()
+        let firstEnv = buildLoginEnvironment(
+            plugin: plugin,
+            configDirectoryPath: firstProfile.path,
+            baseEnvironment: inheritedEnv,
+            useAntigravityLegacyConsumerLogin: initialUseLegacyConsumerLogin
+        )
+        let firstArgs = plugin.managedDirectoryPrefixArguments(configDirectoryPath: firstProfile.path)
+            + plugin.loginArguments
+        let firstExit: Int32
+        do {
+            firstExit = try await runLogin(cliCommand, firstArgs, firstEnv)
+        } catch {
+            if let cleanupError = cleanupDirectory(firstProfile.path) {
+                return .failed(
+                    code: "login_failed",
+                    message: "\(error.localizedDescription) Additionally, CtrlX could not clean up the temporary directory at \(firstProfile.path) (\(cleanupError)). Remove it manually before retrying."
+                )
+            }
+            throw error
+        }
+        if firstExit == 0 {
+            return .succeeded(profile: firstProfile, usedLegacyConsumerLogin: initialUseLegacyConsumerLogin)
+        }
+
+        // Clean up the failed directory BEFORE prompting or allowing any retry so
+        // leftover credential directories are never orphaned.
+        if let cleanupError = cleanupDirectory(firstProfile.path) {
+            return .failed(
+                code: "login_failed",
+                message: "\(plugin.displayName) login exited with status \(firstExit), and CtrlX could not clean up the temporary directory at \(firstProfile.path) (\(cleanupError)). Remove it manually before retrying."
+            )
+        }
+
+        guard shouldPromptForAntigravityLegacyFallback(
+            plugin: plugin,
+            exitCode: firstExit,
+            usedLegacyConsumerLogin: initialUseLegacyConsumerLogin,
+            jsonOutput: jsonOutput,
+            stdinIsTTY: stdinIsTTY,
+            stderrIsTTY: stderrIsTTY
+        ) else {
+            return .failed(
+                code: "login_failed",
+                message: loginFailureMessage(
+                    plugin: plugin,
+                    exitCode: firstExit,
+                    usedAntigravityLegacyConsumerLogin: initialUseLegacyConsumerLogin
+                )
+            )
+        }
+
+        let prompt = "Antigravity unified login exited with status \(firstExit). If this Google account has no paid/Workspace plan (or organization plan lookup failed), retry with standard Google login (--no-unified-login)? [y/N]: "
+        guard parseYesNoConfirmation(promptConfirmation(prompt)) else {
+            return .failed(
+                code: "login_failed",
+                message: loginFailureMessage(
+                    plugin: plugin,
+                    exitCode: firstExit,
+                    usedAntigravityLegacyConsumerLogin: false
+                )
+            )
+        }
+
+        var verificationEnv = inheritedEnv
+        verificationEnv.removeValue(forKey: ManagedAccountPlugin.antigravity.homeEnvironmentVariable)
+        do {
+            try verifyLegacyConsumerIsolation(cliCommand, verificationEnv)
+        } catch let error as VaultError {
+            return .failed(code: error.errorCode, message: error.localizedDescription)
+        }
+
+        let retryProfile = try allocateAccount()
+        let retryEnv = buildLoginEnvironment(
+            plugin: plugin,
+            configDirectoryPath: retryProfile.path,
+            baseEnvironment: inheritedEnv,
+            useAntigravityLegacyConsumerLogin: true
+        )
+        let retryArgs = plugin.managedDirectoryPrefixArguments(configDirectoryPath: retryProfile.path)
+            + plugin.loginArguments
+        let retryExit: Int32
+        do {
+            retryExit = try await runLogin(cliCommand, retryArgs, retryEnv)
+        } catch {
+            if let retryCleanupError = cleanupDirectory(retryProfile.path) {
+                return .failed(
+                    code: "login_failed",
+                    message: "\(error.localizedDescription) Additionally, CtrlX could not clean up the temporary directory at \(retryProfile.path) (\(retryCleanupError)). Remove it manually before retrying."
+                )
+            }
+            throw error
+        }
+        if retryExit == 0 {
+            return .succeeded(profile: retryProfile, usedLegacyConsumerLogin: true)
+        }
+        if let retryCleanupError = cleanupDirectory(retryProfile.path) {
+            return .failed(
+                code: "login_failed",
+                message: "\(plugin.displayName) login exited with status \(retryExit), and CtrlX could not clean up the temporary directory at \(retryProfile.path) (\(retryCleanupError)). Remove it manually before retrying."
+            )
+        }
+        return .failed(
+            code: "login_failed",
+            message: loginFailureMessage(
+                plugin: plugin,
+                exitCode: retryExit,
+                usedAntigravityLegacyConsumerLogin: true
+            )
+        )
     }
 
     func run() async throws {
@@ -109,72 +353,84 @@ struct AccountAddCommand: AsyncParsableCommand {
             }
         }
         let registry = AccountRegistry()
-        var profile = try registry.allocateAccount(pluginID: plugin.pluginID, alias: alias)
-
-        do {
-            if !skipLogin {
-                let env = Self.buildLoginEnvironment(
+        var profile: ManagedAccountProfile
+        if !skipLogin {
+            let outcome: LoginAttemptOutcome
+            do {
+                outcome = try await Self.performLoginWithOptionalFallback(
                     plugin: plugin,
-                    configDirectoryPath: profile.path,
-                    baseEnvironment: inheritedEnv,
-                    useAntigravityLegacyConsumerLogin: useLegacyConsumerLogin
+                    cliCommand: cliCommand,
+                    inheritedEnv: inheritedEnv,
+                    initialUseLegacyConsumerLogin: useLegacyConsumerLogin,
+                    jsonOutput: options.json,
+                    stdinIsTTY: isatty(STDIN_FILENO) != 0,
+                    stderrIsTTY: isatty(STDERR_FILENO) != 0,
+                    allocateAccount: {
+                        try registry.allocateAccount(pluginID: plugin.pluginID, alias: alias)
+                    },
+                    runLogin: { command, arguments, environment in
+                        try await ForegroundProcessLauncher.runAndWait(
+                            command: command,
+                            arguments: arguments,
+                            environment: environment,
+                            redirectStdoutToStderr: options.json
+                        )
+                    },
+                    verifyLegacyConsumerIsolation: { executable, environment in
+                        try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                            executable: executable,
+                            environment: environment
+                        )
+                    },
+                    promptConfirmation: { prompt in
+                        FileHandle.standardError.write(Data(prompt.utf8))
+                        return readLine()
+                    }
                 )
-                let loginArgs = plugin.managedDirectoryPrefixArguments(configDirectoryPath: profile.path)
-                    + plugin.loginArguments
-                let loginExit = try await ForegroundProcessLauncher.runAndWait(
-                    command: cliCommand,
-                    arguments: loginArgs,
-                    environment: env,
-                    redirectStdoutToStderr: options.json
-                )
-                guard loginExit == 0 else {
-                    try? FileManager.default.removeItem(atPath: profile.path)
-                    try emitCLIError(
-                        code: "login_failed",
-                        message: Self.loginFailureMessage(
-                            plugin: plugin,
-                            exitCode: loginExit,
-                            usedAntigravityLegacyConsumerLogin: useLegacyConsumerLogin
-                        ),
-                        json: options.json
-                    )
-                }
-                let probe = probeAccountIdentity(
+            } catch let error as VaultError {
+                try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
+            }
+            switch outcome {
+            case let .succeeded(loggedInProfile, _):
+                profile = loggedInProfile
+            case let .failed(code, message):
+                try emitCLIError(code: code, message: message, json: options.json)
+            }
+        } else {
+            profile = try registry.allocateAccount(pluginID: plugin.pluginID, alias: alias)
+        }
+
+        let registration = Self.finalizeAccountRegistration(
+            plugin: plugin,
+            profile: profile,
+            skipLogin: skipLogin,
+            probeProfile: {
+                probeAccountIdentity(
                     plugin: plugin,
                     command: cliCommand,
                     configRoot: profile.path,
                     isDefault: false,
                     includeQuotas: false
                 )
-                guard probe.loggedIn else {
-                    try? FileManager.default.removeItem(atPath: profile.path)
-                    try emitCLIError(
-                        code: "login_not_verified",
-                        message: "Could not verify an active \(plugin.displayName) sign-in in \(profile.path). Directory was cleaned up.",
-                        json: options.json
-                    )
-                }
-                let defaultProbe = probeAccountIdentity(
+            },
+            probeDefault: {
+                probeAccountIdentity(
                     plugin: plugin,
                     command: cliCommand,
                     configRoot: plugin.defaultHomeDirectory().path,
                     isDefault: true,
                     includeQuotas: false
                 )
-                profile.accountHint = probe.hint
-                profile.accountIdentityKey = probe.identityKey
-                profile.lastVerifiedAt = probe.identityKey != nil ? Date() : nil
-                try registry.registerAccount(profile, defaultIdentityKey: defaultProbe.identityKey)
-            } else {
-                try registry.registerAccount(profile)
+            },
+            register: { updated, defaultIdentityKey in
+                try registry.registerAccount(updated, defaultIdentityKey: defaultIdentityKey)
             }
-        } catch let error as VaultError {
-            // Remove newly created empty/duplicate directory if registration failed.
-            try? FileManager.default.removeItem(atPath: profile.path)
-            try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
-        } catch {
-            try? FileManager.default.removeItem(atPath: profile.path)
-            throw error
+        )
+        switch registration {
+        case let .registered(registeredProfile):
+            profile = registeredProfile
+        case let .failed(code, message):
+            try emitCLIError(code: code, message: message, json: options.json)
         }
 
         let identityVerified = skipLogin ? false : (profile.accountIdentityKey != nil)

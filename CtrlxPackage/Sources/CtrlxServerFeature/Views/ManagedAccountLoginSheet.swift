@@ -10,6 +10,74 @@
     import Foundation
     import SwiftUI
 
+    /// Tracks in-flight login cancellation/cleanup tasks in a per-plugin FIFO
+    /// chain and records any failed temporary directory cleanup so neither an
+    /// immediate retry after Cancel nor repeated close/reopen sequences can
+    /// deadlock or allocate a second directory before prior attempts exit and
+    /// clean up.
+    @MainActor
+    final class ManagedAccountLoginCleanupGate {
+        private var blockedPathsByPlugin: [String: String] = [:]
+        private var tailTaskByPlugin: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+
+        func blockedPath(for pluginID: String) -> String? {
+            blockedPathsByPlugin[pluginID]
+        }
+
+        func hasInFlightAttempt(for pluginID: String) -> Bool {
+            tailTaskByPlugin[pluginID] != nil
+        }
+
+        @discardableResult
+        func enqueueAttempt(
+            id: UUID = UUID(),
+            for pluginID: String,
+            operation: @escaping @MainActor (_ predecessor: Task<Void, Never>?) async -> Void
+        ) -> Task<Void, Never> {
+            let predecessor = tailTaskByPlugin[pluginID]?.task
+            let task = Task { @MainActor in
+                defer {
+                    if self.tailTaskByPlugin[pluginID]?.id == id {
+                        self.tailTaskByPlugin.removeValue(forKey: pluginID)
+                    }
+                }
+                await operation(predecessor)
+            }
+            tailTaskByPlugin[pluginID] = (id: id, task: task)
+            return task
+        }
+
+        @discardableResult
+        func cleanupFailedDirectory(
+            at path: String,
+            for pluginID: String,
+            removeItem: (String) throws -> Void = { try FileManager.default.removeItem(atPath: $0) }
+        ) -> String? {
+            if let error = ManagedAccountLoginSheet.cleanupFailedLoginDirectory(at: path, removeItem: removeItem) {
+                blockedPathsByPlugin[pluginID] = path
+                return error
+            }
+            if blockedPathsByPlugin[pluginID] == path {
+                blockedPathsByPlugin.removeValue(forKey: pluginID)
+            }
+            return nil
+        }
+
+        func ensureReadyForNewAttempt(
+            for pluginID: String,
+            after predecessor: Task<Void, Never>?,
+            removeItem: (String) throws -> Void = { try FileManager.default.removeItem(atPath: $0) }
+        ) async -> (path: String, error: String)? {
+            await predecessor?.value
+            guard let blockedPath = blockedPathsByPlugin[pluginID] else { return nil }
+            if let error = ManagedAccountLoginSheet.cleanupFailedLoginDirectory(at: blockedPath, removeItem: removeItem) {
+                return (blockedPath, error)
+            }
+            blockedPathsByPlugin.removeValue(forKey: pluginID)
+            return nil
+        }
+    }
+
     /// Guided one-click native subscription login wizard for Codex, Claude Code,
     /// and Antigravity. Allocates an isolated directory (`~/.ctrlx/a/cN`, `kN`,
     /// or `gN`), runs native CLI login with scrubbed API env vars, streams output
@@ -38,13 +106,16 @@
         @State private var activeInputChannel: LoginInputChannel?
         @State private var stdinResponse = ""
         @State private var interactivePromptState = InteractivePromptState()
-        @State private var canOfferAntigravityFreeLogin = false
-        @State private var activeAttemptID = UUID()
-        @State private var allocatedPath: String?
+        @State private var antigravityFallbackOffer: AntigravityFallbackOffer = .none
+        @State private var activeAttemptID: UUID?
+        @State private var cancelledAttemptID: UUID?
+        @State private var cancelKillTask: Task<Void, Never>?
+        @State private var isSheetDismissed = false
 
         private enum Phase: Equatable {
             case ready
             case loggingIn
+            case cancelling
             case verifying
             case succeeded
             case failed
@@ -74,21 +145,29 @@
                         TextField("e.g. Work Pro, Personal, Studio Max", text: $alias)
                             .textFieldStyle(.roundedBorder)
                             .onChange(of: alias) { _, _ in
-                                canOfferAntigravityFreeLogin = false
+                                let blockedPath = plugin.flatMap { coordinator.managedAccountLoginGate.blockedPath(for: $0.pluginID) }
+                                let updated = Self.stateAfterAliasEdit(
+                                    currentOffer: antigravityFallbackOffer,
+                                    currentErrorMessage: errorMessage,
+                                    blockedCleanupDirectoryPath: blockedPath
+                                )
+                                antigravityFallbackOffer = updated.fallbackOffer
+                                errorMessage = updated.errorMessage
                             }
                             .onSubmit {
                                 if canStart {
-                                    Task { await startLogin() }
+                                    let useStandard = Self.shouldUseLegacyConsumerLoginOnAliasSubmit(offer: antigravityFallbackOffer)
+                                    launchLoginAttempt(useAntigravityLegacyConsumerLogin: useStandard)
                                 }
                             }
                             .accessibilityIdentifier("managedAccountAliasField")
                     }
                 }
 
-                if !outputLog.isEmpty || phase == .loggingIn || phase == .verifying {
+                if !outputLog.isEmpty || phase == .loggingIn || phase == .cancelling || phase == .verifying {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
-                            if phase == .loggingIn || phase == .verifying {
+                            if phase == .loggingIn || phase == .cancelling || phase == .verifying {
                                 ProgressView().controlSize(.small)
                             }
                             Text(statusHeading)
@@ -184,8 +263,11 @@
                 HStack {
                     if phase == .loggingIn {
                         Button("Cancel Login", role: .destructive) {
-                            cancelLogin()
+                            cancelLogin(dismissed: false)
                         }
+                    } else if phase == .cancelling {
+                        Button("Cancelling…") { }
+                            .disabled(true)
                     } else {
                         Button(phase == .succeeded ? "Done" : "Cancel") {
                             if phase == .succeeded {
@@ -197,23 +279,40 @@
                     }
                     Spacer()
                     if phase == .ready || phase == .failed {
-                        if canOfferAntigravityFreeLogin {
+                        switch antigravityFallbackOffer {
+                        case .primary:
                             Button("Retry") {
-                                Task { await startLogin(useAntigravityLegacyConsumerLogin: false) }
+                                launchLoginAttempt(useAntigravityLegacyConsumerLogin: false)
                             }
                             .disabled(!canStart)
                             .accessibilityIdentifier("managedAccountRetryDefaultLogin")
 
-                            Button("Continue with Free Google Login") {
-                                Task { await startLogin(useAntigravityLegacyConsumerLogin: true) }
+                            Button("Continue with Standard Google Login") {
+                                launchLoginAttempt(useAntigravityLegacyConsumerLogin: true)
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(!canStart)
                             .keyboardShortcut(.defaultAction)
-                            .accessibilityIdentifier("managedAccountFreeGoogleLogin")
-                        } else {
+                            .accessibilityIdentifier("managedAccountStandardGoogleLogin")
+
+                        case .secondary:
+                            Button("Try Standard Google Login") {
+                                launchLoginAttempt(useAntigravityLegacyConsumerLogin: true)
+                            }
+                            .disabled(!canStart)
+                            .accessibilityIdentifier("managedAccountStandardGoogleLogin")
+
+                            Button("Retry") {
+                                launchLoginAttempt(useAntigravityLegacyConsumerLogin: false)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canStart)
+                            .keyboardShortcut(.defaultAction)
+                            .accessibilityIdentifier("managedAccountRetryDefaultLogin")
+
+                        case .none:
                             Button("Start Login") {
-                                Task { await startLogin(useAntigravityLegacyConsumerLogin: false) }
+                                launchLoginAttempt(useAntigravityLegacyConsumerLogin: false)
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(!canStart)
@@ -225,10 +324,28 @@
             }
             .padding(20)
             .frame(width: 480)
+            .onAppear {
+                isSheetDismissed = false
+                if let plugin,
+                   let blockedPath = coordinator.managedAccountLoginGate.blockedPath(for: plugin.pluginID) {
+                    if coordinator.managedAccountLoginGate.hasInFlightAttempt(for: plugin.pluginID) {
+                        phase = .failed
+                        antigravityFallbackOffer = .none
+                        errorMessage = "CtrlX could not clean up the previous temporary directory at \(blockedPath). Remove it manually before retrying."
+                    } else if let cleanupError = coordinator.managedAccountLoginGate.cleanupFailedDirectory(
+                        at: blockedPath,
+                        for: plugin.pluginID
+                    ) {
+                        phase = .failed
+                        antigravityFallbackOffer = .none
+                        errorMessage = "CtrlX still cannot clean up the previous temporary directory at \(blockedPath) (\(cleanupError)). Remove it manually before retrying."
+                    }
+                }
+            }
             .onDisappear {
-                activeAttemptID = UUID()
-                if phase == .loggingIn {
-                    cancelLogin()
+                isSheetDismissed = true
+                if activeAttemptID != nil {
+                    cancelLogin(dismissed: true)
                 }
             }
         }
@@ -241,29 +358,52 @@
             switch phase {
             case .ready: "Ready"
             case .loggingIn: "Complete sign-in in the browser window…"
+            case .cancelling: "Cancelling login and cleaning up…"
             case .verifying: "Verifying account, checking duplicates, and installing CtrlX hooks…"
             case .succeeded: "Account ready"
             case .failed: "Login did not complete"
             }
         }
 
-        private func cancelLogin() {
-            activeAttemptID = UUID()
+        private func isAttemptCancelled(_ attemptID: UUID) -> Bool {
+            cancelledAttemptID == attemptID || activeAttemptID != attemptID || isSheetDismissed
+        }
+
+        private func cancelLogin(dismissed: Bool) {
+            guard let currentID = activeAttemptID else { return }
+            cancelledAttemptID = currentID
             activeInputChannel?.close()
             activeInputChannel = nil
             stdinResponse = ""
             interactivePromptState = InteractivePromptState()
-            if let proc = runningProcess, proc.isRunning {
-                proc.terminate()
+            antigravityFallbackOffer = .none
+            if !dismissed {
+                phase = .cancelling
             }
-            runningProcess = nil
-            if let allocatedPath {
-                try? FileManager.default.removeItem(atPath: allocatedPath)
-                self.allocatedPath = nil
+            if let proc = runningProcess, cancelKillTask == nil {
+                cancelKillTask = Self.terminateProcess(proc)
             }
+        }
+
+        private func finishCancelledAttempt(
+            attemptID: UUID,
+            plugin: ManagedAccountPlugin,
+            allocatedPath: String?
+        ) {
+            let cleanupError = allocatedPath.flatMap {
+                coordinator.managedAccountLoginGate.cleanupFailedDirectory(at: $0, for: plugin.pluginID)
+            }
+            if activeAttemptID == attemptID {
+                activeAttemptID = nil
+            }
+            guard !isSheetDismissed else { return }
             phase = .failed
-            canOfferAntigravityFreeLogin = false
-            errorMessage = "Sign-in was cancelled."
+            antigravityFallbackOffer = .none
+            if let cleanupError, let path = allocatedPath {
+                errorMessage = "Sign-in was cancelled, and CtrlX could not clean up the temporary directory at \(path) (\(cleanupError)). Remove it manually before retrying."
+            } else {
+                errorMessage = "Sign-in was cancelled."
+            }
         }
 
         private func sendStdinResponse() {
@@ -281,23 +421,69 @@
             }
         }
 
-        private func startLogin(useAntigravityLegacyConsumerLogin: Bool = false) async {
-            guard let plugin else { return }
+        private func launchLoginAttempt(useAntigravityLegacyConsumerLogin: Bool = false) {
+            guard let plugin,
+                  activeAttemptID == nil,
+                  phase == .ready || phase == .failed else { return }
             let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedAlias.isEmpty else { return }
 
             let attemptID = UUID()
             activeAttemptID = attemptID
+            cancelledAttemptID = nil
             errorMessage = nil
             addedSummary = nil
             hookInstallWarning = nil
             identityUnverifiedWarning = nil
             registeredProfile = nil
-            canOfferAntigravityFreeLogin = false
+            antigravityFallbackOffer = .none
             stdinResponse = ""
             interactivePromptState = InteractivePromptState()
             outputLog = ""
             phase = .loggingIn
+
+            let gate = coordinator.managedAccountLoginGate
+            gate.enqueueAttempt(id: attemptID, for: plugin.pluginID) { predecessor in
+                await runLoginAttempt(
+                    attemptID: attemptID,
+                    plugin: plugin,
+                    trimmedAlias: trimmedAlias,
+                    useAntigravityLegacyConsumerLogin: useAntigravityLegacyConsumerLogin,
+                    predecessor: predecessor
+                )
+            }
+        }
+
+        private func runLoginAttempt(
+            attemptID: UUID,
+            plugin: ManagedAccountPlugin,
+            trimmedAlias: String,
+            useAntigravityLegacyConsumerLogin: Bool,
+            predecessor: Task<Void, Never>?
+        ) async {
+            let gate = coordinator.managedAccountLoginGate
+            defer {
+                cancelKillTask?.cancel()
+                cancelKillTask = nil
+                if activeAttemptID == attemptID {
+                    activeAttemptID = nil
+                }
+            }
+
+            if let blocked = await gate.ensureReadyForNewAttempt(
+                for: plugin.pluginID,
+                after: predecessor
+            ) {
+                guard !isSheetDismissed else { return }
+                phase = .failed
+                antigravityFallbackOffer = .none
+                errorMessage = "CtrlX still cannot clean up the temporary directory at \(blocked.path) (\(blocked.error)). Remove it manually before retrying."
+                return
+            }
+            if isAttemptCancelled(attemptID) {
+                finishCancelledAttempt(attemptID: attemptID, plugin: plugin, allocatedPath: nil)
+                return
+            }
 
             let cliCommand = commandPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? plugin.defaultCommand
@@ -328,22 +514,35 @@
                         }
                     }.value
                 } catch {
-                    guard activeAttemptID == attemptID else { return }
+                    if isAttemptCancelled(attemptID) {
+                        finishCancelledAttempt(attemptID: attemptID, plugin: plugin, allocatedPath: nil)
+                        return
+                    }
                     phase = .failed
                     errorMessage = error.localizedDescription
                     return
                 }
-                guard activeAttemptID == attemptID, phase == .loggingIn else { return }
+                if isAttemptCancelled(attemptID) {
+                    finishCancelledAttempt(attemptID: attemptID, plugin: plugin, allocatedPath: nil)
+                    return
+                }
             }
 
             let registry = AccountRegistry()
             var profile: ManagedAccountProfile
             do {
                 profile = try registry.allocateAccount(pluginID: plugin.pluginID, alias: trimmedAlias)
-                allocatedPath = profile.path
             } catch {
+                if isAttemptCancelled(attemptID) {
+                    finishCancelledAttempt(attemptID: attemptID, plugin: plugin, allocatedPath: nil)
+                    return
+                }
                 phase = .failed
                 errorMessage = error.localizedDescription
+                return
+            }
+            if isAttemptCancelled(attemptID) {
+                finishCancelledAttempt(attemptID: attemptID, plugin: plugin, allocatedPath: profile.path)
                 return
             }
 
@@ -363,48 +562,56 @@
                 environment: env,
                 onProcessStarted: { process, inputChannel in
                     await MainActor.run {
-                        if activeAttemptID == attemptID, phase == .loggingIn {
+                        if !isAttemptCancelled(attemptID), phase == .loggingIn {
                             runningProcess = process
                             activeInputChannel = inputChannel
                         } else {
                             inputChannel.close()
-                            if process.isRunning {
-                                process.terminate()
-                            }
+                            cancelKillTask?.cancel()
+                            cancelKillTask = Self.terminateProcess(process)
                         }
                     }
                 },
                 onOutputChunk: { chunk in
                     await MainActor.run {
-                        guard activeAttemptID == attemptID else { return }
+                        guard !isAttemptCancelled(attemptID) else { return }
                         interactivePromptState.recordCLIOutputChunk(chunk)
                         outputLog += chunk
                     }
                 }
             )
-            guard activeAttemptID == attemptID else {
-                try? FileManager.default.removeItem(atPath: profile.path)
-                return
-            }
+            cancelKillTask?.cancel()
+            cancelKillTask = nil
             activeInputChannel?.close()
             activeInputChannel = nil
             stdinResponse = ""
             interactivePromptState = InteractivePromptState()
             runningProcess = nil
 
+            if isAttemptCancelled(attemptID) {
+                finishCancelledAttempt(attemptID: attemptID, plugin: plugin, allocatedPath: profile.path)
+                return
+            }
+
             guard loginResult.exitCode == 0 else {
-                try? FileManager.default.removeItem(atPath: profile.path)
-                allocatedPath = nil
+                let cleanupError = gate.cleanupFailedDirectory(at: profile.path, for: plugin.pluginID)
                 if phase == .loggingIn {
                     phase = .failed
-                    let diagnosis = Self.diagnoseLoginFailure(
-                        plugin: plugin,
-                        exitCode: loginResult.exitCode,
-                        output: loginResult.output,
-                        usedLegacyConsumerLogin: useAntigravityLegacyConsumerLogin
-                    )
-                    errorMessage = diagnosis.errorMessage
-                    canOfferAntigravityFreeLogin = diagnosis.offerAntigravityFreeLogin
+                    if let cleanupError {
+                        // Do not allow any retry until the failed attempt's directory
+                        // has been cleaned up cleanly.
+                        antigravityFallbackOffer = .none
+                        errorMessage = "\(plugin.displayName) login failed (exit code \(loginResult.exitCode)), and CtrlX could not clean up the temporary directory at \(profile.path) (\(cleanupError)). Remove it manually before retrying."
+                    } else {
+                        let diagnosis = Self.diagnoseLoginFailure(
+                            plugin: plugin,
+                            exitCode: loginResult.exitCode,
+                            output: loginResult.output,
+                            usedLegacyConsumerLogin: useAntigravityLegacyConsumerLogin
+                        )
+                        errorMessage = diagnosis.errorMessage
+                        antigravityFallbackOffer = diagnosis.antigravityFallbackOffer
+                    }
                 }
                 return
             }
@@ -421,15 +628,19 @@
                     effectivePath: effectivePath
                 )
             }.value
-            guard activeAttemptID == attemptID else {
-                try? FileManager.default.removeItem(atPath: profile.path)
+            if isAttemptCancelled(attemptID) {
+                finishCancelledAttempt(attemptID: attemptID, plugin: plugin, allocatedPath: profile.path)
                 return
             }
             guard probe.loggedIn else {
-                try? FileManager.default.removeItem(atPath: profile.path)
-                allocatedPath = nil
+                let cleanupError = gate.cleanupFailedDirectory(at: profile.path, for: plugin.pluginID)
                 phase = .failed
-                errorMessage = "Could not verify an active \(plugin.displayName) sign-in in \(profile.path). Complete login in the browser and try again."
+                antigravityFallbackOffer = .none
+                if let cleanupError {
+                    errorMessage = "Could not verify an active \(plugin.displayName) sign-in in \(profile.path), and cleanup failed (\(cleanupError)). Remove that directory manually before retrying."
+                } else {
+                    errorMessage = "Could not verify an active \(plugin.displayName) sign-in in \(profile.path). Complete login in the browser and try again."
+                }
                 return
             }
 
@@ -442,8 +653,8 @@
                     effectivePath: effectivePath
                 )
             }.value
-            guard activeAttemptID == attemptID else {
-                try? FileManager.default.removeItem(atPath: profile.path)
+            if isAttemptCancelled(attemptID) {
+                finishCancelledAttempt(attemptID: attemptID, plugin: plugin, allocatedPath: profile.path)
                 return
             }
 
@@ -453,17 +664,20 @@
 
             do {
                 try await coordinator.registerManagedAccount(profile, defaultIdentityKey: defaultProbe.identityKey)
-                allocatedPath = nil
                 registeredProfile = profile
             } catch {
-                try? FileManager.default.removeItem(atPath: profile.path)
-                allocatedPath = nil
-                guard activeAttemptID == attemptID else { return }
+                let cleanupError = gate.cleanupFailedDirectory(at: profile.path, for: plugin.pluginID)
+                guard !isSheetDismissed else { return }
                 phase = .failed
-                errorMessage = error.localizedDescription
+                antigravityFallbackOffer = .none
+                if let cleanupError {
+                    errorMessage = "\(error.localizedDescription) Additionally, CtrlX could not clean up the temporary directory at \(profile.path) (\(cleanupError)). Remove it manually before retrying."
+                } else {
+                    errorMessage = error.localizedDescription
+                }
                 return
             }
-            guard activeAttemptID == attemptID else { return }
+            guard !isSheetDismissed else { return }
 
             if probe.identityKey == nil {
                 identityUnverifiedWarning = "Account identity could not be verified from CLI metadata; duplicate-account detection was skipped."
@@ -500,9 +714,85 @@
             let output: String
         }
 
+        enum AntigravityFallbackOffer: Sendable, Equatable {
+            case none
+            /// High-confidence Unified Login plan/organization lookup failure:
+            /// promote Standard Google Login as the primary action.
+            case primary
+            /// Other non-cancelled Unified Login CLI failure: keep Retry primary
+            /// and expose Standard Google Login as a secondary escape hatch.
+            case secondary
+        }
+
         struct LoginFailureDiagnosis: Sendable, Equatable {
             let errorMessage: String
-            let offerAntigravityFreeLogin: Bool
+            let antigravityFallbackOffer: AntigravityFallbackOffer
+
+            var offerAntigravityFreeLogin: Bool {
+                antigravityFallbackOffer == .primary
+            }
+        }
+
+        struct AliasEditOutcome: Sendable, Equatable {
+            let fallbackOffer: AntigravityFallbackOffer
+            let errorMessage: String?
+        }
+
+        nonisolated static func stateAfterAliasEdit(
+            currentOffer: AntigravityFallbackOffer,
+            currentErrorMessage: String?,
+            blockedCleanupDirectoryPath: String?
+        ) -> AliasEditOutcome {
+            guard blockedCleanupDirectoryPath == nil else {
+                return AliasEditOutcome(fallbackOffer: .none, errorMessage: currentErrorMessage)
+            }
+            if currentOffer != .none {
+                return AliasEditOutcome(fallbackOffer: .none, errorMessage: nil)
+            }
+            return AliasEditOutcome(fallbackOffer: .none, errorMessage: currentErrorMessage)
+        }
+
+        @MainActor
+        static func terminateProcess(
+            _ process: Process,
+            sigkillGrace: Duration = .seconds(2)
+        ) -> Task<Void, Never> {
+            if process.isRunning {
+                process.terminate()
+            }
+            return Task { @MainActor in
+                try? await Task.sleep(for: sigkillGrace)
+                guard !Task.isCancelled, process.isRunning else { return }
+                let pid = process.processIdentifier
+                if pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+
+        nonisolated static func shouldUseLegacyConsumerLoginOnAliasSubmit(
+            offer: AntigravityFallbackOffer
+        ) -> Bool {
+            offer == .primary
+        }
+
+        nonisolated static func cleanupFailedLoginDirectory(
+            at path: String,
+            removeItem: (String) throws -> Void = { try FileManager.default.removeItem(atPath: $0) }
+        ) -> String? {
+            do {
+                try removeItem(path)
+                return nil
+            } catch {
+                let nsError = error as NSError
+                if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+                    return nil
+                }
+                if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+                    return nil
+                }
+                return error.localizedDescription
+            }
         }
 
         /// Tracks CLI interactive prompt readiness and safe log formatting so
@@ -609,24 +899,47 @@
             usedLegacyConsumerLogin: Bool
         ) -> LoginFailureDiagnosis {
             let summary = AntigravityAccountProbe.extractLoginFailureSummary(from: output)
-            if plugin == .antigravity,
-               !usedLegacyConsumerLogin,
-               AntigravityAccountProbe.loginOutputIndicatesNoPlanFound(output) {
-                let detail = summary ?? "no plan found for this account"
+            if plugin == .antigravity, !usedLegacyConsumerLogin {
+                // Cancellation, signal termination, and launch failure never offer Standard Google Login fallback.
+                if exitCode == 126 || exitCode == 127 || exitCode >= 128
+                    || AntigravityAccountProbe.loginOutputIndicatesCancellation(output) {
+                    if let summary, !summary.isEmpty {
+                        return LoginFailureDiagnosis(
+                            errorMessage: "\(plugin.displayName) login failed (exit code \(exitCode)): \(summary)",
+                            antigravityFallbackOffer: .none
+                        )
+                    }
+                    return LoginFailureDiagnosis(
+                        errorMessage: "\(plugin.displayName) login exited with code \(exitCode). Inspect the log above and try again.",
+                        antigravityFallbackOffer: .none
+                    )
+                }
+                if AntigravityAccountProbe.loginOutputIndicatesUnifiedPlanFailure(output) {
+                    let detail = summary ?? "no plan found for this account"
+                    return LoginFailureDiagnosis(
+                        errorMessage: "Antigravity unified login could not load a paid or Workspace plan for this Google account (\(detail)). Click \"Continue with Standard Google Login\" below to sign in without a paid plan.",
+                        antigravityFallbackOffer: .primary
+                    )
+                }
+                let detailMessage: String = if let summary, !summary.isEmpty {
+                    "\(plugin.displayName) login failed (exit code \(exitCode)): \(summary). Click \"Retry\", or click \"Try Standard Google Login\" if this account has no paid plan."
+                } else {
+                    "\(plugin.displayName) login exited with code \(exitCode). Click \"Retry\", or click \"Try Standard Google Login\" if this account has no paid plan."
+                }
                 return LoginFailureDiagnosis(
-                    errorMessage: "No paid or Workspace Antigravity plan was found for this Google account (\(detail)). If this is a free personal Google account, click \"Continue with Free Google Login\" below.",
-                    offerAntigravityFreeLogin: true
+                    errorMessage: detailMessage,
+                    antigravityFallbackOffer: .secondary
                 )
             }
             if let summary, !summary.isEmpty {
                 return LoginFailureDiagnosis(
                     errorMessage: "\(plugin.displayName) login failed (exit code \(exitCode)): \(summary)",
-                    offerAntigravityFreeLogin: false
+                    antigravityFallbackOffer: .none
                 )
             }
             return LoginFailureDiagnosis(
                 errorMessage: "\(plugin.displayName) login exited with code \(exitCode). Inspect the log above and try again.",
-                offerAntigravityFreeLogin: false
+                antigravityFallbackOffer: .none
             )
         }
 
@@ -678,7 +991,10 @@
 
             let (exitStream, exitContinuation) = AsyncStream<Int32>.makeStream()
             process.terminationHandler = { finished in
-                exitContinuation.yield(finished.terminationStatus)
+                let status: Int32 = finished.terminationReason == .uncaughtSignal
+                    ? 128 + finished.terminationStatus
+                    : finished.terminationStatus
+                exitContinuation.yield(status)
                 exitContinuation.finish()
             }
 

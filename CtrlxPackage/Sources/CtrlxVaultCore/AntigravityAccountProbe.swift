@@ -369,11 +369,64 @@ public enum AntigravityAccountProbe {
         return meaningful.map { String($0.prefix(280)) }
     }
 
+    private static func nonURLOutputLines(from output: String) -> [String] {
+        stripANSIEscapes(output)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { line in
+                guard !line.isEmpty else { return false }
+                let lower = line.lowercased()
+                return !lower.hasPrefix("http://") && !lower.hasPrefix("https://")
+            }
+    }
+
+    /// Returns `true` when CLI login output indicates the user or caller
+    /// explicitly cancelled sign-in. Checked ahead of plan-discovery errors so
+    /// mixed output never misclassifies a cancelled attempt as a fallback candidate.
+    public static func loginOutputIndicatesCancellation(_ output: String) -> Bool {
+        let cues = [
+            "login cancelled",
+            "login canceled",
+            "sign-in cancelled",
+            "sign-in canceled",
+            "cancelled by user",
+            "canceled by user",
+            "user cancelled",
+            "user canceled",
+            "context canceled",
+            "context cancelled",
+        ]
+        return nonURLOutputLines(from: output).contains { line in
+            let lower = line.lowercased()
+            return cues.contains(where: { lower.contains($0) })
+        }
+    }
+
     /// Returns `true` when `agy 1.6+` unified login succeeded in Google OAuth
-    /// but rejected the account because Google returned zero paid/team plans
-    /// (e.g. a free personal Google account that works via standard consumer OAuth).
+    /// but failed during `DiscoverUnifiedPlans` (e.g. free personal account with
+    /// zero paid plans, or custom/Workspace domain whose organization plans could
+    /// not be loaded), making standard consumer OAuth (`AGY_UNIFIED_LOGIN=0`) the
+    /// recommended recovery path. Returns `false` if cancellation is also present.
+    public static func loginOutputIndicatesUnifiedPlanFailure(_ output: String) -> Bool {
+        guard !loginOutputIndicatesCancellation(output) else { return false }
+        let cues = [
+            "no plan found for this account",
+            "couldn't load the plans from your organization",
+            "could not load the plans from your organization",
+            "could not check your plan",
+            "failed to check available plans",
+            "no plan selected",
+            "billing plan selection is required",
+        ]
+        return nonURLOutputLines(from: output).contains { line in
+            let lower = line.lowercased()
+            return cues.contains(where: { lower.contains($0) })
+        }
+    }
+
+    /// Compatibility alias for `loginOutputIndicatesUnifiedPlanFailure(_:)`.
     public static func loginOutputIndicatesNoPlanFound(_ output: String) -> Bool {
-        stripANSIEscapes(output).lowercased().contains("no plan found for this account")
+        loginOutputIndicatesUnifiedPlanFailure(output)
     }
 
     public enum LoginInteractivePromptKind: String, Sendable, Equatable {

@@ -354,6 +354,14 @@
                 printf 'free-user@example.test\n' > "$LEGACY_TOKEN"
                 printf 'Signed in as free-user@example.test.\n'
                 exit 0
+              elif [ "$MODE" = "orgplan" ]; then
+                if [ "$AGY_UNIFIED_LOGIN" != "0" ]; then
+                  printf "Error: We couldn't load the plans from your organization.\n" >&2
+                  exit 1
+                fi
+                printf 'org-free@example.test\n' > "$LEGACY_TOKEN"
+                printf 'Signed in as org-free@example.test.\n'
+                exit 0
               elif [ "$MODE" = "multi" ]; then
                 printf 'Select a plan for multi@example.test:\n'
                 printf '  1. Google AI Pro\n'
@@ -430,19 +438,340 @@
                 output: defaultFreeResult.output,
                 usedLegacyConsumerLogin: false
             )
+            #expect(freeDiagnosis.antigravityFallbackOffer == .primary)
             #expect(freeDiagnosis.offerAntigravityFreeLogin)
+            #expect(ManagedAccountLoginSheet.shouldUseLegacyConsumerLoginOnAliasSubmit(offer: freeDiagnosis.antigravityFallbackOffer))
             #expect(freeDiagnosis.errorMessage.contains("no plan found for this account"))
-            #expect(freeDiagnosis.errorMessage.contains("Continue with Free Google Login"))
+            #expect(freeDiagnosis.errorMessage.contains("Continue with Standard Google Login"))
 
-            // Non-no-plan failure surfaces real error text without offering Free Google Login.
+            // 1b. Exact live Workspace/custom-domain error ("We couldn't load the plans from your organization.")
+            //     promotes Standard Google Login as primary, matches alias Return submit (R04),
+            //     and succeeds via AGY_UNIFIED_LOGIN=0 + normal runtime probe!
+            let orgDir = root.appendingPathComponent("g-org", isDirectory: true)
+            try FileManager.default.createDirectory(at: orgDir, withIntermediateDirectories: true)
+            let defaultOrgEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: orgDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "orgplan"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            let defaultOrgResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: orgDir.path) + ["login"],
+                environment: defaultOrgEnv
+            )
+            #expect(defaultOrgResult.exitCode == 1)
+            let orgDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                plugin: .antigravity,
+                exitCode: defaultOrgResult.exitCode,
+                output: defaultOrgResult.output,
+                usedLegacyConsumerLogin: false
+            )
+            #expect(orgDiagnosis.antigravityFallbackOffer == .primary)
+            #expect(orgDiagnosis.errorMessage.contains("We couldn't load the plans from your organization."))
+            #expect(orgDiagnosis.errorMessage.contains("Continue with Standard Google Login"))
+            #expect(ManagedAccountLoginSheet.shouldUseLegacyConsumerLoginOnAliasSubmit(offer: orgDiagnosis.antigravityFallbackOffer))
+
+            let legacyOrgEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: orgDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "orgplan"],
+                useAntigravityLegacyConsumerLogin: true
+            )
+            let legacyOrgResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: orgDir.path) + ["login"],
+                environment: legacyOrgEnv
+            )
+            #expect(legacyOrgResult.exitCode == 0)
+            let orgProbed = ManagedAccountLoginSheet.probeIdentity(
+                plugin: .antigravity,
+                command: fakeAgy.path,
+                configRoot: orgDir.path,
+                isDefault: false,
+                effectivePath: effectivePath
+            )
+            #expect(orgProbed.loggedIn)
+            #expect(orgProbed.hint == "org-free@example.test")
+            #expect(orgProbed.identityKey == "google::org-free@example.test")
+
+            // Other non-cancelled Unified Login failure keeps Retry primary and offers secondary Standard Google Login escape hatch.
             let genericDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
                 plugin: .antigravity,
                 exitCode: 1,
                 output: "Waiting for sign-in to complete...\nError: token exchange failed: timeout\n",
                 usedLegacyConsumerLogin: false
             )
+            #expect(genericDiagnosis.antigravityFallbackOffer == .secondary)
             #expect(!genericDiagnosis.offerAntigravityFreeLogin)
+            #expect(!ManagedAccountLoginSheet.shouldUseLegacyConsumerLoginOnAliasSubmit(offer: genericDiagnosis.antigravityFallbackOffer))
             #expect(genericDiagnosis.errorMessage.contains("Error: token exchange failed: timeout"))
+            #expect(genericDiagnosis.errorMessage.contains("Try Standard Google Login"))
+
+            // Cancellation (even alongside a plan error), launch failure (127), already-legacy retry,
+            // and other plugins MUST return .none!
+            let mixedCancelDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                plugin: .antigravity,
+                exitCode: 1,
+                output: "Error: We couldn't load the plans from your organization.\nError: login cancelled: user aborted\n",
+                usedLegacyConsumerLogin: false
+            )
+            #expect(mixedCancelDiagnosis.antigravityFallbackOffer == .none)
+            #expect(!ManagedAccountLoginSheet.shouldUseLegacyConsumerLoginOnAliasSubmit(offer: .none))
+            for blockedCode in [Int32(126), 127, 130, 143] {
+                let blockedCodeDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                    plugin: .antigravity,
+                    exitCode: blockedCode,
+                    output: "Error: We couldn't load the plans from your organization.\n",
+                    usedLegacyConsumerLogin: false
+                )
+                #expect(blockedCodeDiagnosis.antigravityFallbackOffer == .none)
+            }
+            let alreadyLegacyDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                plugin: .antigravity,
+                exitCode: 1,
+                output: "Error: We couldn't load the plans from your organization.\n",
+                usedLegacyConsumerLogin: true
+            )
+            #expect(alreadyLegacyDiagnosis.antigravityFallbackOffer == .none)
+            let codexDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                plugin: .codex,
+                exitCode: 1,
+                output: "Error: no plan found for this account\n",
+                usedLegacyConsumerLogin: false
+            )
+            #expect(codexDiagnosis.antigravityFallbackOffer == .none)
+
+            // Cleanup helper treats nonexistent path as clean and reports real removal failures.
+            let missingPath = root.appendingPathComponent("missing-dir").path
+            #expect(ManagedAccountLoginSheet.cleanupFailedLoginDirectory(at: missingPath) == nil)
+            let fakeCleanupErr = ManagedAccountLoginSheet.cleanupFailedLoginDirectory(
+                at: "/tmp/locked-dir",
+                removeItem: { _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES), userInfo: [NSLocalizedDescriptionKey: "Permission denied"]) }
+            )
+            #expect(fakeCleanupErr?.contains("Permission denied") == true)
+
+            // R03: Editing alias clears stale fallback button guidance on .primary/.secondary,
+            // while preserving the cleanup-blocked warning when cleanup is still pending.
+            let afterPrimaryEdit = ManagedAccountLoginSheet.stateAfterAliasEdit(
+                currentOffer: .primary,
+                currentErrorMessage: orgDiagnosis.errorMessage,
+                blockedCleanupDirectoryPath: nil
+            )
+            #expect(afterPrimaryEdit.fallbackOffer == .none)
+            #expect(afterPrimaryEdit.errorMessage == nil)
+
+            let afterSecondaryEdit = ManagedAccountLoginSheet.stateAfterAliasEdit(
+                currentOffer: .secondary,
+                currentErrorMessage: genericDiagnosis.errorMessage,
+                blockedCleanupDirectoryPath: nil
+            )
+            #expect(afterSecondaryEdit.fallbackOffer == .none)
+            #expect(afterSecondaryEdit.errorMessage == nil)
+
+            let cleanupWarning = "CtrlX could not clean up /tmp/locked-dir (Permission denied)."
+            let afterBlockedEdit = ManagedAccountLoginSheet.stateAfterAliasEdit(
+                currentOffer: .none,
+                currentErrorMessage: cleanupWarning,
+                blockedCleanupDirectoryPath: "/tmp/locked-dir"
+            )
+            #expect(afterBlockedEdit.fallbackOffer == .none)
+            #expect(afterBlockedEdit.errorMessage == cleanupWarning)
+
+            // R02: Cancel waits for a delayed-exit child process BEFORE removing its temporary directory
+            // (so files written during SIGTERM teardown are completely deleted), and cleanup failures
+            // across cancellation / mid-verification dismissal stay enforced by ManagedAccountLoginCleanupGate.
+            let delayedDir = root.appendingPathComponent("g-delayed-cancel", isDirectory: true)
+            let delayedMarker = root.appendingPathComponent("delayed-wrote-late-file")
+            try FileManager.default.createDirectory(at: delayedDir, withIntermediateDirectories: true)
+            let delayedScript = root.appendingPathComponent("delayed-exit-agy")
+            try Data("""
+            #!/bin/sh
+            DIR="$1"
+            MARKER="$2"
+            trap 'sleep 0.15; printf "late-token\\n" > "$DIR/late-token"; printf "wrote\\n" > "$MARKER"; exit 0' TERM
+            printf 'READY\\n'
+            while true; do sleep 0.05; done
+            """.utf8).write(to: delayedScript)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: delayedScript.path)
+
+            let cleanupGate = ManagedAccountLoginCleanupGate()
+            let processReady = AsyncStream<Bool>.makeStream()
+            let readyBuffer = LockIsolated("")
+            let delayedProcBox = LockIsolated<Process?>(nil)
+            var killWatch: Task<Void, Never>?
+            defer {
+                killWatch?.cancel()
+                if let proc = delayedProcBox.value, proc.isRunning {
+                    proc.terminate()
+                    kill(proc.processIdentifier, SIGKILL)
+                }
+            }
+            _ = cleanupGate.enqueueAttempt(for: "antigravity") { predecessor in
+                _ = await cleanupGate.ensureReadyForNewAttempt(for: "antigravity", after: predecessor)
+                defer { processReady.continuation.finish() }
+                _ = await ManagedAccountLoginSheet.runLoginProcess(
+                    command: delayedScript.path,
+                    arguments: [delayedDir.path, delayedMarker.path],
+                    environment: ["PATH": "/usr/bin:/bin"],
+                    onProcessStarted: { proc, _ in
+                        delayedProcBox.setValue(proc)
+                    },
+                    onOutputChunk: { chunk in
+                        let isReady = readyBuffer.withValue { buf -> Bool in
+                            buf += chunk
+                            return buf.contains("READY")
+                        }
+                        if isReady {
+                            processReady.continuation.yield(true)
+                            processReady.continuation.finish()
+                        }
+                    }
+                )
+                _ = cleanupGate.cleanupFailedDirectory(at: delayedDir.path, for: "antigravity")
+            }
+
+            let gotReady = await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    var readyIter = processReady.stream.makeAsyncIterator()
+                    return await readyIter.next() == true
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(5))
+                    return false
+                }
+                let result = await group.next() ?? false
+                group.cancelAll()
+                return result
+            }
+            #expect(gotReady)
+            let runningDelayed = try #require(delayedProcBox.value)
+            killWatch = ManagedAccountLoginSheet.terminateProcess(runningDelayed, sigkillGrace: .seconds(5))
+
+            // A second attempt starting immediately MUST wait for the exiting process + cleanup first!
+            let blockedAfterCancelBox = LockIsolated<(path: String, error: String)?>(nil)
+            let retryTask = cleanupGate.enqueueAttempt(for: "antigravity") { predecessor in
+                let result = await cleanupGate.ensureReadyForNewAttempt(for: "antigravity", after: predecessor)
+                blockedAfterCancelBox.setValue(result)
+            }
+            await retryTask.value
+            killWatch?.cancel()
+            #expect(blockedAfterCancelBox.value == nil)
+            #expect(FileManager.default.fileExists(atPath: delayedMarker.path))
+            #expect(!FileManager.default.fileExists(atPath: delayedDir.path))
+            #expect(!cleanupGate.hasInFlightAttempt(for: "antigravity"))
+
+            // R02 (Round 2): Rapid A -> B -> C close/reopen sequences serialize strictly in FIFO order
+            // without circular wait (B waiting on C while C waits on B).
+            let releaseA = AsyncStream<Void>.makeStream()
+            let aStarted = AsyncStream<Void>.makeStream()
+            let order = LockIsolated<[String]>([])
+            _ = cleanupGate.enqueueAttempt(for: "antigravity") { predecessor in
+                _ = await cleanupGate.ensureReadyForNewAttempt(for: "antigravity", after: predecessor)
+                order.withValue { $0.append("A-start") }
+                aStarted.continuation.yield(())
+                aStarted.continuation.finish()
+                var iter = releaseA.stream.makeAsyncIterator()
+                _ = await iter.next()
+                order.withValue { $0.append("A-end") }
+            }
+            var aStartedIter = aStarted.stream.makeAsyncIterator()
+            _ = await aStartedIter.next()
+
+            let taskB = cleanupGate.enqueueAttempt(for: "antigravity") { predecessor in
+                _ = await cleanupGate.ensureReadyForNewAttempt(for: "antigravity", after: predecessor)
+                order.withValue { $0.append("B-cancelled") }
+            }
+            let taskC = cleanupGate.enqueueAttempt(for: "antigravity") { predecessor in
+                _ = await cleanupGate.ensureReadyForNewAttempt(for: "antigravity", after: predecessor)
+                order.withValue { $0.append("C-start") }
+                order.withValue { $0.append("C-end") }
+            }
+            #expect(cleanupGate.hasInFlightAttempt(for: "antigravity"))
+            releaseA.continuation.yield(())
+            releaseA.continuation.finish()
+
+            let abcCompleted = await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    await taskB.value
+                    await taskC.value
+                    return true
+                }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(5))
+                    return false
+                }
+                let result = await group.next() ?? false
+                group.cancelAll()
+                return result
+            }
+            #expect(abcCompleted)
+            #expect(order.value == ["A-start", "A-end", "B-cancelled", "C-start", "C-end"])
+            #expect(!cleanupGate.hasInFlightAttempt(for: "antigravity"))
+
+            // R02b: When a cancelled/dismissed attempt's cleanup fails, ManagedAccountLoginCleanupGate
+            // records the path and blocks a subsequent retry (even on a reopened sheet) until removal succeeds.
+            let stuckDir = root.appendingPathComponent("g-stuck-cleanup", isDirectory: true)
+            try FileManager.default.createDirectory(at: stuckDir, withIntermediateDirectories: true)
+            let allowRemoval = LockIsolated(false)
+            _ = cleanupGate.enqueueAttempt(for: "antigravity") { predecessor in
+                _ = await cleanupGate.ensureReadyForNewAttempt(for: "antigravity", after: predecessor)
+                try? await Task.sleep(for: .milliseconds(50))
+                _ = cleanupGate.cleanupFailedDirectory(
+                    at: stuckDir.path,
+                    for: "antigravity",
+                    removeItem: { path in
+                        if allowRemoval.value {
+                            try FileManager.default.removeItem(atPath: path)
+                        } else {
+                            throw NSError(
+                                domain: NSPOSIXErrorDomain,
+                                code: Int(EACCES),
+                                userInfo: [NSLocalizedDescriptionKey: "Directory locked"]
+                            )
+                        }
+                    }
+                )
+            }
+
+            let stillLockedBox = LockIsolated<(path: String, error: String)?>(nil)
+            let checkLockedTask = cleanupGate.enqueueAttempt(for: "antigravity") { predecessor in
+                let result = await cleanupGate.ensureReadyForNewAttempt(
+                    for: "antigravity",
+                    after: predecessor,
+                    removeItem: { path in
+                        if allowRemoval.value {
+                            try FileManager.default.removeItem(atPath: path)
+                        } else {
+                            throw NSError(
+                                domain: NSPOSIXErrorDomain,
+                                code: Int(EACCES),
+                                userInfo: [NSLocalizedDescriptionKey: "Directory locked"]
+                            )
+                        }
+                    }
+                )
+                stillLockedBox.setValue(result)
+            }
+            await checkLockedTask.value
+            #expect(stillLockedBox.value?.path == stuckDir.path)
+            #expect(stillLockedBox.value?.error.contains("Directory locked") == true)
+            #expect(cleanupGate.blockedPath(for: "antigravity") == stuckDir.path)
+
+            // Once removal succeeds (e.g. user cleared the directory), the gate auto-recovers cleanly.
+            allowRemoval.setValue(true)
+            let recoveredBox = LockIsolated<(path: String, error: String)?>(nil)
+            let recoverTask = cleanupGate.enqueueAttempt(for: "antigravity") { predecessor in
+                let result = await cleanupGate.ensureReadyForNewAttempt(for: "antigravity", after: predecessor)
+                recoveredBox.setValue(result)
+            }
+            await recoverTask.value
+            #expect(recoveredBox.value == nil)
+            #expect(cleanupGate.blockedPath(for: "antigravity") == nil)
+            #expect(!FileManager.default.fileExists(atPath: stuckDir.path))
+            #expect(!cleanupGate.hasInFlightAttempt(for: "antigravity"))
 
             // 2. Retry with Free Google Login (AGY_UNIFIED_LOGIN=0) succeeds and normal runtime probe verifies it!
             try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
