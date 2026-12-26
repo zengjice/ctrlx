@@ -159,7 +159,7 @@ import Testing
                 #expect(managed.env["ANTIGRAVITY_GEMINI_DIR"] == g1Path)
                 #expect(managed.env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1")
                 #expect(managed.env[AgentProviderEnvironment.markerKey] == "google:g1")
-                for scrubbed in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"] {
+                for scrubbed in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_UNIFIED_LOGIN"] {
                     #expect(managed.unsetEnvironment.contains(scrubbed))
                 }
 
@@ -669,10 +669,12 @@ import Testing
             let g1 = try registry.allocateAccount(pluginID: "antigravity", alias: "Work")
             try registry.registerAccount(g1)
 
+            let observedProbeDir = LockIsolated<String?>(nil)
             await withDependencies {
                 $0[AccountRegistryClient.self] = .backed(by: registry)
                 $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
-                $0[AntigravityAccountProbeClient.self].verifyManagedIsolation = { _, _ in
+                $0[AntigravityAccountProbeClient.self].verifyManagedIsolation = { _, env in
+                    observedProbeDir.setValue(env["ANTIGRAVITY_GEMINI_DIR"])
                     throw VaultError.processFailure("unverified binary")
                 }
             } operation: {
@@ -683,6 +685,7 @@ import Testing
                     Issue.record("Expected checkFailed for managed root when isolation fails, got \(managedStatus)")
                     return
                 }
+                #expect(observedProbeDir.value == g1.path)
                 #expect(message.contains("unverified"))
                 #expect(await sidecar.installStatusCalls.isEmpty)
 
@@ -899,6 +902,14 @@ import Testing
                 let orphanResumed = try await core.commandForResume(orphanDescriptor)
                 #expect(orphanResumed.command.args.prefix(2) == ["--gemini_dir", orphanRoot.path])
                 #expect(orphanResumed.command.env["AGY_ADC_AUTH"] == "true")
+
+                // Free-tier non-default root holding only `antigravity-oauth-token` (no `-unified-session`)
+                // must still receive `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` on agy 1.6+.
+                let orphanTokenDir = orphanRoot.appendingPathComponent("antigravity-cli", isDirectory: true)
+                try FileManager.default.createDirectory(at: orphanTokenDir, withIntermediateDirectories: true)
+                try Data("{}".utf8).write(to: orphanTokenDir.appendingPathComponent("antigravity-oauth-token"))
+                let orphanLegacyTokenResumed = try await core.commandForResume(orphanDescriptor)
+                #expect(orphanLegacyTokenResumed.command.env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1")
 
                 _ = isoFail.increment()
                 await #expect(throws: VaultError.self) {

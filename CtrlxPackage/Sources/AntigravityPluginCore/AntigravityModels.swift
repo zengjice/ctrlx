@@ -160,6 +160,7 @@ extension AntigravityPluginCore: AgentModelProviding {
         if let rootOverride {
             #if os(macOS)
                 if isManagedConfigRoot(rootOverride) {
+                    environment["ANTIGRAVITY_GEMINI_DIR"] = rootOverride
                     let verify = accountProbe.verifyManagedIsolation
                     let executable = context.discoveryExecutable
                     let probeEnv = environment
@@ -167,6 +168,7 @@ extension AntigravityPluginCore: AgentModelProviding {
                         try verify(executable, probeEnv)
                     }.value
                     environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+                    environment.removeValue(forKey: "AGY_UNIFIED_LOGIN")
                 }
             #endif
             arguments += ["--gemini_dir", rootOverride]

@@ -505,10 +505,17 @@ extension AntigravityPluginCore: AgentProviderSelecting {
             let needsGeminiDirFlag = usesManagedIsolation || usesStandalone16Mode
             dirPrefixArgs = needsGeminiDirFlag ? ["--gemini_dir", effectiveRoot] : []
             environment["ANTIGRAVITY_GEMINI_DIR"] = effectiveRoot
-            let hasFileTokenMarker = usesStandalone16Mode && FileManager.default.fileExists(
-                atPath: URL(fileURLWithPath: effectiveRoot)
-                    .appendingPathComponent("antigravity-cli/antigravity-oauth-token-unified-session")
-                    .path
+            let rootURL = URL(fileURLWithPath: effectiveRoot)
+            let hasFileTokenMarker = usesStandalone16Mode && (
+                FileManager.default.fileExists(
+                    atPath: rootURL
+                        .appendingPathComponent("antigravity-cli/antigravity-oauth-token-unified-session")
+                        .path
+                ) || FileManager.default.fileExists(
+                    atPath: rootURL
+                        .appendingPathComponent("antigravity-cli/antigravity-oauth-token")
+                        .path
+                )
             )
             if usesManagedIsolation || hasFileTokenMarker {
                 environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
@@ -552,10 +559,10 @@ extension AntigravityPluginCore: AgentProviderSelecting {
             )
 
         case .managedGoogle:
-            for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"] {
+            for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_UNIFIED_LOGIN"] {
                 environment.removeValue(forKey: key)
             }
-            addUnset(["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"])
+            addUnset(["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_UNIFIED_LOGIN"])
             return LaunchCommand(
                 command: executable,
                 args: innerArgs,

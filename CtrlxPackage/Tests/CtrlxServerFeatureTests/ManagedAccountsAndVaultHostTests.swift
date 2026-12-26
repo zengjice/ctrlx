@@ -271,6 +271,372 @@
             #expect(!signedOut.loggedIn)
         }
 
+        @Test
+        func managedAccountLoginSheetHandlesAntigravityNoPlanFreeFallbackAndInteractivePlanSelection() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cx-agy-login-sheet-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            let freeDir = root.appendingPathComponent("g-free", isDirectory: true)
+            let multiDir = root.appendingPathComponent("g-multi", isDirectory: true)
+            let paidDir = root.appendingPathComponent("g-paid", isDirectory: true)
+            try FileManager.default.createDirectory(at: freeDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: multiDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: paidDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            // Fake agy 1.6+ binary covering all three real flows:
+            // 1. Free Google account (mode=free): default unified login fails with exact
+            //    "Error: no plan found for this account; launch 'agy' for other billing options",
+            //    while AGY_UNIFIED_LOGIN=0 succeeds and writes the legacy file token slot
+            //    that normal runtime `login --status` (WITHOUT AGY_UNIFIED_LOGIN=0) verifies.
+            // 2. Multi-plan Google account (mode=multi): prints interactive plan prompt on stdout
+            //    without trailing newline and reads the selected plan number from stdin.
+            // 3. Paid single-plan Google account (mode=paid): default unified login succeeds immediately.
+            let fakeAgy = root.appendingPathComponent("fake-agy")
+            let script = #"""
+            #!/bin/sh
+            GEMINI_DIR=""
+            if [ "$1" = "--gemini_dir" ]; then
+              GEMINI_DIR="$2"
+              shift 2
+            fi
+
+            APP_DIR="$GEMINI_DIR/antigravity-cli"
+            UNIFIED_FLAG="$APP_DIR/antigravity-oauth-token-unified-session"
+            UNIFIED_TOKEN="$APP_DIR/antigravity-oauth-token-unified"
+            LEGACY_TOKEN="$APP_DIR/antigravity-oauth-token"
+
+            if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+              if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" != "1" ]; then
+                printf 'Error: missing file token isolation\n' >&2
+                exit 1
+              fi
+              if [ "$AGY_UNIFIED_LOGIN" = "0" ]; then
+                if [ -d "$LEGACY_TOKEN" ]; then
+                  printf 'Error: read %s: is a directory\n' "$LEGACY_TOKEN" >&2
+                  exit 1
+                fi
+              else
+                if [ -f "$UNIFIED_FLAG" ]; then
+                  if [ -d "$UNIFIED_TOKEN" ]; then
+                    printf 'Error: read %s: is a directory\n' "$UNIFIED_TOKEN" >&2
+                    exit 1
+                  fi
+                  EMAIL="$(cat "$UNIFIED_TOKEN")"
+                  printf 'Signed in as %s.\n' "$EMAIL"
+                  exit 0
+                fi
+                if [ -d "$LEGACY_TOKEN" ]; then
+                  printf 'Error: read %s: is a directory\n' "$LEGACY_TOKEN" >&2
+                  exit 1
+                fi
+                if [ -f "$LEGACY_TOKEN" ]; then
+                  EMAIL="$(cat "$LEGACY_TOKEN")"
+                  printf 'Signed in as %s.\n' "$EMAIL"
+                  exit 0
+                fi
+              fi
+              printf 'Error: not signed in\n' >&2
+              exit 1
+            fi
+
+            if [ "$1" = "login" ]; then
+              MODE="${TEST_AGY_MODE:-free}"
+              printf 'Opening your browser to sign in with Google...\n'
+              printf "If the browser doesn't open automatically, visit:\n\n"
+              printf '  https://accounts.google.com/o/oauth2/auth?scope=flexible-api\n\n'
+              printf 'Waiting for sign-in to complete...\n'
+              mkdir -p "$APP_DIR"
+              if [ "$MODE" = "free" ]; then
+                if [ "$AGY_UNIFIED_LOGIN" != "0" ]; then
+                  printf "Error: no plan found for this account; launch 'agy' for other billing options\n" >&2
+                  exit 1
+                fi
+                printf 'free-user@example.test\n' > "$LEGACY_TOKEN"
+                printf 'Signed in as free-user@example.test.\n'
+                exit 0
+              elif [ "$MODE" = "multi" ]; then
+                printf 'Select a plan for multi@example.test:\n'
+                printf '  1. Google AI Pro\n'
+                printf '  2. Team Standard\n'
+                printf 'Enter plan number (1-2, or q to cancel): '
+                IFS= read -r CHOICE || CHOICE=""
+                if [ "$CHOICE" != "2" ]; then
+                  printf 'Error: login cancelled: no input was entered\n' >&2
+                  exit 1
+                fi
+                printf '1\n' > "$UNIFIED_FLAG"
+                printf 'multi@example.test\n' > "$UNIFIED_TOKEN"
+                printf 'Signed in as multi@example.test (Team Standard).\n'
+                exit 0
+              elif [ "$MODE" = "authcode" ]; then
+                printf 'Paste the authorization code here: '
+                IFS= read -r CODE || CODE=""
+                if [ "$CODE" != "4/0ASecretAuthCodeXYZ" ]; then
+                  printf 'Error: invalid authorization code\n' >&2
+                  exit 1
+                fi
+                printf '1\n' > "$UNIFIED_FLAG"
+                printf 'code-user@example.test\n' > "$UNIFIED_TOKEN"
+                printf 'Signed in as code-user@example.test.\n'
+                exit 0
+              elif [ "$MODE" = "paid" ]; then
+                if [ "$AGY_UNIFIED_LOGIN" = "0" ]; then
+                  printf 'Error: expected default unified login\n' >&2
+                  exit 1
+                fi
+                printf '1\n' > "$UNIFIED_FLAG"
+                printf 'paid-pro@example.test\n' > "$UNIFIED_TOKEN"
+                printf 'Signed in as paid-pro@example.test (Google AI Pro).\n'
+                exit 0
+              fi
+            fi
+            exit 1
+            """#
+            try Data(script.utf8).write(to: fakeAgy)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeAgy.path)
+
+            let effectivePath = "\(root.path):/usr/bin:/bin"
+            try AntigravityAccountProbe.verifyManagedIsolation(
+                executable: fakeAgy.path,
+                environment: ["PATH": effectivePath]
+            )
+
+            // 1. Failing case (free account under default unified login):
+            //    Output tail is captured completely (no race) and diagnosis offers Free Google Login.
+            let defaultFreeEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: freeDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "free", ManagedAccountPlugin.antigravityUnifiedLoginKey: "0"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            #expect(defaultFreeEnv[ManagedAccountPlugin.antigravityUnifiedLoginKey] == nil)
+            let streamedFreeChunks = LockIsolated("")
+            let defaultFreeResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: freeDir.path) + ["login"],
+                environment: defaultFreeEnv,
+                onOutputChunk: { chunk in
+                    streamedFreeChunks.withValue { $0 += chunk }
+                }
+            )
+            #expect(defaultFreeResult.exitCode == 1)
+            #expect(defaultFreeResult.output.contains("Error: no plan found for this account; launch 'agy' for other billing options"))
+            #expect(streamedFreeChunks.value == defaultFreeResult.output)
+
+            let freeDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                plugin: .antigravity,
+                exitCode: defaultFreeResult.exitCode,
+                output: defaultFreeResult.output,
+                usedLegacyConsumerLogin: false
+            )
+            #expect(freeDiagnosis.offerAntigravityFreeLogin)
+            #expect(freeDiagnosis.errorMessage.contains("no plan found for this account"))
+            #expect(freeDiagnosis.errorMessage.contains("Continue with Free Google Login"))
+
+            // Non-no-plan failure surfaces real error text without offering Free Google Login.
+            let genericDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                plugin: .antigravity,
+                exitCode: 1,
+                output: "Waiting for sign-in to complete...\nError: token exchange failed: timeout\n",
+                usedLegacyConsumerLogin: false
+            )
+            #expect(!genericDiagnosis.offerAntigravityFreeLogin)
+            #expect(genericDiagnosis.errorMessage.contains("Error: token exchange failed: timeout"))
+
+            // 2. Retry with Free Google Login (AGY_UNIFIED_LOGIN=0) succeeds and normal runtime probe verifies it!
+            try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                executable: fakeAgy.path,
+                environment: ["PATH": effectivePath]
+            )
+            let legacyFreeEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: freeDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "free"],
+                useAntigravityLegacyConsumerLogin: true
+            )
+            #expect(legacyFreeEnv[ManagedAccountPlugin.antigravityUnifiedLoginKey] == "0")
+            let legacyFreeResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: freeDir.path) + ["login"],
+                environment: legacyFreeEnv
+            )
+            #expect(legacyFreeResult.exitCode == 0)
+            let freeProbed = ManagedAccountLoginSheet.probeIdentity(
+                plugin: .antigravity,
+                command: fakeAgy.path,
+                configRoot: freeDir.path,
+                isDefault: false,
+                effectivePath: effectivePath
+            )
+            #expect(freeProbed.loggedIn)
+            #expect(freeProbed.hint == "free-user@example.test")
+            #expect(freeProbed.identityKey == "google::free-user@example.test")
+
+            // 3. Multi-plan interactive prompt: open stdin channel receives selection live without EOF cancel!
+            let multiEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: multiDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "multi"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            let inputChannelBox = LockIsolated<ManagedAccountLoginSheet.LoginInputChannel?>(nil)
+            let multiBuffer = LockIsolated("")
+            let sentReply = LockIsolated(false)
+            let multiResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: multiDir.path) + ["login"],
+                environment: multiEnv,
+                onProcessStarted: { _, channel in
+                    inputChannelBox.setValue(channel)
+                    if !sentReply.value, AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(multiBuffer.value) {
+                        sentReply.setValue(true)
+                        _ = channel.sendLine("2")
+                    }
+                },
+                onOutputChunk: { chunk in
+                    let accumulated = multiBuffer.withValue { buf -> String in
+                        buf += chunk
+                        return buf
+                    }
+                    if !sentReply.value,
+                       AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(accumulated),
+                       let channel = inputChannelBox.value {
+                        sentReply.setValue(true)
+                        _ = channel.sendLine("2")
+                    }
+                }
+            )
+            #expect(sentReply.value)
+            #expect(multiResult.exitCode == 0)
+            #expect(multiResult.output.contains("Signed in as multi@example.test"))
+            // Writing after process exit must fail cleanly without crashing (SIGPIPE safe).
+            #expect(inputChannelBox.value?.sendLine("late") == false)
+            let multiProbed = ManagedAccountLoginSheet.probeIdentity(
+                plugin: .antigravity,
+                command: fakeAgy.path,
+                configRoot: multiDir.path,
+                isDefault: false,
+                effectivePath: effectivePath
+            )
+            #expect(multiProbed.loggedIn)
+            #expect(multiProbed.hint == "multi@example.test")
+
+            // 3b. R02 & R03: InteractivePromptState hides submitted prompts immediately (blocking
+            //     duplicate submission across whitespace/ANSI chunks), re-opens only on a new prompt,
+            //     and NEVER echoes sensitive authorization/verification codes into copyable outputLog.
+            var promptState = ManagedAccountLoginSheet.InteractivePromptState()
+            var simulatedLog = "Select a plan:\nEnter plan number (1-2, or q to cancel): "
+            promptState.recordCLIOutputChunk(simulatedLog)
+            #expect(promptState.activePromptKind(for: simulatedLog) == .selection)
+            simulatedLog += promptState.recordSubmission(
+                input: "2",
+                promptKind: .selection,
+                currentOutputLog: simulatedLog
+            )
+            // Immediately after submission (before CLI prints anything new), input must hide!
+            #expect(promptState.activePromptKind(for: simulatedLog) == nil)
+            // Whitespace or ANSI control noise must not re-open the already-answered prompt.
+            promptState.recordCLIOutputChunk("  \n")
+            #expect(promptState.activePromptKind(for: simulatedLog) == nil)
+            promptState.recordCLIOutputChunk("\u{001B}[2K")
+            simulatedLog += "\u{001B}[2K"
+            #expect(promptState.activePromptKind(for: simulatedLog) == nil)
+            // A genuine new CLI prompt cleanly re-enables input.
+            let retryPrompt = "Invalid selection.\nEnter plan number (1-2, or q to cancel): "
+            promptState.recordCLIOutputChunk(retryPrompt)
+            simulatedLog += retryPrompt
+            #expect(promptState.activePromptKind(for: simulatedLog) == .selection)
+
+            // R02: End-to-end sensitive auth-code prompt sends exact secret to CLI stdin
+            // while keeping the secret completely absent from outputLog.
+            let authCodeDir = root.appendingPathComponent("g-authcode", isDirectory: true)
+            try FileManager.default.createDirectory(at: authCodeDir, withIntermediateDirectories: true)
+            let authCodeEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: authCodeDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "authcode"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            let secretCode = "4/0ASecretAuthCodeXYZ"
+            let authChannelBox = LockIsolated<ManagedAccountLoginSheet.LoginInputChannel?>(nil)
+            let authPromptBox = LockIsolated((state: ManagedAccountLoginSheet.InteractivePromptState(), log: "", sent: false))
+            let authCodeResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: authCodeDir.path) + ["login"],
+                environment: authCodeEnv,
+                onProcessStarted: { _, channel in
+                    authChannelBox.setValue(channel)
+                    authPromptBox.withValue { box in
+                        guard !box.sent,
+                              let kind = box.state.activePromptKind(for: box.log) else { return }
+                        #expect(kind == .sensitiveCode)
+                        if channel.sendLine(secretCode) {
+                            box.sent = true
+                            box.log += box.state.recordSubmission(
+                                input: secretCode,
+                                promptKind: kind,
+                                currentOutputLog: box.log
+                            )
+                            #expect(box.state.activePromptKind(for: box.log) == nil)
+                        }
+                    }
+                },
+                onOutputChunk: { chunk in
+                    authPromptBox.withValue { box in
+                        box.state.recordCLIOutputChunk(chunk)
+                        box.log += chunk
+                        guard !box.sent,
+                              let channel = authChannelBox.value,
+                              let kind = box.state.activePromptKind(for: box.log) else { return }
+                        #expect(kind == .sensitiveCode)
+                        if channel.sendLine(secretCode) {
+                            box.sent = true
+                            box.log += box.state.recordSubmission(
+                                input: secretCode,
+                                promptKind: kind,
+                                currentOutputLog: box.log
+                            )
+                            #expect(box.state.activePromptKind(for: box.log) == nil)
+                        }
+                    }
+                }
+            )
+            #expect(authCodeResult.exitCode == 0)
+            let finalAuthSnapshot = authPromptBox.value
+            #expect(finalAuthSnapshot.sent)
+            #expect(finalAuthSnapshot.log.contains("[response sent]"))
+            #expect(!finalAuthSnapshot.log.contains(secretCode))
+
+            // 4. Working path preserved: single-plan paid account succeeds directly under default unified login.
+            let paidEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: paidDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "paid"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            let paidResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: paidDir.path) + ["login"],
+                environment: paidEnv
+            )
+            #expect(paidResult.exitCode == 0)
+            let paidProbed = ManagedAccountLoginSheet.probeIdentity(
+                plugin: .antigravity,
+                command: fakeAgy.path,
+                configRoot: paidDir.path,
+                isDefault: false,
+                effectivePath: effectivePath
+            )
+            #expect(paidProbed.loggedIn)
+            #expect(paidProbed.hint == "paid-pro@example.test")
+            #expect(paidProbed.identityKey == "google::paid-pro@example.test")
+        }
+
         // MARK: - R17: HostDashboardService Force Refresh Bypasses 60s TTL Cache
 
         @Test

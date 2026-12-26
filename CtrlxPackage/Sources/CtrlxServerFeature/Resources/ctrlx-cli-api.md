@@ -1418,7 +1418,7 @@ These commands operate directly on the local Mac without requiring the CtrlX GUI
 socket and always reject `--host <pairID>`. All `--json` outputs and errors follow the
 standard `{"id","ok",...}` envelope (`--` separates passthrough args for `agent run`):
 
-- `ctrlx account add <codex|claude-code|antigravity> <alias>` — Allocates an isolated directory (`~/.ctrlx/a/cN`, `kN`, or `gN`), verifies binary isolation for Antigravity, runs native CLI login with scrubbed API environment variables, detects duplicate official accounts, and registers the alias in `~/.ctrlx/vault/accounts.json` (`0600`).
+- `ctrlx account add <codex|claude-code|antigravity> <alias> [--no-unified-login]` — Allocates an isolated directory (`~/.ctrlx/a/cN`, `kN`, or `gN`), verifies binary isolation for Antigravity, runs native CLI login with scrubbed API environment variables (`--no-unified-login` uses `AGY_UNIFIED_LOGIN=0` for free personal Google accounts without a paid plan), detects duplicate official accounts, and registers the alias in `~/.ctrlx/vault/accounts.json` (`0600`).
 - `ctrlx account ls [--plugin <codex|claude-code|antigravity>] [--refresh] [--json]` — Lists default and managed subscription accounts with unified Provider IDs (`openai:c1`, `anthropic:k1`, `google:g1`) and active directory resolution.
 - `ctrlx account use <codex|claude-code|antigravity> <alias|id|provider_id|default> [--here]` — Sets the global default subscription account or binds it to the current working directory.
 - `ctrlx account rm <codex|claude-code|antigravity> <alias|id|provider_id> [--purge-dir]` — Removes an account entry while preserving files on disk; `--purge-dir` requires an interactive TTY confirmation matching the alias.
