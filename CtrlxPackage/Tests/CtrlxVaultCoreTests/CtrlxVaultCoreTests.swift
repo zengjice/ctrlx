@@ -2648,13 +2648,47 @@
             Waiting for sign-in to complete...
             Error: no plan found for this account; launch 'agy' for other billing options
             """
+            #expect(AntigravityAccountProbe.loginOutputIndicatesUnifiedPlanFailure(noPlanOutput))
             #expect(AntigravityAccountProbe.loginOutputIndicatesNoPlanFound(noPlanOutput))
+            #expect(!AntigravityAccountProbe.loginOutputIndicatesCancellation(noPlanOutput))
             #expect(!AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(noPlanOutput))
             #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: noPlanOutput) == nil)
             #expect(
                 AntigravityAccountProbe.extractLoginFailureSummary(from: noPlanOutput)
                     == "Error: no plan found for this account; launch 'agy' for other billing options"
             )
+
+            // Exact live DiscoverUnifiedPlans / organization plan lookup failures must all trigger fallback.
+            for planFailureLine in [
+                "Error: We couldn't load the plans from your organization.",
+                "Error: Could not check your plan right now. Please try again later.",
+                "Error: Failed to check available plans.",
+                "Error: incomplete unified onboarding: no plan selected",
+                "Error: billing plan selection is required; run interactively to select a plan",
+            ] {
+                let sample = "Waiting for sign-in to complete...\n\(planFailureLine)\n"
+                #expect(AntigravityAccountProbe.loginOutputIndicatesUnifiedPlanFailure(sample))
+                #expect(!AntigravityAccountProbe.loginOutputIndicatesCancellation(sample))
+            }
+
+            // URL query strings alone must not falsely trigger plan failure classification.
+            let urlOnlyOutput = "https://accounts.google.com/o/oauth2/auth?hint=no+plan+found+for+this+account\nError: network timeout\n"
+            #expect(!AntigravityAccountProbe.loginOutputIndicatesUnifiedPlanFailure(urlOnlyOutput))
+
+            // Cancellation always takes precedence over plan errors when both appear in the log.
+            for cancelLine in [
+                "Error: login cancelled: user aborted",
+                "Error: context canceled",
+                "Error: user cancelled sign-in",
+            ] {
+                let mixedCancelAndOrgPlan = """
+                Waiting for sign-in to complete...
+                Error: We couldn't load the plans from your organization.
+                \(cancelLine)
+                """
+                #expect(AntigravityAccountProbe.loginOutputIndicatesCancellation(mixedCancelAndOrgPlan))
+                #expect(!AntigravityAccountProbe.loginOutputIndicatesUnifiedPlanFailure(mixedCancelAndOrgPlan))
+            }
 
             let planPromptOutput = """
             Waiting for sign-in to complete...
@@ -2665,6 +2699,7 @@
             """
             #expect(AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(planPromptOutput))
             #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: planPromptOutput) == .selection)
+            #expect(!AntigravityAccountProbe.loginOutputIndicatesUnifiedPlanFailure(planPromptOutput))
             #expect(!AntigravityAccountProbe.loginOutputIndicatesNoPlanFound(planPromptOutput))
 
             // R02: Sensitive authorization/verification code prompts classify distinctly from selection prompts.
@@ -2679,6 +2714,8 @@
             #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: "Continue? [y/n]:") == .selection)
 
             let eofCancelledOutput = "\u{001B}[31mEnter plan number (1-2, or q to cancel): Error: login cancelled: no input was entered\u{001B}[0m\n"
+            #expect(AntigravityAccountProbe.loginOutputIndicatesCancellation(eofCancelledOutput))
+            #expect(!AntigravityAccountProbe.loginOutputIndicatesUnifiedPlanFailure(eofCancelledOutput))
             #expect(!AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(eofCancelledOutput))
             #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: eofCancelledOutput) == nil)
             #expect(
