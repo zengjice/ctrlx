@@ -47,8 +47,11 @@ extension AgentChatAttachmentStore: DependencyKey {
                         return path.path
                     }
                 } catch {
-                    do { try FileManager.default.removeItem(at: directory) }
-                    catch { print("Could not remove unfinished chat attachments: \(error)") }
+                    do {
+                        try FileManager.default.removeItem(at: directory)
+                    } catch {
+                        print("Could not remove unfinished chat attachments: \(error)")
+                    }
                     throw error
                 }
             }.value

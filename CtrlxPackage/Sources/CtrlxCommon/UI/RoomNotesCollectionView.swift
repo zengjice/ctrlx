@@ -1162,7 +1162,7 @@
                     cardView.layer?.borderWidth = 1.5
                 } else if hovered {
                     cardView.layer?.borderColor = color.withAlphaComponent(0.45).cgColor
-                    cardView.layer?.borderWidth = 1.0
+                    cardView.layer?.borderWidth = 1
                 } else if highlighted {
                     cardView.layer?.borderColor = color.withAlphaComponent(0.5).cgColor
                     cardView.layer?.borderWidth = 0.5
