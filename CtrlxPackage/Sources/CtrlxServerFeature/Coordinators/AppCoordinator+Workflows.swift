@@ -295,7 +295,7 @@ extension AppCoordinator {
         await stopAgentHandoff()
         agentWorkflowPresentationTask?.cancel()
         agentWorkflowPresentationTask = nil
-        _ = windowManager.applyWorkflowPresentation([:])
+        _ = windowManager.applyWorkflowPresentation([:], completedAlerts: [])
         orbiterScheduleTask?.cancel()
         await orbiterScheduleTask?.value
         orbiterScheduleTask = nil
@@ -616,7 +616,7 @@ extension AppCoordinator {
             runs: archive.runs, hostID: archive.hostID,
             attentionRunIDs: archive.runLevelAttentionRunIDs(livePaneIDs: livePaneIDs)
         )
-        if windowManager.applyWorkflowPresentation(statuses) {
+        if windowManager.applyWorkflowPresentation(statuses, completedAlerts: archive.unreadCompletedAlerts) {
             await connectedViewerManager?.pushSessionStateToAll()
         }
         await broadcastBadgeDecreaseIfNeeded()

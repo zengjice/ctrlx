@@ -879,6 +879,8 @@
                 connectedHostIDs: Set(connections.filter(\.isHostConnected).map(\.id)),
                 isConnecting: connections.contains { $0.state == .connecting },
                 paneStates: roomStore.paneStates,
+                completedWorkflows: roomStore.unreadCompletedWorkflowsByHost,
+                completedWorkflowCounts: roomStore.unreadCompletedWorkflowCountByHost,
                 dashboardHosts: dashboardStore.hosts,
                 at: Date()
             )

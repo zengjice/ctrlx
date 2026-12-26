@@ -386,6 +386,17 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         })
     }
 
+    var unreadCompletedAlerts: [AgentWorkflowCompletedAlert] {
+        runs.compactMap { run in
+            guard
+                run.status == .completed,
+                let notice = notifications?[run.id],
+                notice.isUnreadCompletion else { return nil }
+            return AgentWorkflowCompletedAlert(notification: notice)
+        }
+        .normalizedCompletedWorkflowAlerts()
+    }
+
     /// Runs that need run-level workflow attention across their panes (paused/failed runs,
     /// open approval alerts, or awaiting-reply runs whose waiting panes are unavailable/closed).
     /// When at least one waiting pane is live and available, per-pane `awaitingStepCompletion`

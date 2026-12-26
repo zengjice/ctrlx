@@ -158,6 +158,13 @@ public extension Collection where Element == PaneState {
     }
 
     var pendingAttentionSummary: PendingAttentionSummary {
+        pendingAttentionSummary(completedWorkflows: [])
+    }
+
+    func pendingAttentionSummary(
+        completedWorkflows: [AgentWorkflowCompletedAlert],
+        totalCompletedWorkflowCount: Int? = nil
+    ) -> PendingAttentionSummary {
         let pending = pendingAttentionPanes
         let hasQuestions = pending.contains { pane in
             guard !pane.showsWorkflowAttention else { return false }
@@ -169,7 +176,44 @@ public extension Collection where Element == PaneState {
             }
             return pane.isAwaitingWorkflowStepReply && pane.agentSession?.needsHumanResponse != true
         }
-        return PendingAttentionSummary(count: pending.count, hasQuestions: hasQuestions)
+        let representedRunIDs = Set(pending.filter(\.showsWorkflowAttention).compactMap { $0.workflow?.runID })
+        let (eligible, excludedCount) = completedWorkflows.partitionedCompletedWorkflowAlerts(excludingRunIDs: representedRunIDs)
+        let effectiveTotal = Swift.max(eligible.count, Swift.max(0, (totalCompletedWorkflowCount ?? 0) - excludedCount))
+        return PendingAttentionSummary(count: pending.count + effectiveTotal, hasQuestions: hasQuestions)
+    }
+}
+
+public extension Collection where Element == AgentWorkflowCompletedAlert {
+    /// Deduplicates unread completed workflow alerts by run ID (newest first)
+    /// and excludes any run already represented by a live run-level workflow attention pane.
+    func normalizedCompletedWorkflowAlerts(excludingRunIDs representedRunIDs: Set<UUID> = []) -> [AgentWorkflowCompletedAlert] {
+        var seenRunIDs = representedRunIDs
+        return sorted {
+            if $0.completedAt != $1.completedAt {
+                return $0.completedAt > $1.completedAt
+            }
+            return $0.target.runID.uuidString < $1.target.runID.uuidString
+        }.filter { seenRunIDs.insert($0.target.runID).inserted }
+    }
+
+    /// Normalizes once, separating alerts excluded by live run-level workflow attention
+    /// from the remaining eligible alerts so callers never sort twice.
+    func partitionedCompletedWorkflowAlerts(
+        excludingRunIDs representedRunIDs: Set<UUID>
+    ) -> (eligible: [AgentWorkflowCompletedAlert], excludedCount: Int) {
+        let normalized = normalizedCompletedWorkflowAlerts()
+        guard !representedRunIDs.isEmpty else { return (normalized, 0) }
+        var eligible: [AgentWorkflowCompletedAlert] = []
+        eligible.reserveCapacity(normalized.count)
+        var excludedCount = 0
+        for alert in normalized {
+            if representedRunIDs.contains(alert.target.runID) {
+                excludedCount += 1
+            } else {
+                eligible.append(alert)
+            }
+        }
+        return (eligible, excludedCount)
     }
 }
 

@@ -49,6 +49,8 @@ final public class MirrorWindowManager {
     public private(set) var pendingSessionCount = 0
     /// Scalar attention summary (count + question flag) for toolbar/status badges.
     public private(set) var pendingAttentionSummary = PendingAttentionSummary()
+    /// Unread completed workflow runs on this Host.
+    public private(set) var unreadCompletedWorkflows: [AgentWorkflowCompletedAlert] = []
     /// Set of pane IDs that have active agent sessions.
     public private(set) var activeSessionPaneIds: Set<String> = []
     /// Revision that bumps only when sidebar-visible core pane fields change.
@@ -67,9 +69,14 @@ final public class MirrorWindowManager {
     private var workflowPresentation: [WorkspacePaneIdentity: AgentWorkflowPaneStatus] = [:]
     private var handoffPresentation: [WorkspacePaneIdentity: AgentHandoffPaneStatus] = [:]
 
-    func applyWorkflowPresentation(_ statuses: [WorkspacePaneIdentity: AgentWorkflowPaneStatus]) -> Bool {
-        guard workflowPresentation != statuses else { return false }
+    func applyWorkflowPresentation(
+        _ statuses: [WorkspacePaneIdentity: AgentWorkflowPaneStatus],
+        completedAlerts: [AgentWorkflowCompletedAlert]? = nil
+    ) -> Bool {
+        let nextCompleted = (completedAlerts ?? unreadCompletedWorkflows).normalizedCompletedWorkflowAlerts()
+        guard workflowPresentation != statuses || unreadCompletedWorkflows != nextCompleted else { return false }
         workflowPresentation = statuses
+        unreadCompletedWorkflows = nextCompleted
         requestDerivedPaneSync()
         return true
     }
@@ -142,7 +149,9 @@ final public class MirrorWindowManager {
             pane.workflow = workflowStatus(for: pane)
             return pane
         }
-        let nextSummary = presentedValues.pendingAttentionSummary
+        let nextSummary = presentedValues.pendingAttentionSummary(
+            completedWorkflows: unreadCompletedWorkflows
+        )
         if pendingAttentionSummary != nextSummary {
             pendingAttentionSummary = nextSummary
         }

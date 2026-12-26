@@ -337,6 +337,7 @@
         @State private var showingDashboard = false
         @State private var dashboardDestination: RoomNavigation?
         @State private var showingAttention = false
+        @State private var pendingWorkflowHostRoute: String?
         @State private var workflowNavigation = AgentWorkflowNavigation()
         @State private var workflowDestination: RoomNavigation?
         @State private var orbieChat: OrbieChatNavigation?
@@ -461,6 +462,7 @@
                     openDashboardNotification()
                 }
                 openWorkflowNotification()
+                openPendingWorkflowHost()
                 completeNotificationSheetDismissal()
             }) {
                 IOSPendingAttentionView(open: openAttentionItem)
@@ -535,6 +537,7 @@
 
         private func openWorkflowNotification() {
             guard let pending = pushService.pendingWorkflow else { return }
+            pendingWorkflowHostRoute = nil
             notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
             pendingOrbieChat = nil
             orbieSessionDestination = nil
@@ -567,6 +570,7 @@
         }
 
         private func openDashboardNotification() {
+            pendingWorkflowHostRoute = nil
             notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
             pendingOrbieChat = nil
             orbieSessionDestination = nil
@@ -594,9 +598,14 @@
 
         private func openAttention() {
             pushService.pendingWorkflow = nil
+            pendingWorkflowHostRoute = nil
             _ = pushService.consumePendingDeepLink()
             let items = IOSPendingAttention.items(
-                hosts: settings.pairedHosts, paneStates: roomStore.paneStates, catalogs: roomStore.workspaceCatalogsByHost
+                hosts: settings.pairedHosts,
+                paneStates: roomStore.paneStates,
+                catalogs: roomStore.workspaceCatalogsByHost,
+                completedWorkflows: roomStore.unreadCompletedWorkflowsByHost,
+                completedWorkflowCounts: roomStore.unreadCompletedWorkflowCountByHost
             )
             let connectedHostIDs = Set(connectionManager.activeConnections.filter(\.isHostConnected).map(\.id))
             if let item = IOSPendingAttention.directTarget(in: items, connectedHostIDs: connectedHostIDs) {
@@ -611,13 +620,33 @@
                 pushService.pendingWorkflow = .init(target: target, pairID: item.id.pairId)
                 return
             }
+            if item.opensWorkflowHost {
+                pendingWorkflowHostRoute = item.id.pairId
+                if showingAttention {
+                    showingAttention = false
+                } else {
+                    openPendingWorkflowHost()
+                }
+                return
+            }
             guard let agentID = item.agentID else { return }
             pushService.pendingDeepLink = .init(paneId: item.id.paneId, agentID: agentID, hostId: item.id.pairId)
+        }
+
+        private func openPendingWorkflowHost() {
+            guard let route = pendingWorkflowHostRoute else { return }
+            pendingWorkflowHostRoute = nil
+            guard settings.pairedHosts.contains(where: { $0.id == route }) else {
+                notificationNavigationIssue = "This Host is no longer paired."
+                return
+            }
+            workflowNavigation.openHost(route: route)
         }
 
         /// Open the exact Host pane once its session metadata is available.
         private func handleDeepLink(_ deepLink: PushNotificationService.DeepLinkInfo) async {
             pendingOrbieChat = nil
+            pendingWorkflowHostRoute = nil
             notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
             orbieSessionDestination = nil
             pendingOrbieWorkflowLaunch = nil

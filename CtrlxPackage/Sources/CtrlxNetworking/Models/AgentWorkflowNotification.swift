@@ -26,6 +26,74 @@ public struct AgentWorkflowNotificationTarget: Codable, Equatable, Hashable, Sen
     }
 }
 
+/// Compact snapshot of an unread completed workflow carried in `SessionStateMessage`
+/// so App bells, badges, and menu bars surface finished runs regardless of pane state.
+public struct AgentWorkflowCompletedAlert: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public let target: AgentWorkflowNotificationTarget
+    public let name: String
+    public let round: Int
+    public let completedAt: Date
+
+    public var id: UUID {
+        target.runID
+    }
+
+    public init(
+        target: AgentWorkflowNotificationTarget,
+        name: String,
+        round: Int,
+        completedAt: Date
+    ) {
+        self.target = target
+        self.name = name
+        self.round = round
+        self.completedAt = completedAt
+    }
+
+    public init(notification: AgentWorkflowNotification) {
+        self.init(
+            target: notification.target,
+            name: notification.name,
+            round: notification.round,
+            completedAt: notification.createdAt
+        )
+    }
+
+    /// Dedicated byte budget for unread completed workflow alerts embedded in
+    /// `SessionStateMessage`, leaving nearly the entire 1 MiB frame for panes.
+    public static let maximumSnapshotBytes = 32 * 1_024
+
+    /// Maximum number of individual completed workflow items carried in one
+    /// snapshot (matches `AgentWorkflowWire.maximumPageItems`).
+    public static let maximumSnapshotItems = AgentWorkflowWire.maximumPageItems
+
+    /// Safety margin reserved for `withPairId(_:)` substitution and framing.
+    public static let frameHeadroomMarginBytes = 512
+
+    /// Returns the newest prefix of normalized alerts fitting within `maxBytes`
+    /// and `maxCount`, along with the total deduplicated count.
+    public static func boundedForSnapshot(
+        _ alerts: [Self],
+        maxBytes: Int = maximumSnapshotBytes,
+        maxCount: Int = maximumSnapshotItems
+    ) -> (alerts: [Self], totalCount: Int) {
+        let normalized = alerts.normalizedCompletedWorkflowAlerts()
+        guard !normalized.isEmpty else { return ([], 0) }
+        guard maxBytes >= 2, maxCount > 0 else { return ([], normalized.count) }
+        let encoder = JSONEncoder()
+        var kept: [Self] = []
+        var bytes = 2 // "[]"
+        for alert in normalized.prefix(maxCount) {
+            guard let encoded = try? encoder.encode(alert) else { continue }
+            let addition = encoded.count + (kept.isEmpty ? 0 : 1)
+            guard bytes + addition <= maxBytes else { break }
+            kept.append(alert)
+            bytes += addition
+        }
+        return (kept, normalized.count)
+    }
+}
+
 /// The latest notification intent is saved with the run transition. Submitted
 /// means accepted by the local notification center or sent to the Relay socket,
 /// not proof that a banner was displayed on another device.
@@ -75,6 +143,10 @@ public struct AgentWorkflowNotification: Codable, Equatable, Identifiable, Senda
 
     public var needsAttention: Bool {
         kind == .attention && viewedAt == nil
+    }
+
+    public var isUnreadCompletion: Bool {
+        kind == .completed && viewedAt == nil
     }
 
     public var title: String {

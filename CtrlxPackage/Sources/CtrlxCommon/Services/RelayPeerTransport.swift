@@ -221,17 +221,32 @@ public actor RelayPeerTransport {
     public nonisolated static func encryptLegacy(_ message: WebSocketMessage, using service: E2EEService) async throws -> WebSocketMessage {
         guard message.shouldEncrypt else { return message }
         let encodingStart = ContinuousClock.now
-        let plaintext = try RelayPayloadLimits.encodeFrame(message)
+        var effectiveMessage = message
+        var plaintext = try RelayPayloadLimits.encodeFrame(effectiveMessage)
+        if
+            case let .sessionState(state) = effectiveMessage,
+            state.unreadCompletedWorkflows != nil || state.unreadCompletedWorkflowCount != nil {
+            let senderKeyID = service.keyId
+            let encryptedSize = try? RelayPayloadLimits.encryptedFrameBytes(
+                plaintextBytes: plaintext.count,
+                senderKeyID: senderKeyID
+            )
+            if encryptedSize ?? Int.max > RelayPayloadLimits.maxWebSocketFrameBytes {
+                let fitted = state.fittingUnreadCompletedWorkflowsForLegacyFrame(senderKeyID: senderKeyID)
+                effectiveMessage = .sessionState(fitted)
+                plaintext = try RelayPayloadLimits.encodeFrame(effectiveMessage)
+            }
+        }
         RelayTrafficMetrics.shared.recordWait(.encoding, since: encodingStart)
         let start = ContinuousClock.now
         let payload = try await service.encrypt(plaintext)
         TerminalTransportMetrics.shared.recordDuration(.encryption, since: start)
         RelayTrafficMetrics.shared.recordWait(.encryption, since: start)
         RelayTrafficMetrics.shared.recordMessage(
-            message.trafficClass,
+            effectiveMessage.trafficClass,
             jsonBytes: plaintext.count,
             sealedBytes: payload.ciphertext.count,
-            rawBytes: message.rawContentBytes
+            rawBytes: effectiveMessage.rawContentBytes
         )
         return .encrypted(.init(payload: payload))
     }

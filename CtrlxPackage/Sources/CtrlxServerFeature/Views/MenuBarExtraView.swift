@@ -57,10 +57,31 @@ public struct MenuBarExtraView: View {
         let remote = remoteRoomsByHost
         let hasAny = !local.isEmpty || !remote.isEmpty
 
+        let localPresentedPanes = Array(windowManager.presentedPaneStates.values)
         Text("Needs attention")
-        workflowAttentionRows(panes: Array(windowManager.presentedPaneStates.values), route: "local")
+        workflowAttentionRows(panes: localPresentedPanes, route: "local")
         ForEach(remote, id: \.host.id) { entry in
             workflowAttentionRows(panes: entry.sessions.flatMap { $0.windows.flatMap(\.panes) }, route: entry.host.id)
+        }
+        workflowCompletedRows(
+            alerts: windowManager.unreadCompletedWorkflows,
+            totalCount: windowManager.unreadCompletedWorkflows.count,
+            panes: localPresentedPanes,
+            route: "local",
+            hostSuffix: nil
+        )
+        if let roomStore = coordinator.remoteRoomStore {
+            let remotePanesByHost = Dictionary(grouping: roomStore.paneStates, by: \.key.pairId)
+            ForEach(settings.pairedHosts) { host in
+                let hostPanes = remotePanesByHost[host.id, default: []].map(\.value)
+                workflowCompletedRows(
+                    alerts: roomStore.unreadCompletedWorkflowsByHost[host.id] ?? [],
+                    totalCount: roomStore.unreadCompletedWorkflowCountByHost[host.id],
+                    panes: hostPanes,
+                    route: host.id,
+                    hostSuffix: host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
+                )
+            }
         }
         ForEach(local) { session in
             localRoomRows(for: session, waitingOnly: true)
@@ -222,6 +243,49 @@ public struct MenuBarExtraView: View {
                 Self.bringAppToFront()
             } label: {
                 Label("\(workflow.name) · Needs attention", symbol: .exclamationmarkTriangle)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func workflowCompletedRows(
+        alerts: [AgentWorkflowCompletedAlert],
+        totalCount: Int?,
+        panes: [PaneState],
+        route: String,
+        hostSuffix: String?
+    ) -> some View {
+        let representedRunIDs = Set(panes.pendingAttentionPanes.filter(\.showsWorkflowAttention).compactMap { $0.workflow?.runID })
+        let (eligible, excludedCount) = alerts.partitionedCompletedWorkflowAlerts(excludingRunIDs: representedRunIDs)
+        let rows = Array(eligible.prefix(AgentWorkflowCompletedAlert.maximumSnapshotItems))
+        let effectiveTotal = max(eligible.count, max(0, (totalCount ?? eligible.count) - excludedCount))
+        let overflow = max(0, effectiveTotal - rows.count)
+        ForEach(rows) { alert in
+            let name = alert.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let titleBase = name.isEmpty ? "Workflow · Completed" : "\(name) · Completed"
+            let title = hostSuffix.map { "\(titleBase) · \($0)" } ?? titleBase
+            Button {
+                coordinator.workflowNavigation.open(alert.target, route: route)
+                NSApp.setActivationPolicy(.regular)
+                openWindow(id: "workflows")
+                Self.bringAppToFront()
+            } label: {
+                Label(title, symbol: .checkmarkCircleFill)
+            }
+        }
+        if overflow > 0 {
+            let noun = overflow == 1 ? "workflow" : "workflows"
+            let titleBase = rows.isEmpty
+                ? "\(overflow) completed \(noun)"
+                : "+\(overflow) more completed \(noun)"
+            let title = hostSuffix.map { "\(titleBase) · \($0)" } ?? titleBase
+            Button {
+                coordinator.workflowNavigation.openHost(route: route)
+                NSApp.setActivationPolicy(.regular)
+                openWindow(id: "workflows")
+                Self.bringAppToFront()
+            } label: {
+                Label(title, symbol: .flowchart)
             }
         }
     }

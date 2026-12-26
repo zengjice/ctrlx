@@ -10,7 +10,11 @@
 
         var body: some View {
             let items = IOSPendingAttention.items(
-                hosts: settings.pairedHosts, paneStates: roomStore.paneStates, catalogs: roomStore.workspaceCatalogsByHost
+                hosts: settings.pairedHosts,
+                paneStates: roomStore.paneStates,
+                catalogs: roomStore.workspaceCatalogsByHost,
+                completedWorkflows: roomStore.unreadCompletedWorkflowsByHost,
+                completedWorkflowCounts: roomStore.unreadCompletedWorkflowCountByHost
             )
             NavigationStack {
                 Group {
@@ -52,6 +56,10 @@
                                     Symbols.exclamationmarkTriangle.image
                                         .foregroundStyle(.orange)
                                         .accessibilityLabel("Step may be stuck")
+                                } else if item.workflow != nil || item.opensWorkflowHost, item.status == .completed {
+                                    Symbols.flowchart.image
+                                        .foregroundStyle(.green)
+                                        .accessibilityLabel("Workflow completed")
                                 }
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(item.tabName)
@@ -59,7 +67,7 @@
                                     Text(item.sessionName.isEmpty ? item.hostName : "\(item.hostName) · \(item.sessionName)")
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
-                                    if item.agentID == nil && item.workflow == nil {
+                                    if !item.canOpen {
                                         Text("Tab location unavailable")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
@@ -70,7 +78,7 @@
                                     }
                                 }
                                 Spacer()
-                                if item.agentID != nil || item.workflow != nil {
+                                if item.canOpen {
                                     Symbols.chevronRight.image
                                         .font(.footnote.weight(.semibold))
                                         .foregroundStyle(.tertiary)
@@ -80,7 +88,7 @@
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(item.agentID == nil && item.workflow == nil)
+                        .disabled(!item.canOpen)
                     }
                 }
             }

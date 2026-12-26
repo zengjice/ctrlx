@@ -277,13 +277,37 @@
             let presentedLocal = coordinator.windowManager.presentedPaneStates
 
             menu.addItem(makeHeaderItem("Needs attention"))
-            addWorkflowAttentionItems(to: menu, panes: Array(presentedLocal.values), route: "local")
+            let localPresentedPanes = Array(presentedLocal.values)
+            addWorkflowAttentionItems(to: menu, panes: localPresentedPanes, route: "local")
             for entry in remote {
                 addWorkflowAttentionItems(
                     to: menu,
                     panes: entry.sessions.flatMap { $0.windows.flatMap(\.panes) },
                     route: entry.host.id
                 )
+            }
+            addWorkflowCompletedItems(
+                to: menu,
+                alerts: coordinator.windowManager.unreadCompletedWorkflows,
+                totalCount: coordinator.windowManager.unreadCompletedWorkflows.count,
+                panes: localPresentedPanes,
+                route: "local",
+                hostSuffix: nil
+            )
+            if let roomStore = coordinator.remoteRoomStore {
+                let settings = coordinator.settings
+                let remotePanesByHost = Dictionary(grouping: roomStore.paneStates, by: \.key.pairId)
+                for host in settings.pairedHosts {
+                    let hostPanes = remotePanesByHost[host.id, default: []].map(\.value)
+                    addWorkflowCompletedItems(
+                        to: menu,
+                        alerts: roomStore.unreadCompletedWorkflowsByHost[host.id] ?? [],
+                        totalCount: roomStore.unreadCompletedWorkflowCountByHost[host.id],
+                        panes: hostPanes,
+                        route: host.id,
+                        hostSuffix: host.displayName(showUsername: settings.hasDuplicateHostName(for: host))
+                    )
+                }
             }
             for session in local {
                 addLocalRoomItems(to: menu, session: session, presentedStates: presentedLocal, waitingOnly: true)
@@ -463,6 +487,49 @@
                         .init(hostID: workflow.hostID, runID: workflow.runID, eventID: workflow.runID),
                         route: route
                     )
+                    showWorkflows()
+                })
+            }
+        }
+
+        private func addWorkflowCompletedItems(
+            to menu: NSMenu,
+            alerts: [AgentWorkflowCompletedAlert],
+            totalCount: Int?,
+            panes: [PaneState],
+            route: String,
+            hostSuffix: String?
+        ) {
+            let representedRunIDs = Set(panes.pendingAttentionPanes.filter(\.showsWorkflowAttention).compactMap { $0.workflow?.runID })
+            let (eligible, excludedCount) = alerts.partitionedCompletedWorkflowAlerts(excludingRunIDs: representedRunIDs)
+            let visible = Array(eligible.prefix(AgentWorkflowCompletedAlert.maximumSnapshotItems))
+            for alert in visible {
+                let name = alert.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let titleBase = name.isEmpty ? "Workflow · Completed" : "\(name) · Completed"
+                let title = hostSuffix.map { "\(titleBase) · \($0)" } ?? titleBase
+                menu.addItem(makeActionItem(
+                    title: title,
+                    symbol: .checkmarkCircleFill
+                ) { [weak self] in
+                    guard let self else { return }
+                    coordinator.workflowNavigation.open(alert.target, route: route)
+                    showWorkflows()
+                })
+            }
+            let effectiveTotal = max(eligible.count, max(0, (totalCount ?? eligible.count) - excludedCount))
+            let overflow = max(0, effectiveTotal - visible.count)
+            if overflow > 0 {
+                let noun = overflow == 1 ? "workflow" : "workflows"
+                let titleBase = visible.isEmpty
+                    ? "\(overflow) completed \(noun)"
+                    : "+\(overflow) more completed \(noun)"
+                let title = hostSuffix.map { "\(titleBase) · \($0)" } ?? titleBase
+                menu.addItem(makeActionItem(
+                    title: title,
+                    symbol: .flowchart
+                ) { [weak self] in
+                    guard let self else { return }
+                    coordinator.workflowNavigation.openHost(route: route)
                     showWorkflows()
                 })
             }
