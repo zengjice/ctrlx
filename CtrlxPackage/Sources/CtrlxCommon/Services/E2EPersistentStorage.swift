@@ -108,6 +108,7 @@
                 hasStoredSessionKey: { key in self.read { $0.sessionKeys[key] != nil } },
                 storeSecret: { value, key in try self.update { $0.secrets[key] = value } },
                 loadSecret: { key in self.read { $0.secrets[key] } },
+                hasSecret: { key in self.read { $0.secrets[key]?.isEmpty == false } },
                 deleteSecret: { key in try self.update { $0.secrets[key] = nil } }
             )
         }

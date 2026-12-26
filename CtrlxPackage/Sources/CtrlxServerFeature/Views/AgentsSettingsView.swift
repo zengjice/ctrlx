@@ -642,6 +642,7 @@
                         AgentProviderDraft(profile: $0, pluginID: pluginID)
                     }
                     nativeAuthentication = decoded.nativeAuthentication
+                    hasLegacyAntigravityGeminiKey = coordinator.hasLegacyAntigravityGeminiKey
                     defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
                 }
             }
@@ -874,9 +875,12 @@
                     kind: .officialSubscription
                 )
             }
+            let vaultLegacyGemini = pluginID == AntigravityPluginCore.pluginID
+                ? coordinator.vaultProviderMetadata(pluginID: AntigravityPluginCore.pluginID, providerID: AntigravitySettings.legacyGeminiProviderID)
+                : nil
             let showLegacyGeminiEntry = pluginID == AntigravityPluginCore.pluginID
                 && !providers.contains(where: { $0.providerID == AntigravitySettings.legacyGeminiProviderID })
-                && (hasLegacyAntigravityGeminiKey || defaultProviderID == AntigravitySettings.legacyGeminiProviderID)
+                && (hasLegacyAntigravityGeminiKey || vaultLegacyGemini != nil || defaultProviderID == AntigravitySettings.legacyGeminiProviderID)
             return Section {
                 Picker("Launch Default Provider", selection: $defaultProviderID) {
                     Text("Current CLI configuration").tag(String?.none)
@@ -930,9 +934,6 @@
                     }
                 }
 
-                let vaultLegacyGemini = pluginID == AntigravityPluginCore.pluginID
-                    ? coordinator.vaultProviderMetadata(pluginID: AntigravityPluginCore.pluginID, providerID: AntigravitySettings.legacyGeminiProviderID)
-                    : nil
                 if pluginID == AntigravityPluginCore.pluginID
                     && (hasLegacyAntigravityGeminiKey || vaultLegacyGemini != nil)
                     && !providers.contains(where: { $0.providerID == AntigravitySettings.legacyGeminiProviderID }) {
@@ -1106,10 +1107,13 @@
         private func removeLegacyAntigravityGeminiKey() async {
             writeError = nil
             do {
-                try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
-                hasLegacyAntigravityGeminiKey = false
+                try await coordinator.removeLegacyAntigravityGeminiKey()
+                hasLegacyAntigravityGeminiKey = coordinator.hasLegacyAntigravityGeminiKey
+                defaultProviderID = coordinator.enrichedProviderPresentation(id: AntigravityPluginCore.pluginID).defaultProviderID
             } catch {
-                writeError = "The legacy Gemini API key could not be removed from Keychain."
+                hasLegacyAntigravityGeminiKey = coordinator.hasLegacyAntigravityGeminiKey
+                defaultProviderID = coordinator.enrichedProviderPresentation(id: AntigravityPluginCore.pluginID).defaultProviderID
+                writeError = error.localizedDescription
             }
         }
 
@@ -1191,10 +1195,16 @@
             } else {
                 providers.append(draft)
             }
-            let error = await coordinator.setPluginSettings(
-                id: pluginID,
-                encodeSettings(providerMutation: .upsert(draft))
-            )
+            let id = pluginID
+            let snapshot = formSnapshot()
+            let error = await coordinator.updatePluginSettings(id: id) { committedData in
+                PluginAgentSettingsPersistence.encode(
+                    pluginID: id,
+                    form: snapshot,
+                    committedSettingsData: committedData,
+                    providerMutation: .upsert(draft)
+                )
+            }
             if let error {
                 providers = previous
                 writeError = error
@@ -1217,10 +1227,16 @@
                 providers.removeAll { $0.providerID == providerID }
                 mutation = .remove(providerID)
             }
-            _ = await coordinator.setPluginSettings(
-                id: pluginID,
-                encodeSettings(providerMutation: mutation)
-            )
+            let id = pluginID
+            let snapshot = formSnapshot()
+            _ = await coordinator.updatePluginSettings(id: id) { committedData in
+                PluginAgentSettingsPersistence.encode(
+                    pluginID: id,
+                    form: snapshot,
+                    committedSettingsData: committedData,
+                    providerMutation: mutation
+                )
+            }
         }
 
         private func deleteProvider(_ provider: AgentProviderDraft) {
@@ -1231,16 +1247,8 @@
             let previousProviders = providers
             let previousShortcuts = modelShortcutDefaults
             let previousDefault = defaultProviderID
-            let committedData = coordinator.pluginSettingsData(id: targetPluginID)
-            let committedDefault = PluginAgentSettingsPersistence.committedDefaultProviderID(
-                pluginID: targetPluginID,
-                settingsData: committedData
-            )
-            let committedRollbackTarget = PluginAgentSettingsPersistence.committedProviderDraft(
-                pluginID: targetPluginID,
-                providerID: targetProviderID,
-                settingsData: committedData
-            ) ?? provider
+            var capturedCommittedDefault: String?
+            var capturedRollbackTarget = provider
             @Dependency(VaultHelperClient.self) var vaultHelper
             writeError = nil
             Task {
@@ -1254,15 +1262,33 @@
                     persistRemoval: {
                         providers.removeAll { $0.providerID == targetProviderID }
                         modelShortcutDefaults.removeValue(forKey: targetProviderID)
-                        let clearDefault = (committedDefault == targetProviderID) || (defaultProviderID == targetProviderID)
-                        if defaultProviderID == targetProviderID {
+                        let formWasDefault = (defaultProviderID == targetProviderID)
+                        if formWasDefault {
                             defaultProviderID = nil
                         }
-                        let encoded = encodeSettings(
-                            explicitDefaultOverride: clearDefault ? .some(nil) : nil,
-                            providerMutation: .remove(targetProviderID)
-                        )
-                        if let persistError = await coordinator.setPluginSettings(id: targetPluginID, encoded) {
+                        let snapshot = formSnapshot()
+                        if let persistError = await coordinator.updatePluginSettings(id: targetPluginID, transform: { committedData in
+                            let latestDefault = targetPluginID == AntigravityPluginCore.pluginID
+                                ? AntigravitySettings.decode(from: committedData).effectiveSettingsDefaultProviderID()
+                                : PluginAgentSettingsPersistence.committedDefaultProviderID(
+                                    pluginID: targetPluginID,
+                                    settingsData: committedData
+                                )
+                            capturedCommittedDefault = latestDefault
+                            capturedRollbackTarget = PluginAgentSettingsPersistence.committedProviderDraft(
+                                pluginID: targetPluginID,
+                                providerID: targetProviderID,
+                                settingsData: committedData
+                            ) ?? provider
+                            let clearDefault = (latestDefault == targetProviderID)
+                            return PluginAgentSettingsPersistence.encode(
+                                pluginID: targetPluginID,
+                                form: snapshot,
+                                committedSettingsData: committedData,
+                                explicitDefaultOverride: clearDefault ? .some(nil) : nil,
+                                providerMutation: .remove(targetProviderID)
+                            )
+                        }) {
                             providers = previousProviders
                             modelShortcutDefaults = previousShortcuts
                             defaultProviderID = previousDefault
@@ -1274,20 +1300,31 @@
                         providers = previousProviders
                         modelShortcutDefaults = previousShortcuts
                         defaultProviderID = previousDefault
-                        let restoredDefault: String?? = (committedDefault == targetProviderID) ? .some(committedDefault) : nil
-                        _ = await coordinator.setPluginSettings(
-                            id: targetPluginID,
-                            encodeSettings(
+                        let restoredDefault: String?? = (capturedCommittedDefault == targetProviderID) ? .some(capturedCommittedDefault) : nil
+                        let rollbackTarget = capturedRollbackTarget
+                        let snapshot = formSnapshot()
+                        _ = await coordinator.updatePluginSettings(id: targetPluginID) { committedData in
+                            PluginAgentSettingsPersistence.encode(
+                                pluginID: targetPluginID,
+                                form: snapshot,
+                                committedSettingsData: committedData,
                                 explicitDefaultOverride: restoredDefault,
-                                providerMutation: .upsert(committedRollbackTarget)
+                                providerMutation: .upsert(rollbackTarget)
                             )
-                        )
+                        }
                     }
                 )
-                guard pluginID == targetPluginID else { return }
-                writeError = error
+                if targetPluginID == AntigravityPluginCore.pluginID,
+                   targetProviderID == AntigravitySettings.legacyGeminiProviderID {
+                    await coordinator.refreshLegacyAntigravityGeminiKeyState(republish: false)
+                }
                 if error == nil {
                     await coordinator.bumpPluginSettingsAndRepublish()
+                }
+                guard pluginID == targetPluginID else { return }
+                writeError = error
+                if targetPluginID == AntigravityPluginCore.pluginID {
+                    hasLegacyAntigravityGeminiKey = coordinator.hasLegacyAntigravityGeminiKey
                 }
             }
         }
@@ -1435,10 +1472,11 @@
                 exportTelemetry = true
                 detectFalseStops = true
                 providers = s.providers.map { AgentProviderDraft(profile: $0, pluginID: pluginID) }
-                defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
                 modelShortcutDefaults = s.modelShortcutDefaults
                 vaultStatus = await coordinator.vaultCapabilityStatus()
-                hasLegacyAntigravityGeminiKey = (try? await secrets.loadSecret(AntigravityAuthentication.geminiKeychainAccount))?.isEmpty == false
+                await coordinator.refreshLegacyAntigravityGeminiKeyState()
+                hasLegacyAntigravityGeminiKey = coordinator.hasLegacyAntigravityGeminiKey
+                defaultProviderID = coordinator.enrichedProviderPresentation(id: pluginID).defaultProviderID
             default:
                 // Any non-bundled sidecar: generic settings that persist + reach
                 // the sidecar via apply_settings.
@@ -1483,117 +1521,36 @@
 
         private func persist() {
             guard isLoaded else { return }
-            let data = encodeSettings()
             let id = pluginID
+            let snapshot = formSnapshot()
             Task {
-                let error = await coordinator.setPluginSettings(id: id, data)
+                let error = await coordinator.updatePluginSettings(id: id) { committedData in
+                    PluginAgentSettingsPersistence.encode(
+                        pluginID: id,
+                        form: snapshot,
+                        committedSettingsData: committedData
+                    )
+                }
                 guard pluginID == id else { return }
                 writeError = error
             }
         }
 
-        private func encodeSettings(
-            commandPath: String? = nil,
-            explicitDefaultOverride: String?? = nil,
-            providerMutation: PluginAgentSettingsPersistence.ProviderMutation? = nil
-        ) -> Data {
-            let savedCommand = commandPath ?? self.commandPath
-            let committedData = coordinator.pluginSettingsData(id: pluginID)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .sortedKeys
-            switch pluginID {
-            case "claude-code":
-                let persistedDefault = PluginAgentSettingsPersistence.resolvedPersistedDefaultProviderID(
-                    pluginID: pluginID,
-                    committedSettingsData: committedData,
-                    formDefaultProviderID: defaultProviderID,
-                    explicitDefaultOverride: explicitDefaultOverride
-                )
-                let persistedProviders = PluginAgentSettingsPersistence.resolvedClaudeProviders(
-                    committedSettingsData: committedData,
-                    mutation: providerMutation
-                )
-                let s = ClaudeCodeSettings(
-                    commandPath: savedCommand,
-                    autoRun: autoRun,
-                    logLevel: logLevel,
-                    additionalConfigFolders: additionalConfigFolders,
-                    closePaneOnSessionEnd: closePaneOnSessionEnd,
-                    detectFalseStops: detectFalseStops,
-                    providers: persistedProviders,
-                    defaultProviderID: persistedDefault,
-                    modelShortcutDefaults: modelShortcutDefaults
-                )
-                return (try? encoder.encode(s)) ?? Data()
-            case "codex",
-                 "traex":
-                let persistedDefault = PluginAgentSettingsPersistence.resolvedPersistedDefaultProviderID(
-                    pluginID: pluginID,
-                    committedSettingsData: committedData,
-                    formDefaultProviderID: defaultProviderID,
-                    explicitDefaultOverride: explicitDefaultOverride
-                )
-                let persistedProviders = PluginAgentSettingsPersistence.resolvedCodexProviders(
-                    pluginID: pluginID,
-                    committedSettingsData: committedData,
-                    mutation: providerMutation
-                )
-                let s = CodexSettings(
-                    commandPath: savedCommand,
-                    autoRun: autoRun,
-                    logLevel: logLevel,
-                    closePaneOnSessionEnd: closePaneOnSessionEnd,
-                    additionalConfigFolders: additionalConfigFolders,
-                    exportTelemetry: exportTelemetry,
-                    providers: persistedProviders,
-                    defaultProviderID: persistedDefault,
-                    modelShortcutDefaults: modelShortcutDefaults
-                )
-                return (try? encoder.encode(s)) ?? Data()
-            case "antigravity":
-                let persistedDefault = PluginAgentSettingsPersistence.resolvedPersistedDefaultProviderID(
-                    pluginID: pluginID,
-                    committedSettingsData: committedData,
-                    formDefaultProviderID: defaultProviderID,
-                    explicitDefaultOverride: explicitDefaultOverride
-                )
-                let persistedProviders = PluginAgentSettingsPersistence.resolvedAntigravityProviders(
-                    committedSettingsData: committedData,
-                    mutation: providerMutation
-                )
-                let committed = AntigravitySettings.decode(from: committedData)
-                let persistedNativeAuth: String = if explicitDefaultOverride != nil {
-                    ""
-                } else {
-                    committed.nativeAuthentication
-                }
-                let s = AntigravitySettings(
-                    commandPath: savedCommand,
-                    autoRun: autoRun,
-                    logLevel: logLevel,
-                    additionalConfigFolders: additionalConfigFolders,
-                    nativeMode: nativeMode,
-                    nativeAgent: nativeAgent.trimmingCharacters(in: .whitespacesAndNewlines),
-                    nativeAuthentication: persistedNativeAuth,
-                    closePaneOnSessionEnd: closePaneOnSessionEnd,
-                    providers: persistedProviders,
-                    defaultProviderID: persistedDefault,
-                    modelShortcutDefaults: modelShortcutDefaults
-                )
-                return (try? encoder.encode(s)) ?? Data()
-            default:
-                let s = SidecarPluginSettings(
-                    commandPath: savedCommand,
-                    autoRun: autoRun,
-                    logLevel: logLevel,
-                    additionalConfigFolders: additionalConfigFolders,
-                    nativeMode: nativeMode,
-                    nativeAgent: nativeAgent.trimmingCharacters(in: .whitespacesAndNewlines),
-                    nativeAuthentication: nativeAuthentication,
-                    closePaneOnSessionEnd: closePaneOnSessionEnd
-                )
-                return (try? encoder.encode(s)) ?? Data()
-            }
+        private func formSnapshot(commandPath: String? = nil) -> PluginAgentSettingsPersistence.FormSnapshot {
+            .init(
+                commandPath: commandPath ?? self.commandPath,
+                autoRun: autoRun,
+                logLevel: logLevel,
+                additionalConfigFolders: additionalConfigFolders,
+                closePaneOnSessionEnd: closePaneOnSessionEnd,
+                exportTelemetry: exportTelemetry,
+                detectFalseStops: detectFalseStops,
+                nativeMode: nativeMode,
+                nativeAgent: nativeAgent,
+                nativeAuthentication: nativeAuthentication,
+                formDefaultProviderID: defaultProviderID,
+                modelShortcutDefaults: modelShortcutDefaults
+            )
         }
 
         // MARK: - Browse
@@ -1605,7 +1562,15 @@
             defer { isApplyingCommand = false }
             do {
                 let path = try await SettingsCommandValidation.resolve(draft, preserveCommandName: true)
-                if let error = await coordinator.setPluginSettings(id: pluginID, encodeSettings(commandPath: path)) {
+                let id = pluginID
+                let snapshot = formSnapshot(commandPath: path)
+                if let error = await coordinator.updatePluginSettings(id: id, transform: { committedData in
+                    PluginAgentSettingsPersistence.encode(
+                        pluginID: id,
+                        form: snapshot,
+                        committedSettingsData: committedData
+                    )
+                }) {
                     writeError = error
                     return
                 }
@@ -1936,6 +1901,125 @@
             case let .remove(providerID):
                 list.removeAll { $0.id == providerID }
                 return list
+            }
+        }
+
+        struct FormSnapshot: Sendable {
+            var commandPath: String
+            var autoRun: Bool
+            var logLevel: LogLevel
+            var additionalConfigFolders: [String]
+            var closePaneOnSessionEnd: Bool
+            var exportTelemetry: Bool
+            var detectFalseStops: Bool
+            var nativeMode: String
+            var nativeAgent: String
+            var nativeAuthentication: String
+            var formDefaultProviderID: String?
+            var modelShortcutDefaults: [String: AgentModelShortcuts]
+        }
+
+        static func encode(
+            pluginID: String,
+            form: FormSnapshot,
+            committedSettingsData: Data,
+            explicitDefaultOverride: String?? = nil,
+            providerMutation: ProviderMutation? = nil
+        ) -> Data {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            switch pluginID {
+            case "claude-code":
+                let persistedDefault = resolvedPersistedDefaultProviderID(
+                    pluginID: pluginID,
+                    committedSettingsData: committedSettingsData,
+                    formDefaultProviderID: form.formDefaultProviderID,
+                    explicitDefaultOverride: explicitDefaultOverride
+                )
+                let persistedProviders = resolvedClaudeProviders(
+                    committedSettingsData: committedSettingsData,
+                    mutation: providerMutation
+                )
+                let s = ClaudeCodeSettings(
+                    commandPath: form.commandPath,
+                    autoRun: form.autoRun,
+                    logLevel: form.logLevel,
+                    additionalConfigFolders: form.additionalConfigFolders,
+                    closePaneOnSessionEnd: form.closePaneOnSessionEnd,
+                    detectFalseStops: form.detectFalseStops,
+                    providers: persistedProviders,
+                    defaultProviderID: persistedDefault,
+                    modelShortcutDefaults: form.modelShortcutDefaults
+                )
+                return (try? encoder.encode(s)) ?? Data()
+            case "codex",
+                 "traex":
+                let persistedDefault = resolvedPersistedDefaultProviderID(
+                    pluginID: pluginID,
+                    committedSettingsData: committedSettingsData,
+                    formDefaultProviderID: form.formDefaultProviderID,
+                    explicitDefaultOverride: explicitDefaultOverride
+                )
+                let persistedProviders = resolvedCodexProviders(
+                    pluginID: pluginID,
+                    committedSettingsData: committedSettingsData,
+                    mutation: providerMutation
+                )
+                let s = CodexSettings(
+                    commandPath: form.commandPath,
+                    autoRun: form.autoRun,
+                    logLevel: form.logLevel,
+                    closePaneOnSessionEnd: form.closePaneOnSessionEnd,
+                    additionalConfigFolders: form.additionalConfigFolders,
+                    exportTelemetry: form.exportTelemetry,
+                    providers: persistedProviders,
+                    defaultProviderID: persistedDefault,
+                    modelShortcutDefaults: form.modelShortcutDefaults
+                )
+                return (try? encoder.encode(s)) ?? Data()
+            case "antigravity":
+                let persistedDefault = resolvedPersistedDefaultProviderID(
+                    pluginID: pluginID,
+                    committedSettingsData: committedSettingsData,
+                    formDefaultProviderID: form.formDefaultProviderID,
+                    explicitDefaultOverride: explicitDefaultOverride
+                )
+                let persistedProviders = resolvedAntigravityProviders(
+                    committedSettingsData: committedSettingsData,
+                    mutation: providerMutation
+                )
+                let committed = AntigravitySettings.decode(from: committedSettingsData)
+                let persistedNativeAuth: String = if explicitDefaultOverride != nil {
+                    ""
+                } else {
+                    committed.nativeAuthentication
+                }
+                let s = AntigravitySettings(
+                    commandPath: form.commandPath,
+                    autoRun: form.autoRun,
+                    logLevel: form.logLevel,
+                    additionalConfigFolders: form.additionalConfigFolders,
+                    nativeMode: form.nativeMode,
+                    nativeAgent: form.nativeAgent.trimmingCharacters(in: .whitespacesAndNewlines),
+                    nativeAuthentication: persistedNativeAuth,
+                    closePaneOnSessionEnd: form.closePaneOnSessionEnd,
+                    providers: persistedProviders,
+                    defaultProviderID: persistedDefault,
+                    modelShortcutDefaults: form.modelShortcutDefaults
+                )
+                return (try? encoder.encode(s)) ?? Data()
+            default:
+                let s = SidecarPluginSettings(
+                    commandPath: form.commandPath,
+                    autoRun: form.autoRun,
+                    logLevel: form.logLevel,
+                    additionalConfigFolders: form.additionalConfigFolders,
+                    nativeMode: form.nativeMode,
+                    nativeAgent: form.nativeAgent.trimmingCharacters(in: .whitespacesAndNewlines),
+                    nativeAuthentication: form.nativeAuthentication,
+                    closePaneOnSessionEnd: form.closePaneOnSessionEnd
+                )
+                return (try? encoder.encode(s)) ?? Data()
             }
         }
 

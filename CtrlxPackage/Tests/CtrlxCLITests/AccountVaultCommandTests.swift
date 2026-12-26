@@ -2723,4 +2723,153 @@ struct AccountVaultCommandTests {
             ) == plugin.defaultCommand)
         }
     }
+
+    @Test
+    func antigravityAccountAddSupportsNoUnifiedLoginFlagForFreeAccounts() async throws {
+        let parsed = try CtrlxCLI.parseNormalized(["account", "add", "antigravity", "Gravtice", "--no-unified-login"])
+        let add = try #require(parsed as? AccountAddCommand)
+        #expect(add.pluginID == "antigravity")
+        #expect(add.alias == "Gravtice")
+        #expect(add.noUnifiedLogin)
+
+        // Default Antigravity add (without flag) preserves normal unified login behavior.
+        let defaultAdd = try #require(CtrlxCLI.parseNormalized(["account", "add", "antigravity", "Work"]) as? AccountAddCommand)
+        #expect(!defaultAdd.noUnifiedLogin)
+
+        // Other plugins reject --no-unified-login with a clear ValidationError.
+        for plugin in ["codex", "claude-code"] {
+            let badCmd = try #require(CtrlxCLI.parseNormalized(["account", "add", plugin, "work", "--no-unified-login"]) as? AccountAddCommand)
+            await #expect(throws: ValidationError.self) {
+                try await badCmd.run()
+            }
+        }
+
+        // Legacy consumer login resolution honors flag and explicit env AGY_UNIFIED_LOGIN=0/false/no/off.
+        #expect(AccountAddCommand.shouldUseAntigravityLegacyConsumerLogin(plugin: .antigravity, noUnifiedLogin: true, environment: [:]))
+        for disableValue in ["0", "false", "FALSE", "no", "off"] {
+            #expect(AccountAddCommand.shouldUseAntigravityLegacyConsumerLogin(
+                plugin: .antigravity,
+                noUnifiedLogin: false,
+                environment: [ManagedAccountPlugin.antigravityUnifiedLoginKey: disableValue]
+            ))
+        }
+        #expect(!AccountAddCommand.shouldUseAntigravityLegacyConsumerLogin(plugin: .antigravity, noUnifiedLogin: false, environment: [:]))
+        #expect(!AccountAddCommand.shouldUseAntigravityLegacyConsumerLogin(
+            plugin: .codex,
+            noUnifiedLogin: true,
+            environment: [ManagedAccountPlugin.antigravityUnifiedLoginKey: "0"]
+        ))
+
+        // Login environment sets AGY_UNIFIED_LOGIN=0 only on legacy mode and scrubs API/ADC vars in both modes.
+        let legacyEnv = AccountAddCommand.buildLoginEnvironment(
+            plugin: .antigravity,
+            configDirectoryPath: "/tmp/agy-g1",
+            baseEnvironment: ["GEMINI_API_KEY": "secret", "AGY_ADC_AUTH": "true"],
+            useAntigravityLegacyConsumerLogin: true
+        )
+        #expect(legacyEnv[ManagedAccountPlugin.antigravityUnifiedLoginKey] == "0")
+        #expect(legacyEnv[ManagedAccountPlugin.antigravityForceFileTokenStorageKey] == "1")
+        #expect(legacyEnv["ANTIGRAVITY_GEMINI_DIR"] == "/tmp/agy-g1")
+        #expect(legacyEnv["GEMINI_API_KEY"] == nil)
+        #expect(legacyEnv["AGY_ADC_AUTH"] == nil)
+
+        let defaultEnv = AccountAddCommand.buildLoginEnvironment(
+            plugin: .antigravity,
+            configDirectoryPath: "/tmp/agy-g2",
+            baseEnvironment: [ManagedAccountPlugin.antigravityUnifiedLoginKey: "1", "GEMINI_API_KEY": "secret"],
+            useAntigravityLegacyConsumerLogin: false
+        )
+        #expect(defaultEnv[ManagedAccountPlugin.antigravityUnifiedLoginKey] == nil)
+        #expect(defaultEnv[ManagedAccountPlugin.antigravityForceFileTokenStorageKey] == "1")
+        #expect(defaultEnv["ANTIGRAVITY_GEMINI_DIR"] == "/tmp/agy-g2")
+        #expect(defaultEnv["GEMINI_API_KEY"] == nil)
+
+        // Failure message suggests --no-unified-login on default Antigravity login failure only.
+        let defaultFail = AccountAddCommand.loginFailureMessage(
+            plugin: .antigravity,
+            exitCode: 1,
+            usedAntigravityLegacyConsumerLogin: false
+        )
+        #expect(defaultFail.contains("--no-unified-login"))
+        let legacyFail = AccountAddCommand.loginFailureMessage(
+            plugin: .antigravity,
+            exitCode: 1,
+            usedAntigravityLegacyConsumerLogin: true
+        )
+        #expect(!legacyFail.contains("--no-unified-login"))
+        let codexFail = AccountAddCommand.loginFailureMessage(
+            plugin: .codex,
+            exitCode: 1,
+            usedAntigravityLegacyConsumerLogin: false
+        )
+        #expect(!codexFail.contains("--no-unified-login"))
+
+        // R01: Offline `ctrlx agent run antigravity` passes target managed directory to isolation probe,
+        // blocking a binary that leaks free-account runtime (no -unified-session) while still allowing
+        // a paid unified directory (has -unified-session).
+        let root = URL(fileURLWithPath: "/tmp/cx-agy-r01-cli-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+        let paidAcct = try registry.allocateAccount(pluginID: "antigravity", alias: "Paid")
+        try registry.registerAccount(paidAcct)
+        let paidAppDir = URL(fileURLWithPath: paidAcct.path).appendingPathComponent("antigravity-cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: paidAppDir, withIntermediateDirectories: true)
+        try Data("1\n".utf8).write(to: paidAppDir.appendingPathComponent("antigravity-oauth-token-unified-session"))
+
+        let freeAcct = try registry.allocateAccount(pluginID: "antigravity", alias: "Free")
+        try registry.registerAccount(freeAcct)
+        let freeAppDir = URL(fileURLWithPath: freeAcct.path).appendingPathComponent("antigravity-cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: freeAppDir, withIntermediateDirectories: true)
+        try Data("{\"token\":\"free\"}\n".utf8).write(to: freeAppDir.appendingPathComponent("antigravity-oauth-token"))
+
+        let leakingConsumerBin = root.appendingPathComponent("leaking-consumer-agy")
+        try Data("""
+        #!/bin/sh
+        if [ "$1" = "--gemini_dir" ]; then DIR="$2"; shift 2; fi
+        if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ "$AGY_UNIFIED_LOGIN" = "0" ] && [ -d "$DIR/antigravity-cli/antigravity-oauth-token" ]; then
+          printf 'Error: read %s/antigravity-cli/antigravity-oauth-token: is a directory\\n' "$DIR" >&2
+          exit 1
+        fi
+        if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ -f "$DIR/antigravity-cli/antigravity-oauth-token-unified-session" ] && [ -d "$DIR/antigravity-cli/antigravity-oauth-token-unified" ]; then
+          printf 'Error: read %s/antigravity-cli/antigravity-oauth-token-unified: is a directory\\n' "$DIR" >&2
+          exit 1
+        fi
+        printf 'Signed in as leaked@example.test.\\n'
+        exit 0
+        """.utf8).write(to: leakingConsumerBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: leakingConsumerBin.path)
+
+        let paidSub = try registry.resolveLaunchTarget(
+            pluginID: "antigravity",
+            explicitSelector: paidAcct.providerID,
+            explicitSelectorKind: .providerID,
+            workingDirectory: root.path
+        )
+        let paidPlan = try AgentRunCommand.planSubscriptionLaunch(
+            plugin: .antigravity,
+            resolved: paidSub,
+            cliExecutable: leakingConsumerBin.path,
+            extraArgs: [],
+            inheritedEnv: ["PATH": "/usr/bin:/bin"]
+        )
+        #expect(paidPlan.arguments.prefix(2) == ["--gemini_dir", paidAcct.path])
+
+        let freeSub = try registry.resolveLaunchTarget(
+            pluginID: "antigravity",
+            explicitSelector: freeAcct.providerID,
+            explicitSelectorKind: .providerID,
+            workingDirectory: root.path
+        )
+        #expect(throws: VaultError.self) {
+            _ = try AgentRunCommand.planSubscriptionLaunch(
+                plugin: .antigravity,
+                resolved: freeSub,
+                cliExecutable: leakingConsumerBin.path,
+                extraArgs: [],
+                inheritedEnv: ["PATH": "/usr/bin:/bin"]
+            )
+        }
+    }
 }

@@ -2451,6 +2451,7 @@
             let realAgy = "/Users/zengjice/.local/bin/agy"
             if FileManager.default.isExecutableFile(atPath: realAgy) {
                 try AntigravityAccountProbe.verifyManagedIsolation(executable: realAgy, environment: ["PATH": "/usr/bin:/bin"])
+                try AntigravityAccountProbe.verifyLegacyConsumerIsolation(executable: realAgy, environment: ["PATH": "/usr/bin:/bin"])
                 let emptyRoot = root.appendingPathComponent("empty-agy-root", isDirectory: true)
                 try FileManager.default.createDirectory(at: emptyRoot, withIntermediateDirectories: true)
                 let realEmpty = AntigravityAccountProbe.probe(
@@ -2462,6 +2463,228 @@
                 )
                 #expect(!realEmpty.loggedIn)
             }
+        }
+
+        @Test("AntigravityAccountProbe verifies legacy consumer isolation separately and classifies login diagnostics")
+        func antigravityLegacyConsumerIsolationAndLoginDiagnostics() throws {
+            let root = try makeTempDir("cx-agy-legacy-iso")
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            // Binary that ONLY isolates unified slot and ignores AGY_UNIFIED_LOGIN=0 must pass unified
+            // check but FAIL legacy consumer check (separate cache slots!).
+            let unifiedOnlyBin = root.appendingPathComponent("unified-only-agy")
+            try Data("""
+            #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then DIR="$2"; shift 2; fi
+            if [ "$AGY_UNIFIED_LOGIN" = "0" ]; then
+              printf 'Logged in as leaked@example.test\\n'
+              exit 0
+            fi
+            printf 'read %s/antigravity-cli/antigravity-oauth-token-unified: is a directory\\n' "$DIR" >&2
+            exit 1
+            """.utf8).write(to: unifiedOnlyBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: unifiedOnlyBin.path)
+
+            try AntigravityAccountProbe.verifyManagedIsolation(
+                executable: unifiedOnlyBin.path,
+                environment: ["PATH": "/usr/bin:/bin", ManagedAccountPlugin.antigravityUnifiedLoginKey: "0"]
+            )
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                    executable: unifiedOnlyBin.path,
+                    environment: ["PATH": "/usr/bin:/bin"]
+                )
+            }
+
+            // Binary that ignores AGY_UNIFIED_LOGIN=0 when -unified-session is present must pass
+            // unified check but be rejected by legacy consumer check (bounded path + slot check).
+            let wrongSlotBin = root.appendingPathComponent("wrong-slot-agy")
+            try Data("""
+            #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then DIR="$2"; shift 2; fi
+            if [ -f "$DIR/antigravity-cli/antigravity-oauth-token-unified-session" ]; then
+              printf 'read %s/antigravity-cli/antigravity-oauth-token-unified: is a directory\\n' "$DIR" >&2
+              exit 1
+            fi
+            printf 'read %s/antigravity-cli/antigravity-oauth-token: is a directory\\n' "$DIR" >&2
+            exit 1
+            """.utf8).write(to: wrongSlotBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrongSlotBin.path)
+            try AntigravityAccountProbe.verifyManagedIsolation(
+                executable: wrongSlotBin.path,
+                environment: ["PATH": "/usr/bin:/bin"]
+            )
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                    executable: wrongSlotBin.path,
+                    environment: ["PATH": "/usr/bin:/bin"]
+                )
+            }
+
+            let paidRoot = root.appendingPathComponent("paid-root", isDirectory: true)
+            let paidAppDir = paidRoot.appendingPathComponent("antigravity-cli", isDirectory: true)
+            try FileManager.default.createDirectory(at: paidAppDir, withIntermediateDirectories: true)
+            try Data("1\n".utf8).write(to: paidAppDir.appendingPathComponent("antigravity-oauth-token-unified-session"))
+
+            let freeRoot = root.appendingPathComponent("free-root", isDirectory: true)
+            let freeAppDir = freeRoot.appendingPathComponent("antigravity-cli", isDirectory: true)
+            try FileManager.default.createDirectory(at: freeAppDir, withIntermediateDirectories: true)
+            try Data("{\"token\":\"free\"}\n".utf8).write(to: freeAppDir.appendingPathComponent("antigravity-oauth-token"))
+
+            // R01: Binary that isolates unified + AGY_UNIFIED_LOGIN=0 login, yet leaks (exits 0) in
+            // free-account actual runtime mode (no -unified-session and no AGY_UNIFIED_LOGIN).
+            // Must STILL allow paid unified roots, but MUST fail verifyLegacyConsumerIsolation,
+            // verifyManagedIsolation(configRoot: freeRoot), cache check for freeRoot, and probe(freeRoot).
+            let loginOnlyConsumerBin = root.appendingPathComponent("login-only-consumer-agy")
+            try Data("""
+            #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then DIR="$2"; shift 2; fi
+            if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ "$AGY_UNIFIED_LOGIN" = "0" ] && [ -d "$DIR/antigravity-cli/antigravity-oauth-token" ]; then
+              printf 'Error: failed to load saved credentials: read %s/antigravity-cli/antigravity-oauth-token: is a directory\\n' "$DIR" >&2
+              exit 1
+            fi
+            if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ -f "$DIR/antigravity-cli/antigravity-oauth-token-unified-session" ] && [ -d "$DIR/antigravity-cli/antigravity-oauth-token-unified" ]; then
+              printf 'Error: failed to load saved credentials: read %s/antigravity-cli/antigravity-oauth-token-unified: is a directory\\n' "$DIR" >&2
+              exit 1
+            fi
+            printf 'Signed in as leaked-default@example.test.\\n'
+            exit 0
+            """.utf8).write(to: loginOnlyConsumerBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: loginOnlyConsumerBin.path)
+            // Paid root (with -unified-session) stays allowed (preserved path).
+            try AntigravityAccountProbe.verifyManagedIsolation(
+                executable: loginOnlyConsumerBin.path,
+                environment: ["PATH": "/usr/bin:/bin", "ANTIGRAVITY_GEMINI_DIR": paidRoot.path]
+            )
+            #expect(AntigravityAccountProbe.isIsolationVerifiedCached(
+                executable: loginOnlyConsumerBin.path,
+                environment: ["PATH": "/usr/bin:/bin", "ANTIGRAVITY_GEMINI_DIR": paidRoot.path]
+            ))
+            // Free root (no -unified-session) & legacy consumer login MUST be rejected!
+            #expect(!AntigravityAccountProbe.isIsolationVerifiedCached(
+                executable: loginOnlyConsumerBin.path,
+                environment: ["PATH": "/usr/bin:/bin", "ANTIGRAVITY_GEMINI_DIR": freeRoot.path]
+            ))
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                    executable: loginOnlyConsumerBin.path,
+                    environment: ["PATH": "/usr/bin:/bin"]
+                )
+            }
+            #expect(throws: VaultError.self) {
+                try AntigravityAccountProbe.verifyManagedIsolation(
+                    executable: loginOnlyConsumerBin.path,
+                    environment: ["PATH": "/usr/bin:/bin"],
+                    configRoot: freeRoot.path
+                )
+            }
+            let blockedFreeProbe = AntigravityAccountProbe.probe(
+                command: loginOnlyConsumerBin.path,
+                configRoot: freeRoot.path,
+                isDefault: false,
+                includeQuotas: false,
+                baseEnvironment: ["PATH": "/usr/bin:/bin"]
+            )
+            #expect(!blockedFreeProbe.loggedIn)
+
+            // Binary that honors all three isolation modes (unified, AGY_UNIFIED_LOGIN=0 login,
+            // AND free-account consumer runtime with no -unified-session and no AGY_UNIFIED_LOGIN) passes all checks.
+            let dualSlotBin = root.appendingPathComponent("dual-slot-agy")
+            try Data("""
+            #!/bin/sh
+            if [ "$1" = "--gemini_dir" ]; then DIR="$2"; shift 2; fi
+            if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ "$AGY_UNIFIED_LOGIN" = "0" ] && [ -d "$DIR/antigravity-cli/antigravity-oauth-token" ]; then
+              printf 'Error: failed to load saved credentials: read %s/antigravity-cli/antigravity-oauth-token: is a directory\\n' "$DIR" >&2
+              exit 1
+            fi
+            if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ -f "$DIR/antigravity-cli/antigravity-oauth-token-unified-session" ] && [ -d "$DIR/antigravity-cli/antigravity-oauth-token-unified" ]; then
+              printf 'Error: failed to load saved credentials: read %s/antigravity-cli/antigravity-oauth-token-unified: is a directory\\n' "$DIR" >&2
+              exit 1
+            fi
+            if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ] && [ ! -f "$DIR/antigravity-cli/antigravity-oauth-token-unified-session" ] && [ -d "$DIR/antigravity-cli/antigravity-oauth-token" ]; then
+              printf 'Error: failed to load saved credentials: read %s/antigravity-cli/antigravity-oauth-token: is a directory\\n' "$DIR" >&2
+              exit 1
+            fi
+            exit 0
+            """.utf8).write(to: dualSlotBin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dualSlotBin.path)
+            try AntigravityAccountProbe.verifyManagedIsolation(
+                executable: dualSlotBin.path,
+                environment: ["PATH": "/usr/bin:/bin"],
+                configRoot: freeRoot.path
+            )
+            try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                executable: dualSlotBin.path,
+                environment: ["PATH": "/usr/bin:/bin"]
+            )
+            #expect(AntigravityAccountProbe.isIsolationVerifiedCached(
+                executable: dualSlotBin.path,
+                environment: ["PATH": "/usr/bin:/bin", "ANTIGRAVITY_GEMINI_DIR": freeRoot.path]
+            ))
+
+            // isolatedInvocation strips inherited AGY_UNIFIED_LOGIN=0 on managed roots, preserving it on Default.
+            let managedInv = AntigravityAccountProbe.isolatedInvocation(
+                subcommandArguments: ["login", "--status"],
+                configRoot: root.path,
+                isDefault: false,
+                baseEnvironment: [ManagedAccountPlugin.antigravityUnifiedLoginKey: "0"]
+            )
+            #expect(managedInv.environment[ManagedAccountPlugin.antigravityUnifiedLoginKey] == nil)
+            let defaultInv = AntigravityAccountProbe.isolatedInvocation(
+                subcommandArguments: ["login", "--status"],
+                configRoot: root.path,
+                isDefault: true,
+                baseEnvironment: [ManagedAccountPlugin.antigravityUnifiedLoginKey: "0"]
+            )
+            #expect(defaultInv.environment[ManagedAccountPlugin.antigravityUnifiedLoginKey] == "0")
+
+            // Output classification & error summary extraction.
+            let noPlanOutput = """
+            Opening your browser to sign in with Google...
+            If the browser doesn't open automatically, visit:
+
+              https://accounts.google.com/o/oauth2/auth?access_type=offline&error=ignored
+
+            Waiting for sign-in to complete...
+            Error: no plan found for this account; launch 'agy' for other billing options
+            """
+            #expect(AntigravityAccountProbe.loginOutputIndicatesNoPlanFound(noPlanOutput))
+            #expect(!AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(noPlanOutput))
+            #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: noPlanOutput) == nil)
+            #expect(
+                AntigravityAccountProbe.extractLoginFailureSummary(from: noPlanOutput)
+                    == "Error: no plan found for this account; launch 'agy' for other billing options"
+            )
+
+            let planPromptOutput = """
+            Waiting for sign-in to complete...
+            Select a plan for multi@example.test:
+              1. Google AI Pro
+              2. Team Standard
+            Enter plan number (1-2, or q to cancel):
+            """
+            #expect(AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(planPromptOutput))
+            #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: planPromptOutput) == .selection)
+            #expect(!AntigravityAccountProbe.loginOutputIndicatesNoPlanFound(planPromptOutput))
+
+            // R02: Sensitive authorization/verification code prompts classify distinctly from selection prompts.
+            for sensitivePrompt in [
+                "Paste the authorization code here:",
+                "Enter verification code: ",
+                "Enter code:",
+            ] {
+                #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: sensitivePrompt) == .sensitiveCode)
+                #expect(AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(sensitivePrompt))
+            }
+            #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: "Continue? [y/n]:") == .selection)
+
+            let eofCancelledOutput = "\u{001B}[31mEnter plan number (1-2, or q to cancel): Error: login cancelled: no input was entered\u{001B}[0m\n"
+            #expect(!AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(eofCancelledOutput))
+            #expect(AntigravityAccountProbe.loginInteractivePromptKind(in: eofCancelledOutput) == nil)
+            #expect(
+                AntigravityAccountProbe.extractLoginFailureSummary(from: eofCancelledOutput)
+                    == "Error: login cancelled: no input was entered"
+            )
         }
     }
 

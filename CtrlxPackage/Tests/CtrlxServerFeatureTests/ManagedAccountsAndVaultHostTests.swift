@@ -271,6 +271,372 @@
             #expect(!signedOut.loggedIn)
         }
 
+        @Test
+        func managedAccountLoginSheetHandlesAntigravityNoPlanFreeFallbackAndInteractivePlanSelection() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cx-agy-login-sheet-\(UUID().uuidString.prefix(6))", isDirectory: true)
+            let freeDir = root.appendingPathComponent("g-free", isDirectory: true)
+            let multiDir = root.appendingPathComponent("g-multi", isDirectory: true)
+            let paidDir = root.appendingPathComponent("g-paid", isDirectory: true)
+            try FileManager.default.createDirectory(at: freeDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: multiDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: paidDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            // Fake agy 1.6+ binary covering all three real flows:
+            // 1. Free Google account (mode=free): default unified login fails with exact
+            //    "Error: no plan found for this account; launch 'agy' for other billing options",
+            //    while AGY_UNIFIED_LOGIN=0 succeeds and writes the legacy file token slot
+            //    that normal runtime `login --status` (WITHOUT AGY_UNIFIED_LOGIN=0) verifies.
+            // 2. Multi-plan Google account (mode=multi): prints interactive plan prompt on stdout
+            //    without trailing newline and reads the selected plan number from stdin.
+            // 3. Paid single-plan Google account (mode=paid): default unified login succeeds immediately.
+            let fakeAgy = root.appendingPathComponent("fake-agy")
+            let script = #"""
+            #!/bin/sh
+            GEMINI_DIR=""
+            if [ "$1" = "--gemini_dir" ]; then
+              GEMINI_DIR="$2"
+              shift 2
+            fi
+
+            APP_DIR="$GEMINI_DIR/antigravity-cli"
+            UNIFIED_FLAG="$APP_DIR/antigravity-oauth-token-unified-session"
+            UNIFIED_TOKEN="$APP_DIR/antigravity-oauth-token-unified"
+            LEGACY_TOKEN="$APP_DIR/antigravity-oauth-token"
+
+            if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+              if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" != "1" ]; then
+                printf 'Error: missing file token isolation\n' >&2
+                exit 1
+              fi
+              if [ "$AGY_UNIFIED_LOGIN" = "0" ]; then
+                if [ -d "$LEGACY_TOKEN" ]; then
+                  printf 'Error: read %s: is a directory\n' "$LEGACY_TOKEN" >&2
+                  exit 1
+                fi
+              else
+                if [ -f "$UNIFIED_FLAG" ]; then
+                  if [ -d "$UNIFIED_TOKEN" ]; then
+                    printf 'Error: read %s: is a directory\n' "$UNIFIED_TOKEN" >&2
+                    exit 1
+                  fi
+                  EMAIL="$(cat "$UNIFIED_TOKEN")"
+                  printf 'Signed in as %s.\n' "$EMAIL"
+                  exit 0
+                fi
+                if [ -d "$LEGACY_TOKEN" ]; then
+                  printf 'Error: read %s: is a directory\n' "$LEGACY_TOKEN" >&2
+                  exit 1
+                fi
+                if [ -f "$LEGACY_TOKEN" ]; then
+                  EMAIL="$(cat "$LEGACY_TOKEN")"
+                  printf 'Signed in as %s.\n' "$EMAIL"
+                  exit 0
+                fi
+              fi
+              printf 'Error: not signed in\n' >&2
+              exit 1
+            fi
+
+            if [ "$1" = "login" ]; then
+              MODE="${TEST_AGY_MODE:-free}"
+              printf 'Opening your browser to sign in with Google...\n'
+              printf "If the browser doesn't open automatically, visit:\n\n"
+              printf '  https://accounts.google.com/o/oauth2/auth?scope=flexible-api\n\n'
+              printf 'Waiting for sign-in to complete...\n'
+              mkdir -p "$APP_DIR"
+              if [ "$MODE" = "free" ]; then
+                if [ "$AGY_UNIFIED_LOGIN" != "0" ]; then
+                  printf "Error: no plan found for this account; launch 'agy' for other billing options\n" >&2
+                  exit 1
+                fi
+                printf 'free-user@example.test\n' > "$LEGACY_TOKEN"
+                printf 'Signed in as free-user@example.test.\n'
+                exit 0
+              elif [ "$MODE" = "multi" ]; then
+                printf 'Select a plan for multi@example.test:\n'
+                printf '  1. Google AI Pro\n'
+                printf '  2. Team Standard\n'
+                printf 'Enter plan number (1-2, or q to cancel): '
+                IFS= read -r CHOICE || CHOICE=""
+                if [ "$CHOICE" != "2" ]; then
+                  printf 'Error: login cancelled: no input was entered\n' >&2
+                  exit 1
+                fi
+                printf '1\n' > "$UNIFIED_FLAG"
+                printf 'multi@example.test\n' > "$UNIFIED_TOKEN"
+                printf 'Signed in as multi@example.test (Team Standard).\n'
+                exit 0
+              elif [ "$MODE" = "authcode" ]; then
+                printf 'Paste the authorization code here: '
+                IFS= read -r CODE || CODE=""
+                if [ "$CODE" != "4/0ASecretAuthCodeXYZ" ]; then
+                  printf 'Error: invalid authorization code\n' >&2
+                  exit 1
+                fi
+                printf '1\n' > "$UNIFIED_FLAG"
+                printf 'code-user@example.test\n' > "$UNIFIED_TOKEN"
+                printf 'Signed in as code-user@example.test.\n'
+                exit 0
+              elif [ "$MODE" = "paid" ]; then
+                if [ "$AGY_UNIFIED_LOGIN" = "0" ]; then
+                  printf 'Error: expected default unified login\n' >&2
+                  exit 1
+                fi
+                printf '1\n' > "$UNIFIED_FLAG"
+                printf 'paid-pro@example.test\n' > "$UNIFIED_TOKEN"
+                printf 'Signed in as paid-pro@example.test (Google AI Pro).\n'
+                exit 0
+              fi
+            fi
+            exit 1
+            """#
+            try Data(script.utf8).write(to: fakeAgy)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeAgy.path)
+
+            let effectivePath = "\(root.path):/usr/bin:/bin"
+            try AntigravityAccountProbe.verifyManagedIsolation(
+                executable: fakeAgy.path,
+                environment: ["PATH": effectivePath]
+            )
+
+            // 1. Failing case (free account under default unified login):
+            //    Output tail is captured completely (no race) and diagnosis offers Free Google Login.
+            let defaultFreeEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: freeDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "free", ManagedAccountPlugin.antigravityUnifiedLoginKey: "0"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            #expect(defaultFreeEnv[ManagedAccountPlugin.antigravityUnifiedLoginKey] == nil)
+            let streamedFreeChunks = LockIsolated("")
+            let defaultFreeResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: freeDir.path) + ["login"],
+                environment: defaultFreeEnv,
+                onOutputChunk: { chunk in
+                    streamedFreeChunks.withValue { $0 += chunk }
+                }
+            )
+            #expect(defaultFreeResult.exitCode == 1)
+            #expect(defaultFreeResult.output.contains("Error: no plan found for this account; launch 'agy' for other billing options"))
+            #expect(streamedFreeChunks.value == defaultFreeResult.output)
+
+            let freeDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                plugin: .antigravity,
+                exitCode: defaultFreeResult.exitCode,
+                output: defaultFreeResult.output,
+                usedLegacyConsumerLogin: false
+            )
+            #expect(freeDiagnosis.offerAntigravityFreeLogin)
+            #expect(freeDiagnosis.errorMessage.contains("no plan found for this account"))
+            #expect(freeDiagnosis.errorMessage.contains("Continue with Free Google Login"))
+
+            // Non-no-plan failure surfaces real error text without offering Free Google Login.
+            let genericDiagnosis = ManagedAccountLoginSheet.diagnoseLoginFailure(
+                plugin: .antigravity,
+                exitCode: 1,
+                output: "Waiting for sign-in to complete...\nError: token exchange failed: timeout\n",
+                usedLegacyConsumerLogin: false
+            )
+            #expect(!genericDiagnosis.offerAntigravityFreeLogin)
+            #expect(genericDiagnosis.errorMessage.contains("Error: token exchange failed: timeout"))
+
+            // 2. Retry with Free Google Login (AGY_UNIFIED_LOGIN=0) succeeds and normal runtime probe verifies it!
+            try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                executable: fakeAgy.path,
+                environment: ["PATH": effectivePath]
+            )
+            let legacyFreeEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: freeDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "free"],
+                useAntigravityLegacyConsumerLogin: true
+            )
+            #expect(legacyFreeEnv[ManagedAccountPlugin.antigravityUnifiedLoginKey] == "0")
+            let legacyFreeResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: freeDir.path) + ["login"],
+                environment: legacyFreeEnv
+            )
+            #expect(legacyFreeResult.exitCode == 0)
+            let freeProbed = ManagedAccountLoginSheet.probeIdentity(
+                plugin: .antigravity,
+                command: fakeAgy.path,
+                configRoot: freeDir.path,
+                isDefault: false,
+                effectivePath: effectivePath
+            )
+            #expect(freeProbed.loggedIn)
+            #expect(freeProbed.hint == "free-user@example.test")
+            #expect(freeProbed.identityKey == "google::free-user@example.test")
+
+            // 3. Multi-plan interactive prompt: open stdin channel receives selection live without EOF cancel!
+            let multiEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: multiDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "multi"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            let inputChannelBox = LockIsolated<ManagedAccountLoginSheet.LoginInputChannel?>(nil)
+            let multiBuffer = LockIsolated("")
+            let sentReply = LockIsolated(false)
+            let multiResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: multiDir.path) + ["login"],
+                environment: multiEnv,
+                onProcessStarted: { _, channel in
+                    inputChannelBox.setValue(channel)
+                    if !sentReply.value, AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(multiBuffer.value) {
+                        sentReply.setValue(true)
+                        _ = channel.sendLine("2")
+                    }
+                },
+                onOutputChunk: { chunk in
+                    let accumulated = multiBuffer.withValue { buf -> String in
+                        buf += chunk
+                        return buf
+                    }
+                    if !sentReply.value,
+                       AntigravityAccountProbe.loginOutputIndicatesInteractivePrompt(accumulated),
+                       let channel = inputChannelBox.value {
+                        sentReply.setValue(true)
+                        _ = channel.sendLine("2")
+                    }
+                }
+            )
+            #expect(sentReply.value)
+            #expect(multiResult.exitCode == 0)
+            #expect(multiResult.output.contains("Signed in as multi@example.test"))
+            // Writing after process exit must fail cleanly without crashing (SIGPIPE safe).
+            #expect(inputChannelBox.value?.sendLine("late") == false)
+            let multiProbed = ManagedAccountLoginSheet.probeIdentity(
+                plugin: .antigravity,
+                command: fakeAgy.path,
+                configRoot: multiDir.path,
+                isDefault: false,
+                effectivePath: effectivePath
+            )
+            #expect(multiProbed.loggedIn)
+            #expect(multiProbed.hint == "multi@example.test")
+
+            // 3b. R02 & R03: InteractivePromptState hides submitted prompts immediately (blocking
+            //     duplicate submission across whitespace/ANSI chunks), re-opens only on a new prompt,
+            //     and NEVER echoes sensitive authorization/verification codes into copyable outputLog.
+            var promptState = ManagedAccountLoginSheet.InteractivePromptState()
+            var simulatedLog = "Select a plan:\nEnter plan number (1-2, or q to cancel): "
+            promptState.recordCLIOutputChunk(simulatedLog)
+            #expect(promptState.activePromptKind(for: simulatedLog) == .selection)
+            simulatedLog += promptState.recordSubmission(
+                input: "2",
+                promptKind: .selection,
+                currentOutputLog: simulatedLog
+            )
+            // Immediately after submission (before CLI prints anything new), input must hide!
+            #expect(promptState.activePromptKind(for: simulatedLog) == nil)
+            // Whitespace or ANSI control noise must not re-open the already-answered prompt.
+            promptState.recordCLIOutputChunk("  \n")
+            #expect(promptState.activePromptKind(for: simulatedLog) == nil)
+            promptState.recordCLIOutputChunk("\u{001B}[2K")
+            simulatedLog += "\u{001B}[2K"
+            #expect(promptState.activePromptKind(for: simulatedLog) == nil)
+            // A genuine new CLI prompt cleanly re-enables input.
+            let retryPrompt = "Invalid selection.\nEnter plan number (1-2, or q to cancel): "
+            promptState.recordCLIOutputChunk(retryPrompt)
+            simulatedLog += retryPrompt
+            #expect(promptState.activePromptKind(for: simulatedLog) == .selection)
+
+            // R02: End-to-end sensitive auth-code prompt sends exact secret to CLI stdin
+            // while keeping the secret completely absent from outputLog.
+            let authCodeDir = root.appendingPathComponent("g-authcode", isDirectory: true)
+            try FileManager.default.createDirectory(at: authCodeDir, withIntermediateDirectories: true)
+            let authCodeEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: authCodeDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "authcode"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            let secretCode = "4/0ASecretAuthCodeXYZ"
+            let authChannelBox = LockIsolated<ManagedAccountLoginSheet.LoginInputChannel?>(nil)
+            let authPromptBox = LockIsolated((state: ManagedAccountLoginSheet.InteractivePromptState(), log: "", sent: false))
+            let authCodeResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: authCodeDir.path) + ["login"],
+                environment: authCodeEnv,
+                onProcessStarted: { _, channel in
+                    authChannelBox.setValue(channel)
+                    authPromptBox.withValue { box in
+                        guard !box.sent,
+                              let kind = box.state.activePromptKind(for: box.log) else { return }
+                        #expect(kind == .sensitiveCode)
+                        if channel.sendLine(secretCode) {
+                            box.sent = true
+                            box.log += box.state.recordSubmission(
+                                input: secretCode,
+                                promptKind: kind,
+                                currentOutputLog: box.log
+                            )
+                            #expect(box.state.activePromptKind(for: box.log) == nil)
+                        }
+                    }
+                },
+                onOutputChunk: { chunk in
+                    authPromptBox.withValue { box in
+                        box.state.recordCLIOutputChunk(chunk)
+                        box.log += chunk
+                        guard !box.sent,
+                              let channel = authChannelBox.value,
+                              let kind = box.state.activePromptKind(for: box.log) else { return }
+                        #expect(kind == .sensitiveCode)
+                        if channel.sendLine(secretCode) {
+                            box.sent = true
+                            box.log += box.state.recordSubmission(
+                                input: secretCode,
+                                promptKind: kind,
+                                currentOutputLog: box.log
+                            )
+                            #expect(box.state.activePromptKind(for: box.log) == nil)
+                        }
+                    }
+                }
+            )
+            #expect(authCodeResult.exitCode == 0)
+            let finalAuthSnapshot = authPromptBox.value
+            #expect(finalAuthSnapshot.sent)
+            #expect(finalAuthSnapshot.log.contains("[response sent]"))
+            #expect(!finalAuthSnapshot.log.contains(secretCode))
+
+            // 4. Working path preserved: single-plan paid account succeeds directly under default unified login.
+            let paidEnv = ManagedAccountLoginSheet.prepareLoginEnvironment(
+                plugin: .antigravity,
+                configDirectoryPath: paidDir.path,
+                effectivePath: effectivePath,
+                baseEnvironment: ["TEST_AGY_MODE": "paid"],
+                useAntigravityLegacyConsumerLogin: false
+            )
+            let paidResult = await ManagedAccountLoginSheet.runLoginProcess(
+                command: fakeAgy.path,
+                arguments: ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: paidDir.path) + ["login"],
+                environment: paidEnv
+            )
+            #expect(paidResult.exitCode == 0)
+            let paidProbed = ManagedAccountLoginSheet.probeIdentity(
+                plugin: .antigravity,
+                command: fakeAgy.path,
+                configRoot: paidDir.path,
+                isDefault: false,
+                effectivePath: effectivePath
+            )
+            #expect(paidProbed.loggedIn)
+            #expect(paidProbed.hint == "paid-pro@example.test")
+            #expect(paidProbed.identityKey == "google::paid-pro@example.test")
+        }
+
         // MARK: - R17: HostDashboardService Force Refresh Bypasses 60s TTL Cache
 
         @Test
@@ -2161,6 +2527,423 @@
                 #expect(!observedDefaultArgs.value.contains("--settings"))
             }
         }
+
+        @Test("Antigravity Host omits unconfigured legacy Gemini API key in launch picker while preserving configured legacy/Vault entries")
+        func antigravityHostOmitsUnconfiguredLegacyGeminiInLaunchPicker() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-agy-no-legacy-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            let agySettingsURL = root.appendingPathComponent("state/plugins/antigravity/settings.json")
+            try FileManager.default.createDirectory(at: agySettingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            let userProfile = AntigravityProviderProfile(
+                id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                name: "Gemini API",
+                baseURL: AntigravitySettings.officialGeminiBaseURL,
+                model: "gemini-2.5-pro",
+                environmentKey: "GEMINI_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+            try vaultStore.upsert(.init(
+                pluginID: "antigravity",
+                providerID: userProfile.id,
+                allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                authHeader: .xGoogAPIKey
+            ))
+            let secrets = SecretsService.inMemory()
+
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+
+                // 1. Fresh Antigravity with zero custom providers must NOT expose legacy "gemini" or a phantom Custom API section.
+                try JSONEncoder().encode(AntigravitySettings()).write(to: agySettingsURL)
+                let fresh = coordinator.enrichedProviderPresentation(id: "antigravity")
+                #expect(fresh.options.map(\.id) == ["google", "adc"])
+                let freshAgent = RoomLaunchAgent(id: "antigravity", name: "Antigravity CLI", providers: fresh.options, defaultProviderID: fresh.defaultProviderID)
+                #expect(AgentLaunchProviderPicker.groupedSections(for: freshAgent) == nil)
+
+                // 2. Reproducing screenshot: user added custom Vault provider "Gemini API" (UUID id) with NO legacy key.
+                //    Custom API section must show ONLY the user's "Gemini API [Vault · Touch ID]", never "Gemini API key [Legacy]".
+                try JSONEncoder().encode(AntigravitySettings(providers: [userProfile])).write(to: agySettingsURL)
+                let withUserCustom = coordinator.enrichedProviderPresentation(id: "antigravity")
+                #expect(!withUserCustom.options.contains(where: { $0.id == "gemini" }))
+                let launchAgent = RoomLaunchAgent(
+                    id: "antigravity",
+                    name: "Antigravity CLI",
+                    providers: withUserCustom.options,
+                    defaultProviderID: withUserCustom.defaultProviderID
+                )
+                let sections = try #require(AgentLaunchProviderPicker.groupedSections(for: launchAgent))
+                #expect(sections.map(\.title) == ["Subscriptions", "Custom API", "Other"])
+                let customSection = try #require(sections.first(where: { $0.title == "Custom API" }))
+                #expect(customSection.providers.count == 1)
+                #expect(customSection.providers.first?.id == userProfile.id)
+                #expect(customSection.providers.first?.name == "Gemini API")
+                #expect(customSection.providers.first?.storageBadge == "Vault · Touch ID")
+
+                // 3. Standalone Vault binding for "gemini" (without providers[] entry) exposes it with Vault badge.
+                try vaultStore.upsert(.init(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                    authHeader: .xGoogAPIKey
+                ))
+                let withStandaloneVault = coordinator.enrichedProviderPresentation(id: "antigravity")
+                let vaultLegacy = try #require(withStandaloneVault.options.first(where: { $0.id == "gemini" }))
+                #expect(vaultLegacy.storageBadge == "Vault · Touch ID")
+
+                // 4. Removing standalone Vault binding hides "gemini" again.
+                try vaultStore.remove(pluginID: "antigravity", providerID: "gemini")
+                #expect(!coordinator.enrichedProviderPresentation(id: "antigravity").options.contains(where: { $0.id == "gemini" }))
+
+                // 5. Real legacy Keychain key exposes "gemini" after refresh; removing it hides "gemini"
+                //    and clears matching legacy native_authentication default immediately.
+                try await secrets.storeSecret("AIza-REAL-LEGACY", AntigravityAuthentication.geminiKeychainAccount)
+                await coordinator.refreshLegacyAntigravityGeminiKeyState()
+                let withLegacyKey = coordinator.enrichedProviderPresentation(id: "antigravity")
+                let legacyOption = try #require(withLegacyKey.options.first(where: { $0.id == "gemini" }))
+                #expect(legacyOption.storageBadge == "Legacy")
+
+                try Data(#"{"command_path":"agy","native_authentication":"gemini"}"#.utf8).write(to: agySettingsURL)
+                #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "gemini")
+                try await coordinator.removeLegacyAntigravityGeminiKey()
+                let afterRemoval = coordinator.enrichedProviderPresentation(id: "antigravity")
+                #expect(!afterRemoval.options.contains(where: { $0.id == "gemini" }))
+                #expect(afterRemoval.defaultProviderID == nil)
+                let cleanedSettings = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: "antigravity"))
+                #expect(cleanedSettings.nativeAuthentication.isEmpty)
+
+                // 6. When Vault providers.json is corrupt/unreadable during legacy key removal,
+                //    do NOT clobber default_provider_id == "gemini" because Vault absence is unproven.
+                try await secrets.storeSecret("AIza-REAL-LEGACY-2", AntigravityAuthentication.geminiKeychainAccount)
+                try Data(#"{"command_path":"agy","default_provider_id":"gemini"}"#.utf8).write(to: agySettingsURL)
+                try Data("{ corrupt json".utf8).write(to: vaultStore.fileURL)
+                try await coordinator.removeLegacyAntigravityGeminiKey()
+                let preservedSettings = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: "antigravity"))
+                #expect(preservedSettings.defaultProviderID == "gemini")
+                #expect(await secrets.hasSecret(AntigravityAuthentication.geminiKeychainAccount) == false)
+            }
+        }
+
+        @Test("R01 & R02: removeLegacyAntigravityGeminiKey preserves key on save failure, rolls back on Keychain failure, and serializes with concurrent default switch")
+        func removeLegacyAntigravityGeminiKeyFailureRollbackAndConcurrentSwitch() async throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ctrlx-agy-r01-r02-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("state", isDirectory: true))
+            let agySettingsURL = root.appendingPathComponent("state/plugins/antigravity/settings.json")
+            try FileManager.default.createDirectory(at: agySettingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+            let registry = AccountRegistry(ctrlxRootDirectory: root.appendingPathComponent(".cx"), homeDirectory: root)
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: root.appendingPathComponent(".cx"))
+
+            // Helper to register an AntigravityPluginCore backed by a programmable sidecar.
+            func makeHarness(
+                onApplySettings: @escaping @Sendable (Data) async -> SettingsResult
+            ) async -> AppCoordinator {
+                let coordinator = AppCoordinator()
+                coordinator.ctrlxPaths = paths
+                let pluginRegistry = PluginRegistry()
+                let sidecar = ControlledAntigravitySidecar(onApplySettings: onApplySettings)
+                let core = AntigravityPluginCore(sidecar: sidecar)
+                pluginRegistry.installCoreForTesting("antigravity", core: core)
+                coordinator.pluginRegistry = pluginRegistry
+                await coordinator.refreshLegacyAntigravityGeminiKeyState(republish: false)
+                return coordinator
+            }
+
+            // R01a: Settings apply failure rejects removal BEFORE touching Keychain and preserves legacy default + secret.
+            let initialLegacyJSON = Data(#"{"command_path":"agy","native_authentication":"gemini"}"#.utf8)
+            try initialLegacyJSON.write(to: agySettingsURL)
+            let secretsR01a = SecretsService.inMemory()
+            try await secretsR01a.storeSecret("AIza-KEEP-ME", AntigravityAuthentication.geminiKeychainAccount)
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = secretsR01a
+            } operation: {
+                let coordinator = await makeHarness { _ in
+                    .error(field: "settings", message: "sidecar rejected clear")
+                }
+                do {
+                    try await coordinator.removeLegacyAntigravityGeminiKey()
+                    Issue.record("Expected settings save rejection to throw")
+                } catch let error as AgentProviderError {
+                    #expect(error.localizedDescription.contains("sidecar rejected clear"))
+                }
+                #expect(try await secretsR01a.loadSecret(AntigravityAuthentication.geminiKeychainAccount) == "AIza-KEEP-ME")
+                #expect(coordinator.hasLegacyAntigravityGeminiKey == true)
+                let afterReject = coordinator.enrichedProviderPresentation(id: "antigravity")
+                #expect(afterReject.defaultProviderID == "gemini")
+                #expect(afterReject.options.contains(where: { $0.id == "gemini" }))
+            }
+
+            // R01b: Keychain deletion failure AFTER settings cleared rolls back settings.json to legacy default.
+            try initialLegacyJSON.write(to: agySettingsURL)
+            var secretsR01b = SecretsService.inMemory()
+            try await secretsR01b.storeSecret("AIza-LOCKED-KEY", AntigravityAuthentication.geminiKeychainAccount)
+            secretsR01b.deleteSecret = { _ in
+                throw AgentProviderError("keychain locked")
+            }
+            let r01bSecrets = secretsR01b
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = r01bSecrets
+            } operation: {
+                let coordinator = await makeHarness { _ in .applied }
+                do {
+                    try await coordinator.removeLegacyAntigravityGeminiKey()
+                    Issue.record("Expected Keychain delete failure to throw")
+                } catch let error as AgentProviderError {
+                    #expect(error.localizedDescription.contains("keychain locked"))
+                }
+                #expect(coordinator.hasLegacyAntigravityGeminiKey == true)
+                let rolledBack = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: "antigravity"))
+                #expect(rolledBack.effectiveSettingsDefaultProviderID() == "gemini")
+                #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "gemini")
+            }
+
+            // R02: Concurrent switch from "gemini" to "adc" suspended mid-apply is NOT overwritten by
+            //      removeLegacyAntigravityGeminiKey(); key is removed while final default stays "adc".
+            try initialLegacyJSON.write(to: agySettingsURL)
+            let secretsR02 = SecretsService.inMemory()
+            try await secretsR02.storeSecret("AIza-CONCURRENT", AntigravityAuthentication.geminiKeychainAccount)
+            let applyCount = LockIsolated(0)
+            let firstApplyStarted = AsyncStream<Void>.makeStream()
+            let releaseFirstApply = AsyncStream<Void>.makeStream()
+            let removeQueued = AsyncStream<Void>.makeStream()
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = secretsR02
+            } operation: {
+                let coordinator = await makeHarness { _ in
+                    let call = applyCount.withValue { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if call == 1 {
+                        firstApplyStarted.continuation.yield(())
+                        var iterator = releaseFirstApply.stream.makeAsyncIterator()
+                        _ = await iterator.next()
+                    }
+                    return .applied
+                }
+
+                let switchTask = Task {
+                    try await coordinator.setDefaultProviderSelection(pluginID: "antigravity", providerID: "adc")
+                }
+                var startedIter = firstApplyStarted.stream.makeAsyncIterator()
+                _ = await startedIter.next()
+
+                // While switchTask is suspended inside sidecar.applySettings, pendingPluginSettings
+                // still reports "gemini". removeLegacyAntigravityGeminiKey must serialize behind it.
+                #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "gemini")
+                let removeTask = Task {
+                    removeQueued.continuation.yield(())
+                    try await coordinator.removeLegacyAntigravityGeminiKey()
+                }
+                var queuedIter = removeQueued.stream.makeAsyncIterator()
+                _ = await queuedIter.next()
+                await Task.yield()
+                releaseFirstApply.continuation.yield(())
+
+                try await switchTask.value
+                try await removeTask.value
+
+                #expect(applyCount.value == 1)
+                #expect(await secretsR02.hasSecret(AntigravityAuthentication.geminiKeychainAccount) == false)
+                #expect(coordinator.hasLegacyAntigravityGeminiKey == false)
+                let finalPresentation = coordinator.enrichedProviderPresentation(id: "antigravity")
+                #expect(finalPresentation.defaultProviderID == "adc")
+                #expect(!finalPresentation.options.contains(where: { $0.id == "gemini" }))
+                let finalSettings = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: "antigravity"))
+                #expect(finalSettings.defaultProviderID == "adc")
+                #expect(finalSettings.nativeAuthentication.isEmpty)
+            }
+
+            // R01c (Round 2): Unreadable (0o000) or corrupt settings.json MUST NOT be mistaken for
+            //                 empty defaults and MUST preserve the legacy Keychain secret; genuinely
+            //                 absent settings.json (ENOENT) deletes the key cleanly.
+            try initialLegacyJSON.write(to: agySettingsURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: agySettingsURL.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: agySettingsURL.path)
+            }
+            let secretsR01c = SecretsService.inMemory()
+            try await secretsR01c.storeSecret("AIza-UNREADABLE-SETTINGS", AntigravityAuthentication.geminiKeychainAccount)
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = secretsR01c
+            } operation: {
+                let coordinator = await makeHarness { _ in .applied }
+                do {
+                    try await coordinator.removeLegacyAntigravityGeminiKey()
+                    Issue.record("Expected unreadable settings.json to abort legacy key removal")
+                } catch let error as AgentProviderError {
+                    #expect(error.localizedDescription.contains("Could not read Antigravity settings"))
+                }
+                #expect(try await secretsR01c.loadSecret(AntigravityAuthentication.geminiKeychainAccount) == "AIza-UNREADABLE-SETTINGS")
+                #expect(coordinator.hasLegacyAntigravityGeminiKey == true)
+
+                // Corrupt JSON settings.json also aborts without touching Keychain.
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: agySettingsURL.path)
+                try Data("{ not-valid-json".utf8).write(to: agySettingsURL)
+                do {
+                    try await coordinator.removeLegacyAntigravityGeminiKey()
+                    Issue.record("Expected corrupt settings.json to abort legacy key removal")
+                } catch let error as AgentProviderError {
+                    #expect(error.localizedDescription.contains("could not be decoded"))
+                }
+                #expect(try await secretsR01c.loadSecret(AntigravityAuthentication.geminiKeychainAccount) == "AIza-UNREADABLE-SETTINGS")
+                #expect(coordinator.hasLegacyAntigravityGeminiKey == true)
+
+                // Genuinely absent settings.json (ENOENT) removes the legacy key cleanly.
+                try FileManager.default.removeItem(at: agySettingsURL)
+                try await coordinator.removeLegacyAntigravityGeminiKey()
+                #expect(await secretsR01c.hasSecret(AntigravityAuthentication.geminiKeychainAccount) == false)
+                #expect(coordinator.hasLegacyAntigravityGeminiKey == false)
+            }
+
+            // R02b (Round 2): Reverse concurrent order — removeLegacyAntigravityGeminiKey() clears
+            //                 "gemini" default and suspends mid-apply while ordinary Auto-run toggle
+            //                 is queued via updatePluginSettings; the ordinary edit MUST apply autoRun=false
+            //                 WITHOUT resurrecting the deleted legacy "gemini" default.
+            try Data(#"{"auto_run":true,"command_path":"agy","native_authentication":"gemini"}"#.utf8).write(to: agySettingsURL)
+            let secretsR02b = SecretsService.inMemory()
+            try await secretsR02b.storeSecret("AIza-REVERSE-CONCURRENT", AntigravityAuthentication.geminiKeychainAccount)
+            let reverseApplyCount = LockIsolated(0)
+            let removeApplyStarted = AsyncStream<Void>.makeStream()
+            let releaseRemoveApply = AsyncStream<Void>.makeStream()
+            let toggleQueued = AsyncStream<Void>.makeStream()
+            try await withDependencies {
+                $0[PreferencesService.self] = .inMemory()
+                $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = secretsR02b
+            } operation: {
+                let coordinator = await makeHarness { _ in
+                    let call = reverseApplyCount.withValue { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if call == 1 {
+                        removeApplyStarted.continuation.yield(())
+                        var iterator = releaseRemoveApply.stream.makeAsyncIterator()
+                        _ = await iterator.next()
+                    }
+                    return .applied
+                }
+
+                let removeTask = Task {
+                    try await coordinator.removeLegacyAntigravityGeminiKey()
+                }
+                var startedIter = removeApplyStarted.stream.makeAsyncIterator()
+                _ = await startedIter.next()
+
+                // While removeTask is suspended clearing "gemini", pendingPluginSettings still holds
+                // the old "gemini" default and the open form's snapshot still carries formDefault="gemini".
+                #expect(coordinator.enrichedProviderPresentation(id: "antigravity").defaultProviderID == "gemini")
+                let staleFormSnapshot = PluginAgentSettingsPersistence.FormSnapshot(
+                    commandPath: "agy",
+                    autoRun: false,
+                    logLevel: .info,
+                    additionalConfigFolders: [],
+                    closePaneOnSessionEnd: false,
+                    exportTelemetry: true,
+                    detectFalseStops: true,
+                    nativeMode: "",
+                    nativeAgent: "",
+                    nativeAuthentication: "gemini",
+                    formDefaultProviderID: "gemini",
+                    modelShortcutDefaults: [:]
+                )
+                let toggleTask = Task {
+                    toggleQueued.continuation.yield(())
+                    return await coordinator.updatePluginSettings(id: "antigravity") { committedData in
+                        PluginAgentSettingsPersistence.encode(
+                            pluginID: "antigravity",
+                            form: staleFormSnapshot,
+                            committedSettingsData: committedData
+                        )
+                    }
+                }
+                var queuedIter = toggleQueued.stream.makeAsyncIterator()
+                _ = await queuedIter.next()
+                await Task.yield()
+                releaseRemoveApply.continuation.yield(())
+
+                try await removeTask.value
+                let toggleError = await toggleTask.value
+                #expect(toggleError == nil)
+                #expect(reverseApplyCount.value == 2)
+                #expect(await secretsR02b.hasSecret(AntigravityAuthentication.geminiKeychainAccount) == false)
+                #expect(coordinator.hasLegacyAntigravityGeminiKey == false)
+
+                let finalPresentation = coordinator.enrichedProviderPresentation(id: "antigravity")
+                #expect(finalPresentation.defaultProviderID == nil)
+                #expect(!finalPresentation.options.contains(where: { $0.id == "gemini" }))
+                let finalSettings = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: "antigravity"))
+                #expect(finalSettings.autoRun == false)
+                #expect(finalSettings.defaultProviderID == nil)
+                #expect(finalSettings.nativeAuthentication.isEmpty)
+
+                // Preserved normal path: ordinary toggle keeps an existing custom default Provider intact.
+                let customID = "22222222-3333-4444-5555-666666666666"
+                let customProfile = AntigravityProviderProfile(
+                    id: customID,
+                    name: "Gemini API",
+                    baseURL: AntigravitySettings.officialGeminiBaseURL,
+                    model: "gemini-2.5-pro",
+                    environmentKey: "GEMINI_API_KEY",
+                    storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+                )
+                try JSONEncoder().encode(AntigravitySettings(
+                    autoRun: false,
+                    providers: [customProfile],
+                    defaultProviderID: customID
+                )).write(to: agySettingsURL)
+                var reEnableAutoRun = staleFormSnapshot
+                reEnableAutoRun.autoRun = true
+                let preservedError = await coordinator.updatePluginSettings(id: "antigravity") { committedData in
+                    PluginAgentSettingsPersistence.encode(
+                        pluginID: "antigravity",
+                        form: reEnableAutoRun,
+                        committedSettingsData: committedData
+                    )
+                }
+                #expect(preservedError == nil)
+                let preserved = AntigravitySettings.decode(from: coordinator.pluginSettingsData(id: "antigravity"))
+                #expect(preserved.autoRun == true)
+                #expect(preserved.defaultProviderID == customID)
+                #expect(preserved.providers.map(\.id) == [customID])
+            }
+        }
     }
 
     private actor StubAntigravitySidecar: PluginCore {
@@ -2175,6 +2958,29 @@
         func uninstall(configRoot _: String?) { }
         func installStatus(configRoot _: String?) -> PluginInstallStatus { .installed(version: "0.2.17") }
         func applySettings(_: Data) -> SettingsResult { .applied }
+        func shutdown() { }
+    }
+
+    private actor ControlledAntigravitySidecar: PluginCore {
+        private let onApplySettings: @Sendable (Data) async -> SettingsResult
+
+        init(onApplySettings: @escaping @Sendable (Data) async -> SettingsResult) {
+            self.onApplySettings = onApplySettings
+        }
+
+        func initialize(_: PluginEnv, host _: any PluginHost) { }
+        func handleIngress(_: IngressFrame) -> PluginEvent? { nil }
+        func deliverResponse(sessionID _: String, requestID _: String, _: AgentResponse) { }
+        func refreshProjects() { }
+        func commandForLaunch(projectPath _: String) -> LaunchCommand? {
+            LaunchCommand(command: "/fixture/agy", args: AntigravityPluginCore.terminalLaunchArguments, env: [:])
+        }
+        func install(configRoot _: String?) -> InstallResult { .alreadyInstalled }
+        func uninstall(configRoot _: String?) { }
+        func installStatus(configRoot _: String?) -> PluginInstallStatus { .installed(version: "0.2.17") }
+        func applySettings(_ data: Data) async -> SettingsResult {
+            await onApplySettings(data)
+        }
         func shutdown() { }
     }
 

@@ -45,6 +45,9 @@
         /// Loads a secret by account; nil when absent.
         public var loadSecret: @Sendable (_ account: String) async throws -> String?
 
+        /// Checks whether a secret exists under `account` without reading its bytes.
+        public var hasSecret: @Sendable (_ account: String) async -> Bool = { _ in false }
+
         /// Deletes a secret by account.
         public var deleteSecret: @Sendable (_ account: String) async throws -> Void
     }
@@ -93,6 +96,9 @@
                 loadSecret: { account in
                     await keyManager.loadSecret(account: account)
                 },
+                hasSecret: { account in
+                    await keyManager.hasSecret(account: account)
+                },
                 deleteSecret: { account in
                     await keyManager.deleteSecret(account: account)
                 }
@@ -119,6 +125,12 @@
     extension SecretsService: DependencyKey {
         public static var previewValue: SecretsService {
             .inMemory()
+        }
+
+        public static var testValue: SecretsService {
+            var client = Self()
+            client.hasSecret = { _ in false }
+            return client
         }
 
         public static var liveValue: SecretsService {
@@ -162,6 +174,9 @@
                 },
                 loadSecret: { account in
                     try await keyManager.loadSecret(account: account)
+                },
+                hasSecret: { account in
+                    await keyManager.hasSecret(account: account)
                 },
                 deleteSecret: { account in
                     try await keyManager.deleteSecret(account: account)

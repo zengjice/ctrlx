@@ -34,7 +34,14 @@ public struct AntigravityAccountProbeResult: Sendable, Equatable {
 /// account operation is allowed to proceed, caching positive proofs per resolved
 /// executable vnode (`dev`, `ino`, `size`, `mtime`).
 public enum AntigravityAccountProbe {
+    private enum IsolationSlot: Hashable {
+        case unified
+        case legacyConsumerLogin
+        case legacyConsumerRuntime
+    }
+
     private struct ExecutableStamp: Hashable {
+        let slot: IsolationSlot
         let path: String
         let device: dev_t
         let inode: ino_t
@@ -42,11 +49,12 @@ public enum AntigravityAccountProbe {
         let modifiedSeconds: Int
         let modifiedNanoseconds: Int
 
-        static func read(_ path: String) -> Self? {
+        static func read(_ path: String, slot: IsolationSlot = .unified) -> Self? {
             let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
             var info = stat()
             guard stat(resolved, &info) == 0 else { return nil }
             return Self(
+                slot: slot,
                 path: resolved,
                 device: info.st_dev,
                 inode: info.st_ino,
@@ -77,16 +85,42 @@ public enum AntigravityAccountProbe {
 
     private static let cache = VerificationCache()
 
+    private static func needsConsumerRuntimeIsolation(
+        configRoot: String?,
+        environment baseEnvironment: [String: String]
+    ) -> Bool {
+        let rawRoot = configRoot ?? baseEnvironment[ManagedAccountPlugin.antigravity.homeEnvironmentVariable]
+        guard let trimmed = rawRoot?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return false
+        }
+        let unifiedSessionMarker = URL(fileURLWithPath: trimmed)
+            .appendingPathComponent("antigravity-cli/antigravity-oauth-token-unified-session")
+            .path
+        return !FileManager.default.fileExists(atPath: unifiedSessionMarker)
+    }
+
     /// Non-blocking cache lookup (`R15`): returns `true` only if `executable`'s
-    /// exact current vnode stamp has already passed `verifyManagedIsolation`.
-    /// Never spawns a subprocess or sleeps on the calling thread.
+    /// exact current vnode stamp has already passed `verifyManagedIsolation`
+    /// (including `.legacyConsumerRuntime` when the target managed directory
+    /// lacks a unified session marker). Never spawns a subprocess or sleeps on
+    /// the calling thread.
     public static func isIsolationVerifiedCached(
         executable: String,
         environment baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
         let resolvedPath = resolveExecutablePath(executable, pathEnv: baseEnvironment["PATH"]) ?? executable
-        guard let stamp = ExecutableStamp.read(resolvedPath) else { return false }
-        return cache.contains(stamp)
+        guard let unifiedStamp = ExecutableStamp.read(resolvedPath, slot: .unified),
+              cache.contains(unifiedStamp) else {
+            return false
+        }
+        if needsConsumerRuntimeIsolation(configRoot: nil, environment: baseEnvironment) {
+            guard let runtimeStamp = ExecutableStamp.read(resolvedPath, slot: .legacyConsumerRuntime) else {
+                return false
+            }
+            return cache.contains(runtimeStamp)
+        }
+        return true
     }
 
     private static func lineContainsBoundedPath(_ line: String, path: String) -> Bool {
@@ -119,10 +153,43 @@ public enum AntigravityAccountProbe {
     public static func verifyManagedIsolation(
         executable: String,
         environment baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        configRoot: String? = nil,
         timeout: TimeInterval = 10
     ) throws {
+        try verifyIsolation(slot: .unified, executable: executable, environment: baseEnvironment, timeout: timeout)
+        if needsConsumerRuntimeIsolation(configRoot: configRoot, environment: baseEnvironment) {
+            try verifyIsolation(
+                slot: .legacyConsumerRuntime,
+                executable: executable,
+                environment: baseEnvironment,
+                timeout: timeout
+            )
+        }
+    }
+
+    /// Verifies that `executable` isolates BOTH:
+    /// 1. `AGY_UNIFIED_LOGIN=0` login mode (switching away from unified session
+    ///    markers to `<probe>/antigravity-cli/antigravity-oauth-token`), AND
+    /// 2. Free-account runtime mode (no `-unified-session` marker and no
+    ///    `AGY_UNIFIED_LOGIN`, still reading `<probe>/antigravity-cli/antigravity-oauth-token`
+    ///    without touching `$HOME` or macOS Keychain).
+    public static func verifyLegacyConsumerIsolation(
+        executable: String,
+        environment baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        timeout: TimeInterval = 10
+    ) throws {
+        try verifyIsolation(slot: .legacyConsumerLogin, executable: executable, environment: baseEnvironment, timeout: timeout)
+        try verifyIsolation(slot: .legacyConsumerRuntime, executable: executable, environment: baseEnvironment, timeout: timeout)
+    }
+
+    private static func verifyIsolation(
+        slot: IsolationSlot,
+        executable: String,
+        environment baseEnvironment: [String: String],
+        timeout: TimeInterval
+    ) throws {
         let resolvedPath = resolveExecutablePath(executable, pathEnv: baseEnvironment["PATH"]) ?? executable
-        let stamp = ExecutableStamp.read(resolvedPath)
+        let stamp = ExecutableStamp.read(resolvedPath, slot: slot)
         if let stamp, cache.contains(stamp) {
             return
         }
@@ -142,9 +209,11 @@ public enum AntigravityAccountProbe {
         }
         do {
             try fm.createDirectory(at: probeHome, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try fm.createDirectory(at: tokenDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try fm.createDirectory(at: legacyTokenDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try Data("1\n".utf8).write(to: sessionFlag)
+            if slot != .legacyConsumerRuntime {
+                try fm.createDirectory(at: tokenDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try Data("1\n".utf8).write(to: sessionFlag)
+            }
         } catch {
             throw VaultError.processFailure(
                 "Could not prepare Antigravity isolation verification probe: \(error.localizedDescription)"
@@ -158,6 +227,13 @@ public enum AntigravityAccountProbe {
             configDirectoryPath: canonicalProbeGemini,
             usesDefaultDirectory: false
         )
+        switch slot {
+        case .unified,
+             .legacyConsumerRuntime:
+            env.removeValue(forKey: ManagedAccountPlugin.antigravityUnifiedLoginKey)
+        case .legacyConsumerLogin:
+            env[ManagedAccountPlugin.antigravityUnifiedLoginKey] = "0"
+        }
         env["HOME"] = probeHome.resolvingSymlinksInPath().path
         env["TMUX_PANE"] = ""
 
@@ -168,12 +244,21 @@ public enum AntigravityAccountProbe {
             timeout: timeout
         )
         let combined = result.stderr + "\n" + result.stdout
-        let tokenMarkers = [
-            canonicalProbeGemini + "/antigravity-cli/antigravity-oauth-token-unified",
-            canonicalProbeGemini + "/antigravity-cli/antigravity-oauth-token",
-            probeGemini.path + "/antigravity-cli/antigravity-oauth-token-unified",
-            probeGemini.path + "/antigravity-cli/antigravity-oauth-token",
-        ]
+        let tokenMarkers: [String] = switch slot {
+        case .unified:
+            [
+                canonicalProbeGemini + "/antigravity-cli/antigravity-oauth-token-unified",
+                canonicalProbeGemini + "/antigravity-cli/antigravity-oauth-token",
+                probeGemini.path + "/antigravity-cli/antigravity-oauth-token-unified",
+                probeGemini.path + "/antigravity-cli/antigravity-oauth-token",
+            ]
+        case .legacyConsumerLogin,
+             .legacyConsumerRuntime:
+            [
+                canonicalProbeGemini + "/antigravity-cli/antigravity-oauth-token",
+                probeGemini.path + "/antigravity-cli/antigravity-oauth-token",
+            ]
+        }
         // Strict proof (R01): a single output line must both reference the exact
         // planted token directory (never `-session` or another file) AND report
         // a directory-read error (`is a directory` / `EISDIR`), without timeout
@@ -195,8 +280,13 @@ public enum AntigravityAccountProbe {
             hitPlantedTokenReadError else {
             let detail = combined.trimmingCharacters(in: .whitespacesAndNewlines)
             let suffix = detail.isEmpty ? "" : " (\(String(detail.prefix(240))))"
+            let modeLabel: String = switch slot {
+            case .unified: ""
+            case .legacyConsumerLogin: " (standard consumer OAuth login mode)"
+            case .legacyConsumerRuntime: " (free-account consumer runtime mode)"
+            }
             throw VaultError.processFailure(
-                "This Antigravity CLI executable ('\(resolvedPath)') did not prove isolated --gemini_dir file token storage. Managed multi-account operations are blocked to protect your default ~/.gemini login; existing managed account directories are preserved.\(suffix)"
+                "This Antigravity CLI executable ('\(resolvedPath)') did not prove isolated --gemini_dir file token storage\(modeLabel). Managed multi-account operations are blocked to protect your default ~/.gemini login; existing managed account directories are preserved.\(suffix)"
             )
         }
         if let stamp {
@@ -219,11 +309,117 @@ public enum AntigravityAccountProbe {
             configDirectoryPath: configRoot,
             usesDefaultDirectory: isDefault
         )
+        if !isDefault {
+            env.removeValue(forKey: ManagedAccountPlugin.antigravityUnifiedLoginKey)
+        }
         env["TMUX_PANE"] = ""
         let prefix = isDefault
             ? []
             : ManagedAccountPlugin.antigravity.managedDirectoryPrefixArguments(configDirectoryPath: configRoot)
         return (prefix + subcommandArguments, env)
+    }
+
+    private static func stripANSIEscapes(_ text: String) -> String {
+        let withoutCSI = text.replacingOccurrences(
+            of: "\u{001B}\\[[0-9;?]*[A-Za-z]",
+            with: "",
+            options: .regularExpression
+        )
+        return withoutCSI.replacingOccurrences(
+            of: "\u{001B}\\][^\u{0007}\u{001B}]*(?:\u{0007}|\u{001B}\\\\)",
+            with: "",
+            options: .regularExpression
+        )
+    }
+
+    /// Extracts the most specific CLI error line from login output so GUI banners
+    /// surface real causes instead of only a generic exit code.
+    public static func extractLoginFailureSummary(from output: String) -> String? {
+        let lines = stripANSIEscapes(output)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+
+        let nonURLLines = lines.filter { line in
+            let lower = line.lowercased()
+            return !lower.hasPrefix("http://") && !lower.hasPrefix("https://")
+        }
+        if let errorLine = nonURLLines.last(where: { line in
+            let lower = line.lowercased()
+            return lower.hasPrefix("error:") || lower.contains("error: ")
+        }) {
+            if let range = errorLine.range(of: "error:", options: [.caseInsensitive, .backwards]) {
+                let extracted = String(errorLine[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return String(extracted.prefix(280))
+            }
+            return String(errorLine.prefix(280))
+        }
+
+        let boilerplatePrefixes = [
+            "opening your browser",
+            "if the browser doesn't open",
+            "open this url",
+            "waiting for sign-in",
+        ]
+        let meaningful = nonURLLines.last(where: { line in
+            let lower = line.lowercased()
+            return !boilerplatePrefixes.contains(where: { lower.hasPrefix($0) })
+        })
+        return meaningful.map { String($0.prefix(280)) }
+    }
+
+    /// Returns `true` when `agy 1.6+` unified login succeeded in Google OAuth
+    /// but rejected the account because Google returned zero paid/team plans
+    /// (e.g. a free personal Google account that works via standard consumer OAuth).
+    public static func loginOutputIndicatesNoPlanFound(_ output: String) -> Bool {
+        stripANSIEscapes(output).lowercased().contains("no plan found for this account")
+    }
+
+    public enum LoginInteractivePromptKind: String, Sendable, Equatable {
+        /// Non-sensitive interactive choice such as a plan number or `[y/n]`.
+        case selection
+        /// Sensitive OAuth authorization or verification code that must be
+        /// entered via a secure field and never echoed to diagnostic logs.
+        case sensitiveCode
+    }
+
+    /// Classifies the latest CLI login output line when the CLI is actively
+    /// waiting for stdin input, distinguishing sensitive auth/verification
+    /// codes from non-sensitive plan/confirmation selections (`R02`/`R03`).
+    public static func loginInteractivePromptKind(in output: String) -> LoginInteractivePromptKind? {
+        let lines = stripANSIEscapes(output)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let lastLine = lines.last?.lowercased() else { return nil }
+        if lastLine.hasPrefix("error:") || lastLine.contains("error: ")
+            || lastLine.hasPrefix("signed in")
+            || lastLine.hasPrefix("logged in") {
+            return nil
+        }
+        let sensitiveCues = [
+            "paste the authorization code",
+            "enter verification code",
+            "enter code",
+        ]
+        if sensitiveCues.contains(where: { lastLine.contains($0) }) {
+            return .sensitiveCode
+        }
+        let selectionCues = [
+            "enter plan number",
+            "[y/n]",
+        ]
+        if selectionCues.contains(where: { lastLine.contains($0) }) {
+            return .selection
+        }
+        return nil
+    }
+
+    /// Returns `true` when the latest CLI login output line is actively waiting
+    /// for a line of stdin input (such as `agy`'s multi-plan selector prompt).
+    public static func loginOutputIndicatesInteractivePrompt(_ output: String) -> Bool {
+        loginInteractivePromptKind(in: output) != nil
     }
 
     /// Probes non-secret sign-in state and optional email identity via
@@ -240,7 +436,12 @@ public enum AntigravityAccountProbe {
     ) -> AntigravityAccountProbeResult {
         if !isDefault {
             do {
-                try verifyManagedIsolation(executable: command, environment: baseEnvironment, timeout: min(timeout, 10))
+                try verifyManagedIsolation(
+                    executable: command,
+                    environment: baseEnvironment,
+                    configRoot: configRoot,
+                    timeout: min(timeout, 10)
+                )
             } catch {
                 return AntigravityAccountProbeResult(loggedIn: false, email: nil, hint: nil, identityKey: nil)
             }

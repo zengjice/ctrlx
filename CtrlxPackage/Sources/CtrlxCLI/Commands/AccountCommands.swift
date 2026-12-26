@@ -26,20 +26,84 @@ struct AccountAddCommand: AsyncParsableCommand {
     @Argument(help: "Human-friendly alias (e.g. work, personal)") var alias: String
     @Option(name: .long, help: "Override CLI executable path") var command: String?
     @Flag(name: .customLong("skip-login"), help: "Allocate and register without launching interactive login (for scripted verification)") var skipLogin = false
+    @Flag(name: .customLong("no-unified-login"), help: "Antigravity only: use standard consumer Google OAuth (AGY_UNIFIED_LOGIN=0) for free personal accounts without a paid plan") var noUnifiedLogin = false
     @OptionGroup var options: GlobalOptions
+
+    static func shouldUseAntigravityLegacyConsumerLogin(
+        plugin: ManagedAccountPlugin,
+        noUnifiedLogin: Bool,
+        environment: [String: String]
+    ) -> Bool {
+        guard plugin == .antigravity else { return false }
+        if noUnifiedLogin { return true }
+        let inherited = environment[ManagedAccountPlugin.antigravityUnifiedLoginKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return inherited.map { ["0", "false", "no", "off"].contains($0) } ?? false
+    }
+
+    static func buildLoginEnvironment(
+        plugin: ManagedAccountPlugin,
+        configDirectoryPath: String,
+        baseEnvironment: [String: String],
+        useAntigravityLegacyConsumerLogin: Bool
+    ) -> [String: String] {
+        var env = baseEnvironment
+        plugin.applySubscriptionEnvironment(
+            to: &env,
+            configDirectoryPath: configDirectoryPath,
+            usesDefaultDirectory: false
+        )
+        if plugin == .antigravity {
+            if useAntigravityLegacyConsumerLogin {
+                env[ManagedAccountPlugin.antigravityUnifiedLoginKey] = "0"
+            } else {
+                env.removeValue(forKey: ManagedAccountPlugin.antigravityUnifiedLoginKey)
+            }
+        }
+        return env
+    }
+
+    static func loginFailureMessage(
+        plugin: ManagedAccountPlugin,
+        exitCode: Int32,
+        usedAntigravityLegacyConsumerLogin: Bool
+    ) -> String {
+        if plugin == .antigravity && !usedAntigravityLegacyConsumerLogin {
+            return "\(plugin.displayName) login exited with status \(exitCode). Directory was cleaned up. If this Google account has no paid Antigravity plan (free tier), retry with --no-unified-login."
+        }
+        return "\(plugin.displayName) login exited with status \(exitCode). Directory was cleaned up."
+    }
 
     func run() async throws {
         try rejectRemoteHost(options, command: "account add")
         guard let plugin = ManagedAccountPlugin(rawValue: pluginID) else {
             throw ValidationError(VaultError.unsupportedPlugin(pluginID).localizedDescription)
         }
+        if noUnifiedLogin && plugin != .antigravity {
+            throw ValidationError("--no-unified-login is only supported for the antigravity plugin.")
+        }
         let cliCommand = command ?? AgentRunCommand.configuredCLICommand(plugin: plugin)
+        let inheritedEnv = ProcessInfo.processInfo.environment
+        let useLegacyConsumerLogin = Self.shouldUseAntigravityLegacyConsumerLogin(
+            plugin: plugin,
+            noUnifiedLogin: noUnifiedLogin,
+            environment: inheritedEnv
+        )
         if !skipLogin && plugin == .antigravity {
+            var verificationEnv = inheritedEnv
+            verificationEnv.removeValue(forKey: ManagedAccountPlugin.antigravity.homeEnvironmentVariable)
             do {
                 try AntigravityAccountProbe.verifyManagedIsolation(
                     executable: cliCommand,
-                    environment: ProcessInfo.processInfo.environment
+                    environment: verificationEnv
                 )
+                if useLegacyConsumerLogin {
+                    try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                        executable: cliCommand,
+                        environment: verificationEnv
+                    )
+                }
             } catch let error as VaultError {
                 try emitCLIError(code: error.errorCode, message: error.localizedDescription, json: options.json)
             }
@@ -49,11 +113,11 @@ struct AccountAddCommand: AsyncParsableCommand {
 
         do {
             if !skipLogin {
-                var env = ProcessInfo.processInfo.environment
-                plugin.applySubscriptionEnvironment(
-                    to: &env,
+                let env = Self.buildLoginEnvironment(
+                    plugin: plugin,
                     configDirectoryPath: profile.path,
-                    usesDefaultDirectory: false
+                    baseEnvironment: inheritedEnv,
+                    useAntigravityLegacyConsumerLogin: useLegacyConsumerLogin
                 )
                 let loginArgs = plugin.managedDirectoryPrefixArguments(configDirectoryPath: profile.path)
                     + plugin.loginArguments
@@ -67,7 +131,11 @@ struct AccountAddCommand: AsyncParsableCommand {
                     try? FileManager.default.removeItem(atPath: profile.path)
                     try emitCLIError(
                         code: "login_failed",
-                        message: "\(plugin.displayName) login exited with status \(loginExit). Directory was cleaned up.",
+                        message: Self.loginFailureMessage(
+                            plugin: plugin,
+                            exitCode: loginExit,
+                            usedAntigravityLegacyConsumerLogin: useLegacyConsumerLogin
+                        ),
                         json: options.json
                     )
                 }

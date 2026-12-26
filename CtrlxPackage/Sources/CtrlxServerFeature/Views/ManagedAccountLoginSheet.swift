@@ -35,6 +35,11 @@
         @State private var registeredProfile: ManagedAccountProfile?
         @State private var isRetryingHookInstall = false
         @State private var runningProcess: Process?
+        @State private var activeInputChannel: LoginInputChannel?
+        @State private var stdinResponse = ""
+        @State private var interactivePromptState = InteractivePromptState()
+        @State private var canOfferAntigravityFreeLogin = false
+        @State private var activeAttemptID = UUID()
         @State private var allocatedPath: String?
 
         private enum Phase: Equatable {
@@ -68,6 +73,9 @@
                             .font(.subheadline.weight(.medium))
                         TextField("e.g. Work Pro, Personal, Studio Max", text: $alias)
                             .textFieldStyle(.roundedBorder)
+                            .onChange(of: alias) { _, _ in
+                                canOfferAntigravityFreeLogin = false
+                            }
                             .onSubmit {
                                 if canStart {
                                     Task { await startLogin() }
@@ -87,15 +95,52 @@
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                         }
-                        ScrollView {
-                            Text(outputLog.isEmpty ? "Waiting for CLI output…" : outputLog)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(8)
+                        ScrollViewReader { scrollProxy in
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(outputLog.isEmpty ? "Waiting for CLI output…" : outputLog)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(8)
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("managedAccountLoginLogBottom")
+                                }
+                            }
+                            .frame(height: 150)
+                            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+                            .onChange(of: outputLog) { _, _ in
+                                scrollProxy.scrollTo("managedAccountLoginLogBottom", anchor: .bottom)
+                            }
                         }
-                        .frame(height: 150)
-                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+
+                        if phase == .loggingIn,
+                           activeInputChannel != nil,
+                           let promptKind = interactivePromptState.activePromptKind(for: outputLog) {
+                            HStack(spacing: 8) {
+                                if promptKind == .sensitiveCode {
+                                    SecureField("Paste authorization or verification code…", text: $stdinResponse)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit {
+                                            sendStdinResponse()
+                                        }
+                                        .accessibilityIdentifier("managedAccountLoginStdinSecureField")
+                                } else {
+                                    TextField("Enter selection (e.g. 1) or response…", text: $stdinResponse)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit {
+                                            sendStdinResponse()
+                                        }
+                                        .accessibilityIdentifier("managedAccountLoginStdinField")
+                                }
+                                Button("Send") {
+                                    sendStdinResponse()
+                                }
+                                .disabled(stdinResponse.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .accessibilityIdentifier("managedAccountLoginStdinSend")
+                            }
+                        }
                     }
                 }
 
@@ -152,19 +197,36 @@
                     }
                     Spacer()
                     if phase == .ready || phase == .failed {
-                        Button("Start Login") {
-                            Task { await startLogin() }
+                        if canOfferAntigravityFreeLogin {
+                            Button("Retry") {
+                                Task { await startLogin(useAntigravityLegacyConsumerLogin: false) }
+                            }
+                            .disabled(!canStart)
+                            .accessibilityIdentifier("managedAccountRetryDefaultLogin")
+
+                            Button("Continue with Free Google Login") {
+                                Task { await startLogin(useAntigravityLegacyConsumerLogin: true) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canStart)
+                            .keyboardShortcut(.defaultAction)
+                            .accessibilityIdentifier("managedAccountFreeGoogleLogin")
+                        } else {
+                            Button("Start Login") {
+                                Task { await startLogin(useAntigravityLegacyConsumerLogin: false) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canStart)
+                            .keyboardShortcut(.defaultAction)
+                            .accessibilityIdentifier("managedAccountStartLogin")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!canStart)
-                        .keyboardShortcut(.defaultAction)
-                        .accessibilityIdentifier("managedAccountStartLogin")
                     }
                 }
             }
             .padding(20)
             .frame(width: 480)
             .onDisappear {
+                activeAttemptID = UUID()
                 if phase == .loggingIn {
                     cancelLogin()
                 }
@@ -186,6 +248,11 @@
         }
 
         private func cancelLogin() {
+            activeAttemptID = UUID()
+            activeInputChannel?.close()
+            activeInputChannel = nil
+            stdinResponse = ""
+            interactivePromptState = InteractivePromptState()
             if let proc = runningProcess, proc.isRunning {
                 proc.terminate()
             }
@@ -195,46 +262,78 @@
                 self.allocatedPath = nil
             }
             phase = .failed
+            canOfferAntigravityFreeLogin = false
             errorMessage = "Sign-in was cancelled."
         }
 
-        private func startLogin() async {
+        private func sendStdinResponse() {
+            let trimmed = stdinResponse.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let channel = activeInputChannel,
+                  let promptKind = interactivePromptState.activePromptKind(for: outputLog) else { return }
+            stdinResponse = ""
+            if channel.sendLine(trimmed) {
+                outputLog += interactivePromptState.recordSubmission(
+                    input: trimmed,
+                    promptKind: promptKind,
+                    currentOutputLog: outputLog
+                )
+            }
+        }
+
+        private func startLogin(useAntigravityLegacyConsumerLogin: Bool = false) async {
             guard let plugin else { return }
             let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedAlias.isEmpty else { return }
 
+            let attemptID = UUID()
+            activeAttemptID = attemptID
             errorMessage = nil
             addedSummary = nil
             hookInstallWarning = nil
             identityUnverifiedWarning = nil
             registeredProfile = nil
+            canOfferAntigravityFreeLogin = false
+            stdinResponse = ""
+            interactivePromptState = InteractivePromptState()
             outputLog = ""
             phase = .loggingIn
 
             let cliCommand = commandPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? plugin.defaultCommand
                 : commandPath
-            var env = ProcessInfo.processInfo.environment
+            let inheritedEnv = ProcessInfo.processInfo.environment
             let effectivePath = ProcessRunner.effectivePath(
                 resolved: loginShellPath.resolve(),
-                inherited: env["PATH"]
+                inherited: inheritedEnv["PATH"]
             )
-            env["PATH"] = effectivePath
+            var verificationEnv = inheritedEnv
+            verificationEnv["PATH"] = effectivePath
+            verificationEnv.removeValue(forKey: ManagedAccountPlugin.antigravity.homeEnvironmentVariable)
 
             if plugin == .antigravity {
-                let verificationEnv = env
+                let envSnapshot = verificationEnv
+                let verifyLegacy = useAntigravityLegacyConsumerLogin
                 do {
                     try await Task.detached(priority: .userInitiated) {
                         try AntigravityAccountProbe.verifyManagedIsolation(
                             executable: cliCommand,
-                            environment: verificationEnv
+                            environment: envSnapshot
                         )
+                        if verifyLegacy {
+                            try AntigravityAccountProbe.verifyLegacyConsumerIsolation(
+                                executable: cliCommand,
+                                environment: envSnapshot
+                            )
+                        }
                     }.value
                 } catch {
+                    guard activeAttemptID == attemptID else { return }
                     phase = .failed
                     errorMessage = error.localizedDescription
                     return
                 }
+                guard activeAttemptID == attemptID, phase == .loggingIn else { return }
             }
 
             let registry = AccountRegistry()
@@ -248,23 +347,64 @@
                 return
             }
 
-            plugin.applySubscriptionEnvironment(
-                to: &env,
+            let env = Self.prepareLoginEnvironment(
+                plugin: plugin,
                 configDirectoryPath: profile.path,
-                usesDefaultDirectory: false
+                effectivePath: effectivePath,
+                baseEnvironment: inheritedEnv,
+                useAntigravityLegacyConsumerLogin: useAntigravityLegacyConsumerLogin
             )
             let loginArguments = plugin.managedDirectoryPrefixArguments(configDirectoryPath: profile.path)
                 + plugin.loginArguments
 
-            let exitCode = await runStreamingLogin(command: cliCommand, arguments: loginArguments, environment: env)
+            let loginResult = await Self.runLoginProcess(
+                command: cliCommand,
+                arguments: loginArguments,
+                environment: env,
+                onProcessStarted: { process, inputChannel in
+                    await MainActor.run {
+                        if activeAttemptID == attemptID, phase == .loggingIn {
+                            runningProcess = process
+                            activeInputChannel = inputChannel
+                        } else {
+                            inputChannel.close()
+                            if process.isRunning {
+                                process.terminate()
+                            }
+                        }
+                    }
+                },
+                onOutputChunk: { chunk in
+                    await MainActor.run {
+                        guard activeAttemptID == attemptID else { return }
+                        interactivePromptState.recordCLIOutputChunk(chunk)
+                        outputLog += chunk
+                    }
+                }
+            )
+            guard activeAttemptID == attemptID else {
+                try? FileManager.default.removeItem(atPath: profile.path)
+                return
+            }
+            activeInputChannel?.close()
+            activeInputChannel = nil
+            stdinResponse = ""
+            interactivePromptState = InteractivePromptState()
             runningProcess = nil
 
-            guard exitCode == 0 else {
+            guard loginResult.exitCode == 0 else {
                 try? FileManager.default.removeItem(atPath: profile.path)
                 allocatedPath = nil
                 if phase == .loggingIn {
                     phase = .failed
-                    errorMessage = "\(plugin.displayName) login exited with code \(exitCode). Inspect the log above and try again."
+                    let diagnosis = Self.diagnoseLoginFailure(
+                        plugin: plugin,
+                        exitCode: loginResult.exitCode,
+                        output: loginResult.output,
+                        usedLegacyConsumerLogin: useAntigravityLegacyConsumerLogin
+                    )
+                    errorMessage = diagnosis.errorMessage
+                    canOfferAntigravityFreeLogin = diagnosis.offerAntigravityFreeLogin
                 }
                 return
             }
@@ -281,6 +421,10 @@
                     effectivePath: effectivePath
                 )
             }.value
+            guard activeAttemptID == attemptID else {
+                try? FileManager.default.removeItem(atPath: profile.path)
+                return
+            }
             guard probe.loggedIn else {
                 try? FileManager.default.removeItem(atPath: profile.path)
                 allocatedPath = nil
@@ -298,6 +442,10 @@
                     effectivePath: effectivePath
                 )
             }.value
+            guard activeAttemptID == attemptID else {
+                try? FileManager.default.removeItem(atPath: profile.path)
+                return
+            }
 
             profile.accountHint = probe.hint
             profile.accountIdentityKey = probe.identityKey
@@ -310,10 +458,12 @@
             } catch {
                 try? FileManager.default.removeItem(atPath: profile.path)
                 allocatedPath = nil
+                guard activeAttemptID == attemptID else { return }
                 phase = .failed
                 errorMessage = error.localizedDescription
                 return
             }
+            guard activeAttemptID == attemptID else { return }
 
             if probe.identityKey == nil {
                 identityUnverifiedWarning = "Account identity could not be verified from CLI metadata; duplicate-account detection was skipped."
@@ -345,11 +495,148 @@
             }
         }
 
-        private func runStreamingLogin(
+        struct LoginProcessResult: Sendable, Equatable {
+            let exitCode: Int32
+            let output: String
+        }
+
+        struct LoginFailureDiagnosis: Sendable, Equatable {
+            let errorMessage: String
+            let offerAntigravityFreeLogin: Bool
+        }
+
+        /// Tracks CLI interactive prompt readiness and safe log formatting so
+        /// sensitive auth/verification codes are never echoed into `outputLog`
+        /// (`R02`) and submitted prompts hide immediately until the CLI emits a
+        /// new interactive prompt (`R03`).
+        struct InteractivePromptState: Sendable, Equatable {
+            var cliOutputRevision = 0
+            var respondedAtCLIOutputRevision: Int?
+
+            mutating func recordCLIOutputChunk(_ chunk: String) {
+                if chunk.contains(where: { !$0.isWhitespace }) {
+                    cliOutputRevision += 1
+                }
+            }
+
+            func activePromptKind(for outputLog: String) -> AntigravityAccountProbe.LoginInteractivePromptKind? {
+                guard respondedAtCLIOutputRevision != cliOutputRevision else { return nil }
+                return AntigravityAccountProbe.loginInteractivePromptKind(in: outputLog)
+            }
+
+            mutating func recordSubmission(
+                input: String,
+                promptKind: AntigravityAccountProbe.LoginInteractivePromptKind,
+                currentOutputLog: String
+            ) -> String {
+                respondedAtCLIOutputRevision = cliOutputRevision
+                let leadingNewline = currentOutputLog.isEmpty || currentOutputLog.hasSuffix("\n") ? "" : "\n"
+                switch promptKind {
+                case .selection:
+                    return "\(leadingNewline)> \(input)\n"
+                case .sensitiveCode:
+                    return "\(leadingNewline)[response sent]\n"
+                }
+            }
+        }
+
+        /// Thread-safe, `SIGPIPE`-safe, single-close stdin writer for interactive
+        /// CLI login prompts (such as `agy`'s multi-plan selection).
+        final class LoginInputChannel: @unchecked Sendable {
+            private let lock = NSLock()
+            private let handle: FileHandle
+            private var isClosed = false
+
+            init(pipe: Pipe) {
+                self.handle = pipe.fileHandleForWriting
+                _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+            }
+
+            @discardableResult
+            func sendLine(_ text: String) -> Bool {
+                lock.withLock {
+                    guard !isClosed else { return false }
+                    do {
+                        try handle.write(contentsOf: Data((text + "\n").utf8))
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+            }
+
+            func close() {
+                lock.withLock {
+                    guard !isClosed else { return }
+                    isClosed = true
+                    try? handle.close()
+                }
+            }
+
+            deinit {
+                close()
+            }
+        }
+
+        nonisolated static func prepareLoginEnvironment(
+            plugin: ManagedAccountPlugin,
+            configDirectoryPath: String,
+            effectivePath: String,
+            baseEnvironment: [String: String],
+            useAntigravityLegacyConsumerLogin: Bool = false
+        ) -> [String: String] {
+            var env = baseEnvironment
+            env["PATH"] = effectivePath
+            plugin.applySubscriptionEnvironment(
+                to: &env,
+                configDirectoryPath: configDirectoryPath,
+                usesDefaultDirectory: false
+            )
+            if plugin == .antigravity {
+                if useAntigravityLegacyConsumerLogin {
+                    env[ManagedAccountPlugin.antigravityUnifiedLoginKey] = "0"
+                } else {
+                    env.removeValue(forKey: ManagedAccountPlugin.antigravityUnifiedLoginKey)
+                }
+            }
+            return env
+        }
+
+        nonisolated static func diagnoseLoginFailure(
+            plugin: ManagedAccountPlugin,
+            exitCode: Int32,
+            output: String,
+            usedLegacyConsumerLogin: Bool
+        ) -> LoginFailureDiagnosis {
+            let summary = AntigravityAccountProbe.extractLoginFailureSummary(from: output)
+            if plugin == .antigravity,
+               !usedLegacyConsumerLogin,
+               AntigravityAccountProbe.loginOutputIndicatesNoPlanFound(output) {
+                let detail = summary ?? "no plan found for this account"
+                return LoginFailureDiagnosis(
+                    errorMessage: "No paid or Workspace Antigravity plan was found for this Google account (\(detail)). If this is a free personal Google account, click \"Continue with Free Google Login\" below.",
+                    offerAntigravityFreeLogin: true
+                )
+            }
+            if let summary, !summary.isEmpty {
+                return LoginFailureDiagnosis(
+                    errorMessage: "\(plugin.displayName) login failed (exit code \(exitCode)): \(summary)",
+                    offerAntigravityFreeLogin: false
+                )
+            }
+            return LoginFailureDiagnosis(
+                errorMessage: "\(plugin.displayName) login exited with code \(exitCode). Inspect the log above and try again.",
+                offerAntigravityFreeLogin: false
+            )
+        }
+
+        nonisolated static func runLoginProcess(
             command: String,
             arguments: [String],
-            environment: [String: String]
-        ) async -> Int32 {
+            environment: [String: String],
+            onProcessStarted: (@Sendable (Process, LoginInputChannel) async -> Void)? = nil,
+            onOutputChunk: (@Sendable (String) async -> Void)? = nil
+        ) async -> LoginProcessResult {
             let process = Process()
             if command.hasPrefix("/") {
                 process.executableURL = URL(fileURLWithPath: command)
@@ -359,44 +646,80 @@
                 process.arguments = [command] + arguments
             }
             process.environment = environment
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            process.standardInput = FileHandle.nullDevice
 
-            pipe.fileHandleForReading.readabilityHandler = { handle in
+            let outputPipe = Pipe()
+            let inputPipe = Pipe()
+            let inputChannel = LoginInputChannel(pipe: inputPipe)
+            process.standardOutput = outputPipe
+            process.standardError = outputPipe
+            process.standardInput = inputPipe
+
+            let (outputStream, outputContinuation) = AsyncStream<Data>.makeStream()
+            outputPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData
-                guard !data.isEmpty else { return }
-                // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
-                let chunk = String(decoding: data, as: UTF8.self)
-                Task { @MainActor in
-                    outputLog += chunk
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    outputContinuation.finish()
+                } else {
+                    outputContinuation.yield(data)
                 }
+            }
+
+            let drainTask = Task { () -> Data in
+                var accumulated = Data()
+                for await data in outputStream {
+                    accumulated.append(data)
+                    // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
+                    let chunk = String(decoding: data, as: UTF8.self)
+                    await onOutputChunk?(chunk)
+                }
+                return accumulated
+            }
+
+            let (exitStream, exitContinuation) = AsyncStream<Int32>.makeStream()
+            process.terminationHandler = { finished in
+                exitContinuation.yield(finished.terminationStatus)
+                exitContinuation.finish()
             }
 
             do {
-                runningProcess = process
                 try process.run()
             } catch {
-                pipe.fileHandleForReading.readabilityHandler = nil
-                outputLog += "\nFailed to launch \(command): \(error.localizedDescription)\n"
-                return 127
+                process.terminationHandler = nil
+                exitContinuation.finish()
+                outputPipe.fileHandleForReading.readabilityHandler = nil
+                outputContinuation.finish()
+                inputChannel.close()
+                _ = await drainTask.value
+                let message = "\nFailed to launch \(command): \(error.localizedDescription)\n"
+                await onOutputChunk?(message)
+                return LoginProcessResult(exitCode: 127, output: message)
             }
 
-            return await withCheckedContinuation { continuation in
-                process.terminationHandler = { finished in
-                    pipe.fileHandleForReading.readabilityHandler = nil
-                    let remaining = pipe.fileHandleForReading.readDataToEndOfFile()
-                    if !remaining.isEmpty {
-                        // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
-                        let tail = String(decoding: remaining, as: UTF8.self)
-                        Task { @MainActor in
-                            outputLog += tail
-                        }
-                    }
-                    continuation.resume(returning: finished.terminationStatus)
+            await onProcessStarted?(process, inputChannel)
+
+            var exitCode: Int32 = 1
+            for await status in exitStream {
+                exitCode = status
+            }
+
+            // Allow readabilityHandler to deliver trailing pipe bytes and natural EOF
+            // before returning, capped so an inherited grandchild fd cannot stall exit.
+            let eofGuard = Task {
+                do {
+                    try await Task.sleep(for: .milliseconds(1_500))
+                    outputPipe.fileHandleForReading.readabilityHandler = nil
+                    outputContinuation.finish()
+                } catch {
+                    return
                 }
             }
+            let rawOutput = await drainTask.value
+            eofGuard.cancel()
+            inputChannel.close()
+
+            // swiftlint:disable:next optional_data_string_conversion - Preserve readable process output when some bytes are invalid UTF-8.
+            return LoginProcessResult(exitCode: exitCode, output: String(decoding: rawOutput, as: UTF8.self))
         }
 
         struct IdentityProbe: Sendable, Equatable {

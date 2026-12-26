@@ -178,12 +178,16 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
     }
 
     public var providerOptions: [AgentProviderOption] {
-        providerOptions(managedAccounts: [], includeLegacyGemini: true)
+        providerOptions(
+            managedAccounts: [],
+            includeLegacyGemini: effectiveSettingsDefaultProviderID() == Self.legacyGeminiProviderID
+        )
     }
 
     public func providerOptions(
         managedAccounts: [AgentProviderOption],
-        includeLegacyGemini: Bool = true
+        includeLegacyGemini: Bool = false,
+        legacyGeminiVaultBacked: Bool = false
     ) -> [AgentProviderOption] {
         var seen = Set<String>()
         let custom = providers.map { profile in
@@ -195,7 +199,19 @@ public struct AntigravitySettings: Codable, Sendable, Equatable {
             return AgentProviderOption(id: profile.id, name: profile.name, kind: .customAPI, storageBadge: badge)
         }
         let hasGeminiProfile = providers.contains(where: { $0.id == Self.legacyGeminiProviderID })
-        let legacyEntry = (includeLegacyGemini && !hasGeminiProfile) ? [Self.legacyGeminiProvider] : []
+        let legacyEntry: [AgentProviderOption]
+        if includeLegacyGemini && !hasGeminiProfile {
+            legacyEntry = [
+                AgentProviderOption(
+                    id: Self.legacyGeminiProviderID,
+                    name: Self.legacyGeminiProvider.name,
+                    kind: .customAPI,
+                    storageBadge: legacyGeminiVaultBacked ? "Vault · Touch ID" : "Legacy"
+                ),
+            ]
+        } else {
+            legacyEntry = []
+        }
         return ([Self.builtInProvider] + managedAccounts + [Self.adcProvider] + custom + legacyEntry)
             .filter { seen.insert($0.id).inserted }
     }

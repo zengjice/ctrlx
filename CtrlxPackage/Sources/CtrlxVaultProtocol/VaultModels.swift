@@ -7,6 +7,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
     case antigravity
 
     public static let antigravityForceFileTokenStorageKey = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+    public static let antigravityUnifiedLoginKey = "AGY_UNIFIED_LOGIN"
     public static let antigravityOfficialGeminiBaseURL = "https://generativelanguage.googleapis.com"
     public static let antigravityGeminiDirectoryFlag = "--gemini_dir"
 
@@ -138,6 +139,7 @@ public enum ManagedAccountPlugin: String, Codable, Sendable, CaseIterable {
             environment[homeEnvironmentVariable] = configDirectoryPath
             if self == .antigravity {
                 environment[Self.antigravityForceFileTokenStorageKey] = "1"
+                environment.removeValue(forKey: Self.antigravityUnifiedLoginKey)
             }
         }
     }

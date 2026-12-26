@@ -159,7 +159,7 @@ import Testing
                 #expect(managed.env["ANTIGRAVITY_GEMINI_DIR"] == g1Path)
                 #expect(managed.env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1")
                 #expect(managed.env[AgentProviderEnvironment.markerKey] == "google:g1")
-                for scrubbed in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH"] {
+                for scrubbed in ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_UNIFIED_LOGIN"] {
                     #expect(managed.unsetEnvironment.contains(scrubbed))
                 }
 
@@ -669,10 +669,12 @@ import Testing
             let g1 = try registry.allocateAccount(pluginID: "antigravity", alias: "Work")
             try registry.registerAccount(g1)
 
+            let observedProbeDir = LockIsolated<String?>(nil)
             await withDependencies {
                 $0[AccountRegistryClient.self] = .backed(by: registry)
                 $0[AgentResumeExecutableClient.self].resolve = { _, fallback in fallback }
-                $0[AntigravityAccountProbeClient.self].verifyManagedIsolation = { _, _ in
+                $0[AntigravityAccountProbeClient.self].verifyManagedIsolation = { _, env in
+                    observedProbeDir.setValue(env["ANTIGRAVITY_GEMINI_DIR"])
                     throw VaultError.processFailure("unverified binary")
                 }
             } operation: {
@@ -683,6 +685,7 @@ import Testing
                     Issue.record("Expected checkFailed for managed root when isolation fails, got \(managedStatus)")
                     return
                 }
+                #expect(observedProbeDir.value == g1.path)
                 #expect(message.contains("unverified"))
                 #expect(await sidecar.installStatusCalls.isEmpty)
 
@@ -899,6 +902,14 @@ import Testing
                 let orphanResumed = try await core.commandForResume(orphanDescriptor)
                 #expect(orphanResumed.command.args.prefix(2) == ["--gemini_dir", orphanRoot.path])
                 #expect(orphanResumed.command.env["AGY_ADC_AUTH"] == "true")
+
+                // Free-tier non-default root holding only `antigravity-oauth-token` (no `-unified-session`)
+                // must still receive `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` on agy 1.6+.
+                let orphanTokenDir = orphanRoot.appendingPathComponent("antigravity-cli", isDirectory: true)
+                try FileManager.default.createDirectory(at: orphanTokenDir, withIntermediateDirectories: true)
+                try Data("{}".utf8).write(to: orphanTokenDir.appendingPathComponent("antigravity-oauth-token"))
+                let orphanLegacyTokenResumed = try await core.commandForResume(orphanDescriptor)
+                #expect(orphanLegacyTokenResumed.command.env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1")
 
                 _ = isoFail.increment()
                 await #expect(throws: VaultError.self) {
@@ -1450,6 +1461,70 @@ import Testing
             guard case .error = await coreR06.applySettings(staleHTTPSSettings) else {
                 Issue.record("Expected stale direct_loopback with remote https:// URL to be rejected")
                 return
+            }
+        }
+
+        @Test("Unconfigured legacy Gemini API key does not appear in Antigravity provider options")
+        func unconfiguredLegacyGeminiIsOmittedFromProviderOptions() async throws {
+            let root = try makeTempDir("cx-agy-no-phantom-legacy")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let ctrlxRoot = root.appendingPathComponent(".cx", isDirectory: true)
+            let registry = AccountRegistry(ctrlxRootDirectory: ctrlxRoot, homeDirectory: root)
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: ctrlxRoot)
+            let secrets = SecretsService.inMemory()
+
+            // Default settings and AntigravityAuthentication.options must not fabricate legacy "gemini".
+            #expect(!AntigravitySettings().providerOptions.contains(where: { $0.id == "gemini" }))
+            #expect(!AntigravityAuthentication.options.contains(where: { $0.id == "gemini" }))
+
+            let userProfile = AntigravityProviderProfile(
+                id: "11111111-2222-3333-4444-555555555555",
+                name: "Gemini API",
+                baseURL: AntigravitySettings.officialGeminiBaseURL,
+                model: "gemini-2.5-pro",
+                environmentKey: "GEMINI_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let customOnlySettings = try JSONEncoder().encode(AntigravitySettings(providers: [userProfile]))
+
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let core = AntigravityPluginCore(sidecar: VaultFixtureSidecar())
+
+                // 1. Fresh config with zero custom providers omits legacy "gemini".
+                let freshOptions = await core.providerOptions()
+                #expect(freshOptions.map(\.id) == ["google", "adc"])
+
+                // 2. User-added UUID custom provider shows ONLY that custom provider, never phantom "gemini".
+                _ = await core.applySettings(customOnlySettings)
+                let withUserCustom = await core.providerOptions()
+                let customAPIs = withUserCustom.filter { $0.kind == .customAPI }
+                #expect(customAPIs.map(\.id) == [userProfile.id])
+                #expect(!withUserCustom.contains(where: { $0.id == "gemini" }))
+
+                // 3. When an actual legacy Keychain key exists, legacy "gemini" IS exposed.
+                try await secrets.storeSecret("AIza-REAL-LEGACY", AntigravityAuthentication.geminiKeychainAccount)
+                let withLegacyKey = await core.providerOptions()
+                let legacyOpt = try #require(withLegacyKey.first(where: { $0.id == "gemini" }))
+                #expect(legacyOpt.storageBadge == "Legacy")
+
+                // 4. Removing the legacy key hides "gemini" again.
+                try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
+                #expect(!(await core.providerOptions()).contains(where: { $0.id == "gemini" }))
+
+                // 5. Standalone Vault binding for "gemini" exposes it with Vault badge.
+                try vaultStore.upsert(.init(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                    authHeader: .xGoogAPIKey
+                ))
+                let withVaultBinding = await core.providerOptions()
+                let vaultOpt = try #require(withVaultBinding.first(where: { $0.id == "gemini" }))
+                #expect(vaultOpt.storageBadge == "Vault · Touch ID")
             }
         }
     }

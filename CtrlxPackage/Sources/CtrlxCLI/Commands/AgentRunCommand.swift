@@ -129,7 +129,9 @@ struct AgentRunCommand: AsyncParsableCommand {
                             environment: environment
                         )
                     }
-                    try verifier(cliExecutable, inheritedEnv)
+                    var probeEnv = inheritedEnv
+                    probeEnv[ManagedAccountPlugin.antigravity.homeEnvironmentVariable] = resolved.configDirectory.path
+                    try verifier(cliExecutable, probeEnv)
                 }
             }
             plugin.applySubscriptionEnvironment(

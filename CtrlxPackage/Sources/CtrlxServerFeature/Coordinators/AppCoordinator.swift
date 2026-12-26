@@ -110,6 +110,7 @@
         let hostDashboard = HostDashboardService()
         public let dashboardStore = DashboardStore()
         @ObservationIgnored var vaultDirectoryWatcher: VaultDirectoryWatcher?
+        @ObservationIgnored var hasLegacyAntigravityGeminiKey = false
         @ObservationIgnored let dashboardRefreshCoalescer = DashboardRefreshCoalescer()
 
         public func dashboardEndpoints() -> [DashboardEndpoint] {
@@ -850,6 +851,7 @@
             // HTTP `HookServerService` path is gone (spec §16).
             await initializeServices()
             await setupPluginRuntime()
+            await refreshLegacyAntigravityGeminiKeyState(republish: false)
             setupArchivedAgents()
             await setupAPIServer()
             await setupWorkspaceRecovery()
@@ -2005,6 +2007,34 @@
             return (try? Data(contentsOf: paths.pluginSettingsPath(id))) ?? Data()
         }
 
+        /// Reads raw settings.json bytes strictly, returning `nil` ONLY when the
+        /// file genuinely does not exist (`ENOENT`). Permission or I/O failures
+        /// throw so destructive operations never mistake an unreadable file for
+        /// an empty default configuration.
+        func readPluginSettingsDataStrict(id: String) throws -> Data? {
+            if let committed = pendingPluginSettings[id] {
+                return committed
+            }
+            guard let paths = ctrlxPaths else {
+                throw AgentProviderError("Plugin state not initialised")
+            }
+            let url = paths.pluginSettingsPath(id)
+            do {
+                return try Data(contentsOf: url)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                return nil
+            } catch let error as POSIXError where error.code == .ENOENT {
+                return nil
+            } catch {
+                let nsError = error as NSError
+                if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError)
+                    || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT)) {
+                    return nil
+                }
+                throw error
+            }
+        }
+
         /// Serialize each plugin's write/apply/publication so an older async apply
         /// cannot overwrite a newer save. Rejected settings restore the previous file.
         @discardableResult
@@ -2012,7 +2042,23 @@
             await withPluginOperation(id) { await savePluginSettings(id: id, data) }
         }
 
-        private func withPluginOperation<Value: Sendable>(_ id: String, operation: @MainActor () async throws -> Value) async rethrows -> Value {
+        /// Serializes reading the latest committed settings, transforming them,
+        /// and saving/applying the result within the plugin's operation queue so
+        /// concurrent settings saves never overwrite defaults or providers updated
+        /// by an earlier in-flight operation.
+        @discardableResult
+        public func updatePluginSettings(
+            id: String,
+            transform: @MainActor (_ committedData: Data) -> Data
+        ) async -> String? {
+            await withPluginOperation(id) {
+                let committedData = self.pluginSettingsData(id: id)
+                let updated = transform(committedData)
+                return await self.savePluginSettings(id: id, updated)
+            }
+        }
+
+        func withPluginOperation<Value: Sendable>(_ id: String, operation: @MainActor () async throws -> Value) async rethrows -> Value {
             if let registry = pluginRegistry {
                 return try await registry.withPluginOperation(id, operation: operation)
             }
@@ -2029,7 +2075,7 @@
             }
         }
 
-        private func savePluginSettings(id: String, _ data: Data) async -> String? {
+        func savePluginSettings(id: String, _ data: Data) async -> String? {
             guard let paths = ctrlxPaths else { return "Plugin state not initialised" }
             let url = paths.pluginSettingsPath(id)
             let previous: Data?

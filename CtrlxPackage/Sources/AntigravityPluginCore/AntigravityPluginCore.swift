@@ -473,6 +473,7 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
                 resolved: loginShellPath.resolve(),
                 inherited: env["PATH"]
             )
+            env[ManagedAccountPlugin.antigravity.homeEnvironmentVariable] = configRoot
             let verify = accountProbe.verifyManagedIsolation
             try await Task.detached(priority: .userInitiated) {
                 try verify(executable, env)

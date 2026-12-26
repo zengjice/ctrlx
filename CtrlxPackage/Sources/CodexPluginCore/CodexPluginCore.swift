@@ -836,9 +836,11 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 ))
             } catch let error as CodexCrossAccountForkError {
                 switch error {
-                case .unsupportedExperimentalFork:
+                case let .unsupportedExperimentalFork(detail):
+                    let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let reason = trimmed.isEmpty ? "thread/fork.path" : trimmed
                     throw AgentForkPreflightError(AgentForkError(
-                        "This Codex CLI version does not support cross-subscription native Fork (thread/fork.path). Upgrade Codex CLI or use Context Fork (--context)."
+                        "This Codex CLI version does not support cross-subscription native Fork (\(reason)). Upgrade Codex CLI or use Context Fork (--context)."
                     ))
                 case let .modelIncompatible(detail):
                     let described = Self.describeModelSelection(plan.modelSelection)
@@ -973,7 +975,9 @@ public actor CodexPluginCore: PluginNativePermissionIngress, PluginQuestionAnswe
                 do {
                     try CodexPaginatedRolloutMaterializer.validatePreflight(
                         rolloutPath: sourceRolloutPath,
-                        sourceConfigRoot: normalizedSource
+                        sourceSessionID: sessionID,
+                        sourceConfigRoot: normalizedSource,
+                        targetConfigRoot: officialTarget.root
                     )
                 } catch let error as CodexCrossAccountForkError {
                     if case let .rpcFailed(_, detail) = error {
