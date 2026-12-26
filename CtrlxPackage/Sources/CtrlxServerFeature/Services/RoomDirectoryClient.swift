@@ -5,6 +5,7 @@ import Darwin.membership
 import Dependencies
 import DependenciesMacros
 import Foundation
+import os
 
 @DependencyClient
 struct RoomDirectoryClient: Sendable {
@@ -21,11 +22,182 @@ struct RoomDirectoryClient: Sendable {
 
 extension RoomDirectoryClient: DependencyKey {
     static let liveValue = Self(
-        resolve: { try await RoomDirectoryResolver.shared.resolve($0) },
-        folderTrustIdentity: { await RoomDirectoryResolver.shared.folderTrustIdentity($0) },
-        list: { try await RoomDirectoryResolver.shared.list($0) },
-        create: { try await RoomDirectoryResolver.shared.create($0) }
+        // RoomDirectoryResolver is stateless; fresh instances avoid serializing
+        // trust/path checks, while directory scans run on a bounded non-cooperative
+        // coordinator so hung mounts cannot pin Swift Concurrency threads.
+        resolve: { try await RoomDirectoryResolver().resolve($0) },
+        folderTrustIdentity: { await RoomDirectoryResolver().folderTrustIdentity($0) },
+        list: { try await RoomDirectoryScanCoordinator.shared.list($0) },
+        create: { try await RoomDirectoryResolver().create($0) }
     )
+}
+
+/// Isolates blocking POSIX directory scans off the Swift Concurrency cooperative
+/// thread pool, coalesces duplicate in-flight scans for the same query, and caps
+/// total concurrent workers so broken mounts cannot starve the Host.
+final class RoomDirectoryScanCoordinator: Sendable {
+    typealias Scanner = @Sendable (ListRoomDirectories, @escaping @Sendable () -> Bool) throws -> RoomDirectoryListing
+
+    static let shared = RoomDirectoryScanCoordinator()
+    static let defaultMaximumConcurrentScans = 6
+
+    private struct ScanKey: Hashable {
+        let path: String
+        let includeHidden: Bool
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<RoomDirectoryListing, any Error>
+    }
+
+    private struct InFlightScan {
+        let workerID: UUID
+        let request: ListRoomDirectories
+        var waiters: [Waiter]
+    }
+
+    private struct State {
+        var inFlight: [ScanKey: InFlightScan] = [:]
+        var activeWorkers = 0
+    }
+
+    private let maximumConcurrentScans: Int
+    private let scanner: Scanner
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(
+        maximumConcurrentScans: Int = RoomDirectoryScanCoordinator.defaultMaximumConcurrentScans,
+        scanner: @escaping Scanner = { request, isCancelled in
+            try RoomDirectoryResolver.scan(request, isCancelled: isCancelled)
+        }
+    ) {
+        self.maximumConcurrentScans = max(1, maximumConcurrentScans)
+        self.scanner = scanner
+    }
+
+    var activeWorkerCount: Int {
+        state.withLock(\.activeWorkers)
+    }
+
+    func list(_ request: ListRoomDirectories) async throws -> RoomDirectoryListing {
+        try Task.checkCancellation()
+        let key = ScanKey(path: request.path, includeHidden: request.includeHidden)
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                enum Action {
+                    case attached
+                    case launch(UUID)
+                    case cancelled
+                    case busy
+                }
+                let action: Action = state.withLock { state in
+                    if Task.isCancelled {
+                        return .cancelled
+                    }
+                    if var existing = state.inFlight[key] {
+                        existing.waiters.append(.init(id: waiterID, continuation: continuation))
+                        state.inFlight[key] = existing
+                        return .attached
+                    }
+                    guard state.activeWorkers < maximumConcurrentScans else {
+                        return .busy
+                    }
+                    let workerID = UUID()
+                    state.activeWorkers += 1
+                    state.inFlight[key] = InFlightScan(
+                        workerID: workerID,
+                        request: request,
+                        waiters: [.init(id: waiterID, continuation: continuation)]
+                    )
+                    return .launch(workerID)
+                }
+                switch action {
+                case .attached:
+                    break
+                case let .launch(workerID):
+                    spawnWorker(workerID: workerID, key: key, request: request)
+                case .cancelled:
+                    continuation.resume(throwing: CancellationError())
+                case .busy:
+                    continuation.resume(throwing: RoomDirectoryResolver.DirectoryError.tooManyScans)
+                }
+            }
+        } onCancel: {
+            cancelWaiter(id: waiterID, key: key)
+        }
+    }
+
+    private func spawnWorker(workerID: UUID, key: ScanKey, request: ListRoomDirectories) {
+        let isCancelled: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return true }
+            return self.state.withLock { state in
+                guard let current = state.inFlight[key], current.workerID == workerID else {
+                    return true
+                }
+                return current.waiters.isEmpty
+            }
+        }
+        Thread.detachNewThread { [weak self, scanner] in
+            guard let self else { return }
+            let result: Result<RoomDirectoryListing, any Error> = if isCancelled() {
+                .failure(CancellationError())
+            } else {
+                Result { try scanner(request, isCancelled) }
+            }
+            self.finishWorker(workerID: workerID, key: key, result: result)
+        }
+    }
+
+    private func cancelWaiter(id: UUID, key: ScanKey) {
+        let removed: Waiter? = state.withLock { state in
+            guard
+                var current = state.inFlight[key],
+                let index = current.waiters.firstIndex(where: { $0.id == id })
+            else { return nil }
+            let waiter = current.waiters.remove(at: index)
+            state.inFlight[key] = current
+            return waiter
+        }
+        removed?.continuation.resume(throwing: CancellationError())
+    }
+
+    private func finishWorker(workerID: UUID, key: ScanKey, result: Result<RoomDirectoryListing, any Error>) {
+        enum Action {
+            case complete([Waiter], Result<RoomDirectoryListing, any Error>)
+            case relaunch(UUID, ListRoomDirectories)
+            case none
+        }
+        let action: Action = state.withLock { state in
+            state.activeWorkers = max(0, state.activeWorkers - 1)
+            guard let current = state.inFlight[key], current.workerID == workerID else {
+                return .none
+            }
+            if case let .failure(error) = result, error is CancellationError, !current.waiters.isEmpty {
+                let nextWorkerID = UUID()
+                state.activeWorkers += 1
+                state.inFlight[key] = InFlightScan(
+                    workerID: nextWorkerID,
+                    request: current.request,
+                    waiters: current.waiters
+                )
+                return .relaunch(nextWorkerID, current.request)
+            }
+            state.inFlight.removeValue(forKey: key)
+            return .complete(current.waiters, result)
+        }
+        switch action {
+        case let .complete(waiters, result):
+            for waiter in waiters {
+                waiter.continuation.resume(with: result)
+            }
+        case let .relaunch(nextWorkerID, request):
+            spawnWorker(workerID: nextWorkerID, key: key, request: request)
+        case .none:
+            break
+        }
+    }
 }
 
 /// Filesystem checks run on the Host, off the UI actor, before creating tmux state.
@@ -33,6 +205,11 @@ actor RoomDirectoryResolver {
     static let shared = RoomDirectoryResolver()
     static let maximumResults = 200
     static let maximumEntryBytes = 128 * 1_024
+    private static let scanObserverLock = OSAllocatedUnfairLock<(@Sendable (ListRoomDirectories) -> Void)?>(initialState: nil)
+
+    static func setScanObserverForTesting(_ observer: (@Sendable (ListRoomDirectories) -> Void)?) {
+        scanObserverLock.withLock { $0 = observer }
+    }
 
     /// A persistent trust decision must not follow a replacement, a shared writable folder,
     /// or the user's home directory itself (under any path alias).
@@ -119,7 +296,22 @@ actor RoomDirectoryResolver {
     }
 
     func list(_ request: ListRoomDirectories) throws -> RoomDirectoryListing {
-        try Task.checkCancellation()
+        try Self.scan(request, isCancelled: { Task.isCancelled })
+    }
+
+    nonisolated static func scan(
+        _ request: ListRoomDirectories,
+        isCancelled: () -> Bool = { false }
+    ) throws -> RoomDirectoryListing {
+        if isCancelled() {
+            throw CancellationError()
+        }
+        if let observer = scanObserverLock.withLock({ $0 }) {
+            observer(request)
+            if isCancelled() {
+                throw CancellationError()
+            }
+        }
         let files = FileManager.default
         guard
             request.path.utf8.count <= 4_096,
@@ -132,13 +324,16 @@ actor RoomDirectoryResolver {
         let directory: String
         let prefix: String
         if exact {
-            directory = try resolve(path)
+            guard files.isReadableFile(atPath: path), files.isExecutableFile(atPath: path) else {
+                throw DirectoryError.inaccessible(path)
+            }
+            directory = path
             prefix = ""
         } else {
             // A slash means the user explicitly chose a directory; do not
             // silently fall back to a parent when it vanishes or is a file.
             guard !exists, !request.path.hasSuffix("/") else { throw DirectoryError.notDirectory(path) }
-            directory = try resolve((path as NSString).deletingLastPathComponent)
+            directory = try Self.resolvePath((path as NSString).deletingLastPathComponent)
             prefix = (path as NSString).lastPathComponent
         }
 
@@ -146,35 +341,55 @@ actor RoomDirectoryResolver {
         defer { closedir(handle) }
         let descriptor = dirfd(handle)
         let includeHidden = request.includeHidden || prefix.hasPrefix(".")
+        let directoryPrefix = directory.hasSuffix("/") ? directory : directory + "/"
         var entries: [RoomDirectoryEntry] = []
+        var scannedCount = 0
         while true {
-            try Task.checkCancellation()
+            if scannedCount & 63 == 0, isCancelled() {
+                throw CancellationError()
+            }
+            scannedCount += 1
             errno = 0
             guard let entry = readdir(handle) else {
                 guard errno == 0 else { throw DirectoryError.inaccessible(directory) }
                 break
             }
+            let entryType = entry.pointee.d_type
+            // Filter out known non-directories and dot entries before allocating
+            // Swift Strings or building paths so file-heavy directories stay fast.
+            guard entryType == UInt8(DT_DIR) || entryType == UInt8(DT_LNK) || entryType == UInt8(DT_UNKNOWN) else {
+                continue
+            }
+            let nameLength = Int(entry.pointee.d_namlen)
+            guard nameLength > 0 else { continue }
+            if entry.pointee.d_name.0 == 0x2E {
+                if !includeHidden || nameLength == 1 || (nameLength == 2 && entry.pointee.d_name.1 == 0x2E) {
+                    continue
+                }
+            }
             let name = withUnsafePointer(to: entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
+                $0.withMemoryRebound(to: CChar.self, capacity: nameLength + 1) {
                     String(cString: $0)
                 }
             }
-            let childPath = (directory as NSString).appendingPathComponent(name)
             guard
-                name != ".", name != "..", includeHidden || !name.hasPrefix("."),
                 prefix.isEmpty || name.range(of: prefix, options: [.anchored, .caseInsensitive]) != nil,
-                RoomDirectoryPath.isValid(childPath),
-                Self.isDirectoryEntry(type: entry.pointee.d_type, name: name, descriptor: descriptor)
+                !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+                Self.isDirectoryEntry(type: entryType, name: name, descriptor: descriptor)
             else { continue }
-            entries.append(.init(name: name, path: childPath))
+            entries.append(.init(name: name, path: directoryPrefix + name))
         }
-        entries.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if isCancelled() {
+            throw CancellationError()
+        }
+        let totalMatches = entries.count
+        let topMatches = Self.topSortedEntries(entries, limit: Self.maximumResults)
         // Bound bytes as well as count: deeply nested paths and JSON escaping
         // must still fit the encrypted Relay frame without any server changes.
         let encoder = JSONEncoder()
         var bounded: [RoomDirectoryEntry] = []
         var byteCount = 0
-        for entry in entries.prefix(Self.maximumResults) {
+        for entry in topMatches {
             let size = try encoder.encode(entry).count + 1
             guard byteCount + size <= Self.maximumEntryBytes else { break }
             bounded.append(entry)
@@ -185,8 +400,53 @@ actor RoomDirectoryResolver {
             parentDirectory: exact ? (directory == "/" ? nil : (directory as NSString).deletingLastPathComponent) : directory,
             isExactDirectory: exact,
             entries: bounded,
-            isTruncated: entries.count > bounded.count
+            isTruncated: totalMatches > bounded.count
         )
+    }
+
+    private static func entryPrecedes(_ lhs: RoomDirectoryEntry, _ rhs: RoomDirectoryEntry) -> Bool {
+        let order = lhs.name.localizedStandardCompare(rhs.name)
+        if order == .orderedSame {
+            return lhs.name < rhs.name
+        }
+        return order == .orderedAscending
+    }
+
+    /// Selects the smallest `limit` entries in `localizedStandardCompare` order
+    /// without paying O(N log N) ICU comparisons on huge directories.
+    private static func topSortedEntries(_ entries: [RoomDirectoryEntry], limit: Int) -> [RoomDirectoryEntry] {
+        guard limit > 0, !entries.isEmpty else { return [] }
+        if entries.count <= limit {
+            return entries.sorted(by: entryPrecedes)
+        }
+        // Max-heap of size `limit`: heap[0] is the largest of the `limit` smallest seen so far.
+        var heap = Array(entries.prefix(limit))
+        func siftDown(_ start: Int) {
+            var index = start
+            while true {
+                let left = index * 2 + 1
+                guard left < heap.count else { return }
+                let right = left + 1
+                var largest = index
+                if entryPrecedes(heap[largest], heap[left]) {
+                    largest = left
+                }
+                if right < heap.count, entryPrecedes(heap[largest], heap[right]) {
+                    largest = right
+                }
+                guard largest != index else { return }
+                heap.swapAt(index, largest)
+                index = largest
+            }
+        }
+        for i in stride(from: heap.count / 2 - 1, through: 0, by: -1) {
+            siftDown(i)
+        }
+        for candidate in entries.dropFirst(limit) where entryPrecedes(candidate, heap[0]) {
+            heap[0] = candidate
+            siftDown(0)
+        }
+        return heap.sorted(by: entryPrecedes)
     }
 
     static func isDirectoryEntry(type: UInt8, name: String, descriptor: Int32) -> Bool {
@@ -213,6 +473,10 @@ actor RoomDirectoryResolver {
     }
 
     func resolve(_ input: String) throws -> String {
+        try Self.resolvePath(input)
+    }
+
+    nonisolated static func resolvePath(_ input: String) throws -> String {
         let files = FileManager.default
         guard let path = RoomDirectoryPath.expanded(input, hostHome: files.homeDirectoryForCurrentUser.path) else {
             throw DirectoryError.invalidPath
@@ -233,6 +497,7 @@ actor RoomDirectoryResolver {
         case alreadyExists(String)
         case notDirectory(String)
         case inaccessible(String)
+        case tooManyScans
 
         var errorDescription: String? {
             switch self {
@@ -241,6 +506,7 @@ actor RoomDirectoryResolver {
             case let .alreadyExists(name): "An item named \(name) already exists in this directory."
             case let .notDirectory(path): "Directory does not exist on the Host: \(path)"
             case let .inaccessible(path): "Directory is not accessible on the Host: \(path)"
+            case .tooManyScans: "Too many directory scans are already in progress. Please try again."
             }
         }
     }

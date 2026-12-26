@@ -12,6 +12,13 @@ struct RoomDirectoryListingTests {
         #expect(decoded.paneId.isEmpty)
         #expect(decoded.command == .listSessionDirectories(spec))
         #expect(decoded.command.requiresResponse)
+        #expect(!decoded.command.usesFileRequestQueue)
+        #expect(decoded.command.usesDirectoryRequestQueue)
+        #expect(decoded.isDisposableRead)
+        let wsMessage = WebSocketMessage.command(decoded)
+        #expect(wsMessage.trafficClass == .interactive)
+        #expect(wsMessage.transportSchedulingPriority == RelayTrafficClass.interactive.priority)
+        #expect(wsMessage.transportOrderingKey == "read:\(decoded.id.uuidString)")
     }
 
     @Test("Directory response preserves paths and query context")

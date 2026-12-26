@@ -42,6 +42,31 @@ struct RoomDirectoryBrowseStateTests {
         #expect(state.error == "Permission denied")
         #expect(!state.isLoading)
     }
+
+    @Test("Only free-form path edits debounce; opens, navigation, Refresh, hidden toggles, and Host changes load immediately")
+    func debouncePolicy() {
+        let initial = query(path: "~/")
+        #expect(!RoomDirectoryBrowseState.shouldDebounce(previous: nil, next: initial, immediatePath: nil))
+
+        // Typing into the text field debounces.
+        let typed = query(path: "~/Pro")
+        #expect(RoomDirectoryBrowseState.shouldDebounce(previous: initial, next: typed, immediatePath: nil))
+
+        // Explicit navigation (folder click, Up, Home, created folder) loads immediately.
+        let navigated = query(path: "~/Projects/")
+        #expect(!RoomDirectoryBrowseState.shouldDebounce(previous: initial, next: navigated, immediatePath: "~/Projects/"))
+
+        // If typing changed the path before the task ran, stale immediatePath still debounces.
+        #expect(RoomDirectoryBrowseState.shouldDebounce(previous: initial, next: typed, immediatePath: "~/Projects/"))
+
+        // Refresh, hidden toggle, Host switch, and reconnect load immediately.
+        #expect(!RoomDirectoryBrowseState.shouldDebounce(previous: initial, next: query(path: "~/", retry: 1), immediatePath: nil))
+        let hidden = RoomDirectoryBrowseState.Query(hostID: "office", path: "~/", includeHidden: true, unavailableReason: nil, retry: 0)
+        #expect(!RoomDirectoryBrowseState.shouldDebounce(previous: initial, next: hidden, immediatePath: nil))
+        #expect(!RoomDirectoryBrowseState.shouldDebounce(previous: initial, next: query(host: "home", path: "~/"), immediatePath: nil))
+        let offline = RoomDirectoryBrowseState.Query(hostID: "office", path: "~/", includeHidden: false, unavailableReason: "Host is offline", retry: 0)
+        #expect(!RoomDirectoryBrowseState.shouldDebounce(previous: offline, next: initial, immediatePath: nil))
+    }
 }
 
 @MainActor

@@ -5,7 +5,8 @@ public extension CommandMessage {
     var isDisposableRead: Bool {
         switch command {
         case let .browseBrowser(request): request.operation == .frame || request.operation == .extensions(.frame)
-        case .browseSimulator: true
+        case .browseSimulator,
+             .listSessionDirectories: true
         case let .browseFiles(request):
             if case .download = request.operation {
                 true

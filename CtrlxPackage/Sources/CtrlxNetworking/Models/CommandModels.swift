@@ -1761,6 +1761,16 @@ public extension CommandType {
         }
     }
 
+    /// Read-only directory listings use a dedicated queue on both Viewer and Host
+    /// so hung mounts cannot exhaust the shared `fileRequests` budget.
+    var usesDirectoryRequestQueue: Bool {
+        if case .listSessionDirectories = self {
+            true
+        } else {
+            false
+        }
+    }
+
     /// Whether the host should send a `CommandResponseMessage` after executing.
     /// Most commands require a response; high-frequency fire-and-forget commands
     /// (e.g. keystrokes) return `false` to avoid wasting bandwidth.

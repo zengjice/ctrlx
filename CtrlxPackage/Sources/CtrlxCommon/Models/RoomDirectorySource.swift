@@ -118,6 +118,24 @@ struct RoomDirectoryBrowseState {
     private(set) var error: String?
     private(set) var isLoading = false
 
+    /// Only free-form path editing needs typing debounce. Initial opens,
+    /// folder/button navigation, Refresh, hidden-folder toggles, and Host
+    /// availability transitions load immediately.
+    static func shouldDebounce(previous: Query?, next: Query, immediatePath: String?) -> Bool {
+        guard let previous else { return false }
+        let changedNonPathField = previous.hostID != next.hostID
+            || previous.includeHidden != next.includeHidden
+            || previous.unavailableReason != next.unavailableReason
+            || previous.retry != next.retry
+        if changedNonPathField {
+            return false
+        }
+        if let immediatePath, next.path == immediatePath {
+            return false
+        }
+        return previous.path != next.path
+    }
+
     mutating func begin(_ query: Query) -> UUID {
         let id = UUID()
         self.query = query

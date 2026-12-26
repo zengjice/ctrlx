@@ -174,7 +174,8 @@ public extension WebSocketMessage {
                 request.operation == .frame || request.operation == .extensions(.frame)
                     ? "preview:" + command.id.uuidString : "browser:" + (request.tabID?.uuidString ?? request.sessionName)
             case .browseSimulator,
-                 .readDashboard: "read:" + command.id.uuidString
+                 .readDashboard,
+                 .listSessionDirectories: "read:" + command.id.uuidString
             case let .controlSimulator(request): "simulator:" + request.tabID.uuidString
             default: command.conditionalReadKey == nil ? "commands" : "read:" + command.id.uuidString
             }

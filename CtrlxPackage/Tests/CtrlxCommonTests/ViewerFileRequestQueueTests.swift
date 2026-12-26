@@ -281,4 +281,86 @@ struct ViewerFileRequestQueueTests {
         #expect(queue.hasSlot(freshID))
         queue.release(freshID)
     }
+
+    @Test("Interactive file listings take reserved slots ahead of queued background file downloads")
+    func interactiveFileListingUsesReservedSlotPriority() async throws {
+        let queue = ViewerFileRequestQueue()
+        defer { queue.reset() }
+        let download = BrowseFiles(.download(path: "/Host/large.dmg", offset: 0, revision: "1")).commandType
+        let fileList = BrowseFiles(.list(path: "/Host/Projects", offset: 0, includeHidden: false)).commandType
+        #expect(fileList.usesFileRequestQueue)
+
+        let activeDownloads = [UUID(), UUID(), UUID()]
+        for id in activeDownloads {
+            try await queue.acquire(id, command: download)
+        }
+        let queuedDownloadID = UUID()
+        let queuedDownload = Task { try await queue.acquire(queuedDownloadID, command: download) }
+        try await waitForWaiter(queue)
+
+        let listID = UUID()
+        try await queue.acquire(listID, command: fileList)
+        #expect(queue.hasSlot(listID) && !queue.hasSlot(queuedDownloadID))
+
+        queue.release(listID)
+        queue.release(activeDownloads[0])
+        try await queuedDownload.value
+        #expect(queue.hasSlot(queuedDownloadID))
+    }
+
+    @Test("Viewer directory queue shares one slot per path, isolates distinct limits, and handles cancellation/reset")
+    func viewerDirectoryRequestQueueCoalescesAndIsolates() async throws {
+        let queue = ViewerDirectoryRequestQueue(limit: 2)
+        defer { queue.reset() }
+        let hung = ListRoomDirectories(path: "/mnt/hung")
+        let healthy = ListRoomDirectories(path: "/Host/healthy")
+        let third = ListRoomDirectories(path: "/Host/third")
+        #expect(!hung.commandType.usesFileRequestQueue)
+        #expect(hung.commandType.usesDirectoryRequestQueue)
+
+        // Repeated refreshes of the same hung path share 1 directory slot even while unreleased.
+        let hungIDs = (0..<6).map { _ in UUID() }
+        for id in hungIDs {
+            try await queue.acquire(id, spec: hung)
+            #expect(queue.hasSlot(id))
+        }
+        #expect(queue.activeSlotCount == 1)
+
+        // Switching to a healthy path immediately acquires the second slot.
+        let healthyID = UUID()
+        try await queue.acquire(healthyID, spec: healthy)
+        #expect(queue.activeSlotCount == 2)
+
+        // A third distinct path waits until an entire key releases, and respects cancellation.
+        let cancelledID = UUID()
+        let cancelledTask = Task { try await queue.acquire(cancelledID, spec: third) }
+        while queue.waitingCount < 1 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        cancelledTask.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelledTask.value }
+        #expect(!queue.hasSlot(cancelledID))
+
+        let waitingID = UUID()
+        let waitingTask = Task { try await queue.acquire(waitingID, spec: third) }
+        while queue.waitingCount < 1 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // Releasing only some hung IDs keeps the hung key active; releasing healthy frees slot 2.
+        queue.release(hungIDs[0])
+        #expect(queue.activeSlotCount == 2)
+        queue.release(healthyID)
+        try await waitingTask.value
+        #expect(queue.hasSlot(waitingID))
+
+        // Reset fails queued waiters cleanly and frees all slots.
+        let resetWaiterID = UUID()
+        let resetWaiter = Task { try await queue.acquire(resetWaiterID, spec: healthy) }
+        while queue.waitingCount < 1 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        queue.reset()
+        await #expect(throws: ViewerRelayClientError.self) { try await resetWaiter.value }
+        #expect(queue.activeSlotCount == 0)
+    }
 }
