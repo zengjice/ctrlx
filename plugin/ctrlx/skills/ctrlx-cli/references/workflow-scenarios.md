@@ -71,8 +71,14 @@ saved targets as candidates. Ask before substituting for a named Agent.
 
 1. Check `workflows runs` and `agents pending` to avoid duplicate work. Use
    `tabs list` and `tabs content` for local candidates including ordinary tabs.
-   Compare verified results, `agents history` and `workflows run` where available.
+   Compare `room`, `customDescription`, `inOrbieRoom`, `gitWorktreePath`,
+   verified results, `agents history` and `workflows run` where available.
    A title, recency or proximity to the directory alone is weak evidence.
+   Keep context isolated: never bind an unrelated project-repo Agent to a
+   host-general Workflow, and do not reuse a same-repo Agent for an unrelated
+   subtopic without verified topical overlap (`tabs content`). Missing
+   `gitWorktreePath` means unknown, not non-repo—create a fresh participant
+   when uncertain.
 2. Prefer the original implementer or the author of a likely regression, then
    someone who handled this task or incident, then related work in this module.
    Match the role. An investigator should know the evidence, a release manager
@@ -87,19 +93,22 @@ saved targets as candidates. Ask before substituting for a named Agent.
 4. If a safe Fork is unavailable, try the next qualified candidate. If none
    fits, follow the [engine, model and effort guide](orbie-models.md): inspect
    `ctrlx orbie engines --models` and create a new Agent in the intended project
-   directory with an appropriate `--plugin-id`, `--model` and `--effort`
-   (preferring a distinct healthy engine or model family for an independent
-   Reviewer/Verifier when multiple engines are healthy). Resolve any uncertain
-   launch first. Wait for each new Agent to be ready and verify its ID, project
-   and engine. Do not send or delegate the task separately.
+   directory (or Host `homeDirectory` from `engines` for non-project host tasks;
+   never Orbie's own role directory) with an appropriate `--plugin-id`,
+   `--model` and `--effort` (preferring a distinct healthy engine or model
+   family for an independent Reviewer/Verifier when multiple engines are
+   healthy). Resolve any uncertain launch first. Wait for each new Agent to be
+   ready and verify its ID, project and engine. Do not send or delegate the task
+   separately.
 5. Briefly explain each choice and the evidence. Use `workflows start --bindings`
    with distinct fresh discover entries for bound execution roles. For roles
    that should be spawned lazily on demand with a specific engine, provider,
    model/effort and room/directory (instead of pre-creating a live tab ahead of
    time), either save `agentLaunchSpecs` on the definition or pass
    `--launch-specs FILE` on `workflows start` (role keys must be disjoint from
-   `--bindings`). Keep the saved workflow intact. A changed target requires a
-   new check before submission.
+   `--bindings`; Host rejects any auto-created role whose explicit or inherited
+   directory resolves to Orbie's role directory). Keep the saved workflow intact.
+   A changed target requires a new check before submission.
 
 ## Targeted Fork
 

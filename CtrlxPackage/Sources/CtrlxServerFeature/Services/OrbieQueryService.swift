@@ -168,11 +168,37 @@ actor OrbieQueryService {
                 p["tag"] == nil || tag.map({ $0.utf8.count <= 32 }) == true else { throw AgentWorkflowError("Use limit 1–12, a nonnegative offset and an ISO-8601 since date.") }
             if method == "orbie.agents.discover" {
                 let inactive = Set(index.agents.filter { $0.bot != nil && $0.bot?.effectiveState != .active }.compactMap(\.agentID))
-                let found = instances.filter { $0.agentID != caller.agentID && !inactive.contains($0.agentID) && (query.isEmpty || "\($0.displayName) \($0.workingDirectory)".localizedStandardContains(query)) }.sorted { $0.agentID.paneID.uuidString < $1.agentID.paneID.uuidString }
+                let panes = await tabPanes()
+                func matchedPane(for instance: AgentWorkflowInstance) -> PaneState? {
+                    guard let pane = panes[instance.paneID], instance.workspacePane.isSamePane(as: pane.workspaceIdentity) else {
+                        return nil
+                    }
+                    return pane
+                }
+                let found = instances.filter { instance in
+                    guard instance.agentID != caller.agentID, !inactive.contains(instance.agentID) else { return false }
+                    guard !query.isEmpty else { return true }
+                    let pane = matchedPane(for: instance)
+                    let searchable = [instance.displayName, instance.workingDirectory, pane?.sessionName, pane?.customDescription]
+                        .compactMap { $0 }
+                        .joined(separator: " ")
+                    return searchable.localizedStandardContains(query)
+                }.sorted { $0.agentID.paneID.uuidString < $1.agentID.paneID.uuidString }
                 let cachedModels = await tabModels()
                 var results: [JSONValue] = []
                 for instance in found.dropFirst(offset).prefix(limit) {
-                    var candidate = OrbieDiscoveredAgent(instance: instance, associated: index.agents.contains { $0.agentID == instance.agentID }, modelSelection: cachedModels[instance.paneID]?.matching(instance))
+                    let pane = matchedPane(for: instance)
+                    let directoryMatches = pane.map { OrbieTabs.matchesDirectory($0.currentPath, instance.workingDirectory) } ?? false
+                    var candidate = OrbieDiscoveredAgent(
+                        instance: instance,
+                        associated: index.agents.contains { $0.agentID == instance.agentID },
+                        modelSelection: cachedModels[instance.paneID]?.matching(instance),
+                        room: pane?.sessionName,
+                        customDescription: pane?.customDescription,
+                        inOrbieRoom: pane.map { $0.orbieHostID == caller.hostID },
+                        gitWorktreePath: directoryMatches ? pane?.gitWorktreePath : nil,
+                        gitBranch: directoryMatches ? pane?.gitBranch : nil
+                    )
                     candidate.availability = try await interaction.availability(instance.agentID)
                     try results.append(OrbieAPIParameters.encode(candidate))
                 }
@@ -417,6 +443,11 @@ struct OrbieDiscoveredAgent: Codable {
     let state: String
     var availability: String?
     var modelSelection: AgentModelSelection?
+    var room: String?
+    var customDescription: String?
+    var inOrbieRoom: Bool?
+    var gitWorktreePath: String?
+    var gitBranch: String?
     let associated: Bool
     let instanceID: UUID
     let target: AgentWorkflowTarget
@@ -427,7 +458,16 @@ struct OrbieDiscoveredAgent: Codable {
             && project == instance.workingDirectory && id == "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
     }
 
-    init(instance: AgentWorkflowInstance, associated: Bool, modelSelection: AgentModelSelection? = nil) {
+    init(
+        instance: AgentWorkflowInstance,
+        associated: Bool,
+        modelSelection: AgentModelSelection? = nil,
+        room: String? = nil,
+        customDescription: String? = nil,
+        inOrbieRoom: Bool? = nil,
+        gitWorktreePath: String? = nil,
+        gitBranch: String? = nil
+    ) {
         self.id = "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
         self.title = instance.displayName
         self.project = instance.workingDirectory
@@ -436,6 +476,11 @@ struct OrbieDiscoveredAgent: Codable {
         self.runtimeID = instance.processRuntimeID
         self.state = instance.readiness.rawValue
         self.modelSelection = modelSelection
+        self.room = room
+        self.customDescription = customDescription
+        self.inOrbieRoom = inOrbieRoom
+        self.gitWorktreePath = gitWorktreePath
+        self.gitBranch = gitBranch
         self.associated = associated
         self.instanceID = instance.id
         self.target = instance.target

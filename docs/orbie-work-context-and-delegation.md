@@ -14,7 +14,7 @@
 
 已有普通 Agent 留在原项目中，[Orbiter](orbiter-bot-design.md) 是用户确认保存的长期助手。两者都能独立接单，也能按本次运行绑定到 Workflow 的角色。委派和执行 Workflow 都不要求把普通 Agent 加入 Orbiters。
 
-Orbie 遵守用户指定的执行者和项目，先查未完成委派和运行中的流程。续办优先找原执行者；任务按风险和范围分四档处理（纯查询直答、命中已启用助手走 Orbiter、局部低风险任务走单普通 Agent、多文件开发/核心重构/复杂缺陷/性能/发版或需独立复审走 Workflow 并优先复用项目已有流程，中等灰区任务先给简短建议卡确认）。新建普通 Agent 或 Workflow 角色前，通过 `ctrlx orbie engines --models` 检查 CLI 就绪度、账号配额健康度与模型/Effort 目录，按「用户指定 > 可用性与配额 > 任务适配与模型能力档 > 复杂度/风险对应 Effort（low/medium/high/xhigh/max）」通过启动参数原生注入 `--model` / `--effort`（Workflow 独立评审优先选择异构健康引擎）。交付后仅在有明确长期价值时建议保存为 Orbiter，确认前不增加聊天对象。用户点名的 Agent、引擎或模型不可用时说明原因，不擅自替换。
+Orbie 遵守用户指定的执行者和项目，先查未完成委派和运行中的流程。续办优先找原执行者；同时遵守工作区上下文隔离：非项目/本机通用任务不复用无关项目 Room 或 Git 仓库的 Agent（按「职责匹配的已启用 Saved Orbiter → 经 `tabs content` 与非项目目录核验的专用普通 Agent → 在 `ctrlx orbie engines` 返回的 Host `homeDirectory` 新建普通 Agent」顺序分派，缺失或未扫描 `gitWorktreePath` 视为未知并回退新建，且 Host 禁止在 Orbie 自身角色目录启动普通 Agent、Orbiter 或 Workflow 按需角色）；项目任务仅在同仓库/工作树且为原执行者或经 `tabs content` 核验同主题/模块时复用，否则新建普通 Agent。任务按风险和范围分四档处理（纯查询直答、命中已启用助手走 Orbiter、局部低风险任务走单普通 Agent、多文件开发/核心重构/复杂缺陷/性能/发版或需独立复审走 Workflow 并优先复用项目已有流程，中等灰区任务先给简短建议卡确认）。新建普通 Agent 或 Workflow 角色前，通过 `ctrlx orbie engines --models` 检查 CLI 就绪度、账号配额健康度与模型/Effort 目录，按「用户指定 > 可用性与配额 > 任务适配与模型能力档 > 复杂度/风险对应 Effort（low/medium/high/xhigh/max）」通过启动参数原生注入 `--model` / `--effort`（Workflow 独立评审优先选择异构健康引擎）。交付后仅在有明确长期价值时建议保存为 Orbiter，确认前不增加聊天对象。用户点名的 Agent、引擎或模型不可用时说明原因，不擅自替换。
 
 角色文件和 CLI 技能指导模型判断意图。Host 核验身份、投递和回执。原生 Agent 的通用工具权限保持不变。
 
@@ -80,7 +80,7 @@ Orbie 遵守用户指定的执行者和项目，先查未完成委派和运行�
 
 Host 复用现有 Agent Chat 的原生对话读取与分页，不额外维护关键词打分、相对日期过滤或跨会话索引。普通终端屏幕、未发送草稿和剪贴板不参与判断。已关闭的分身可查已保存的请求和回执，Workflow 可查运行列表和详情。
 
-Mac 面板的手动搜索仍可匹配分身名称、项目、最近请求和回复摘要。`agents list` 和 `agents discover` 的可选 `--query` 只筛选名称或目录，`tabs list` 只按指定的 Room 限定范围。
+Mac 面板的手动搜索仍可匹配分身名称、项目、最近请求和回复摘要。`agents list` 的可选 `--query` 筛选名称、目录和职责；`agents discover` 返回 Room、自定义描述、`inOrbieRoom` 以及目录匹配时的 `gitWorktreePath`/`gitBranch`，`--query` 同时筛选名称、目录、Room 和自定义描述；`tabs list` 仅按指定的 Room 限定范围并返回 `inOrbieRoom` 及目录匹配时的 Git 信息。
 
 ### 3.2 一次受跟踪的委派
 

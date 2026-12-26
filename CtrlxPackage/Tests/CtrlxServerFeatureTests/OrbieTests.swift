@@ -154,11 +154,16 @@ struct OrbieTests {
     }
 
     @Test
-    func roleRevisionThreeIncludesPolicyGuidanceAndRetainsV2ForAutoMigration() {
-        #expect(OrbieStore.roleRevision == 3)
+    func roleRevisionFourIncludesContextIsolationAndRetainsPreviousRevisionsForAutoMigration() {
+        #expect(OrbieStore.roleRevision == 4)
         #expect(OrbieStore.instructions.contains("orbie engines --models"))
         #expect(OrbieStore.instructions.contains("--model"))
         #expect(OrbieStore.instructions.contains("--effort"))
+        #expect(OrbieStore.instructions.contains("homeDirectory"))
+        #expect(OrbieStore.instructions.contains("gitWorktreePath"))
+        #expect(OrbieStore.instructions.contains("tabs content"))
+        #expect(OrbieStore.instructions.contains("Orbie's own role directory"))
         #expect(OrbieStore.previousInstructions.contains(Data(OrbieStore.botDelegationInstructions.utf8)))
+        #expect(OrbieStore.previousInstructions.last == Data(OrbieStore.modelPolicyInstructions.utf8))
     }
 }

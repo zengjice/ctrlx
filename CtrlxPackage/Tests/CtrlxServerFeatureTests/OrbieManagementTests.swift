@@ -21,6 +21,9 @@ struct OrbieManagementTests {
         let peer: PluginIngressPeer
         init(
             nativeChat: Bool = false,
+            homeDirectory: @escaping @Sendable () -> String = { FileManager.default.homeDirectoryForCurrentUser.path },
+            tabPanes: @escaping @Sendable () async -> [String: PaneState] = { [:] },
+            livePaneSnapshot: @escaping @Sendable () async throws -> AgentWorkflowLivePaneSnapshot = { .init() },
             engines: @escaping (OrbieEnginesQuery) async throws -> JSONValue = { _ in .array([]) },
             validateLaunchModel: @escaping (String, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, selection in selection }
         ) async throws {
@@ -37,19 +40,34 @@ struct OrbieManagementTests {
             self.orbiters = orbiters
             let store = AgentWorkflowStore(fileURL: f.root.appendingPathComponent("workflows.json"), hostID: f.hostID)
             self.workflowStore = store
-            let service = AgentWorkflowService(store: store, scan: { _ in await f.observations }, schedule: { _ in })
+            let service = AgentWorkflowService(
+                store: store,
+                scan: { _ in await f.observations },
+                schedule: { _ in },
+                livePaneSnapshot: livePaneSnapshot,
+                hostHomeDirectory: homeDirectory
+            )
             self.workflow = service
             let management = OrbieManagementService(
                 orbiters: orbiters,
                 interaction: f.interaction,
                 workflows: { service },
                 vocabulary: .fileBacked(url: f.root.appendingPathComponent("vocabulary.json")),
+                homeDirectory: homeDirectory,
                 engines: engines,
                 validateLaunchModel: validateLaunchModel
             )
-            self.query = OrbieQueryService(orbie: .init(paths: f.paths, hostID: f.hostID), orbiters: .init(paths: f.paths, hostID: f.hostID), interaction: f.interaction, workflows: { try await service.snapshot() }, inspect: { $0 }, manage: { request, caller in
-                try await management.handle(request, caller: caller)
-            })
+            self.query = OrbieQueryService(
+                orbie: .init(paths: f.paths, hostID: f.hostID),
+                orbiters: .init(paths: f.paths, hostID: f.hostID),
+                interaction: f.interaction,
+                workflows: { try await service.snapshot() },
+                inspect: { $0 },
+                tabPanes: tabPanes,
+                manage: { request, caller in
+                    try await management.handle(request, caller: caller)
+                }
+            )
         }
 
         func makeResume() async -> AgentMessageAutoResume {
@@ -1313,5 +1331,314 @@ struct OrbieManagementTests {
             ) { _, _ in freshModels }
             #expect(approved == .init(model: "new-model", effort: "high"))
         }
+    }
+
+    @Test
+    func enginesExposesHomeDirectoryAndAgentsCreateGuardsOrbieDirectoryBeforeLaunch() async throws {
+        let fakeHome = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-fake-home-\(UUID())")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+        var validatedModels = 0
+        let x = try await Fixture(
+            homeDirectory: { fakeHome.path },
+            validateLaunchModel: { _, _, selection in
+                validatedModels += 1
+                return selection
+            }
+        )
+
+        // 1. orbie.engines returns the Host's absolute homeDirectory.
+        let enginesReply = await x.call("engines")
+        #expect(enginesReply.ok)
+        #expect(enginesReply.result?["homeDirectory"] == .string(fakeHome.path))
+
+        // 2. agents.create rejects exact orbieDirectory, subpath, symlink, symlink+`..`, and ~/symlink with zero launches.
+        let orbieDir = x.f.paths.orbieDirectory.path
+        let homeSymlink = fakeHome.appendingPathComponent("orbie-alias")
+        try FileManager.default.createSymbolicLink(atPath: homeSymlink.path, withDestinationPath: orbieDir)
+        let decoyNested = x.f.root.appendingPathComponent("decoy/nested")
+        try FileManager.default.createDirectory(at: decoyNested, withIntermediateDirectories: true)
+        let deepLink = x.f.root.appendingPathComponent("deep-link")
+        try FileManager.default.createSymbolicLink(atPath: deepLink.path, withDestinationPath: decoyNested.path)
+        let relativeOrbie = String(orbieDir.dropFirst(x.f.root.path.count))
+        let symlinkDotDotToOrbie = deepLink.path + "/.." + relativeOrbie
+        // Sibling directories (similar prefix or experts dir) must remain allowed.
+        #expect(!OrbieDirectoryGuard.isOrbieRoleDirectory(orbieDir + "2", orbieDirectory: orbieDir, homeDirectory: fakeHome.path))
+        #expect(!OrbieDirectoryGuard.isOrbieRoleDirectory(x.f.paths.orbiterDirectory(UUID()).path, orbieDirectory: orbieDir, homeDirectory: fakeHome.path))
+        #expect(!OrbieDirectoryGuard.isOrbieRoleDirectory(fakeHome.path, orbieDirectory: orbieDir, homeDirectory: fakeHome.path))
+        for badDirectory in [
+            orbieDir,
+            orbieDir + "/",
+            orbieDir + "/nested",
+            homeSymlink.path,
+            "~/orbie-alias",
+            "~/orbie-alias/sub",
+            symlinkDotDotToOrbie,
+            "/var/.." + orbieDir,
+        ] {
+            let reply = await x.call("agents.create", [
+                "requestID": .string(UUID().uuidString),
+                "title": .string("Forbidden"),
+                "goal": .string("Inspect host"),
+                "directory": .string(badDirectory),
+                "pluginID": .string("codex"),
+                "model": .string("gpt-5.4"),
+            ])
+            #expect(!reply.ok, "Expected rejection for \(badDirectory)")
+            #expect(reply.error?.message.contains("Orbie's own role directory") == true)
+        }
+        #expect(x.f.launches.count == 1)
+        #expect(validatedModels == 0)
+        #expect(x.orbiters.agents.isEmpty)
+
+        // 3. Valid homeDirectory creates once and retries idempotently without duplicate launches or model re-validation.
+        let requestID = UUID()
+        let validParams: [String: JSONValue] = [
+            "requestID": .string(requestID.uuidString),
+            "title": .string("Local Ops"),
+            "goal": .string("Clean caches"),
+            "directory": .string(fakeHome.path),
+            "pluginID": .string("codex"),
+            "model": .string("gpt-5.4"),
+        ]
+        let first = await x.call("agents.create", validParams)
+        try #require(first.ok, "\(first.error?.message ?? "")")
+        #expect(x.f.launches.count == 2 && validatedModels == 1)
+        let retry = await x.call("agents.create", validParams)
+        #expect(retry.ok && retry.result?["id"] == first.result?["id"])
+        #expect(x.f.launches.count == 2 && validatedModels == 1)
+
+        try await x.f.cleanup()
+    }
+
+    @Test
+    func workflowDirectoryGuardCoversExplicitInheritedAndRoomSpecsWhilePreservingExistingRetries() async throws {
+        let roomIdentity = WorkspacePaneIdentity(serverID: "srv-1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let roomRef = AgentWorkflowSessionReference(roomIdentity)
+        let liveDirBox = SendableDirectoryBox("")
+        let cachedDirBox = SendableDirectoryBox("")
+        let x = try await Fixture(
+            tabPanes: {
+                guard !cachedDirBox.value.isEmpty else { return [:] }
+                return [
+                    "%9": PaneState(
+                        paneId: "%9",
+                        sessionName: "Existing",
+                        currentPath: cachedDirBox.value,
+                        windowName: "tab",
+                        workspaceIdentity: roomIdentity
+                    ),
+                ]
+            },
+            livePaneSnapshot: {
+                AgentWorkflowLivePaneSnapshot(
+                    sessionDirectories: liveDirBox.value.isEmpty ? [:] : [roomRef: liveDirBox.value]
+                )
+            }
+        )
+        let orbieDir = x.f.paths.orbieDirectory.path
+        let symlinkDir = x.f.root.appendingPathComponent("wf-orbie-link").path
+        try FileManager.default.createSymbolicLink(atPath: symlinkDir, withDestinationPath: orbieDir)
+        let validDir = x.f.root.appendingPathComponent("valid-project").path
+        try FileManager.default.createDirectory(atPath: validDir, withIntermediateDirectories: true)
+
+        func makeDefinition(
+            id: UUID = UUID(),
+            workingDirectory: String? = nil,
+            launchSpec: AgentWorkflowAgentLaunchSpec? = nil
+        ) throws -> (AgentWorkflowDefinition, UUID) {
+            let roleID = UUID()
+            let nodeID = UUID()
+            var definition = AgentWorkflowDefinition(
+                id: id,
+                name: "Auto Role Flow",
+                hostID: x.f.hostID,
+                nodes: [AgentWorkflowNode(id: nodeID, name: "Run", agentInstanceID: roleID, input: .init(text: "Do the work"))],
+                edges: [],
+                entryNodeID: nodeID,
+                initialInput: .init(text: "Task"),
+                participants: [.init(agentInstanceID: roleID, name: "Worker")],
+                workingDirectory: workingDirectory
+            )
+            definition.usesRoles = true
+            if let launchSpec {
+                definition.setLaunchSpec(launchSpec, for: roleID)
+            }
+            return (definition, roleID)
+        }
+
+        // 1. workflows.validate and workflows.save reject explicit spec.workingDirectory in orbieDirectory (and symlink/subpath).
+        for badDir in [orbieDir, symlinkDir, orbieDir + "/child"] {
+            let (def, _) = try makeDefinition(launchSpec: .init(pluginID: "codex", destination: .newRoom, workingDirectory: badDir))
+            let encoded = try OrbieAPIParameters.encode(def)
+            let validated = await x.call("workflows.validate", ["definition": encoded])
+            #expect(!validated.ok, "Expected validate rejection for \(badDir)")
+            let saved = await x.call("workflows.save", ["definition": encoded])
+            #expect(!saved.ok, "Expected save rejection for \(badDir)")
+        }
+
+        // 2. Inherited definition.workingDirectory in orbieDirectory is rejected on validate & save.
+        let (inheritedDef, _) = try makeDefinition(
+            workingDirectory: orbieDir,
+            launchSpec: .init(pluginID: "codex", destination: .newRoom, workingDirectory: nil)
+        )
+        let inheritedJSON = try OrbieAPIParameters.encode(inheritedDef)
+        #expect(await !x.call("workflows.validate", ["definition": inheritedJSON]).ok)
+        #expect(await !x.call("workflows.save", ["definition": inheritedJSON]).ok)
+
+        // 3. Updating a legacy definition that already had workingDirectory == orbieDirectory:
+        //    adding an auto-create spec with nil workingDirectory (inherits orbieDirectory) is rejected,
+        //    while explicitly clearing workingDirectory succeeds.
+        let (legacyDef, legacyRoleID) = try makeDefinition(workingDirectory: orbieDir, launchSpec: nil)
+        let legacySaved = try await x.workflowStore.saveDefinition(legacyDef, expectedRevision: nil)
+        var legacyWithSpec = legacySaved
+        legacyWithSpec.workingDirectory = nil
+        legacyWithSpec.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: nil), for: legacyRoleID)
+        let badUpdate = try await x.call("workflows.save", [
+            "definition": OrbieAPIParameters.encode(legacyWithSpec),
+            "revision": .int(legacySaved.revision),
+        ])
+        #expect(!badUpdate.ok)
+
+        // Starting that legacy workflow via orbie.workflows.start with roleLaunchSpecs inheriting workingDirectory == orbieDirectory is rejected with zero runs.
+        let expiresAt = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))
+        let badInheritedStart = try await x.call("workflows.start", [
+            "id": .string(legacySaved.id.uuidString),
+            "revision": .int(legacySaved.revision),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roleLaunchSpecs": .object([
+                legacyRoleID.uuidString: OrbieAPIParameters.encode(
+                    AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: nil)
+                ),
+            ]),
+        ])
+        #expect(!badInheritedStart.ok)
+        #expect(try await x.workflowStore.snapshot().runs.isEmpty)
+
+        // Clearing legacy workingDirectory succeeds.
+        var clearedLegacy = legacySaved
+        clearedLegacy.workingDirectory = nil
+        let clearReply = try await x.call("workflows.save", [
+            "definition": OrbieAPIParameters.encode(clearedLegacy),
+            "revision": .int(legacySaved.revision),
+            "clearWorkingDirectory": .bool(true),
+        ])
+        #expect(clearReply.ok)
+
+        // 4. workflows.start rejects explicit orbieDirectory in roleLaunchSpecs AND .existingRoom resolving to orbieDirectory via livePaneSnapshot.
+        let (cleanDef, cleanRoleID) = try makeDefinition(workingDirectory: nil, launchSpec: nil)
+        let savedClean = try await x.call("workflows.save", ["definition": OrbieAPIParameters.encode(cleanDef)])
+        try #require(savedClean.ok, "\(savedClean.error?.message ?? "")")
+
+        let badExplicitStart = try await x.call("workflows.start", [
+            "id": .string(cleanDef.id.uuidString),
+            "revision": .int(1),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roleLaunchSpecs": .object([
+                cleanRoleID.uuidString: OrbieAPIParameters.encode(
+                    AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .newRoom, workingDirectory: symlinkDir)
+                ),
+            ]),
+        ])
+        #expect(!badExplicitStart.ok)
+        #expect(try await x.workflowStore.snapshot().runs.isEmpty)
+
+        // Cache valid, live forbidden: authoritative livePaneSnapshot MUST reject with zero runs.
+        cachedDirBox.value = validDir
+        liveDirBox.value = orbieDir
+        let badRoomStart = try await x.call("workflows.start", [
+            "id": .string(cleanDef.id.uuidString),
+            "revision": .int(1),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+            "roleLaunchSpecs": .object([
+                cleanRoleID.uuidString: OrbieAPIParameters.encode(
+                    AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .existingRoom, session: roomRef, workingDirectory: nil)
+                ),
+            ]),
+        ])
+        #expect(!badRoomStart.ok)
+        #expect(try await x.workflowStore.snapshot().runs.isEmpty)
+
+        // 5. Cache forbidden (stale tabPanes points to orbieDir), live valid (livePaneSnapshot points to validDir):
+        //    validate, save, and start MUST all succeed based on authoritative live state,
+        //    and an already-started run preserves idempotent retry via existingStart without creating duplicate runs.
+        cachedDirBox.value = orbieDir
+        liveDirBox.value = validDir
+        let (existingRoomDef, _) = try makeDefinition(
+            workingDirectory: nil,
+            launchSpec: .init(pluginID: "codex", destination: .existingRoom, session: roomRef, workingDirectory: nil)
+        )
+        let existingRoomJSON = try OrbieAPIParameters.encode(existingRoomDef)
+        #expect(await x.call("workflows.validate", ["definition": existingRoomJSON]).ok)
+        #expect(await x.call("workflows.save", ["definition": existingRoomJSON]).ok)
+
+        let startRequestID = UUID()
+        let validStartParams: [String: JSONValue] = try [
+            "id": .string(cleanDef.id.uuidString),
+            "revision": .int(1),
+            "requestID": .string(startRequestID.uuidString),
+            "expiresAt": .string(expiresAt),
+            "roleLaunchSpecs": .object([
+                cleanRoleID.uuidString: OrbieAPIParameters.encode(
+                    AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .existingRoom, session: roomRef, workingDirectory: nil)
+                ),
+            ]),
+        ]
+        let started = await x.call("workflows.start", validStartParams)
+        try #require(started.ok, "\(started.error?.message ?? "")")
+        #expect(try await x.workflowStore.snapshot().runs.count == 1)
+
+        // Even if the room directory later points into orbieDirectory, retrying the existing start requestID returns the original run.
+        liveDirBox.value = orbieDir
+        let idempotentRetry = await x.call("workflows.start", validStartParams)
+        #expect(idempotentRetry.ok)
+        #expect(idempotentRetry.result?["run"] == started.result?["run"])
+        #expect(try await x.workflowStore.snapshot().runs.count == 1)
+
+        // Verify direct store-level existingStart retry even for a pre-existing legacy run whose launchSpec directory is orbieDirectory.
+        let legacyRunReqID = UUID()
+        let (legacyRunDef, legacyRunRoleID) = try makeDefinition(
+            workingDirectory: orbieDir,
+            launchSpec: .init(pluginID: "codex", destination: .newRoom, workingDirectory: nil)
+        )
+        let savedLegacyRunDef = try await x.workflowStore.saveDefinition(legacyRunDef, expectedRevision: nil)
+        let preExistingRun = try await x.workflowStore.start(
+            definitionID: savedLegacyRunDef.id,
+            expectedRevision: savedLegacyRunDef.revision,
+            requestID: legacyRunReqID,
+            now: Date(),
+            authorizationExpiresAt: Date().addingTimeInterval(3_600)
+        )
+        #expect(preExistingRun.id == legacyRunReqID)
+        let retryLegacyRun = await x.call("workflows.start", [
+            "id": .string(savedLegacyRunDef.id.uuidString),
+            "revision": .int(savedLegacyRunDef.revision),
+            "requestID": .string(legacyRunReqID.uuidString),
+            "expiresAt": .string(expiresAt),
+        ])
+        #expect(retryLegacyRun.ok)
+        #expect(try await x.workflowStore.snapshot().runs.count == 2)
+        // Meanwhile, a NEW start of that same legacy workflow via Orbie is rejected with zero new runs.
+        let newStartOfLegacy = await x.call("workflows.start", [
+            "id": .string(savedLegacyRunDef.id.uuidString),
+            "revision": .int(savedLegacyRunDef.revision),
+            "requestID": .string(UUID().uuidString),
+            "expiresAt": .string(expiresAt),
+        ])
+        #expect(!newStartOfLegacy.ok)
+        #expect(try await x.workflowStore.snapshot().runs.count == 2)
+        _ = legacyRunRoleID
+
+        try await x.f.cleanup()
+    }
+}
+
+final private class SendableDirectoryBox: @unchecked Sendable {
+    var value: String
+    init(_ value: String) {
+        self.value = value
     }
 }
