@@ -119,7 +119,7 @@ extension AntigravityPluginCore: AgentNativeReplyVerifying {
 /// decisions. A newer explicit input closes the requested turn's span; its
 /// answer must still come from that span within a stable, fully idle snapshot.
 enum AntigravityNativeReplyReader {
-    private static let knownNonInputRecordTypes: Set = [
+    static let knownNonInputRecordTypes: Set = [
         "PLANNER_RESPONSE",
         "GENERIC",
         "TOOL_RESPONSE",

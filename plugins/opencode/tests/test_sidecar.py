@@ -270,8 +270,56 @@ class TranslateEventTests(unittest.TestCase):
 
     def test_subagent_learned_via_session_updated(self):
         # If session.created was missed, session.updated also carries parentID.
-        self.evt("session.updated", {"sessionID": "sub", "info": {"id": "sub", "parentID": "root"}})
+        self.assertIsNone(self.evt("session.updated", {"sessionID": "sub", "info": {"id": "sub", "parentID": "root", "title": "Subagent Task"}}))
         self.assertIsNone(self.evt("session.idle", {"sessionID": "sub"}))
+
+    def test_root_session_updated_emits_advisory_title_change(self):
+        r = self.evt(
+            "session.updated",
+            {"sessionID": "ses_root1", "info": {"id": "ses_root1", "title": "Fix login bug"}},
+        )
+        self.assertIsNotNone(r)
+        self.assertEqual(r["pluginID"], "opencode")
+        self.assertEqual(r["sessionID"], "ses_root1")
+        self.assertEqual(r["tmuxPane"], PANE)
+        self.assertEqual(r["appActions"], [])
+        self.assertTrue(r["sessionTitleChanged"])
+        self.assertNotIn("state", r)
+        self.assertNotIn("notification", r)
+
+    def test_root_session_updated_ignores_placeholders_and_retired_roots(self):
+        self.assertIsNone(self.evt(
+            "session.updated",
+            {"sessionID": "ses_root1", "info": {"id": "ses_root1", "title": "New session - 2026-12-26T00:00:00Z"}},
+        ))
+        self.assertIsNone(self.evt(
+            "session.updated",
+            {"sessionID": "ses_root1", "info": {"id": "ses_root1", "title": "Child session - helper"}},
+        ))
+        self.assertIsNone(self.evt(
+            "session.updated",
+            {"sessionID": "ses_root1", "info": {"id": "ses_root1", "title": "   "}},
+        ))
+        # Retiring an active ses_root1 via a new root session.created suppresses stale title updates.
+        self.evt(
+            "session.status",
+            {"sessionID": "ses_root1", "status": {"type": "busy"}},
+        )
+        self.evt(
+            "session.created",
+            {"sessionID": "ses_root2", "info": {"id": "ses_root2"}},
+        )
+        self.assertIsNone(self.evt(
+            "session.updated",
+            {"sessionID": "ses_root1", "info": {"id": "ses_root1", "title": "Late Retired Title"}},
+        ))
+        r = self.evt(
+            "session.updated",
+            {"sessionID": "ses_root2", "info": {"id": "ses_root2", "title": "Active Root Title"}},
+        )
+        self.assertIsNotNone(r)
+        self.assertEqual(r["sessionID"], "ses_root2")
+        self.assertTrue(r["sessionTitleChanged"])
 
     def test_subagent_error_is_suppressed(self):
         self.evt("session.created", {"sessionID": "sub", "info": {"id": "sub", "parentID": "root"}})

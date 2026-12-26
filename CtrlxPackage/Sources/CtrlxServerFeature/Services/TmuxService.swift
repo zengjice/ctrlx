@@ -1385,10 +1385,13 @@ final public class TmuxService {
         panes = newPanes
     }
 
+    public nonisolated static let manualTitleOptionKey = "@ctrlx-manual-title"
+    public nonisolated static let autoTitleOptionKey = "@ctrlx-auto-title"
+
     static var paneListFormat: String {
         // Keep live routing and UI parsing on the same field contract.
         let sep = String(PaneInfo.fieldSeparator)
-        return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}\(sep)#{\(WorkspaceTmuxRecovery.orbieHostKey)}\(sep)#{\(Self.pinnedOptionKey)}"
+        return "#{pane_id}\(sep)#{session_name}\(sep)#{window_index}\(sep)#{pane_index}\(sep)#{pane_current_command}\(sep)\(WorkspaceTmuxRecovery.paneDirectoryFormat)\(sep)#{pane_width}\(sep)#{pane_height}\(sep)#{pane_active}\(sep)#{pane_title}\(sep)#{window_layout}\(sep)#{window_name}\(sep)#{window_active}\(sep)#{\(Self.colorOptionKey)}\(sep)#{\(Self.emojiOptionKey)}\(sep)#{\(Self.descriptionOptionKey)}\(sep)#{window_id}\(sep)#{pid}:#{start_time}\(sep)#{\(WorkspaceTmuxRecovery.sessionKey)}\(sep)#{\(WorkspaceTmuxRecovery.windowKey)}\(sep)#{\(WorkspaceTmuxRecovery.paneKey)}\(sep)#{session_id}\(sep)#{\(WorkspaceTmuxRecovery.orbieHostKey)}\(sep)#{\(Self.pinnedOptionKey)}\(sep)#{\(Self.manualTitleOptionKey)}\(sep)#{\(Self.autoTitleOptionKey)}"
     }
 
     /// Queries tmux and folds every signal into a single `RefreshOutcome`.
@@ -3616,6 +3619,7 @@ final public class TmuxService {
         sessionName: String,
         workingDirectory: String? = nil,
         windowName: String? = nil,
+        titleOrigin: TmuxWindowTitleOrigin = .automaticDefault,
         windowIndex: Int? = nil,
         runCommand: String? = nil,
         extraEnvironment: [String] = [],
@@ -3646,6 +3650,7 @@ final public class TmuxService {
                     extraEnvironment: extraEnvironment,
                     launchPayload: launchPayload,
                     firstWindowName: windowName ?? "terminal 1",
+                    firstWindowTitleOrigin: titleOrigin,
                     resourceSessionID: resource.id,
                     creationID: creationID,
                     promptLaunch: promptLaunch,
@@ -3699,6 +3704,16 @@ final public class TmuxService {
             // A separate command preserves the new-window target through the
             // workspace guard; an embedded semicolon would become shell argv.
             commands.append(["set-option", "-p", "@ctrlx-creation-id", creationID.uuidString])
+        }
+        switch titleOrigin {
+        case .automaticDefault:
+            break
+        case .automaticFollowing:
+            if let windowName, !windowName.isEmpty {
+                commands.append(["set-option", "-w", "-t", target, Self.autoTitleOptionKey, windowName])
+            }
+        case .explicitManual:
+            commands.append(["set-option", "-w", "-t", target, Self.manualTitleOptionKey, "1"])
         }
         if let expectedSourcePaneID {
             guard let identity = expectedSourceIdentity ?? expectedWorkspacePane else { throw TmuxError.commandFailed(message: "The source terminal identity is unavailable. Reopen Fork.") }
@@ -3764,18 +3779,91 @@ final public class TmuxService {
         name.replacingOccurrences(of: "#", with: "##")
     }
 
-    /// Renames an existing tmux window.
+    /// Renames an existing tmux window (manual Stage A). Atomically marks
+    /// `@ctrlx-manual-title = 1` and clears `@ctrlx-auto-title` in the same
+    /// tmux command queue so automatic session title sync never overwrites it.
     /// - Parameters:
-    ///   - target: The window target in the form `sessionName:windowIndex`.
+    ///   - target: The window target in the form `sessionName:windowIndex` or `@id`.
     ///   - name: The new window name.
     public func renameWindow(target: String, name: String, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws {
         // tmux expands formats in rename-window; preserve the entered title.
         let literalName = Self.literalWindowName(name)
-        _ = try await runWorkspaceCommand([[
-            "rename-window",
-            "-t", target,
-            "--", literalName,
-        ]], target: target, identity: expectedWorkspacePane, scope: .window)
+        _ = try await runWorkspaceCommand([
+            ["rename-window", "-t", target, "--", literalName],
+            ["set-option", "-w", "-t", target, Self.manualTitleOptionKey, "1"],
+            ["set-option", "-w", "-u", "-t", target, Self.autoTitleOptionKey],
+        ], target: target, identity: expectedWorkspacePane, scope: .window)
+    }
+
+    /// Atomically applies an automatic Agent session title inside tmux's command
+    /// queue only while the source Agent pane still belongs to the expected
+    /// physical window (`@ctrlx-pane-id` AND `@ctrlx-window-id`),
+    /// `@ctrlx-manual-title` is not `"1"`, `window_name` still equals
+    /// `expectedWindowName`, `@ctrlx-auto-title` still equals
+    /// `expectedAutoTitle ?? ""`, and (when supplied) `window_panes` still
+    /// equals `expectedPaneCount`.
+    /// Never triggers Stage B Agent session rename.
+    public func renameWindowForAutoTitle(
+        sourcePaneTarget: String,
+        name: String,
+        expectedWindowName: String,
+        expectedAutoTitle: String?,
+        expectedWorkspacePane: WorkspacePaneIdentity,
+        expectedPaneCount: Int? = nil,
+        launch: (@MainActor @Sendable (@Sendable () throws -> Void) throws -> Void)? = nil
+    ) async throws -> Bool {
+        let literalName = Self.literalWindowName(name)
+        let escapedExpectedWindow = AgentModelTmuxSubmission.escapeTmuxFormatLiteral(expectedWindowName)
+        let escapedExpectedAuto = AgentModelTmuxSubmission.escapeTmuxFormatLiteral(expectedAutoTitle ?? "")
+        let windowIDMatches = "#{==:#{\(WorkspaceTmuxRecovery.windowKey)},\(expectedWorkspacePane.windowID.uuidString)}"
+        let notManual = "#{!=:#{\(Self.manualTitleOptionKey)},1}"
+        let windowMatches = "#{==:#{window_name},\(escapedExpectedWindow)}"
+        let autoMatches = "#{==:#{\(Self.autoTitleOptionKey)},\(escapedExpectedAuto)}"
+        var extraCondition = "#{&&:\(windowIDMatches),#{&&:\(notManual),#{&&:\(windowMatches),\(autoMatches)}}}"
+        if let expectedPaneCount {
+            extraCondition = "#{&&:\(extraCondition),#{==:#{window_panes},\(expectedPaneCount)}}"
+        }
+        let arguments = try WorkspaceTerminalInputGuard.arguments(
+            target: sourcePaneTarget,
+            identity: expectedWorkspacePane,
+            scope: .pane,
+            extraCondition: extraCondition,
+            commands: [
+                ["rename-window", "-t", sourcePaneTarget, "--", literalName],
+                ["set-option", "-w", "-t", sourcePaneTarget, Self.autoTitleOptionKey, name],
+            ]
+        )
+        let result = try await runTmuxCommand(arguments, launch: launch)
+        guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
+        return result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != WorkspaceTerminalInputGuard.rejection
+    }
+
+    /// Atomically promotes an observable external rename (`window_name != @ctrlx-auto-title`)
+    /// to a permanent `@ctrlx-manual-title = 1` lock so later polls or restarts
+    /// never overwrite it, even if renamed back to a default placeholder like `"codex"`.
+    public func lockExternallyRenamedWindow(
+        target: String,
+        expectedAutoTitle: String,
+        expectedWorkspacePane: WorkspacePaneIdentity
+    ) async throws -> Bool {
+        let escapedExpectedAuto = AgentModelTmuxSubmission.escapeTmuxFormatLiteral(expectedAutoTitle)
+        let notManual = "#{!=:#{\(Self.manualTitleOptionKey)},1}"
+        let autoMatches = "#{==:#{\(Self.autoTitleOptionKey)},\(escapedExpectedAuto)}"
+        let nameDiverged = "#{!=:#{window_name},#{\(Self.autoTitleOptionKey)}}"
+        let extraCondition = "#{&&:\(notManual),#{&&:\(autoMatches),\(nameDiverged)}}"
+        let arguments = try WorkspaceTerminalInputGuard.arguments(
+            target: target,
+            identity: expectedWorkspacePane,
+            scope: .window,
+            extraCondition: extraCondition,
+            commands: [
+                ["set-option", "-w", "-t", target, Self.manualTitleOptionKey, "1"],
+                ["set-option", "-w", "-u", "-t", target, Self.autoTitleOptionKey],
+            ]
+        )
+        let result = try await runTmuxCommand(arguments)
+        guard result.isSuccess else { throw TmuxError.commandFailed(message: result.stderrString) }
+        return result.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines) != WorkspaceTerminalInputGuard.rejection
     }
 
     /// Renames a tmux window atomically inside tmux's command queue only when
@@ -4655,6 +4743,7 @@ final public class TmuxService {
         extraEnvironment: [String] = [],
         launchPayload: String? = nil,
         firstWindowName: String = "terminal 1",
+        firstWindowTitleOrigin: TmuxWindowTitleOrigin = .automaticDefault,
         resourceSessionID: UUID? = nil,
         restoredRoomID: UUID? = nil,
         creationID: UUID? = nil,
@@ -4757,6 +4846,16 @@ final public class TmuxService {
         }
         if let creationID {
             commands.append(["set-option", "-p", "-t", Self.sessionTarget(sessionName), "@ctrlx-creation-id", creationID.uuidString])
+        }
+        switch firstWindowTitleOrigin {
+        case .automaticDefault:
+            break
+        case .automaticFollowing:
+            if !firstWindowName.isEmpty {
+                commands.append(["set-option", "-w", "-t", Self.sessionTarget(sessionName), Self.autoTitleOptionKey, firstWindowName])
+            }
+        case .explicitManual:
+            commands.append(["set-option", "-w", "-t", Self.sessionTarget(sessionName), Self.manualTitleOptionKey, "1"])
         }
         for (key, value) in sessionOptions.sorted(by: { $0.key < $1.key }) {
             commands.append(["set-option", "-t", Self.sessionTarget(sessionName), key, value])

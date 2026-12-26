@@ -188,6 +188,7 @@
                 case OpenCodePluginCore.pluginID: return OpenCodePluginCore(sidecar: sidecar)
                 case PiPluginCore.pluginID: return PiPluginCore(sidecar: sidecar)
                 case AntigravityPluginCore.pluginID: return AntigravityPluginCore(sidecar: sidecar, pluginVersion: manifest.version)
+                case OmpPluginCore.pluginID: return OmpPluginCore(sidecar: sidecar)
                 default: return sidecar
                 }
             }
@@ -421,7 +422,10 @@
                 // Spec §10: for sidecar cores, forward arbitrary method strings over
                 // the sidecar transport rather than refusing with .unknownMethod.
                 // In-process cores (not SidecarPluginCore) still return .unknownMethod.
-                if let sidecar = (core as? SidecarPluginCore) ?? ((core as? PiPluginCore)?.sidecar as? SidecarPluginCore) {
+                if
+                    let sidecar = (core as? SidecarPluginCore)
+                        ?? ((core as? PiPluginCore)?.sidecar as? SidecarPluginCore)
+                        ?? ((core as? OmpPluginCore)?.sidecar as? SidecarPluginCore) {
                     do {
                         let params: JSONValue?
                         if let json {

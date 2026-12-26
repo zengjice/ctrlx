@@ -30,6 +30,7 @@ extension AppCoordinator {
                 return try await self.launchHandoffTarget(
                     source: source,
                     windowName: windowName,
+                    titleOrigin: .automaticFollowing,
                     prepared: prepared,
                     targetPluginID: targetPluginID,
                     targetProviderID: targetProviderID,
@@ -41,6 +42,19 @@ extension AppCoordinator {
                 return try await self.launchHandoffTarget(
                     source: source,
                     windowName: windowName,
+                    titleOrigin: .automaticFollowing,
+                    prepared: prepared,
+                    targetPluginID: targetPluginID,
+                    targetProviderID: targetProviderID,
+                    trustLease: trustLease
+                )
+            },
+            launchTargetWithTitleOrigin: { [weak self] source, windowName, titleOrigin, prepared, targetPluginID, targetProviderID, trustLease in
+                guard let self else { throw AgentForkError("Host is shutting down.") }
+                return try await self.launchHandoffTarget(
+                    source: source,
+                    windowName: windowName,
+                    titleOrigin: titleOrigin,
                     prepared: prepared,
                     targetPluginID: targetPluginID,
                     targetProviderID: targetProviderID,
@@ -290,6 +304,7 @@ extension AppCoordinator {
     private func launchHandoffTarget(
         source: AgentForkSource,
         windowName: String,
+        titleOrigin: TmuxWindowTitleOrigin,
         prepared: RoomLaunchPreparation,
         targetPluginID: String,
         targetProviderID: String?,
@@ -318,6 +333,7 @@ extension AppCoordinator {
                 sessionName: source.sessionName,
                 workingDirectory: prepared.workingDirectory,
                 windowName: windowName,
+                titleOrigin: titleOrigin,
                 runCommand: agentLaunch?.command,
                 launchPayload: agentLaunch?.payload,
                 forceLoginShell: true,

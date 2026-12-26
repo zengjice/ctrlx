@@ -10458,13 +10458,17 @@ public struct MainView: View {
                 let dimensions = calculateOptimalTerminalDimensions()
 
                 // Create the session with calculated dimensions; name the first
-                // window after the launch command's binary (or "terminal 1" for a
-                // bare shell). Arguments are separate from the executable path.
-                let firstWindowName: String = if let command = launch.launch?.command {
-                    URL(fileURLWithPath: command).lastPathComponent
-                } else {
-                    "terminal 1"
-                }
+                // window after the unwrapped launch command's binary (or "terminal 1"
+                // for a bare shell), preserving explicit worktree titles and
+                // custom executable auto-follow ownership (D2, R4).
+                let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(
+                    explicitName: nil,
+                    worktreeName: request.worktree?.name,
+                    hasWorktree: request.worktree != nil,
+                    launch: launch.launch,
+                    fallbackName: "terminal 1",
+                    extraPluginNames: coordinator.autoTitlePluginPlaceholderNames()
+                )
                 let promptLaunch: TmuxService.AgentPromptLaunchContext? = if
                     let pluginID = project?.pluginID,
                     launch.launch != nil,
@@ -10483,7 +10487,8 @@ public struct MainView: View {
                         runCommand: agentLaunch?.command,
                         extraEnvironment: extraEnvironment,
                         launchPayload: agentLaunch?.payload,
-                        firstWindowName: request.worktree?.name ?? firstWindowName,
+                        firstWindowName: initialTitle.name ?? "terminal 1",
+                        firstWindowTitleOrigin: initialTitle.origin,
                         promptLaunch: promptLaunch
                     )
                     #if os(macOS)

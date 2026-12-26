@@ -58,6 +58,7 @@ actor AgentWorkflowRunner {
     private let onFailure: @Sendable (String) -> Void
     private var pumps: [UUID: Task<Void, Never>] = [:]
     private var deliveries: [UUID: Task<Void, Never>] = [:]
+    private var busyWaits: [UUID: Set<UUID>] = [:]
     private var provisioning: [String: Task<Void, Never>] = [:]
     private var acknowledgements: [UUID: Task<Void, Never>] = [:]
     private var requestedPumps: Set<UUID> = []
@@ -147,6 +148,20 @@ actor AgentWorkflowRunner {
         acknowledgements.removeValue(forKey: invocationID)?.cancel()
     }
 
+    var busyWaitRunIDs: Set<UUID> {
+        Set(busyWaits.keys)
+    }
+
+    func clearBusyWaits(for runID: UUID) {
+        busyWaits.removeValue(forKey: runID)
+    }
+
+    private func pruneBusyWaits(using runs: [AgentWorkflowRun]) {
+        guard !busyWaits.isEmpty else { return }
+        let runningIDs = Set(runs.lazy.filter { $0.status == .running }.map(\.id))
+        busyWaits = busyWaits.filter { runningIDs.contains($0.key) }
+    }
+
     /// Only queued work is cancelled. Already-written inputs remain recorded
     /// and are reconciled, never automatically replayed, after Host restart.
     func shutdown() async {
@@ -160,6 +175,7 @@ actor AgentWorkflowRunner {
     private func cancelScheduling() {
         halted = true
         requestedPumps.removeAll()
+        busyWaits.removeAll()
         for task in pumps.values {
             task.cancel()
         }
@@ -178,7 +194,12 @@ actor AgentWorkflowRunner {
         defer { pumps.removeValue(forKey: runID) }
         while !halted, !Task.isCancelled, requestedPumps.remove(runID) != nil {
             do {
-                guard let current = try await store.snapshot().runs.first(where: { $0.id == runID }), current.status == .running else { continue }
+                let snapshot = try await store.snapshot()
+                pruneBusyWaits(using: snapshot.runs)
+                guard let current = snapshot.runs.first(where: { $0.id == runID }), current.status == .running else {
+                    busyWaits.removeValue(forKey: runID)
+                    continue
+                }
                 let timestamp = now()
                 let controlRevision = current.controlRevision ?? 0
                 guard current.authorizationExpiresAt > timestamp else {
@@ -231,10 +252,22 @@ actor AgentWorkflowRunner {
                     }) {
                     requestedPumps.insert(runID)
                 }
+                let pendingIDs = Set(prepared.invocations.lazy.filter { $0.status == .pending }.map(\.id))
+                if var runBusyWaits = busyWaits[runID] {
+                    runBusyWaits.formIntersection(pendingIDs)
+                    busyWaits[runID] = runBusyWaits.isEmpty ? nil : runBusyWaits
+                }
                 for invocation in prepared.invocations where invocation.status == .pending {
                     guard
                         let binding = prepared.instance(for: invocation),
-                        prepared.instances.contains(where: { $0.agentID == binding.agentID && $0.readiness != .unavailable }) else { continue }
+                        let live = prepared.instances.first(where: { $0.agentID == binding.agentID }),
+                        live.readiness != .unavailable else { continue }
+                    if live.readiness == .busy, busyWaits[runID]?.contains(invocation.id) == true {
+                        continue
+                    }
+                    if var runBusyWaits = busyWaits[runID], runBusyWaits.remove(invocation.id) != nil {
+                        busyWaits[runID] = runBusyWaits.isEmpty ? nil : runBusyWaits
+                    }
                     guard deliveries[invocation.id] == nil else { continue }
                     deliveries[invocation.id] = Task { await self.deliver(runID: runID, invocationID: invocation.id) }
                 }
@@ -369,9 +402,11 @@ actor AgentWorkflowRunner {
 
     private func deliverAttempt(runID: UUID, invocationID: UUID) async {
         do {
+            guard !halted, !Task.isCancelled else { return }
+            let snapshot = try await store.snapshot()
+            pruneBusyWaits(using: snapshot.runs)
             guard
-                !halted, !Task.isCancelled,
-                let run = try await store.snapshot().runs.first(where: { $0.id == runID }), run.status == .running,
+                let run = snapshot.runs.first(where: { $0.id == runID }), run.status == .running,
                 let invocation = run.invocations.first(where: { $0.id == invocationID }), invocation.status == .pending,
                 let binding = run.instance(for: invocation) else { return }
             let live: AgentWorkflowInstance
@@ -386,6 +421,11 @@ actor AgentWorkflowRunner {
             }
             if live.readiness == .unavailable {
                 try await store.update(runID: runID) { $0.waitForAgent(binding, reason: live.capabilityIssue ?? live.inputIssue ?? "Its input is not available yet.") }
+                return
+            }
+            if live.readiness == .busy {
+                busyWaits[runID, default: []].insert(invocationID)
+                try await store.update(runID: runID) { $0.waitForAgent(binding, reason: "The Agent is still working.", readiness: .busy) }
                 return
             }
             do {

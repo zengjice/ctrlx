@@ -442,6 +442,30 @@ def handle_translate_event(req_id, params):
             CHILD[session_id] = info["parentID"]
         elif etype == "session.created" and run_key is not None and re.fullmatch(r"ses_[A-Za-z0-9]+", session_id):
             _retire_other_root(run_key, tmux_pane, session_id, explicit=True)
+        elif (
+            etype == "session.updated"
+            and re.fullmatch(r"ses_[A-Za-z0-9]+", session_id)
+            and session_id not in CHILD
+            and (run_key is None or session_id not in RUN_RETIRED.get(run_key, set()))
+            and isinstance(info.get("title"), str)
+        ):
+            normalized_title = info["title"].strip().lower()
+            if (
+                normalized_title
+                and normalized_title != "new session"
+                and not normalized_title.startswith("new session -")
+                and normalized_title != "child session"
+                and not normalized_title.startswith("child session -")
+            ):
+                respond(req_id, {
+                    "pluginID": "opencode",
+                    "sessionID": session_id,
+                    "appActions": [],
+                    "tmuxPane": tmux_pane,
+                    "projectPath": project_path,
+                    "sessionTitleChanged": True,
+                })
+                return
         respond(req_id, None)  # tracking-only — never a state/notification itself
         return
     if etype == "ctrlx.session.selected":

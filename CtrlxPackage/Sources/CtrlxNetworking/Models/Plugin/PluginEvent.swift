@@ -73,6 +73,11 @@ public struct PluginEvent: Codable, Sendable, Equatable {
     /// Host verifies its kernel peer. Zero identifies a legacy bridge.
     public var workflowBridgeVersion: Int?
 
+    /// Advisory hint that the active root session's native title changed
+    /// (for example OpenCode `session.updated`). Host still verifies identity
+    /// and reads the authoritative native title before renaming any tab.
+    public var sessionTitleChanged: Bool?
+
     public init(
         pluginID: String,
         sessionID: String,
@@ -85,7 +90,8 @@ public struct PluginEvent: Codable, Sendable, Equatable {
         workflow: PluginWorkflowEvent? = nil,
         workflowBridgeVersion: Int? = nil,
         conversationStarted: Bool? = nil,
-        sourceSequence: UInt64? = nil
+        sourceSequence: UInt64? = nil,
+        sessionTitleChanged: Bool? = nil
     ) {
         self.pluginID = pluginID
         self.sessionID = sessionID
@@ -99,6 +105,7 @@ public struct PluginEvent: Codable, Sendable, Equatable {
         self.workflowBridgeVersion = workflowBridgeVersion
         self.conversationStarted = conversationStarted
         self.sourceSequence = sourceSequence
+        self.sessionTitleChanged = sessionTitleChanged
     }
 }
 

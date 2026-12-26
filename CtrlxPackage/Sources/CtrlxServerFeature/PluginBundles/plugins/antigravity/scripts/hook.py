@@ -120,8 +120,15 @@ def current_turn(path, usage=None, boundary=None, requested_input=None):
                     usage.update({k:record[k] for k in ('input_tokens','output_tokens','cache_read_tokens','step_index') if type(record.get(k)) is int})
                 if not saw_response and record.get('type') == 'PLANNER_RESPONSE':
                     saw_response = True
-                    if record.get('status') == 'DONE' and not record.get('tool_calls'):
-                        answer = record.get('content') or ''
+                    tool_calls = record.get('tool_calls')
+                    truncated = record.get('truncated_fields')
+                    valid_tools = tool_calls is None or (isinstance(tool_calls, list) and not tool_calls)
+                    valid_truncated = truncated is None or (isinstance(truncated, list) and all(type(item) is str for item in truncated))
+                    if (record.get('status') == 'DONE' and valid_tools and valid_truncated
+                            and 'content' not in (truncated or ()) and 'tool_calls' not in (truncated or ())):
+                        content = record.get('content')
+                        if content is None or isinstance(content, str):
+                            answer = content or ''
                 if record.get('type') == 'USER_INPUT':
                     if record.get('source') == 'SYSTEM_SDK':
                         injected_matches = injected_matches or user_text(record.get('content') or '') == requested_input

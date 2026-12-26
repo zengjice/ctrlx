@@ -804,7 +804,12 @@ actor AgentWorkflowEventRouter {
                         receipt.conversationID == event.sessionID else { return false }
                     return AgentReplyEvidence.turn(native, id: receipt.turn.nativeTurnID, path: receipt.turn.transcriptPath)
                 }()
+                let matchesSavedContinuation = archive.pendingReceipts?[call.id]?.continuations?.contains(where: { entry in
+                    entry.writer.conversationID == event.sessionID
+                        && AgentReplyEvidence.turn(native, id: entry.submission.nativeTurnID, path: entry.submission.transcriptPath)
+                }) == true
                 guard
+                    matchesRecordedTurn || matchesSavedContinuation || call.stepTurn?.completionRequested != true,
                     run.allowsStepContinuation(
                         for: call,
                         hasUnresolvedBackgroundTurn: !matchesRecordedTurn && archive.hasUnresolvedBackgroundCompletion(for: call)

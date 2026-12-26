@@ -90,12 +90,15 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
     var nativeAuthentication = ""
     struct PendingStop {
         let sequence: UInt64
+        let conversationID: String?
+        let nativeTurnID: String?
         let peer: PluginIngressPeer?
         let recordedAt: ContinuousClock.Instant
         let task: Task<Void, Never>
     }
 
     var pendingStops: [String: PendingStop] = [:]
+    var supersededStops: [String: [PendingStop]] = [:]
 
     /// Always strips loopback LS credentials before any frame reaches the sidecar.
     private func stripLSEndpointCredentials(from frame: IngressFrame) -> (stripped: IngressFrame, address: String?, csrf: String?) {
@@ -260,13 +263,32 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
         }
         let isSuccess = ["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"].contains(payload["terminationReason"] as? String ?? "")
         let needsFinalDecision = event == "Stop" && (payload["fullyIdle"] as? Bool == true || !isSuccess)
+        let incomingConversation = (payload["conversationId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let incomingTurn = (payload["nativeTurnID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         if let pending = pendingStops[pane], sequence <= pending.sequence {
             // Late failures still pass the sidecar's final-state check before
             // the workflow router checks their ownership.
             return event == "Stop" && isSuccess
         }
         if event == "PreInvocation" || event == "SessionStart" || event == "Stop" {
-            pendingStops.removeValue(forKey: pane)?.task.cancel()
+            if let existing = pendingStops.removeValue(forKey: pane) {
+                let isDistinctNextTurn = (event == "PreInvocation" || event == "Stop")
+                    && existing.conversationID != nil
+                    && existing.conversationID == incomingConversation
+                    && existing.nativeTurnID != nil
+                    && incomingTurn != nil
+                    && existing.nativeTurnID != incomingTurn
+                if isDistinctNextTurn {
+                    retainSupersededStop(existing, pane: pane)
+                } else {
+                    existing.task.cancel()
+                }
+            }
+            if event == "SessionStart" {
+                cancelSupersededStops(pane: pane)
+            } else if let incomingConversation, let incomingTurn {
+                cancelSupersededStops(pane: pane, conversationID: incomingConversation, nativeTurnID: incomingTurn)
+            }
         }
         guard needsFinalDecision else { return false }
         let sidecar = sidecar
@@ -283,19 +305,83 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             }
             await self?.expireStop(pane: pane, sequence: sequence)
         }
-        pendingStops[pane] = .init(sequence: sequence, peer: PluginIngressPeer.current, recordedAt: .now, task: task)
+        pendingStops[pane] = .init(
+            sequence: sequence,
+            conversationID: incomingConversation,
+            nativeTurnID: incomingTurn,
+            peer: PluginIngressPeer.current,
+            recordedAt: .now,
+            task: task
+        )
         return true
     }
 
+    private func retainSupersededStop(_ pending: PendingStop, pane: String) {
+        var list = supersededStops[pane] ?? []
+        list.append(pending)
+        while list.count > 4 {
+            list.removeFirst().task.cancel()
+        }
+        supersededStops[pane] = list
+    }
+
+    private func cancelSupersededStops(pane: String, conversationID: String? = nil, nativeTurnID: String? = nil) {
+        guard let list = supersededStops[pane] else { return }
+        var remaining: [PendingStop] = []
+        for entry in list {
+            let matches = conversationID == nil
+                || (entry.conversationID == conversationID && entry.nativeTurnID == nativeTurnID)
+            if matches {
+                entry.task.cancel()
+            } else {
+                remaining.append(entry)
+            }
+        }
+        supersededStops[pane] = remaining.isEmpty ? nil : remaining
+    }
+
     private func emitSettled(_ event: PluginEvent, pane: String, sequence: UInt64, emit: @Sendable (PluginEvent) async -> Void) async {
-        guard pendingStops[pane]?.sequence == sequence else { return }
-        pendingStops.removeValue(forKey: pane)
-        await emit(event)
+        if pendingStops[pane]?.sequence == sequence {
+            pendingStops.removeValue(forKey: pane)
+            await emit(event)
+            return
+        }
+        guard let index = supersededStops[pane]?.firstIndex(where: { $0.sequence == sequence }) else { return }
+        supersededStops[pane]?.remove(at: index)
+        if supersededStops[pane]?.isEmpty == true {
+            supersededStops.removeValue(forKey: pane)
+        }
+        // A newer explicit turn already owns live pane state and questions.
+        // Deliver only the prior turn's workflow completion evidence.
+        guard event.workflow != nil || event.emptyStopTurn != nil else { return }
+        var workflowOnly = PluginEvent(
+            pluginID: event.pluginID,
+            sessionID: event.sessionID,
+            state: nil,
+            notification: nil,
+            appActions: [],
+            tmuxPane: event.tmuxPane,
+            projectPath: event.projectPath,
+            permissionMode: nil,
+            workflow: event.workflow,
+            workflowBridgeVersion: event.workflowBridgeVersion,
+            conversationStarted: nil,
+            sourceSequence: event.sourceSequence
+        )
+        workflowOnly.nativeStateRevision = event.nativeStateRevision
+        workflowOnly.emptyStopTurn = event.emptyStopTurn
+        await emit(workflowOnly)
     }
 
     private func expireStop(pane: String, sequence: UInt64) {
         if pendingStops[pane]?.sequence == sequence {
             pendingStops.removeValue(forKey: pane)
+        }
+        if let index = supersededStops[pane]?.firstIndex(where: { $0.sequence == sequence }) {
+            supersededStops[pane]?.remove(at: index)
+            if supersededStops[pane]?.isEmpty == true {
+                supersededStops.removeValue(forKey: pane)
+            }
         }
     }
 
@@ -544,6 +630,22 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
                 pending.task.cancel()
                 pendingStops.removeValue(forKey: target.paneID)
             }
+            if let superseded = supersededStops[target.paneID] {
+                var remaining: [PendingStop] = []
+                for entry in superseded {
+                    if target.shouldEvict(
+                        entryPluginID: Self.pluginID,
+                        peer: entry.peer,
+                        recordedAt: entry.recordedAt,
+                        isProcessAlive: isProcessAlive
+                    ) {
+                        entry.task.cancel()
+                    } else {
+                        remaining.append(entry)
+                    }
+                }
+                supersededStops[target.paneID] = remaining.isEmpty ? nil : remaining
+            }
         }
     }
 
@@ -563,6 +665,12 @@ public actor AntigravityPluginCore: AgentPluginMaintenance, AgentWorkflowProvidi
             pending.task.cancel()
         }
         pendingStops.removeAll()
+        for list in supersededStops.values {
+            for entry in list {
+                entry.task.cancel()
+            }
+        }
+        supersededStops.removeAll()
         await chatHistory.clear()
         await sidecar.shutdown()
     }

@@ -18,6 +18,7 @@ final class AgentForkService {
     private let providerOptions: (@MainActor (String) async -> [AgentProviderOption])?
     private let providerModelOptions: (@MainActor (String) async -> [String: [AgentModelOption]])?
     private let launch: @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String
+    private let launchWithTitleOrigin: (@MainActor (AgentForkSource, String, TmuxWindowTitleOrigin, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String)?
     private let prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffService.PreparationResult?)?
     private let executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)?
     private var operations: [UUID: (request: ForkAgentSession, source: AgentForkSource, task: Task<String, Error>)] = [:]
@@ -33,6 +34,7 @@ final class AgentForkService {
         providerOptions: (@MainActor (String) async -> [AgentProviderOption])? = nil,
         providerModelOptions: (@MainActor (String) async -> [String: [AgentModelOption]])? = nil,
         launch: @escaping @MainActor (AgentForkSource, String, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String,
+        launchWithTitleOrigin: (@MainActor (AgentForkSource, String, TmuxWindowTitleOrigin, RoomLaunchPreparation, String?, UUID?, Bool) async throws -> String)? = nil,
         prepareHandoff: (@MainActor (AgentForkSource, WorkspacePaneIdentity?) async -> AgentHandoffService.PreparationResult?)? = nil,
         executeHandoff: (@MainActor (ForkAgentSession, WorkspacePaneIdentity?) async throws -> String)? = nil
     ) {
@@ -45,6 +47,7 @@ final class AgentForkService {
         self.providerOptions = providerOptions
         self.providerModelOptions = providerModelOptions
         self.launch = launch
+        self.launchWithTitleOrigin = launchWithTitleOrigin
         self.prepareHandoff = prepareHandoff
         self.executeHandoff = executeHandoff
     }
@@ -257,8 +260,15 @@ final class AgentForkService {
             createdSession = forkCommand.createdSession
             _ = try validate(source)
             let windowName = request.windowName ?? request.worktree?.name ?? (forkCommand.command.command as NSString).lastPathComponent.appending(" fork")
+            let titleOrigin: TmuxWindowTitleOrigin = (request.windowName?.isEmpty == false || request.worktree != nil || creationID != nil)
+                ? .explicitManual
+                : .automaticFollowing
             preparing = false
-            return try await launch(source, windowName, RoomLaunchPreparation(workingDirectory: directory, fork: forkCommand), request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
+            let launchPrep = RoomLaunchPreparation(workingDirectory: directory, fork: forkCommand)
+            if let launchWithTitleOrigin {
+                return try await launchWithTitleOrigin(source, windowName, titleOrigin, launchPrep, request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
+            }
+            return try await launch(source, windowName, launchPrep, request.targetProviderID, creationID, request.inheritsSourceConfiguration == true)
         } catch {
             #if os(macOS)
                 let underlyingVaultError: VaultError? = if let wrapped = error as? WorktreeVaultLaunchError {

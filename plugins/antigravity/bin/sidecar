@@ -24,7 +24,7 @@ QUESTIONS = {}
 STOPPING = False
 ACTIVE_PROC = None
 sys.path.insert(0, str(ROOT/'scripts'))
-from hook import current_turn, user_text
+from hook import current_turn, record_boundary, user_text
 
 
 def _read_exactly(n):
@@ -83,11 +83,297 @@ def log(level, message):
     notify("log", {"level": level, "message": message})
 
 
+KNOWN_NON_INPUT_RECORD_TYPES = frozenset((
+    'PLANNER_RESPONSE',
+    'GENERIC',
+    'TOOL_RESPONSE',
+    'COMMAND_OUTPUT',
+    'ERROR_MESSAGE',
+    'ERROR',
+    'SYSTEM_MESSAGE',
+    'CHECKPOINT',
+))
+
+
+def _planner_response_state(record):
+    tool_calls = record.get('tool_calls')
+    if tool_calls is not None and not isinstance(tool_calls, list):
+        return 'invalid', ''
+    truncated = record.get('truncated_fields')
+    if truncated is not None:
+        if not isinstance(truncated, list) or any(type(item) is not str for item in truncated):
+            return 'invalid', ''
+    else:
+        truncated = []
+    if 'content' in truncated or 'tool_calls' in truncated:
+        return 'truncated', ''
+    if record.get('status') == 'DONE' and not tool_calls:
+        content = record.get('content')
+        if content is not None and not isinstance(content, str):
+            return 'invalid', ''
+        return 'complete', content or ''
+    return 'incomplete', ''
+
+
+def _verify_native_error_step(connection, artifact, conversation_id, step_index, error):
+    database = artifact.parent.parent/'conversations'/(conversation_id + '.db')
+    connection.execute('ATTACH DATABASE ? AS native', (database.as_uri()+'?mode=rw',))
+    try:
+        final = connection.execute('SELECT step_type,status,step_payload FROM native.steps WHERE idx=?', (step_index,)).fetchone()
+        return bool(final and final[:2] == (17, 3) and isinstance(final[2], bytes) and error.encode() in final[2])
+    finally:
+        try:
+            connection.execute('DETACH DATABASE native')
+        except sqlite3.Error:
+            pass
+
+
+def _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode):
+    """Verify a contiguous, uncorrupted turn span from expected['step'] back to nativeTurnID.
+
+    - mode == 'idle': expected['step'] must be the final complete JSONL record of a stable file.
+    - mode == 'superseded': expected['step'] must be immediately followed by a complete
+      USER_INPUT (source == 'USER_EXPLICIT'), rejecting hook continuations and subagent inputs.
+    In both modes, every record between nativeTurnID and expected['step'] must have contiguous
+    step_index values, known record types, and non-truncated final PLANNER_RESPONSE fields.
+    """
+    expected_step = expected['step']
+    if expected_step < 0 or not saved or type(saved[2]) is not int:
+        return False
+    if mode == 'superseded' and saved[2] < expected_step + 2:
+        return False
+    is_error = payload.get('terminationReason') == 'ERROR'
+    error = payload.get('error')
+    if is_error and (not isinstance(error, str) or not error):
+        return False
+    with path.open('rb') as source:
+        fd_stat = os.fstat(source.fileno())
+        path_stat = path.stat()
+        if (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+            return False
+        before_rev = (path_stat.st_dev, path_stat.st_ino, path_stat.st_size, path_stat.st_mtime_ns, path_stat.st_ctime_ns)
+        offset = fd_stat.st_size
+        if offset == 0:
+            return False
+        source.seek(offset - 1)
+        if source.read(1) != b'\n':
+            if mode == 'idle':
+                return False
+            while offset:
+                count = min(offset, 128 * 1024)
+                offset -= count
+                source.seek(offset)
+                chunk = source.read(count)
+                newline = chunk.rfind(b'\n')
+                if newline >= 0:
+                    offset += newline + 1
+                    break
+            if offset == 0:
+                return False
+
+        found_tail = False
+        prev_expected_step = None
+        closing_step = None
+        tail_span = None
+        tail_bytes = None
+        next_record = None
+        next_line = None
+        next_end = None
+        saw_response = False
+        answer = ''
+
+        def process(line, line_start, line_end):
+            nonlocal found_tail, prev_expected_step, closing_step, tail_span, tail_bytes
+            nonlocal next_record, next_line, next_end, saw_response, answer
+            if not line or len(line) > 2 * 1024 * 1024:
+                if found_tail or mode == 'idle':
+                    return False
+                next_record = None
+                next_line = None
+                next_end = None
+                return None
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError('not a dict')
+            except (ValueError, UnicodeError):
+                if found_tail or mode == 'idle':
+                    return False
+                next_record = None
+                next_line = None
+                next_end = None
+                return None
+            if not found_tail:
+                step = record.get('step_index')
+                if mode == 'idle':
+                    if type(step) is not int or step != expected_step or record_boundary(record) != expected:
+                        return False
+                    found_tail = True
+                    prev_expected_step = expected_step
+                else:
+                    if type(step) is int and step == expected_step:
+                        if record_boundary(record) != expected:
+                            return False
+                        if (not isinstance(next_record, dict)
+                                or next_record.get('type') != 'USER_INPUT'
+                                or next_record.get('source') != 'USER_EXPLICIT'):
+                            return False
+                        next_step = next_record.get('step_index')
+                        if is_error:
+                            if type(next_step) is not int or next_step not in (expected_step + 1, expected_step + 2):
+                                return False
+                            if saved[2] < next_step + 1:
+                                return False
+                            if not _verify_native_error_step(connection, artifact, payload['conversationId'], next_step - 1, error):
+                                return False
+                        else:
+                            if type(next_step) is not int or next_step != expected_step + 1 or saved[2] < next_step + 1:
+                                return False
+                        found_tail = True
+                        prev_expected_step = expected_step
+                        closing_step = next_step
+                        tail_span = (line_start, next_end)
+                        tail_bytes = line + b'\n' + next_line + b'\n'
+                    else:
+                        if type(step) is int and step < expected_step:
+                            return False
+                        next_record = record
+                        next_line = line
+                        next_end = line_end
+                        return None
+            step = record.get('step_index')
+            if type(step) is not int or step < 0 or step != prev_expected_step:
+                return False
+            prev_expected_step = step - 1
+            record_type = record.get('type')
+            if type(record_type) is not str:
+                return False
+            source_kind = record.get('source')
+            if source_kind is not None and (type(source_kind) is not str or not source_kind):
+                return False
+            if record_type == 'USER_INPUT':
+                if source_kind == 'SYSTEM_SDK':
+                    saw_response = True
+                    return None
+                if source_kind != 'USER_EXPLICIT':
+                    return False
+                if ('step-' + str(step) != payload['nativeTurnID']
+                        or user_text(record.get('content') or '') != payload['input']
+                        or answer != payload.get('answer')):
+                    return False
+                after_path = path.stat()
+                after_fd = os.fstat(source.fileno())
+                saved_after = summary()
+                if mode == 'idle':
+                    after_rev = (after_path.st_dev, after_path.st_ino, after_path.st_size, after_path.st_mtime_ns, after_path.st_ctime_ns)
+                    if (after_rev != before_rev
+                            or (after_fd.st_dev, after_fd.st_ino, after_fd.st_size) != (fd_stat.st_dev, fd_stat.st_ino, fd_stat.st_size)
+                            or saved_after != saved):
+                        return False
+                    return True
+                if ((after_path.st_dev, after_path.st_ino) != (fd_stat.st_dev, fd_stat.st_ino)
+                        or after_fd.st_size < tail_span[1] or after_path.st_size < tail_span[1]
+                        or not saved_after or type(saved_after[2]) is not int or saved_after[2] < closing_step + 1):
+                    return False
+                source.seek(tail_span[0])
+                if source.read(tail_span[1] - tail_span[0]) != tail_bytes:
+                    return False
+                return 'superseded'
+            if record_type not in KNOWN_NON_INPUT_RECORD_TYPES:
+                return False
+            if source_kind is not None and source_kind.startswith('USER_'):
+                return False
+            if record_type == 'PLANNER_RESPONSE':
+                state, text = _planner_response_state(record)
+                if state == 'invalid':
+                    return False
+                if not saw_response:
+                    saw_response = True
+                    if state == 'truncated':
+                        if not is_error:
+                            return False
+                    elif state == 'complete':
+                        answer = text
+            return None
+
+        tail = b''
+        skipping = False
+        first_chunk = True
+        while offset:
+            count = min(offset, 128 * 1024)
+            offset -= count
+            source.seek(offset)
+            chunk = source.read(count)
+            if first_chunk:
+                chunk = chunk[:-1]
+                first_chunk = False
+            parts = (chunk + tail).split(b'\n')
+            tail = parts.pop(0)
+            pos = offset + len(tail) + 1
+            located = []
+            for part in parts:
+                line_start = pos
+                line_end = pos + len(part) + 1
+                located.append((part, line_start, line_end))
+                pos = line_end
+            for part, line_start, line_end in reversed(located):
+                if skipping:
+                    skipping = False
+                    if found_tail or mode == 'idle':
+                        return False
+                    next_record = None
+                    next_line = None
+                    next_end = None
+                    continue
+                outcome = process(part, line_start, line_end)
+                if outcome is not None:
+                    return outcome
+            if len(tail) > 2 * 1024 * 1024:
+                if found_tail or mode == 'idle':
+                    return False
+                tail = b''
+                skipping = True
+                next_record = None
+                next_line = None
+                next_end = None
+        if tail and not skipping:
+            outcome = process(tail, 0, len(tail) + 1)
+            if outcome is not None:
+                return outcome
+    return False
+
+
+def _verify_idle_state_only(path, expected, payload, saved, summary):
+    """Confirm live pane IDLE independently when strict workflow span checks cannot prove reply integrity."""
+    def revision():
+        value = path.stat()
+        return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+    before = revision()
+    with path.open('rb') as source:
+        fd_stat = os.fstat(source.fileno())
+        if (fd_stat.st_dev, fd_stat.st_ino, fd_stat.st_size) != (before[0], before[1], before[2]) or fd_stat.st_size == 0:
+            return False
+        source.seek(-1, 2)
+        if source.read(1) != b'\n':
+            return False
+    boundary = {}
+    selected = current_turn(path, boundary=boundary)
+    return bool(
+        selected is not None
+        and boundary == expected
+        and 'step-' + str(selected[0]['step_index']) == payload['nativeTurnID']
+        and user_text(selected[0].get('content') or '') == payload['input']
+        and before == revision()
+        and saved == summary()
+    )
+
+
 def settled_stop(payload):
     """The native summary stays RUNNING until every Stop hook has returned.
 
-    The final native step must still be the one observed by this Stop. This
-    rejects both a previous hook-continued answer and a cached idle summary.
+    The final native step must still be the one observed by this Stop, unless
+    immediately closed by a distinct subsequent USER_EXPLICIT turn. This rejects
+    both a previous hook-continued answer and a cached idle summary.
     """
     try:
         artifact = Path(payload['artifactDirectoryPath']).resolve()
@@ -105,38 +391,25 @@ def settled_stop(payload):
             def summary():
                 return connection.execute('SELECT status,not_fully_idle,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=?', (payload['conversationId'],)).fetchone()
             saved = summary()
-            if not saved or saved[0] != 'CASCADE_RUN_STATUS_IDLE' or saved[1]:
+            if not saved:
                 return False
-            if payload.get('terminationReason') == 'ERROR':
-                # The idle summary can still describe the input before the
-                # terminal error is committed. agy may omit that step from JSONL.
-                error = payload.get('error')
-                if (not isinstance(error,str) or not error
-                        or saved[2] not in (expected['step'] + 1, expected['step'] + 2)):
-                    return False
-                database = artifact.parent.parent/'conversations'/(payload['conversationId']+'.db')
-                connection.execute('ATTACH DATABASE ? AS native', (database.as_uri()+'?mode=rw',))
-                final = connection.execute('SELECT step_type,status,step_payload FROM native.steps WHERE idx=?', (saved[2]-1,)).fetchone()
-                if not final or final[:2] != (17,3) or not isinstance(final[2],bytes) or error.encode() not in final[2]:
-                    return False
-            elif saved[2] != expected['step'] + 1:
-                return False
-            def revision():
-                value=path.stat()
-                return value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns
-            before = revision()
-            with path.open('rb') as source:
-                source.seek(-1,2)
-                if source.read(1) != b'\n':
-                    return False
-            boundary = {}
-            selected = current_turn(path, boundary=boundary)
-            matched = (selected is not None and boundary == expected
-                    and 'step-' + str(selected[0]['step_index']) == payload['nativeTurnID']
-                    and user_text(selected[0].get('content') or '') == payload['input']
-                    and selected[1] == payload.get('answer')
-                    and before == revision() and saved == summary())
-            return matched
+            idle_matches = saved[0] == 'CASCADE_RUN_STATUS_IDLE' and not saved[1]
+            if idle_matches:
+                if payload.get('terminationReason') == 'ERROR':
+                    # The idle summary can still describe the input before the
+                    # terminal error is committed. agy may omit that step from JSONL.
+                    error = payload.get('error')
+                    idle_matches = (isinstance(error, str) and bool(error)
+                                    and saved[2] in (expected['step'] + 1, expected['step'] + 2)
+                                    and _verify_native_error_step(connection, artifact, payload['conversationId'], saved[2] - 1, error))
+                else:
+                    idle_matches = saved[2] == expected['step'] + 1
+            if idle_matches:
+                if _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode='idle') is True:
+                    return True
+                if _verify_idle_state_only(path, expected, payload, saved, summary):
+                    return 'idle_only'
+            return _verify_settled_turn_span(path, expected, payload, saved, summary, connection, artifact, mode='superseded')
         finally:
             connection.close()
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
@@ -163,9 +436,12 @@ def handle_translate_event(req_id, params):
         respond(req_id, None)
         return
     failed = payload.get('terminationReason') not in ('NO_TOOL_CALL','TERMINAL_STEP_TYPE','INJECTED_RESPONSE')
-    if event == 'Stop' and (payload.get('fullyIdle') is True or failed) and not settled_stop(payload):
+    settled = settled_stop(payload) if (event == 'Stop' and (payload.get('fullyIdle') is True or failed)) else True
+    if not settled:
         respond(req_id, None)
         return
+    superseded_stop = (event == 'Stop' and settled == 'superseded')
+    idle_only_stop = (event == 'Stop' and settled == 'idle_only')
     project = payload.get('cwd')
     if isinstance(project,str) and os.path.isabs(project):
         PROJECTS[project] = time.time() - 978307200
@@ -211,7 +487,7 @@ def handle_translate_event(req_id, params):
             result['resolvedQuestionIDs'] = [question_id]
         respond(req_id, result)
         return
-    if event in ('SessionStart', 'PreInvocation') or (event == 'Stop' and (failed or payload.get('fullyIdle') is True)):
+    if not superseded_stop and (event in ('SessionStart', 'PreInvocation') or (event == 'Stop' and (failed or payload.get('fullyIdle') is True))):
         result['allQuestionsResolved'] = True
         pending = QUESTIONS.pop(pane, set())
         if pending:
@@ -229,14 +505,20 @@ def handle_translate_event(req_id, params):
         answer = payload.get('answer') or ''
         interrupted = payload.get('terminationReason') == 'USER_CANCELED'
         text = payload.get('error') or ('Antigravity stopped: ' + str(payload.get('terminationReason'))) if failed else answer
-        result['state'] = {'working':{}} if pending else {'doneWorking':{'summary':text or None}}
-        if not pending:
-            result['notification'] = dict(title='Antigravity CLI', body=text[:360] or 'Finished working', kind='interrupted' if interrupted else 'failed' if failed else 'replyEnded')
-        if bridge and (failed or answer or pending):
-            result['workflow'] = dict(kind='interrupted' if interrupted else 'failed' if failed else 'stopCandidate', nativeTurnID=turn,
-                                      transcriptPath=path, text=text, hasPendingWork=pending)
-        if not failed and not answer:
-            result['emptyStopTurn'] = dict(nativeTurnID=turn,transcriptPath=path)
+        if not superseded_stop:
+            display_text = text if (not idle_only_stop or failed) else ''
+            result['state'] = {'working':{}} if pending else {'doneWorking':{'summary':display_text or None}}
+            if not pending:
+                result['notification'] = dict(title='Antigravity CLI', body=display_text[:360] or 'Finished working', kind='interrupted' if interrupted else 'failed' if failed else 'replyEnded')
+        if not idle_only_stop:
+            if bridge and (failed or answer or pending):
+                result['workflow'] = dict(kind='interrupted' if interrupted else 'failed' if failed else 'stopCandidate', nativeTurnID=turn,
+                                          transcriptPath=path, text=text, hasPendingWork=pending)
+            if not failed and not answer:
+                result['emptyStopTurn'] = dict(nativeTurnID=turn,transcriptPath=path)
+        if superseded_stop and 'workflow' not in result and 'emptyStopTurn' not in result:
+            respond(req_id, None)
+            return
     else:
         respond(req_id, None)
         return

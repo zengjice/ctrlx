@@ -61,6 +61,8 @@ struct WorkspaceRecoverySnapshot: Codable, Equatable, Sendable {
         }
         let relocated = WorkspaceRecoveryWindow(
             id: identity.windowID, runtimeID: window, index: moved.windowIndex, name: moved.windowName,
+            manualTitle: moved.hasManualTitle ? true : nil,
+            autoTitle: moved.autoTitle,
             selectedPaneID: pane.id, layout: .pane(pane.id, width: moved.width, height: moved.height), panes: [pane]
         )
         for index in sessions.indices {
@@ -225,6 +227,8 @@ struct WorkspaceRecoveryWindow: Codable, Equatable, Sendable {
     var runtimeID: String
     var index: Int
     var name: String
+    var manualTitle: Bool? = nil
+    var autoTitle: String? = nil
     var selectedPaneID: UUID?
     var layout: WorkspaceRecoveryLayout
     var panes: [WorkspaceRecoveryPane]

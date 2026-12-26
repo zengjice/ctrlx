@@ -10,10 +10,11 @@ import Foundation
 struct AntigravityNativeStateClient: Sendable {
     var workingRevision: @Sendable (_ root: String, _ conversationID: String) async throws -> String?
     var idleRevision: @Sendable (_ root: String, _ conversationID: String) async throws -> String?
+    var title: @Sendable (_ root: String, _ conversationID: String) async throws -> String?
 }
 
 extension AntigravityNativeStateClient: DependencyKey {
-    static let testValue = Self(workingRevision: { _, _ in nil }, idleRevision: { _, _ in nil })
+    static let testValue = Self(workingRevision: { _, _ in nil }, idleRevision: { _, _ in nil }, title: { _, _ in nil })
     static let liveValue: Self = liveCached()
 
     static func liveCached(cache: AntigravityNativeStateCache = .init()) -> Self {
@@ -23,6 +24,9 @@ extension AntigravityNativeStateClient: DependencyKey {
             },
             idleRevision: { root, id in
                 try await cache.idleRevision(root: root, conversationID: id)
+            },
+            title: { root, id in
+                await cache.title(root: root, conversationID: id)
             }
         )
     }
@@ -106,6 +110,7 @@ actor AntigravityNativeStateCache {
         private var dataVersionStatement: OpaquePointer?
         private var workingStatement: OpaquePointer?
         private var idleStatement: OpaquePointer?
+        private var titleStatement: OpaquePointer?
 
         init?(path: String, device: dev_t, inode: ino_t) {
             var connection: OpaquePointer?
@@ -132,6 +137,9 @@ actor AntigravityNativeStateCache {
         }
 
         deinit {
+            if let titleStatement {
+                sqlite3_finalize(titleStatement)
+            }
             if let workingStatement {
                 sqlite3_finalize(workingStatement)
             }
@@ -211,6 +219,32 @@ actor AntigravityNativeStateCache {
             }
         }
 
+        func queryTitle(conversationID id: String) -> QueryOutcome<String> {
+            guard let statement = preparedTitleStatement() else {
+                return .schemaUnavailable
+            }
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+            defer {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+            }
+            return id.withCString { pointer in
+                guard sqlite3_bind_text(statement, 1, pointer, -1, nil) == SQLITE_OK else {
+                    return .transientError
+                }
+                let rc = sqlite3_step(statement)
+                if rc == SQLITE_ROW {
+                    guard let titlePtr = sqlite3_column_text(statement, 0) else {
+                        return .missing
+                    }
+                    let title = String(cString: titlePtr).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return title.isEmpty ? .missing : .row(title)
+                }
+                return rc == SQLITE_DONE ? .missing : .transientError
+            }
+        }
+
         private func preparedWorkingStatement() -> OpaquePointer? {
             if let workingStatement {
                 return workingStatement
@@ -238,6 +272,20 @@ actor AntigravityNativeStateCache {
             idleStatement = statement
             return statement
         }
+
+        private func preparedTitleStatement() -> OpaquePointer? {
+            if let titleStatement {
+                return titleStatement
+            }
+            guard let db else { return nil }
+            var statement: OpaquePointer?
+            let sql = "SELECT title FROM conversation_summaries WHERE conversation_id=? AND non_top_level=0"
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+                return nil
+            }
+            titleStatement = statement
+            return statement
+        }
     }
 
     private static let maxCachedEntries = 128
@@ -245,6 +293,7 @@ actor AntigravityNativeStateCache {
     private var handles: [String: SummaryDatabaseHandle] = [:]
     private var workingCache: [SummaryKey: VersionedRow<WorkingRow>] = [:]
     private var idleCache: [SummaryKey: VersionedRow<IdleRow>] = [:]
+    private var titleCache: [SummaryKey: VersionedRow<String>] = [:]
     private var transcriptCache: [String: TranscriptCacheEntry] = [:]
     private var metricsValue = Metrics()
 
@@ -306,10 +355,40 @@ actor AntigravityNativeStateCache {
         return (handle, version)
     }
 
+    func title(root: String, conversationID id: String) -> String? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        guard let (handle, version) = summaryHandle(root: root) else { return nil }
+        let key = SummaryKey(root: root, conversationID: id)
+        if let cached = titleCache[key], cached.handleToken == handle.token, cached.dataVersion == version {
+            return cached.row
+        }
+        metricsValue.summaryQueries += 1
+        switch handle.queryTitle(conversationID: id) {
+        case let .row(title):
+            if titleCache.count >= Self.maxCachedEntries {
+                titleCache.removeAll(keepingCapacity: true)
+            }
+            titleCache[key] = VersionedRow(handleToken: handle.token, dataVersion: version, row: title)
+            return title
+        case .missing:
+            if titleCache.count >= Self.maxCachedEntries {
+                titleCache.removeAll(keepingCapacity: true)
+            }
+            titleCache[key] = VersionedRow(handleToken: handle.token, dataVersion: version, row: nil)
+            return nil
+        case .schemaUnavailable:
+            return nil
+        case .transientError:
+            invalidateRoot(root)
+            return nil
+        }
+    }
+
     private func invalidateRoot(_ root: String) {
         handles.removeValue(forKey: root)
         workingCache = workingCache.filter { $0.key.root != root }
         idleCache = idleCache.filter { $0.key.root != root }
+        titleCache = titleCache.filter { $0.key.root != root }
     }
 
     private func workingRow(root: String, conversationID id: String) -> WorkingRow? {

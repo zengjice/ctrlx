@@ -404,6 +404,7 @@ var targets: [Target] = [
     .target(
         name: "CodexPluginCore",
         dependencies: [
+            "CSQLite",
             .ctrlxPluginProtocol,
             .ctrlxNetworking,
             .ctrlxCommon,
@@ -419,7 +420,7 @@ var targets: [Target] = [
     ),
     .target(
         name: "OpenCodePluginCore",
-        dependencies: [.ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
+        dependencies: ["CSQLite", .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependencies, .dependenciesMacros]
             + macOnlyTargetDependencies(for: "OpenCodePluginCore")
     ),
     .target(
@@ -612,6 +613,7 @@ var targets: [Target] = [
     .testTarget(
         name: "CodexPluginCoreTests",
         dependencies: [
+            "CSQLite",
             .codexPluginCore,
             .claudeCodePluginCore,
             .ctrlxPluginProtocol,
@@ -619,7 +621,7 @@ var targets: [Target] = [
             .dependenciesTestSupport,
         ] + macOnlyTargetDependencies(for: "CodexPluginCoreTests")
     ),
-    .testTarget(name: "OpenCodePluginCoreTests", dependencies: [.openCodePluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
+    .testTarget(name: "OpenCodePluginCoreTests", dependencies: ["CSQLite", .openCodePluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .dependenciesTestSupport]),
     .testTarget(
         name: "AntigravityPluginCoreTests",
         dependencies: ["CSQLite", .antigravityPluginCore, .ctrlxPluginProtocol, .ctrlxNetworking, .ctrlxCommon, .ctrlxEncryption, .dependenciesTestSupport]

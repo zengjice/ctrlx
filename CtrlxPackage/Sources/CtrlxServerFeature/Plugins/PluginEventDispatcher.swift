@@ -76,6 +76,7 @@
         private let onWorkflow: WorkflowSink
         private let onUnconfirmedSubmission: WorkflowSink
         private let shouldSuppressAgentCompletion: @Sendable (PluginEvent, PluginIngressPeer) async -> Bool
+        private let onSessionTitleChanged: @Sendable (PluginEvent, PluginIngressPeer?) async -> Void
         public typealias CurrentEventSink = @Sendable (
             _ event: PluginEvent,
             _ peer: PluginIngressPeer?,
@@ -98,6 +99,7 @@
             onWorkflow: @escaping WorkflowSink = { _, _ in },
             onUnconfirmedSubmission: @escaping WorkflowSink = { _, _ in },
             shouldSuppressAgentCompletion: @escaping @Sendable (PluginEvent, PluginIngressPeer) async -> Bool = { _, _ in false },
+            onSessionTitleChanged: @escaping @Sendable (PluginEvent, PluginIngressPeer?) async -> Void = { _, _ in },
             nativePermissionCheck: NativePermissionCheck? = nil,
             withCurrentEvent: @escaping CurrentEventSink = { _, _, _, operation in
                 await operation()
@@ -113,6 +115,7 @@
             self.onWorkflow = onWorkflow
             self.onUnconfirmedSubmission = onUnconfirmedSubmission
             self.shouldSuppressAgentCompletion = shouldSuppressAgentCompletion
+            self.onSessionTitleChanged = onSessionTitleChanged
             self.withCurrentEvent = withCurrentEvent
             self.nativePermissionCheck = nativePermissionCheck ?? { event, _, eligible in
                 guard eligible, let pane = event.tmuxPane else { return false }
@@ -176,6 +179,18 @@
 
         /// Fan one envelope out to the sinks (spec §5).
         public func dispatch(_ event: PluginEvent, ingressPeer: PluginIngressPeer? = nil, origin: PluginEventOrigin? = nil) async {
+            let isAdvisoryTitleOnly = event.sessionTitleChanged == true
+                && event.state == nil
+                && event.notification == nil
+                && event.appActions.isEmpty
+                && event.workflow == nil
+                && event.resolvedQuestionIDs == nil
+                && event.allQuestionsResolved != true
+            if isAdvisoryTitleOnly {
+                await onSessionTitleChanged(event, ingressPeer)
+                return
+            }
+
             // A final Stop can complete the run while it is being routed.
             let quietCompletion: Bool
             if
@@ -267,6 +282,9 @@
             // App actions.
             for action in event.appActions {
                 await onAppAction(action, event, ingressPeer, nil)
+            }
+            if event.sessionTitleChanged == true {
+                await onSessionTitleChanged(event, ingressPeer)
             }
         }
     }

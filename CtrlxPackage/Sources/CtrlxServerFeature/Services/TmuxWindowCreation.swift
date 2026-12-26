@@ -112,8 +112,13 @@ enum TmuxWindowCreation {
             let effectivePrepared = prepared
             let agentLaunch = try tmux.agentLaunch(effectivePrepared)
         #endif
-        let explicitName = windowName ?? request.windowName
-        let defaultName = request.worktree?.name ?? effectivePrepared.launch.map { URL(fileURLWithPath: $0.command).lastPathComponent }
+        let explicitName = (windowName?.isEmpty == false ? windowName : nil) ?? request.windowName
+        let initialTitle = AgentTabAutoTitle.resolvedInitialWindowTitle(
+            explicitName: explicitName,
+            worktreeName: request.worktree?.name,
+            hasWorktree: request.worktree != nil,
+            launch: effectivePrepared.launch
+        )
         let promptLaunch: TmuxService.AgentPromptLaunchContext? = if
             let launchPluginID = effectiveLaunchPluginID(for: request),
             agentLaunch != nil,
@@ -126,7 +131,8 @@ enum TmuxWindowCreation {
             let paneID = try await tmux.newWindow(
                 sessionName: request.sessionName,
                 workingDirectory: effectivePrepared.workingDirectory,
-                windowName: explicitName ?? defaultName,
+                windowName: initialTitle.name,
+                titleOrigin: initialTitle.origin,
                 runCommand: agentLaunch?.command,
                 launchPayload: agentLaunch?.payload,
                 expectedWorkspacePane: identity,

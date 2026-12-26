@@ -101,6 +101,7 @@ actor WorkspaceTmuxRecovery {
         "#{pane_active}", "#{\(paneKey)}", "#{\(sessionIncompleteKey)}", "#{\(windowIncompleteKey)}",
         "#{\(agentPendingKey)}", "#{pane_dead}", "#{\(placeholderDirectoryKey)}", "#{\(agentLaunchKey)}",
         "#{\(orbieHostKey)}", "#{@ctrlx-pinned}",
+        "#{\(TmuxService.manualTitleOptionKey)}", "#{\(TmuxService.autoTitleOptionKey)}",
     ].joined(separator: "\u{1f}")
 
     private func rows() async throws -> [Row] {
@@ -250,11 +251,17 @@ actor WorkspaceTmuxRecovery {
                 let identities = Dictionary(panes.map { ($0.runtimeID, $0.id) }, uniquingKeysWith: { first, _ in first })
                 let layout = try WorkspaceRecoveryLayout(parsed, identities: identities)
                 let activePane = windowRows.first { $0.fields[15] == "1" }.flatMap { UUID(uuidString: $0.fields[16]) }
+                func windowOptional(_ field: Int) -> String? {
+                    guard field < row.fields.count else { return nil }
+                    return row.fields[field].isEmpty ? nil : row.fields[field]
+                }
                 let window = WorkspaceRecoveryWindow(
                     id: id,
                     runtimeID: runtime,
                     index: index,
                     name: row.fields[9],
+                    manualTitle: windowOptional(25) == "1" ? true : nil,
+                    autoTitle: windowOptional(26),
                     selectedPaneID: activePane,
                     layout: layout,
                     panes: layout.paneIDs.compactMap { id in panes.first { $0.id == id } }
@@ -397,7 +404,7 @@ actor WorkspaceTmuxRecovery {
             "-s",
             saved.name,
             "-n",
-            first.name,
+            TmuxService.literalWindowName(first.name),
             "-x",
             String(max(first.layout.width, first.panes.count * 3)),
             "-y",
@@ -457,6 +464,12 @@ actor WorkspaceTmuxRecovery {
                 Self.paneKey,
                 pane.id.uuidString,
             ]
+            if first.manualTitle == true {
+                args += [";", "set-option", "-w", "-t", target, TmuxService.manualTitleOptionKey, "1"]
+            }
+            if let autoTitle = first.autoTitle, !autoTitle.isEmpty {
+                args += [";", "set-option", "-w", "-t", target, TmuxService.autoTitleOptionKey, autoTitle]
+            }
             args += Self.finishPlaceholder(for: pane, target: target, placeholder: placeholder)
         }
         let targets = linked.map { [RestoreTarget($0.runtimeID, key: Self.windowKey, id: $0.id)] } ?? []
@@ -486,7 +499,7 @@ actor WorkspaceTmuxRecovery {
             let directoryAvailable = system.directoryExists(first.directory)
             let placeholder = !directoryAvailable || first.agent != nil || first.unavailableAgentReason != nil || first.manualResumeBlockedReason != nil
             let target = "\(session.runtimeID):\(destination)"
-            var args = ["new-window", "-d", "-t", target, "-n", saved.name, "-c", directoryAvailable ? first.directory : "/"]
+            var args = ["new-window", "-d", "-t", target, "-n", TmuxService.literalWindowName(saved.name), "-c", directoryAvailable ? first.directory : "/"]
             args += config.environment.flatMap { ["-e", $0] }
             args += [
                 "/bin/sh",
@@ -514,6 +527,12 @@ actor WorkspaceTmuxRecovery {
                 Self.paneKey,
                 first.id.uuidString,
             ]
+            if saved.manualTitle == true {
+                args += [";", "set-option", "-w", "-t", target, TmuxService.manualTitleOptionKey, "1"]
+            }
+            if let autoTitle = saved.autoTitle, !autoTitle.isEmpty {
+                args += [";", "set-option", "-w", "-t", target, TmuxService.autoTitleOptionKey, autoTitle]
+            }
             args += Self.finishPlaceholder(for: first, target: target, placeholder: placeholder)
             _ = try await checked(args, serverID: serverID, targets: [sessionTarget])
             live = try await captureCurrent(expectedServerID: serverID).sessions.first { $0.id == session.id }?.windows.first { $0.id == saved.id }

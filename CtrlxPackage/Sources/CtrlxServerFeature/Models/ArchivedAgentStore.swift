@@ -9,14 +9,23 @@ import Observation
 public struct ArchivedAgentRecord: Codable, Equatable, Identifiable, Sendable {
     public var summary: ArchivedAgentTabSummary
     public var descriptor: AgentResumeDescriptor
+    /// Host-private title ownership marker (D6): `true` when the tab was
+    /// eligible for automatic session title updates at archive time, `false`
+    /// when locked/custom, `nil` for legacy pre-upgrade archives.
+    public var autoFollowTitle: Bool?
 
     public var id: UUID {
         summary.id
     }
 
-    public init(summary: ArchivedAgentTabSummary, descriptor: AgentResumeDescriptor) {
+    public init(
+        summary: ArchivedAgentTabSummary,
+        descriptor: AgentResumeDescriptor,
+        autoFollowTitle: Bool? = nil
+    ) {
         self.summary = summary
         self.descriptor = descriptor
+        self.autoFollowTitle = autoFollowTitle
     }
 }
 
@@ -625,7 +634,14 @@ final class ArchivedAgentStore {
                 canResume: newer.summary.canResume,
                 canFork: newer.summary.canFork
             )
-            records.insert(ArchivedAgentRecord(summary: mergedSummary, descriptor: newer.descriptor), at: 0)
+            records.insert(
+                ArchivedAgentRecord(
+                    summary: mergedSummary,
+                    descriptor: newer.descriptor,
+                    autoFollowTitle: newer.autoFollowTitle ?? older.autoFollowTitle
+                ),
+                at: 0
+            )
         } else {
             records.insert(incoming, at: 0)
         }

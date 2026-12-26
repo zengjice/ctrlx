@@ -57,6 +57,12 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
     public let customEmoji: String?
     /// Whether this session is pinned across devices via `@ctrlx-pinned`.
     public let isPinned: Bool
+    /// Whether this window's title is permanently locked to manual naming via
+    /// `@ctrlx-manual-title = 1`.
+    public let hasManualTitle: Bool
+    /// The last literal tab title written by CtrlX automatic Agent title sync
+    /// (or carried across restore/handoff/fork) via `@ctrlx-auto-title`.
+    public let autoTitle: String?
 
     /// Window identifier combining session name and window index (e.g., "mysession:0")
     public var windowId: String {
@@ -89,6 +95,8 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         customColor: RoomColor? = nil,
         customEmoji: String? = nil,
         isPinned: Bool = false,
+        hasManualTitle: Bool = false,
+        autoTitle: String? = nil,
         workspaceIdentity: WorkspacePaneIdentity? = nil,
         tmuxServerID: String? = nil,
         tmuxSessionID: String? = nil,
@@ -117,6 +125,8 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         self.customColor = customColor
         self.customEmoji = customEmoji
         self.isPinned = isPinned
+        self.hasManualTitle = hasManualTitle
+        self.autoTitle = autoTitle
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -143,6 +153,8 @@ public struct PaneInfo: Identifiable, Sendable, Hashable {
         hasher.combine(customColor)
         hasher.combine(customEmoji)
         hasher.combine(isPinned)
+        hasher.combine(hasManualTitle)
+        hasher.combine(autoTitle)
     }
 }
 
@@ -226,6 +238,8 @@ public extension PaneInfo {
         self.tmuxSessionID = components.count > 21 && !components[21].isEmpty ? components[21] : nil
         self.orbieHostID = components.count > 22 ? UUID(uuidString: components[22]) : nil
         self.isPinned = components.count > 23 && components[23] == "1"
+        self.hasManualTitle = components.count > 24 && components[24] == "1"
+        self.autoTitle = (components.count > 25 && !components[25].isEmpty) ? components[25] : nil
         if
             components.count >= 21, !components[17].isEmpty,
             let session = UUID(uuidString: components[18]),

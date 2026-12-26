@@ -88,6 +88,7 @@ extension AppCoordinator {
                         workingDirectory: prepared.workingDirectory,
                         runCommand: launch?.command, launchPayload: launch?.payload,
                         firstWindowName: firstWindowName ?? (creationID == nil ? (pluginRegistry?.manifest(pluginID)?.shortName ?? pluginID) : "Orbie"),
+                        firstWindowTitleOrigin: (firstWindowName != nil || creationID != nil) ? .explicitManual : .automaticDefault,
                         creationID: creationID, sessionOptions: sessionOptions,
                         promptLaunch: promptLaunch
                     )
@@ -520,6 +521,7 @@ extension AppCoordinator {
                     runCommand: launch?.command,
                     launchPayload: launch?.payload,
                     firstWindowName: roleName,
+                    firstWindowTitleOrigin: .explicitManual,
                     creationID: record.creationID,
                     promptLaunch: promptLaunch,
                     beforeCreate: verifyBeforeLaunch

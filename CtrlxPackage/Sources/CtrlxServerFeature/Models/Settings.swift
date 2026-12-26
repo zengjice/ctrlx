@@ -459,6 +459,17 @@ final public class AppSettings {
         didSet { preferences.setBool(autoCopyOnSelect, Keys.autoCopyOnSelect) }
     }
 
+    /// Whether to automatically sync default Agent tab titles from each Agent's
+    /// verified native session title. Manually renamed tabs are always locked.
+    public var autoSyncAgentSessionTitle: Bool = Defaults.autoSyncAgentSessionTitle {
+        didSet {
+            preferences.setBool(autoSyncAgentSessionTitle, Keys.autoSyncAgentSessionTitle)
+            onAutoSyncAgentSessionTitleChanged?(autoSyncAgentSessionTitle)
+        }
+    }
+
+    @ObservationIgnored var onAutoSyncAgentSessionTitleChanged: (@MainActor (Bool) -> Void)?
+
     /// Whether clicking a file:// link in the terminal opens the file in a new tab
     /// instead of forwarding the URL to the system (which would open it in the browser).
     public var openClickedFileInNewTab: Bool = Defaults.openClickedFileInNewTab {
@@ -769,6 +780,7 @@ final public class AppSettings {
         self.autoReconnect = preferences.optionalBool(Keys.autoReconnect) ?? Defaults.autoReconnect
         self.preventIdleSleep = preferences.optionalBool(Keys.preventIdleSleep) ?? Defaults.preventIdleSleep
         self.autoCopyOnSelect = preferences.optionalBool(Keys.autoCopyOnSelect) ?? Defaults.autoCopyOnSelect
+        self.autoSyncAgentSessionTitle = preferences.optionalBool(Keys.autoSyncAgentSessionTitle) ?? Defaults.autoSyncAgentSessionTitle
         self.openClickedFileInNewTab = preferences.optionalBool(Keys.openClickedFileInNewTab) ?? Defaults.openClickedFileInNewTab
         self.alwaysOpenFilesInSplit = preferences.optionalBool(Keys.alwaysOpenFilesInSplit) ?? Defaults.alwaysOpenFilesInSplit
         self.browserLinkBehavior = BrowserLinkBehavior(
@@ -903,6 +915,7 @@ final public class AppSettings {
         case autoReconnect
         case preventIdleSleep = "preventSleepDuringSessions"
         case autoCopyOnSelect
+        case autoSyncAgentSessionTitle
         case openClickedFileInNewTab
         case alwaysOpenFilesInSplit
         case browserLinkBehavior
@@ -956,6 +969,7 @@ final public class AppSettings {
         static let autoReconnect = true
         static let preventIdleSleep = true
         static let autoCopyOnSelect = true
+        static let autoSyncAgentSessionTitle = true
         static let openClickedFileInNewTab = true
         static let alwaysOpenFilesInSplit = false
         static let browserLinkBehavior = BrowserLinkBehavior.ask

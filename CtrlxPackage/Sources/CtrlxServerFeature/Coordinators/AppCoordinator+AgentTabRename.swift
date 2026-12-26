@@ -49,6 +49,7 @@ extension AppCoordinator {
             let next = (windowRenameRevisions[winUUID] ?? 0) &+ 1
             windowRenameRevisions[winUUID] = next
             windowRenameTitles[winUUID] = name
+            agentTabAutoTitleCoordinator?.cancel(windowID: winUUID)
             committedRevision = (winUUID, next)
         } else {
             committedRevision = nil
