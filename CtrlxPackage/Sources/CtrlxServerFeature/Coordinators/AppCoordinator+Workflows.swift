@@ -195,7 +195,7 @@ extension AppCoordinator {
                     observation.isStartupSplashSkeleton = entry.isStartupSplashSkeleton
                     return observation
                 }
-            }, schedule: { await runner.schedule(runID: $0) }, checkInputOwner: { [weak self] id in try await self?.checkAgentMessageOccupancy(id) }, synchronizeEvents: { [weak self] id in
+            }, schedule: { await runner.schedule(runID: $0) }, onRunEnded: { await runner.clearBusyWaits(for: $0) }, checkInputOwner: { [weak self] id in try await self?.checkAgentMessageOccupancy(id) }, synchronizeEvents: { [weak self] id in
                 guard let self else { throw AgentWorkflowInspectionUnavailable() }
                 try await synchronizeWorkflowEvents(id, allowingStoppedReplay: true)
             }, resumeStep: { invocation, instance in

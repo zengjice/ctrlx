@@ -325,6 +325,222 @@ struct AgentWorkflowRunnerTests {
         }
         #expect(run.issue?.contains(cause) == true)
         #expect(run.invocations[0].status == .pending)
+        #expect(run.status == (readiness == .busy || readiness == .unavailable ? .running : .paused))
         await runner.shutdown()
+    }
+
+    @Test
+    func busyTargetWaitsWithoutPausingAndDeliversOnceReady() async throws {
+        let fixture = try await fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let readiness = LockIsolated<AgentWorkflowReadiness>(.busy)
+        let inspections = LockIsolated(0)
+        let probe = WorkflowDeliveryProbe()
+        let runner = AgentWorkflowRunner(
+            store: fixture.store,
+            transport: .init(inspect: { original in
+                inspections.withValue { $0 += 1 }
+                var live = original
+                live.readiness = readiness.value
+                return live
+            }, prepare: { _, _ in }, write: { invocation, _ in
+                await probe.written(invocation, persistedStatus: .writing)
+            }),
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let service = AgentWorkflowService(
+            store: fixture.store,
+            scan: { _ in
+                fixture.run.instances.enumerated().map { index, instance in
+                    var observed = AgentWorkflowObservation(instance)
+                    if index == 0 {
+                        observed.readiness = readiness.value
+                    }
+                    return observed
+                }
+            },
+            schedule: { await runner.schedule(runID: $0) },
+            now: { now }
+        )
+
+        await runner.schedule(runID: fixture.run.id)
+        try await waitUntil { try await fixture.store.snapshot().runs[0].issue != nil }
+        try await Task.sleep(for: .milliseconds(25))
+        let waiting = try await fixture.store.snapshot().runs[0]
+        #expect(waiting.status == .running)
+        #expect(waiting.instances[0].readiness == .busy)
+        #expect(waiting.issue?.contains("Waiting for Agent") == true)
+        #expect(waiting.issue?.contains("still working") == true)
+        #expect(waiting.invocations[0].status == .pending)
+        #expect(await probe.writes.isEmpty)
+        let inspectionsWhileBusy = inspections.value
+        #expect(inspectionsWhileBusy == 1)
+
+        // Monitor poll while still busy keeps waiting without spinning or pausing.
+        try await service.checkActiveRuns()
+        try await Task.sleep(for: .milliseconds(20))
+        let stillWaiting = try await fixture.store.snapshot().runs[0]
+        #expect(stillWaiting.status == .running)
+        #expect(stillWaiting.issue?.contains("still working") == true)
+        #expect(inspections.value == inspectionsWhileBusy)
+        #expect(await probe.writes.isEmpty)
+
+        // Once the Agent finishes working and becomes ready, monitor resumes handoff automatically.
+        readiness.setValue(.ready)
+        try await service.checkActiveRuns()
+        try await waitUntil { await probe.writes.count == 1 }
+        let delivered = try await fixture.store.snapshot().runs[0]
+        #expect(delivered.status == .running)
+        #expect(delivered.issue == nil)
+        #expect(delivered.invocations[0].status == .awaitingAcceptance)
+
+        await runner.shutdown()
+        await service.shutdown()
+    }
+
+    @Test
+    func staleBusyCatalogStateStillInspectsAndHandsOffSameAgentImmediatelyWhenReady() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-same-agent-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hostID = UUID()
+        let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("workflow.json"), hostID: hostID, inputGate: .init())
+        let instance = try #require(await store.reconcile([.init(
+            pluginID: "antigravity",
+            processID: 42,
+            processRuntimeID: "runtime-42",
+            workspacePane: .init(serverID: "tmux", sessionID: UUID(), windowID: UUID(), paneID: UUID()),
+            paneID: "%1",
+            conversationID: "conv-1",
+            displayName: "Same Agent",
+            workingDirectory: "/work",
+            capabilities: .init(maximumInputBytes: 100_000),
+            readiness: .ready
+        )]).first)
+        let step1 = AgentWorkflowNode(name: "Step 1", agentInstanceID: instance.id)
+        let step2 = AgentWorkflowNode(name: "Step 2", agentInstanceID: instance.id)
+        let definition = try await store.saveDefinition(.init(
+            name: "Same-agent sequential",
+            hostID: hostID,
+            nodes: [step1, step2],
+            edges: [.init(source: step1.id, target: step2.id)],
+            entryNodeID: step1.id
+        ), expectedRevision: nil)
+        let run = try await store.start(
+            definitionID: definition.id,
+            expectedRevision: definition.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600)
+        )
+        let probe = WorkflowDeliveryProbe()
+        let runner = AgentWorkflowRunner(
+            store: store,
+            transport: .init(inspect: { original in
+                var ready = original
+                ready.readiness = .ready
+                return ready
+            }, prepare: { _, _ in }, write: { invocation, _ in
+                await probe.written(invocation, persistedStatus: .writing)
+            }),
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        await runner.schedule(runID: run.id)
+        try await waitUntil { await probe.writes.count == 1 }
+        let first = try #require(await probe.writes.first)
+        try await runner.accepted(runID: run.id, invocationID: first.id, instance: instance, nativeTurnID: "turn-1")
+
+        // Simulate a periodic catalog scan while Step 1 was running that left readiness == .busy.
+        var busyObservation = AgentWorkflowObservation(instance)
+        busyObservation.readiness = .busy
+        _ = try await store.reconcile([busyObservation])
+        #expect(try await store.snapshot().runs[0].instances[0].readiness == .busy)
+
+        // Step 1 succeeds and live transport is now ready: Step 2 must deliver immediately without waiting for another monitor tick.
+        try await runner.succeeded(
+            runID: run.id,
+            result: .init(invocationID: first.id, nativeTurnID: "turn-1", text: "Step 1 done", completedAt: now),
+            instance: instance
+        )
+        try await waitUntil { await probe.writes.count == 2 }
+        let second = await probe.writes[1]
+        #expect(second.nodeID == step2.id)
+        #expect(try await store.snapshot().runs[0].status == .running)
+        await runner.shutdown()
+    }
+
+    @Test("R3: Ending and deleting a run while waiting on a busy Agent releases busyWaits without extra schedules")
+    func endingAndDeletingBusyWaitingRunReleasesBusyWaits() async throws {
+        let fixture = try await fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let runner = AgentWorkflowRunner(
+            store: fixture.store,
+            transport: .init(inspect: { original in
+                var busy = original
+                busy.readiness = .busy
+                return busy
+            }, prepare: { _, _ in Issue.record("Busy input must not be prepared") }, write: { _, _ in Issue.record("Busy input must not be written") }),
+            now: { now },
+            onFailure: { Issue.record(Comment(rawValue: $0)) }
+        )
+        let scheduled = LockIsolated<[UUID]>([])
+        let service = AgentWorkflowService(
+            store: fixture.store,
+            scan: { _ in
+                fixture.run.instances.map { instance in
+                    var observed = AgentWorkflowObservation(instance)
+                    observed.readiness = .busy
+                    return observed
+                }
+            },
+            schedule: { id in
+                scheduled.withValue { $0.append(id) }
+                await runner.schedule(runID: id)
+            },
+            onRunEnded: { id in
+                await runner.clearBusyWaits(for: id)
+            },
+            now: { now }
+        )
+
+        await runner.schedule(runID: fixture.run.id)
+        try await waitUntil { await runner.busyWaitRunIDs.contains(fixture.run.id) }
+        let waiting = try await fixture.store.snapshot().runs[0]
+        #expect(waiting.status == .running)
+        #expect(scheduled.value.isEmpty)
+
+        let ended = try await service.end(runID: waiting.id, expectedRevision: waiting.revision)
+        #expect(ended.status == .ended)
+        #expect(await runner.busyWaitRunIDs.isEmpty)
+        #expect(scheduled.value.isEmpty)
+
+        try await service.deleteRun(id: ended.id, expectedRevision: ended.revision)
+        #expect(try await fixture.store.snapshot().runs.isEmpty)
+        #expect(await runner.busyWaitRunIDs.isEmpty)
+        #expect(scheduled.value.isEmpty)
+
+        // Even if a run ends directly in the store without onRunEnded, the next runner pump prunes stale busyWaits.
+        let readyObservations = fixture.run.instances.map { instance -> AgentWorkflowObservation in
+            var observed = AgentWorkflowObservation(instance)
+            observed.readiness = .ready
+            return observed
+        }
+        _ = try await fixture.store.reconcile(readyObservations)
+        let secondRun = try await fixture.store.start(
+            definitionID: fixture.run.definition.id,
+            expectedRevision: fixture.run.definition.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600)
+        )
+        await runner.schedule(runID: secondRun.id)
+        try await waitUntil { await runner.busyWaitRunIDs.contains(secondRun.id) }
+        _ = try await fixture.store.update(runID: secondRun.id) { $0.end() }
+        await runner.schedule(runID: UUID())
+        try await waitUntil { await runner.busyWaitRunIDs.isEmpty }
+
+        await runner.shutdown()
+        await service.shutdown()
     }
 }

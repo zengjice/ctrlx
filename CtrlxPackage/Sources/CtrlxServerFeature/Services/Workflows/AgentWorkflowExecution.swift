@@ -1021,13 +1021,17 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
-    mutating func waitForAgent(_ instance: AgentWorkflowInstance, reason: String) {
+    mutating func waitForAgent(
+        _ instance: AgentWorkflowInstance,
+        reason: String,
+        readiness: AgentWorkflowReadiness = .unavailable
+    ) {
         guard
             !run.status.isTerminal,
             let index = run.instances.firstIndex(where: { $0.matchesBinding(instance) }) else { return }
         let issue = run.status == .paused ? run.issue : "Waiting for Agent: \(instance.displayName). \(reason)"
-        guard run.instances[index].readiness != .unavailable || run.issue != issue else { return }
-        run.instances[index].readiness = .unavailable
+        guard run.instances[index].readiness != readiness || run.issue != issue else { return }
+        run.instances[index].readiness = readiness
         run.issue = issue
         changed()
     }
@@ -1036,6 +1040,13 @@ struct AgentWorkflowExecution: Sendable {
     mutating func refreshBindings(instances: [AgentWorkflowInstance]) throws -> String? {
         var replacements: [AgentWorkflowInstance] = []
         var waiting: [String] = []
+        var busyWaiting: [String] = []
+        let currentRun = run
+        let pendingAgentIDs = Set(
+            currentRun.invocations
+                .filter { $0.status == .pending }
+                .compactMap { currentRun.instance(for: $0)?.agentID }
+        )
         for id in run.definition.agentInstanceIDs {
             if run.definition.agentLaunchSpecs?[id] != nil, run.definition.instance(for: id, in: run.instances) == nil {
                 continue
@@ -1055,6 +1066,8 @@ struct AgentWorkflowExecution: Sendable {
             }
             if live.readiness == .unavailable {
                 waiting.append(live.displayName)
+            } else if live.readiness == .busy, pendingAgentIDs.contains(live.agentID) {
+                busyWaiting.append(live.displayName)
             }
             replacements.append(live)
         }
@@ -1069,7 +1082,13 @@ struct AgentWorkflowExecution: Sendable {
                 updated = true
             }
         }
-        let issue = waiting.isEmpty ? nil : "Waiting for Agent: \(waiting.joined(separator: "; ")). Resume the Agent in its existing tab; the workflow will continue automatically."
+        let issue: String? = if !waiting.isEmpty {
+            "Waiting for Agent: \(waiting.joined(separator: "; ")). Resume the Agent in its existing tab; the workflow will continue automatically."
+        } else if !busyWaiting.isEmpty {
+            "Waiting for Agent: \(busyWaiting.joined(separator: "; ")). The Agent is still working."
+        } else {
+            nil
+        }
         if run.status != .paused {
             if run.issue != issue {
                 run.issue = issue

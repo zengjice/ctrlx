@@ -735,6 +735,301 @@ class AntigravityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.sidecar.cli({'configRoot': str(managed), 'commandPath': 'relative-agy'}, ['plugin', 'list'])
 
+    def test_stop_settles_as_workflow_only_when_closed_by_subsequent_explicit_user_input(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifact = root / 'brain' / 'conversation'
+            artifact.mkdir(parents=True)
+            file = artifact / 'transcript.jsonl'
+            user1 = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nWorkflow task\n</USER_REQUEST>')
+            reply1 = dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Turn 1 report')
+            user2 = dict(step_index=2, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nManual follow-up\n</USER_REQUEST>')
+            reply2 = dict(step_index=3, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Turn 2 answer')
+
+            def write(rows):
+                file.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+
+            write([user1, reply1, user2])
+            connection = sqlite3.connect(root / 'conversation_summaries.db')
+            connection.execute('CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time)')
+            connection.execute(
+                'INSERT INTO conversation_summaries VALUES(?,?,?,?,?)',
+                ('conversation', 'CASCADE_RUN_STATUS_RUNNING', 1, 3, 'second'),
+            )
+            connection.commit()
+
+            # Turn 2 already has an open question; Turn 1's superseded Stop must not clear it.
+            self.sidecar.QUESTIONS['%1'] = {'conversation:step-2:q1'}
+            payload = dict(
+                hookEventName='Stop',
+                conversationId='conversation',
+                nativeTurnID='step-0',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=True,
+                terminationReason='NO_TOOL_CALL',
+                answer='Turn 1 report',
+                input='Workflow task',
+                nativeTranscriptTail=self.bridge.record_boundary(reply1),
+            )
+
+            def emit():
+                self.sidecar.handle_translate_event(
+                    1,
+                    dict(
+                        context={'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'},
+                        payload=payload,
+                    ),
+                )
+                return self.results[-1]
+
+            event = emit()
+            self.assertIsNotNone(event)
+            self.assertEqual(event['workflow']['kind'], 'stopCandidate')
+            self.assertEqual(event['workflow']['nativeTurnID'], 'step-0')
+            self.assertEqual(event['workflow']['text'], 'Turn 1 report')
+            self.assertFalse(event['workflow']['hasPendingWork'])
+            self.assertNotIn('state', event)
+            self.assertNotIn('notification', event)
+            self.assertNotIn('allQuestionsResolved', event)
+            self.assertNotIn('resolvedQuestionIDs', event)
+            self.assertEqual(self.sidecar.QUESTIONS['%1'], {'conversation:step-2:q1'})
+
+            # Remains verifiable even after Turn 2 finishes and summary returns to IDLE with higher step_count.
+            write([user1, reply1, user2, reply2])
+            connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0,step_count=4")
+            connection.commit()
+            event_after = emit()
+            self.assertIsNotNone(event_after)
+            self.assertEqual(event_after['workflow']['kind'], 'stopCandidate')
+            self.assertEqual(event_after['workflow']['text'], 'Turn 1 report')
+            self.assertNotIn('state', event_after)
+            self.assertNotIn('notification', event_after)
+
+            # Hook continuation (SYSTEM_MESSAGE or SYSTEM_SDK) between reply1 and user2 MUST stay rejected.
+            for continuation in (
+                dict(step_index=2, type='SYSTEM_MESSAGE', content='Hook continued'),
+                dict(step_index=2, type='USER_INPUT', source='SYSTEM_SDK', content='Hook injected'),
+            ):
+                with self.subTest(continuation=continuation['type']):
+                    write([
+                        user1,
+                        reply1,
+                        continuation,
+                        dict(step_index=3, type='USER_INPUT', source='USER_EXPLICIT', content='Later input'),
+                    ])
+                    connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING',not_fully_idle=1,step_count=4")
+                    connection.commit()
+                    self.assertIsNone(emit())
+
+            # Terminal ERROR closed by a subsequent USER_EXPLICIT (gap 2 for omitted error step) also settles workflow-only.
+            (root / 'conversations').mkdir()
+            native = sqlite3.connect(root / 'conversations/conversation.db')
+            native.execute('CREATE TABLE steps(idx,step_type,status,step_payload)')
+            native.execute('INSERT INTO steps VALUES(?,?,?,?)', (1, 17, 3, b'Agent execution terminated: Turn 1 error'))
+            native.commit()
+            write([user1, dict(step_index=2, type='USER_INPUT', source='USER_EXPLICIT', content='Manual retry')])
+            connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING',not_fully_idle=1,step_count=3")
+            connection.commit()
+            error_payload = dict(
+                hookEventName='Stop',
+                conversationId='conversation',
+                nativeTurnID='step-0',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=True,
+                terminationReason='ERROR',
+                error='Turn 1 error',
+                answer='',
+                input='Workflow task',
+                nativeTranscriptTail=self.bridge.record_boundary(user1),
+            )
+            self.sidecar.handle_translate_event(
+                1,
+                dict(
+                    context={'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'},
+                    payload=error_payload,
+                ),
+            )
+            failed_event = self.results[-1]
+            self.assertIsNotNone(failed_event)
+            self.assertEqual(failed_event['workflow']['kind'], 'failed')
+            self.assertEqual(failed_event['workflow']['text'], 'Turn 1 error')
+            self.assertNotIn('state', failed_event)
+            self.assertNotIn('notification', failed_event)
+            native.close()
+            connection.close()
+
+    def test_settled_stop_rejects_missing_or_corrupted_steps_and_truncated_replies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifact = root / 'brain' / 'conversation'
+            artifact.mkdir(parents=True)
+            file = artifact / 'transcript.jsonl'
+            connection = sqlite3.connect(root / 'conversation_summaries.db')
+            connection.execute('CREATE TABLE conversation_summaries(conversation_id,status,not_fully_idle,step_count,last_modified_time)')
+            connection.execute(
+                'INSERT INTO conversation_summaries VALUES(?,?,?,?,?)',
+                ('conversation', 'CASCADE_RUN_STATUS_RUNNING', 1, 5, 'r1'),
+            )
+            connection.commit()
+
+            def emit_stop(tail_row, answer, mode='superseded', step_count=None):
+                if mode == 'idle':
+                    connection.execute(
+                        "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0,step_count=?",
+                        (step_count if step_count is not None else tail_row['step_index'] + 1,),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING',not_fully_idle=1,step_count=?",
+                        (step_count if step_count is not None else tail_row['step_index'] + 2,),
+                    )
+                connection.commit()
+                payload = dict(
+                    hookEventName='Stop',
+                    conversationId='conversation',
+                    nativeTurnID='step-0',
+                    transcriptPath=str(file),
+                    artifactDirectoryPath=str(artifact),
+                    fullyIdle=True,
+                    terminationReason='NO_TOOL_CALL',
+                    answer=answer,
+                    input='Original task',
+                    nativeTranscriptTail=self.bridge.record_boundary(tail_row),
+                )
+                self.sidecar.handle_translate_event(
+                    1,
+                    dict(
+                        context={'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'},
+                        payload=payload,
+                    ),
+                )
+                return self.results[-1]
+
+            def assert_idle_only_without_workflow(event):
+                self.assertIsNotNone(event)
+                self.assertEqual(event['state'], {'doneWorking': {'summary': None}})
+                self.assertTrue(event['allQuestionsResolved'])
+                self.assertEqual(event['notification']['body'], 'Finished working')
+                self.assertNotIn('workflow', event)
+                self.assertNotIn('emptyStopTurn', event)
+
+            user0 = dict(step_index=0, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nOriginal task\n</USER_REQUEST>')
+            reply1 = dict(step_index=1, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Original answer')
+            reply3 = dict(step_index=3, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Follow-up answer')
+            user4 = dict(step_index=4, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nNext\n</USER_REQUEST>')
+
+            # R1: Missing step 2 (0 -> 1 -> 3 -> 4) must never produce workflow handoff in either mode.
+            file.write_text(''.join(json.dumps(r) + '\n' for r in [user0, reply1, reply3, user4]))
+            self.assertIsNone(emit_stop(reply3, 'Follow-up answer', mode='superseded', step_count=5))
+            file.write_text(''.join(json.dumps(r) + '\n' for r in [user0, reply1, reply3]))
+            assert_idle_only_without_workflow(emit_stop(reply3, 'Follow-up answer', mode='idle', step_count=4))
+
+            # R1/R4: Corrupted JSON line, oversized (>2 MiB) line, unknown type, or USER_* source on non-input
+            # never produce workflow handoff, while a verified IDLE stop still restores live pane idle state.
+            bad_middle_lines = [
+                '{corrupted-json-line\n',
+                json.dumps(dict(step_index=2, type='GENERIC', content='x' * (3 * 1024 * 1024))) + '\n',
+                json.dumps(dict(step_index=2, type='UNKNOWN_RECORD', content='opaque')) + '\n',
+                json.dumps(dict(step_index=2, type='GENERIC', source='USER_EXPLICIT', content='misclassified')) + '\n',
+            ]
+            for middle in bad_middle_lines:
+                with self.subTest(middle=middle[:40]):
+                    file.write_text(
+                        json.dumps(user0) + '\n'
+                        + json.dumps(reply1) + '\n'
+                        + middle
+                        + json.dumps(reply3) + '\n'
+                        + json.dumps(user4) + '\n'
+                    )
+                    self.assertIsNone(emit_stop(reply3, 'Follow-up answer', mode='superseded', step_count=5))
+                    file.write_text(
+                        json.dumps(user0) + '\n'
+                        + json.dumps(reply1) + '\n'
+                        + middle
+                        + json.dumps(reply3) + '\n'
+                    )
+                    assert_idle_only_without_workflow(emit_stop(reply3, 'Follow-up answer', mode='idle', step_count=4))
+
+            # R4: A large 3 MiB GENERIC tool record in a non-idle turn still waits (returns None);
+            # once IDLE with matching step_count, it restores doneWorking without workflow evidence.
+            user2 = dict(step_index=2, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nManual follow-up\n</USER_REQUEST>')
+            big_tool = dict(step_index=3, type='GENERIC', content='x' * (3 * 1024 * 1024))
+            reply4 = dict(step_index=4, type='PLANNER_RESPONSE', source='MODEL', status='DONE', content='Manual answer')
+            file.write_text(''.join(json.dumps(r) + '\n' for r in [user0, reply1, user2, big_tool, reply4]))
+            t2_payload = dict(
+                hookEventName='Stop',
+                conversationId='conversation',
+                nativeTurnID='step-2',
+                transcriptPath=str(file),
+                artifactDirectoryPath=str(artifact),
+                fullyIdle=True,
+                terminationReason='NO_TOOL_CALL',
+                answer='Manual answer',
+                input='Manual follow-up',
+                nativeTranscriptTail=self.bridge.record_boundary(reply4),
+            )
+            connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING',not_fully_idle=1,step_count=5")
+            connection.commit()
+            self.sidecar.handle_translate_event(
+                1,
+                dict(context={'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'}, payload=t2_payload),
+            )
+            self.assertIsNone(self.results[-1])
+            connection.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0,step_count=5")
+            connection.commit()
+            self.sidecar.handle_translate_event(
+                1,
+                dict(context={'TMUX_PANE': '%1', 'CTRLX_INGRESS_ACK': '1', 'CTRLX_WORKFLOW_VERSION': '1'}, payload=t2_payload),
+            )
+            assert_idle_only_without_workflow(self.results[-1])
+
+            # R2: Truncated content or tool_calls never produces workflow handoff even when payload carries partial or empty answer.
+            for truncated_fields in (['content'], ['tool_calls']):
+                truncated_reply = dict(
+                    step_index=1,
+                    type='PLANNER_RESPONSE',
+                    source='MODEL',
+                    status='DONE',
+                    content='Partial',
+                    tool_calls=[],
+                    truncated_fields=truncated_fields,
+                )
+                user2 = dict(step_index=2, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nFollow up\n</USER_REQUEST>')
+                file.write_text(''.join(json.dumps(r) + '\n' for r in [user0, truncated_reply]))
+                self.assertEqual(self.bridge.current_turn(file)[1], '')
+                for claimed_answer in ('Partial', ''):
+                    with self.subTest(truncated=truncated_fields, answer=claimed_answer, mode='idle'):
+                        assert_idle_only_without_workflow(emit_stop(truncated_reply, claimed_answer, mode='idle', step_count=2))
+                file.write_text(''.join(json.dumps(r) + '\n' for r in [user0, truncated_reply, user2]))
+                for claimed_answer in ('Partial', ''):
+                    with self.subTest(truncated=truncated_fields, answer=claimed_answer, mode='superseded'):
+                        self.assertIsNone(emit_stop(truncated_reply, claimed_answer, mode='superseded', step_count=3))
+
+            # R2 preserved path: truncating only "thinking" remains a valid complete reply in both modes.
+            thinking_only = dict(
+                step_index=1,
+                type='PLANNER_RESPONSE',
+                source='MODEL',
+                status='DONE',
+                content='Complete answer',
+                tool_calls=[],
+                truncated_fields=['thinking'],
+            )
+            user2 = dict(step_index=2, type='USER_INPUT', source='USER_EXPLICIT', content='<USER_REQUEST>\nFollow up\n</USER_REQUEST>')
+            file.write_text(''.join(json.dumps(r) + '\n' for r in [user0, thinking_only]))
+            self.assertEqual(self.bridge.current_turn(file)[1], 'Complete answer')
+            idle_event = emit_stop(thinking_only, 'Complete answer', mode='idle', step_count=2)
+            self.assertIsNotNone(idle_event)
+            self.assertEqual(idle_event['workflow']['text'], 'Complete answer')
+            file.write_text(''.join(json.dumps(r) + '\n' for r in [user0, thinking_only, user2]))
+            superseded_event = emit_stop(thinking_only, 'Complete answer', mode='superseded', step_count=3)
+            self.assertIsNotNone(superseded_event)
+            self.assertEqual(superseded_event['workflow']['text'], 'Complete answer')
+            self.assertNotIn('state', superseded_event)
+            connection.close()
+
     def test_bundle_matches_canonical_plugin(self):
         bundled = ROOT.parents[1]/'CtrlxPackage/Sources/CtrlxServerFeature/PluginBundles/plugins/antigravity'
         for name in ('plugin.json','bin/sidecar','scripts/hook.py','README.md'):

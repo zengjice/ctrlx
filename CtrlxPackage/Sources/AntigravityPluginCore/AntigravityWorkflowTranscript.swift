@@ -8,6 +8,8 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
     private let nativeTurnID: String
     private var candidate: String
     private var reading = false
+    private var expectedStepIndex: Int?
+    private var turnCorrupted = false
     private var answer: String?
     private var activityLog: AgentTurnActivityLog?
     private var hasNativeExecution = false
@@ -26,7 +28,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
     }
 
     public var recoveredCompletion: AgentWorkflowTranscriptOutcome? {
-        guard !candidate.isEmpty, answer == candidate else { return nil }
+        guard !turnCorrupted, !candidate.isEmpty, answer == candidate else { return nil }
         return .succeeded(candidate)
     }
 
@@ -94,20 +96,41 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
         let entry = try JSONDecoder().decode(Entry.self, from: line)
         if entry.type == "USER_INPUT" {
             if entry.source == "SYSTEM_SDK" {
-                if reading {
-                    answer = nil
+                guard reading else { return nil }
+                guard let step = entry.step_index, step == expectedStepIndex else {
+                    invalidateTurn()
+                    return nil
+                }
+                expectedStepIndex = step + 1
+                answer = nil
+                return nil
+            }
+            if let matched = try input(line), matched.id == nativeTurnID {
+                reading = true
+                turnCorrupted = false
+                answer = nil
+                if let step = entry.step_index {
+                    expectedStepIndex = step + 1
+                } else {
+                    invalidateTurn()
                 }
                 return nil
             }
-            reading = try input(line)?.id == nativeTurnID
             if reading {
-                answer = nil
+                if let step = entry.step_index, step == expectedStepIndex {
+                    reading = false
+                    expectedStepIndex = nil
+                } else {
+                    invalidateTurn()
+                }
             }
             return nil
         }
         guard reading else { return nil }
-        if entry.type == "PLANNER_RESPONSE" {
-            answer = entry.status == "DONE" && (entry.tool_calls?.isEmpty ?? true) ? entry.content : nil
+        let truncated = entry.truncated_fields ?? []
+        if entry.type == "PLANNER_RESPONSE", truncated.contains("tool_calls") {
+            hasNativeExecution = true
+            activityLog?.recordExecution()
         }
         for (index, tool) in (entry.tool_calls ?? []).enumerated() {
             hasNativeExecution = true
@@ -124,7 +147,30 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
                 activityLog?.record(id: "step-\(step)-tool-\(index)", kind: kind, text: tool.summary, timestamp: AgentTurnActivity.parseTimestamp(entry.created_at))
             }
         }
+        guard
+            let step = entry.step_index,
+            step == expectedStepIndex,
+            AntigravityNativeReplyReader.knownNonInputRecordTypes.contains(entry.type),
+            entry.source.map({ !$0.isEmpty && !$0.hasPrefix("USER_") }) ?? true else {
+            invalidateTurn()
+            return nil
+        }
+        expectedStepIndex = step + 1
+        if entry.type == "PLANNER_RESPONSE" {
+            let isComplete = entry.status == "DONE"
+                && (entry.tool_calls?.isEmpty ?? true)
+                && !truncated.contains("content")
+                && !truncated.contains("tool_calls")
+            answer = isComplete ? entry.content : nil
+        }
         return recoveredCompletion
+    }
+
+    private mutating func invalidateTurn() {
+        turnCorrupted = true
+        answer = nil
+        reading = false
+        expectedStepIndex = nil
     }
 
     private struct Entry: Decodable {
@@ -135,6 +181,7 @@ public struct AntigravityWorkflowTranscript: AgentWorkflowTranscriptParser {
         let created_at: String?
         let content: String?
         let tool_calls: [Tool]?
+        let truncated_fields: [String]?
     }
 
     private struct Tool: Decodable {

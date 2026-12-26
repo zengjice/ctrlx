@@ -43,7 +43,7 @@ struct AntigravityTests {
     func systemSDKInputDoesNotEndTheExplicitTurnOrBecomeASubmission() throws {
         var parser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "Final")
         _ = try parser.consume(row(0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Task"))
-        let injection = try row(1, type: "USER_INPUT", source: "SYSTEM_SDK", content: "Injected context")
+        let injection = try row(2, type: "USER_INPUT", source: "SYSTEM_SDK", content: "Injected context")
         #expect(try parser.submittedTurnID(in: injection) == nil)
         #expect(try parser.submittedInput(in: injection) == nil)
         _ = try parser.consume(row(1, type: "PLANNER_RESPONSE", content: "Proposal"))
@@ -51,10 +51,74 @@ struct AntigravityTests {
         _ = try parser.consume(injection)
         #expect(parser.recoveredCompletion == nil)
         _ = parser.updateCandidate("Final")
-        #expect(try parser.consume(row(2, type: "PLANNER_RESPONSE", content: "Final")) == .succeeded("Final"))
-        _ = try parser.consume(row(3, type: "USER_INPUT", source: "USER_IMPLICIT", content: "Child"))
-        _ = try parser.consume(row(4, type: "PLANNER_RESPONSE", content: "Child answer"))
+        #expect(try parser.consume(row(3, type: "PLANNER_RESPONSE", content: "Final")) == .succeeded("Final"))
+        _ = try parser.consume(row(4, type: "USER_INPUT", source: "USER_IMPLICIT", content: "Child"))
+        _ = try parser.consume(row(5, type: "PLANNER_RESPONSE", content: "Child answer"))
         #expect(parser.updateCandidate("Child answer") == nil)
+    }
+
+    @Test("R1/R2: AntigravityWorkflowTranscript rejects step gaps, misclassified records, and truncated content or tool calls while preserving thinking-only truncation")
+    func transcriptRejectsStepGapsMisclassifiedRecordsAndTruncatedReplies() throws {
+        // R1: Missing step 2 (0 -> 1 -> 3 -> 4) must not attribute step 3 to step-0.
+        var gapParser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "Follow-up answer")
+        _ = try gapParser.consume(row(0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Original"))
+        _ = try gapParser.consume(row(1, type: "PLANNER_RESPONSE", content: "Original reply"))
+        _ = try gapParser.consume(row(3, type: "PLANNER_RESPONSE", content: "Follow-up answer"))
+        _ = try gapParser.consume(row(4, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Next"))
+        #expect(gapParser.recoveredCompletion == nil)
+
+        // R1: Missing step right before closing USER_INPUT (0 -> 1 -> 3) also invalidates step-0.
+        var closingGapParser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "Original reply")
+        _ = try closingGapParser.consume(row(0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Original"))
+        _ = try closingGapParser.consume(row(1, type: "PLANNER_RESPONSE", content: "Original reply"))
+        _ = try closingGapParser.consume(row(3, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Next"))
+        #expect(closingGapParser.recoveredCompletion == nil)
+
+        // R1: Unknown record type or USER_* source on non-input fails closed.
+        for badRow in [
+            try row(2, type: "UNKNOWN_RECORD", source: "MODEL", content: "opaque"),
+            try row(2, type: "GENERIC", source: "USER_EXPLICIT", content: "misclassified"),
+        ] {
+            var badTypeParser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "Follow-up")
+            _ = try badTypeParser.consume(row(0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Original"))
+            _ = try badTypeParser.consume(row(1, type: "PLANNER_RESPONSE", content: "First"))
+            _ = try badTypeParser.consume(badRow)
+            _ = try badTypeParser.consume(row(3, type: "PLANNER_RESPONSE", content: "Follow-up"))
+            #expect(badTypeParser.recoveredCompletion == nil)
+        }
+
+        // R2: Truncated content or tool_calls never yields a completion; truncated tool_calls records execution evidence.
+        for field in ["content", "tool_calls"] {
+            var truncatedParser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "Partial")
+            _ = try truncatedParser.consume(row(0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Task"))
+            let truncatedLine = try JSONSerialization.data(withJSONObject: [
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "Partial",
+                "tool_calls": [],
+                "truncated_fields": [field],
+            ])
+            #expect(try truncatedParser.consume(truncatedLine) == nil)
+            #expect(truncatedParser.recoveredCompletion == nil)
+            #expect(truncatedParser.recordedExecutionActivity == (field == "tool_calls"))
+        }
+
+        // R2 preserved path: thinking-only truncation still produces a valid completion.
+        var thinkingParser = AntigravityWorkflowTranscript(nativeTurnID: "step-0", candidate: "Complete")
+        _ = try thinkingParser.consume(row(0, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Task"))
+        let thinkingLine = try JSONSerialization.data(withJSONObject: [
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "Complete",
+            "tool_calls": [],
+            "truncated_fields": ["thinking"],
+        ])
+        #expect(try thinkingParser.consume(thinkingLine) == .succeeded("Complete"))
+        #expect(thinkingParser.recoveredCompletion == .succeeded("Complete"))
     }
 
     @Test

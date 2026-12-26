@@ -8,6 +8,7 @@ actor AgentWorkflowService {
     private let scan: @Sendable ([AgentWorkflowInstance]) async throws -> [AgentWorkflowObservation]
     private let checkInputOwner: @Sendable (AgentID) async throws -> Void
     private let schedule: @Sendable (UUID) async -> Void
+    private let onRunEnded: @Sendable (UUID) async -> Void
     private let synchronizeEvents: @Sendable (UUID) async throws -> Void
     private let resumeStep: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void
     private let performCheckIn: @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance, AgentWorkflowTerminalTransport.CheckInRequest) async throws -> AgentWorkflowTerminalTransport.CheckInOutcome
@@ -42,6 +43,7 @@ actor AgentWorkflowService {
         store: AgentWorkflowStore,
         scan: @escaping @Sendable ([AgentWorkflowInstance]) async throws -> [AgentWorkflowObservation],
         schedule: @escaping @Sendable (UUID) async -> Void,
+        onRunEnded: @escaping @Sendable (UUID) async -> Void = { _ in },
         checkInputOwner: @escaping @Sendable (AgentID) async throws -> Void = { _ in },
         synchronizeEvents: @escaping @Sendable (UUID) async throws -> Void = { _ in },
         resumeStep: @escaping @Sendable (AgentWorkflowInvocation, AgentWorkflowInstance) async throws -> Void = { _, _ in throw AgentWorkflowError("Workflow continuation input is unavailable.") },
@@ -77,6 +79,7 @@ actor AgentWorkflowService {
         self.store = store
         self.scan = scan
         self.schedule = schedule
+        self.onRunEnded = onRunEnded
         self.synchronizeEvents = synchronizeEvents
         self.checkInputOwner = checkInputOwner
         self.resumeStep = resumeStep
@@ -149,7 +152,7 @@ actor AgentWorkflowService {
                 run.status == .running,
                 run.invocations.contains(where: { invocation in
                     guard invocation.status == .pending, let bound = run.instance(for: invocation) else { return false }
-                    return run.instances.contains { $0.agentID == bound.agentID && $0.readiness != .unavailable }
+                    return run.instances.contains { $0.agentID == bound.agentID && $0.readiness != .unavailable && $0.readiness != .busy }
                 }) {
                 await schedule(run.id)
             }
@@ -1252,11 +1255,14 @@ actor AgentWorkflowService {
     }
 
     func end(runID: UUID, expectedRevision: Int) async throws -> AgentWorkflowRun {
-        try await store.update(runID: runID, expectedRevision: expectedRevision) { $0.end() }
+        let ended = try await store.update(runID: runID, expectedRevision: expectedRevision) { $0.end() }
+        await onRunEnded(runID)
+        return ended
     }
 
     func deleteRun(id: UUID, expectedRevision: Int) async throws {
         try await store.deleteRun(id: id, expectedRevision: expectedRevision)
+        await onRunEnded(id)
     }
 
     func acknowledgeNotification(runID: UUID, eventID: UUID) async throws {
