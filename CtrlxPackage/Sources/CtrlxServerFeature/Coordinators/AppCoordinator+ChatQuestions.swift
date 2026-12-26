@@ -1,3 +1,4 @@
+import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
 import Dependencies
@@ -23,6 +24,13 @@ extension AppCoordinator {
                 let capture = try await captureChatQuestion(instance, context: context)
                 let screen = await AgentWorkflowComposerInspection.questionScreen(capture)
                 guard screen.matchesInput(expected) else {
+                    throw AgentWorkflowError("The question changed before delivery. Check its terminal before trying again.")
+                }
+                if
+                    expected.cursorVisible,
+                    let expectedPrompt = CodexQuestionPrompt(lines: expected.lines, cursorRow: expected.cursorY, cursorColumn: expected.cursorX),
+                    expectedPrompt.count >= 1,
+                    CodexQuestionPrompt(lines: screen.lines, cursorRow: screen.cursorY, cursorColumn: screen.cursorX) != expectedPrompt {
                     throw AgentWorkflowError("The question changed before delivery. Check its terminal before trying again.")
                 }
                 let command: [String]

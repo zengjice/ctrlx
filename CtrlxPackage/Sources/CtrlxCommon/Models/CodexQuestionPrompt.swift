@@ -32,7 +32,11 @@ public struct CodexQuestionPrompt: Equatable, Sendable {
         // character in a draft, even when its cursor happens to be at column 2.
         guard composer == "›" || composer == "› Ask Codex to do anything" else { throw .unrecognizedComposer }
 
-        let footer = lines.prefix(cursorRow).suffix(8)
+        let hasBorder = cursorRow > 0
+            && cursorRow + 1 < lines.count
+            && Self.composerBorderRule(lines[cursorRow - 1]).map { $0 == Self.composerBorderRule(lines[cursorRow + 1]) } == true
+        let footerEnd = hasBorder ? cursorRow - 1 : cursorRow
+        let footer = lines.prefix(footerEnd).suffix(8)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !Self.withoutParticles($0).trimmingCharacters(in: .whitespaces).isEmpty }
         if let count = Self.questionCount(in: Array(footer)) {
@@ -136,6 +140,18 @@ public struct CodexQuestionPrompt: Equatable, Sendable {
             previousRank = rank
         }
         return true
+    }
+
+    private static func composerBorderRule(_ line: String) -> Substring? {
+        var end = line.endIndex
+        while end > line.startIndex {
+            let prev = line.index(before: end)
+            guard line[prev].isWhitespace else { break }
+            end = prev
+        }
+        let slice = line[..<end]
+        guard slice.count >= 20, slice.allSatisfy({ $0 == "─" }) else { return nil }
+        return slice
     }
 
     private static func withoutParticles(_ text: String) -> String {
