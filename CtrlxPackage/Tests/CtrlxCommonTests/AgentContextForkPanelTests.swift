@@ -340,7 +340,7 @@
             #expect(submitted?.modelSelection == nil)
         }
 
-        @Test("Fork sheet directory browser loads once without ViewThatFits oscillation across window heights", arguments: [850.0, 1_000.0])
+        @Test("Fork sheet directory browser loads once without ViewThatFits oscillation across window heights", arguments: [Double(850), Double(1_000)])
         func forkSheetDirectoryBrowserLoadsWithoutOscillation(windowHeight: Double) async throws {
             _ = NSApplication.shared
             NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))

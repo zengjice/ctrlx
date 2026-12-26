@@ -3,7 +3,6 @@ import Dependencies
 import DependenciesMacros
 import Foundation
 #if os(macOS)
-    import Darwin
     import Darwin.membership
 #endif
 

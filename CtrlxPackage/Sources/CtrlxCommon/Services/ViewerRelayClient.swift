@@ -1100,8 +1100,9 @@ final public class ViewerRelayClient {
                 self.commandSendTasks[commandMessage.id] = Task {
                     defer { self.commandSendTasks.removeValue(forKey: commandMessage.id) }
                     if case let .listSessionDirectories(spec) = commandMessage.command {
-                        do { try await self.directoryRequests.acquire(commandMessage.id, spec: spec) }
-                        catch {
+                        do {
+                            try await self.directoryRequests.acquire(commandMessage.id, spec: spec)
+                        } catch {
                             self.directoryRequests.release(commandMessage.id)
                             self.timeoutTasks.removeValue(forKey: commandMessage.id)?.cancel()
                             self.pendingCommands.removeValue(forKey: commandMessage.id)?(.failure(error))

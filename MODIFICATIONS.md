@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.58 — Workflow detail panels, faster Fork, and browser updates
+
+- Open Mac Workflow details in a non-modal panel and keep working in the
+  sidebar while inspecting a run.
+- Open the Fork sheet without waiting for directory browsing and isolate
+  directory requests from other Viewer operations.
+- Keep remote browser updates flowing when a hidden CEF context menu would
+  otherwise block them.
+- Improve Antigravity Google login fallback and daemon discovery. Verify the
+  conversation before renaming or sending Workflow input in Antigravity 1.6.4.
+
 ## 3.1.57 — Workflow tabs, Agent titles, and attention controls
 
 - Open top-level Workflows tabs, draft runs with Quick Start, and select
