@@ -499,6 +499,7 @@ struct TmuxPaneMirrorApp: App {
                 settings: coordinator.settings,
                 openRooms: {
                     coordinator.mainSidebarTab = .rooms
+                    coordinator.revealMainSidebarRequest &+= 1
                     NSApp.setActivationPolicy(.regular)
                     openWindow(id: "panes")
                     MenuBarExtraView.bringAppToFront()

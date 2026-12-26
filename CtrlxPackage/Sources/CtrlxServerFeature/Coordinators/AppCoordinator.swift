@@ -47,6 +47,9 @@
         }
 
         public var mainSidebarTab: MainSidebarTab = .rooms
+        /// Incremented when an action requires the main window's sidebar to be expanded
+        /// (e.g. `⌘⇧W`, notifications, `Open Run`, or `Show Rooms` while collapsed).
+        public var revealMainSidebarRequest = 0
         let detachedWindows = DetachedTerminalWindows()
         /// Shared unconfirmed-start store across main window, standalone window, and Agent popovers.
         let unconfirmedWorkflowStartStore = AgentWorkflowUnconfirmedStartStore()
@@ -100,6 +103,28 @@
                 workflowNavigation.openHost(route: "local", source: source)
             }
             mainSidebarTab = .workflows
+            revealMainSidebarRequest &+= 1
+        }
+
+        /// Routes to a Workflow participant's terminal pane in the owning main or
+        /// detached window without switching the main window's left sidebar tab away
+        /// from Workflows.
+        func routeToWorkflowAgentPane(
+            host: String,
+            pane: PaneState,
+            openPanesWindow: () -> Void,
+            openDetachedWindow: (UUID) -> Void
+        ) {
+            let hostID = host == "local" ? nil : host
+            detachedWindows.sourcePaneRequest = .init(hostID: hostID, pane: pane)
+            let owner = detachedWindows.owner(hostID: hostID, windowID: pane.stableWindowId)
+            if !detachedWindows.focusNativeWindow(workspaceID: owner) {
+                if let owner {
+                    openDetachedWindow(owner)
+                } else {
+                    openPanesWindow()
+                }
+            }
         }
 
         /// Tmux interaction service
@@ -669,6 +694,16 @@
 
         @ObservationIgnored
         @Dependency(DeviceNameClient.self) private var deviceNameClient
+
+        @ObservationIgnored
+        private var auxiliaryWorkflowNavigations: [ObjectIdentifier: WeakAuxiliaryWorkflowNavigation] = [:]
+
+        private final class WeakAuxiliaryWorkflowNavigation {
+            weak var value: AgentWorkflowNavigation?
+            init(_ value: AgentWorkflowNavigation) {
+                self.value = value
+            }
+        }
 
         private let logger = Logger(label: "com.jicezeng.ctrlx.coordinator")
         private let shutdownLogger = os.Logger(subsystem: "com.jicezeng.ctrlx", category: "shutdown")
@@ -7031,10 +7066,49 @@
 
         func handleRemoteHostUnpaired(_ hostId: String) {
             logger.info("Host unpaired remotely", metadata: ["hostId": "\(hostId)"])
+            let remainingRoutes = Set(["local"] + settings.pairedHosts.map(\.id).filter { $0 != hostId })
+            reconcileRemovedWorkflowHosts(availableRoutes: remainingRoutes, fallbackRoute: "local")
             viewerWorkspaceRecovery.suspend(hostId, windows: detachedWindows)
             recoveredWorkspaceDrafts.suspendRemote(hostId, editors: remoteEditorContentStore)
             remoteRoomStore?.clearRooms(for: hostId)
             settings.removeHostPairing(id: hostId)
+        }
+
+        public func makeAuxiliaryWorkflowNavigation() -> AgentWorkflowNavigation {
+            let nav = AgentWorkflowNavigation(unconfirmedStartStore: unconfirmedWorkflowStartStore)
+            nav.isRouteAvailable = { [weak self] route in
+                guard let self else { return false }
+                return route == "local" || self.settings.pairedHosts.contains { $0.id == route }
+            }
+            registerAuxiliaryWorkflowNavigation(nav)
+            return nav
+        }
+
+        public func registerAuxiliaryWorkflowNavigation(_ navigation: AgentWorkflowNavigation) {
+            auxiliaryWorkflowNavigations = auxiliaryWorkflowNavigations.filter { $0.value.value != nil }
+            auxiliaryWorkflowNavigations[ObjectIdentifier(navigation)] = WeakAuxiliaryWorkflowNavigation(navigation)
+        }
+
+        public func unregisterAuxiliaryWorkflowNavigation(_ navigation: AgentWorkflowNavigation) {
+            auxiliaryWorkflowNavigations.removeValue(forKey: ObjectIdentifier(navigation))
+        }
+
+        /// Reconciles removed remote Hosts across `workflowNavigation` and any live
+        /// auxiliary popover navigations (`MacAgentWorkflowsButton`). Blocking drafts from
+        /// auxiliary popovers whose Host disappeared are handed off to `workflowNavigation`
+        /// so the floating preservation panel keeps them accessible for copy/discard even
+        /// after the toolbar button unmounts.
+        public func reconcileRemovedWorkflowHosts(availableRoutes: Set<String>, fallbackRoute: String?) {
+            auxiliaryWorkflowNavigations = auxiliaryWorkflowNavigations.filter { $0.value.value != nil }
+            var handedOff: [AgentWorkflowNavigation.ActiveSheetStartDraft] = []
+            for box in auxiliaryWorkflowNavigations.values {
+                guard let aux = box.value else { continue }
+                handedOff.append(contentsOf: aux.extractRemovedHostDrafts(availableRoutes: availableRoutes))
+            }
+            workflowNavigation.reconcileRemovedHosts(availableRoutes: availableRoutes, fallbackRoute: fallbackRoute)
+            if !handedOff.isEmpty {
+                workflowNavigation.adoptPreservedRemovedHostDrafts(handedOff, availableRoutes: availableRoutes)
+            }
         }
 
         static func wireAgentNotes(on manager: ViewerConnectionManager, into notes: AgentNotesStore) {

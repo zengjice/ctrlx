@@ -84,6 +84,7 @@ struct AgentWorkflowStartView: View {
     @State private var importing = false
     @State private var activeImport: AgentWorkflowImageImport?
     @State private var busy = false
+    @State private var isDiscardingSheet = false
     @State private var isDismissingSheet = false
     @State private var deletingDefinition = false
     @State private var confirmingDeleteDefinition = false
@@ -280,12 +281,17 @@ struct AgentWorkflowStartView: View {
         return confirmedDirectoryFingerprint != check.fingerprint
     }
 
+    private var isDiscardingDraft: Bool {
+        navigation.isDiscardingActiveDraft || isDiscardingSheet
+    }
+
     private var startDisabled: Bool {
         definition == nil
             || busy
             || deletingDefinition
             || importing
             || !endpoint.isConnected
+            || isDiscardingDraft
             || blocksInitialStartForNewAgent
             || blocksStartForDirectoryMismatch
             || blocksStartForUnassignedRoles
@@ -314,6 +320,7 @@ struct AgentWorkflowStartView: View {
                         Divider()
                     }
                     formContent
+                        .disabled(isDiscardingDraft)
                 }
                 .navigationTitle("Start workflow")
                 .toolbar {
@@ -331,7 +338,7 @@ struct AgentWorkflowStartView: View {
                                 close()
                             }
                         }
-                        .disabled(busy)
+                        .disabled(busy || isDiscardingDraft)
                         .accessibilityIdentifier("workflow-start-close")
                     }
                 }
@@ -339,7 +346,7 @@ struct AgentWorkflowStartView: View {
             #if os(macOS)
             .frame(minWidth: 500, idealWidth: 620, minHeight: 420, idealHeight: 580)
             #endif
-            .interactiveDismissDisabled(busy || importing || !importedIDs.isEmpty || pendingStart != nil)
+            .interactiveDismissDisabled(busy || importing || !importedIDs.isEmpty || pendingStart != nil || isDiscardingDraft)
 
         case let .embedded(onOpenDetails, onEdit, _):
             VStack(spacing: 0) {
@@ -350,6 +357,7 @@ struct AgentWorkflowStartView: View {
                     Divider()
                 }
                 formContent
+                    .disabled(isDiscardingDraft)
             }
         }
     }
@@ -371,7 +379,7 @@ struct AgentWorkflowStartView: View {
                     ) { spec in
                         updateRoleAssignment(for: role.id) { $0.setLaunchSpec(spec, for: role.id) }
                     }
-                    .onAppear { navigation.registerInternalSheet(autoCreateSheetID, blocksAutoDismiss: true) }
+                    .onAppear { navigation.registerInternalSheet(autoCreateSheetID, route: endpoint.id, blocksAutoDismiss: true) }
                 }
             }
             .sheet(item: $choosingRoleAgent) { role in
@@ -434,7 +442,7 @@ struct AgentWorkflowStartView: View {
                 #if os(macOS)
                 .frame(minWidth: 480, idealWidth: 480, minHeight: 600, idealHeight: 620)
                 #endif
-                .onAppear { navigation.registerInternalSheet(creationSheetID, blocksAutoDismiss: true) }
+                .onAppear { navigation.registerInternalSheet(creationSheetID, route: endpoint.id, blocksAutoDismiss: true) }
                 .task {
                     guard let createAgent, !loadingCreation else { return }
                     loadingCreation = true
@@ -579,7 +587,7 @@ struct AgentWorkflowStartView: View {
                 guard presentationStyle.isEmbedded, pendingStart == nil else { return }
                 resetEmbeddedDraftAfterConfirmedDiscard()
             }
-            .onChange(of: navigation.dismissInternalSheetsToken) { _, _ in
+            .onChange(of: navigation.internalSheetDismissToken(for: endpoint.id)) { _, _ in
                 autoCreatingRole = nil
                 choosingRoleAgent = nil
                 showingCreation = false
@@ -613,7 +621,8 @@ struct AgentWorkflowStartView: View {
                     navigation.clearTaskFocus(for: draftKey)
                 } else {
                     persistUnconfirmedSheetStartIfNeeded()
-                    navigation.unregisterInternalSheet(sheetRegistrationID)
+                    let preserveForRemovedHost = navigation.isRouteAvailable?(endpoint.id) == false
+                    navigation.unregisterInternalSheet(sheetRegistrationID, preserveSheetDraft: preserveForRemovedHost)
                     navigation.flushQueuedExternalNavigationIfClean()
                 }
             }
@@ -665,12 +674,12 @@ struct AgentWorkflowStartView: View {
             Button("Details") { onOpenDetails() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(definition == nil || busy)
+                .disabled(definition == nil || busy || isDiscardingDraft)
                 .accessibilityIdentifier("workflow-open-configuration-details")
             Button("Edit") { onEdit() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(definition == nil || busy || !endpoint.isConnected || pendingStart != nil)
+                .disabled(definition == nil || busy || !endpoint.isConnected || pendingStart != nil || isDiscardingDraft)
                 .accessibilityIdentifier("workflow-edit-configuration")
             startButton
                 .buttonStyle(.borderedProminent)
@@ -681,35 +690,13 @@ struct AgentWorkflowStartView: View {
     }
 
     private var queuedNotificationBanner: some View {
-        HStack(spacing: 10) {
-            Symbols.bellBadgeFill.image
-                .foregroundStyle(.orange)
-            Text(
-                navigation.queuedExternalNavigation?.externalTag == nil
-                    ? "A workflow update arrived while editing this draft."
-                    : "A notification arrived while editing this draft."
-            )
-            .font(.caption)
-            .foregroundStyle(.primary)
-            Spacer(minLength: 4)
-            Button(pendingStart != nil ? "Leave & Open" : "Discard & Open") {
-                Task { await handleConfirmQueuedNotification() }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .accessibilityIdentifier("workflow-queued-notification-open")
-            Button("Stay") {
-                navigation.dismissQueuedExternalNavigation()
-            }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-            .accessibilityIdentifier("workflow-queued-notification-dismiss")
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.08))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("workflow-queued-notification-banner")
+        AgentWorkflowQueuedNotificationBanner(
+            externalTag: navigation.queuedExternalNavigation?.externalTag,
+            hasUnconfirmedStart: pendingStart != nil,
+            disabled: busy || isDiscardingDraft,
+            onOpen: { beginConfirmQueuedNotification() },
+            onStay: { navigation.dismissQueuedExternalNavigation() }
+        )
     }
 
     private var formContent: some View {
@@ -887,13 +874,13 @@ struct AgentWorkflowStartView: View {
                             Task { await discard([id]) }
                         }
                     )
-                    .disabled(busy || pendingStart != nil)
+                    .disabled(busy || pendingStart != nil || isDiscardingDraft)
                     if !input.text.isEmpty || !input.attachmentIDs.isEmpty {
                         Button("Clear task") {
                             input = .init()
                         }
                         .buttonStyle(.borderless)
-                        .disabled(busy || importing || pendingStart != nil)
+                        .disabled(busy || importing || pendingStart != nil || isDiscardingDraft)
                         .accessibilityIdentifier("workflow-start-clear-task")
                     }
                 } header: { Text("Initial task") } footer: { Text("Used for this run. The saved configuration stays available for the next task.") }
@@ -1256,8 +1243,43 @@ struct AgentWorkflowStartView: View {
         guard !presentationStyle.isEmbedded, !isDismissingSheet else { return }
         navigation.registerInternalSheet(
             sheetRegistrationID,
-            blocksAutoDismiss: hasUncommittedDraftChanges || pendingStart != nil || importing || busy
+            route: endpoint.id,
+            blocksAutoDismiss: hasUncommittedDraftChanges || pendingStart != nil || importing || busy || isDiscardingSheet
         )
+        syncSheetStartDraft()
+    }
+
+    private func syncSheetStartDraft() {
+        guard !presentationStyle.isEmbedded else { return }
+        guard !isDismissingSheet, !isDiscardingDraft else {
+            navigation.unregisterSheetStartDraft(sheetRegistrationID)
+            return
+        }
+        let activePending = unresolvedPendingStart
+        let hasUncommitted = hasUncommittedDraftChanges || importing || busy
+        let hasUnconfirmed = activePending != nil
+        guard hasUncommitted || hasUnconfirmed else {
+            navigation.unregisterSheetStartDraft(sheetRegistrationID)
+            return
+        }
+        let activePendingRequestID: UUID? = if case let .start(_, _, requestID, _, _, _, _, _, _, _, _) = activePending {
+            requestID
+        } else {
+            nil
+        }
+        let active = AgentWorkflowNavigation.ActiveStartDraft(
+            route: endpoint.id,
+            hostID: hostID,
+            definitionID: definitionID,
+            hasUncommittedChanges: hasUncommitted,
+            hasUnconfirmedStart: hasUnconfirmed,
+            ownerID: sheetRegistrationID,
+            pendingStartRequestID: activePendingRequestID
+        )
+        let stored: AgentWorkflowNavigation.StoredStartDraft? = definition.map {
+            makeStoredStartDraft(definition: $0, pendingStart: activePending)
+        }
+        navigation.registerSheetStartDraft(sheetRegistrationID, draft: active, stored: stored)
     }
 
     private var unresolvedPendingStart: ManageAgentWorkflows.Operation? {
@@ -1300,25 +1322,43 @@ struct AgentWorkflowStartView: View {
         )
     }
 
+    private func beginConfirmQueuedNotification() {
+        guard !busy, !isDiscardingDraft else { return }
+        if presentationStyle.isEmbedded {
+            guard let claimed = navigation.claimQueuedExternalNavigationForConfirmation() else { return }
+            if unresolvedPendingStart == nil {
+                lateImportGuard.abandonLateImports = true
+                activeImport = nil
+                importing = false
+            }
+            Task { await navigation.completeConfirmedNavigation(claimed) }
+            return
+        }
+        isDiscardingSheet = true
+        syncInternalSheetRegistration()
+        Task { await handleConfirmQueuedNotification() }
+    }
+
     private func handleConfirmQueuedNotification() async {
+        defer { isDiscardingSheet = false }
         let activePending = unresolvedPendingStart
         if activePending == nil {
             lateImportGuard.abandonLateImports = true
             activeImport = nil
             importing = false
         }
-        if !presentationStyle.isEmbedded {
-            if activePending != nil {
-                persistUnconfirmedSheetStartIfNeeded()
-            } else if !importedIDs.isEmpty {
-                let ids = importedIDs
-                importedIDs.removeAll()
-                await discard(ids)
-            }
-            isDismissingSheet = true
-            navigation.unregisterInternalSheet(sheetRegistrationID)
-            dismiss()
+        if activePending != nil {
+            persistUnconfirmedSheetStartIfNeeded()
+        } else if !importedIDs.isEmpty {
+            let ids = importedIDs
+            let protectedSavedIDs = Set(savedInitialInput.attachmentIDs)
+            importedIDs.removeAll()
+            input.attachmentIDs.removeAll { ids.contains($0) && !protectedSavedIDs.contains($0) }
+            await discard(ids)
         }
+        isDismissingSheet = true
+        navigation.unregisterInternalSheet(sheetRegistrationID)
+        dismiss()
         await navigation.confirmQueuedExternalNavigation()
     }
 
@@ -1455,7 +1495,8 @@ struct AgentWorkflowStartView: View {
     }
 
     private func persistEmbeddedDraftState() {
-        guard presentationStyle.isEmbedded, let definition else { return }
+        guard presentationStyle.isEmbedded, let definition, !isDiscardingDraft else { return }
+        guard !navigation.isProtectedRemovedHostDraft(for: draftKey) else { return }
         let activePending = unresolvedPendingStart
         if pendingStart != nil, activePending == nil {
             clearResolvedExternalPendingStart(syncNavigation: false)
@@ -1473,7 +1514,12 @@ struct AgentWorkflowStartView: View {
     }
 
     private func syncActiveStartDraft() {
-        guard presentationStyle.isEmbedded else { return }
+        if !presentationStyle.isEmbedded {
+            syncSheetStartDraft()
+            return
+        }
+        guard !isDiscardingDraft else { return }
+        guard !navigation.isProtectedRemovedHostDraft(for: draftKey) else { return }
         guard !shouldSuppressEmbeddedDraftRegistrationForActiveSheet else { return }
         guard isCurrentQuickStartActive else {
             if pendingStart != nil {
@@ -1483,12 +1529,18 @@ struct AgentWorkflowStartView: View {
         }
         persistEmbeddedDraftState()
         guard definition != nil || !importedIDs.isEmpty || pendingStart != nil || importing || busy else { return }
+        let activePendingRequestID: UUID? = if case let .start(_, _, requestID, _, _, _, _, _, _, _, _) = unresolvedPendingStart {
+            requestID
+        } else {
+            nil
+        }
         navigation.activeStartDraft = .init(
             route: endpoint.id,
             hostID: hostID,
             definitionID: definitionID,
             hasUncommittedChanges: hasUncommittedDraftChanges || importing || busy,
-            hasUnconfirmedStart: pendingStart != nil
+            hasUnconfirmedStart: pendingStart != nil,
+            pendingStartRequestID: activePendingRequestID
         )
         let key = draftKey
         let lateImportGuard = lateImportGuard
@@ -2035,8 +2087,15 @@ struct AgentWorkflowStartView: View {
     }
 
     private func close() {
+        guard !busy, !isDiscardingDraft else { return }
         busy = true
+        isDiscardingSheet = true
+        syncInternalSheetRegistration()
         Task {
+            defer {
+                isDiscardingSheet = false
+                busy = false
+            }
             // An unconfirmed start may already own the images on the Host; persist it
             // so reopening this configuration restores idempotent Retry.
             if unresolvedPendingStart != nil {
@@ -2045,11 +2104,13 @@ struct AgentWorkflowStartView: View {
                 lateImportGuard.abandonLateImports = true
                 activeImport = nil
                 importing = false
-                await discard(importedIDs)
+                let ids = importedIDs
+                let protectedSavedIDs = Set(savedInitialInput.attachmentIDs)
                 importedIDs.removeAll()
+                input.attachmentIDs.removeAll { ids.contains($0) && !protectedSavedIDs.contains($0) }
+                await discard(ids)
             }
             isDismissingSheet = true
-            busy = false
             navigation.unregisterInternalSheet(sheetRegistrationID)
             navigation.flushQueuedExternalNavigationIfClean()
             dismiss()

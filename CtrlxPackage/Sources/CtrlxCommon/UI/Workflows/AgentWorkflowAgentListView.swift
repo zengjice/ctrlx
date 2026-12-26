@@ -272,7 +272,7 @@ struct AgentWorkflowAgentListView: View {
                     preboundAgent: currentAgentTarget(hostID: overview.hostID),
                     onStartSaved: { savedForStart = .init(id: $0.id, revision: $0.revision) }
                 )
-                .onAppear { navigation.registerInternalSheet(creationSheetID, blocksAutoDismiss: true) }
+                .onAppear { navigation.registerInternalSheet(creationSheetID, route: endpoint.id, blocksAutoDismiss: true) }
             }
         }
         .sheet(item: $configurationAction, onDismiss: {
@@ -284,7 +284,7 @@ struct AgentWorkflowAgentListView: View {
                 switch action {
                 case let .edit(id):
                     AgentWorkflowEditSheet(endpoint: endpoint, hostID: overview.hostID, definitionID: id, createAgent: createAgent, initialActiveRuns: overview.runs)
-                        .onAppear { navigation.registerInternalSheet(editSheetID, blocksAutoDismiss: true) }
+                        .onAppear { navigation.registerInternalSheet(editSheetID, route: endpoint.id, blocksAutoDismiss: true) }
                 case let .start(id, expectedRevision):
                     AgentWorkflowStartView(
                         endpoint: endpoint,
@@ -312,7 +312,7 @@ struct AgentWorkflowAgentListView: View {
                     featuredRun = updated
                     refreshGeneration += 1
                 }
-                .onAppear { navigation.registerInternalSheet(approvalSheetID, blocksAutoDismiss: true) }
+                .onAppear { navigation.registerInternalSheet(approvalSheetID, route: endpoint.id, blocksAutoDismiss: true) }
             }
         }
         .confirmationDialog(
@@ -352,7 +352,7 @@ struct AgentWorkflowAgentListView: View {
                         refreshGeneration += 1
                     })
                 }
-                .onAppear { navigation.registerInternalSheet(backgroundSheetID, blocksAutoDismiss: true) }
+                .onAppear { navigation.registerInternalSheet(backgroundSheetID, route: endpoint.id, blocksAutoDismiss: true) }
             }
         }
         .sheet(item: $continuePrompt, onDismiss: {
@@ -373,9 +373,9 @@ struct AgentWorkflowAgentListView: View {
                     )
                 }
             )
-            .onAppear { navigation.registerInternalSheet(continueSheetID, blocksAutoDismiss: true) }
+            .onAppear { navigation.registerInternalSheet(continueSheetID, route: endpoint.id, blocksAutoDismiss: true) }
         }
-        .onChange(of: navigation.dismissInternalSheetsToken) { _, _ in
+        .onChange(of: navigation.internalSheetDismissToken(for: endpoint.id)) { _, _ in
             showingNewWorkflowPicker = false
             configurationAction = nil
             reviewingApprovalRun = nil

@@ -214,6 +214,11 @@ public struct RemoteHostsSettingsView: View {
             catch { Logger(label: "ctrlx.remote-hosts").debug("Server unpair failed: \(error)") }
         }
 
+        // Preserve any active remote Workflow drafts (including single-Agent popovers)
+        // before clearing remote rooms and removing the Host pairing.
+        let remainingRoutes = Set(["local"] + settings.pairedHosts.map(\.id).filter { $0 != host.id })
+        coordinator.reconcileRemovedWorkflowHosts(availableRoutes: remainingRoutes, fallbackRoute: "local")
+
         // Clear cached session data for this host
         coordinator.remoteRoomStore?.clearRooms(for: host.id)
 

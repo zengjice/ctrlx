@@ -78,16 +78,12 @@
                         host == "local" || coordinator.remoteRoomStore?.workspaceCatalogsByHost[host]?.scope.hostID == current.hostID else {
                         throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
                     }
-                    coordinator.detachedWindows.sourcePaneRequest = .init(hostID: host == "local" ? nil : host, pane: pane)
-                    let owner = coordinator.detachedWindows.owner(hostID: host == "local" ? nil : host, windowID: pane.stableWindowId)
-                    if !coordinator.detachedWindows.focusNativeWindow(workspaceID: owner) {
-                        if let owner {
-                            openWindow(id: "detached-terminal", value: owner)
-                        } else {
-                            coordinator.mainSidebarTab = .rooms
-                            openWindow(id: "panes")
-                        }
-                    }
+                    coordinator.routeToWorkflowAgentPane(
+                        host: host,
+                        pane: pane,
+                        openPanesWindow: { openWindow(id: "panes") },
+                        openDetachedWindow: { openWindow(id: "detached-terminal", value: $0) }
+                    )
                 } catch { self.error = error.localizedDescription }
             }
         }
@@ -103,9 +99,7 @@
 
         var body: some View {
             AgentWorkflowControlButton(endpoint: endpoint, pane: pane) {
-                let nav = navigation ?? AgentWorkflowNavigation(
-                    unconfirmedStartStore: coordinator.unconfirmedWorkflowStartStore
-                )
+                let nav = navigation ?? coordinator.makeAuxiliaryWorkflowNavigation()
                 navigation = nav
                 if !showing {
                     nav.open(for: pane, route: endpoint.id)
@@ -116,6 +110,26 @@
                 if let navigation {
                     MacWorkflowsView(navigation: navigation, close: { showing = false })
                         .frame(width: 560, height: 600)
+                }
+            }
+            .onAppear {
+                if let navigation {
+                    coordinator.registerAuxiliaryWorkflowNavigation(navigation)
+                }
+            }
+            .onChange(of: coordinator.settings.pairedHosts.map(\.id)) { _, hostIDs in
+                let availableRoutes = Set(["local"] + hostIDs)
+                if !availableRoutes.contains(endpoint.id) {
+                    coordinator.reconcileRemovedWorkflowHosts(availableRoutes: availableRoutes, fallbackRoute: "local")
+                }
+            }
+            .onDisappear {
+                let availableRoutes = Set(["local"] + coordinator.settings.pairedHosts.map(\.id))
+                if !availableRoutes.contains(endpoint.id) {
+                    coordinator.reconcileRemovedWorkflowHosts(availableRoutes: availableRoutes, fallbackRoute: "local")
+                }
+                if let navigation {
+                    coordinator.unregisterAuxiliaryWorkflowNavigation(navigation)
                 }
             }
         }

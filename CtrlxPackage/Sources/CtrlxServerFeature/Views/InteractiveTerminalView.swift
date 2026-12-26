@@ -1187,13 +1187,25 @@
             }
         }
 
-        func interceptTerminalKeyDown(_ event: NSEvent) -> Bool {
+        func ownsTerminalKeyEvent(
+            _ event: NSEvent,
+            activeKeyWindow: NSWindow? = NSApp?.keyWindow
+        ) -> Bool {
             guard
                 !isEffectivelyHidden,
                 !isEditorActive,
+                let window,
                 event.window === window,
-                window?.firstResponder === terminalView
-            else { return false }
+                window.attachedSheet == nil,
+                window.firstResponder === terminalView else { return false }
+            if let activeKeyWindow {
+                return activeKeyWindow === window
+            }
+            return true
+        }
+
+        func interceptTerminalKeyDown(_ event: NSEvent) -> Bool {
+            guard ownsTerminalKeyEvent(event) else { return false }
 
             // Pause automation while the user types/composes. A manual opener
             // consumes this queue too, so Escape won't immediately reopen it.
@@ -1724,15 +1736,11 @@
         // MARK: - Keyboard Events
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            // Don't intercept keys when hidden (including deferred hide) or when the prompt editor overlay is active
-            guard !isEffectivelyHidden, !isEditorActive else { return false }
-
             // performKeyEquivalent is dispatched depth-first across every view in
             // the window — not just the first responder — and the first view that
-            // returns true consumes the event. In a multi-pane layout, that means
-            // any sibling pane could claim Cmd+V or Cmd+C and route input to the
-            // wrong tmux target. Only act when this pane actually has focus.
-            guard window?.firstResponder === terminalView else { return false }
+            // returns true consumes the event. Verify this terminal's window owns
+            // the key event and no child NSPanel/sheet currently holds key focus.
+            guard ownsTerminalKeyEvent(event) else { return false }
 
             // Modified combinations belong to configurable application shortcuts.
             guard event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command else {

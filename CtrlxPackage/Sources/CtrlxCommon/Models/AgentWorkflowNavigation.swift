@@ -17,8 +17,23 @@ final public class AgentWorkflowUnconfirmedStartStore {
         case alreadyInFlight
     }
 
-    public private(set) var unconfirmedDrafts: [AgentWorkflowNavigation.StartDraftKey: AgentWorkflowNavigation.StoredStartDraft] = [:]
-    public private(set) var inFlightRequestIDs: [AgentWorkflowNavigation.StartDraftKey: UUID] = [:]
+    public struct UnconfirmedStartKey: Hashable, Sendable {
+        public let hostID: UUID
+        public let definitionID: UUID
+
+        public init(hostID: UUID, definitionID: UUID) {
+            self.hostID = hostID
+            self.definitionID = definitionID
+        }
+
+        public init(_ key: AgentWorkflowNavigation.StartDraftKey) {
+            self.hostID = key.hostID
+            self.definitionID = key.definitionID
+        }
+    }
+
+    public private(set) var unconfirmedDrafts: [UnconfirmedStartKey: AgentWorkflowNavigation.StoredStartDraft] = [:]
+    public private(set) var inFlightRequestIDs: [UnconfirmedStartKey: UUID] = [:]
     public private(set) var resolvedRequestIDs: Set<UUID> = []
     public private(set) var discardedAttachmentIDs: Set<UUID> = []
     public private(set) var unconfirmedVersion = 0
@@ -28,6 +43,10 @@ final public class AgentWorkflowUnconfirmedStartStore {
     public init() { }
 
     public func draft(for key: AgentWorkflowNavigation.StartDraftKey) -> AgentWorkflowNavigation.StoredStartDraft? {
+        draft(for: UnconfirmedStartKey(key))
+    }
+
+    public func draft(for key: UnconfirmedStartKey) -> AgentWorkflowNavigation.StoredStartDraft? {
         unconfirmedDrafts[key]
     }
 
@@ -36,6 +55,10 @@ final public class AgentWorkflowUnconfirmedStartStore {
     }
 
     public func isInFlight(for key: AgentWorkflowNavigation.StartDraftKey) -> Bool {
+        isInFlight(for: UnconfirmedStartKey(key))
+    }
+
+    public func isInFlight(for key: UnconfirmedStartKey) -> Bool {
         inFlightRequestIDs[key] != nil
     }
 
@@ -43,6 +66,14 @@ final public class AgentWorkflowUnconfirmedStartStore {
     public func store(
         _ draft: AgentWorkflowNavigation.StoredStartDraft,
         for key: AgentWorkflowNavigation.StartDraftKey
+    ) -> Bool {
+        store(draft, for: UnconfirmedStartKey(key))
+    }
+
+    @discardableResult
+    public func store(
+        _ draft: AgentWorkflowNavigation.StoredStartDraft,
+        for key: UnconfirmedStartKey
     ) -> Bool {
         claimStart(draft, for: key) == .claimed
     }
@@ -53,6 +84,13 @@ final public class AgentWorkflowUnconfirmedStartStore {
     public func claimStart(
         _ draft: AgentWorkflowNavigation.StoredStartDraft,
         for key: AgentWorkflowNavigation.StartDraftKey
+    ) -> StartClaimResult {
+        claimStart(draft, for: UnconfirmedStartKey(key))
+    }
+
+    public func claimStart(
+        _ draft: AgentWorkflowNavigation.StoredStartDraft,
+        for key: UnconfirmedStartKey
     ) -> StartClaimResult {
         guard let requestID = draft.pendingStartRequestID else { return .alreadyResolved }
         if resolvedRequestIDs.contains(requestID) {
@@ -76,6 +114,13 @@ final public class AgentWorkflowUnconfirmedStartStore {
         requestID: UUID,
         for key: AgentWorkflowNavigation.StartDraftKey
     ) -> StartClaimResult {
+        beginInFlightStart(requestID: requestID, for: UnconfirmedStartKey(key))
+    }
+
+    public func beginInFlightStart(
+        requestID: UUID,
+        for key: UnconfirmedStartKey
+    ) -> StartClaimResult {
         if resolvedRequestIDs.contains(requestID) {
             return .alreadyResolved
         }
@@ -90,12 +135,20 @@ final public class AgentWorkflowUnconfirmedStartStore {
     }
 
     public func endInFlightStart(requestID: UUID, for key: AgentWorkflowNavigation.StartDraftKey) {
+        endInFlightStart(requestID: requestID, for: UnconfirmedStartKey(key))
+    }
+
+    public func endInFlightStart(requestID: UUID, for key: UnconfirmedStartKey) {
         if inFlightRequestIDs[key] == requestID {
             inFlightRequestIDs.removeValue(forKey: key)
         }
     }
 
     public func markResolved(requestID: UUID, for key: AgentWorkflowNavigation.StartDraftKey) {
+        markResolved(requestID: requestID, for: UnconfirmedStartKey(key))
+    }
+
+    public func markResolved(requestID: UUID, for key: UnconfirmedStartKey) {
         resolvedRequestIDs.insert(requestID)
         if inFlightRequestIDs[key] == requestID {
             inFlightRequestIDs.removeValue(forKey: key)
@@ -114,6 +167,10 @@ final public class AgentWorkflowUnconfirmedStartStore {
     }
 
     public func remove(for key: AgentWorkflowNavigation.StartDraftKey, matching requestID: UUID) {
+        remove(for: UnconfirmedStartKey(key), matching: requestID)
+    }
+
+    public func remove(for key: UnconfirmedStartKey, matching requestID: UUID) {
         if unconfirmedDrafts[key]?.pendingStartRequestID == requestID {
             unconfirmedDrafts.removeValue(forKey: key)
             unconfirmedVersion &+= 1
@@ -234,19 +291,28 @@ final public class AgentWorkflowNavigation {
         public let definitionID: UUID
         public let hasUncommittedChanges: Bool
         public let hasUnconfirmedStart: Bool
+        public let ownerID: UUID?
+        public let isPromotedRemovedHostDraft: Bool
+        public let pendingStartRequestID: UUID?
 
         public init(
             route: String,
             hostID: UUID,
             definitionID: UUID,
             hasUncommittedChanges: Bool,
-            hasUnconfirmedStart: Bool
+            hasUnconfirmedStart: Bool,
+            ownerID: UUID? = nil,
+            isPromotedRemovedHostDraft: Bool = false,
+            pendingStartRequestID: UUID? = nil
         ) {
             self.route = route
             self.hostID = hostID
             self.definitionID = definitionID
             self.hasUncommittedChanges = hasUncommittedChanges
             self.hasUnconfirmedStart = hasUnconfirmedStart
+            self.ownerID = ownerID
+            self.isPromotedRemovedHostDraft = isPromotedRemovedHostDraft
+            self.pendingStartRequestID = pendingStartRequestID
         }
 
         public var key: StartDraftKey {
@@ -255,6 +321,32 @@ final public class AgentWorkflowNavigation {
 
         public var blocksNavigation: Bool {
             hasUncommittedChanges || hasUnconfirmedStart
+        }
+
+        public func promotedFromRemovedHost(
+            ownerID: UUID,
+            pendingStartRequestID: UUID? = nil
+        ) -> ActiveStartDraft {
+            ActiveStartDraft(
+                route: route,
+                hostID: hostID,
+                definitionID: definitionID,
+                hasUncommittedChanges: hasUncommittedChanges,
+                hasUnconfirmedStart: hasUnconfirmedStart,
+                ownerID: ownerID,
+                isPromotedRemovedHostDraft: true,
+                pendingStartRequestID: pendingStartRequestID ?? self.pendingStartRequestID
+            )
+        }
+    }
+
+    public struct ActiveSheetStartDraft: Equatable {
+        public let draft: ActiveStartDraft
+        public let stored: StoredStartDraft?
+
+        public init(draft: ActiveStartDraft, stored: StoredStartDraft?) {
+            self.draft = draft
+            self.stored = stored
         }
     }
 
@@ -269,19 +361,22 @@ final public class AgentWorkflowNavigation {
         public let configurationPresentation: ConfigurationPresentation?
         public let focusTaskInput: Bool
         public let externalTag: String?
+        public let isCloseDetail: Bool
 
         public init(
             path: [Destination],
             source: Source,
             configurationPresentation: ConfigurationPresentation? = nil,
             focusTaskInput: Bool = false,
-            externalTag: String? = nil
+            externalTag: String? = nil,
+            isCloseDetail: Bool = false
         ) {
             self.path = path
             self.source = source
             self.configurationPresentation = configurationPresentation
             self.focusTaskInput = focusTaskInput
             self.externalTag = externalTag
+            self.isCloseDetail = isCloseDetail
         }
     }
 
@@ -293,7 +388,19 @@ final public class AgentWorkflowNavigation {
     private var nextTaskFocusID = 0
     public var draftResetToken = 0
     public var dismissInternalSheetsToken = 0
+    public private(set) var dismissedRoutesTokens: [String: Int] = [:]
+    /// Incremented whenever the detail surface should come to front (new selection,
+    /// re-clicking an open item, blocking draft/sheet focus, or queued notification).
+    public var detailPresentationRequestToken = 0
+    /// True while an approved draft discard (`discardAttachments` cleanup) is in flight.
+    /// Locks form edits and blocks duplicate navigation/close actions until cleanup settles.
+    public private(set) var isDiscardingActiveDraft = false
     public var activeInternalSheets: [UUID: Bool] = [:]
+    private var internalSheetRoutes: [UUID: String] = [:]
+    public private(set) var activeSheetStartDrafts: [UUID: ActiveSheetStartDraft] = [:]
+    public private(set) var queuedRemovedHostDrafts: [ActiveSheetStartDraft] = []
+    public private(set) var returnHostRouteAfterPromotedDraft: String?
+    public var isRouteAvailable: (@MainActor (String) -> Bool)?
     public var startDrafts: [StartDraftKey: StoredStartDraft] = [:]
     public var activeStartDraft: ActiveStartDraft?
     public var pendingUserNavigation: PendingNavigationRequest?
@@ -320,7 +427,15 @@ final public class AgentWorkflowNavigation {
     }
 
     public var hasBlockingWork: Bool {
-        activeStartDraft?.blocksNavigation == true || hasBlockingInternalSheet
+        (activeStartDraft.map { $0.blocksNavigation && isActiveDraftStillValid($0) } ?? false)
+            || hasBlockingInternalSheet
+            || isDiscardingActiveDraft
+    }
+
+    /// True when the non-modal detail panel has an active modal sheet, confirmation
+    /// alert, or in-flight draft discard that must finish before sidebar actions proceed.
+    public var blocksUserSidebarActions: Bool {
+        hasBlockingInternalSheet || pendingUserNavigation != nil || isDiscardingActiveDraft
     }
 
     public var resolvedStartRequestVersion: Int {
@@ -340,10 +455,16 @@ final public class AgentWorkflowNavigation {
         if startDrafts[key]?.pendingStartRequestID == requestID {
             startDrafts.removeValue(forKey: key)
         }
-        if activeStartDraft?.key == key, activeStartDraft?.hasUnconfirmedStart == true {
+        if
+            let active = activeStartDraft,
+            active.hostID == key.hostID,
+            active.definitionID == key.definitionID,
+            active.hasUnconfirmedStart,
+            active.pendingStartRequestID == nil || active.pendingStartRequestID == requestID {
             activeStartDraft = nil
             pendingStartDraftCleanup = nil
         }
+        pruneStaleQueuedRemovedHostDrafts()
     }
 
     public func markAttachmentsDiscarded(_ ids: Set<UUID>) {
@@ -392,12 +513,41 @@ final public class AgentWorkflowNavigation {
         }
     }
 
-    public func registerInternalSheet(_ id: UUID, blocksAutoDismiss: Bool) {
-        activeInternalSheets[id] = blocksAutoDismiss
+    public func internalSheetDismissToken(for route: String) -> Int {
+        dismissInternalSheetsToken &+ (dismissedRoutesTokens[route] ?? 0)
     }
 
-    public func unregisterInternalSheet(_ id: UUID) {
+    public func registerInternalSheet(_ id: UUID, route: String? = nil, blocksAutoDismiss: Bool) {
+        activeInternalSheets[id] = blocksAutoDismiss
+        if let route {
+            internalSheetRoutes[id] = route
+        } else {
+            internalSheetRoutes.removeValue(forKey: id)
+        }
+    }
+
+    public func unregisterInternalSheet(_ id: UUID, preserveSheetDraft: Bool = false) {
         activeInternalSheets.removeValue(forKey: id)
+        internalSheetRoutes.removeValue(forKey: id)
+        if !preserveSheetDraft {
+            activeSheetStartDrafts.removeValue(forKey: id)
+        }
+    }
+
+    public func registerSheetStartDraft(
+        _ id: UUID,
+        draft: ActiveStartDraft?,
+        stored: StoredStartDraft?
+    ) {
+        if let draft, draft.blocksNavigation {
+            activeSheetStartDrafts[id] = ActiveSheetStartDraft(draft: draft, stored: stored)
+        } else {
+            activeSheetStartDrafts.removeValue(forKey: id)
+        }
+    }
+
+    public func unregisterSheetStartDraft(_ id: UUID) {
+        activeSheetStartDrafts.removeValue(forKey: id)
     }
 
     public func consumeTaskFocus(id: Int) {
@@ -443,11 +593,105 @@ final public class AgentWorkflowNavigation {
         unconfirmedStartStore.draft(for: key) ?? startDrafts[key]
     }
 
+    /// Returns the stored draft owned by `activeDraft` (shared unconfirmed record
+    /// when `activeDraft.hasUnconfirmedStart` is true, otherwise this window's own
+    /// local draft) so another window's unconfirmed request cannot shadow local edits
+    /// or return a newer request Y's body under a stale request X.
+    public func draft(for activeDraft: ActiveStartDraft) -> StoredStartDraft? {
+        if activeDraft.hasUnconfirmedStart {
+            guard let shared = unconfirmedStartStore.draft(for: activeDraft.key) else {
+                return nil
+            }
+            if
+                let expectedID = activeDraft.pendingStartRequestID,
+                unconfirmedStartStore.isResolved(expectedID) || shared.pendingStartRequestID != expectedID {
+                return nil
+            }
+            return shared
+        }
+        return startDrafts[activeDraft.key]
+    }
+
+    private func isQueuedRemovedHostDraftValid(_ entry: ActiveSheetStartDraft) -> Bool {
+        guard entry.draft.hasUnconfirmedStart else { return true }
+        guard let requestID = entry.draft.pendingStartRequestID ?? entry.stored?.pendingStartRequestID else {
+            return false
+        }
+        if unconfirmedStartStore.isResolved(requestID) {
+            return false
+        }
+        return unconfirmedStartStore.draft(for: entry.draft.key)?.pendingStartRequestID == requestID
+    }
+
+    private func isActiveDraftStillValid(_ draft: ActiveStartDraft) -> Bool {
+        guard draft.hasUnconfirmedStart else { return true }
+        guard let expectedID = draft.pendingStartRequestID else {
+            return !draft.isPromotedRemovedHostDraft || unconfirmedStartStore.draft(for: draft.key) != nil
+        }
+        if unconfirmedStartStore.isResolved(expectedID) {
+            return false
+        }
+        return unconfirmedStartStore.draft(for: draft.key)?.pendingStartRequestID == expectedID
+    }
+
+    /// Live reactive list of still-actionable queued removed-Host drafts (automatically
+    /// excludes unconfirmed requests resolved or replaced in another window).
+    public var validQueuedRemovedHostDrafts: [ActiveSheetStartDraft] {
+        queuedRemovedHostDrafts.filter { isQueuedRemovedHostDraftValid($0) }
+    }
+
+    private func pruneStaleQueuedRemovedHostDrafts() {
+        queuedRemovedHostDrafts.removeAll { !isQueuedRemovedHostDraftValid($0) }
+    }
+
+    /// True when `activeStartDraft` for `key` currently holds a promoted or handed-off
+    /// removed-Host draft (from a Sheet or single-Agent popover). An unmounting embedded
+    /// StartView must never overwrite or clear it, while normal remounting embedded
+    /// StartViews on live Hosts seamlessly reclaim and keep syncing their own drafts.
+    public func isProtectedRemovedHostDraft(for key: StartDraftKey) -> Bool {
+        guard
+            let active = activeStartDraft,
+            active.blocksNavigation,
+            active.key == key,
+            active.isPromotedRemovedHostDraft else {
+            return false
+        }
+        return true
+    }
+
+    private var canActivatePromotedRemovedHostDraft: Bool {
+        activeStartDraft?.blocksNavigation != true
+            && !hasBlockingInternalSheet
+            && pendingUserNavigation == nil
+            && !isDiscardingActiveDraft
+    }
+
+    private func hasBlockingInternalSheet(in availableRoutes: Set<String>) -> Bool {
+        activeInternalSheets.contains { sheetID, blocks in
+            guard blocks else { return false }
+            if let route = internalSheetRoutes[sheetID] {
+                return availableRoutes.contains(route)
+            }
+            return true
+        }
+    }
+
+    private func hasOpenValidDetail(in availableRoutes: Set<String>? = nil) -> Bool {
+        guard let last = path.last else { return false }
+        if case .host = last {
+            return false
+        }
+        if let availableRoutes {
+            return availableRoutes.contains(last.route)
+        }
+        return true
+    }
+
     private func leavesActiveDraft(
         for newPath: [Destination],
         configurationPresentation: ConfigurationPresentation? = nil
     ) -> Bool {
-        guard let draft = activeStartDraft, draft.blocksNavigation else { return false }
+        guard let draft = activeStartDraft, draft.blocksNavigation, isActiveDraftStillValid(draft) else { return false }
         let draftDestination = Destination.configuration(route: draft.route, hostID: draft.hostID, id: draft.definitionID)
         if newPath.last != draftDestination {
             return true
@@ -458,38 +702,465 @@ final public class AgentWorkflowNavigation {
         return false
     }
 
-    /// Runs `action` immediately when no blocking embedded Start draft is active;
-    /// otherwise prompts the user to confirm leaving/discarding the draft first.
-    public func requestProtectedAction(whenReplacingDraft action: @escaping @MainActor () -> Void) {
-        guard activeStartDraft?.blocksNavigation == true else {
+    public func bringDetailToFront() {
+        detailPresentationRequestToken &+= 1
+    }
+
+    /// Runs `action` immediately when no blocking internal sheet or embedded Start draft
+    /// is active; otherwise brings the active modal to front or prompts the user to confirm
+    /// leaving/discarding the draft first.
+    /// Pass `targetRoute` when the deferred action targets a specific Host so unpairing that
+    /// Host clears the stale action, or leave `nil` for Host-independent actions such as
+    /// closing the main window.
+    public func requestProtectedAction(
+        isCloseDetail: Bool = false,
+        targetRoute: String? = nil,
+        whenReplacingDraft action: @escaping @MainActor () -> Void
+    ) {
+        if let stale = activeStartDraft, !isActiveDraftStillValid(stale) {
+            activeStartDraft = nil
+            pendingStartDraftCleanup = nil
+            if pendingUserNavigation != nil {
+                pendingUserNavigation = nil
+                pendingProtectedAction = nil
+            }
+        }
+        if blocksUserSidebarActions {
+            bringDetailToFront()
+            return
+        }
+        guard let active = activeStartDraft, active.blocksNavigation else {
             action()
             return
         }
         pendingProtectedAction = action
-        pendingUserNavigation = PendingNavigationRequest(path: path, source: .userSelection)
+        pendingUserNavigation = PendingNavigationRequest(
+            path: targetRoute.map { [.host($0)] } ?? [],
+            source: .userSelection,
+            isCloseDetail: isCloseDetail
+        )
+        bringDetailToFront()
+    }
+
+    /// Requests closing the currently open detail surface while preserving the selected
+    /// Host route and distinguishing close intent from switching Hosts/targets.
+    /// When the active detail is clean and a removed-Host draft is queued, surfaces
+    /// that draft for copy/discard instead of silently dropping it.
+    public func requestCloseDetail(hostRoute: String?) {
+        if canActivatePromotedRemovedHostDraft, promoteNextQueuedRemovedHostDraftIfNeeded() {
+            return
+        }
+        let target: [Destination] = hostRoute.map { [.host($0)] } ?? []
+        requestNavigation(to: target, source: .userSelection, isCloseDetail: true)
+    }
+
+    /// Returns the configuration destination for a removed Host when an active
+    /// uncommitted draft or unconfirmed start must stay visible so the user can
+    /// copy unsaved work and explicitly confirm discarding or closing.
+    public func preservedRemovedHostDetail(availableRoutes: Set<String>) -> Destination? {
+        guard
+            let draft = activeStartDraft,
+            draft.blocksNavigation,
+            !availableRoutes.contains(draft.route),
+            isActiveDraftStillValid(draft) else {
+            return nil
+        }
+        return .configuration(route: draft.route, hostID: draft.hostID, id: draft.definitionID)
+    }
+
+    /// Reconciles Mac split/panel navigation when a paired Host disappears.
+    /// Clean/non-blocking destinations for removed Hosts are cleared immediately.
+    /// Active uncommitted drafts and unconfirmed starts on a removed Host — whether
+    /// embedded in Quick Start or inside a Run again / Start modal sheet — remain
+    /// preserved (with local-only cleanup and only removed-Host sheets dismissed) so
+    /// the user never silently loses unsaved text, valid-Host sheets stay open, and
+    /// host-independent confirmations (such as main-window close) are never cleared.
+    public func reconcileRemovedHosts(availableRoutes: Set<String>, fallbackRoute: String?) {
+        pruneStaleQueuedRemovedHostDrafts()
+        var clearedStaleUnconfirmedActiveDraft = false
+        if let active = activeStartDraft, !availableRoutes.contains(active.route), !isActiveDraftStillValid(active) {
+            activeStartDraft = nil
+            pendingStartDraftCleanup = nil
+            clearedStaleUnconfirmedActiveDraft = true
+            if pendingUserNavigation != nil {
+                pendingUserNavigation = nil
+                pendingProtectedAction = nil
+            }
+        }
+        if let queued = queuedExternalNavigation, let route = queued.path.first?.route, !availableRoutes.contains(route) {
+            queuedExternalNavigation = nil
+        }
+
+        var preservedDraft = (activeStartDraft?.blocksNavigation == true && !availableRoutes.contains(activeStartDraft?.route ?? ""))
+            ? activeStartDraft
+            : nil
+
+        let hasValidBlockingSheet = hasBlockingInternalSheet(in: availableRoutes)
+        let canPromoteNow = activeStartDraft?.blocksNavigation != true
+            && !hasValidBlockingSheet
+            && pendingUserNavigation == nil
+            && !isDiscardingActiveDraft
+        let pathTargetsAvailableHost = path.first.map { availableRoutes.contains($0.route) } ?? false
+
+        if preservedDraft == nil {
+            let removedSheetDrafts = activeSheetStartDrafts
+                .filter { !availableRoutes.contains($0.value.draft.route) && $0.value.draft.blocksNavigation }
+                .sorted { lhs, rhs in
+                    if lhs.value.draft.hasUnconfirmedStart != rhs.value.draft.hasUnconfirmedStart {
+                        return lhs.value.draft.hasUnconfirmedStart
+                    }
+                    return lhs.key.uuidString < rhs.key.uuidString
+                }
+            if !removedSheetDrafts.isEmpty {
+                for (index, item) in removedSheetDrafts.enumerated() {
+                    let (sheetID, promoted) = item
+                    let ownedDraft = promoted.draft.promotedFromRemovedHost(
+                        ownerID: promoted.draft.ownerID ?? sheetID,
+                        pendingStartRequestID: promoted.stored?.pendingStartRequestID
+                    )
+                    let normalized = ActiveSheetStartDraft(draft: ownedDraft, stored: promoted.stored)
+                    if ownedDraft.hasUnconfirmedStart, let stored = promoted.stored, stored.hasUnconfirmedStart {
+                        _ = unconfirmedStartStore.store(stored, for: ownedDraft.key)
+                    }
+                    guard isQueuedRemovedHostDraftValid(normalized) else {
+                        activeSheetStartDrafts.removeValue(forKey: sheetID)
+                        continue
+                    }
+                    if index == 0, canPromoteNow {
+                        preservedDraft = ownedDraft
+                        activatePromotedRemovedHostDraft(normalized)
+                    } else {
+                        enqueueRemovedHostDraftIfUnique(normalized)
+                    }
+                    activeSheetStartDrafts.removeValue(forKey: sheetID)
+                }
+            } else if
+                canPromoteNow,
+                !pathTargetsAvailableHost,
+                !(clearedStaleUnconfirmedActiveDraft && queuedExternalNavigation != nil),
+                !queuedRemovedHostDrafts.isEmpty {
+                let next = queuedRemovedHostDrafts.removeFirst()
+                let ownedDraft = next.draft.promotedFromRemovedHost(
+                    ownerID: next.draft.ownerID ?? UUID(),
+                    pendingStartRequestID: next.stored?.pendingStartRequestID
+                )
+                let normalized = ActiveSheetStartDraft(draft: ownedDraft, stored: next.stored)
+                if isQueuedRemovedHostDraftValid(normalized) {
+                    preservedDraft = ownedDraft
+                    activatePromotedRemovedHostDraft(normalized)
+                }
+            }
+        }
+
+        // Dismiss only sheets belonging to removed Hosts; valid-Host sheets stay open.
+        var removedSheetRoutes: Set<String> = []
+        for (sheetID, route) in internalSheetRoutes where !availableRoutes.contains(route) {
+            activeInternalSheets.removeValue(forKey: sheetID)
+            internalSheetRoutes.removeValue(forKey: sheetID)
+            activeSheetStartDrafts.removeValue(forKey: sheetID)
+            removedSheetRoutes.insert(route)
+        }
+        for (sheetID, entry) in activeSheetStartDrafts where !availableRoutes.contains(entry.draft.route) {
+            activeSheetStartDrafts.removeValue(forKey: sheetID)
+            removedSheetRoutes.insert(entry.draft.route)
+        }
+        for route in removedSheetRoutes {
+            dismissedRoutesTokens[route, default: 0] &+= 1
+        }
+
+        let preservedKey = preservedDraft?.key
+        let removedLocalKeys = startDrafts.keys.filter { !availableRoutes.contains($0.route) && $0 != preservedKey }
+        for key in removedLocalKeys {
+            startDrafts.removeValue(forKey: key)
+        }
+
+        if let pending = pendingUserNavigation, let route = pending.path.first?.route, !availableRoutes.contains(route) {
+            if pending.isCloseDetail, pendingProtectedAction == nil {
+                pendingUserNavigation = PendingNavigationRequest(
+                    path: fallbackRoute.map { [.host($0)] } ?? [],
+                    source: pending.source,
+                    isCloseDetail: true
+                )
+            } else {
+                pendingUserNavigation = nil
+                pendingProtectedAction = nil
+            }
+        }
+
+        if let preservedDraft {
+            pendingStartDraftCleanup = nil
+            let preservedDest = Destination.configuration(
+                route: preservedDraft.route,
+                hostID: preservedDraft.hostID,
+                id: preservedDraft.definitionID
+            )
+            if path.last != preservedDest {
+                path = [.host(preservedDraft.route), preservedDest]
+            }
+            return
+        }
+
+        if let draft = activeStartDraft, !availableRoutes.contains(draft.route) {
+            activeStartDraft = nil
+            pendingStartDraftCleanup = nil
+            if !draft.hasUnconfirmedStart {
+                draftResetToken &+= 1
+            }
+        }
+        if let currentRoute = path.first?.route, !availableRoutes.contains(currentRoute) {
+            let unattributed = activeInternalSheets.keys.filter { internalSheetRoutes[$0] == nil }
+            if !unattributed.isEmpty {
+                for id in unattributed {
+                    activeInternalSheets.removeValue(forKey: id)
+                }
+                dismissInternalSheetsToken &+= 1
+            }
+            dismissedRoutesTokens[currentRoute, default: 0] &+= 1
+            pendingTaskFocus = nil
+            let resolvedFallback: String? = if let returnRoute = returnHostRouteAfterPromotedDraft, availableRoutes.contains(returnRoute) {
+                returnRoute
+            } else {
+                fallbackRoute
+            }
+            returnHostRouteAfterPromotedDraft = nil
+            if let resolvedFallback {
+                path = [.host(resolvedFallback)]
+            } else {
+                path = []
+            }
+        }
+        if clearedStaleUnconfirmedActiveDraft {
+            flushQueuedExternalNavigationIfClean()
+        }
+    }
+
+    /// Extracts and clears any blocking removed-Host drafts from an auxiliary navigation
+    /// (such as a single-Agent toolbar popover whose button is about to unmount) so a
+    /// surviving navigation can present them for copy/discard.
+    public func extractRemovedHostDrafts(availableRoutes: Set<String>) -> [ActiveSheetStartDraft] {
+        var extracted: [ActiveSheetStartDraft] = []
+        var seenOwners: Set<UUID> = []
+
+        if let active = activeStartDraft, active.blocksNavigation, !availableRoutes.contains(active.route) {
+            let owner = active.ownerID ?? UUID()
+            let stored = draft(for: active)
+            let owned = active.promotedFromRemovedHost(
+                ownerID: owner,
+                pendingStartRequestID: stored?.pendingStartRequestID
+            )
+            if owned.hasUnconfirmedStart, let stored, stored.hasUnconfirmedStart {
+                _ = unconfirmedStartStore.store(stored, for: owned.key)
+            }
+            let extractedEntry = ActiveSheetStartDraft(draft: owned, stored: stored)
+            if isQueuedRemovedHostDraftValid(extractedEntry) {
+                extracted.append(extractedEntry)
+                seenOwners.insert(owner)
+            }
+            activeStartDraft = nil
+            pendingStartDraftCleanup = nil
+            if !owned.hasUnconfirmedStart {
+                startDrafts.removeValue(forKey: owned.key)
+            }
+        }
+
+        let removedSheets = activeSheetStartDrafts
+            .filter { !availableRoutes.contains($0.value.draft.route) && $0.value.draft.blocksNavigation }
+            .sorted { lhs, rhs in
+                if lhs.value.draft.hasUnconfirmedStart != rhs.value.draft.hasUnconfirmedStart {
+                    return lhs.value.draft.hasUnconfirmedStart
+                }
+                return lhs.key.uuidString < rhs.key.uuidString
+            }
+        var removedRoutes: Set<String> = []
+        for (sheetID, entry) in removedSheets {
+            let owner = entry.draft.ownerID ?? sheetID
+            let owned = entry.draft.promotedFromRemovedHost(
+                ownerID: owner,
+                pendingStartRequestID: entry.stored?.pendingStartRequestID
+            )
+            if owned.hasUnconfirmedStart, let stored = entry.stored, stored.hasUnconfirmedStart {
+                _ = unconfirmedStartStore.store(stored, for: owned.key)
+            }
+            let normalized = ActiveSheetStartDraft(draft: owned, stored: entry.stored)
+            if isQueuedRemovedHostDraftValid(normalized), seenOwners.insert(owner).inserted {
+                extracted.append(normalized)
+            }
+            activeSheetStartDrafts.removeValue(forKey: sheetID)
+            activeInternalSheets.removeValue(forKey: sheetID)
+            internalSheetRoutes.removeValue(forKey: sheetID)
+            removedRoutes.insert(owned.route)
+        }
+        for route in removedRoutes {
+            dismissedRoutesTokens[route, default: 0] &+= 1
+        }
+        return extracted
+    }
+
+    /// Adopts removed-Host drafts handed off from an auxiliary navigation (e.g. a
+    /// single-Agent popover). Promotes immediately only when no blocking draft, blocking
+    /// valid-Host modal sheet, pending alert, or open valid detail surface is active;
+    /// otherwise queues safely so active work and open views are never destroyed.
+    public func adoptPreservedRemovedHostDrafts(
+        _ drafts: [ActiveSheetStartDraft],
+        availableRoutes: Set<String>
+    ) {
+        pruneStaleQueuedRemovedHostDrafts()
+        let relevant = drafts.filter { $0.draft.blocksNavigation && !availableRoutes.contains($0.draft.route) }
+        guard !relevant.isEmpty else { return }
+        for entry in relevant {
+            let owner = entry.draft.ownerID ?? UUID()
+            let owned = entry.draft.promotedFromRemovedHost(
+                ownerID: owner,
+                pendingStartRequestID: entry.stored?.pendingStartRequestID
+            )
+            let normalized = ActiveSheetStartDraft(draft: owned, stored: entry.stored)
+            if owned.hasUnconfirmedStart, let stored = entry.stored, stored.hasUnconfirmedStart {
+                _ = unconfirmedStartStore.store(stored, for: owned.key)
+            }
+            guard isQueuedRemovedHostDraftValid(normalized) else { continue }
+            if activeStartDraft?.ownerID == owner || queuedRemovedHostDrafts.contains(where: { $0.draft.ownerID == owner }) {
+                continue
+            }
+            if canActivatePromotedRemovedHostDraft, !hasOpenValidDetail(in: availableRoutes) {
+                activatePromotedRemovedHostDraft(normalized)
+                bringDetailToFront()
+            } else {
+                queuedRemovedHostDrafts.append(normalized)
+            }
+        }
+    }
+
+    private func enqueueRemovedHostDraftIfUnique(_ entry: ActiveSheetStartDraft) {
+        if entry.draft.hasUnconfirmedStart, let stored = entry.stored, stored.hasUnconfirmedStart {
+            _ = unconfirmedStartStore.store(stored, for: entry.draft.key)
+        }
+        guard isQueuedRemovedHostDraftValid(entry) else { return }
+        if let owner = entry.draft.ownerID {
+            if activeStartDraft?.ownerID == owner || queuedRemovedHostDrafts.contains(where: { $0.draft.ownerID == owner }) {
+                return
+            }
+        }
+        queuedRemovedHostDrafts.append(entry)
+    }
+
+    private func activatePromotedRemovedHostDraft(_ entry: ActiveSheetStartDraft) {
+        guard isQueuedRemovedHostDraftValid(entry) else { return }
+        if
+            returnHostRouteAfterPromotedDraft == nil,
+            activeStartDraft?.isPromotedRemovedHostDraft != true,
+            let currentRoute = path.first?.route,
+            currentRoute != entry.draft.route,
+            isRouteAvailable?(currentRoute) != false {
+            returnHostRouteAfterPromotedDraft = currentRoute
+        }
+        activeStartDraft = entry.draft
+        pendingStartDraftCleanup = nil
+        if let stored = entry.stored {
+            if entry.draft.hasUnconfirmedStart, stored.hasUnconfirmedStart {
+                _ = unconfirmedStartStore.store(stored, for: entry.draft.key)
+            } else {
+                startDrafts[entry.draft.key] = stored
+            }
+        }
+        let preservedDest = Destination.configuration(
+            route: entry.draft.route,
+            hostID: entry.draft.hostID,
+            id: entry.draft.definitionID
+        )
+        if path.last != preservedDest {
+            path = [.host(entry.draft.route), preservedDest]
+        }
+    }
+
+    @discardableResult
+    public func promoteNextQueuedRemovedHostDraftIfNeeded() -> Bool {
+        pruneStaleQueuedRemovedHostDrafts()
+        guard canActivatePromotedRemovedHostDraft, !queuedRemovedHostDrafts.isEmpty else {
+            return false
+        }
+        let next = queuedRemovedHostDrafts.removeFirst()
+        activatePromotedRemovedHostDraft(next)
+        bringDetailToFront()
+        return true
+    }
+
+    /// Explicitly discards a preserved draft belonging to an unpaired Host (while
+    /// keeping any unconfirmed start record intact in `unconfirmedStartStore` for
+    /// re-pairing) and switches navigation cleanly to `fallbackRoute`.
+    public func discardPreservedRemovedHostDraft(fallbackRoute: String?) async {
+        guard !isDiscardingActiveDraft else { return }
+        pendingUserNavigation = nil
+        pendingProtectedAction = nil
+        queuedExternalNavigation = nil
+        let targetRoute = fallbackRoute ?? returnHostRouteAfterPromotedDraft
+        let target: [Destination] = targetRoute.map { [.host($0)] } ?? []
+        let request = PendingNavigationRequest(path: target, source: .userSelection, isCloseDetail: true)
+        await discardActiveDraftAndApply(request)
     }
 
     public func requestNavigation(
         to newPath: [Destination],
         source: PendingNavigationRequest.Source = .userSelection,
         configurationPresentation: ConfigurationPresentation? = nil,
-        focusTaskInput: Bool = false
+        focusTaskInput: Bool = false,
+        isCloseDetail: Bool = false
     ) {
-        let blockedByInternalSheet = source == .externalNotification && hasBlockingInternalSheet
-        if leavesActiveDraft(for: newPath, configurationPresentation: configurationPresentation) || blockedByInternalSheet {
-            let request = PendingNavigationRequest(
+        if let stale = activeStartDraft, !isActiveDraftStillValid(stale) {
+            activeStartDraft = nil
+            pendingStartDraftCleanup = nil
+            if pendingUserNavigation != nil {
+                pendingUserNavigation = nil
+                pendingProtectedAction = nil
+            }
+        }
+        if source == .userSelection, pendingUserNavigation != nil || isDiscardingActiveDraft {
+            bringDetailToFront()
+            return
+        }
+        if source == .externalNotification, isDiscardingActiveDraft {
+            queuedExternalNavigation = PendingNavigationRequest(
                 path: newPath,
                 source: source,
                 configurationPresentation: configurationPresentation,
                 focusTaskInput: focusTaskInput
             )
+            isPresented = true
+            bringDetailToFront()
+            return
+        }
+        if hasBlockingInternalSheet {
+            switch source {
+            case .userSelection:
+                bringDetailToFront()
+            case .externalNotification:
+                queuedExternalNavigation = PendingNavigationRequest(
+                    path: newPath,
+                    source: source,
+                    configurationPresentation: configurationPresentation,
+                    focusTaskInput: focusTaskInput
+                )
+                isPresented = true
+                bringDetailToFront()
+            }
+            return
+        }
+        if leavesActiveDraft(for: newPath, configurationPresentation: configurationPresentation) {
+            let request = PendingNavigationRequest(
+                path: newPath,
+                source: source,
+                configurationPresentation: configurationPresentation,
+                focusTaskInput: focusTaskInput,
+                isCloseDetail: isCloseDetail
+            )
             switch source {
             case .userSelection:
                 pendingProtectedAction = nil
                 pendingUserNavigation = request
+                bringDetailToFront()
             case .externalNotification:
                 queuedExternalNavigation = request
                 isPresented = true
+                bringDetailToFront()
             }
             return
         }
@@ -504,6 +1175,8 @@ final public class AgentWorkflowNavigation {
                 )
                 return
             }
+        } else if path.last != newPath.last, hasInternalSheet {
+            dismissInternalSheetsToken &+= 1
         }
         applyNavigationImmediately(
             to: newPath,
@@ -519,6 +1192,9 @@ final public class AgentWorkflowNavigation {
     ) {
         let destinationChanged = path.last != newPath.last
         path = newPath
+        if activeStartDraft?.isPromotedRemovedHostDraft != true {
+            returnHostRouteAfterPromotedDraft = nil
+        }
         if let configurationPresentation {
             self.configurationPresentation = configurationPresentation
         } else if destinationChanged {
@@ -534,15 +1210,24 @@ final public class AgentWorkflowNavigation {
             pendingTaskFocus = nil
         }
         isPresented = true
+        if let last = newPath.last, case .host = last {
+            // Returning to a Host root closes detail surfaces rather than focusing one.
+        } else if newPath.last != nil {
+            bringDetailToFront()
+        }
     }
 
     /// Synchronously claims the pending user confirmation (and any deferred action)
     /// so SwiftUI's alert dismissal binding cannot cancel it before async cleanup runs.
     public func claimPendingUserNavigationForConfirmation() -> (request: PendingNavigationRequest, action: (@MainActor () -> Void)?)? {
-        guard let request = pendingUserNavigation else { return nil }
+        guard !isDiscardingActiveDraft, let request = pendingUserNavigation else { return nil }
         pendingUserNavigation = nil
         let action = pendingProtectedAction
         pendingProtectedAction = nil
+        // Any notification already shown on the draft banner was superseded by
+        // the user's explicit choice to switch/close instead of clicking Open.
+        queuedExternalNavigation = nil
+        isDiscardingActiveDraft = true
         return (request, action)
     }
 
@@ -563,12 +1248,20 @@ final public class AgentWorkflowNavigation {
         pendingProtectedAction = nil
     }
 
-    public func confirmQueuedExternalNavigation() async {
-        guard let request = queuedExternalNavigation else { return }
+    /// Synchronously claims the queued external notification and enters discard lock
+    /// so repeated banner clicks or edits cannot race before async cleanup begins.
+    public func claimQueuedExternalNavigationForConfirmation() -> PendingNavigationRequest? {
+        guard !isDiscardingActiveDraft, let request = queuedExternalNavigation else { return nil }
         queuedExternalNavigation = nil
+        isDiscardingActiveDraft = true
         if hasInternalSheet {
             dismissInternalSheetsToken &+= 1
         }
+        return request
+    }
+
+    public func confirmQueuedExternalNavigation() async {
+        guard let request = claimQueuedExternalNavigationForConfirmation() else { return }
         await discardActiveDraftAndApply(request)
     }
 
@@ -577,23 +1270,32 @@ final public class AgentWorkflowNavigation {
     }
 
     /// Applies any queued external notification jump once the active draft becomes clean
-    /// (for example after the user clicks Reset/Clear without leaving).
-    public func flushQueuedExternalNavigationIfClean() {
-        guard let request = queuedExternalNavigation else { return }
-        if activeStartDraft?.blocksNavigation != true, !hasBlockingInternalSheet {
-            queuedExternalNavigation = nil
-            if hasInternalSheet {
-                dismissInternalSheetsToken &+= 1
+    /// (for example after the user clicks Reset/Clear without leaving). Pass
+    /// `promoteQueuedRemovedHostDraft: true` when dismissing a blocking sidebar modal sheet
+    /// so any removed-Host draft queued behind it surfaces once the sheet closes, without
+    /// ever overwriting an explicit Host or Run switch.
+    public func flushQueuedExternalNavigationIfClean(promoteQueuedRemovedHostDraft: Bool = false) {
+        guard !isDiscardingActiveDraft else { return }
+        if let request = queuedExternalNavigation {
+            if activeStartDraft?.blocksNavigation != true, !hasBlockingInternalSheet {
+                queuedExternalNavigation = nil
+                if hasInternalSheet {
+                    dismissInternalSheetsToken &+= 1
+                }
+                if handoffsExternalNotificationsToParent, request.source == .externalNotification {
+                    readyExternalNotificationHandoff = request
+                    return
+                }
+                applyNavigationImmediately(
+                    to: request.path,
+                    configurationPresentation: request.configurationPresentation,
+                    focusTaskInput: request.focusTaskInput
+                )
             }
-            if handoffsExternalNotificationsToParent, request.source == .externalNotification {
-                readyExternalNotificationHandoff = request
-                return
-            }
-            applyNavigationImmediately(
-                to: request.path,
-                configurationPresentation: request.configurationPresentation,
-                focusTaskInput: request.focusTaskInput
-            )
+            return
+        }
+        if promoteQueuedRemovedHostDraft, canActivatePromotedRemovedHostDraft, !hasOpenValidDetail() {
+            promoteNextQueuedRemovedHostDraftIfNeeded()
         }
     }
 
@@ -601,6 +1303,8 @@ final public class AgentWorkflowNavigation {
         _ request: PendingNavigationRequest,
         action: (@MainActor () -> Void)? = nil
     ) async {
+        isDiscardingActiveDraft = true
+        defer { isDiscardingActiveDraft = false }
         let draft = activeStartDraft
         // Only treat this departure as leaving an unconfirmed start when THIS
         // navigation's active draft owns it; another window's shared X must not
@@ -620,17 +1324,39 @@ final public class AgentWorkflowNavigation {
         if !hasUnconfirmedStart {
             draftResetToken &+= 1
         }
-        if let action {
-            action()
-        } else if handoffsExternalNotificationsToParent, request.source == .externalNotification {
-            readyExternalNotificationHandoff = request
-        } else {
-            applyNavigationImmediately(
-                to: request.path,
-                configurationPresentation: request.configurationPresentation,
-                focusTaskInput: request.focusTaskInput
-            )
+        if request.isCloseDetail, !hasBlockingInternalSheet, pendingUserNavigation == nil, !queuedRemovedHostDrafts.isEmpty {
+            isDiscardingActiveDraft = false
+            if promoteNextQueuedRemovedHostDraftIfNeeded() {
+                return
+            }
         }
+        returnHostRouteAfterPromotedDraft = nil
+        if let action {
+            if request.isCloseDetail {
+                // Preserve user's explicit window-close intent over any notification
+                // that arrived while draft cleanup was in flight.
+                queuedExternalNavigation = nil
+            }
+            isDiscardingActiveDraft = false
+            action()
+            return
+        }
+        if handoffsExternalNotificationsToParent, request.source == .externalNotification {
+            let latest = queuedExternalNavigation ?? request
+            queuedExternalNavigation = nil
+            readyExternalNotificationHandoff = latest
+            isDiscardingActiveDraft = false
+            return
+        }
+        applyNavigationImmediately(
+            to: request.path,
+            configurationPresentation: request.configurationPresentation,
+            focusTaskInput: request.focusTaskInput
+        )
+        isDiscardingActiveDraft = false
+        // Flush any external notification that arrived while discard cleanup was
+        // in flight so it cannot strand once leaving StartView (e.g. for RunView).
+        flushQueuedExternalNavigationIfClean()
     }
 
     public func openHost(route: String, source: PendingNavigationRequest.Source = .userSelection) {
@@ -770,8 +1496,9 @@ final public class AgentWorkflowNavigation {
                         path: targetPath,
                         source: .externalNotification
                     )
+                    bringDetailToFront()
                 } else {
-                    path = targetPath
+                    applyNavigationImmediately(to: targetPath)
                 }
             }
         }

@@ -65,6 +65,7 @@ struct AgentWorkflowRunView: View {
     @State private var continueSheetID = UUID()
     @State private var backgroundSheetID = UUID()
     @State private var latestReplySheetID = UUID()
+    @State private var inspectedInvocationSheetID = UUID()
     @State private var confirmingRetryStep: RetryInvocationSelection?
     @State private var pendingContinueRetry: AgentWorkflowRetryConfirmation?
     @State private var notificationReadError: String?
@@ -292,7 +293,7 @@ struct AgentWorkflowRunView: View {
                     state = updated
                     taskRefresh += 1
                 }
-                .onAppear { navigation?.registerInternalSheet(approvalSheetID, blocksAutoDismiss: true) }
+                .onAppear { navigation?.registerInternalSheet(approvalSheetID, route: endpoint.id, blocksAutoDismiss: true) }
             }
         }
         .sheet(item: $continuePrompt, onDismiss: {
@@ -313,7 +314,7 @@ struct AgentWorkflowRunView: View {
                     )
                 }
             )
-            .onAppear { navigation?.registerInternalSheet(continueSheetID, blocksAutoDismiss: true) }
+            .onAppear { navigation?.registerInternalSheet(continueSheetID, route: endpoint.id, blocksAutoDismiss: true) }
         }
         .alert("Workflow control", isPresented: Binding(get: { controlNotice != nil }, set: {
             if !$0 {
@@ -338,7 +339,7 @@ struct AgentWorkflowRunView: View {
                 )
             }
         }
-        .onChange(of: navigation?.dismissInternalSheetsToken ?? 0) { _, _ in
+        .onChange(of: navigation?.internalSheetDismissToken(for: endpoint.id) ?? 0) { _, _ in
             showingRunAgain = false
             inspectedInvocation = nil
             reviewingAction = nil
@@ -346,7 +347,9 @@ struct AgentWorkflowRunView: View {
             reviewingBackgroundResult = nil
             reviewingLatestReply = nil
         }
-        .sheet(item: $inspectedInvocation) { item in
+        .sheet(item: $inspectedInvocation, onDismiss: {
+            navigation?.unregisterInternalSheet(inspectedInvocationSheetID)
+        }) { item in
             NavigationStack {
                 AgentWorkflowInvocationView(endpoint: endpoint, hostID: hostID, runID: runID, invocation: item.invocation, initialPart: item.initialPart, copyText: { clipboard.setString($0) })
                     .toolbar {
@@ -358,6 +361,7 @@ struct AgentWorkflowRunView: View {
             #if os(macOS)
             .frame(minWidth: 520, idealWidth: 640, minHeight: 420, idealHeight: 560)
             #endif
+            .onAppear { navigation?.registerInternalSheet(inspectedInvocationSheetID, route: endpoint.id, blocksAutoDismiss: false) }
         }
         .sheet(item: $reviewingBackgroundResult, onDismiss: {
             navigation?.unregisterInternalSheet(backgroundSheetID)
@@ -373,7 +377,7 @@ struct AgentWorkflowRunView: View {
                     Task { await refresh() }
                 })
             }
-            .onAppear { navigation?.registerInternalSheet(backgroundSheetID, blocksAutoDismiss: true) }
+            .onAppear { navigation?.registerInternalSheet(backgroundSheetID, route: endpoint.id, blocksAutoDismiss: true) }
         }
         .sheet(item: $reviewingLatestReply, onDismiss: {
             navigation?.unregisterInternalSheet(latestReplySheetID)
@@ -391,7 +395,7 @@ struct AgentWorkflowRunView: View {
                     Task { await refresh() }
                 })
             }
-            .onAppear { navigation?.registerInternalSheet(latestReplySheetID, blocksAutoDismiss: true) }
+            .onAppear { navigation?.registerInternalSheet(latestReplySheetID, route: endpoint.id, blocksAutoDismiss: true) }
         }
         .task(id: "\(endpoint.id):\(hostID):\(runID):\(scenePhase):\(isWorkflowWorkspaceVisible):\(endpoint.isReady)") {
             guard scenePhase == .active, isWorkflowWorkspaceVisible else { return }
@@ -410,6 +414,7 @@ struct AgentWorkflowRunView: View {
             navigation?.unregisterInternalSheet(continueSheetID)
             navigation?.unregisterInternalSheet(backgroundSheetID)
             navigation?.unregisterInternalSheet(latestReplySheetID)
+            navigation?.unregisterInternalSheet(inspectedInvocationSheetID)
         }
         .task(id: notificationToRead?.target) {
             guard let event = notificationToRead else { return }

@@ -587,14 +587,17 @@ final class DetachedTerminalWindows {
         return nil
     }
 
+    func nativeWindow(workspaceID: UUID?) -> NSWindow? {
+        if let workspaceID {
+            return windows[workspaceID]
+        }
+        return mainWindow
+    }
+
     /// Activation retries must not reselect tabs or bring unrelated windows forward.
     @discardableResult
     func focusNativeWindow(workspaceID: UUID?, activate: () -> Void = { }) -> Bool {
-        let window = if let workspaceID {
-            windows[workspaceID]
-        } else {
-            mainWindow
-        }
+        let window = nativeWindow(workspaceID: workspaceID)
         guard let window else { return false }
         activate()
         // A disconnected display must not strand the window off-screen.
