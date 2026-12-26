@@ -373,12 +373,15 @@
                 var allOptions: [AgentProviderOption] = [builtIn] + managed + [adc] + custom
                 if !settings.providers.contains(where: { $0.id == AntigravitySettings.legacyGeminiProviderID }) {
                     let hasVaultGemini = vaultMeta.metadata(id, AntigravitySettings.legacyGeminiProviderID) != nil
-                    allOptions.append(AgentProviderOption(
-                        id: AntigravitySettings.legacyGeminiProviderID,
-                        name: AntigravitySettings.legacyGeminiProvider.name,
-                        kind: .customAPI,
-                        storageBadge: hasVaultGemini ? "Vault · Touch ID" : "Legacy"
-                    ))
+                    let isConfiguredLegacyDefault = settings.effectiveSettingsDefaultProviderID() == AntigravitySettings.legacyGeminiProviderID
+                    if hasLegacyAntigravityGeminiKey || hasVaultGemini || isConfiguredLegacyDefault {
+                        allOptions.append(AgentProviderOption(
+                            id: AntigravitySettings.legacyGeminiProviderID,
+                            name: AntigravitySettings.legacyGeminiProvider.name,
+                            kind: .customAPI,
+                            storageBadge: hasVaultGemini ? "Vault · Touch ID" : "Legacy"
+                        ))
+                    }
                 }
                 var seen = Set<String>()
                 let options = allOptions.filter { seen.insert($0.id).inserted }
@@ -639,7 +642,84 @@
             if deleteLegacy {
                 try await secrets.deleteSecret(legacyAccount)
             }
+            await refreshLegacyAntigravityGeminiKeyState(republish: false)
             await bumpPluginSettingsAndRepublish()
+        }
+
+        func refreshLegacyAntigravityGeminiKeyState(republish: Bool = true) async {
+            @Dependency(SecretsService.self) var secrets
+            let exists = await secrets.hasSecret(AntigravityAuthentication.geminiKeychainAccount)
+            let changed = hasLegacyAntigravityGeminiKey != exists
+            hasLegacyAntigravityGeminiKey = exists
+            if changed, republish {
+                await bumpPluginSettingsAndRepublish()
+            }
+        }
+
+        func removeLegacyAntigravityGeminiKey() async throws {
+            @Dependency(SecretsService.self) var secrets
+            @Dependency(VaultMetadataClient.self) var vaultMeta
+            let pluginID = AntigravityPluginCore.pluginID
+            let legacyID = AntigravitySettings.legacyGeminiProviderID
+
+            try await withPluginOperation(pluginID) {
+                let rawData: Data?
+                do {
+                    rawData = try self.readPluginSettingsDataStrict(id: pluginID)
+                } catch {
+                    throw AgentProviderError(
+                        "Could not read Antigravity settings before removing the legacy key: \(error.localizedDescription)"
+                    )
+                }
+                let settings: AntigravitySettings
+                if let rawData {
+                    do {
+                        settings = try JSONDecoder().decode(AntigravitySettings.self, from: rawData)
+                    } catch {
+                        throw AgentProviderError(
+                            "Antigravity settings could not be decoded before removing the legacy key: \(error.localizedDescription)"
+                        )
+                    }
+                } else {
+                    settings = AntigravitySettings()
+                }
+                let hasGeminiProfile = settings.providers.contains(where: { $0.id == legacyID })
+                let confirmedNoVaultGemini: Bool = {
+                    do {
+                        return try vaultMeta.metadataThrowing(pluginID, legacyID) == nil
+                    } catch {
+                        return false
+                    }
+                }()
+                let shouldClearDefault = !hasGeminiProfile
+                    && confirmedNoVaultGemini
+                    && settings.effectiveSettingsDefaultProviderID() == legacyID
+
+                if shouldClearDefault {
+                    if let error = await self.saveUpdatedDefaultProviderLocked(pluginID: pluginID, providerID: nil) {
+                        throw AgentProviderError("Could not clear the legacy Gemini default before removing the key: \(error)")
+                    }
+                }
+
+                do {
+                    try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
+                } catch {
+                    var rollbackNote = ""
+                    if shouldClearDefault,
+                       let previousData = rawData,
+                       let rollbackError = await self.savePluginSettings(id: pluginID, previousData) {
+                        rollbackNote = " Previous settings could not be restored (\(rollbackError))."
+                    }
+                    await self.refreshLegacyAntigravityGeminiKeyState(republish: false)
+                    await self.bumpPluginSettingsAndRepublish()
+                    throw AgentProviderError(
+                        "The legacy Gemini API key could not be removed from Keychain (\(error.localizedDescription)).\(rollbackNote)"
+                    )
+                }
+
+                self.hasLegacyAntigravityGeminiKey = false
+                await self.bumpPluginSettingsAndRepublish()
+            }
         }
 
         func startVaultDirectoryWatcher() {
@@ -680,6 +760,7 @@
                 }
                 await reconcileManagedAccountHooks(for: pluginID)
             }
+            await refreshLegacyAntigravityGeminiKeyState(republish: false)
             await bumpPluginSettingsAndRepublish()
             Task { [weak self] in
                 await self?.refreshDashboardNow(force: true)
@@ -941,6 +1022,12 @@
         // MARK: - Settings Mutation Helpers
 
         private func updateDefaultProviderInSettings(pluginID: String, providerID: String?) async -> String? {
+            await withPluginOperation(pluginID) {
+                await self.saveUpdatedDefaultProviderLocked(pluginID: pluginID, providerID: providerID)
+            }
+        }
+
+        private func saveUpdatedDefaultProviderLocked(pluginID: String, providerID: String?) async -> String? {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             switch pluginID {
@@ -949,7 +1036,7 @@
                 s.defaultProviderID = providerID
                 do {
                     let encoded = try encoder.encode(s)
-                    return await setPluginSettings(id: pluginID, encoded)
+                    return await savePluginSettings(id: pluginID, encoded)
                 } catch {
                     return error.localizedDescription
                 }
@@ -958,7 +1045,7 @@
                 s.defaultProviderID = providerID
                 do {
                     let encoded = try encoder.encode(s)
-                    return await setPluginSettings(id: pluginID, encoded)
+                    return await savePluginSettings(id: pluginID, encoded)
                 } catch {
                     return error.localizedDescription
                 }
@@ -968,7 +1055,7 @@
                 s.nativeAuthentication = ""
                 do {
                     let encoded = try encoder.encode(s)
-                    return await setPluginSettings(id: pluginID, encoded)
+                    return await savePluginSettings(id: pluginID, encoded)
                 } catch {
                     return error.localizedDescription
                 }
@@ -978,70 +1065,74 @@
         }
 
         private func clearDefaultProviderIfMatching(pluginID: String, removedProviderID: String) async {
-            switch pluginID {
-            case CodexPluginCore.pluginID:
-                let s = CodexSettings.decode(from: pluginSettingsData(id: pluginID))
-                if s.defaultProviderID == removedProviderID {
-                    _ = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: nil)
+            await withPluginOperation(pluginID) {
+                switch pluginID {
+                case CodexPluginCore.pluginID:
+                    let s = CodexSettings.decode(from: self.pluginSettingsData(id: pluginID))
+                    if s.defaultProviderID == removedProviderID {
+                        _ = await self.saveUpdatedDefaultProviderLocked(pluginID: pluginID, providerID: nil)
+                    }
+                case ClaudeCodePluginCore.pluginID:
+                    let s = ClaudeCodeSettings.decode(from: self.pluginSettingsData(id: pluginID))
+                    if s.defaultProviderID == removedProviderID {
+                        _ = await self.saveUpdatedDefaultProviderLocked(pluginID: pluginID, providerID: nil)
+                    }
+                case AntigravityPluginCore.pluginID:
+                    let s = AntigravitySettings.decode(from: self.pluginSettingsData(id: pluginID))
+                    if s.effectiveSettingsDefaultProviderID() == removedProviderID {
+                        _ = await self.saveUpdatedDefaultProviderLocked(pluginID: pluginID, providerID: nil)
+                    }
+                default:
+                    break
                 }
-            case ClaudeCodePluginCore.pluginID:
-                let s = ClaudeCodeSettings.decode(from: pluginSettingsData(id: pluginID))
-                if s.defaultProviderID == removedProviderID {
-                    _ = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: nil)
-                }
-            case AntigravityPluginCore.pluginID:
-                let s = AntigravitySettings.decode(from: pluginSettingsData(id: pluginID))
-                if s.defaultProviderID == removedProviderID {
-                    _ = await updateDefaultProviderInSettings(pluginID: pluginID, providerID: nil)
-                }
-            default:
-                break
             }
         }
 
         private func markProviderStorageMode(pluginID: String, providerID: String, mode: VaultProviderStorageMode) async throws {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
-            switch pluginID {
-            case CodexPluginCore.pluginID:
-                var s = CodexSettings.decode(from: pluginSettingsData(id: pluginID))
-                guard let idx = s.providers.firstIndex(where: { $0.id == providerID }) else {
-                    throw AgentProviderError("Provider '\(providerID)' was not found in Codex settings.")
-                }
-                s.providers[idx].storageMode = mode.rawValue
-                let encoded = try encoder.encode(s)
-                if let error = await setPluginSettings(id: pluginID, encoded) {
-                    throw AgentProviderError("Failed to save Codex settings after Vault write: \(error)")
-                }
-            case ClaudeCodePluginCore.pluginID:
-                var s = ClaudeCodeSettings.decode(from: pluginSettingsData(id: pluginID))
-                guard let idx = s.providers.firstIndex(where: { $0.id == providerID }) else {
-                    throw AgentProviderError("Provider '\(providerID)' was not found in Claude Code settings.")
-                }
-                s.providers[idx].storageMode = mode.rawValue
-                let encoded = try encoder.encode(s)
-                if let error = await setPluginSettings(id: pluginID, encoded) {
-                    throw AgentProviderError("Failed to save Claude Code settings after Vault write: \(error)")
-                }
-            case AntigravityPluginCore.pluginID:
-                var s = AntigravitySettings.decode(from: pluginSettingsData(id: pluginID))
-                if let idx = s.providers.firstIndex(where: { $0.id == providerID }) {
-                    s.providers[idx].storageMode = mode.rawValue
-                } else if providerID == AntigravitySettings.legacyGeminiProviderID {
-                    s.providers.append(AntigravitySettings.synthesizedOfficialGeminiProfile(storageMode: mode.rawValue))
-                    if s.defaultProviderID == nil, s.nativeAuthentication == AntigravitySettings.legacyGeminiProviderID {
-                        s.defaultProviderID = AntigravitySettings.legacyGeminiProviderID
-                        s.nativeAuthentication = ""
+            try await withPluginOperation(pluginID) {
+                switch pluginID {
+                case CodexPluginCore.pluginID:
+                    var s = CodexSettings.decode(from: self.pluginSettingsData(id: pluginID))
+                    guard let idx = s.providers.firstIndex(where: { $0.id == providerID }) else {
+                        throw AgentProviderError("Provider '\(providerID)' was not found in Codex settings.")
                     }
-                } else {
-                    throw AgentProviderError("Provider '\(providerID)' was not found in Antigravity settings.")
+                    s.providers[idx].storageMode = mode.rawValue
+                    let encoded = try encoder.encode(s)
+                    if let error = await self.savePluginSettings(id: pluginID, encoded) {
+                        throw AgentProviderError("Failed to save Codex settings after Vault write: \(error)")
+                    }
+                case ClaudeCodePluginCore.pluginID:
+                    var s = ClaudeCodeSettings.decode(from: self.pluginSettingsData(id: pluginID))
+                    guard let idx = s.providers.firstIndex(where: { $0.id == providerID }) else {
+                        throw AgentProviderError("Provider '\(providerID)' was not found in Claude Code settings.")
+                    }
+                    s.providers[idx].storageMode = mode.rawValue
+                    let encoded = try encoder.encode(s)
+                    if let error = await self.savePluginSettings(id: pluginID, encoded) {
+                        throw AgentProviderError("Failed to save Claude Code settings after Vault write: \(error)")
+                    }
+                case AntigravityPluginCore.pluginID:
+                    var s = AntigravitySettings.decode(from: self.pluginSettingsData(id: pluginID))
+                    if let idx = s.providers.firstIndex(where: { $0.id == providerID }) {
+                        s.providers[idx].storageMode = mode.rawValue
+                    } else if providerID == AntigravitySettings.legacyGeminiProviderID {
+                        s.providers.append(AntigravitySettings.synthesizedOfficialGeminiProfile(storageMode: mode.rawValue))
+                        if s.defaultProviderID == nil, s.nativeAuthentication == AntigravitySettings.legacyGeminiProviderID {
+                            s.defaultProviderID = AntigravitySettings.legacyGeminiProviderID
+                            s.nativeAuthentication = ""
+                        }
+                    } else {
+                        throw AgentProviderError("Provider '\(providerID)' was not found in Antigravity settings.")
+                    }
+                    let encoded = try encoder.encode(s)
+                    if let error = await self.savePluginSettings(id: pluginID, encoded) {
+                        throw AgentProviderError("Failed to save Antigravity settings after Vault write: \(error)")
+                    }
+                default:
+                    throw VaultError.unsupportedPlugin(pluginID)
                 }
-                let encoded = try encoder.encode(s)
-                if let error = await setPluginSettings(id: pluginID, encoded) {
-                    throw AgentProviderError("Failed to save Antigravity settings after Vault write: \(error)")
-                }
-            default:
-                throw VaultError.unsupportedPlugin(pluginID)
             }
         }
     }

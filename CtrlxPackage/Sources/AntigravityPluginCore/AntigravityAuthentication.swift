@@ -70,7 +70,7 @@ extension AntigravityPluginCore: AgentProviderSelecting {
         }
     }
 
-    public func providerOptions() -> [AgentProviderOption] {
+    public func providerOptions() async -> [AgentProviderOption] {
         #if os(macOS)
             let managed = accountRegistry.accounts(Self.pluginID).map { acct in
                 AgentProviderOption(
@@ -79,10 +79,21 @@ extension AntigravityPluginCore: AgentProviderSelecting {
                     kind: .officialSubscription
                 )
             }
+            let hasVaultGemini = vaultMetadata.metadata(Self.pluginID, AntigravitySettings.legacyGeminiProviderID) != nil
+            @Dependency(SecretsService.self) var secrets
+            let hasLegacyKey = await secrets.hasSecret(AntigravityAuthentication.geminiKeychainAccount)
+            let isConfiguredDefault = settings.effectiveSettingsDefaultProviderID() == AntigravitySettings.legacyGeminiProviderID
+            let includeLegacyGemini = hasLegacyKey || hasVaultGemini || isConfiguredDefault
         #else
             let managed: [AgentProviderOption] = []
+            let hasVaultGemini = false
+            let includeLegacyGemini = settings.effectiveSettingsDefaultProviderID() == AntigravitySettings.legacyGeminiProviderID
         #endif
-        return settings.providerOptions(managedAccounts: managed, includeLegacyGemini: true)
+        return settings.providerOptions(
+            managedAccounts: managed,
+            includeLegacyGemini: includeLegacyGemini,
+            legacyGeminiVaultBacked: hasVaultGemini
+        )
     }
 
     public func commandForLaunch(projectPath: String, providerID: String?) async throws -> LaunchCommand? {

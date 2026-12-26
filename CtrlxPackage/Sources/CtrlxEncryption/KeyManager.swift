@@ -448,6 +448,15 @@ import Foundation
             return String(bytes: data, encoding: .utf8)
         }
 
+        /// Checks if a secret exists under `account` without reading its data
+        /// (avoids triggering Keychain ACL prompts during UI/menu queries).
+        public func hasSecret(account: String) -> Bool {
+            var query = baseKeychainAttributes(account: account)
+            query[kSecReturnData as String] = false
+            let status = SecItemCopyMatching(query as CFDictionary, nil)
+            return status == errSecSuccess
+        }
+
         /// Deletes a secret stored via `storeSecret` (missing item is not an error).
         ///
         /// - Parameter account: The keychain account to delete the secret from.
@@ -562,6 +571,10 @@ public actor InMemoryKeyManager {
 
     public func loadSecret(account: String) -> String? {
         storedSecrets[account]
+    }
+
+    public func hasSecret(account: String) -> Bool {
+        storedSecrets[account]?.isEmpty == false
     }
 
     public func deleteSecret(account: String) {

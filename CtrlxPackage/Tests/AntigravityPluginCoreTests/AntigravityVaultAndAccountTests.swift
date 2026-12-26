@@ -1452,5 +1452,69 @@ import Testing
                 return
             }
         }
+
+        @Test("Unconfigured legacy Gemini API key does not appear in Antigravity provider options")
+        func unconfiguredLegacyGeminiIsOmittedFromProviderOptions() async throws {
+            let root = try makeTempDir("cx-agy-no-phantom-legacy")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let ctrlxRoot = root.appendingPathComponent(".cx", isDirectory: true)
+            let registry = AccountRegistry(ctrlxRootDirectory: ctrlxRoot, homeDirectory: root)
+            let vaultStore = VaultMetadataStore(ctrlxRootDirectory: ctrlxRoot)
+            let secrets = SecretsService.inMemory()
+
+            // Default settings and AntigravityAuthentication.options must not fabricate legacy "gemini".
+            #expect(!AntigravitySettings().providerOptions.contains(where: { $0.id == "gemini" }))
+            #expect(!AntigravityAuthentication.options.contains(where: { $0.id == "gemini" }))
+
+            let userProfile = AntigravityProviderProfile(
+                id: "11111111-2222-3333-4444-555555555555",
+                name: "Gemini API",
+                baseURL: AntigravitySettings.officialGeminiBaseURL,
+                model: "gemini-2.5-pro",
+                environmentKey: "GEMINI_API_KEY",
+                storageMode: VaultProviderStorageMode.vaultDataProtection.rawValue
+            )
+            let customOnlySettings = try JSONEncoder().encode(AntigravitySettings(providers: [userProfile]))
+
+            try await withDependencies {
+                $0[AccountRegistryClient.self] = .backed(by: registry)
+                $0[VaultMetadataClient.self] = .backed(by: vaultStore)
+                $0[SecretsService.self] = secrets
+            } operation: {
+                let core = AntigravityPluginCore(sidecar: VaultFixtureSidecar())
+
+                // 1. Fresh config with zero custom providers omits legacy "gemini".
+                let freshOptions = await core.providerOptions()
+                #expect(freshOptions.map(\.id) == ["google", "adc"])
+
+                // 2. User-added UUID custom provider shows ONLY that custom provider, never phantom "gemini".
+                _ = await core.applySettings(customOnlySettings)
+                let withUserCustom = await core.providerOptions()
+                let customAPIs = withUserCustom.filter { $0.kind == .customAPI }
+                #expect(customAPIs.map(\.id) == [userProfile.id])
+                #expect(!withUserCustom.contains(where: { $0.id == "gemini" }))
+
+                // 3. When an actual legacy Keychain key exists, legacy "gemini" IS exposed.
+                try await secrets.storeSecret("AIza-REAL-LEGACY", AntigravityAuthentication.geminiKeychainAccount)
+                let withLegacyKey = await core.providerOptions()
+                let legacyOpt = try #require(withLegacyKey.first(where: { $0.id == "gemini" }))
+                #expect(legacyOpt.storageBadge == "Legacy")
+
+                // 4. Removing the legacy key hides "gemini" again.
+                try await secrets.deleteSecret(AntigravityAuthentication.geminiKeychainAccount)
+                #expect(!(await core.providerOptions()).contains(where: { $0.id == "gemini" }))
+
+                // 5. Standalone Vault binding for "gemini" exposes it with Vault badge.
+                try vaultStore.upsert(.init(
+                    pluginID: "antigravity",
+                    providerID: "gemini",
+                    allowedBaseUrl: AntigravitySettings.officialGeminiBaseURL,
+                    authHeader: .xGoogAPIKey
+                ))
+                let withVaultBinding = await core.providerOptions()
+                let vaultOpt = try #require(withVaultBinding.first(where: { $0.id == "gemini" }))
+                #expect(vaultOpt.storageBadge == "Vault · Touch ID")
+            }
+        }
     }
 #endif

@@ -365,6 +365,9 @@ private func makeSecretsService(
         loadSecret: { account in
             await keyManager.loadSecret(account: account)
         },
+        hasSecret: { account in
+            await keyManager.hasSecret(account: account)
+        },
         deleteSecret: { account in
             await keyManager.deleteSecret(account: account)
         }
