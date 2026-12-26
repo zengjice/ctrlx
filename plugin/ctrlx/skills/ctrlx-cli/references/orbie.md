@@ -22,7 +22,7 @@ duplicates. Choose one of four modes:
 |---|---|---|
 | **Direct answer** | Questions, progress checks, comparing verified results | Read-only (`tabs list/content`, `agents pending`, `workflows runs/run`) |
 | **Saved Orbiter** | Work matching an enabled Bot's `duties` & sources, or [Vocabulary](orbie-vocabulary.md) | Never route unrelated repo work to a Bot; never create/enable a Bot |
-| **Single ordinary Agent** | Localized edits, docs, scripts, prototypes, focused research or follow-ups with low blast radius | Continue the verified original worker in place, else a project Agent, else `--title`. Never associate just to delegate |
+| **Single ordinary Agent** | Localized edits, docs, scripts, prototypes, focused research, host-general chores or follow-ups with low blast radius | Apply workspace context isolation below: keep host-general tasks out of project Rooms; reuse only verified topical/original matches, else `--title`. Never associate just to delegate |
 | **Workflow** | Explicit requests, multi-file features, core refactors, complex/regression-prone bugfixes, hotfixes, measurable perf, releases, or independent review/repair/approval | Check saved Workflows (`workflows list`) before [built-in templates](workflow-scenarios.md). Never also dispatch steps separately |
 
 **Gray zone:** For borderline medium code changes where Single Agent vs Workflow
@@ -30,6 +30,32 @@ is unclear, show one short recommendation card (mode/scenario, 1-line reason,
 Host & directory, engine/model/effort or roles, deliverable, writes, alternative)
 and ask for one quick confirmation. If blocked, state the blocker and smallest
 next decision; never bypass human approval.
+
+## Workspace context isolation
+
+Prevent unrelated tasks from polluting an active project Agent's context:
+
+1. **Non-project / host-general tasks** (macOS or shell config, cleanup,
+   environment checks, ad-hoc chores): **never** reuse an unrelated project Room
+   or Git-repo Agent unless explicitly named by the user. Dispatch in order:
+   - Matching enabled Saved Orbiter (`agents list`, matching `duties`).
+   - Verified dedicated non-project / host-maintenance ordinary Agent: inspect
+     `room`, `title`, `customDescription`, `inOrbieRoom` and `gitWorktreePath`
+     from `agents discover` / `tabs list`, **and** verify via `tabs content`
+     that it handles local maintenance in a confirmed non-project directory.
+     **Missing `gitWorktreePath` (older Host, unscanned pane, probe failure or
+     directory change) means unknown, not non-repo**—never auto-reuse an
+     ordinary Agent by maintenance-like name/description alone; when uncertain,
+     fall back to creating a new ordinary Agent.
+   - New ordinary Agent (`agents delegate --title`) in the Host's absolute
+     `homeDirectory` from `ctrlx orbie engines` (placed in the Orbie Room).
+     Never borrow an unrelated project directory or Orbie's own role directory
+     (Host rejects launches into Orbie's role directory).
+2. **Project-scoped tasks**: reuse an existing Agent in place **only** when it
+   matches the target repo/worktree **and** is either the original worker
+   (follow-up) or verified via `tabs content` to be focused on the same
+   topic/module. For an unrelated subtopic in the same repo, prefer creating a
+   new ordinary Agent in that repo/worktree.
 
 ## Choose engine, model and effort
 
@@ -45,8 +71,11 @@ a distinct healthy engine for Workflow reviewers. Briefly report your choice.
 ## Read the workspace
 
 Choose from `ctrlx list-rooms --json` and `ctrlx orbie tabs list [--room Notes]`
-(follow `nextOffset` with `--offset`). Compare titles, paths, states and times.
-Read plausible tabs only, including unassociated ones:
+(follow `nextOffset` with `--offset`). Compare `room`, `title`,
+`customDescription`, `directory`, `inOrbieRoom`, `gitWorktreePath`, `gitBranch`,
+`state` and times (`gitWorktreePath`/`gitBranch` are omitted when unscanned or
+when the pane directory changed). Read plausible tabs only, including
+unassociated ones:
 
 `ctrlx orbie tabs content ID --conversation-id NATIVE --runtime-id RUNTIME --limit 6`
 
@@ -108,10 +137,14 @@ carry over approvals, logs or full chats). Never fall back to legacy registratio
 ## Manual operations and older Hosts
 
 1. `ctrlx orbie engines [--models] [--plugin-id ID [--provider-id ID]] [--refresh]`
-   lists Host, readiness (`autoRun`, `cliAvailable`, `launchIssue`), account
-   quota, Providers, `models[]`/`efforts[]`, `botVersion` and `modelLaunchVersion`.
+   lists `hostID`, `homeDirectory` (default `--directory` for new non-project
+   ordinary Agents), readiness (`autoRun`, `cliAvailable`, `launchIssue`),
+   account quota, Providers, `models[]`/`efforts[]`, `botVersion` and
+   `modelLaunchVersion`.
 2. `agents list` lists saved assistants and earlier records; `agents discover`
-   lists local candidates (with cached `modelSelection`). Follow `nextOffset`.
+   lists local candidates (`room`, `customDescription`, `inOrbieRoom`,
+   `gitWorktreePath`, `gitBranch`, cached `modelSelection`; `--query` also
+   matches `room` and `customDescription`). Follow `nextOffset`.
 3. `agents show HOST_UUID/PANE_UUID` returns binding, latest message and result.
    Never delegate to yourself.
 4. `agents create --request-id UUID --title Review --directory /project --goal 'Brief' --plugin-id codex [--model MODEL [--effort LEVEL]]`

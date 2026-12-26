@@ -306,4 +306,191 @@ struct OrbieTabsTests {
 
         try await f.cleanup()
     }
+
+    @Test
+    func discoverAndTabsListExposeRoomMetadataGuardStaleGitAndSupportLegacyJSON() async throws {
+        let x = try await OrbieManagementTests.Fixture()
+        let f = x.f
+        let projectDir = f.root.appendingPathComponent("ctrlx-repo").path
+        let homeDir = f.root.appendingPathComponent("fake-home").path
+        let recycledDir = f.root.appendingPathComponent("recycled").path
+        let projectPane = try f.create(UUID(), pluginID: "codex", title: "worker", directory: projectDir)
+        let maintenancePane = try f.create(UUID(), pluginID: "codex", title: "ops", directory: homeDir)
+        let recycledPane = try f.create(UUID(), pluginID: "codex", title: "stale", directory: recycledDir)
+        let live = try await f.catalog.snapshot(refresh: true)
+        let projectWorker = try #require(live.first { $0.workspacePane == projectPane })
+        let maintenanceWorker = try #require(live.first { $0.workspacePane == maintenancePane })
+        let recycledWorker = try #require(live.first { $0.workspacePane == recycledPane })
+
+        var panes: [String: PaneState] = [
+            projectWorker.paneID: PaneState(
+                paneId: projectWorker.paneID,
+                sessionName: "AlphaWorkspace",
+                currentPath: projectDir,
+                windowName: "worker",
+                customDescription: "Auth refactor",
+                gitBranch: "feat/auth",
+                gitWorktreePath: projectDir,
+                workspaceIdentity: projectWorker.workspacePane
+            ),
+            maintenanceWorker.paneID: PaneState(
+                paneId: maintenanceWorker.paneID,
+                sessionName: "Orbie",
+                currentPath: homeDir,
+                windowName: "ops",
+                customDescription: "Local Mac cleanup and brew maintenance",
+                gitBranch: nil,
+                gitWorktreePath: nil,
+                workspaceIdentity: maintenanceWorker.workspacePane,
+                orbieHostID: f.hostID
+            ),
+            recycledWorker.paneID: PaneState(
+                paneId: recycledWorker.paneID,
+                sessionName: "OldRoom",
+                currentPath: recycledDir,
+                windowName: "stale",
+                customDescription: "Should not leak across recycled pane",
+                gitBranch: "old-branch",
+                gitWorktreePath: recycledDir,
+                workspaceIdentity: WorkspacePaneIdentity(
+                    serverID: recycledWorker.workspacePane.serverID,
+                    sessionID: UUID(),
+                    windowID: UUID(),
+                    paneID: UUID()
+                )
+            ),
+        ]
+
+        let box = SendablePaneBox(panes)
+        let query = OrbieQueryService(
+            orbie: .init(paths: f.paths, hostID: f.hostID),
+            orbiters: .init(paths: f.paths, hostID: f.hostID),
+            interaction: f.interaction,
+            workflows: { nil },
+            inspect: { $0 },
+            tabPanes: { box.value }
+        )
+
+        // 1. Discover exposes room, customDescription, inOrbieRoom, and git metadata for matching panes.
+        let discoveredAll = await query.handle(.init(id: "d-all", method: "orbie.agents.discover", params: [:]), peer: x.peer)
+        guard case let .array(allAgents)? = discoveredAll.result?["agents"] else {
+            Issue.record("Missing discover agents array")
+            return
+        }
+        let projectEntry = try #require(allAgents.compactMap { entry -> [String: JSONValue]? in
+            guard case let .object(obj) = entry, obj["title"] == .string("worker") else { return nil }
+            return obj
+        }.first)
+        #expect(projectEntry["room"] == .string("AlphaWorkspace"))
+        #expect(projectEntry["customDescription"] == .string("Auth refactor"))
+        #expect(projectEntry["inOrbieRoom"] == .bool(false))
+        #expect(projectEntry["gitWorktreePath"] == .string(projectDir))
+        #expect(projectEntry["gitBranch"] == .string("feat/auth"))
+
+        let maintenanceEntry = try #require(allAgents.compactMap { entry -> [String: JSONValue]? in
+            guard case let .object(obj) = entry, obj["title"] == .string("ops") else { return nil }
+            return obj
+        }.first)
+        #expect(maintenanceEntry["room"] == .string("Orbie"))
+        #expect(maintenanceEntry["customDescription"] == .string("Local Mac cleanup and brew maintenance"))
+        #expect(maintenanceEntry["inOrbieRoom"] == .bool(true))
+        #expect(maintenanceEntry["gitWorktreePath"] == nil && maintenanceEntry["gitBranch"] == nil)
+
+        // Recycled pane with mismatched workspaceIdentity must not inherit stale room/description/git metadata.
+        let recycledEntry = try #require(allAgents.compactMap { entry -> [String: JSONValue]? in
+            guard case let .object(obj) = entry, obj["title"] == .string("stale") else { return nil }
+            return obj
+        }.first)
+        #expect(recycledEntry["room"] == nil && recycledEntry["customDescription"] == nil && recycledEntry["inOrbieRoom"] == nil)
+        #expect(recycledEntry["gitWorktreePath"] == nil && recycledEntry["gitBranch"] == nil)
+
+        // 2. Discover --query matches both Room name and customDescription.
+        let byDescription = await query.handle(.init(id: "d-desc", method: "orbie.agents.discover", params: ["query": .string("brew maintenance")]), peer: x.peer)
+        guard case let .array(descAgents)? = byDescription.result?["agents"], descAgents.count == 1, case let .object(descMatch) = descAgents[0] else {
+            Issue.record("Expected discover --query to match customDescription")
+            return
+        }
+        #expect(descMatch["title"] == .string("ops"))
+
+        let byRoom = await query.handle(.init(id: "d-room", method: "orbie.agents.discover", params: ["query": .string("AlphaWorkspace")]), peer: x.peer)
+        guard case let .array(roomAgents)? = byRoom.result?["agents"], roomAgents.count == 1, case let .object(roomMatch) = roomAgents[0] else {
+            Issue.record("Expected discover --query to match room name")
+            return
+        }
+        #expect(roomMatch["title"] == .string("worker"))
+
+        // 3. tabs.list exposes inOrbieRoom and git metadata for matching directory, and skips recycled panes.
+        let tabsReply = await query.handle(.init(id: "t-all", method: "orbie.tabs.list", params: [:]), peer: x.peer)
+        guard case let .array(listedTabs)? = tabsReply.result?["tabs"] else {
+            Issue.record("Missing tabs list")
+            return
+        }
+        #expect(listedTabs.count == 2)
+        let projectTab = try #require(listedTabs.compactMap { entry -> [String: JSONValue]? in
+            guard case let .object(obj) = entry, obj["title"] == .string("worker") else { return nil }
+            return obj
+        }.first)
+        #expect(projectTab["inOrbieRoom"] == .bool(false))
+        #expect(projectTab["gitWorktreePath"] == .string(projectDir))
+        #expect(projectTab["gitBranch"] == .string("feat/auth"))
+
+        let opsTab = try #require(listedTabs.compactMap { entry -> [String: JSONValue]? in
+            guard case let .object(obj) = entry, obj["title"] == .string("ops") else { return nil }
+            return obj
+        }.first)
+        #expect(opsTab["inOrbieRoom"] == .bool(true))
+        #expect(opsTab["gitWorktreePath"] == nil && opsTab["gitBranch"] == nil)
+
+        // 4. Directory change: when pane.currentPath diverges from live instance.workingDirectory,
+        //    both discover and tabs.list must omit stale gitWorktreePath and gitBranch.
+        panes[projectWorker.paneID]?.currentPath = f.root.appendingPathComponent("other-dir").path
+        box.value = panes
+        let afterMoveDiscover = await query.handle(.init(id: "d-moved", method: "orbie.agents.discover", params: ["query": .string("worker")]), peer: x.peer)
+        let afterMoveTabs = await query.handle(.init(id: "t-moved", method: "orbie.tabs.list", params: ["room": .string("AlphaWorkspace")]), peer: x.peer)
+        guard
+            case let .array(movedAgents)? = afterMoveDiscover.result?["agents"], case let .object(movedAgent)? = movedAgents.first,
+            case let .array(movedTabs)? = afterMoveTabs.result?["tabs"], case let .object(movedTab)? = movedTabs.first else {
+            Issue.record("Missing moved entries")
+            return
+        }
+        #expect(movedAgent["gitWorktreePath"] == nil && movedAgent["gitBranch"] == nil)
+        #expect(movedTab["gitWorktreePath"] == nil && movedTab["gitBranch"] == nil)
+
+        // Missing pane.currentPath (nil) also treats git metadata as unknown and omits it.
+        panes[projectWorker.paneID]?.currentPath = nil
+        box.value = panes
+        let afterNilPath = await query.handle(.init(id: "d-nil", method: "orbie.agents.discover", params: ["query": .string("worker")]), peer: x.peer)
+        guard case let .array(nilPathAgents)? = afterNilPath.result?["agents"], case let .object(nilPathAgent)? = nilPathAgents.first else {
+            Issue.record("Missing nil-path discover entry")
+            return
+        }
+        #expect(nilPathAgent["gitWorktreePath"] == nil && nilPathAgent["gitBranch"] == nil)
+
+        // 5. Wire compatibility: legacy discover JSON without new fields decodes cleanly, and
+        //    new discover JSON with all new fields round-trips and matches live instances.
+        let newEncoded = try JSONEncoder().encode(JSONValue.object(projectEntry))
+        let decodedNew = try JSONDecoder().decode(OrbieDiscoveredAgent.self, from: newEncoded)
+        #expect(decodedNew.room == "AlphaWorkspace" && decodedNew.customDescription == "Auth refactor" && decodedNew.inOrbieRoom == false)
+        #expect(decodedNew.gitWorktreePath == projectDir && decodedNew.gitBranch == "feat/auth")
+        #expect(decodedNew.matches(projectWorker))
+
+        var legacyObject = projectEntry
+        for key in ["room", "customDescription", "inOrbieRoom", "gitWorktreePath", "gitBranch"] {
+            legacyObject[key] = nil
+        }
+        let legacyEncoded = try JSONEncoder().encode(JSONValue.object(legacyObject))
+        let decodedLegacy = try JSONDecoder().decode(OrbieDiscoveredAgent.self, from: legacyEncoded)
+        #expect(decodedLegacy.room == nil && decodedLegacy.customDescription == nil && decodedLegacy.inOrbieRoom == nil)
+        #expect(decodedLegacy.gitWorktreePath == nil && decodedLegacy.gitBranch == nil)
+        #expect(decodedLegacy.matches(projectWorker))
+
+        try await f.cleanup()
+    }
+}
+
+final private class SendablePaneBox: @unchecked Sendable {
+    var value: [String: PaneState]
+    init(_ value: [String: PaneState]) {
+        self.value = value
+    }
 }

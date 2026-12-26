@@ -10,6 +10,7 @@ final class OrbieManagementService {
     let orbiters: OrbiterService
     let interaction: AgentMessageService
     private let workflows: () -> AgentWorkflowService?
+    private let homeDirectory: () -> String
     private let engines: (OrbieEnginesQuery) async throws -> JSONValue
     let validateLaunchModel: (String, String?, AgentModelSelection) async throws -> AgentModelSelection
     private let open: (String) async throws -> Void
@@ -20,6 +21,7 @@ final class OrbieManagementService {
         interaction: AgentMessageService,
         workflows: @escaping () -> AgentWorkflowService?,
         vocabulary: PersonalVocabularyClient = .liveValue,
+        homeDirectory: @escaping () -> String = { FileManager.default.homeDirectoryForCurrentUser.path },
         engines: @escaping (OrbieEnginesQuery) async throws -> JSONValue = { _ in .array([]) },
         validateLaunchModel: @escaping (String, String?, AgentModelSelection) async throws -> AgentModelSelection = { _, _, selection in selection },
         open: @escaping (String) async throws -> Void = { _ in throw AgentWorkflowError("Open is unavailable.") }
@@ -28,9 +30,23 @@ final class OrbieManagementService {
         self.interaction = interaction
         self.workflows = workflows
         self.vocabulary = vocabulary
+        self.homeDirectory = homeDirectory
         self.engines = engines
         self.validateLaunchModel = validateLaunchModel
         self.open = open
+    }
+
+    var orbieDirectoryPath: String {
+        orbiters.store.paths.orbieDirectory.path
+    }
+
+    func validateNonOrbieLaunchDirectory(_ directory: String, roleName: String? = nil) throws {
+        try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
+            directory,
+            orbieDirectory: orbieDirectoryPath,
+            homeDirectory: homeDirectory(),
+            roleName: roleName
+        )
     }
 
     func handle(_ request: JSONRPCRequest, caller: AgentWorkflowInstance) async throws -> [String: JSONValue] {
@@ -98,6 +114,7 @@ final class OrbieManagementService {
             return try await [
                 "engines": engines(query),
                 "hostID": .string(caller.hostID.uuidString),
+                "homeDirectory": .string(homeDirectory()),
                 "botVersion": .int(1),
                 "workflowResultVersion": .int(1),
                 "modelLaunchVersion": .int(1),
@@ -118,7 +135,8 @@ final class OrbieManagementService {
                     return try await self.validateLaunchModel(pluginID, providerID, rawModelSelection)
                 },
                 configuration: draft,
-                reuseCreation: true
+                reuseCreation: true,
+                homeDirectory: homeDirectory()
             )
             return ["id": .string(id), "requestID": .string(draft.id.uuidString), "sent": .bool(false)]
         case "orbie.agents.fork":
@@ -243,6 +261,7 @@ final class OrbieManagementService {
             guard definition.hostID == caller.hostID else { throw AgentWorkflowError("The definition belongs to another Host.") }
             if request.method == "orbie.workflows.validate" {
                 try AgentWorkflowWire.validate(definition)
+                try validateStaticWorkflowLaunchDirectories(definition, checkExplicitTargetDirectory: true)
                 return try ["valid": .bool(true), "definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(definition))]
             }
             guard p["revision"] == nil || p["revision"]?.intValue != nil else { throw AgentWorkflowError("Expected an integer revision.") }
@@ -266,6 +285,17 @@ final class OrbieManagementService {
             if expectedRevision == nil || definition.workingDirectory != nil || clearWorkingDirectory == true {
                 try AgentWorkflowWire.validate(definition)
             }
+            let preSaveSnapshot = try await service.snapshot()
+            var effectiveForDirectoryCheck = definition
+            if
+                expectedRevision != nil, effectiveForDirectoryCheck.workingDirectory == nil, clearWorkingDirectory != true,
+                let existingDefinition = preSaveSnapshot.definitions.first(where: { $0.id == definition.id }) {
+                effectiveForDirectoryCheck.workingDirectory = existingDefinition.workingDirectory
+            }
+            try validateStaticWorkflowLaunchDirectories(
+                effectiveForDirectoryCheck,
+                checkExplicitTargetDirectory: definition.workingDirectory != nil
+            )
             let saved = try await service.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
@@ -288,17 +318,29 @@ final class OrbieManagementService {
             let (bindings, expected) = try await resolveRoleBindings(p["roleBindings"], caller: caller.agentID, requestID: requestID, service: service)
             let launchSpecs = try resolveRoleLaunchSpecs(p["roleLaunchSpecs"])
             let parentID = try p["parentMessageID"].map { _ in try OrbieAPIParameters.uuid(p, "parentMessageID") }
+            // Match an existing persisted start request BEFORE rejecting genuinely new launches.
+            let preStartSnapshot = try await service.snapshot()
+            let existing = try preStartSnapshot.existingStart(
+                requestID, definitionID: id, revision: revision, initialInput: input,
+                roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected,
+                allowDirectoryMismatch: allowDirectoryMismatch
+            )
+            if
+                existing == nil,
+                let saved = preStartSnapshot.definitions.first(where: { $0.id == id }),
+                saved.revision == revision {
+                let effective = try saved.applyingRoleOverrides(bindings: bindings, launchSpecs: launchSpecs)
+                try validateStaticWorkflowLaunchDirectories(
+                    effective,
+                    checkExplicitTargetDirectory: false
+                )
+            }
             let link: OrbieDelegation?
             if let parentID {
                 guard ["summarize", "notify"].allSatisfy({ p[$0] == nil || p[$0]?.boolValue != nil }) else { throw AgentWorkflowError("Expected boolean result preferences.") }
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = .sortedKeys
                 let parent = try await interaction.store.message(parentID)
-                let existing = try await service.snapshot().existingStart(
-                    requestID, definitionID: id, revision: revision, initialInput: input,
-                    roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected,
-                    allowDirectoryMismatch: allowDirectoryMismatch
-                )
                 if existing != nil, parent?.delegations?.contains(where: { $0.requestID == requestID && $0.workflowDefinitionID == id }) != true {
                     throw AgentWorkflowError("This run belongs to an earlier request. Inspect it instead of starting it again.")
                 }
@@ -313,7 +355,8 @@ final class OrbieManagementService {
                 run = try await service.start(
                     definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires,
                     initialInput: input, roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected, retain: parentID != nil,
-                    allowDirectoryMismatch: allowDirectoryMismatch
+                    allowDirectoryMismatch: allowDirectoryMismatch,
+                    forbiddenAutoCreateDirectory: orbieDirectoryPath
                 )
                 if let parentID, let link {
                     try await interaction.store.changeLink(parentID: parentID, messageID: link.messageID) { $0.issue = nil }
@@ -397,5 +440,44 @@ final class OrbieManagementService {
             specs[role] = spec
         }
         return specs
+    }
+
+    /// Validates only statically determinable directories (explicit target, explicit
+    /// spec directory, inherited target directory, or statically followed explicit
+    /// directory). Dynamic `.existingRoom` and bound-Agent directories are decided
+    /// authoritatively from live tmux state in `AgentWorkflowService.start` / `store.start`
+    /// so stale cached pane state never falsely rejects a live-valid workflow.
+    private func validateStaticWorkflowLaunchDirectories(
+        _ definition: AgentWorkflowDefinition,
+        checkExplicitTargetDirectory: Bool
+    ) throws {
+        if checkExplicitTargetDirectory, let targetDir = definition.normalizedWorkingDirectoryInput {
+            try validateNonOrbieLaunchDirectory(targetDir)
+        }
+        guard let launchSpecs = definition.agentLaunchSpecs, !launchSpecs.isEmpty else { return }
+        let roleNames = Dictionary(uniqueKeysWithValues: definition.agents.map { ($0.id, $0.name) })
+        for (roleID, spec) in launchSpecs {
+            let roleName = roleNames[roleID]
+            if let explicit = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                try validateNonOrbieLaunchDirectory(explicit, roleName: roleName)
+                continue
+            }
+            if let inherited = definition.normalizedWorkingDirectoryInput {
+                try validateNonOrbieLaunchDirectory(inherited, roleName: roleName)
+                continue
+            }
+            if spec.destination == .followBoundRole {
+                switch definition.followDestinationSource(for: roleID, in: []) {
+                case let .explicitDirectory(dir):
+                    try validateNonOrbieLaunchDirectory(dir, roleName: roleName)
+                case let .existingRoom(_, explicitDir?):
+                    try validateNonOrbieLaunchDirectory(explicitDir, roleName: roleName)
+                case .boundInstance,
+                     .existingRoom(_, nil),
+                     nil:
+                    break
+                }
+            }
+        }
     }
 }

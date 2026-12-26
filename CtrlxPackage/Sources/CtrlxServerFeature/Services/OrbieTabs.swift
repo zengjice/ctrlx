@@ -35,6 +35,9 @@ enum OrbieTabs {
         let runtimeID: String
         let conversationID: String
         let modelSelection: AgentModelSelection?
+        let inOrbieRoom: Bool
+        let gitWorktreePath: String?
+        let gitBranch: String?
     }
 
     private struct Turn: Encodable {
@@ -61,6 +64,15 @@ enum OrbieTabs {
         "\(instance.hostID.uuidString)/\(instance.agentID.paneID.uuidString)"
     }
 
+    static func matchesDirectory(_ panePath: String?, _ workingDirectory: String) -> Bool {
+        guard let panePath, !panePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        let normalizedPane = AgentWorkflowDirectoryPath.normalize(panePath)
+        let normalizedWorking = AgentWorkflowDirectoryPath.normalize(workingDirectory)
+        return !normalizedPane.isEmpty && normalizedPane == normalizedWorking
+    }
+
     static func list(_ p: [String: JSONValue], caller: AgentWorkflowInstance, instances: [AgentWorkflowInstance], panes: [String: PaneState], models: [String: OrbieCachedTabModel] = [:], index: OrbiterIndex) throws -> [Tab] {
         try OrbieAPIParameters.only(p, ["room", "limit", "offset"])
         let room = try p["room"].map { _ in try OrbieAPIParameters.string(p, "room") }
@@ -75,12 +87,16 @@ enum OrbieTabs {
                 instance.agentID != caller.agentID, instance.hostID == caller.hostID,
                 let pane = panes[instance.paneID], instance.workspacePane.isSamePane(as: pane.workspaceIdentity),
                 room == nil || pane.sessionName == room else { return nil }
+            let directoryMatches = matchesDirectory(pane.currentPath, instance.workingDirectory)
             return Tab(
                 id: id(instance), room: pane.sessionName, windowID: instance.workspacePane.windowID,
                 title: pane.windowName, customDescription: pane.customDescription, directory: instance.workingDirectory,
                 pluginID: instance.pluginID, state: instance.readiness.rawValue, lastActivityAt: pane.lastAgentActivityAt,
                 associated: associated.contains(instance.agentID), runtimeID: instance.processRuntimeID, conversationID: instance.conversationID,
-                modelSelection: models[instance.paneID]?.matching(instance)
+                modelSelection: models[instance.paneID]?.matching(instance),
+                inOrbieRoom: pane.orbieHostID == caller.hostID,
+                gitWorktreePath: directoryMatches ? pane.gitWorktreePath : nil,
+                gitBranch: directoryMatches ? pane.gitBranch : nil
             )
         }.sorted { ($0.room, $0.title, $0.id) < ($1.room, $1.title, $1.id) }
     }

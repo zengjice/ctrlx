@@ -1797,7 +1797,8 @@ actor AgentWorkflowStore {
         livePaneDirectories: [AgentWorkflowLivePaneSnapshot.PaneKey: String]? = nil,
         hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
         allowDirectoryMismatch: Bool? = nil,
-        confirmedDirectoryFingerprint: String? = nil
+        confirmedDirectoryFingerprint: String? = nil,
+        forbiddenAutoCreateDirectory: String? = nil
     ) throws -> AgentWorkflowRun {
         var updated = try load()
         let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
@@ -1900,6 +1901,15 @@ actor AgentWorkflowStore {
                 case let normalized = AgentWorkflowDirectoryPath.normalize(rawDir, homeDirectory: hostHomeDirectory),
                 !normalized.isEmpty else {
                 throw AgentWorkflowStartRejection("\(role.name): Could not determine the starting working directory for this auto-created role. Verify the target Room or directory and try again.")
+            }
+            if
+                let forbiddenAutoCreateDirectory,
+                OrbieDirectoryGuard.isOrbieRoleDirectory(
+                    normalized,
+                    orbieDirectory: forbiddenAutoCreateDirectory,
+                    homeDirectory: hostHomeDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
+                ) {
+                throw AgentWorkflowStartRejection("\(role.name): \(OrbieDirectoryGuard.rejectionMessage)")
             }
             pinnedAutoCreateDirectories[role.id] = normalized
         }

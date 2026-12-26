@@ -1,3 +1,4 @@
+import CodexPluginCore
 import ConcurrencyExtras
 import CryptoKit
 import CtrlxCommon
@@ -2841,5 +2842,186 @@ struct AgentWorkflowAutoCreateTests {
         #expect(nonWorkflowCommands.contains(where: {
             $0.contains("set-option -pu") && $0.contains("%100") && $0.contains(RoomLaunchPreparation.launchPayloadOption)
         }))
+    }
+
+    @Test(arguments: ["newRoom", "existingRoom"])
+    @MainActor
+    func delayedProvisioningRejectsSymlinkSwappedToOrbieDirectoryWhilePreservingExistingPaneRecovery(destinationMode: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-r2-delayed-guard-\(UUID())")
+        let validDir = root.appendingPathComponent("valid-project")
+        let workLink = root.appendingPathComponent("work-link")
+        let paths = CtrlxPaths(stateRootOverride: root.appendingPathComponent("ctrlx-root"))
+        try FileManager.default.createDirectory(at: validDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: paths.orbieDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: workLink.path, withDestinationPath: validDir.path)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let roleID = UUID()
+        let nodeID = UUID()
+        let existingSessionID = UUID()
+        let existingWindowID = UUID()
+        let existingPaneUUID = UUID()
+        let existingIdentity = WorkspacePaneIdentity(
+            serverID: "1:500",
+            sessionID: existingSessionID,
+            windowID: existingWindowID,
+            paneID: existingPaneUUID
+        )
+        let sessionRef = AgentWorkflowSessionReference(existingIdentity)
+        let spec: AgentWorkflowAgentLaunchSpec = destinationMode == "existingRoom"
+            ? .init(pluginID: "codex", destination: .existingRoom, session: sessionRef, workingDirectory: workLink.path)
+            : .init(pluginID: "codex", destination: .newRoom, workingDirectory: workLink.path)
+
+        var definition = AgentWorkflowDefinition(
+            name: "Delayed Guard",
+            hostID: hostID,
+            nodes: [AgentWorkflowNode(id: nodeID, name: "Worker", agentInstanceID: roleID, input: .init(text: "Run"))],
+            edges: [],
+            entryNodeID: nodeID,
+            initialInput: .init(text: "Task"),
+            participants: [.init(agentInstanceID: roleID, name: "Worker")]
+        )
+        definition.usesRoles = true
+        definition.setLaunchSpec(spec, for: roleID)
+
+        let gate = AgentWorkflowInputGate()
+        let store = AgentWorkflowStore(fileURL: root.appendingPathComponent("workflow.json"), hostID: hostID, inputGate: gate)
+        let saved = try await store.saveDefinition(definition, expectedRevision: nil)
+        // 1. Workflow starts cleanly while `work-link` points to `valid-project` (passes start-time guard).
+        let startedRun = try await store.start(
+            definitionID: saved.id,
+            expectedRevision: saved.revision,
+            requestID: UUID(),
+            now: now,
+            authorizationExpiresAt: now.addingTimeInterval(3_600),
+            forbiddenAutoCreateDirectory: paths.orbieDirectory.path
+        )
+        let creationID = UUID()
+        let runWithRecord = try await store.update(runID: startedRun.id) { execution in
+            _ = try execution.beginProvisioningRole(
+                roleID: roleID,
+                creationID: creationID,
+                pluginID: "codex",
+                workingDirectory: workLink.path,
+                now: now
+            )
+        }
+        let roleRecord = try #require(runWithRecord.provisionedRoles?[roleID])
+
+        // 2. Before delayed provisioning runs (or after pause/resume), swap `work-link` -> `paths.orbieDirectory`.
+        try FileManager.default.removeItem(at: workLink)
+        try FileManager.default.createSymbolicLink(atPath: workLink.path, withDestinationPath: paths.orbieDirectory.path)
+
+        let codexCore = CodexPluginCore()
+        let spawnedCommands = LockIsolated<[[String]]>([])
+        let sep = String(PaneInfo.fieldSeparator)
+        let existingPaneRow = [
+            "%1", "Work", "0", "0", "bash", validDir.path, "120", "40", "1", "shell", "", "shell",
+            "1", "", "", "", "@1", "1:500", existingSessionID.uuidString, existingWindowID.uuidString, existingPaneUUID.uuidString,
+            "$1", "", "",
+        ].joined(separator: sep)
+
+        let recoveredPaneUUID = UUID()
+        let recoveredIdentity = WorkspacePaneIdentity(
+            serverID: "1:500",
+            sessionID: existingSessionID,
+            windowID: UUID(),
+            paneID: recoveredPaneUUID
+        )
+        let recoveredObservation = AgentWorkflowObservation(
+            pluginID: "codex",
+            processID: 4_242,
+            processRuntimeID: "501:4242:100:0",
+            workspacePane: recoveredIdentity,
+            paneID: "%12",
+            conversationID: UUID().uuidString,
+            displayName: "Worker",
+            workingDirectory: workLink.path,
+            capabilities: codexCore.workflowCapabilities,
+            readiness: .ready
+        )
+        let existingLookupMatches = LockIsolated(false)
+        let catalog = AgentRuntimeCatalog(hostID: hostID) { _ in
+            existingLookupMatches.value ? [recoveredObservation] : []
+        }
+        let workflowService = AgentWorkflowService(
+            store: store,
+            scan: { _ in
+                try await catalog.snapshotEntries(refresh: true).map { AgentWorkflowObservation($0.instance) }
+            },
+            schedule: { _ in }
+        )
+
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[RoomDirectoryClient.self] = .liveValue
+            $0[WorkspaceAgentProcessClient.self].environment = { _, _ in [:] }
+            $0[ProcessRunner.self].run = { _, arguments, _, _ in
+                if arguments.contains("new-session") || arguments.contains("new-window") {
+                    spawnedCommands.withValue { $0.append(arguments) }
+                }
+                if arguments.contains("list-panes") {
+                    if arguments.contains(WorkflowProvisionedPaneLookup.listFormat) {
+                        if existingLookupMatches.value {
+                            let row = "1:500\u{1f}%12\u{1f}\(creationID.uuidString)\u{1f}\(workLink.path)\n"
+                            return ProcessResult(exitCode: 0, stdout: Data(row.utf8), stderr: Data())
+                        }
+                        return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+                    }
+                    return ProcessResult(exitCode: 0, stdout: Data((existingPaneRow + "\n").utf8), stderr: Data())
+                }
+                return ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+            $0[ProcessRunner.self].runWithInput = { _, _, _, _, _ in
+                ProcessResult(exitCode: 0, stdout: Data(), stderr: Data())
+            }
+        } operation: {
+            let coordinator = AppCoordinator()
+            coordinator.ctrlxPaths = paths
+            let registry = PluginRegistry()
+            registry.installCoreForTesting("codex", core: codexCore)
+            coordinator.pluginRegistry = registry
+            coordinator.agentWorkflowStore = store
+            coordinator.agentRuntimeCatalog = catalog
+            coordinator.agentWorkflowService = workflowService
+            coordinator.tmuxService.workflowInputGate = gate
+
+            // New launch MUST fail closed with zero new-session / new-window tmux calls.
+            do {
+                _ = try await coordinator.provisionWorkflowRole(
+                    run: runWithRecord,
+                    roleID: roleID,
+                    spec: spec,
+                    record: roleRecord,
+                    readyComposerSettleDelay: .milliseconds(10),
+                    readinessPollInterval: .milliseconds(10),
+                    verifyBeforeLaunch: { },
+                    onPaneCreated: { _, _, _ in }
+                )
+                Issue.record("Expected delayed provisioning into swapped orbieDirectory symlink to be rejected")
+            } catch {
+                #expect(error.localizedDescription.contains("Orbie's own role directory"))
+            }
+            #expect(spawnedCommands.value.isEmpty)
+
+            // 3. Preserved path: when the pane was already created earlier (`lookupExistingWorkflowPane == .found`),
+            //    idempotent recovery succeeds without spawning any duplicate tab.
+            existingLookupMatches.setValue(true)
+            let recovered = try await coordinator.provisionWorkflowRole(
+                run: runWithRecord,
+                roleID: roleID,
+                spec: spec,
+                record: roleRecord,
+                readyComposerSettleDelay: .milliseconds(10),
+                readinessPollInterval: .milliseconds(10),
+                verifyBeforeLaunch: { },
+                onPaneCreated: { _, _, _ in }
+            )
+            #expect(recovered.instance.paneID == "%12")
+            #expect(spawnedCommands.value.isEmpty)
+        }
     }
 }

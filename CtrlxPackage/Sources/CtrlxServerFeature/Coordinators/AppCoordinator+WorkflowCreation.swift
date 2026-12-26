@@ -441,6 +441,15 @@ extension AppCoordinator {
                 spec: spec,
                 panes: provisioningPanes
             )
+            let orbieDirectory = (ctrlxPaths ?? CtrlxPaths()).orbieDirectory.path
+            // Re-enforce the Orbie role directory guard at the true new-launch boundary
+            // (after existing-pane recovery is ruled out) so delayed provisioning, pause/resume,
+            // or symlink swaps cannot create a new workflow tab inside Orbie's role directory.
+            try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
+                resolved.workingDirectory,
+                orbieDirectory: orbieDirectory,
+                roleName: roleName
+            )
             let shortcutDefaults = newAgentModelShortcuts(pluginID: spec.pluginID, providerID: spec.providerID)
             let createdPaneID: String
             let createdServerID: String
@@ -454,6 +463,11 @@ extension AppCoordinator {
                 } catch {
                     throw AgentWorkflowError("\(roleName): The pinned start directory is unavailable (\(error.localizedDescription)).")
                 }
+                try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
+                    verifiedDir,
+                    orbieDirectory: orbieDirectory,
+                    roleName: roleName
+                )
                 let request = CreateTmuxWindow(
                     sessionName: session.sessionName,
                     workingDirectory: verifiedDir,
@@ -484,6 +498,13 @@ extension AppCoordinator {
                     providerID: spec.providerID,
                     modelSelection: validatedModel
                 ).addingLaunchEnvironment(workflowLaunchEnv)
+                if let preparedDir = prepared.workingDirectory {
+                    try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
+                        preparedDir,
+                        orbieDirectory: orbieDirectory,
+                        roleName: roleName
+                    )
+                }
                 try await verifyBeforeLaunch()
                 let launch = try tmuxService.agentLaunch(prepared)
                 let promptLaunch: TmuxService.AgentPromptLaunchContext? = if launch != nil, let directory = prepared.workingDirectory {

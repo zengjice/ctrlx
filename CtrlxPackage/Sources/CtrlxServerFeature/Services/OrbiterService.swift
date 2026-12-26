@@ -258,7 +258,8 @@ final class OrbiterService {
         configuration: OrbiterDraft? = nil,
         reuseCreation: Bool = false,
         vocabularyTask: VocabularyOrbiterTask? = nil,
-        delegatedMessageID: UUID? = nil
+        delegatedMessageID: UUID? = nil,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) async throws -> String {
         try await begin()
         defer { finishOperation() }
@@ -284,6 +285,13 @@ final class OrbiterService {
                 throw AgentWorkflowError("This creation ID is already recorded. Check the existing Orbiter before retrying.")
             }
             return existing.id
+        }
+        if vocabularyTask == nil {
+            try OrbieDirectoryGuard.validateNonOrbieLaunchDirectory(
+                draft.directory,
+                orbieDirectory: store.paths.orbieDirectory.path,
+                homeDirectory: homeDirectory
+            )
         }
         if vocabularyTask != nil {
             guard let assistant = vocabularyBot else { throw AgentWorkflowError("Enable the Vocabulary Assistant in Manage Orbiters first.") }

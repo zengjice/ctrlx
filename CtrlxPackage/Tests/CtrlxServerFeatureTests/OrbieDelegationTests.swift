@@ -858,4 +858,85 @@ struct OrbieDelegationTests {
         try await finish(x, parent)
         try await x.f.cleanup()
     }
+
+    @Test
+    func newDelegationRejectsRealOrbieDirectoryVariantsWithZeroLaunchesAndPreservesLostReceiptRetry() async throws {
+        var modelValidationCount = 0
+        let x = try await Fixture(validateLaunchModel: { _, _, selection in
+            modelValidationCount += 1
+            return selection
+        })
+        let parent = try await start(x)
+        let orbieDir = x.f.paths.orbieDirectory.path
+        let symlinkURL = x.f.root.appendingPathComponent("orbie-link")
+        try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: orbieDir)
+        let decoyNested = x.f.root.appendingPathComponent("decoy/nested")
+        try FileManager.default.createDirectory(at: decoyNested, withIntermediateDirectories: true)
+        let deepLink = x.f.root.appendingPathComponent("deep-link")
+        try FileManager.default.createSymbolicLink(atPath: deepLink.path, withDestinationPath: decoyNested.path)
+        let privateOrbieDir = AgentFolderTrustPath.normalizeMacOSSystemAlias(orbieDir)
+        // Reproduces launcher-vs-POSIX normalization divergence: lexical `..` collapses
+        // `deep-link/..` to `x.f.root` (landing directly on `orbieDir`), whereas resolving
+        // `deep-link` first would land on `x.f.root/decoy/agents/main`.
+        let relativeOrbie = String(orbieDir.dropFirst(x.f.root.path.count))
+        let symlinkDotDotToOrbie = deepLink.path + "/.." + relativeOrbie
+        let varDotDotToOrbie = "/var/.." + orbieDir
+
+        // Direct unit check for home-directory orbieDirectory behind `/var/..`.
+        #expect(OrbieDirectoryGuard.isOrbieRoleDirectory(
+            "/var/../Users/example/.ctrlx/agents/main",
+            orbieDirectory: "/Users/example/.ctrlx/agents/main",
+            homeDirectory: "/Users/example"
+        ))
+
+        let forbiddenCandidates = [
+            orbieDir,
+            orbieDir + "/",
+            privateOrbieDir,
+            orbieDir + "/subdir/nested",
+            symlinkURL.path,
+            symlinkURL.appendingPathComponent("nonexistent/child").path,
+            symlinkDotDotToOrbie,
+            varDotDotToOrbie,
+        ]
+        for candidate in forbiddenCandidates {
+            var bad = request(x, parent, title: "Bad Dir")
+            bad["directory"] = .string(candidate)
+            bad["model"] = .string("gpt-5.4")
+            let response = await x.call("agents.delegate", bad)
+            #expect(!response.ok, "Expected rejection for \(candidate)")
+            #expect(response.error?.message.contains("Orbie's own role directory") == true)
+        }
+        // Zero launches, zero model probes, and zero delegation slots consumed on parent.
+        #expect(x.f.launches.count == 1)
+        #expect(modelValidationCount == 0)
+        #expect(try await x.f.interaction.store.message(parent)?.delegations == nil)
+
+        // Valid Host homeDirectory (from orbie.engines) succeeds cleanly.
+        let enginesReply = await x.call("engines")
+        let homeDir = try #require(enginesReply.result?["homeDirectory"]?.stringValue)
+        #expect(homeDir.hasPrefix("/"))
+
+        var valid = request(x, parent, title: "Host Chore")
+        valid["directory"] = .string(x.f.root.path)
+        let created = try await delegate(x, valid)
+        #expect(x.f.launches.count == 2)
+        // Idempotent retry of a persisted delegation returns existing message with zero duplicate launches.
+        #expect(try await delegate(x, valid).id == created.id)
+        #expect(x.f.launches.count == 2)
+
+        // Lost-receipt launch retry: a delegation that already created a pane (`launchToken != nil`)
+        // matches the existing request first and resumes without duplicating the launch.
+        let lostReq = request(x, parent, title: "Lost Receipt")
+        x.f.lostCreateReply = true
+        let lostFirst = await x.call("agents.delegate", lostReq)
+        #expect(!lostFirst.ok && x.f.launches.count == 3)
+        x.f.lostCreateReply = false
+        let resumed = try await delegate(x, lostReq)
+        #expect(resumed.instance.displayName == "Lost Receipt")
+        #expect(x.f.launches.count == 3)
+
+        try await finish(x, parent)
+        try await x.f.cleanup()
+    }
 }

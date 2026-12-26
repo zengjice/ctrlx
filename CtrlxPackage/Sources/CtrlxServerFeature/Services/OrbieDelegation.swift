@@ -242,6 +242,13 @@ extension OrbieManagementService {
         encoder.outputFormatting = .sortedKeys
         let digest = try Data(SHA256.hash(data: encoder.encode(p)))
         let store = interaction.store
+        if !existing {
+            let parent = try await store.checkParent(parentID, caller: caller)
+            let hasExistingLink = parent.delegations?.contains(where: { $0.requestID == requestID }) == true
+            if !hasExistingLink {
+                try validateNonOrbieLaunchDirectory(directory)
+            }
+        }
         let link = try await store.reserveDelegation(parentID: parentID, caller: caller, request: .init(
             requestID: requestID, messageID: UUID(), fingerprint: digest, notify: p["notify"]?.boolValue ?? false, summarize: p["summarize"]?.boolValue ?? true, botID: p["id"]?.stringValue?.hasPrefix("bot/") == true ? p["id"]?.stringValue : nil
         ))
@@ -279,6 +286,9 @@ extension OrbieManagementService {
             } else {
                 let draft = try OrbiterDraft(id: requestID, title: OrbieAPIParameters.string(p, "title"), goal: text, directory: directory)
                 try draft.validate()
+                if link.launchToken == nil {
+                    try validateNonOrbieLaunchDirectory(directory)
+                }
                 let pluginID = try OrbieAPIParameters.string(p, "pluginID")
                 let providerID = p["providerID"]?.stringValue
                 let modelSelection: AgentModelSelection? = if link.launchToken == nil {

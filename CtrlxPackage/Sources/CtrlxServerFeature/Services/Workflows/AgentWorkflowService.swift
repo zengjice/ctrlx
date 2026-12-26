@@ -714,7 +714,8 @@ actor AgentWorkflowService {
         roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
         expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false,
         notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil,
-        allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil
+        allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil,
+        forbiddenAutoCreateDirectory: String? = nil
     ) async throws -> AgentWorkflowRun {
         // A retry after a lost reply must return the original run even when the
         // Agent is now busy, the template changed, or a new scan is unavailable.
@@ -800,7 +801,8 @@ actor AgentWorkflowService {
             livePaneDirectories: currentPaneSnapshot.paneDirectories,
             hostHomeDirectory: hostHomeDirectory(),
             allowDirectoryMismatch: allowDirectoryMismatch,
-            confirmedDirectoryFingerprint: confirmedDirectoryFingerprint
+            confirmedDirectoryFingerprint: confirmedDirectoryFingerprint,
+            forbiddenAutoCreateDirectory: forbiddenAutoCreateDirectory
         )
         await schedule(run.id)
         return run
