@@ -27,15 +27,30 @@ public struct PendingAttentionItem: Identifiable {
     public let tabName: String
     public let status: Status
     public var workflow: AgentWorkflowNotificationTarget? = nil
+    public var opensWorkflowHost = false
+
+    public var canOpen: Bool {
+        agentID != nil || workflow != nil || opensWorkflowHost
+    }
 
     public static func items(
-        hosts: [PairedHost], paneStates: [PaneKey: PaneState], catalogs: [String: ViewerWorkspaceCatalog]
+        hosts: [PairedHost],
+        paneStates: [PaneKey: PaneState],
+        catalogs: [String: ViewerWorkspaceCatalog],
+        completedWorkflows: [String: [AgentWorkflowCompletedAlert]] = [:],
+        completedWorkflowCounts: [String: Int] = [:]
     ) -> [Self] {
         let panesByHost = Dictionary(grouping: paneStates, by: \.key.pairId)
         return hosts.flatMap { host in
             let panes = panesByHost[host.id, default: []].map(\.value)
             let catalog = catalogs[host.id]
-            return items(pairID: host.id, hostName: host.displayName(showUsername: host.hasDuplicateName(in: hosts)), panes: panes) { pane in
+            return items(
+                pairID: host.id,
+                hostName: host.displayName(showUsername: host.hasDuplicateName(in: hosts)),
+                panes: panes,
+                completedWorkflows: completedWorkflows[host.id] ?? [],
+                totalCompletedWorkflowCount: completedWorkflowCounts[host.id]
+            ) { pane in
                 if
                     let catalog, catalog.pairID == host.id, let identity = pane.workspaceIdentity,
                     let route = catalog.routes[identity.paneID], route.identity == identity, route.paneID == pane.paneId {
@@ -47,7 +62,14 @@ public struct PendingAttentionItem: Identifiable {
         }
     }
 
-    public static func items(pairID: String, hostName: String, panes: [PaneState], agentID: (PaneState) -> AgentID?) -> [Self] {
+    public static func items(
+        pairID: String,
+        hostName: String,
+        panes: [PaneState],
+        completedWorkflows: [AgentWorkflowCompletedAlert] = [],
+        totalCompletedWorkflowCount: Int? = nil,
+        agentID: (PaneState) -> AgentID?
+    ) -> [Self] {
         let windows = TmuxWindow.groupPanes(panes)
         let windowCounts = Dictionary(grouping: windows, by: \.sessionName).mapValues { sessionWindows in
             Dictionary(grouping: sessionWindows, by: \.windowName).mapValues(\.count)
@@ -55,7 +77,8 @@ public struct PendingAttentionItem: Identifiable {
         let splitPaneNumbers = Dictionary(uniqueKeysWithValues: windows.filter { !$0.isSinglePane }.flatMap { window in
             window.panes.enumerated().map { ($0.element.paneId, $0.offset + 1) }
         })
-        return panes.pendingAttentionPanes.sorted {
+        let pendingPanes = panes.pendingAttentionPanes
+        let paneItems = pendingPanes.sorted {
             ($0.sessionName, $0.windowIndex, $0.paneIndex) < ($1.sessionName, $1.windowIndex, $1.paneIndex)
         }.map { pane in
             let tab: String = if pane.windowName.isEmpty {
@@ -87,11 +110,50 @@ public struct PendingAttentionItem: Identifiable {
                 workflow: runAttention.map { .init(hostID: $0.hostID, runID: $0.runID, eventID: $0.runID) }
             )
         }
+        let representedRunIDs = Set(pendingPanes.filter(\.showsWorkflowAttention).compactMap { $0.workflow?.runID })
+        let (eligibleWorkflows, excludedCount) = completedWorkflows.partitionedCompletedWorkflowAlerts(excludingRunIDs: representedRunIDs)
+        let visibleWorkflows = Array(eligibleWorkflows.prefix(AgentWorkflowCompletedAlert.maximumSnapshotItems))
+        let effectiveTotal = max(eligibleWorkflows.count, max(0, (totalCompletedWorkflowCount ?? eligibleWorkflows.count) - excludedCount))
+        let overflowCount = max(0, effectiveTotal - visibleWorkflows.count)
+        var workflowItems = visibleWorkflows
+            .map { alert in
+                let trimmedName = alert.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = trimmedName.isEmpty ? "Workflow" : trimmedName
+                let context = alert.round > 0
+                    ? "Workflow · \(alert.round) \(alert.round == 1 ? "round" : "rounds")"
+                    : "Workflow"
+                return Self(
+                    id: PaneKey(pairId: pairID, paneId: "workflow:\(alert.target.runID.uuidString)"),
+                    agentID: nil,
+                    hostName: hostName,
+                    sessionName: context,
+                    tabName: title,
+                    status: .completed,
+                    workflow: alert.target
+                )
+            }
+        if overflowCount > 0 {
+            let noun = overflowCount == 1 ? "workflow" : "workflows"
+            let title = visibleWorkflows.isEmpty
+                ? "\(overflowCount) completed \(noun)"
+                : "+\(overflowCount) more completed \(noun)"
+            workflowItems.append(Self(
+                id: PaneKey(pairId: pairID, paneId: "workflow-overflow:\(pairID)"),
+                agentID: nil,
+                hostName: hostName,
+                sessionName: "Open Workflows to view all",
+                tabName: title,
+                status: .completed,
+                workflow: nil,
+                opensWorkflowHost: true
+            ))
+        }
+        return paneItems + workflowItems
     }
 
     public static func directTarget(in items: [Self], connectedHostIDs: Set<String>) -> Self? {
         guard
-            items.count == 1, let item = items.first, item.agentID != nil || item.workflow != nil,
+            items.count == 1, let item = items.first, item.canOpen,
             connectedHostIDs.contains(item.id.pairId) else { return nil }
         return item
     }

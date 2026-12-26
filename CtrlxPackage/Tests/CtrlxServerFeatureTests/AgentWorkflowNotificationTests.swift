@@ -105,12 +105,17 @@ struct AgentWorkflowNotificationTests {
         #expect(try await fixture.store.snapshot().notifications?[fixture.run.id] == nil)
         let completed = try await fixture.complete()
         #expect(completed.status == .completed)
-        let intent = try #require(await fixture.store.snapshot().notifications?[fixture.run.id])
+        let snapshot = try await fixture.store.snapshot()
+        let intent = try #require(snapshot.notifications?[fixture.run.id])
         #expect(intent.kind == .completed && intent.target.runID == completed.id)
+        #expect(snapshot.unreadCompletedAlerts.map(\.target) == [intent.target])
         let restarted = AgentWorkflowStore(fileURL: fixture.directory.appendingPathComponent("ledger.json"), hostID: completed.definition.hostID)
         #expect(try await restarted.snapshot().notifications?[completed.id] == intent)
+        #expect(try await restarted.snapshot().unreadCompletedAlerts.map(\.target) == [intent.target])
         _ = try await fixture.store.update(runID: completed.id) { _ in }
         #expect(try await fixture.store.snapshot().notifications?[completed.id]?.id == intent.id)
+        try await fixture.store.deleteRun(id: completed.id, expectedRevision: completed.revision)
+        #expect(try await fixture.store.snapshot().unreadCompletedAlerts.isEmpty)
     }
 
     @Test
@@ -122,6 +127,7 @@ struct AgentWorkflowNotificationTests {
         _ = try await fixture.store.update(runID: fixture.run.id) { $0.pause(reason: "Agent failed while paused") }
         let pausedFailure = try #require(await fixture.store.snapshot().notifications?[fixture.run.id])
         #expect(pausedFailure.kind == .attention && pausedFailure.issue == "Agent failed while paused")
+        #expect(try await fixture.store.snapshot().unreadCompletedAlerts.isEmpty)
         _ = try await fixture.store.update(runID: fixture.run.id) { $0.pause(reason: "Agent failed while paused") }
         #expect(try await fixture.store.snapshot().notifications?[fixture.run.id]?.id == pausedFailure.id)
         _ = try await fixture.store.update(runID: fixture.run.id) { try $0.resume(instances: [], now: Date()) }
@@ -136,6 +142,7 @@ struct AgentWorkflowNotificationTests {
         #expect(try await fixture.store.snapshot().notifications?[fixture.run.id]?.id != first.id)
         _ = try await fixture.store.update(runID: fixture.run.id) { $0.end() }
         #expect(try await fixture.store.snapshot().notifications?[fixture.run.id] == nil)
+        #expect(try await fixture.store.snapshot().unreadCompletedAlerts.isEmpty)
     }
 
     @Test("A parallel failure keeps priority over an in-flight approval")

@@ -79,6 +79,23 @@ final public class RoomStore {
         }
     }
 
+    /// Unread completed workflows reported by each paired Host.
+    public private(set) var unreadCompletedWorkflowsByHost: [String: [AgentWorkflowCompletedAlert]] = [:] {
+        didSet {
+            unreadCompletedWorkflowsShadow = unreadCompletedWorkflowsByHost
+            syncDerivedPaneState()
+        }
+    }
+
+    /// Total unread completed workflow count reported by each paired Host (may exceed
+    /// `unreadCompletedWorkflowsByHost[hostID].count` when snapshot budgeting truncates details).
+    public private(set) var unreadCompletedWorkflowCountByHost: [String: Int] = [:] {
+        didSet {
+            unreadCompletedWorkflowCountShadow = unreadCompletedWorkflowCountByHost
+            syncDerivedPaneState()
+        }
+    }
+
     /// Scalar attention count across all Hosts, updated only when the count changes.
     public private(set) var pendingSessionCount = 0
     /// Per-Host attention summary (count + question flag), updated only when changed.
@@ -101,7 +118,10 @@ final public class RoomStore {
     }
 
     @ObservationIgnored private var paneStatesShadow: [PaneKey: PaneState] = [:]
+    @ObservationIgnored private var unreadCompletedWorkflowsShadow: [String: [AgentWorkflowCompletedAlert]] = [:]
+    @ObservationIgnored private var unreadCompletedWorkflowCountShadow: [String: Int] = [:]
     @ObservationIgnored private var resourceRoomsShadow: [String: [ResourceRoom]] = [:]
+    @ObservationIgnored private var deferringDerivedSync = false
     @ObservationIgnored private var sidebarPaneDigest: [PaneKey: SidebarPaneProjection] = [:]
     @ObservationIgnored private var sidebarResourceDigest: [String: [ResourceRoom]] = [:]
     @ObservationIgnored private var cachedWindowsByHost: [String: [TmuxWindow]] = [:]
@@ -324,12 +344,20 @@ final public class RoomStore {
     }
 
     private func syncDerivedPaneState() {
+        guard !deferringDerivedSync else { return }
         var summaries: [String: PendingAttentionSummary] = [:]
         var totalPending = 0
         var targetsByRoom: [RemoteRoomKey: [(windowIndex: Int, paneIndex: Int, paneID: String, target: AgentImageTarget)]] = [:]
-        for (hostID, entries) in Dictionary(grouping: paneStatesShadow, by: \.key.pairId) {
-            let panes = entries.map(\.value)
-            let summary = panes.pendingAttentionSummary
+        let panesByHost = Dictionary(grouping: paneStatesShadow, by: \.key.pairId)
+        let hostIDs = Set(panesByHost.keys)
+            .union(unreadCompletedWorkflowsShadow.keys)
+            .union(unreadCompletedWorkflowCountShadow.keys)
+        for hostID in hostIDs {
+            let panes = panesByHost[hostID, default: []].map(\.value)
+            let summary = panes.pendingAttentionSummary(
+                completedWorkflows: unreadCompletedWorkflowsShadow[hostID] ?? [],
+                totalCompletedWorkflowCount: unreadCompletedWorkflowCountShadow[hostID]
+            )
             if !summary.isEmpty {
                 summaries[hostID] = summary
                 totalPending += summary.count
@@ -601,7 +629,27 @@ final public class RoomStore {
             newPaneStates[key] = paneState
         }
 
+        deferringDerivedSync = true
         paneStates = newPaneStates
+
+        let incomingCompleted = (state.unreadCompletedWorkflows ?? []).normalizedCompletedWorkflowAlerts()
+        let incomingCompletedCount = max(incomingCompleted.count, max(0, state.unreadCompletedWorkflowCount ?? 0))
+        if incomingCompleted.isEmpty {
+            if unreadCompletedWorkflowsByHost[hostId] != nil {
+                unreadCompletedWorkflowsByHost.removeValue(forKey: hostId)
+            }
+        } else if unreadCompletedWorkflowsByHost[hostId] != incomingCompleted {
+            unreadCompletedWorkflowsByHost[hostId] = incomingCompleted
+        }
+        if incomingCompletedCount == 0 {
+            if unreadCompletedWorkflowCountByHost[hostId] != nil {
+                unreadCompletedWorkflowCountByHost.removeValue(forKey: hostId)
+            }
+        } else if unreadCompletedWorkflowCountByHost[hostId] != incomingCompletedCount {
+            unreadCompletedWorkflowCountByHost[hostId] = incomingCompletedCount
+        }
+        deferringDerivedSync = false
+        syncDerivedPaneState()
 
         // Keep the last-turn summary cache (issue #707) aligned with the snapshot:
         // refresh it from each pane's state, and drop panes that ended (no agent
@@ -754,7 +802,12 @@ final public class RoomStore {
         agentModelShortcutsByHost.removeValue(forKey: hostId)
         resourceRoomsByHost.removeValue(forKey: hostId)
         workspaceCatalogsByHost.removeValue(forKey: hostId)
+        deferringDerivedSync = true
         paneStates = paneStates.filter { $0.key.pairId != hostId }
+        unreadCompletedWorkflowsByHost.removeValue(forKey: hostId)
+        unreadCompletedWorkflowCountByHost.removeValue(forKey: hostId)
+        deferringDerivedSync = false
+        syncDerivedPaneState()
         lastTurnSummaryByPane = lastTurnSummaryByPane.filter { $0.key.pairId != hostId }
 
         worktreeRepositoriesByHost.removeValue(forKey: hostId)

@@ -1,5 +1,6 @@
 import CtrlxEncryption
 import CtrlxNetworking
+import Dependencies
 import Foundation
 import Testing
 @testable import CtrlxCommon
@@ -456,6 +457,122 @@ struct RelayPeerTransportTests {
         #expect(await secondTask.value)
         #expect(assembledPayloads == [payload, payload])
         #expect(wire.last?.bytes.count ?? 0 <= 16_384)
+    }
+
+    @Test("Legacy encryption trims unread completed workflows when Base64 expansion would exceed 1 MiB")
+    func legacyEncryptionTrimsCompletedWorkflowsToPreserveSessionSync() async throws {
+        try await withDependencies {
+            $0[SecretsService.self] = .inMemory()
+        } operation: {
+            let pairID = UUID().uuidString
+            let hostE2EE = try await E2EEService()
+            let viewerE2EE = try await E2EEService()
+            try await hostE2EE.establishSession(
+                partnerPublicKey: viewerE2EE.publicKey,
+                partnerKeyId: viewerE2EE.keyId,
+                pairId: pairID
+            )
+            try await viewerE2EE.establishSession(
+                partnerPublicKey: hostE2EE.publicKey,
+                partnerKeyId: hostE2EE.keyId,
+                pairId: pairID
+            )
+            let senderKeyID = hostE2EE.keyId
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+
+            let hostID = UUID()
+            let longName = String(repeating: "w", count: AgentWorkflowWire.maximumNameBytes)
+            let backlog = (0..<2_500).map { idx in
+                AgentWorkflowCompletedAlert(
+                    target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+                    name: longName,
+                    round: idx + 1,
+                    completedAt: Date(timeIntervalSince1970: 1_792_000_000 + Double(idx))
+                )
+            }
+
+            // 1) Preserved path: small legacy snapshots keep all completion alerts untouched.
+            let smallAlerts = Array(backlog.suffix(2))
+            let smallState = SessionStateMessage(pairId: pairID, paneStates: ["%1": PaneState(paneId: "%1", sessionName: "work")])
+                .fittingUnreadCompletedWorkflows(smallAlerts)
+            let smallEncrypted = try await RelayPeerTransport.encryptLegacy(.sessionState(smallState), using: hostE2EE)
+            let smallWire = try RelayPayloadLimits.encodeFrame(smallEncrypted)
+            #expect(smallWire.count <= RelayPayloadLimits.maxWebSocketFrameBytes)
+            if case let .encrypted(envelope) = smallEncrypted {
+                let plain = try await viewerE2EE.decrypt(envelope.payload)
+                let decoded = try decoder.decode(WebSocketMessage.self, from: plain)
+                guard case let .sessionState(decodedState) = decoded else {
+                    Issue.record("Expected sessionState")
+                    return
+                }
+                #expect(decodedState.unreadCompletedWorkflows?.count == 2)
+                #expect(decodedState.unreadCompletedWorkflowCount == nil)
+            } else {
+                Issue.record("Expected encrypted message")
+            }
+
+            // 2) ~780 KiB base snapshot fits on legacy Relay; adding 40x256B alerts overflows 1 MiB
+            // after encryption + Base64, and encryptLegacy trims alerts while preserving panes & total count.
+            let largeDescription = String(repeating: "p", count: 8_000)
+            let legacyPanes = Dictionary(uniqueKeysWithValues: (0..<95).map { idx in
+                ("%\(idx)", PaneState(paneId: "%\(idx)", sessionName: "work", customDescription: largeDescription))
+            })
+            let baseState = SessionStateMessage(pairId: pairID, paneStates: legacyPanes)
+            let baseEncrypted = try await RelayPeerTransport.encryptLegacy(.sessionState(baseState), using: hostE2EE)
+            #expect(try RelayPayloadLimits.encodeFrame(baseEncrypted).count <= RelayPayloadLimits.maxWebSocketFrameBytes)
+
+            let oversizedForLegacy = baseState.fittingUnreadCompletedWorkflows(backlog)
+            #expect(try RelayPayloadLimits.encryptedFrameBytes(.sessionState(oversizedForLegacy), senderKeyID: senderKeyID) > RelayPayloadLimits.maxWebSocketFrameBytes)
+
+            let recoveredEncrypted = try await RelayPeerTransport.encryptLegacy(.sessionState(oversizedForLegacy), using: hostE2EE)
+            let recoveredWire = try RelayPayloadLimits.encodeFrame(recoveredEncrypted)
+            #expect(recoveredWire.count <= RelayPayloadLimits.maxWebSocketFrameBytes)
+            if case let .encrypted(envelope) = recoveredEncrypted {
+                let plain = try await viewerE2EE.decrypt(envelope.payload)
+                let decoded = try decoder.decode(WebSocketMessage.self, from: plain)
+                guard case let .sessionState(decodedState) = decoded else {
+                    Issue.record("Expected sessionState")
+                    return
+                }
+                #expect(decodedState.paneStates.count == legacyPanes.count)
+                #expect(decodedState.unreadCompletedWorkflowCount == 2_500)
+                #expect((decodedState.unreadCompletedWorkflows?.count ?? 0) < AgentWorkflowCompletedAlert.maximumSnapshotItems)
+            } else {
+                Issue.record("Expected encrypted message")
+            }
+
+            // 3) Tightest base snapshot where base fits, but base + scalar count exceeds 1 MiB:
+            // encryptLegacy drops both optional completion fields so core pane sync still succeeds.
+            var tightPanes = legacyPanes
+            tightPanes["%pad"] = PaneState(paneId: "%pad", sessionName: "work", customDescription: "")
+            let emptyPadBytes = try RelayPayloadLimits.encodeFrame(.sessionState(.init(pairId: pairID, paneStates: tightPanes))).count
+            let paddingNeeded = max(0, 786_300 - emptyPadBytes)
+            tightPanes["%pad"] = PaneState(paneId: "%pad", sessionName: "work", customDescription: String(repeating: "z", count: paddingNeeded))
+            let tightBase = SessionStateMessage(pairId: pairID, paneStates: tightPanes)
+            let tightBaseEncryptedSize = try RelayPayloadLimits.encryptedFrameBytes(.sessionState(tightBase), senderKeyID: senderKeyID)
+            #expect(tightBaseEncryptedSize <= RelayPayloadLimits.maxWebSocketFrameBytes)
+            let tightCountOnly = SessionStateMessage(pairId: pairID, paneStates: tightPanes, unreadCompletedWorkflowCount: 2_500)
+            #expect(try RelayPayloadLimits.encryptedFrameBytes(.sessionState(tightCountOnly), senderKeyID: senderKeyID) > RelayPayloadLimits.maxWebSocketFrameBytes)
+
+            let tightWithAlerts = tightBase.fittingUnreadCompletedWorkflows(backlog)
+            let tightRecovered = try await RelayPeerTransport.encryptLegacy(.sessionState(tightWithAlerts), using: hostE2EE)
+            let tightWire = try RelayPayloadLimits.encodeFrame(tightRecovered)
+            #expect(tightWire.count <= RelayPayloadLimits.maxWebSocketFrameBytes)
+            if case let .encrypted(envelope) = tightRecovered {
+                let plain = try await viewerE2EE.decrypt(envelope.payload)
+                let decoded = try decoder.decode(WebSocketMessage.self, from: plain)
+                guard case let .sessionState(decodedState) = decoded else {
+                    Issue.record("Expected sessionState")
+                    return
+                }
+                #expect(decodedState.paneStates.count == tightPanes.count)
+                #expect(decodedState.unreadCompletedWorkflows == nil)
+                #expect(decodedState.unreadCompletedWorkflowCount == nil)
+            } else {
+                Issue.record("Expected encrypted message")
+            }
+        }
     }
 
     private func wait(_ condition: () async -> Bool) async throws {

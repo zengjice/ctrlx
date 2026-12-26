@@ -121,6 +121,148 @@ struct AgentWorkflowWireTests {
         let decoded = try JSONDecoder().decode(SessionStateMessage.self, from: Data(#"{"pairId":"old","paneStates":{},"homeDirectory":""}"#.utf8))
         #expect(decoded.agentWorkflowVersion == nil)
         #expect(decoded.workflowAgentPluginIDs == nil)
+        #expect(decoded.unreadCompletedWorkflows == nil)
+        #expect(decoded.unreadCompletedWorkflowCount == nil)
+    }
+
+    @Test("Unread completed workflow alerts round-trip, survive withPairId, and normalize deterministically")
+    func unreadCompletedWorkflowAlertsRoundTripAndNormalize() throws {
+        let hostID = UUID()
+        let olderRunID = UUID()
+        let newerRunID = UUID()
+        let blockedRunID = UUID()
+        let older = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: olderRunID, eventID: UUID()),
+            name: "Older Flow",
+            round: 1,
+            completedAt: Date(timeIntervalSince1970: 1_792_000_100)
+        )
+        let newer = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: newerRunID, eventID: UUID()),
+            name: "Newer Flow",
+            round: 3,
+            completedAt: Date(timeIntervalSince1970: 1_792_000_200)
+        )
+        let duplicateOlder = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: olderRunID, eventID: UUID()),
+            name: "Older Flow Duplicate",
+            round: 1,
+            completedAt: Date(timeIntervalSince1970: 1_792_000_050)
+        )
+        let blocked = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: blockedRunID, eventID: UUID()),
+            name: "Blocked Flow",
+            round: 2,
+            completedAt: Date(timeIntervalSince1970: 1_792_000_300)
+        )
+
+        let normalized = [older, duplicateOlder, newer, blocked].normalizedCompletedWorkflowAlerts(excludingRunIDs: [blockedRunID])
+        #expect(normalized == [newer, older])
+        let partitioned = [older, duplicateOlder, newer, blocked].partitionedCompletedWorkflowAlerts(excludingRunIDs: [blockedRunID])
+        #expect(partitioned.eligible == [newer, older] && partitioned.excludedCount == 1)
+
+        let snapshot = SessionStateMessage(
+            pairId: "host-a",
+            paneStates: [:],
+            unreadCompletedWorkflows: [newer, older],
+            unreadCompletedWorkflowCount: 120
+        )
+        let routed = try JSONDecoder().decode(
+            SessionStateMessage.self,
+            from: JSONEncoder().encode(snapshot.withPairId("host-b"))
+        )
+        #expect(routed.pairId == "host-b")
+        #expect(routed.unreadCompletedWorkflows == [newer, older])
+        #expect(routed.unreadCompletedWorkflowCount == 120)
+    }
+
+    @Test("Large unread workflow completion backlogs and near-full pane snapshots stay within transport frame limits")
+    func unreadCompletedWorkflowsStayWithinTransportLimit() throws {
+        let hostID = UUID()
+        let longName = String(repeating: "w", count: AgentWorkflowWire.maximumNameBytes)
+        let backlog = (0..<2_500).map { index in
+            AgentWorkflowCompletedAlert(
+                target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+                name: longName,
+                round: index + 1,
+                completedAt: Date(timeIntervalSince1970: 1_792_000_000 + Double(index))
+            )
+        }
+        let basePane = PaneState(paneId: "%1", sessionName: "work", windowName: "dev")
+        let bounded = SessionStateMessage(pairId: "", paneStates: ["%1": basePane])
+            .fittingUnreadCompletedWorkflows(backlog)
+            .withPairId(UUID().uuidString)
+
+        #expect(bounded.paneStates["%1"]?.sessionName == "work")
+        #expect(bounded.unreadCompletedWorkflowCount == 2_500)
+        let kept = try #require(bounded.unreadCompletedWorkflows)
+        #expect(!kept.isEmpty && kept.count <= AgentWorkflowCompletedAlert.maximumSnapshotItems)
+        #expect(kept.first?.round == 2_500)
+        let frameData = try RelayPayloadLimits.encodeFrame(.sessionState(bounded))
+        #expect(frameData.count <= RelayPlaintextCodec.maximumBytes)
+        var wireCache = SessionStateWireCache()
+        _ = try wireCache.encodeSnapshot(frameData)
+
+        // When paneStates already fills almost the entire frame, completion details
+        // shrink or omit cleanly without blocking base pane synchronization.
+        let largeDescription = String(repeating: "p", count: 8_000)
+        let densePanes = Dictionary(uniqueKeysWithValues: (0..<125).map { idx in
+            (
+                "%\(idx)",
+                PaneState(paneId: "%\(idx)", sessionName: "work", customDescription: largeDescription)
+            )
+        })
+        let tightSnapshot = SessionStateMessage(pairId: "", paneStates: densePanes)
+        let tightBaseBytes = try RelayPayloadLimits.encodeFrame(.sessionState(tightSnapshot)).count
+        #expect(tightBaseBytes < RelayPlaintextCodec.maximumBytes)
+        let customFrameLimit = tightBaseBytes + AgentWorkflowCompletedAlert.frameHeadroomMarginBytes + 1_200
+        let tightFitted = tightSnapshot
+            .fittingUnreadCompletedWorkflows(Array(backlog.prefix(50)), maximumFrameBytes: customFrameLimit)
+            .withPairId(UUID().uuidString)
+        let tightFrame = try RelayPayloadLimits.encodeFrame(.sessionState(tightFitted))
+        #expect(tightFrame.count <= customFrameLimit)
+        #expect(tightFitted.paneStates.count == densePanes.count)
+        #expect(tightFitted.unreadCompletedWorkflowCount == 50)
+        #expect((tightFitted.unreadCompletedWorkflows?.count ?? 0) < 50)
+
+        // With room only for the scalar count, details are omitted while count and panes survive.
+        let countOnlyLimit = tightBaseBytes + AgentWorkflowCompletedAlert.frameHeadroomMarginBytes + 120
+        let countOnlyFitted = tightSnapshot
+            .fittingUnreadCompletedWorkflows(Array(backlog.prefix(50)), maximumFrameBytes: countOnlyLimit)
+            .withPairId(UUID().uuidString)
+        let countOnlyFrame = try RelayPayloadLimits.encodeFrame(.sessionState(countOnlyFitted))
+        #expect(countOnlyFrame.count <= countOnlyLimit)
+        #expect(countOnlyFitted.paneStates.count == densePanes.count)
+        #expect(countOnlyFitted.unreadCompletedWorkflows == nil)
+        #expect(countOnlyFitted.unreadCompletedWorkflowCount == 50)
+
+        // Legacy single-frame Relay expands plaintext via encryption + Base64 (~4/3x):
+        // a ~780 KiB base snapshot fits, adding 40x256B alerts passes plaintext budget
+        // but exceeds 1 MiB after Base64; legacy fitting trims details to restore delivery.
+        let legacyPanes = Dictionary(uniqueKeysWithValues: (0..<95).map { idx in
+            (
+                "%\(idx)",
+                PaneState(paneId: "%\(idx)", sessionName: "work", customDescription: largeDescription)
+            )
+        })
+        let legacySenderKeyID = UUID().uuidString
+        let legacyBase = SessionStateMessage(pairId: UUID().uuidString, paneStates: legacyPanes)
+        let legacyBaseEncryptedBytes = try RelayPayloadLimits.encryptedFrameBytes(.sessionState(legacyBase), senderKeyID: legacySenderKeyID)
+        #expect(legacyBaseEncryptedBytes <= RelayPayloadLimits.maxWebSocketFrameBytes)
+
+        let v2Fitted = legacyBase.fittingUnreadCompletedWorkflows(backlog)
+        #expect(v2Fitted.unreadCompletedWorkflows?.count == AgentWorkflowCompletedAlert.maximumSnapshotItems)
+        #expect(v2Fitted.unreadCompletedWorkflowCount == 2_500)
+        #expect(try RelayPayloadLimits.encodeFrame(.sessionState(v2Fitted)).count <= RelayPlaintextCodec.maximumBytes)
+        let preLegacyEncryptedBytes = try RelayPayloadLimits.encryptedFrameBytes(.sessionState(v2Fitted), senderKeyID: legacySenderKeyID)
+        #expect(preLegacyEncryptedBytes > RelayPayloadLimits.maxWebSocketFrameBytes)
+
+        let legacyFitted = v2Fitted.fittingUnreadCompletedWorkflowsForLegacyFrame(senderKeyID: legacySenderKeyID)
+        let postLegacyEncryptedBytes = try RelayPayloadLimits.encryptedFrameBytes(.sessionState(legacyFitted), senderKeyID: legacySenderKeyID)
+        #expect(postLegacyEncryptedBytes <= RelayPayloadLimits.maxWebSocketFrameBytes)
+        #expect(legacyFitted.paneStates.count == legacyPanes.count)
+        #expect(legacyFitted.unreadCompletedWorkflowCount == 2_500)
+        #expect((legacyFitted.unreadCompletedWorkflows?.count ?? 0) < AgentWorkflowCompletedAlert.maximumSnapshotItems)
     }
 
     @Test

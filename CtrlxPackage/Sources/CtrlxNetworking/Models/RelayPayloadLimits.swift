@@ -21,9 +21,13 @@ public enum RelayPayloadLimits {
     }
 
     /// With unescaped Base64, ciphertext contents do not change the encoded size.
-    public static func encryptedFrameBytes(_ message: WebSocketMessage, senderKeyID: String) throws -> Int {
-        let plaintext = try encodeFrame(message)
-        let payload = EncryptedPayload(ciphertext: Data(count: plaintext.count + 28), senderKeyId: senderKeyID)
+    public static func encryptedFrameBytes(plaintextBytes: Int, senderKeyID: String) throws -> Int {
+        let payload = EncryptedPayload(ciphertext: Data(count: plaintextBytes + 28), senderKeyId: senderKeyID)
         return try encodeFrame(.encrypted(.init(payload: payload))).count
+    }
+
+    /// With unescaped Base64, ciphertext contents do not change the encoded size.
+    public static func encryptedFrameBytes(_ message: WebSocketMessage, senderKeyID: String) throws -> Int {
+        try encryptedFrameBytes(plaintextBytes: encodeFrame(message).count, senderKeyID: senderKeyID)
     }
 }

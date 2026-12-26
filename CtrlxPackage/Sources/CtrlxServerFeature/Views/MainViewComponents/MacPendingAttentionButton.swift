@@ -17,11 +17,22 @@ struct MacPendingAttentionButton: View {
     }
 
     private func currentItems() -> [PendingAttentionItem] {
-        let local = PendingAttentionItem.items(pairID: "local", hostName: "This Mac", panes: Array(windowManager.presentedPaneStates.values)) {
+        let local = PendingAttentionItem.items(
+            pairID: "local",
+            hostName: "This Mac",
+            panes: Array(windowManager.presentedPaneStates.values),
+            completedWorkflows: windowManager.unreadCompletedWorkflows
+        ) {
             coordinator.agentID(forPane: $0.paneId)
         }
         let remote = coordinator.remoteRoomStore.map {
-            PendingAttentionItem.items(hosts: settings.pairedHosts, paneStates: $0.paneStates, catalogs: $0.workspaceCatalogsByHost)
+            PendingAttentionItem.items(
+                hosts: settings.pairedHosts,
+                paneStates: $0.paneStates,
+                catalogs: $0.workspaceCatalogsByHost,
+                completedWorkflows: $0.unreadCompletedWorkflowsByHost,
+                completedWorkflowCounts: $0.unreadCompletedWorkflowCountByHost
+            )
         } ?? []
         return local + remote
     }
@@ -71,12 +82,14 @@ struct MacPendingAttentionButton: View {
                                 Symbols.questionmarkCircle.image.foregroundStyle(.orange)
                             } else if item.status == .stalled {
                                 Symbols.exclamationmarkTriangle.image.foregroundStyle(.orange)
+                            } else if item.workflow != nil || item.opensWorkflowHost, item.status == .completed {
+                                Symbols.flowchart.image.foregroundStyle(.green)
                             }
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(item.tabName).font(.headline).lineLimit(2)
-                                Text("\(item.hostName) · \(item.sessionName)")
+                                Text(item.sessionName.isEmpty ? item.hostName : "\(item.hostName) · \(item.sessionName)")
                                     .font(.subheadline).foregroundStyle(.secondary)
-                                Text(item.agentID == nil && item.workflow == nil ? "Tab location unavailable" : item.status.rawValue)
+                                Text(item.canOpen ? item.status.rawValue : "Tab location unavailable")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -85,7 +98,7 @@ struct MacPendingAttentionButton: View {
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .disabled((item.agentID == nil && item.workflow == nil) || !connectedHosts.contains(item.id.pairId))
+                    .disabled(!item.canOpen || !connectedHosts.contains(item.id.pairId))
                 }
             }
         }
@@ -95,6 +108,9 @@ struct MacPendingAttentionButton: View {
         showingList = false
         if let workflow = item.workflow {
             coordinator.workflowNavigation.open(workflow, route: item.id.pairId)
+            openWindow(id: "workflows")
+        } else if item.opensWorkflowHost {
+            coordinator.workflowNavigation.openHost(route: item.id.pairId)
             openWindow(id: "workflows")
         } else {
             coordinator.openAgentNotification(item.agentID, pairID: item.id.pairId == "local" ? nil : item.id.pairId)

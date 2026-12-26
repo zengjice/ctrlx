@@ -21,7 +21,10 @@ struct IOSDashboardStatus {
 
     init(
         pairedHostIDs: Set<String>, connectedHostIDs: Set<String>, isConnecting: Bool,
-        paneStates: [PaneKey: PaneState], dashboardHosts: [DashboardHost], at now: Date
+        paneStates: [PaneKey: PaneState],
+        completedWorkflows: [String: [AgentWorkflowCompletedAlert]] = [:],
+        completedWorkflowCounts: [String: Int] = [:],
+        dashboardHosts: [DashboardHost], at now: Date
     ) {
         let connected = connectedHostIDs.intersection(pairedHostIDs)
         self.connectedCount = connected.count
@@ -36,9 +39,14 @@ struct IOSDashboardStatus {
             self.connection = isConnecting ? .connecting : .disconnected
         }
 
-        let pending = Self.pendingPanes(pairedHostIDs: pairedHostIDs, paneStates: paneStates)
-        self.pendingCount = pending.count
-        self.attentionSymbol = AgentAttention(panes: pending) == .question ? .questionmarkCircle : .bellFill
+        let summary = Self.pendingSummary(
+            pairedHostIDs: pairedHostIDs,
+            paneStates: paneStates,
+            completedWorkflows: completedWorkflows,
+            completedWorkflowCounts: completedWorkflowCounts
+        )
+        self.pendingCount = summary.count
+        self.attentionSymbol = summary.hasQuestions ? .questionmarkCircle : .bellFill
 
         let hosts = dashboardHosts.filter { pairedHostIDs.contains($0.id) }.map { host in
             var host = host
@@ -56,12 +64,28 @@ struct IOSDashboardStatus {
         guard
             pairedHostIDs.isSubset(of: refreshedHostIDs),
             pairedHostIDs.allSatisfy({ store.hasReceivedState(for: $0) }) else { return nil }
-        return pendingPanes(pairedHostIDs: pairedHostIDs, paneStates: store.paneStates).count
+        return pendingSummary(
+            pairedHostIDs: pairedHostIDs,
+            paneStates: store.paneStates,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost
+        ).count
     }
 
-    private static func pendingPanes(pairedHostIDs: Set<String>, paneStates: [PaneKey: PaneState]) -> [PaneState] {
+    private static func pendingSummary(
+        pairedHostIDs: Set<String>,
+        paneStates: [PaneKey: PaneState],
+        completedWorkflows: [String: [AgentWorkflowCompletedAlert]],
+        completedWorkflowCounts: [String: Int]
+    ) -> PendingAttentionSummary {
         let panesByHost = Dictionary(grouping: paneStates.filter { pairedHostIDs.contains($0.key.pairId) }, by: \.key.pairId)
-        return panesByHost.values.flatMap { $0.map(\.value).pendingAttentionPanes }
+        return pairedHostIDs.reduce(PendingAttentionSummary()) { total, hostID in
+            let panes = panesByHost[hostID, default: []].map(\.value)
+            return total + panes.pendingAttentionSummary(
+                completedWorkflows: completedWorkflows[hostID] ?? [],
+                totalCompletedWorkflowCount: completedWorkflowCounts[hostID]
+            )
+        }
     }
 
     var pendingText: String? {

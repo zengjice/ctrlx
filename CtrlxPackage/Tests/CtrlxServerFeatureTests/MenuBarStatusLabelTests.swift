@@ -65,6 +65,268 @@ struct MenuBarStatusLabelTests {
         }
     }
 
+    @Test("Unread workflow completion appears in app bell and Dock badge until viewed", arguments: [false, true])
+    func unreadWorkflowCompletionSurfacesInBellAndClearsWhenViewed(remoteHost: Bool) async throws {
+        let badges = LockIsolated<[Int]>([])
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self] = .previewValue
+            $0[LoginItemService.self] = .previewValue
+            $0[DockIconService.self].setBadgeCount = { count in badges.withValue { $0.append(count) } }
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let fixture = Fixture(), remote = RoomStore()
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ctrlx-workflow-complete-badge-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let hostID = UUID()
+            let store = AgentWorkflowStore(fileURL: directory.appendingPathComponent("ledger.json"), hostID: hostID)
+            let identity = WorkspacePaneIdentity(serverID: "server", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let instance = try #require(await store.reconcile([.init(pluginID: "codex", processID: 123, processRuntimeID: "123:start", workspacePane: identity, paneID: "%1", conversationID: "native", displayName: "Agent", workingDirectory: "/work", capabilities: .init(maximumInputBytes: 100_000), readiness: .ready)]).first)
+            let node = AgentWorkflowNode(name: "Deliver", content: .init(text: "Done"))
+            let definition = try await store.saveDefinition(.init(name: "Bugfix", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id), expectedRevision: nil)
+            let started = try await store.start(definitionID: definition.id, expectedRevision: definition.revision, requestID: UUID(), now: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let completed = try await store.update(runID: started.id) { execution in
+                _ = try execution.prepareInvocation(nodeID: node.id, now: Date())
+            }
+            #expect(completed.status == .completed)
+            let archive = try await store.snapshot()
+            let event = try #require(archive.notifications?[completed.id])
+            #expect(event.kind == .completed && event.viewedAt == nil && event.isUnreadCompletion && !event.needsAttention)
+            #expect(archive.unreadCompletedAlerts.map(\.target) == [event.target])
+
+            let statuses = AgentWorkflowPaneStatus.presentations(
+                runs: archive.runs,
+                hostID: hostID,
+                attentionRunIDs: archive.runLevelAttentionRunIDs
+            )
+            let idlePane = PaneState(paneId: "%1", sessionName: "work", agentSession: .init(paneId: "%1", state: .idle), workspaceIdentity: identity)
+            if remoteHost {
+                remote.handleStateUpdate(.init(
+                    pairId: "remote",
+                    paneStates: ["%1": idlePane],
+                    unreadCompletedWorkflows: archive.unreadCompletedAlerts
+                ))
+            } else {
+                fixture.manager.setPaneStatesForPreview([idlePane])
+                #expect(fixture.manager.applyWorkflowPresentation(statuses, completedAlerts: archive.unreadCompletedAlerts))
+                #expect(fixture.manager.pendingCountDecrease() == nil)
+            }
+
+            let hosting = NSHostingView(rootView: MenuBarStatusLabel(windowManager: fixture.manager, remoteStore: remote, dashboard: fixture.dashboard))
+            let window = makeWindow(hosting)
+            defer { window.close() }
+            try await expectLabel(hosting, pending: 1, lowQuota: 0)
+            #expect(badges.value.last == 1)
+
+            let items: [PendingAttentionItem]
+            if remoteHost {
+                let host = PairedHost(id: "remote", hostName: "office", username: "dev", partnerPublicKey: "k", partnerPublicKeyId: "id")
+                items = PendingAttentionItem.items(
+                    hosts: [host],
+                    paneStates: remote.paneStates,
+                    catalogs: remote.workspaceCatalogsByHost,
+                    completedWorkflows: remote.unreadCompletedWorkflowsByHost
+                )
+            } else {
+                #expect(fixture.manager.pendingAttentionSummary == PendingAttentionSummary(count: 1, hasQuestions: false))
+                items = PendingAttentionItem.items(
+                    pairID: "local",
+                    hostName: "This Mac",
+                    panes: Array(fixture.manager.presentedPaneStates.values),
+                    completedWorkflows: fixture.manager.unreadCompletedWorkflows
+                ) { _ in instance.agentID }
+            }
+            #expect(items.count == 1)
+            #expect(items.first?.status == .completed)
+            #expect(items.first?.tabName == "Bugfix")
+            #expect(items.first?.sessionName == "Workflow · 1 round")
+            #expect(items.first?.workflow == event.target)
+            #expect(PendingAttentionItem.directTarget(in: items, connectedHostIDs: [remoteHost ? "remote" : "local"])?.workflow == event.target)
+
+            try await store.acknowledgeNotification(runID: completed.id, eventID: event.id)
+            let acknowledged = try await store.snapshot()
+            #expect(acknowledged.unreadCompletedAlerts.isEmpty)
+            let clearedStatuses = AgentWorkflowPaneStatus.presentations(
+                runs: acknowledged.runs,
+                hostID: hostID,
+                attentionRunIDs: acknowledged.runLevelAttentionRunIDs
+            )
+            if remoteHost {
+                remote.handleStateUpdate(.init(pairId: "remote", paneStates: ["%1": idlePane], unreadCompletedWorkflows: nil))
+            } else {
+                #expect(fixture.manager.applyWorkflowPresentation(clearedStatuses, completedAlerts: acknowledged.unreadCompletedAlerts))
+                #expect(fixture.manager.pendingCountDecrease() == 0)
+            }
+            try await expectLabel(hosting, pending: 0, lowQuota: 0)
+            #expect(badges.value.last == 0)
+        }
+    }
+
+    @Test("Status bar menu surfaces local and remote unread workflow completions and opens their runs")
+    func statusBarMenuSurfacesUnreadCompletedWorkflowsAndNavigates() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data(), stderr: Data()) }
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DockIconService.self].setBadgeCount = { _ in }
+            $0[DashboardNotificationClient.self].notify = { _ in }
+        } operation: {
+            _ = NSApplication.shared
+            let coordinator = AppCoordinator()
+            let remoteHost = PairedHost(id: "remote-office", hostName: "office", username: "dev", partnerPublicKey: "k", partnerPublicKeyId: "id")
+            coordinator.settings.addHostPairing(remoteHost)
+            let remoteStore = RoomStore()
+            coordinator.remoteRoomStore = remoteStore
+            let controller = MacStatusBarController(coordinator: coordinator, ipaFiles: IPAFileIntegration())
+            defer { controller.stop() }
+
+            let localAlert = AgentWorkflowCompletedAlert(
+                target: .init(hostID: UUID(), runID: UUID(), eventID: UUID()),
+                name: "Local Release",
+                round: 1,
+                completedAt: Date(timeIntervalSince1970: 1_792_000_200)
+            )
+            let remoteAlert = AgentWorkflowCompletedAlert(
+                target: .init(hostID: UUID(), runID: UUID(), eventID: UUID()),
+                name: "Remote Bugfix",
+                round: 2,
+                completedAt: Date(timeIntervalSince1970: 1_792_000_100)
+            )
+            #expect(coordinator.windowManager.applyWorkflowPresentation([:], completedAlerts: [localAlert]))
+            remoteStore.handleStateUpdate(.init(pairId: remoteHost.id, paneStates: [:], unreadCompletedWorkflows: [remoteAlert]))
+
+            controller.menuNeedsUpdate(controller.installedMenu)
+            let titles = controller.installedMenu.items.map(\.title)
+            #expect(titles.contains("Local Release · Completed"))
+            #expect(titles.contains("Remote Bugfix · Completed · office"))
+
+            let remoteItem = try #require(controller.installedMenu.items.first { $0.title == "Remote Bugfix · Completed · office" })
+            let target = try #require(remoteItem.target as? NSObject)
+            let action = try #require(remoteItem.action)
+            _ = target.perform(action, with: remoteItem)
+            #expect(coordinator.workflowNavigation.path == [
+                .host(remoteHost.id),
+                .run(route: remoteHost.id, hostID: remoteAlert.target.hostID, id: remoteAlert.target.runID),
+            ])
+
+            #expect(coordinator.windowManager.applyWorkflowPresentation([:], completedAlerts: []))
+            remoteStore.handleStateUpdate(.init(pairId: remoteHost.id, paneStates: [:], unreadCompletedWorkflows: nil))
+            controller.menuNeedsUpdate(controller.installedMenu)
+            let clearedTitles = controller.installedMenu.items.map(\.title)
+            #expect(!clearedTitles.contains("Local Release · Completed"))
+            #expect(!clearedTitles.contains("Remote Bugfix · Completed · office"))
+        }
+    }
+
+    @Test("Remote unpair clears unread workflow completion alerts from Mac RoomStore, menu bar, and Dock badge")
+    func remoteUnpairClearsUnreadWorkflowCompletionBadgeAndMenu() async throws {
+        let badges = LockIsolated<[Int]>([])
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data(), stderr: Data()) }
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DockIconService.self].setBadgeCount = { count in badges.withValue { $0.append(count) } }
+            $0[DashboardNotificationClient.self].notify = { _ in }
+        } operation: {
+            _ = NSApplication.shared
+            let coordinator = AppCoordinator()
+            let remoteHost = PairedHost(id: "remote-office", hostName: "office", username: "dev", partnerPublicKey: "k", partnerPublicKeyId: "id")
+            coordinator.settings.addHostPairing(remoteHost)
+            let remoteStore = RoomStore()
+            coordinator.remoteRoomStore = remoteStore
+            let controller = MacStatusBarController(coordinator: coordinator, ipaFiles: IPAFileIntegration())
+            defer { controller.stop() }
+
+            let alert = AgentWorkflowCompletedAlert(
+                target: .init(hostID: UUID(), runID: UUID(), eventID: UUID()),
+                name: "Remote Bugfix",
+                round: 1,
+                completedAt: Date(timeIntervalSince1970: 1_792_000_100)
+            )
+            // Zero panes on the remote Host — only an unread completed workflow.
+            remoteStore.handleStateUpdate(.init(pairId: remoteHost.id, paneStates: [:], unreadCompletedWorkflows: [alert]))
+            controller.menuNeedsUpdate(controller.installedMenu)
+            #expect(remoteStore.pendingSessionCount == 1)
+            #expect(badges.value.last == 1)
+            #expect(controller.installedMenu.items.map(\.title).contains("Remote Bugfix · Completed · office"))
+
+            coordinator.handleRemoteHostUnpaired(remoteHost.id)
+            controller.menuNeedsUpdate(controller.installedMenu)
+            #expect(!coordinator.settings.pairedHosts.contains { $0.id == remoteHost.id })
+            #expect(remoteStore.unreadCompletedWorkflowsByHost[remoteHost.id] == nil)
+            #expect(remoteStore.unreadCompletedWorkflowCountByHost[remoteHost.id] == nil)
+            #expect(remoteStore.pendingSessionCount == 0)
+            #expect(badges.value.last == 0)
+            #expect(!controller.installedMenu.items.map(\.title).contains("Remote Bugfix · Completed · office"))
+        }
+    }
+
+    @Test("Status bar menu bounds completed workflow rows and routes overflow row to Host Workflows")
+    func statusBarMenuBoundsCompletedWorkflowOverflow() async throws {
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[SecretsService.self] = .inMemory()
+            $0[ProcessRunner.self].run = { _, _, _, _ in .init(exitCode: 0, stdout: Data(), stderr: Data()) }
+            $0[LoginItemService.self] = .previewValue
+            $0[SimulatorSystemClient.self] = SimulatorSystemClient()
+            $0[DockIconService.self].setBadgeCount = { _ in }
+            $0[DashboardNotificationClient.self].notify = { _ in }
+        } operation: {
+            _ = NSApplication.shared
+            let coordinator = AppCoordinator()
+            let remoteHost = PairedHost(id: "remote-office", hostName: "office", username: "dev", partnerPublicKey: "k", partnerPublicKeyId: "id")
+            coordinator.settings.addHostPairing(remoteHost)
+            let remoteStore = RoomStore()
+            coordinator.remoteRoomStore = remoteStore
+            let controller = MacStatusBarController(coordinator: coordinator, ipaFiles: IPAFileIntegration())
+            defer { controller.stop() }
+
+            let hostID = UUID()
+            let localAlerts = (0..<45).map { idx in
+                AgentWorkflowCompletedAlert(
+                    target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+                    name: "Local Flow \(idx)",
+                    round: 1,
+                    completedAt: Date(timeIntervalSince1970: 1_792_000_000 + Double(idx))
+                )
+            }
+            let remoteVisible = [
+                AgentWorkflowCompletedAlert(
+                    target: .init(hostID: UUID(), runID: UUID(), eventID: UUID()),
+                    name: "Remote Latest",
+                    round: 2,
+                    completedAt: Date(timeIntervalSince1970: 1_792_000_500)
+                ),
+            ]
+            #expect(coordinator.windowManager.applyWorkflowPresentation([:], completedAlerts: localAlerts))
+            remoteStore.handleStateUpdate(.init(
+                pairId: remoteHost.id,
+                paneStates: [:],
+                unreadCompletedWorkflows: remoteVisible,
+                unreadCompletedWorkflowCount: 50
+            ))
+
+            controller.menuNeedsUpdate(controller.installedMenu)
+            let titles = controller.installedMenu.items.map(\.title)
+            #expect(titles.contains("+5 more completed workflows"))
+            #expect(titles.contains("+49 more completed workflows · office"))
+            #expect(coordinator.windowManager.pendingSessionCount == 45)
+            #expect(remoteStore.pendingSessionCount == 50)
+
+            let overflowItem = try #require(controller.installedMenu.items.first { $0.title == "+49 more completed workflows · office" })
+            let target = try #require(overflowItem.target as? NSObject)
+            let action = try #require(overflowItem.action)
+            _ = target.perform(action, with: overflowItem)
+            #expect(coordinator.workflowNavigation.path == [.host(remoteHost.id)])
+        }
+    }
+
     @Test("Awaiting workflow step reply counts only the waiting Agent pane and marks questions")
     func awaitingWorkflowReplyCountsWaitingAgentPane() async throws {
         try await withDependencies {

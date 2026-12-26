@@ -5476,6 +5476,7 @@
                 let sharedTerminalLayouts = await windowManager.sharedTerminalLayoutsForViewers()
                 let recoveryHostID = await self?.workspaceRecovery?.hostID
                 let workspaceIdentity = HostRoomStateSnapshot.workspaceIdentity(hostID: recoveryHostID, panes: paneStates)
+                let unreadCompletedWorkflows = await windowManager.unreadCompletedWorkflows
 
                 // Open response forms ride `AgentSession.state` in `paneStates`, so a
                 // viewer connecting after a form opened still renders it from the
@@ -5573,7 +5574,7 @@
                     supportsWorkflowDirectoryGuard: true,
                     supportsArchivedAgents: true,
                     archivedAgentsRevision: await self?.archivedAgents.revision
-                )
+                ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows)
             }
 
             // Set up partner key handler to persist keys to settings
@@ -6832,16 +6833,26 @@
                 }
 
                 // Handle unpair notifications from remote hosts
-                manager.onUnpaired = { [weak self] hostId in
-                    guard let self else { return }
-                    self.logger.info("Host unpaired remotely", metadata: ["hostId": "\(hostId)"])
-                    self.settings.removeHostPairing(id: hostId)
+                manager.onUnpaired = { [weak self, weak store] hostId in
+                    if let self {
+                        self.handleRemoteHostUnpaired(hostId)
+                    } else {
+                        store?.clearRooms(for: hostId)
+                    }
                 }
 
                 logger.info("ViewerConnectionManager set up successfully")
             } catch {
                 logger.error("Failed to set up ViewerConnectionManager: \(error)")
             }
+        }
+
+        func handleRemoteHostUnpaired(_ hostId: String) {
+            logger.info("Host unpaired remotely", metadata: ["hostId": "\(hostId)"])
+            viewerWorkspaceRecovery.suspend(hostId, windows: detachedWindows)
+            recoveredWorkspaceDrafts.suspendRemote(hostId, editors: remoteEditorContentStore)
+            remoteRoomStore?.clearRooms(for: hostId)
+            settings.removeHostPairing(id: hostId)
         }
 
         static func wireAgentNotes(on manager: ViewerConnectionManager, into notes: AgentNotesStore) {

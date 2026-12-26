@@ -295,6 +295,194 @@ struct IOSDashboardStatusTests {
         #expect(PendingAttentionItem.directTarget(in: remote, connectedHostIDs: [host.id]) == nil)
     }
 
+    @Test("Unread workflow completions surface in iOS bell, badge, and direct open even without live panes")
+    @MainActor
+    func unreadWorkflowCompletionSurfacesOnIOSAndClearsWhenAcknowledged() throws {
+        let store = RoomStore()
+        let office = pairedHost("office")
+        let home = pairedHost("home")
+        let hostID = UUID()
+        let alert = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+            name: "ctrlx Bugfix v3",
+            round: 2,
+            completedAt: now
+        )
+        let unpairedAlert = AgentWorkflowCompletedAlert(
+            target: .init(hostID: UUID(), runID: UUID(), eventID: UUID()),
+            name: "Other Host Flow",
+            round: 1,
+            completedAt: now
+        )
+
+        // Pure-content / closed-pane completion on a Host with zero live panes still appears in the bell.
+        store.handleStateUpdate(.init(pairId: office.id, paneStates: [:], unreadCompletedWorkflows: [alert]))
+        store.handleStateUpdate(.init(pairId: home.id, paneStates: [:]))
+        store.handleStateUpdate(.init(pairId: "unpaired", paneStates: [:], unreadCompletedWorkflows: [unpairedAlert]))
+
+        let bellStatus = IOSDashboardStatus(
+            pairedHostIDs: [office.id, home.id],
+            connectedHostIDs: [office.id, home.id],
+            isConnecting: false,
+            paneStates: store.paneStates,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            dashboardHosts: [],
+            at: now
+        )
+        #expect(bellStatus.pendingCount == 1 && bellStatus.pendingText == "1")
+        #expect(bellStatus.attentionSymbol == .bellFill)
+        #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: [office.id, home.id], refreshedHostIDs: [office.id, home.id], store: store) == 1)
+
+        let items = IOSPendingAttention.items(
+            hosts: [office, home],
+            paneStates: store.paneStates,
+            catalogs: store.workspaceCatalogsByHost,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost
+        )
+        #expect(items.count == 1)
+        let item = try #require(items.first)
+        #expect(item.status == .completed)
+        #expect(item.tabName == "ctrlx Bugfix v3")
+        #expect(item.sessionName == "Workflow · 2 rounds")
+        #expect(item.workflow == alert.target)
+        #expect(item.agentID == nil)
+        #expect(IOSPendingAttention.directTarget(in: items, connectedHostIDs: [office.id])?.workflow == alert.target)
+
+        // Coexists cleanly with a live Agent question on the same Host without colliding IDs or suppressing question icon.
+        let questionPane = PaneState(
+            paneId: "%1",
+            sessionName: "ctrlx",
+            windowName: "dev",
+            agentSession: .init(paneId: "%1", state: .awaitingReplies(.init(questions: []), requestID: "q1"))
+        )
+        store.handleStateUpdate(.init(pairId: office.id, paneStates: ["%1": questionPane], unreadCompletedWorkflows: [alert]))
+        let mixedStatus = IOSDashboardStatus(
+            pairedHostIDs: [office.id, home.id],
+            connectedHostIDs: [office.id, home.id],
+            isConnecting: false,
+            paneStates: store.paneStates,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            dashboardHosts: [],
+            at: now
+        )
+        #expect(mixedStatus.pendingCount == 2)
+        #expect(mixedStatus.attentionSymbol == .questionmarkCircle)
+        let mixedItems = IOSPendingAttention.items(
+            hosts: [office, home],
+            paneStates: store.paneStates,
+            catalogs: store.workspaceCatalogsByHost,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost
+        )
+        #expect(mixedItems.count == 2)
+        #expect(Set(mixedItems.map(\.id)).count == 2)
+        #expect(mixedItems.filter { $0.status == .reply }.count == 1)
+        #expect(mixedItems.filter { $0.status == .completed }.first?.workflow == alert.target)
+
+        // Once the run is viewed on Host, snapshot omits unreadCompletedWorkflows and bell/badge drop accordingly.
+        store.handleStateUpdate(.init(pairId: office.id, paneStates: ["%1": questionPane], unreadCompletedWorkflows: nil))
+        #expect(store.unreadCompletedWorkflowsByHost[office.id] == nil)
+        #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: [office.id, home.id], refreshedHostIDs: [office.id, home.id], store: store) == 1)
+        store.handleStateUpdate(.init(pairId: office.id, paneStates: [:], unreadCompletedWorkflows: nil))
+        #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: [office.id, home.id], refreshedHostIDs: [office.id, home.id], store: store) == 0)
+        #expect(IOSPendingAttention.items(
+            hosts: [office, home],
+            paneStates: store.paneStates,
+            catalogs: store.workspaceCatalogsByHost,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost
+        ).isEmpty)
+
+        // Disconnect clears unread completed workflows as well.
+        store.handleStateUpdate(.init(pairId: office.id, paneStates: [:], unreadCompletedWorkflows: [alert]))
+        #expect(store.pendingAttentionSummary(for: [office.id]).count == 1)
+        store.clearRooms(for: office.id)
+        #expect(store.unreadCompletedWorkflowsByHost[office.id] == nil)
+        #expect(store.unreadCompletedWorkflowCountByHost[office.id] == nil)
+        #expect(store.pendingAttentionSummary(for: [office.id]).isEmpty)
+    }
+
+    @Test("Truncated unread completed workflow snapshots preserve total counts and surface Workflows overflow entry")
+    @MainActor
+    func truncatedCompletedWorkflowSnapshotsPreserveTotalCountAndOverflowNavigation() throws {
+        let store = RoomStore()
+        let office = pairedHost("office")
+        let hostID = UUID()
+        let newer = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+            name: "Newest Flow",
+            round: 2,
+            completedAt: now
+        )
+        let older = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+            name: "Second Flow",
+            round: 1,
+            completedAt: now.addingTimeInterval(-60)
+        )
+
+        // Truncated snapshot: 2 concrete details + total count 2,300.
+        store.handleStateUpdate(.init(
+            pairId: office.id,
+            paneStates: [:],
+            unreadCompletedWorkflows: [newer, older],
+            unreadCompletedWorkflowCount: 2_300
+        ))
+        let status = IOSDashboardStatus(
+            pairedHostIDs: [office.id],
+            connectedHostIDs: [office.id],
+            isConnecting: false,
+            paneStates: store.paneStates,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost,
+            dashboardHosts: [],
+            at: now
+        )
+        #expect(status.pendingCount == 2_300 && status.pendingText == "99+")
+        #expect(status.attentionSymbol == .bellFill)
+        #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: [office.id], refreshedHostIDs: [office.id], store: store) == 2_300)
+
+        let items = IOSPendingAttention.items(
+            hosts: [office],
+            paneStates: store.paneStates,
+            catalogs: store.workspaceCatalogsByHost,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost
+        )
+        #expect(items.count == 3)
+        #expect(items.last?.tabName == "+2298 more completed workflows")
+        #expect(items.last?.opensWorkflowHost == true && items.last?.canOpen == true)
+        #expect(IOSPendingAttention.directTarget(in: items, connectedHostIDs: [office.id]) == nil)
+
+        // Count-only snapshot (when paneStates filled the frame): opens Host Workflows directly.
+        store.handleStateUpdate(.init(
+            pairId: office.id,
+            paneStates: [:],
+            unreadCompletedWorkflows: nil,
+            unreadCompletedWorkflowCount: 5
+        ))
+        let countOnlyStatus = IOSDashboardStatus(
+            pairedHostIDs: [office.id],
+            connectedHostIDs: [office.id],
+            isConnecting: false,
+            paneStates: store.paneStates,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost,
+            dashboardHosts: [],
+            at: now
+        )
+        #expect(countOnlyStatus.pendingCount == 5 && countOnlyStatus.attentionSymbol == .bellFill)
+        #expect(IOSDashboardStatus.badgeCount(pairedHostIDs: [office.id], refreshedHostIDs: [office.id], store: store) == 5)
+        let countOnlyItems = IOSPendingAttention.items(
+            hosts: [office],
+            paneStates: store.paneStates,
+            catalogs: store.workspaceCatalogsByHost,
+            completedWorkflows: store.unreadCompletedWorkflowsByHost,
+            completedWorkflowCounts: store.unreadCompletedWorkflowCountByHost
+        )
+        #expect(countOnlyItems.count == 1)
+        let direct = try #require(IOSPendingAttention.directTarget(in: countOnlyItems, connectedHostIDs: [office.id]))
+        #expect(direct.opensWorkflowHost && direct.tabName == "5 completed workflows")
+    }
+
     private func status(
         paired: Set<String> = ["office", "home"], connected: Set<String> = ["office", "home"],
         connecting: Bool = false, panes: [PaneKey: PaneState] = [:], hosts: [DashboardHost] = [], elapsed: Double = 0
