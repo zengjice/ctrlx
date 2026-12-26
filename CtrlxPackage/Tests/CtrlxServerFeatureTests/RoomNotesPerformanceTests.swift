@@ -1147,6 +1147,365 @@ struct RoomNotesPerformanceTests {
         #expect(cache.decodeCount == 5)
     }
 
+    @Test("macOS note card single-clicks open from preview text and non-key panel without activating text selection while preserving buttons and drags")
+    func macNoteCardSingleClickOpensFromTextAndNonKeyPanelWithoutEditingPreview() async throws {
+        var copied: RoomNoteContent?
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0.date.now = Date(timeIntervalSince1970: 1_700_000_000)
+            $0[RoomNoteClipboardClient.self] = .init(hasContent: { false }, read: { nil }, write: { copied = $0 })
+        } operation: {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let store = AgentNotesStore(), scope = RoomNoteScope(hostID: nil, roomID: UUID())
+            let pendingNoteID = UUID()
+            _ = try store.apply(.save(id: pendingNoteID, text: "Pending status card body", expectedText: nil), for: scope)
+            _ = try store.apply(.setStatus(id: pendingNoteID, status: .pendingAcceptance), for: scope)
+            let multilineNoteID = UUID()
+            let multilineText = "Line 1 preview\nLine 2 preview\nLine 3 preview\nLine 4 preview\nLine 5 preview\nLine 6 preview\nLine 7 truncated"
+            _ = try store.apply(.save(id: multilineNoteID, text: multilineText, expectedText: nil), for: scope)
+
+            let parent = NSWindow(
+                contentRect: .init(x: -10_000, y: -10_000, width: 900, height: 640),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            parent.isReleasedWhenClosed = false
+            let panel = TestNotesPanel(
+                contentRect: .init(x: -9_900, y: -9_900, width: 760, height: 520),
+                styleMask: [.borderless, .nonactivatingPanel, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: RoomNotesView(
+                access: store.access(for: scope),
+                title: "Click Behavior",
+                newNote: false,
+                close: { }
+            ).transaction { $0.disablesAnimations = true })
+            panel.contentView = host
+            parent.addChildWindow(panel, ordered: .above)
+            parent.orderBack(nil)
+            panel.makeKeyAndOrderFront(nil)
+            defer {
+                parent.removeChildWindow(panel)
+                panel.contentView = nil
+                panel.close()
+                parent.close()
+            }
+
+            let cv = try await waitForCollectionView(in: host)
+            let cardA = try #require(findCard(id: "agent-note-open-\(multilineNoteID)", in: cv))
+            let previewA = try #require(findTextField(prefix: "Line 1 preview", in: cardA))
+
+            // 1. Primary regression: single-clicking the preview text must NOT make it selectable/mount a field editor,
+            // and must immediately open the note on click 1.
+            #expect(!previewA.isSelectable)
+            let previewCenter = previewA.convert(NSPoint(x: previewA.bounds.midX, y: previewA.bounds.midY), to: nil)
+            #expect(panel.contentView?.hitTest(previewCenter) === cardA)
+            dispatchLeftMouseClick(from: previewCenter, to: previewCenter, in: panel)
+            #expect(previewA.currentEditor() == nil)
+            _ = try await waitFor("agent-note-editor", in: panel)
+
+            // Return to list and wait for card interactivity to resume.
+            try await press("agent-note-back", in: panel)
+            let cardAAfterReturn = try await waitForInteractiveCard(id: "agent-note-open-\(multilineNoteID)", in: cv, host: host)
+
+            // 2. Non-key panel first-mouse click on card padding opens on click 1 without requiring a second click.
+            parent.makeKeyAndOrderFront(nil)
+            let paddingPoint = cardAAfterReturn.convert(NSPoint(x: 10, y: cardAAfterReturn.bounds.maxY - 10), to: nil)
+            let probeEvent = try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: paddingPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            ))
+            #expect(cardAAfterReturn.acceptsFirstMouse(for: probeEvent))
+            dispatchLeftMouseClick(from: paddingPoint, to: paddingPoint, in: panel)
+            _ = try await waitFor("agent-note-editor", in: panel)
+
+            // Return to list for preserved-path checks.
+            try await press("agent-note-back", in: panel)
+            let liveCardA = try await waitForInteractiveCard(id: "agent-note-open-\(multilineNoteID)", in: cv, host: host)
+            let livePreviewA = try #require(findTextField(prefix: "Line 1 preview", in: liveCardA))
+            panel.makeKeyAndOrderFront(nil)
+
+            // 3. Dragging > 8pt across the preview text does NOT open the note, does NOT activate a field editor,
+            // and preserves list keyboard focus (Cmd+C still copies the selected note).
+            let dragStart = livePreviewA.convert(NSPoint(x: 16, y: livePreviewA.bounds.midY), to: nil)
+            let dragEnd = NSPoint(x: dragStart.x + 24, y: dragStart.y)
+            dispatchLeftMouseClick(from: dragStart, to: dragEnd, in: panel)
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(livePreviewA.currentEditor() == nil)
+            #expect(element("agent-note-editor", in: panel) == nil)
+            let cmdC = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: .command,
+                timestamp: 0,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                characters: "c",
+                charactersIgnoringModifiers: "c",
+                isARepeat: false,
+                keyCode: 8
+            ))
+            #expect(panel.performKeyEquivalent(with: cmdC))
+            for _ in 0..<100 where copied == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(copied?.plainText == multilineText)
+            _ = try await waitForInteractiveCard(id: "agent-note-open-\(multilineNoteID)", in: cv, host: host)
+
+            // 4. Right-clicking on the preview text resolves the note card context menu (not a system text menu).
+            let livePreviewCenter = livePreviewA.convert(NSPoint(x: livePreviewA.bounds.midX, y: livePreviewA.bounds.midY), to: nil)
+            let rightEvent = try #require(NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: livePreviewCenter,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: 1,
+                pressure: 1
+            ))
+            let previewHitView = try #require(panel.contentView?.hitTest(livePreviewCenter))
+            #expect(previewHitView === liveCardA)
+            let menuTitles = previewHitView.menu(for: rightEvent)?.items.map(\.title) ?? []
+            #expect(menuTitles.contains("Open") && menuTitles.contains("Copy") && menuTitles.contains("Delete"))
+
+            // 5. Overlay status buttons still receive hit-testing directly without opening the note.
+            let cardB = try await waitForInteractiveCard(id: "agent-note-open-\(pendingNoteID)", in: cv, host: host)
+            let revertButton = try #require(findButton(id: "agent-note-revert-\(pendingNoteID)", in: cardB))
+            let revertCenter = revertButton.convert(NSPoint(x: revertButton.bounds.midX, y: revertButton.bounds.midY), to: nil)
+            #expect(panel.contentView?.hitTest(revertCenter) === revertButton)
+            #expect(revertButton.accessibilityPerformPress())
+            for _ in 0..<100 where store.notes(for: scope).first(where: { $0.id == pendingNoteID })?.status != .active {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(store.notes(for: scope).first(where: { $0.id == pendingNoteID })?.status == .active)
+            #expect(element("agent-note-editor", in: panel) == nil)
+
+            let updatedCardB = try await waitForInteractiveCard(id: "agent-note-open-\(pendingNoteID)", in: cv, host: host)
+            let doneButton = try #require(findButton(id: "agent-note-done-\(pendingNoteID)", in: updatedCardB))
+            let doneCenter = doneButton.convert(NSPoint(x: doneButton.bounds.midX, y: doneButton.bounds.midY), to: nil)
+            #expect(panel.contentView?.hitTest(doneCenter) === doneButton)
+            #expect(doneButton.accessibilityPerformPress())
+            for _ in 0..<100 where store.notes(for: scope).first(where: { $0.id == pendingNoteID })?.status != .pendingAcceptance {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(store.notes(for: scope).first(where: { $0.id == pendingNoteID })?.status == .pendingAcceptance)
+            #expect(element("agent-note-editor", in: panel) == nil)
+
+            // 6. Disabled status button stays hit-testable (does not fall through and accidentally open the note).
+            let baseAccess = store.access(for: scope)
+            let readOnlyStatusAccess = RoomNotesAccess(
+                revision: baseAccess.revision,
+                isAvailable: baseAccess.isAvailable,
+                supportsImages: baseAccess.supportsImages,
+                supportsCompletion: { false },
+                supportsStatus: { false },
+                supportsDates: baseAccess.supportsDates,
+                cachedCatalog: baseAccess.cachedCatalog,
+                invalidateCatalog: baseAccess.invalidateCatalog,
+                update: baseAccess.update,
+                load: baseAccess.load,
+                content: baseAccess.content,
+                thumbnail: baseAccess.thumbnail,
+                perform: baseAccess.perform
+            )
+            let disabledHost = NSHostingView(rootView: RoomNotesView(
+                access: readOnlyStatusAccess,
+                title: "Disabled Status",
+                newNote: false,
+                close: { }
+            ).transaction { $0.disablesAnimations = true })
+            panel.contentView = disabledHost
+            let disabledCV = try await waitForCollectionView(in: disabledHost)
+            let disabledCard = try await waitForInteractiveCard(id: "agent-note-open-\(multilineNoteID)", in: disabledCV, host: disabledHost)
+            let disabledDoneButton = try #require(findButton(id: "agent-note-done-\(multilineNoteID)", in: disabledCard))
+            #expect(!disabledDoneButton.isEnabled)
+            let disabledDoneCenter = disabledDoneButton.convert(NSPoint(x: disabledDoneButton.bounds.midX, y: disabledDoneButton.bounds.midY), to: nil)
+            #expect(panel.contentView?.hitTest(disabledDoneCenter) === disabledDoneButton)
+            dispatchLeftMouseClick(from: disabledDoneCenter, to: disabledDoneCenter, in: panel)
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(store.notes(for: scope).first(where: { $0.id == multilineNoteID })?.status == .active)
+            #expect(element("agent-note-editor", in: panel) == nil)
+
+            // 7. Standalone card interaction guards: Control-click does not open, disabling/reusing mid-press cancels open.
+            let probeWindow = NSWindow(
+                contentRect: .init(x: -10_000, y: -10_000, width: 300, height: 220),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            probeWindow.isReleasedWhenClosed = false
+            let probeCard = RoomNoteCardContainerView(frame: .init(x: 20, y: 20, width: 220, height: 140))
+            var probeOpenCount = 0
+            var probeMenuQueries = 0
+            probeCard.configureHandlers(
+                onOpen: { probeOpenCount += 1 },
+                menuProvider: {
+                    probeMenuQueries += 1
+                    return nil
+                }
+            )
+            let probeRoot = NSView(frame: .init(x: 0, y: 0, width: 300, height: 220))
+            probeRoot.addSubview(probeCard)
+            probeWindow.contentView = probeRoot
+            probeWindow.orderBack(nil)
+            defer {
+                probeWindow.contentView = nil
+                probeWindow.close()
+            }
+
+            let probePoint = probeCard.convert(NSPoint(x: 60, y: 60), to: nil)
+            dispatchLeftMouseClick(from: probePoint, to: probePoint, in: probeWindow, modifiers: .control)
+            #expect(probeOpenCount == 0)
+            #expect(probeMenuQueries > 0)
+
+            let midPressDown = try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: probePoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: probeWindow.windowNumber,
+                context: nil,
+                eventNumber: 10,
+                clickCount: 1,
+                pressure: 1
+            ))
+            let midPressUp = try #require(NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: probePoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+                windowNumber: probeWindow.windowNumber,
+                context: nil,
+                eventNumber: 11,
+                clickCount: 1,
+                pressure: 0
+            ))
+            probeWindow.sendEvent(midPressDown)
+            probeCard.isInteractionEnabled = false
+            #expect(!probeCard.acceptsFirstMouse(for: midPressDown))
+            probeCard.isInteractionEnabled = true
+            probeWindow.sendEvent(midPressUp)
+            #expect(probeOpenCount == 0)
+
+            probeWindow.sendEvent(midPressDown)
+            probeCard.resetPointerTracking()
+            probeWindow.sendEvent(midPressUp)
+            #expect(probeOpenCount == 0)
+
+            probeWindow.sendEvent(midPressDown)
+            probeWindow.sendEvent(midPressUp)
+            #expect(probeOpenCount == 1)
+        }
+    }
+
+    final private class TestNotesPanel: NSPanel {
+        override var canBecomeKey: Bool {
+            true
+        }
+
+        override var canBecomeMain: Bool {
+            false
+        }
+    }
+
+    private func findCard(id: String, in collectionView: NSCollectionView) -> RoomNoteCardContainerView? {
+        for item in collectionView.visibleItems() {
+            if let card = item.view.subviews.first as? RoomNoteCardContainerView, card.accessibilityIdentifier() == id {
+                return card
+            }
+        }
+        return nil
+    }
+
+    private func waitForInteractiveCard(
+        id: String,
+        in collectionView: NSCollectionView,
+        host: NSView
+    ) async throws -> RoomNoteCardContainerView {
+        for _ in 0..<100 {
+            host.layoutSubtreeIfNeeded()
+            if let card = findCard(id: id, in: collectionView), card.isInteractionEnabled {
+                return card
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw RoomNotesWire.Failure("Missing interactive note card: \(id)")
+    }
+
+    private func findTextField(prefix: String, in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.stringValue.hasPrefix(prefix) {
+            return field
+        }
+        for subview in view.subviews {
+            if let field = findTextField(prefix: prefix, in: subview) {
+                return field
+            }
+        }
+        return nil
+    }
+
+    private func findButton(id: String, in view: NSView) -> NSButton? {
+        if let button = view as? NSButton, button.accessibilityIdentifier() == id {
+            return button
+        }
+        for subview in view.subviews {
+            if let button = findButton(id: id, in: subview) {
+                return button
+            }
+        }
+        return nil
+    }
+
+    private func dispatchLeftMouseClick(
+        from start: NSPoint,
+        to end: NSPoint,
+        in window: NSWindow,
+        modifiers: NSEvent.ModifierFlags = []
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard
+            let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: start,
+                modifierFlags: modifiers,
+                timestamp: now,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            ),
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: end,
+                modifierFlags: modifiers,
+                timestamp: now + 0.01,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: 1,
+                pressure: 0
+            ) else { return }
+        window.sendEvent(down)
+        window.sendEvent(up)
+    }
+
     @MainActor
     final private class TestResultBox<Value> {
         var outcome: Result<Value, any Error>?

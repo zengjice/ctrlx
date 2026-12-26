@@ -751,6 +751,8 @@
             thumbSlot.addSubview(thumbPlaceholderView)
             cardView.addSubview(thumbSlot)
 
+            previewLabel.isEditable = false
+            previewLabel.isSelectable = false
             previewLabel.font = Self.bodyFont
             previewLabel.textColor = .labelColor
             previewLabel.lineBreakMode = .byTruncatingTail
@@ -890,6 +892,7 @@
             currentActions = nil
             coordinator = nil
             cardView.resetHover()
+            cardView.resetPointerTracking()
             cardView.configureAccessibility(id: "", label: "", value: "", customActions: [])
             cardView.configureHandlers(onOpen: nil, menuProvider: nil)
             revertButton.setAccessibilityIdentifier("")
@@ -909,10 +912,14 @@
             fetchThumbnail: @escaping (RoomNoteSummary) async throws -> RoomNoteImage?,
             actions: Actions
         ) {
+            let noteChanged = currentModel?.note.id != model.note.id
             currentModel = model
             currentActions = actions
             self.coordinator = coordinator
             let note = model.note
+            if noteChanged {
+                cardView.resetPointerTracking()
+            }
 
             pendingPill.isHidden = note.status != .pendingAcceptance
 
@@ -1264,7 +1271,13 @@
     final class RoomNoteCardContainerView: NSView {
         var interactiveChildrenProvider: (() -> [Any])?
         var onAppearanceOrHoverChange: (() -> Void)?
-        var isInteractionEnabled = true
+        var isInteractionEnabled = true {
+            didSet {
+                if !isInteractionEnabled {
+                    mouseDownPoint = nil
+                }
+            }
+        }
         private(set) var isHovered = false
 
         private var onOpen: (() -> Void)?
@@ -1293,9 +1306,29 @@
             false
         }
 
+        override func acceptsFirstMouse(for _: NSEvent?) -> Bool {
+            isInteractionEnabled
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let hit = super.hitTest(point) else { return nil }
+            var current: NSView? = hit
+            while let view = current, view !== self {
+                if view is NSButton {
+                    return hit
+                }
+                current = view.superview
+            }
+            return self
+        }
+
         func configureHandlers(onOpen: (() -> Void)?, menuProvider: (() -> NSMenu?)?) {
             self.onOpen = onOpen
             self.menuProvider = menuProvider
+        }
+
+        func resetPointerTracking() {
+            mouseDownPoint = nil
         }
 
         func configureAccessibility(
@@ -1349,7 +1382,8 @@
         }
 
         override func mouseDown(with event: NSEvent) {
-            guard isInteractionEnabled, event.buttonNumber == 0 else {
+            guard isInteractionEnabled, event.buttonNumber == 0, !event.modifierFlags.contains(.control) else {
+                mouseDownPoint = nil
                 super.mouseDown(with: event)
                 return
             }
@@ -1509,6 +1543,11 @@
 
         override var acceptsFirstResponder: Bool {
             false
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard isEnabled || event.modifierFlags.contains(.control) else { return }
+            super.mouseDown(with: event)
         }
 
         override func accessibilityPerformPress() -> Bool {
