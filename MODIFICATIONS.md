@@ -7,6 +7,17 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.57 — Workflow tabs, Agent titles, and attention controls
+
+- Open top-level Workflows tabs, draft runs with Quick Start, and select
+  participating Agents from the Workflow editor.
+- Sync tab titles with supported Agent sessions and keep manually renamed titles.
+- Mark completed items in the app bell as read in one action. Open Mac note cards
+  with a single click and keep toolbar badges inside their buttons.
+- Improve Antigravity login and Workflow handoff. Preserve more paginated
+  history during cross-account Codex forks and keep drafts intact when answering
+  detached Codex questions.
+
 ## 3.1.56 — Workflow notifications, Room Notes, and Agent recovery
 
 - Show unread completed Workflows in the app bell and badges. Surface
