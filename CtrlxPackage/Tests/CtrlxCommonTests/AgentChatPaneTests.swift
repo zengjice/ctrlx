@@ -2339,18 +2339,30 @@
             var isComposing = false
         }
 
-        @Test(arguments: [false, true], [false, true])
-        func voicePreviewNeverCoversComposerControlsAndAllowsFinishAndSend(editing: Bool, debugMode: Bool) async throws {
+        @Test(arguments: [false, true], [(false, false), (false, true), (true, false), (true, true)])
+        func voicePreviewNeverCoversComposerControlsAndAllowsFinishAndSend(
+            editing: Bool,
+            debugFlags: (debugMode: Bool, copyBanner: Bool)
+        ) async throws {
+            let (debugMode, copyBanner) = debugFlags
             guard #available(macOS 26.0, *) else { return }
             let fixture = Fixture(plugin: "codex")
+            let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("agent-chat-voice-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: logRoot) }
+            let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
             if debugMode {
                 fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
             }
+            if copyBanner {
+                fixture.preferences.setBool(value: true, forKey: VoiceCorrectionSettings.debugCopyBannerKey)
+            }
+            let expectsDebugNotice = debugMode && copyBanner
             let recorder = VoiceRecorder()
             let draftBox = VoiceDraftBox()
             var sent: [String] = []
             try await withDependencies {
                 $0[PreferencesService.self] = fixture.preferences
+                $0[VoiceInputDebugLogClient.self] = logClient
                 $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
             } operation: {
                 let voice = VoiceInputController(
@@ -2496,7 +2508,7 @@
                 recorder.result = nil
                 try await wait("transcript inserted") { voice.phase == .idle && draftBox.text == "深圳接下来五天的天气怎么样？" && editor.string == "深圳接下来五天的天气怎么样？" }
                 #expect(voice.completedTranscript == nil)
-                if debugMode {
+                if expectsDebugNotice {
                     try await wait("debug notice visible above composer") {
                         voice.correctionNotice != nil && self.accessible("Dismiss Voice Notice", in: host, attribute: "accessibilityLabel") != nil
                     }
@@ -2507,7 +2519,9 @@
                     try await wait("preview hidden after delivery") {
                         allAccessible("voice-input-preview", in: host).isEmpty
                     }
+                    #expect(voice.correctionNotice == nil)
                 }
+                #expect((await logClient.summary().hasLogs) == debugMode)
                 try press(#require(accessible("orbie-send", in: host)))
                 try await wait("voice draft sent") { sent == ["深圳接下来五天的天气怎么样？"] }
             }
@@ -2518,6 +2532,7 @@
             guard #available(macOS 26.0, *) else { return }
             let fixture = Fixture(plugin: "codex")
             fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
+            fixture.preferences.setBool(value: true, forKey: VoiceCorrectionSettings.debugCopyBannerKey)
             let firstRecorder = VoiceRecorder()
             let secondRecorder = VoiceRecorder()
             let thirdRecorder = VoiceRecorder()
@@ -2616,6 +2631,7 @@
             guard #available(macOS 26.0, *) else { return }
             let fixture = Fixture(plugin: "codex")
             fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
+            fixture.preferences.setBool(value: true, forKey: VoiceCorrectionSettings.debugCopyBannerKey)
             let drafts = ChatDrafts(preferences: fixture.preferences, namespace: "test.voice.ime.")
             let draftHost = "host-ime"
             let draftConversation = dormant ? "orbiter-dormant" : "main"
@@ -2778,6 +2794,7 @@
             guard #available(macOS 26.0, *) else { return }
             let fixture = Fixture(plugin: "codex")
             fixture.preferences.setBool(value: true, forKey: "debugModeEnabled")
+            fixture.preferences.setBool(value: true, forKey: VoiceCorrectionSettings.debugCopyBannerKey)
             let firstRecorder = VoiceRecorder()
             let secondRecorder = VoiceRecorder()
             var recorders = [firstRecorder, secondRecorder]

@@ -121,7 +121,12 @@ public struct SettingsView: View {
                 Section {
                     Text("Use the microphone beside the terminal quick actions to dictate into the focused pane. Audio is recognized on this Mac. Text is inserted without pressing Enter.")
                 }
-                VoiceCorrectionSettingsSection(settings: settings.voiceCorrection)
+                .settingsAnchor(.voiceInput)
+                VoiceCorrectionSettingsSection(
+                    settings: settings.voiceCorrection,
+                    debugModeEnabled: settings.debugModeEnabled,
+                    debugSectionID: SettingsSection.voiceDebugDiagnostics
+                )
             }
             .formStyle(.grouped)
         case .agents: AgentsSettingsView(drafts: drafts)

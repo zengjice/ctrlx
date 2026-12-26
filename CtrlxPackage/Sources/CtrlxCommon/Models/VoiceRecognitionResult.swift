@@ -9,13 +9,15 @@ struct VoiceRecognitionResult: Sendable {
     let mainBranchEvidence: VoiceMainBranchEvidence?
     let diagnosticID: String
     let localeIdentifier: String
+    let accurateFallbackError: String?
 
     init(
         primaryTranscript: String,
         alternativeTranscripts: [String] = [],
         liveTranscript: String = "",
         diagnosticID: String = UUID().uuidString,
-        localeIdentifier: String = VoiceInputLanguage.system.localeIdentifier
+        localeIdentifier: String = VoiceInputLanguage.system.localeIdentifier,
+        accurateFallbackError: String? = nil
     ) {
         self.primaryTranscript = primaryTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         self.alternativeTranscripts = Self.uniqueNonempty(
@@ -35,6 +37,7 @@ struct VoiceRecognitionResult: Sendable {
         )
         self.diagnosticID = diagnosticID
         self.localeIdentifier = localeIdentifier
+        self.accurateFallbackError = accurateFallbackError
     }
 
     var bestAvailableTranscript: String {
@@ -47,7 +50,19 @@ struct VoiceRecognitionResult: Sendable {
             alternativeTranscripts: alternativeTranscripts,
             liveTranscript: liveTranscript,
             diagnosticID: diagnosticID,
-            localeIdentifier: identifier
+            localeIdentifier: identifier,
+            accurateFallbackError: accurateFallbackError
+        )
+    }
+
+    func withFallbackError(_ message: String?) -> Self {
+        Self(
+            primaryTranscript: primaryTranscript,
+            alternativeTranscripts: alternativeTranscripts,
+            liveTranscript: liveTranscript,
+            diagnosticID: diagnosticID,
+            localeIdentifier: localeIdentifier,
+            accurateFallbackError: message
         )
     }
 

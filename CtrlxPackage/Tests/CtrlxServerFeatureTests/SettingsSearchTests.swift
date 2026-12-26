@@ -70,4 +70,18 @@ struct SettingsSearchTests {
         #expect(item.tab == .keyboardShortcuts)
         #expect(item.shortcut == .fork)
     }
+
+    @Test("Searching voice debug log keywords targets the Voice Input diagnostics section")
+    func voiceDebugSearch() throws {
+        for query in ["voice debug", "copy banner", "jsonl", "语音 日志", "语音日志", "语音调试日志", "调试日志", "复制横幅"] {
+            let item = try #require(SettingsSearchItem.matching(query).first)
+            #expect(item.tab == .voiceInput)
+            #expect(item.section == .voiceDebugDiagnostics)
+        }
+        for query in ["Voice Input", "语音输入"] {
+            let item = try #require(SettingsSearchItem.matching(query).first)
+            #expect(item.tab == .voiceInput)
+            #expect(item.section == .voiceInput)
+        }
+    }
 }

@@ -31,6 +31,7 @@
         @ObservationIgnored @Dependency(VoiceInputAvailability.self) private var availability
         @ObservationIgnored @Dependency(PreferencesService.self) private var preferences
         @ObservationIgnored @Dependency(PersonalVocabularyClient.self) private var vocabulary
+        @ObservationIgnored @Dependency(VoiceInputDebugLogClient.self) private var debugLog
         @ObservationIgnored private let audioMonitor = VoiceInputAudioMonitor()
         @ObservationIgnored private var canStartRecording: @MainActor @Sendable () -> Bool = { true }
         @ObservationIgnored private var localeIdentifier = VoiceInputLanguage.system.localeIdentifier
@@ -48,7 +49,9 @@
         @ObservationIgnored private let correct: Correct
         @ObservationIgnored private var recognitionContext: VoiceInputContextSnapshot?
         @ObservationIgnored private var timing: VoiceInputTiming?
+        @ObservationIgnored private var stageTimingsMs: [String: Int] = [:]
         @ObservationIgnored private var diagnosticID = UUID().uuidString
+        @ObservationIgnored private var lastLoggedDiagnosticID: String?
         @ObservationIgnored private var contextualTerms = VoiceInputVocabulary.terms
         @ObservationIgnored private var correctionSelection: VoiceCorrectionSelection?
 
@@ -84,15 +87,27 @@
             phase != .idle || correctionNotice != nil
         }
 
+        private var isDebugModeEnabled: Bool {
+            preferences.optionalBool("debugModeEnabled") == true
+        }
+
+        private var isDebugCopyBannerEnabled: Bool {
+            isDebugModeEnabled
+                && preferences.optionalBool(VoiceCorrectionSettings.debugCopyBannerKey) == true
+        }
+
         func copyTranscript(_ text: String) {
+            guard isDebugCopyBannerEnabled, reviewTranscripts != nil else { return }
             @Dependency(ClipboardClient.self) var clipboard
             clipboard.setString(text)
         }
 
         func copyDebugReport() {
-            guard preferences.optionalBool("debugModeEnabled") == true, let debugReport else { return }
+            guard isDebugCopyBannerEnabled, let debugReport else { return }
             do {
-                try copyTranscript(debugReport.json())
+                let json = try debugReport.json()
+                @Dependency(ClipboardClient.self) var clipboard
+                clipboard.setString(json)
             } catch {
                 errorMessage = "Could not copy voice input debug details: \(error.localizedDescription)"
             }
@@ -110,18 +125,48 @@
             canStart: @escaping @MainActor @Sendable () -> Bool
         ) {
             guard phase == .idle else { return }
+            if let undelivered = pendingDebugReport {
+                finishTiming()
+                persistCompletedReportIfNeeded(
+                    undelivered,
+                    delivered: false,
+                    failureReason: "Delivery superseded by a new voice input session.",
+                    timings: stageTimingsMs
+                )
+            }
             errorMessage = nil
             correctionNotice = nil
             reviewTranscripts = nil
             debugReport = nil
             pendingCorrectionNotice = nil
             pendingDebugReport = nil
+            stageTimingsMs = [:]
+            let attemptLocale = (VoiceInputLanguage(rawValue: preferences.string("voiceInputLanguage") ?? "") ?? .system).localeIdentifier
+            let attemptTerms = VoiceInputVocabulary.terms(for: context)
             guard !availability.callInProgress() else {
-                errorMessage = VoiceInputStartError.audioInUse.localizedDescription
+                let message = VoiceInputStartError.audioInUse.localizedDescription
+                errorMessage = message
+                persistFailureIfNeeded(
+                    diagnosticID: UUID().uuidString,
+                    localeIdentifier: attemptLocale,
+                    failureReason: message,
+                    context: context,
+                    contextualTerms: attemptTerms,
+                    timings: [:]
+                )
                 return
             }
             guard let lease = ownership.acquire() else {
-                errorMessage = "Voice input is already active in another window, or is still stopping."
+                let message = "Voice input is already active in another window, or is still stopping."
+                errorMessage = message
+                persistFailureIfNeeded(
+                    diagnosticID: UUID().uuidString,
+                    localeIdentifier: attemptLocale,
+                    failureReason: message,
+                    context: context,
+                    contextualTerms: attemptTerms,
+                    timings: [:]
+                )
                 return
             }
             recordingLease = lease
@@ -130,10 +175,10 @@
             timing = VoiceInputTiming(stage: .preparing)
             completedTranscript = nil
             recognitionContext = context
-            contextualTerms = VoiceInputVocabulary.terms(for: context)
+            contextualTerms = attemptTerms
             self.correctionSelection = correctionSelection
             canStartRecording = canStart
-            localeIdentifier = (VoiceInputLanguage(rawValue: preferences.string("voiceInputLanguage") ?? "") ?? .system).localeIdentifier
+            localeIdentifier = attemptLocale
             transcript = ""
             isAwaitingAuthorization = true
             phase = .requestingPermission
@@ -215,6 +260,9 @@
         }
 
         public func cancel() {
+            finishTiming()
+            let undeliveredReport = pendingDebugReport
+            let undeliveredTimings = stageTimingsMs
             isAwaitingAuthorization = false
             canStartRecording = { true }
             correctionNotice = nil
@@ -222,7 +270,7 @@
             debugReport = nil
             pendingCorrectionNotice = nil
             pendingDebugReport = nil
-            finishTiming()
+            stageTimingsMs = [:]
             let preparation = permissionTask
             let finalization = finalizationTask
             preparation?.cancel()
@@ -235,6 +283,17 @@
             correctionSelection = nil
             completedTranscript = nil
             phase = .idle
+
+            if let undeliveredReport {
+                // Recognition already completed; cancelling before delivery is a
+                // delivery rejection rather than a user-cancelled recording.
+                persistCompletedReportIfNeeded(
+                    undeliveredReport,
+                    delivered: false,
+                    failureReason: "Delivery cancelled before insertion (target changed, suspended, or dismissed).",
+                    timings: undeliveredTimings
+                )
+            }
 
             guard let lease = recordingLease else { return }
             recordingLease = nil
@@ -258,7 +317,10 @@
         }
 
         public func recordDelivery(enqueued: Bool) {
-            let showDiagnostics = enqueued && preferences.optionalBool("debugModeEnabled") == true
+            finishTiming()
+            let reportToPersist = pendingDebugReport
+            let timings = stageTimingsMs
+            let showDiagnostics = enqueued && isDebugCopyBannerEnabled
             correctionNotice = showDiagnostics ? pendingCorrectionNotice : nil
             debugReport = showDiagnostics ? pendingDebugReport : nil
             if !showDiagnostics {
@@ -269,7 +331,13 @@
             }
             pendingCorrectionNotice = nil
             pendingDebugReport = nil
-            finishTiming()
+            stageTimingsMs = [:]
+            persistCompletedReportIfNeeded(
+                reportToPersist,
+                delivered: enqueued,
+                failureReason: enqueued ? nil : "Target input changed or became unavailable before insertion.",
+                timings: timings
+            )
             VoiceInputDiagnostics.delivery(enqueued: enqueued, id: diagnosticID)
         }
 
@@ -278,6 +346,7 @@
             if var timing {
                 let previous = timing.stage
                 let elapsed = timing.advance(to: next)
+                recordStageDuration(previous, elapsed: elapsed)
                 VoiceInputDiagnostics.stageFinished(previous, elapsed: elapsed, id: diagnosticID)
                 self.timing = timing
             }
@@ -288,14 +357,84 @@
             if var timing {
                 let previous = timing.stage
                 let elapsed = timing.advance(to: .ready)
+                recordStageDuration(previous, elapsed: elapsed)
                 VoiceInputDiagnostics.stageFinished(previous, elapsed: elapsed, id: diagnosticID)
             }
             timing = nil
         }
 
+        private func recordStageDuration(_ completedStage: VoiceInputStage, elapsed: Duration) {
+            guard completedStage != .ready else { return }
+            let components = elapsed.components
+            let millis = Int(components.seconds * 1_000 + components.attoseconds / 1_000_000_000_000_000)
+            stageTimingsMs[completedStage.rawValue, default: 0] += max(0, millis)
+        }
+
+        private func persistCompletedReportIfNeeded(
+            _ report: VoiceInputDebugReport?,
+            delivered: Bool,
+            failureReason: String? = nil,
+            timings: [String: Int]
+        ) {
+            guard
+                isDebugModeEnabled,
+                let report,
+                lastLoggedDiagnosticID != report.diagnosticID
+            else { return }
+            lastLoggedDiagnosticID = report.diagnosticID
+            debugLog.enqueueAppend(
+                VoiceInputDebugLogEntry(
+                    report: report,
+                    delivered: delivered,
+                    failureReason: failureReason,
+                    stageTimingsMs: timings
+                )
+            )
+        }
+
+        private func persistFailureIfNeeded(
+            diagnosticID: String,
+            localeIdentifier: String,
+            failureReason: String,
+            context: VoiceInputContextSnapshot?,
+            contextualTerms: [String],
+            timings: [String: Int]
+        ) {
+            guard
+                isDebugModeEnabled,
+                lastLoggedDiagnosticID != diagnosticID
+            else { return }
+            lastLoggedDiagnosticID = diagnosticID
+            debugLog.enqueueAppend(
+                VoiceInputDebugLogEntry(
+                    failedDiagnosticID: diagnosticID,
+                    localeIdentifier: localeIdentifier,
+                    failureReason: failureReason,
+                    context: context,
+                    contextualTerms: contextualTerms,
+                    stageTimingsMs: timings
+                )
+            )
+        }
+
         private func finishPermissionRequest(message: String) {
+            finishTiming()
+            let failedID = diagnosticID
+            let failedLocale = localeIdentifier
+            let failedContext = recognitionContext
+            let failedTerms = contextualTerms
+            let failedTimings = stageTimingsMs
+            pendingDebugReport = nil
             cancel()
             errorMessage = message
+            persistFailureIfNeeded(
+                diagnosticID: failedID,
+                localeIdentifier: failedLocale,
+                failureReason: message,
+                context: failedContext,
+                contextualTerms: failedTerms,
+                timings: failedTimings
+            )
         }
 
         private func startRecognition() async throws {
@@ -452,9 +591,15 @@
                     if fallbackTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         finishPermissionRequest(message: error.localizedDescription)
                     } else {
-                        reviewTranscripts = VoiceRecognitionResult(primaryTranscript: fallbackTranscript, diagnosticID: diagnosticID, localeIdentifier: localeIdentifier)
+                        let fallbackRecognition = VoiceRecognitionResult(
+                            primaryTranscript: fallbackTranscript,
+                            diagnosticID: diagnosticID,
+                            localeIdentifier: localeIdentifier,
+                            accurateFallbackError: error.localizedDescription
+                        )
+                        reviewTranscripts = fallbackRecognition
                         let correctedTranscript = await correct(
-                            VoiceRecognitionResult(primaryTranscript: fallbackTranscript, diagnosticID: diagnosticID, localeIdentifier: localeIdentifier),
+                            fallbackRecognition,
                             contextualTerms, terminalContext, correctionSelection,
                             { [weak self] stage in
                                 guard !Task.isCancelled else { return }

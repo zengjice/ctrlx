@@ -188,14 +188,19 @@ struct VoiceInputDeliveryTests {
             let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
             return try (JSONEncoder().encode(["output_text": text]), response)
         }
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-mixed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[SecretsService.self] = .inMemory()
+            $0[VoiceInputDebugLogClient.self] = logClient
             $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
         } operation: {
             @Dependency(PreferencesService.self) var preferences
             @Dependency(SecretsService.self) var secrets
             preferences.setBool(true, "debugModeEnabled")
+            preferences.setBool(true, VoiceCorrectionSettings.debugCopyBannerKey)
             let settings = VoiceCorrectionSettings()
             settings.allowsProviderCorrection = true
             settings.modelID = "fixture-model"
@@ -227,6 +232,10 @@ struct VoiceInputDeliveryTests {
             #expect(report.correction.outcome == (unsafe ? .rejected : .accepted))
             #expect(!report.correction.didFallback)
             #expect(try report.json().contains("changedIntent") == unsafe)
+            let persisted = try await decodeJSONLines(from: logClient.exportData())
+            #expect(persisted.count == 1)
+            #expect(persisted[0]["event"] as? String == "completed")
+            #expect(persisted[0]["delivered"] as? Bool == true)
         }
     }
 
@@ -420,18 +429,30 @@ struct VoiceInputDeliveryTests {
         }
     }
 
-    @Test("Uncorrected speech is inserted once; only debug mode shows its notice", arguments: [false, true], [false, true])
-    func uncorrectedNotice(restart: Bool, debugEnabled: Bool) async throws {
+    @Test(
+        "Uncorrected speech inserts once; Debug Mode logs to disk while banner requires secondary toggle",
+        arguments: [false, true], [(false, false), (false, true), (true, false), (true, true)]
+    )
+    func uncorrectedNotice(restart: Bool, flags: (debugEnabled: Bool, copyBannerEnabled: Bool)) async throws {
+        let (debugEnabled, copyBannerEnabled) = flags
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-uncorrected-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
         let recorder = Recorder()
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
+            $0[VoiceInputDebugLogClient.self] = logClient
             $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
         } operation: {
             @Dependency(PreferencesService.self) var preferences
             if debugEnabled {
                 preferences.setBool(true, "debugModeEnabled")
             }
+            if copyBannerEnabled {
+                preferences.setBool(true, VoiceCorrectionSettings.debugCopyBannerKey)
+            }
+            let expectsBanner = debugEnabled && copyBannerEnabled
             let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in recorder }, correct: { result, _, _, _, _ in
                 .init(text: result.bestAvailableTranscript, outcome: .unavailable)
             })
@@ -451,11 +472,19 @@ struct VoiceInputDeliveryTests {
             }
             #expect(inserted == ["精确转写"])
             #expect(voice.phase == .idle)
-            #expect((voice.correctionNotice != nil) == debugEnabled)
-            #expect(voice.isFeedbackVisible == debugEnabled)
+            #expect((voice.correctionNotice != nil) == expectsBanner)
+            #expect(voice.isFeedbackVisible == expectsBanner)
             #expect(voice.reviewTranscripts == nil)
             #expect(!session.cancelIfPresented())
             #expect(voice.errorMessage == nil)
+            let summary = await logClient.summary()
+            #expect(summary.hasLogs == debugEnabled)
+            if debugEnabled {
+                let entries = try await decodeJSONLines(from: logClient.exportData())
+                #expect(entries.count == 1)
+                #expect(entries[0]["event"] as? String == "completed")
+                #expect(entries[0]["delivered"] as? Bool == true)
+            }
             if restart {
                 session.toggle(in: context(), snapshot: nil, selection: nil)
                 #expect(voice.correctionNotice == nil)
@@ -495,14 +524,22 @@ struct VoiceInputDeliveryTests {
         }
     }
 
-    @Test("Changed corrections retain copyable JSON context only in debug mode", arguments: [false, true], ["dismiss", "cancel", "restart"])
-    func originalTranscriptRecovery(debugEnabled: Bool, cleanup: String) async throws {
+    @Test(
+        "Changed corrections persist in Debug Mode and gate all single-use copy actions on both toggles",
+        arguments: [(false, false), (false, true), (true, false), (true, true)], ["dismiss", "cancel", "restart"]
+    )
+    func originalTranscriptRecovery(flags: (debugEnabled: Bool, copyBannerEnabled: Bool), cleanup: String) async throws {
+        let (debugEnabled, copyBannerEnabled) = flags
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-recovery-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
         let recorder = Recorder()
         let clipboard = ClipboardClient.previewValue
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[ClipboardClient.self] = clipboard
+            $0[VoiceInputDebugLogClient.self] = logClient
             $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
         } operation: {
             let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in recorder }, correct: { _, _, _, _, _ in
@@ -519,15 +556,30 @@ struct VoiceInputDeliveryTests {
             try await wait { voice.completedTranscript != nil }
             #expect(voice.takeCompletedTranscript() == "纠错结果")
             #expect(voice.debugReport == nil)
-            // The setting is read at delivery, even for an existing controller.
+            // Both settings are read at delivery, even for an existing controller.
             @Dependency(PreferencesService.self) var preferences
             if debugEnabled {
                 preferences.setBool(true, "debugModeEnabled")
             }
+            if copyBannerEnabled {
+                preferences.setBool(true, VoiceCorrectionSettings.debugCopyBannerKey)
+            }
+            let expectsBanner = debugEnabled && copyBannerEnabled
             voice.recordDelivery(enqueued: true)
-            #expect(voice.isFeedbackVisible == debugEnabled)
-            #expect((voice.correctionNotice != nil) == debugEnabled)
+            #expect(voice.isFeedbackVisible == expectsBanner)
+            #expect((voice.correctionNotice != nil) == expectsBanner)
+            let summary = await logClient.summary()
+            #expect(summary.hasLogs == debugEnabled)
             if debugEnabled {
+                let entries = try await decodeJSONLines(from: logClient.exportData())
+                #expect(entries.count == 1)
+                #expect(entries[0]["diagnosticID"] as? String == recorder.result.diagnosticID)
+                #expect(entries[0]["insertedText"] as? String == "纠错结果")
+                #expect(entries[0]["event"] as? String == "completed")
+                #expect(entries[0]["delivered"] as? Bool == true)
+                #expect(entries[0]["stageTimingsMs"] is [String: Any])
+            }
+            if expectsBanner {
                 let review = try #require(voice.reviewTranscripts)
                 #expect(review.bestAvailableTranscript == "精确转写")
                 voice.copyTranscript(review.bestAvailableTranscript)
@@ -551,15 +603,23 @@ struct VoiceInputDeliveryTests {
                 #expect(correction["outcome"] as? String == "accepted")
                 #expect(correction["modelID"] as? String == "on-device")
                 #expect(correction["didFallback"] as? Bool == false)
-                // Turning Debug Mode off prevents a retained report from being copied.
+                // Turning the secondary toggle off blocks BOTH copyDebugReport and copyTranscript.
                 clipboard.setString("keep clipboard")
+                preferences.setBool(false, VoiceCorrectionSettings.debugCopyBannerKey)
+                voice.copyDebugReport()
+                voice.copyTranscript(review.bestAvailableTranscript)
+                #expect(clipboard.getString() == "keep clipboard")
+                // Re-enabling secondary toggle while turning global Debug Mode off also blocks both.
+                preferences.setBool(true, VoiceCorrectionSettings.debugCopyBannerKey)
                 preferences.setBool(false, "debugModeEnabled")
                 voice.copyDebugReport()
+                voice.copyTranscript(review.bestAvailableTranscript)
                 #expect(clipboard.getString() == "keep clipboard")
             } else {
                 #expect(voice.reviewTranscripts == nil)
                 #expect(voice.debugReport == nil)
                 voice.copyDebugReport()
+                voice.copyTranscript("精确转写")
                 #expect(clipboard.getString() == nil)
             }
             #expect(voice.takeCompletedTranscript() == nil)
@@ -578,18 +638,27 @@ struct VoiceInputDeliveryTests {
         }
     }
 
-    @Test("Debug JSON remains available for unchanged, unavailable and rejected corrections only after delivery", arguments: [VoiceCorrectionResult.Outcome.accepted, .unavailable, .rejected], [false, true])
-    func debugReportForAllOutcomes(outcome: VoiceCorrectionResult.Outcome, enqueued: Bool) async throws {
+    @Test(
+        "Debug JSON banner requires both toggles while Debug Mode logs both delivered and rejected outcomes",
+        arguments: [VoiceCorrectionResult.Outcome.accepted, .unavailable, .rejected], [(false, false), (false, true), (true, false), (true, true)]
+    )
+    func debugReportForAllOutcomes(outcome: VoiceCorrectionResult.Outcome, delivery: (enqueued: Bool, copyBannerEnabled: Bool)) async throws {
+        let (enqueued, copyBannerEnabled) = delivery
         guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-outcomes-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
         let recorder = Recorder()
         let clipboard = ClipboardClient.previewValue
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[ClipboardClient.self] = clipboard
+            $0[VoiceInputDebugLogClient.self] = logClient
             $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
         } operation: {
             @Dependency(PreferencesService.self) var preferences
             preferences.setBool(true, "debugModeEnabled")
+            preferences.setBool(copyBannerEnabled, VoiceCorrectionSettings.debugCopyBannerKey)
             let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in recorder }, correct: { result, _, _, _, _ in
                 .init(text: result.bestAvailableTranscript, outcome: outcome)
             })
@@ -601,11 +670,12 @@ struct VoiceInputDeliveryTests {
             #expect(voice.takeCompletedTranscript() == "精确转写")
             #expect(voice.debugReport == nil)
             voice.recordDelivery(enqueued: enqueued)
-            #expect((voice.debugReport != nil) == enqueued)
-            #expect(voice.isFeedbackVisible == enqueued)
+            let expectsBanner = enqueued && copyBannerEnabled
+            #expect((voice.debugReport != nil) == expectsBanner)
+            #expect(voice.isFeedbackVisible == expectsBanner)
             #expect(clipboard.getString() == nil)
             voice.copyDebugReport()
-            if enqueued {
+            if expectsBanner {
                 let json = try #require(clipboard.getString())
                 let report = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
                 let correction = try #require(report["correction"] as? [String: Any])
@@ -616,6 +686,12 @@ struct VoiceInputDeliveryTests {
             } else {
                 #expect(clipboard.getString() == nil)
             }
+            let entries = try await decodeJSONLines(from: logClient.exportData())
+            #expect(entries.count == 1)
+            #expect(entries[0]["event"] as? String == (enqueued ? "completed" : "deliveryRejected"))
+            #expect(entries[0]["delivered"] as? Bool == enqueued)
+            let correction = try #require(entries[0]["correction"] as? [String: Any])
+            #expect(correction["outcome"] as? String == outcome.rawValue)
         }
     }
 
@@ -657,12 +733,18 @@ struct VoiceInputDeliveryTests {
         }
     }
 
-    @Test("Unreadable vocabulary explains the failure before starting the microphone")
+    @Test("Unreadable vocabulary explains the failure before starting the microphone and logs once in Debug Mode")
     func unreadableVocabulary() async throws {
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-vocab-fail-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
         try await withDependencies {
             $0[PreferencesService.self] = .inMemory()
             $0[PersonalVocabularyClient.self].read = { throw VocabularyError("Broken vocabulary") }
+            $0[VoiceInputDebugLogClient.self] = logClient
         } operation: {
+            @Dependency(PreferencesService.self) var preferences
+            preferences.setBool(true, "debugModeEnabled")
             let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in
                 Issue.record("Must not start recognition with an unreadable vocabulary")
                 return Recorder()
@@ -671,7 +753,195 @@ struct VoiceInputDeliveryTests {
             try await wait { voice.errorMessage != nil }
             #expect(voice.errorMessage?.contains("Broken vocabulary") == true)
             #expect(voice.phase == .idle)
+            let entries = try await decodeJSONLines(from: logClient.exportData())
+            #expect(entries.count == 1)
+            #expect(entries[0]["event"] as? String == "failed")
+            #expect(entries[0]["delivered"] as? Bool == false)
+            #expect((entries[0]["failureReason"] as? String)?.contains("Broken vocabulary") == true)
         }
+    }
+
+    @Test("Cancel after completed recognition logs deliveryRejected once, while active cancel and silence log nothing")
+    func cancelVsUndeliveredCompletionLogging() async throws {
+        guard #available(macOS 26, iOS 26, *) else { return }
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-cancel-diff-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
+        var recorders = [
+            Recorder(result: .init(primaryTranscript: "挂起未投递文本")),
+            Recorder(result: .init(primaryTranscript: "主动取消期间不会产生")),
+            Recorder(result: .init(primaryTranscript: "   ")),
+        ]
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[VoiceInputDebugLogClient.self] = logClient
+            $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+        } operation: {
+            @Dependency(PreferencesService.self) var preferences
+            preferences.setBool(true, "debugModeEnabled")
+            let ownership = VoiceInputRecordingOwnership()
+            let voice = VoiceInputController(ownership: ownership, makeSession: { _, _ in recorders.removeFirst() }, correct: { result, _, _, _, _ in
+                .init(text: result.bestAvailableTranscript, outcome: .accepted)
+            })
+            // 1. Recognition completes, then target suspends and calls cancel() before recordDelivery().
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.phase == .recording }
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.completedTranscript != nil }
+            voice.cancel()
+            voice.cancel() // Repeated cancel must never duplicate.
+
+            // 2. Manual cancel during active recording logs nothing.
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.phase == .recording }
+            voice.cancel()
+            // Wait for asynchronous session teardown to release microphone ownership.
+            try await wait {
+                guard let lease = ownership.acquire() else { return false }
+                ownership.release(lease)
+                return true
+            }
+
+            // 3. Pure silence / empty transcript logs nothing.
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.phase == .recording }
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.completedTranscript != nil }
+            _ = voice.takeCompletedTranscript()
+            voice.recordDelivery(enqueued: true)
+
+            let entries = try await decodeJSONLines(from: logClient.exportData())
+            #expect(entries.count == 1)
+            #expect(entries[0]["event"] as? String == "deliveryRejected")
+            #expect(entries[0]["delivered"] as? Bool == false)
+            #expect(entries[0]["insertedText"] as? String == "挂起未投递文本")
+        }
+    }
+
+    @Test("Accurate fallback errors survive withLocale and pre-start failures never reuse prior recording identity")
+    func fallbackErrorAndPreStartFailureIsolation() async throws {
+        guard #available(macOS 26, iOS 26, *) else { return }
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-fallback-prestart-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
+        let callInProgress = LockIsolated(false)
+        let firstResult = VoiceRecognitionResult(
+            primaryTranscript: "",
+            liveTranscript: "实时降级文本",
+            accurateFallbackError: "Accurate model timed out"
+        )
+        #expect(firstResult.withLocale("zh-CN").accurateFallbackError == "Accurate model timed out")
+        let recorder = Recorder(result: firstResult)
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[VoiceInputDebugLogClient.self] = logClient
+            $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+            $0[VoiceInputAvailability.self] = .init(callInProgress: { callInProgress.value })
+        } operation: {
+            @Dependency(PreferencesService.self) var preferences
+            preferences.setBool(true, "debugModeEnabled")
+            let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in recorder }, correct: { result, _, _, _, _ in
+                .init(text: result.bestAvailableTranscript, outcome: .accepted)
+            })
+            defer { voice.cancel() }
+
+            // 1. First recording completes with accurateFallbackError preserved through withLocale().
+            voice.toggleRecording(context: .init(terminalText: "previous-context"), correctionSelection: nil)
+            try await wait { voice.phase == .recording }
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.completedTranscript != nil }
+            _ = voice.takeCompletedTranscript()
+            voice.recordDelivery(enqueued: true)
+
+            // 2. Second attempt fails pre-start because microphone is in use by a call.
+            callInProgress.setValue(true)
+            voice.toggleRecording(context: .init(terminalText: "second-context"), correctionSelection: nil)
+            #expect(voice.errorMessage != nil)
+            #expect(voice.phase == .idle)
+
+            let entries = try await decodeJSONLines(from: logClient.exportData())
+            #expect(entries.count == 2)
+            #expect(entries[0]["event"] as? String == "completed")
+            #expect(entries[0]["recognitionFallbackError"] as? String == "Accurate model timed out")
+            #expect(entries[1]["event"] as? String == "failed")
+            #expect(entries[1]["delivered"] as? Bool == false)
+            #expect(entries[1]["diagnosticID"] as? String != entries[0]["diagnosticID"] as? String)
+            let secondContext = try #require(entries[1]["context"] as? [String: Any])
+            #expect(secondContext["terminalText"] as? String == "second-context")
+        }
+    }
+
+    @Test("Persisted logs redact recognizable credentials while preserving benign paths and immediate clear stays empty")
+    func persistedLogsRedactCredentialsAndRespectOrderedClear() async throws {
+        guard #available(macOS 26, iOS 26, *) else { return }
+        let logRoot = FileManager.default.temporaryDirectory.appendingPathComponent("voice-redact-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logRoot) }
+        let logClient = VoiceInputDebugLogClient.fileBacked(directory: logRoot)
+        let recorder = Recorder(result: .init(
+            primaryTranscript: "请把 API_KEY=supersecretvalue123 换成新值",
+            liveTranscript: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456"
+        ))
+        try await withDependencies {
+            $0[PreferencesService.self] = .inMemory()
+            $0[VoiceInputDebugLogClient.self] = logClient
+            $0[VoiceInputAuthorization.self] = .init(speech: { .authorized }, microphone: { true })
+        } operation: {
+            @Dependency(PreferencesService.self) var preferences
+            preferences.setBool(true, "debugModeEnabled")
+            let voice = VoiceInputController(ownership: .init(), makeSession: { _, _ in recorder }, correct: { result, _, _, _, _ in
+                .init(text: result.bestAvailableTranscript, outcome: .accepted)
+            })
+            defer { voice.cancel() }
+            let snapshot = VoiceInputContextSnapshot(
+                paneMetadata: ["PWD=/Users/zengjice/Projects", "URL=https://alice:hunter2secret@example.com/repo"],
+                terminalText: """
+                export OPENAI_API_KEY=sk-proj-1234567890abcdefghij
+                Authorization: Bearer topsecrettoken987654
+                {"access_token":"jsonAccessToken999","api_key":"jsonApiKey888"}
+                password="sixword demoSecret789"
+                Cookie: session=cookieOne123; auth=cookieTwo456
+                PWD=/Users/zengjice/Projects
+                """,
+                inputDraft: "token=ghp_1234567890abcdefghij123456"
+            )
+            voice.toggleRecording(context: snapshot, correctionSelection: nil)
+            try await wait { voice.phase == .recording }
+            voice.toggleRecording(context: nil, correctionSelection: nil)
+            try await wait { voice.completedTranscript != nil }
+            _ = voice.takeCompletedTranscript()
+            voice.recordDelivery(enqueued: true)
+
+            let exportedData = try await logClient.exportData()
+            let rawExport = try #require(String(bytes: exportedData, encoding: .utf8))
+            #expect(!rawExport.contains("supersecretvalue123"))
+            #expect(!rawExport.contains("sk-proj-1234567890abcdefghij"))
+            #expect(!rawExport.contains("topsecrettoken987654"))
+            #expect(!rawExport.contains("jsonAccessToken999"))
+            #expect(!rawExport.contains("jsonApiKey888"))
+            #expect(!rawExport.contains("demoSecret789"))
+            #expect(!rawExport.contains("cookieOne123"))
+            #expect(!rawExport.contains("cookieTwo456"))
+            #expect(!rawExport.contains("hunter2secret"))
+            #expect(!rawExport.contains("ghp_1234567890abcdefghij123456"))
+            #expect(!rawExport.contains("signature123456"))
+            #expect(rawExport.contains("[REDACTED]"))
+            #expect(rawExport.contains("PWD=/Users/zengjice/Projects"))
+
+            // Immediate clear after recordDelivery must never be undone by the queued write.
+            try await logClient.clear()
+            let afterClear = await logClient.summary()
+            #expect(!afterClear.hasLogs)
+            #expect(try await logClient.exportData().isEmpty)
+        }
+    }
+
+    private func decodeJSONLines(from data: Data) throws -> [[String: Any]] {
+        let text = try #require(String(bytes: data, encoding: .utf8))
+        return try text
+            .split(whereSeparator: \.isNewline)
+            .map { line in
+                try #require(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+            }
     }
 
     private func wait(until predicate: () -> Bool) async throws {

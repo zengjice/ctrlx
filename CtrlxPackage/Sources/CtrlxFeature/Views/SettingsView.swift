@@ -41,7 +41,10 @@
 
                     NavigationLink("Voice Input") {
                         List {
-                            VoiceCorrectionSettingsSection(settings: settings.voiceCorrection)
+                            VoiceCorrectionSettingsSection(
+                                settings: settings.voiceCorrection,
+                                debugModeEnabled: settings.debugModeEnabled
+                            )
                         }
                         .toolbar { doneButton }
                         .navigationTitle("Voice Input")
@@ -93,7 +96,7 @@
                 } header: {
                     Text("Other")
                 } footer: {
-                    Text("Debug Mode shows additional diagnostic information on this device.")
+                    Text("Debug Mode records local voice input diagnostic logs and shows additional diagnostic information on this device. Turning this off keeps existing logs.")
                 }
             }
             .navigationTitle("Settings")

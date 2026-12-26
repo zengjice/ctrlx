@@ -140,6 +140,7 @@
                         )
                     } catch {
                         accurateResultError = error
+                        recognitionResult = recognitionResult.withFallbackError(error.localizedDescription)
                         VoiceInputDiagnostics.recognitionFallback(error: error, id: diagnosticID)
                     }
                 }
