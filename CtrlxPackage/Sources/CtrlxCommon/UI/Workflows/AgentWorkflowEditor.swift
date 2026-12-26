@@ -24,12 +24,14 @@ struct AgentWorkflowEditor: View {
     @State private var occupancyGeneration = 0
     @State private var occupancyRefreshRequest = 0
     private let expectedRevision: Int?
+    private let initialHadWorkingDirectory: Bool
     private let readInstances: ((Bool) async throws -> [AgentWorkflowInstance])?
     private let readAttachments: (() async throws -> [UUID: AgentWorkflowAttachment])?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft: AgentWorkflowDefinition
     @State private var instances: [AgentWorkflowInstance] = []
+    @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var legacyRoleIDs: Set<UUID>
     @State private var loadedInstances: Bool
     @State private var agentError: String?
@@ -75,6 +77,7 @@ struct AgentWorkflowEditor: View {
         self.isNew = isNew
         self.createAgent = createAgent
         self.expectedRevision = isNew ? nil : definition.revision
+        self.initialHadWorkingDirectory = !isNew && definition.normalizedWorkingDirectoryInput != nil
         self.readInstances = readInstances
         self.readAttachments = readAttachments
         self._scenario = State(initialValue: initialScenario)
@@ -125,6 +128,42 @@ struct AgentWorkflowEditor: View {
                         }
                     }.disclosureGroupStyle(AgentWorkflowEditorDisclosureStyle(id: "workflow-initial-task-toggle", disabled: importing))
                     DisclosureGroup(isExpanded: expansion($showingAdvancedOptions)) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("Target working directory (optional)", text: Binding(
+                                get: { draft.workingDirectory ?? "" },
+                                set: { draft.workingDirectory = $0.isEmpty ? nil : $0 }
+                            ))
+                            .accessibilityIdentifier("workflow-target-directory-field")
+                            if !endpoint.supportsDirectoryGuard {
+                                Text("Update CtrlX on the Host Mac to save a workflow target working directory.")
+                                    .font(.caption).foregroundStyle(.orange)
+                                    .accessibilityIdentifier("workflow-target-directory-unsupported")
+                            } else {
+                                Text("Optional directory checked before starting and used as the default for auto-created roles. Existing Agents are not changed automatically.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            let roleDirChoices = quickTargetDirectoryChoices
+                            if !roleDirChoices.isEmpty || draft.normalizedWorkingDirectoryInput != nil {
+                                HStack(spacing: 12) {
+                                    ForEach(roleDirChoices, id: \.roleID) { choice in
+                                        Button("Use \(choice.roleName)") {
+                                            draft.workingDirectory = choice.directory
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption)
+                                        .accessibilityIdentifier("workflow-target-directory-pick-\(choice.roleID)")
+                                    }
+                                    if draft.normalizedWorkingDirectoryInput != nil {
+                                        Button("Clear target directory") {
+                                            draft.workingDirectory = nil
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption)
+                                        .accessibilityIdentifier("workflow-target-directory-clear")
+                                    }
+                                }
+                            }
+                        }
                         TextField("Tags (comma separated)", text: Binding(get: { (draft.tags ?? []).joined(separator: ", ") }, set: { text in
                             let tags = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                             draft.tags = tags.isEmpty ? nil : tags
@@ -162,11 +201,17 @@ struct AgentWorkflowEditor: View {
                 }
                 Section {
                     DisclosureGroup(isExpanded: expansion($showingAgents)) {
+                        let check = directoryCheck
+                        if check.hasWarning {
+                            AgentWorkflowDirectoryWarningBanner(check: check, context: .editor)
+                        }
                         AgentWorkflowRoles(
                             definition: $draft,
                             instances: instances,
                             occupancy: occupancy,
                             checkingOccupancy: refreshingOccupancy,
+                            directoryCheck: check,
+                            sessionDirectories: sessionDirectories,
                             editable: true,
                             chooseAgent: { choosingRoleAgent = $0 },
                             configureAutoCreate: { role in
@@ -195,6 +240,13 @@ struct AgentWorkflowEditor: View {
                             Text("Roles")
                             Text(draft.agents.isEmpty ? "Add roles, then assign their Agents." : draft.agents.map(\.name).joined(separator: ", "))
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            if directoryCheck.hasWarning {
+                                Text(directoryCheck.deviatesFromTargetDirectory
+                                    ? "Role directories differ from the workflow target directory."
+                                    : "Roles are in different working directories.")
+                                    .font(.caption).foregroundStyle(.orange)
+                                    .accessibilityIdentifier("workflow-editor-roles-directory-warning")
+                            }
                             if
                                 loadedInstances, !refreshing, draft.agents.contains(where: {
                                     draft.instance(for: $0.id, in: instances) == nil && draft.launchSpec(for: $0.id) == nil
@@ -441,7 +493,7 @@ struct AgentWorkflowEditor: View {
                                     ForEach(draft.nodes.filter { !draft.afterLoopNodeIDs.contains($0.id) }) { Text(stepTitle($0)).tag($0.id) }
                                 }
                                 Toggle("Include final output on repeat", isOn: Binding(get: { draft.loop?.includesResult ?? true }, set: { draft.loop?.includesResult = $0 }))
-                                TextField("Maximum rounds", value: Binding(get: { draft.loop?.maximumRounds ?? 5 }, set: { draft.loop?.maximumRounds = $0 }), format: .number)
+                                TextField("Maximum rounds", value: Binding(get: { draft.loop?.maximumRounds ?? AgentWorkflowLoop.defaultMaximumRounds }, set: { draft.loop?.maximumRounds = $0 }), format: .number)
                                 Text("Later rounds start at Repeat from. Final step ends a round. An after-loop step waits for approval. The round limit pauses the workflow.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
@@ -579,7 +631,8 @@ struct AgentWorkflowEditor: View {
                 endpoint: endpoint,
                 hostID: draft.hostID,
                 role: role,
-                initial: draft.launchSpec(for: role.id)
+                initial: draft.launchSpec(for: role.id),
+                workflowWorkingDirectory: trimmedDraft.workingDirectory
             ) { spec in
                 guard !importing else { return }
                 if creatingRoleID == role.id {
@@ -615,6 +668,10 @@ struct AgentWorkflowEditor: View {
             guard showingAgents || choosingRoleAgent != nil, !draft.agents.isEmpty else { return }
             await refreshOccupancy()
         }
+        .task(id: needsSessionDirectories) {
+            guard needsSessionDirectories else { return }
+            await refreshSessionDirectories()
+        }
         .task {
             if !loadedInstances {
                 await refreshInstances(useCached: true)
@@ -641,9 +698,64 @@ struct AgentWorkflowEditor: View {
     }
 
     private var trimmedDraft: AgentWorkflowDefinition {
-        var copy = draft
+        var copy = draft.normalizingWorkingDirectoryForSave().definition
         copy.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         return copy
+    }
+
+    private var directoryCheck: AgentWorkflowDirectoryCheck {
+        AgentWorkflowDirectoryCheck.evaluate(
+            definition: trimmedDraft,
+            instances: instances,
+            sessionDirectories: sessionDirectories,
+            homeDirectory: endpoint.hostHomeDirectory
+        )
+    }
+
+    private var needsSessionDirectories: Bool {
+        trimmedDraft.agentInstanceIDs.contains { roleID in
+            guard let spec = trimmedDraft.launchSpec(for: roleID) else { return false }
+            return spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                && trimmedDraft.normalizedWorkingDirectoryInput == nil
+                && (spec.destination == .existingRoom || spec.destination == .followBoundRole)
+        }
+    }
+
+    private var quickTargetDirectoryChoices: [(roleID: UUID, roleName: String, directory: String)] {
+        let currentNorm = trimmedDraft.normalizedWorkingDirectoryInput.map {
+            AgentWorkflowDirectoryPath.normalize($0, homeDirectory: endpoint.hostHomeDirectory)
+        }
+        var seen: Set<String> = []
+        var choices: [(roleID: UUID, roleName: String, directory: String)] = []
+        for role in draft.agents {
+            guard let bound = draft.instance(for: role.id, in: instances) else { continue }
+            let dir = bound.workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !dir.isEmpty else { continue }
+            let norm = AgentWorkflowDirectoryPath.normalize(dir, homeDirectory: endpoint.hostHomeDirectory)
+            guard norm != currentNorm, seen.insert(norm).inserted else { continue }
+            choices.append((role.id, role.name, dir))
+            if choices.count >= 3 {
+                break
+            }
+        }
+        return choices
+    }
+
+    private func refreshSessionDirectories() async {
+        do {
+            let response = try await endpoint.request(.launchCatalog(pluginID: nil, providerID: nil, refresh: false), hostID: draft.hostID)
+            try Task.checkCancellation()
+            var map: [AgentWorkflowSessionReference: String] = [:]
+            for session in response.launchCatalog?.sessions ?? [] {
+                let ref = AgentWorkflowSessionReference(session.identity)
+                if map[ref] == nil {
+                    map[ref] = session.directory
+                }
+            }
+            sessionDirectories = map
+        } catch {
+            // Optional room directory resolution falls back to Host validation on start.
+        }
     }
 
     private var validationIssue: String? {
@@ -683,13 +795,16 @@ struct AgentWorkflowEditor: View {
 
     private var advancedOptionsSummary: String {
         var parts: [String] = []
+        if let dir = trimmedDraft.workingDirectory {
+            parts.append("Target: \(AgentWorkflowDirectoryPath.boundedForDisplay(dir, maxUTF8Bytes: 48))")
+        }
         if let tags = draft.tags, !tags.isEmpty {
             parts.append(tags.joined(separator: ", "))
         }
         if draft.notifyOnAgentCompletion == true {
             parts.append("Per-Agent notifications on")
         }
-        return parts.isEmpty ? "Tags, per-Agent notifications" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "Target directory, tags, per-Agent notifications" : parts.joined(separator: " · ")
     }
 
     private var executionSummary: String {
@@ -896,6 +1011,7 @@ struct AgentWorkflowEditor: View {
         } else {
             copy.tags = draft.tags
         }
+        copy.workingDirectory = draft.workingDirectory
         copy.notifyOnAgentCompletion = draft.notifyOnAgentCompletion
         copy.creationSession = draft.creationSession
         if let creatingRoleID, !copy.agents.contains(where: { $0.id == creatingRoleID }) {
@@ -910,8 +1026,7 @@ struct AgentWorkflowEditor: View {
         error = nil
     }
 
-    @ViewBuilder
-    private var awaitingNewAgentNotice: some View {
+    @ViewBuilder private var awaitingNewAgentNotice: some View {
         Text("Waiting for the new Agent to appear before saving. Complete any setup in its terminal, refresh Agents, or choose another Agent.")
             .font(.caption).foregroundStyle(.orange)
             .accessibilityIdentifier("workflow-editor-awaiting-new-agent")
@@ -927,11 +1042,15 @@ struct AgentWorkflowEditor: View {
     private func save(start: Bool = false) {
         guard !saving, !importing, createdAgent == nil, validationIssue == nil else { return }
         let payload = trimmedDraft
+        let clearWorkingDirectory: Bool? = (payload.workingDirectory == nil && initialHadWorkingDirectory && endpoint.supportsDirectoryGuard) ? true : nil
         saving = true
         Task {
             defer { saving = false }
             do {
-                let response = try await endpoint.request(.save(payload, expectedRevision: expectedRevision), hostID: payload.hostID)
+                let response = try await endpoint.request(
+                    .save(payload, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory),
+                    hostID: payload.hostID
+                )
                 if start {
                     guard let saved = response.definition, saved.id == payload.id else {
                         throw AgentWorkflowError("The Host did not confirm the saved revision. Check the configuration before starting.")

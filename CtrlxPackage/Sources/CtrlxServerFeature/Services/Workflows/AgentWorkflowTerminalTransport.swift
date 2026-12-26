@@ -249,6 +249,7 @@ final class AgentWorkflowTerminalTransport {
         let isAutomatic: Bool
         let maxAutomaticCheckIns: Int?
         let expectedTurn: ExpectedTurn?
+        let initialLatestConversationTurn: PluginWorkflowTurn?
         let now: Date
         let verifyPaneActivity: (@Sendable () async -> Bool)?
 
@@ -258,6 +259,7 @@ final class AgentWorkflowTerminalTransport {
             isAutomatic: Bool = true,
             maxAutomaticCheckIns: Int? = nil,
             expectedTurn: ExpectedTurn? = nil,
+            initialLatestConversationTurn: PluginWorkflowTurn? = nil,
             now: Date = Date(),
             verifyPaneActivity: (@Sendable () async -> Bool)? = nil
         ) {
@@ -266,6 +268,7 @@ final class AgentWorkflowTerminalTransport {
             self.isAutomatic = isAutomatic
             self.maxAutomaticCheckIns = maxAutomaticCheckIns
             self.expectedTurn = expectedTurn
+            self.initialLatestConversationTurn = initialLatestConversationTurn
             self.now = now
             self.verifyPaneActivity = verifyPaneActivity
         }
@@ -276,6 +279,7 @@ final class AgentWorkflowTerminalTransport {
                 && lhs.isAutomatic == rhs.isAutomatic
                 && lhs.maxAutomaticCheckIns == rhs.maxAutomaticCheckIns
                 && lhs.expectedTurn == rhs.expectedTurn
+                && lhs.initialLatestConversationTurn == rhs.initialLatestConversationTurn
                 && lhs.now == rhs.now
         }
     }
@@ -332,7 +336,38 @@ final class AgentWorkflowTerminalTransport {
                     nativeStart: nativeStart
                 )
             } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                return nativeStart == nil ? nil : .superseded
+                return nativeStart == nil ? nil : .invalidated
+            }
+        }
+
+        func verifyOriginalDelivery(matching original: AgentWorkflowTranscriptFile.VerifiedSubmission, revisionOf latest: AgentWorkflowTranscriptFile.VerifiedSubmission) async throws -> Bool {
+            let parser = plugin.workflowTranscript(
+                conversationID: conversationID,
+                nativeTurnID: turn.nativeTurnID,
+                prompt: prompt,
+                candidate: ""
+            )
+            guard !parser.startMarkers.isEmpty else { return true }
+            let anchor = original.nativeStart.map {
+                AgentWorkflowTranscriptFile.SubmissionAnchor(
+                    turnID: turn.nativeTurnID,
+                    boundary: $0,
+                    hookStartedAt: hookStartedAt
+                )
+            }
+            do {
+                let transcript = try AgentWorkflowTranscriptFile(path: turn.transcriptPath, parser: parser, submissionAnchor: anchor)
+                guard
+                    let delivery = try await transcript.verifyDelivery(turn, input: prompt),
+                    delivery.hasSameRevision(as: latest),
+                    let deliveryStart = delivery.nativeStart,
+                    let originalStart = original.nativeStart,
+                    deliveryStart.identifies(originalStart) else {
+                    return false
+                }
+                return true
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                return false
             }
         }
     }
@@ -379,9 +414,10 @@ final class AgentWorkflowTerminalTransport {
         var checkedInstance = instance
         var checkedTurnID = request.expectedTurn?.resultTurnID ?? invocation.resultTurnID
         var checkedPath = request.expectedTurn?.transcriptPath ?? invocation.resultTranscriptPath
+        var expectedLatestTurn: PluginWorkflowTurn?
         do {
             try await gate.workflow(claim) { @MainActor in
-                let live = try await self.inspectForFollowUp(instance)
+                var live = try await self.inspectForFollowUp(instance)
                 guard live.matchesBinding(instance) else {
                     throw AgentWorkflowError("The Agent changed. No progress check-in was sent.")
                 }
@@ -436,7 +472,35 @@ final class AgentWorkflowTerminalTransport {
                     switch try await context.checkOwnership() {
                     case let .current(verified):
                         verifiedOwnership = verified
-                    case .superseded:
+                    case let .followedByLaterSubmission(original, latest):
+                        guard !request.isAutomatic else {
+                            outcome = .superseded
+                            return
+                        }
+                        if let initialLatest = request.initialLatestConversationTurn, initialLatest != latest.turn {
+                            outcome = .superseded
+                            return
+                        }
+                        guard try await context.verifyOriginalDelivery(matching: original, revisionOf: latest) else {
+                            outcome = .superseded
+                            return
+                        }
+                        // Manual takeover after a later human turn requires genuine idle `.ready`
+                        // readiness (not just open composer during active work).
+                        let strictLive = try await self.inspect(instance)
+                        guard strictLive.matchesBinding(live) else {
+                            throw AgentWorkflowError("The Agent changed. No progress check-in was sent.")
+                        }
+                        guard strictLive.readiness == .ready else {
+                            outcome = .superseded
+                            return
+                        }
+                        try await self.checkInputOwner(strictLive.agentID)
+                        live = strictLive
+                        checkedInstance = strictLive
+                        verifiedOwnership = latest
+                        expectedLatestTurn = latest.turn
+                    case .invalidated:
                         outcome = .superseded
                         return
                     case .unstable:
@@ -474,6 +538,7 @@ final class AgentWorkflowTerminalTransport {
                     isAutomatic: request.isAutomatic,
                     maxAutomaticCheckIns: request.maxAutomaticCheckIns,
                     expectedTurn: request.expectedTurn,
+                    expectedLatestTurn: expectedLatestTurn,
                     now: request.now
                 )
                 let permit: AgentWorkflowWriteAuthorization
@@ -532,12 +597,22 @@ final class AgentWorkflowTerminalTransport {
                     && latestCall.resultTranscriptPath == checkedPath
             } ?? false
             if stillOnCheckedTurn {
-                if
-                    let ownershipContext,
-                    let rechecked = try? await ownershipContext.checkOwnership(),
-                    case .superseded = rechecked {
-                    outcome = .superseded
-                } else if await store.isConversationSuperseded(for: checkedInstance, expectedTurnID: checkedTurnID, expectedPath: checkedPath) {
+                let allowedTurnID = expectedLatestTurn?.nativeTurnID ?? checkedTurnID
+                let allowedPath = expectedLatestTurn?.transcriptPath ?? checkedPath
+                if let ownershipContext, let rechecked = try? await ownershipContext.checkOwnership() {
+                    switch rechecked {
+                    case .invalidated:
+                        outcome = .superseded
+                    case let .followedByLaterSubmission(_, latest):
+                        if request.isAutomatic || latest.turn != expectedLatestTurn {
+                            outcome = .superseded
+                        }
+                    case .current,
+                         .unstable:
+                        break
+                    }
+                }
+                if outcome != .superseded, await store.isConversationSuperseded(for: checkedInstance, expectedTurnID: allowedTurnID, expectedPath: allowedPath) {
                     outcome = .superseded
                 }
             }

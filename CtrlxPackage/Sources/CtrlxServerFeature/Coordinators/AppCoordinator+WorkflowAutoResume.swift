@@ -51,6 +51,8 @@ extension AppCoordinator {
                     }
                 } catch is AgentWorkflowInspectionUnavailable where ContinuousClock.now < deadline {
                     // A verified login failure can precede the terminal's idle prompt.
+                } catch is AgentWorkflowCatalogChanged where ContinuousClock.now < deadline {
+                    // Another pane's transient catalog change retries within the deadline.
                 }
                 try await Task.sleep(for: .milliseconds(100))
             }
@@ -104,9 +106,10 @@ extension AppCoordinator {
                 guard let self else { throw CancellationError() }
                 return try await agentRuntimeCatalog?.snapshot(refresh: true) ?? []
             },
-            inspect: { [weak self] candidate in
+            inspectStartup: { [weak self] candidate in
                 guard let self else { throw CancellationError() }
-                return try await inspectWorkflowInput(candidate)
+                let detailed = try await inspectWorkflowInputDetailed(candidate)
+                return .init(instance: detailed.instance, isStartupSplashSkeleton: detailed.isStartupSplashSkeleton)
             }
         )
     }

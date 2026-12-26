@@ -172,7 +172,7 @@
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = [image]
-                case let .save(definition, expectedRevision):
+                case let .save(definition, expectedRevision, _):
                     #expect(expectedRevision == nil && saved == nil)
                     saved = definition
                     saved?.revision = 7
@@ -215,7 +215,7 @@
             try await wait { start != nil }
             let definition = try #require(saved)
             #expect(definition.initialInput == task)
-            #expect(definition.name == "Bugfix rollout" && definition.loop?.maximumRounds == 5)
+            #expect(definition.name == "Bugfix rollout" && definition.loop?.maximumRounds == 20)
             #expect(definition.template?.scenarioID == AgentWorkflowScenario.bugfix.id)
             #expect(definition.tags == [AgentWorkflowScenario.bugfix.id])
             #expect(start?.id == definition.id && start?.revision == 7 && start?.scenarioID == AgentWorkflowScenario.bugfix.id)
@@ -233,7 +233,7 @@
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(definition, expectedRevision):
+                case let .save(definition, expectedRevision, _):
                     #expect(expectedRevision == nil)
                     try AgentWorkflowWire.validate(definition)
                     saved = definition
@@ -321,7 +321,7 @@
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(definition, _):
+                case let .save(definition, _, _):
                     try AgentWorkflowWire.validate(definition)
                     saved = definition
                     response.definition = definition
@@ -428,7 +428,7 @@
                 case .catalog: response.instances = .init(items: agents, nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(definition, _):
+                case let .save(definition, _, _):
                     saved = definition
                     response.definition = definition
                 default: Issue.record("Unexpected request")
@@ -444,12 +444,13 @@
             try await wait { !window.sheets.isEmpty }
             let library = try #require(window.sheets.first)
             try await click("workflow-scenario-hotfix", in: library)
+            try await wait { element("Repeats for up to 10 rounds. Approval exits directly to Delivery.", in: library, attributeName: "accessibilityValue") != nil }
             try await click("workflow-apply-scenario", in: library)
             try await wait { window.sheets.isEmpty }
             try await click("workflow-editor-save", in: window)
             try await wait { saved != nil }
             let value = try #require(saved)
-            #expect(value.template?.scenarioID == AgentWorkflowScenario.hotfix.id && value.loop?.maximumRounds == 2)
+            #expect(value.template?.scenarioID == AgentWorkflowScenario.hotfix.id && value.loop?.maximumRounds == 10)
             #expect(value.instance(for: value.agents[0].id, in: agents)?.id == agents[0].id)
             #expect(value.instance(for: value.agents[1].id, in: agents)?.id == agents[1].id)
         }
@@ -530,7 +531,7 @@
                         }
                     }
                     response.instances = .init(items: [instance], nextOffset: nil)
-                case let .save(draft, _):
+                case let .save(draft, _, _):
                     saved = draft
                     response.definition = draft
                 default:
@@ -741,7 +742,7 @@
                 case .catalog:
                     catalogReads += 1
                     response.instances = .init(items: recovered ? [agent] : initialCatalog, nextOffset: nil)
-                case let .save(draft, _):
+                case let .save(draft, _, _):
                     definition = draft
                     definition.revision += 1
                     response.definition = definition
@@ -816,7 +817,7 @@
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(value, _):
+                case let .save(value, _, _):
                     try AgentWorkflowWire.validate(value)
                     saved.append(value)
                     response.definition = value
@@ -875,7 +876,7 @@
                 switch request.operation {
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
-                case let .save(value, revision):
+                case let .save(value, revision, _):
                     #expect(revision == nil)
                     try AgentWorkflowWire.validate(value)
                     saved = value
@@ -976,7 +977,7 @@
                     response.attachments = [attachment]
                 case .uploadAttachment(.cancel): response.uploadedOffset = 0
                 case .discardAttachments: break
-                case let .save(value, revision):
+                case let .save(value, revision, _):
                     #expect(revision == original.revision)
                     saved = value
                     response.definition = value
@@ -1118,7 +1119,7 @@
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
                 case .attachments: response.attachments = []
-                case let .save(value, _):
+                case let .save(value, _, _):
                     try AgentWorkflowWire.validate(value)
                     saved.append(value)
                     response.definition = value
@@ -1179,7 +1180,7 @@
                     response.instances = .init(items: instances, nextOffset: nil)
                     loaded = true
                 case .attachments: response.attachments = []
-                case let .save(value, revision):
+                case let .save(value, revision, _):
                     #expect(revision == (empty ? nil : definition.revision))
                     try AgentWorkflowWire.validate(value)
                     saved = value
@@ -1251,7 +1252,7 @@
                     response.instances = .init(items: available ? [live, unrelated] : [unrelated], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(value, _):
+                case let .save(value, _, _):
                     try AgentWorkflowWire.validate(value)
                     saved = value
                     response.definition = value
@@ -1370,7 +1371,7 @@
                 switch request.operation {
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(value, _):
+                case let .save(value, _, _):
                     try AgentWorkflowWire.validate(value)
                     saved = value
                     response.definition = value
@@ -1427,7 +1428,7 @@
                 case .catalog: response.instances = .init(items: completed ? [instance] : [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(value, _):
+                case let .save(value, _, _):
                     saved = value
                     response.definition = value
                 default: Issue.record("Unexpected new-Agent request")
@@ -1534,7 +1535,7 @@
                 switch request.operation {
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(value, _):
+                case let .save(value, _, _):
                     try AgentWorkflowWire.validate(value)
                     saved = value
                     response.definition = value
@@ -1570,7 +1571,7 @@
             #expect(value.entryNodeID == nodes[0].id)
             #expect(value.entryNodeID(round: 2) == nodes[repeating ? 1 : 0].id)
             #expect(value.loop?.finalNodeID == nodes[2].id)
-            #expect(value.loop?.maximumRounds == 5)
+            #expect(value.loop?.maximumRounds == 20)
         }
 
         private func frame(_ object: NSObject) throws -> CGRect {

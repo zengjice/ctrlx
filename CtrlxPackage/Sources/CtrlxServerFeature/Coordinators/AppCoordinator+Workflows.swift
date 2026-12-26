@@ -1,3 +1,4 @@
+import CodexPluginCore
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -7,11 +8,18 @@ import Logging
 
 private let workflowLogger = Logger(label: "com.jicezeng.ctrlx.workflows")
 
+/// Sentinel thrown by `inspectWorkflowCapabilities` when a detected Codex PID
+/// belongs to a non-interactive helper subprocess (e.g. `native_chat.py`'s
+/// `app-server --listen` or `--help` probe) rather than the interactive TUI.
+struct AgentWorkflowNonInteractiveHelperProcess: Error { }
+
 extension AppCoordinator {
     func localWorkflowEndpoint() -> AgentWorkflowEndpoint {
         AgentWorkflowEndpoint(
             id: "local", name: "This Mac", connected: { true },
-            supported: { true }
+            supported: { true },
+            supportsDirectoryGuard: { true },
+            hostHomeDirectory: { FileManager.default.homeDirectoryForCurrentUser.path }
         ) { [weak self] request in
             guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
             return try await handleAgentWorkflowRequest(request)
@@ -311,7 +319,11 @@ extension AppCoordinator {
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 guard let catalog = await self.agentRuntimeCatalog else { throw AgentWorkflowError("The Agent directory is unavailable.") }
                 await catalog.seedConfirmedConversations(confirmed)
-                return try await catalog.snapshot(refresh: true).map(AgentWorkflowObservation.init)
+                return try await catalog.snapshotEntries(refresh: true).map { entry in
+                    var observation = AgentWorkflowObservation(entry.instance)
+                    observation.isStartupSplashSkeleton = entry.isStartupSplashSkeleton
+                    return observation
+                }
             }, schedule: { await runner.schedule(runID: $0) }, checkInputOwner: { [weak self] id in try await self?.checkAgentMessageOccupancy(id) }, synchronizeEvents: { [weak self] id in
                 guard let self else { throw AgentWorkflowInspectionUnavailable() }
                 try await synchronizeWorkflowEvents(id, allowingStoppedReplay: true)
@@ -351,6 +363,9 @@ extension AppCoordinator {
             }, validateAutoCreateRoles: { [weak self] definition, instances in
                 guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
                 return try await validateWorkflowAutoCreateRoles(definition, instances: instances)
+            }, livePaneSnapshot: { [weak self] in
+                guard let self else { throw AgentWorkflowError("The Host is shutting down.") }
+                return try await workflowLivePaneSnapshot()
             }, automaticResume: automaticResume, retryConfiguration: { [settings = self.settings] in
                 await MainActor.run { settings.workflowRetryConfiguration }
             }, stallConfiguration: { [settings = self.settings] in
@@ -369,6 +384,13 @@ extension AppCoordinator {
                     return .ready
                 }
                 return await windowManager.rejectsConversationReplay(event, peer: peer) ? .superseded : .deferred
+            }, hasPendingQuestions: { [weak self] event in
+                await MainActor.run {
+                    guard let paneID = event.tmuxPane, let session = self?.windowManager.paneStates[paneID]?.agentSession else {
+                        return false
+                    }
+                    return session.hasPendingQuestions || session.state.openForm != nil
+                }
             }, provider: { [weak self] pluginID in
                 await self?.pluginRegistry?.core(pluginID) as? any AgentWorkflowProviding
             }, onVerified: { [weak self] context in
@@ -383,6 +405,9 @@ extension AppCoordinator {
             }, onFailure: { workflowLogger.error("\($0)") })
             tmuxService.workflowInputGate = gate
             controlClientManager.workflowInputGate = gate
+            windowManager.onQuestionsResolved = { [weak self] paneID in
+                await self?.clearWorkflowResolvedQuestionIfNeeded(forPane: paneID)
+            }
             agentWorkflowPresentationTask?.cancel()
             agentWorkflowPresentationTask = Task { @MainActor [weak self] in
                 for await _ in await store.changes() {
@@ -454,6 +479,7 @@ extension AppCoordinator {
         agentWorkflowNotifications = nil
         tmuxService.workflowInputGate = nil
         controlClientManager.workflowInputGate = nil
+        windowManager.onQuestionsResolved = nil
     }
 
     func handleAgentWorkflowEvent(_ event: PluginEvent, peer: PluginIngressPeer, unconfirmedSubmission: Bool = false) async {
@@ -541,15 +567,73 @@ extension AppCoordinator {
         })
     }
 
+    func clearWorkflowResolvedQuestionIfNeeded(forPane paneID: String) async {
+        guard
+            let store = agentWorkflowStore,
+            let pane = windowManager.paneStates[paneID],
+            pane.agentSession?.hasPendingQuestions != true,
+            pane.agentSession?.state.openForm == nil,
+            let binding = windowManager.currentAgentBinding(forPane: paneID),
+            let conversationID = pane.claudeSessionID, !conversationID.isEmpty else { return }
+        do {
+            let archive = try await store.snapshot()
+            for instance in archive.instances where
+                binding.matches(instance) && instance.conversationID == conversationID {
+                try await store.clearResolvedQuestion(for: instance)
+            }
+        } catch {
+            workflowLogger.error("Could not clear resolved workflow question: \(error)")
+        }
+    }
+
     func inspectWorkflowInput(_ instance: AgentWorkflowInstance) async throws -> AgentWorkflowInstance {
+        try await inspectWorkflowInputDetailed(instance).instance
+    }
+
+    func inspectWorkflowInputDetailed(_ instance: AgentWorkflowInstance) async throws -> (instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool) {
         let live = try await inspectWorkflowInstance(instance)
-        return try await inspectWorkflowReadiness(live)
+        let result = try await inspectWorkflowReadinessDetailed(live)
+        if result.instance.readiness == .ready {
+            guard try await verifyCurrentWorkflowAgentOwnership(result.instance) else {
+                throw AgentWorkflowInspectionUnavailable()
+            }
+        }
+        return result
+    }
+
+    func verifyCurrentWorkflowAgentOwnership(_ instance: AgentWorkflowInstance) async throws -> Bool {
+        @Dependency(AgentSessionIdentityClient.self) var identities
+        guard
+            identities.runtimeID(String(instance.processID)) == instance.processRuntimeID,
+            let registry = pluginRegistry,
+            let detected = await tmuxService.detectAgentPanesIfAvailable(
+                processNamesByPlugin: registry.processNamesByPlugin,
+                refreshSnapshot: true,
+                onlyPaneID: instance.paneID
+            ),
+            let current = detected[instance.paneID] else {
+            return false
+        }
+        let captured: (binding: AgentProcessBinding, info: PaneInfo)
+        do {
+            captured = try await captureWorkflowAgentBinding(paneID: instance.paneID, detected: current)
+        } catch is AgentWorkflowInspectionUnavailable {
+            return false
+        } catch let error as TmuxError where error.indicatesMissingOrChangedPane {
+            return false
+        }
+        return captured.binding.matches(instance)
+            && identities.runtimeID(String(instance.processID)) == instance.processRuntimeID
     }
 
     func inspectWorkflowReadiness(_ instance: AgentWorkflowInstance, chatFollowUp: Bool = false) async throws -> AgentWorkflowInstance {
+        try await inspectWorkflowReadinessDetailed(instance, chatFollowUp: chatFollowUp).instance
+    }
+
+    func inspectWorkflowReadinessDetailed(_ instance: AgentWorkflowInstance, chatFollowUp: Bool = false) async throws -> (instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool) {
         var live = instance
         live.inputIssue = nil
-        guard live.capabilityIssue == nil else { return live }
+        guard live.capabilityIssue == nil else { return (live, false) }
         if
             !chatFollowUp, CodexProcessSessionReader.supports(pluginID: live.pluginID),
             windowManager.paneStates[live.paneID]?.agentSession?.state == .working,
@@ -559,13 +643,22 @@ extension AppCoordinator {
             await windowManager.reconcileFinishedTurn(forPane: live.paneID, workflowTurn: turn) {
             await windowManager.onAgentProcessReconciliationChanged?()
         }
-        guard
-            let pane = windowManager.paneStates[instance.paneID],
-            let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
+        if
+            CodexProcessSessionReader.supports(pluginID: live.pluginID),
+            windowManager.paneStates[live.paneID]?.agentSession?.hasPendingQuestions == true {
+            _ = await windowManager.reconcileResolvedQuestions(forPane: live.paneID)
+        }
+        guard let pane = windowManager.paneStates[instance.paneID] else {
+            throw AgentWorkflowInspectionUnavailable()
+        }
+        guard let provider = pluginRegistry?.core(instance.pluginID) as? any AgentWorkflowProviding else {
             throw AgentWorkflowError("The Agent is no longer available.")
         }
+        var isStartupSplashSkeleton = false
         if pane.agentSession?.state.openForm != nil || (chatFollowUp && pane.agentSession?.hasPendingQuestions == true) {
             live.readiness = .awaitingHuman
+        } else if pane.agentSession?.hasPendingQuestions == true {
+            live.readiness = .busy
         } else if try await agentWorkflowStore?.hasAskedQuestion(for: live) == true {
             live.readiness = .busy
         } else if try await agentWorkflowStore?.isStagingInput(for: live) == true {
@@ -583,13 +676,15 @@ extension AppCoordinator {
             if let issue {
                 live.readiness = .unavailable
                 live.capabilityIssue = issue
-                return live
+                return (live, false)
             }
-            try AgentWorkflowComposerInspection.apply(
-                await tmuxService.captureWorkflowTerminal(instance, composer: provider.workflowComposer), composer: provider.workflowComposer, to: &live
-            )
+            let capture = try await tmuxService.captureWorkflowTerminal(instance, composer: provider.workflowComposer)
+            let inspection = AgentWorkflowComposerInspection.inspect(capture, composer: provider.workflowComposer)
+            live.readiness = inspection.readiness
+            live.inputIssue = inspection.issue
+            isStartupSplashSkeleton = inspection.isStartupSplashSkeleton
         }
-        return live
+        return (live, isStartupSplashSkeleton)
     }
 
     func handleWorkflowAgentCommand(_ request: JSONRPCRequest, peer: PluginIngressPeer?) async -> JSONRPCResponse {
@@ -640,7 +735,11 @@ extension AppCoordinator {
         var live = instance
         live.workspacePane = pane.binding.workspacePane
         live.workingDirectory = pane.info.currentPath
-        return try await inspectWorkflowCapabilities(live, provider: provider, allowsFirstSubmission: !verifyNativeWriter)
+        do {
+            return try await inspectWorkflowCapabilities(live, provider: provider, allowsFirstSubmission: !verifyNativeWriter)
+        } catch is AgentWorkflowNonInteractiveHelperProcess {
+            throw AgentWorkflowInspectionUnavailable()
+        }
     }
 
     func captureWorkflowAgentBinding(paneID: String, detected: TmuxService.DetectedAgentPane) async throws -> (binding: AgentProcessBinding, info: PaneInfo) {
@@ -660,9 +759,14 @@ extension AppCoordinator {
         var live = instance
         do {
             let invocation = try await processes.invocation(String(instance.processID), instance.processRuntimeID)
+            if live.pluginID == CodexPluginCore.pluginID, CodexPluginCore.isNonInteractiveHelperArguments(invocation.arguments) {
+                throw AgentWorkflowNonInteractiveHelperProcess()
+            }
             live.capabilityIssue = provider.workflowRuntimeIssue(cliVersion: invocation.version)
         } catch is CancellationError {
             throw CancellationError()
+        } catch is AgentWorkflowNonInteractiveHelperProcess {
+            throw AgentWorkflowNonInteractiveHelperProcess()
         } catch {
             live.capabilityIssue = "Cannot inspect this Agent's CLI: \(error.localizedDescription)"
         }
@@ -743,7 +847,8 @@ extension AppCoordinator {
             : Set(windowManager.paneStates.values.compactMap { $0.workspaceIdentity?.paneID })
         let statuses = AgentWorkflowPaneStatus.presentations(
             runs: archive.runs, hostID: archive.hostID,
-            attentionRunIDs: archive.runLevelAttentionRunIDs(livePaneIDs: livePaneIDs)
+            attentionRunIDs: archive.runLevelAttentionRunIDs(livePaneIDs: livePaneIDs),
+            backgroundWaitingInvocationIDs: archive.allBackgroundWaitingInvocationIDs()
         )
         if
             windowManager.applyWorkflowPresentation(

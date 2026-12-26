@@ -3,7 +3,7 @@ import Foundation
 /// These presets expand into ordinary, editable workflows. No scenario identifier
 /// or installation-specific Agent binding is needed by the scheduler.
 public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, Sendable {
-    public static let currentVersion = 4
+    public static let currentVersion = 6
 
     case feature
     case bugfix
@@ -95,6 +95,19 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
         }
     }
 
+    public func defaultMaximumRounds(publish: Bool = false) -> Int? {
+        switch self {
+        case .feature: 30
+        case .bugfix,
+             .refactor,
+             .performance: 20
+        case .hotfix: 10
+        case .release: publish ? 10 : nil
+        case .investigation,
+             .codeReview: nil
+        }
+    }
+
     public static func releaseVerifyPrompt(requiresArtifacts: Bool) -> String {
         let candidateOnly = "Do not publish or deploy."
         let manifest = """
@@ -182,7 +195,7 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             step("Collect evidence", "\(readOnly) Establish scope and timeline. Gather evidence and identify gaps.", discuss: true, allowsFinish: true)
             step("Test hypotheses", "\(readOnly) Test competing explanations. \(deliverable)")
         case .codeReview:
-            step("Review changes", "\(readOnly) Scope to the requested diff or range. Reuse unchanged evidence; run only read-only targeted checks (give repro steps if writes are needed). Check the strongest reason the current work is right, trace triggers and sibling/bypass paths, and report numbered P1–P3 findings with evidence. \(deliverable)")
+            step("Review changes", "\(readOnly) Scope to the requested diff or range. Reuse unchanged evidence; run only read-only targeted checks (give repro steps if writes are needed). Check the strongest reason it is right, reachable edge/concurrency/state/failure bugs and sibling/bypass paths (skip hypotheticals), and report numbered P1–P3 findings with evidence. \(deliverable)")
         case .release:
             let candidateOnly = "Do not publish or deploy."
             let scope = step("Confirm scope", "Confirm version, source range, components, channel and authorization. Summarize changes and risks. \(candidateOnly)", discuss: true, allowsFinish: true)
@@ -203,14 +216,16 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
                 append(approve, includesResult: true)
                 step("Publish once", Self.releasePublishPrompt(requiresArtifacts: requiresArtifacts))
                 step("Verify publication", "Read only. Check the actual target against approved artifacts and receipts. Report verified results, uncertainty and recovery needs. Never republish.", review: true)
-                definition.loop = .init(finalNodeID: verify, maximumRounds: 3, entryNodeID: prepare, includesResult: true, exitNodeID: approve.id)
+                if let maximumRounds = defaultMaximumRounds(publish: true) {
+                    definition.loop = .init(finalNodeID: verify, maximumRounds: maximumRounds, entryNodeID: prepare, includesResult: true, exitNodeID: approve.id)
+                }
             } else {
                 let verify = step("Verify candidate", "Independently verify scope, commit, channel, applicable signatures, artifact paths and hashes, tests, risks and rollback. \(candidateOnly) \(deliverable)", review: true, task: .textAndAttachments)
                 definition.edges.append(.init(source: scope, target: verify, includesResult: true))
             }
         case .feature:
-            step("Define acceptance", "\(baseline) Define acceptance criteria, exclusions and design. Clarify key decisions with the user. \(localOnly)", discuss: true, allowsFinish: true)
-            step("Review design", "\(readOnly) Check interactions, compatibility, failure handling and testability. Discuss blocking trade-offs with the user before handoff.", review: true, discuss: true, task: .textAndAttachments)
+            step("Define acceptance", "\(baseline) Define acceptance criteria, exclusions and the simplest in-scope design solving the root problem. Clarify key decisions with the user. \(localOnly)", discuss: true, allowsFinish: true)
+            step("Review design", "\(readOnly) First question inertia: check whether a simpler, in-scope design eliminates the root problem without expanding scope. Then check interactions, compatibility, failure handling and testability. Discuss blocking trade-offs with the user before handoff.", review: true, discuss: true, task: .textAndAttachments)
             step("Implement and verify", "Implement the agreed design. Test each acceptance criterion and report results. \(localOnly)")
         case .bugfix:
             baselineNodeID = step("Reproduce", "\(baseline) Reproduce the failure and establish its root cause. Ask for missing evidence if inconclusive. \(localOnly)", discuss: true, allowsFinish: true)
@@ -220,15 +235,15 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             step("Prepare minimal patch", "Reproduce the incident on that release. Patch only the affected path and report focused test results. \(localOnly)")
         case .refactor:
             baselineNodeID = step("Capture contract", "\(baseline) Identify observable behavior and establish compatibility checks. \(localOnly)", discuss: true, allowsFinish: true)
-            step("Refactor and compare", "Simplify without changing behavior. Compare results for identical inputs, including legacy data. Ask before changing the contract. \(localOnly)")
+            step("Refactor and compare", "Simplify by subtraction first—remove dead code, duplicate paths and needless abstractions without sacrificing clarity or error handling. Keep behavior identical across matched and legacy inputs. Ask before changing the contract. \(localOnly)")
         case .performance:
             baselineNodeID = step("Measure baseline", "\(baseline) Measure representative workloads, including failures. Identify the bottleneck with evidence. \(localOnly)", discuss: true, allowsFinish: true)
-            step("Optimize and measure", "Optimize the measured bottleneck. Retest under identical conditions. Report variability, failures and trade-offs. \(localOnly)")
+            step("Optimize and measure", "Optimize the measured bottleneck: pursue order-of-magnitude gains first (algorithm, redundant I/O, repeated work) before micro-tuning, or show measured limits when bounded by lower layers. Retest under identical conditions. Report variability, failures and trade-offs. \(localOnly)")
         }
         if group == .development {
             let review = step(
                 "Review",
-                "\(readOnly) Scope to this workflow's changes. \(reviewFocus) Reuse unchanged evidence; run read-only targeted checks (give repro steps if writes are needed). Trace triggers and sibling/bypass paths; report actionable numbered P1–P3 findings (location, trigger, evidence). On follow-ups, keep IDs, focus on open items/regressions, never re-block a Rejected item without new evidence and honor user rulings. Approve with no P1/P2 blockers.",
+                "\(readOnly) Scope to this workflow's changes. \(reviewFocus) Reuse unchanged evidence; run read-only targeted checks (give repro steps if writes are needed). Check reachable edge/concurrency/state/failure bugs and sibling/bypass paths (skip hypotheticals); report numbered P1–P3 findings (location, trigger, evidence). Follow-ups: keep IDs, focus on open items/regressions, never re-block a Rejected item without new evidence, honor user rulings. Approve with no P1/P2 blockers.",
                 review: true,
                 task: self == .feature ? .omit : .textAndAttachments,
                 taskScope: self == .feature ? nil : .firstRoundOnly
@@ -257,7 +272,9 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
             )
             definition.nodes.append(final)
             definition.edges.append(.init(source: review, target: final.id))
-            definition.loop = .init(finalNodeID: repair, maximumRounds: self == .hotfix ? 2 : 5, entryNodeID: review, exitNodeID: final.id)
+            if let maximumRounds = defaultMaximumRounds() {
+                definition.loop = .init(finalNodeID: repair, maximumRounds: maximumRounds, entryNodeID: review, exitNodeID: final.id)
+            }
         }
         try AgentWorkflowWire.validate(definition)
         return definition
@@ -266,9 +283,9 @@ public enum AgentWorkflowScenario: String, CaseIterable, Codable, Identifiable, 
     private var reviewFocus: String {
         switch self {
         case .feature: "Verify each acceptance criterion, test evidence and failure path."
-        case .bugfix: "Verify root cause, before/after results on the failing case and a normal path."
+        case .bugfix: "Verify root cause, failing-case before/after results and a normal path."
         case .hotfix: "Verify minimal scope, no unreleased changes, targeted checks and rollback."
-        case .refactor: "Verify identical behavior on matched and legacy inputs, error handling and simplification."
+        case .refactor: "Verify matched/legacy behavior equivalence, error handling and genuine simplification."
         case .performance: "Verify matched baseline/after conditions, sample sizes, failures and trade-offs."
         default: "Independently verify changes and tests."
         }

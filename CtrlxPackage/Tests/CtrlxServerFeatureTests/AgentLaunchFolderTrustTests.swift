@@ -4,6 +4,9 @@ import ConcurrencyExtras
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
+#if os(macOS)
+    import CtrlxVaultProtocol
+#endif
 import Dependencies
 import Foundation
 import Testing
@@ -1567,6 +1570,271 @@ struct AgentLaunchFolderTrustTests {
         }
         #expect(revoked.value)
         #expect(writes.value == 0)
+    }
+
+    @Test("Live Fork prompt launch uses .resume when a forked session was pre-created (e.g. Codex cross-account) and preserves it across preparation transforms")
+    func forkPromptLaunchContextDistinguishesCrossAccountCreatedSessionFromNativeFork() throws {
+        let sourceID = UUID().uuidString
+        let newID = UUID().uuidString
+        let project = "/Users/dev/project"
+
+        let created = AgentForkCreatedSession(
+            pluginID: "codex",
+            targetAccountLabel: "acct-2",
+            targetConfigRoot: "/Users/dev/.codex-2",
+            targetUsesDefaultRoot: false,
+            sessionID: newID,
+            projectPath: project,
+            recoveryCommand: "codex resume \(newID)"
+        )
+        let crossAccountLaunch = AgentForkLaunch(
+            command: LaunchCommand(
+                command: "/opt/homebrew/bin/codex",
+                args: ["resume", newID, "-C", project, "-c", #"model_provider="openai""#, "--dangerously-bypass-hook-trust"]
+            ),
+            unsetEnvironment: ["OPENAI_API_KEY"],
+            createdSession: created,
+            expectedConversationID: newID
+        )
+        let crossPrep = RoomLaunchPreparation(workingDirectory: project, fork: crossAccountLaunch)
+        #expect(crossPrep.hasCreatedSession)
+        let crossContext = try #require(AppCoordinator.forkPromptLaunch(
+            pluginID: "codex",
+            preparation: crossPrep,
+            agentLaunchPresent: true
+        ))
+        #expect(crossContext.pluginID == "codex")
+        #expect(crossContext.directory == project)
+        #expect(crossContext.mode == .resume(conversationID: newID))
+
+        let withExtraEnv = crossPrep.addingLaunchEnvironment(["CTRLX_TEST": "1"])
+        #expect(withExtraEnv.hasCreatedSession)
+        #expect(AppCoordinator.forkPromptLaunch(
+            pluginID: "codex",
+            preparation: withExtraEnv,
+            agentLaunchPresent: true
+        )?.mode == .resume(conversationID: newID))
+
+        #if os(macOS)
+            let vaultArgs = VaultLaunchSpec.buildProxyArguments(
+                pluginID: "codex",
+                providerID: "custom-api",
+                expectURL: "https://api.example.com",
+                envKey: "CUSTOM_KEY",
+                baseURLEnvKey: nil,
+                unsetKeys: ["OPENAI_API_KEY"],
+                targetCommand: "/opt/homebrew/bin/codex",
+                targetArguments: ["resume", newID, "-C", project]
+            )
+            let vaultForkLaunch = AgentForkLaunch(
+                command: LaunchCommand(command: "/Applications/CtrlX.app/Contents/Helpers/CtrlXVault", args: vaultArgs),
+                createdSession: created,
+                expectedConversationID: newID
+            )
+            let vaultPrep = RoomLaunchPreparation(workingDirectory: project, fork: vaultForkLaunch)
+                .withVaultStatusFile("/tmp/ctrlx-vault-status.json")
+            #expect(vaultPrep.hasCreatedSession)
+            #expect(AppCoordinator.forkPromptLaunch(
+                pluginID: "codex",
+                preparation: vaultPrep,
+                agentLaunchPresent: true
+            )?.mode == .resume(conversationID: newID))
+        #endif
+
+        let sameAccountLaunch = AgentForkLaunch(
+            command: LaunchCommand(
+                command: "/opt/homebrew/bin/codex",
+                args: ["fork", sourceID, "-C", project, "--dangerously-bypass-hook-trust"]
+            ),
+            expectedConversationID: sourceID
+        )
+        let samePrep = RoomLaunchPreparation(workingDirectory: project, fork: sameAccountLaunch)
+        #expect(!samePrep.hasCreatedSession)
+        let sameContext = try #require(AppCoordinator.forkPromptLaunch(
+            pluginID: "codex",
+            preparation: samePrep,
+            agentLaunchPresent: true
+        ))
+        #expect(sameContext.mode == .fork(conversationID: sourceID))
+
+        let agyCreated = AgentForkCreatedSession(
+            pluginID: "antigravity",
+            targetAccountLabel: "acct-2",
+            targetConfigRoot: "/Users/dev/.gemini-2",
+            targetUsesDefaultRoot: false,
+            sessionID: newID,
+            projectPath: project,
+            recoveryCommand: "agy --conversation \(newID)"
+        )
+        let agyForkPrep = RoomLaunchPreparation(
+            workingDirectory: project,
+            fork: AgentForkLaunch(
+                command: LaunchCommand(command: "/bin/agy", args: standaloneAgyArgs + ["--conversation", newID]),
+                createdSession: agyCreated,
+                expectedConversationID: newID
+            )
+        )
+        let agyContext = try #require(AppCoordinator.forkPromptLaunch(
+            pluginID: "antigravity",
+            preparation: agyForkPrep,
+            agentLaunchPresent: true
+        ))
+        #expect(agyContext.mode == .resume(conversationID: newID))
+        #expect(agyCore.isFolderTrustLaunch(
+            .init(executable: "/bin/agy", arguments: standaloneAgyArgs + ["--conversation", newID], version: "1.6.4", processVersion: "1.6.4"),
+            mode: agyContext.mode,
+            directory: project
+        ))
+
+        // Missing launch command or expected conversation ID never arms folder trust.
+        #expect(AppCoordinator.forkPromptLaunch(
+            pluginID: "codex",
+            preparation: crossPrep,
+            agentLaunchPresent: false
+        ) == nil)
+        let missingIDPrep = RoomLaunchPreparation(
+            workingDirectory: project,
+            fork: AgentForkLaunch(command: LaunchCommand(command: "/opt/homebrew/bin/codex", args: []))
+        )
+        #expect(AppCoordinator.forkPromptLaunch(
+            pluginID: "codex",
+            preparation: missingIDPrep,
+            agentLaunchPresent: true
+        ) == nil)
+    }
+
+    @Test(arguments: [
+        "cross-account-resume",
+        "same-account-fork",
+        "cross-account-mismatched-session",
+        "cross-account-unexpected-fork-subcommand",
+    ])
+    func codexForkMonitorAutoConfirmsCrossAccountResumeAndSameAccountFork(scenario: String) async throws {
+        let root = URL(fileURLWithPath: "/tmp/cx-codex-fork-trust-\(UUID())")
+        let project = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceID = UUID().uuidString
+        let forkedID = UUID().uuidString
+        let otherID = UUID().uuidString
+        let isSameAccount = scenario == "same-account-fork"
+
+        let forkLaunch = if isSameAccount {
+            AgentForkLaunch(
+                command: LaunchCommand(
+                    command: "/opt/homebrew/bin/codex",
+                    args: ["fork", sourceID, "-C", project.path, "--dangerously-bypass-hook-trust", "--no-daemon"]
+                ),
+                expectedConversationID: sourceID
+            )
+        } else {
+            AgentForkLaunch(
+                command: LaunchCommand(
+                    command: "/opt/homebrew/bin/codex",
+                    args: [
+                        "resume", forkedID, "-C", project.path,
+                        "-c", #"model_provider="openai""#,
+                        "-c", #"model="gpt-6.3-astra""#,
+                        "-c", #"model_reasoning_effort="max""#,
+                        "--dangerously-bypass-hook-trust",
+                        "-c", #"otel.exporter.otlp-http.endpoint="http://127.0.0.1:24318/v1/logs""#,
+                        "-c", #"otel.exporter.otlp-http.protocol="json""#,
+                        "-c", #"otel.metrics_exporter="none""#,
+                        "-c", "otel.log_user_prompt=false",
+                    ]
+                ),
+                createdSession: .init(
+                    pluginID: "codex",
+                    targetAccountLabel: "acct-2",
+                    targetConfigRoot: "/Users/dev/.codex-2",
+                    targetUsesDefaultRoot: false,
+                    sessionID: forkedID,
+                    projectPath: project.path,
+                    recoveryCommand: "codex resume \(forkedID)"
+                ),
+                expectedConversationID: forkedID
+            )
+        }
+
+        let preparation = RoomLaunchPreparation(workingDirectory: project.path, fork: forkLaunch)
+        let promptContext = try #require(AppCoordinator.forkPromptLaunch(
+            pluginID: "codex",
+            preparation: preparation,
+            agentLaunchPresent: true
+        ))
+
+        let workspace = WorkspacePaneIdentity(serverID: "1:1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let trust = await withDependencies {
+            $0[RoomDirectoryClient.self] = .liveValue
+        } operation: {
+            await OrbieResumeFolderTrust.prepareLaunch(
+                pluginID: promptContext.pluginID,
+                mode: promptContext.mode,
+                directory: promptContext.directory,
+                workspace: workspace,
+                paneID: "%72"
+            )
+        }
+        try #require(trust != nil)
+
+        let actualArgs: [String] = switch scenario {
+        case "cross-account-resume":
+            forkLaunch.command.args
+        case "same-account-fork":
+            forkLaunch.command.args
+        case "cross-account-mismatched-session":
+            ["resume", otherID, "-C", project.path, "--dangerously-bypass-hook-trust"]
+        case "cross-account-unexpected-fork-subcommand":
+            ["fork", forkedID, "-C", project.path, "--dangerously-bypass-hook-trust"]
+        default:
+            []
+        }
+
+        let binding = try #require(AgentProcessBinding(
+            paneID: "%72",
+            workspacePane: workspace,
+            detected: .init(path: project.path, pluginID: "codex", processIDs: ["92892"]),
+            runtimeID: { _ in "fork-rt" }
+        ))
+        let gate = AgentWorkflowInputGate(), claim = gate.claim(paneID: "%72")
+        let writes = LockIsolated(0)
+        await withDependencies {
+            $0[RoomDirectoryClient.self] = .liveValue
+            $0[WorkspaceAgentProcessClient.self].invocation = { _, _ in
+                .init(executable: "/opt/homebrew/bin/codex", arguments: actualArgs)
+            }
+        } operation: {
+            let monitor = AgentPromptMonitor(
+                hostID: UUID(), gate: gate, timeout: .milliseconds(250), pollInterval: .milliseconds(5),
+                provider: { _ in codexCore },
+                capture: { _ in
+                    .init(binding: binding, directory: "/private" + project.path, terminal: codexMenu(project.path))
+                },
+                validate: { _ in },
+                send: { action, _, inputClaim, checkWrite in
+                    #expect(action == .trustFolder)
+                    try gate.perform(inputClaim) {
+                        try checkWrite()
+                        writes.withValue { $0 += 1 }
+                    }
+                },
+                onFailure: { error in Issue.record("Unexpected failure: \(error)") }
+            )
+            monitor.start(
+                workspace: workspace,
+                directory: promptContext.directory,
+                claim: claim,
+                previousRuntime: nil,
+                pluginID: promptContext.pluginID,
+                folderTrust: trust
+            )
+            await monitor.wait(paneID: "%72")
+            await monitor.shutdown()
+        }
+
+        let shouldConfirm = scenario == "cross-account-resume" || scenario == "same-account-fork"
+        #expect(writes.value == (shouldConfirm ? 1 : 0))
     }
 }
 

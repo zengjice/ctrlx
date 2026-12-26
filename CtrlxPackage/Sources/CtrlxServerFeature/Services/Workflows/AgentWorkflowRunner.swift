@@ -273,7 +273,10 @@ actor AgentWorkflowRunner {
                 mutableSpec.modelSelection = initialModel
             }
             let effectiveSpec = mutableSpec
-            let resolvedDir = current.definition.resolvedWorkingDirectory(for: roleID, in: current.instances) ?? spec.workingDirectory ?? ""
+            let resolvedDir = current.pinnedAutoCreateDirectories?[roleID]
+                ?? current.definition.resolvedWorkingDirectory(for: roleID, in: current.instances)
+                ?? spec.workingDirectory
+                ?? ""
             let updatedRun: AgentWorkflowRun
             do {
                 updatedRun = try await store.update(runID: runID) { execution in

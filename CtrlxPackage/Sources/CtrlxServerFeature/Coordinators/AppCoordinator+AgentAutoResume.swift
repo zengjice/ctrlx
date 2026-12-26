@@ -1,3 +1,4 @@
+import CodexPluginCore
 import CtrlxCommon
 import CtrlxNetworking
 import CtrlxPluginProtocol
@@ -207,8 +208,23 @@ extension AppCoordinator {
         var skipped = false
         while true {
             try await validateOwnership()
-            guard
-                let observed = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) }) else {
+            let observed: AgentWorkflowInstance?
+            do {
+                observed = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) })
+            } catch is AgentWorkflowCatalogChanged {
+                if let deadline, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                return skipped
+            } catch is AgentWorkflowInspectionUnavailable {
+                if let deadline, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(100))
+                    continue
+                }
+                return skipped
+            }
+            guard let observed else {
                 return skipped
             }
             if await windowManager.reconcileAbortedOrFailedTurns(forPane: instance.paneID) {
@@ -248,8 +264,13 @@ extension AppCoordinator {
                         validate: { [weak self] in
                             guard let self else { throw CancellationError() }
                             try await validateOwnership()
-                            guard
-                                let current = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) }) else {
+                            let current: AgentWorkflowInstance?
+                            do {
+                                current = try await agentRuntimeCatalog?.snapshot(refresh: true).first(where: { $0.matchesBinding(instance) })
+                            } catch is AgentWorkflowCatalogChanged {
+                                throw AgentWorkflowInspectionUnavailable()
+                            }
+                            guard let current else {
                                 throw AgentWorkflowInspectionUnavailable()
                             }
                             let live = try await inspectLive(current)
@@ -457,9 +478,10 @@ extension AppCoordinator {
                 guard let self else { throw CancellationError() }
                 return try await agentRuntimeCatalog?.snapshot(refresh: true) ?? []
             },
-            inspect: { [weak self] candidate in
+            inspectStartup: { [weak self] candidate in
                 guard let self else { throw CancellationError() }
-                return try await inspectWorkflowInput(candidate)
+                let detailed = try await inspectWorkflowInputDetailed(candidate)
+                return .init(instance: detailed.instance, isStartupSplashSkeleton: detailed.isStartupSplashSkeleton)
             }
         )
         try await resumed()
@@ -602,6 +624,19 @@ extension AppCoordinator {
         let captured: (binding: AgentProcessBinding, info: PaneInfo)
         do { captured = try await captureAgentBinding(paneID: paneID, detected: current) }
         catch is AgentForkError { throw AgentWorkflowInspectionUnavailable() }
+        if captured.binding.pluginID == CodexPluginCore.pluginID {
+            @Dependency(WorkspaceAgentProcessClient.self) var processes
+            guard let arguments = await processes.arguments(captured.binding.processID, captured.binding.runtimeID) else {
+                throw AgentWorkflowInspectionUnavailable()
+            }
+            if CodexPluginCore.isNonInteractiveHelperArguments(arguments) {
+                return nil
+            }
+            @Dependency(AgentSessionIdentityClient.self) var identities
+            guard identities.runtimeID(captured.binding.processID) == captured.binding.runtimeID else {
+                throw AgentWorkflowInspectionUnavailable()
+            }
+        }
         let terminal = try await tmuxService.captureAgentTerminal(paneID: paneID, identity: captured.binding.workspacePane)
         return .init(binding: captured.binding, directory: captured.info.currentPath, terminal: terminal)
     }

@@ -89,6 +89,8 @@ public struct WorkflowPaneStatusLabel: View {
         var parts: [String] = []
         if let attention = attentionLabel(for: status) {
             parts.append(attention)
+        } else if [.running, .finishing].contains(status.status), status.waitingForBackgroundWork == true {
+            parts.append("Waiting on background")
         }
         if !status.name.isEmpty {
             parts.append(status.name)
@@ -271,8 +273,11 @@ public extension AgentWorkflowRunState {
         if summary.status == .running, summary.awaitingStepCompletion == true {
             return "Waiting for reply"
         }
-        if summary.status == .running, summary.stalledStep == true {
+        if [.running, .finishing].contains(summary.status), summary.stalledStep == true {
             return "May be stuck"
+        }
+        if [.running, .finishing].contains(summary.status), summary.waitingForBackgroundWork == true {
+            return "Waiting on background"
         }
         if
             !summary.status.isTerminal, summary.status != .paused,

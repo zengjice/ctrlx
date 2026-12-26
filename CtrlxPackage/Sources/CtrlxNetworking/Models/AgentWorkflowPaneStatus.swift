@@ -14,9 +14,17 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
     public let canContinueInterruptedStep: Bool?
     public let awaitingStepCompletion: Bool?
     public let stalled: Bool?
+    public let waitingForBackgroundWork: Bool?
     public let requiresApproval: Bool?
+    public let canCheckStalledProgress: Bool?
 
-    public init(run: AgentWorkflowRun, hostID: UUID, needsAttention: Bool = false, paneID: UUID? = nil) {
+    public init(
+        run: AgentWorkflowRun,
+        hostID: UUID,
+        needsAttention: Bool = false,
+        paneID: UUID? = nil,
+        backgroundWaitingInvocationIDs: Set<UUID> = []
+    ) {
         self.hostID = hostID
         self.runID = run.id
         self.name = run.definition.name
@@ -32,7 +40,18 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         let isStalled = !awaiting && !matchingStalled.isEmpty
         self.awaitingStepCompletion = awaiting ? true : nil
         self.stalled = isStalled ? true : nil
+        let isWaitingForBackground = [.running, .finishing].contains(run.status) && run.invocations.contains { call in
+            call.round == run.round
+                && call.status == .running
+                && call.stepTurn?.stopped != true
+                && backgroundWaitingInvocationIDs.contains(call.id)
+                && (paneID == nil || run.instance(for: call)?.workspacePane.paneID == paneID)
+        }
+        self.waitingForBackgroundWork = (!awaiting && !isStalled && isWaitingForBackground) ? true : nil
         self.requiresApproval = isStalled && matchingStalled.allSatisfy { run.definition.requiresApproval($0.nodeID) } ? true : nil
+        self.canCheckStalledProgress = isStalled
+            ? matchingStalled.contains(where: { run.canCheckProgress(for: $0) })
+            : nil
         self.needsAttention = needsAttention || awaiting || isStalled
         let current = run.invocations.filter { $0.round == run.round }
         self.canContinueInterruptedStep = run.status == .paused && current.contains { call in
@@ -49,8 +68,21 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
 
     public var title: String {
         switch status {
-        case .running: verifying ? "Verifying" : (awaitingStepCompletion == true ? "Waiting for reply" : (stalled == true ? "May be stuck" : (needsAttention ? "Needs attention" : "Running")))
-        case .finishing: needsAttention ? "Needs attention" : "Finishing"
+        case .running,
+             .finishing:
+            if awaitingStepCompletion == true {
+                "Waiting for reply"
+            } else if stalled == true {
+                "May be stuck"
+            } else if needsAttention {
+                "Needs attention"
+            } else if waitingForBackgroundWork == true {
+                "Waiting on background"
+            } else if verifying {
+                "Verifying"
+            } else {
+                status == .finishing ? "Finishing" : "Running"
+            }
         case .paused: needsAttention ? "Needs attention" : "Paused"
         case .completed: "Completed"
         case .ended: "Ended"
@@ -61,12 +93,23 @@ public struct AgentWorkflowPaneStatus: Codable, Equatable, Sendable {
         ([name, "Round \(round)"] + (nodeName.map { [$0] } ?? [])).joined(separator: " · ")
     }
 
-    public static func presentations(runs: [AgentWorkflowRun], hostID: UUID, attentionRunIDs: Set<UUID>) -> [WorkspacePaneIdentity: Self] {
+    public static func presentations(
+        runs: [AgentWorkflowRun],
+        hostID: UUID,
+        attentionRunIDs: Set<UUID>,
+        backgroundWaitingInvocationIDs: Set<UUID> = []
+    ) -> [WorkspacePaneIdentity: Self] {
         var statuses: [WorkspacePaneIdentity: Self] = [:]
         for run in runs.sorted(by: { $0.createdAt > $1.createdAt }) {
             for instance in run.instances {
                 guard !statuses.keys.contains(where: { $0.isSamePane(as: instance.workspacePane) }) else { continue }
-                statuses[instance.workspacePane] = .init(run: run, hostID: hostID, needsAttention: attentionRunIDs.contains(run.id), paneID: instance.workspacePane.paneID)
+                statuses[instance.workspacePane] = .init(
+                    run: run,
+                    hostID: hostID,
+                    needsAttention: attentionRunIDs.contains(run.id),
+                    paneID: instance.workspacePane.paneID,
+                    backgroundWaitingInvocationIDs: backgroundWaitingInvocationIDs
+                )
             }
         }
         return statuses

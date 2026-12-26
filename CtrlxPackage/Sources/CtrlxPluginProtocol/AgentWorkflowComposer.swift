@@ -16,8 +16,11 @@ public struct AgentWorkflowComposer: Sendable {
     public let placeholderPrefix: String?
     public let placeholderForeground: UInt8?
     public let coloredPlaceholders: [String]
+    public let startupBannerPrefix: String?
+    public let startupHeaderBusyLine: String?
+    public let startupBodyBusyLines: [String]
 
-    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil, coloredPlaceholders: [String] = [], allowsTitleInTopRule: Bool = false, usesMediaSummary: Bool = false) {
+    public init(prompt: String, dimPlaceholder: String? = nil, allowsAnyDimPlaceholder: Bool = false, enclosedByRules: Bool = false, enclosedByLeftBorder: Bool = false, drawsInverseCursor: Bool = false, pendingInputHints: [String] = [], allowsLeadingWhitespace: Bool = false, placeholderPrefix: String? = nil, placeholderForeground: UInt8? = nil, coloredPlaceholders: [String] = [], allowsTitleInTopRule: Bool = false, usesMediaSummary: Bool = false, startupBannerPrefix: String? = nil, startupHeaderBusyLine: String? = nil, startupBodyBusyLines: [String] = []) {
         self.usesMediaSummary = usesMediaSummary
         self.prompt = prompt
         self.dimPlaceholder = dimPlaceholder
@@ -31,5 +34,8 @@ public struct AgentWorkflowComposer: Sendable {
         self.placeholderPrefix = placeholderPrefix
         self.placeholderForeground = placeholderForeground
         self.coloredPlaceholders = coloredPlaceholders
+        self.startupBannerPrefix = startupBannerPrefix
+        self.startupHeaderBusyLine = startupHeaderBusyLine
+        self.startupBodyBusyLines = startupBodyBusyLines
     }
 }

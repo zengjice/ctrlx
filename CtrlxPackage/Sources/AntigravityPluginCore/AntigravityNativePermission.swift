@@ -25,20 +25,35 @@ struct AntigravityNativePermissionContext: Sendable {
     }
 }
 
+enum AntigravityNativePromptMatch: Sendable, Equatable {
+    case matched
+    case mismatched
+    case unverifiable
+}
+
+enum AntigravityNativeStepState: Sendable, Equatable {
+    case settled
+    case pending(generation: Int, visiblePrompt: AntigravityNativePromptMatch)
+}
+
 @DependencyClient
 struct AntigravityNativePermissionClient: Sendable {
     var isAutoReview: @Sendable (AntigravityNativePermissionContext, [String]) async -> Bool = { _, _ in false }
     var isSettled: @Sendable (AntigravityNativePermissionContext) async -> Bool = { _ in false }
+    var stepState: @Sendable (AntigravityNativePermissionContext, [String]) async -> AntigravityNativeStepState? = { _, _ in nil }
 }
 
 extension AntigravityNativePermissionClient: DependencyKey {
-    static let testValue = Self(isAutoReview: { _, _ in false }, isSettled: { _ in false })
+    static let testValue = Self(isAutoReview: { _, _ in false }, isSettled: { _ in false }, stepState: { _, _ in nil })
     static let liveValue = Self(isAutoReview: { context, lines in
         guard let payload = readStep(context, solePendingPermission: true) else { return false }
         return AntigravityNativePermission.isAutoReview(payload, context: context, lines: lines)
     }, isSettled: { context in
         guard let payload = readStep(context) else { return false }
         return AntigravityNativePermission.isSettled(payload, context: context)
+    }, stepState: { context, lines in
+        guard let payload = readStep(context) else { return nil }
+        return AntigravityNativePermission.stepState(payload, context: context, lines: lines)
     })
 
     private static func readStep(_ context: AntigravityNativePermissionContext, solePendingPermission: Bool = false) -> Data? {
@@ -77,7 +92,128 @@ enum AntigravityNativePermission {
     static func isSettled(_ data: Data, context: AntigravityNativePermissionContext) -> Bool {
         guard let step = matchingStep(data, context: context) else { return false }
         // An interrupted tool can persist CANCELED (6) without PostToolUse or Stop.
-        return step.integer(4).map { [3, 6, 7].contains($0) } == true || step.message(147)?.values[2] != nil
+        if step.integer(4).map({ [3, 6, 7].contains($0) }) == true {
+            return true
+        }
+        guard step.values[56] == nil, let completed = step.values[147], !completed.isEmpty else { return false }
+        return completed.allSatisfy { AntigravityNativeFields($0)?.values[2] != nil }
+    }
+
+    /// Evaluates settled state, 0-based interaction generation (count of answered `147` entries),
+    /// and whether the active native pending prompt matches the currently visible terminal lines
+    /// from one atomic step snapshot. Returns `nil` when non-matching, non-waiting, or unreadable.
+    static func stepState(_ data: Data, context: AntigravityNativePermissionContext, lines: [String]) -> AntigravityNativeStepState? {
+        if isSettled(data, context: context) {
+            return .settled
+        }
+        guard let step = matchingStep(data, context: context), step.integer(4) == 9 else { return nil }
+        let completed = step.values[147] ?? []
+        var answered = 0
+        var unansweredLegacy: [Data] = []
+        for entry in completed {
+            guard let fields = AntigravityNativeFields(entry) else { return nil }
+            if fields.values[2] != nil {
+                answered += 1
+            } else {
+                unansweredLegacy.append(entry)
+            }
+        }
+        guard step.values[56] != nil || !unansweredLegacy.isEmpty else { return nil }
+        let visiblePrompt = visiblePromptMatch(
+            in: step,
+            unansweredLegacy: unansweredLegacy,
+            context: context,
+            lines: lines
+        )
+        return .pending(generation: answered, visiblePrompt: visiblePrompt)
+    }
+
+    private static func visiblePromptMatch(
+        in step: AntigravityNativeFields,
+        unansweredLegacy: [Data],
+        context: AntigravityNativePermissionContext,
+        lines: [String]
+    ) -> AntigravityNativePromptMatch {
+        guard !lines.isEmpty, context.tool == "run_command" else { return .unverifiable }
+        let prompt: AntigravityNativeFields
+        if step.values[56] != nil {
+            guard
+                unansweredLegacy.isEmpty,
+                let interaction = step.message(56),
+                let active = permissionPrompt(in: interaction) else { return .unverifiable }
+            prompt = active
+        } else {
+            guard
+                unansweredLegacy.count == 1,
+                let confirmation = AntigravityNativeFields(unansweredLegacy[0]),
+                confirmation.values[2] == nil,
+                let interaction = confirmation.message(1),
+                let active = permissionPrompt(in: interaction) else { return .unverifiable }
+            prompt = active
+        }
+        guard
+            let resource = prompt.message(1),
+            resource.text(1) == "command",
+            let command = resource.text(2), !command.isEmpty else { return .unverifiable }
+        let trimmed = lines.map { String($0.reversed().drop(while: { $0 == " " }).reversed()) }
+        guard
+            let marker = trimmed.lastIndex(where: { $0 == "Requesting permission for:" }),
+            let end = trimmed[(marker + 1)...].firstIndex(where: { $0 == "Run this command?" }) else { return .unverifiable }
+
+        let commandSection = Array(trimmed[(marker + 1)..<end])
+        let activeCommandLines: [String] = if let fullMarker = commandSection.lastIndex(where: { $0 == "Full command:" }) {
+            Array(commandSection[(fullMarker + 1)...])
+        } else {
+            commandSection
+        }
+        let commandMatch: AntigravityNativePromptMatch = if !command.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) {
+            .unverifiable
+        } else if matchesCommandSection(command, lines: commandSection) {
+            .matched
+        } else if activeCommandLines.contains(where: { $0.contains("…") }) {
+            .unverifiable
+        } else {
+            .mismatched
+        }
+
+        let reason = prompt.text(4).flatMap { $0.isEmpty ? nil : $0 }
+        let reasonMatch: AntigravityNativePromptMatch
+        if let reason {
+            if !reason.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) {
+                reasonMatch = .unverifiable
+            } else if let reasonStart = trimmed[..<marker].lastIndex(where: { $0.hasPrefix("Reason: ") }) {
+                let reasonLines = Array(trimmed[reasonStart..<marker])
+                if matchesReason(reason, lines: reasonLines) {
+                    reasonMatch = .matched
+                } else if reasonLines.contains(where: { $0.contains("…") }) {
+                    reasonMatch = .unverifiable
+                } else {
+                    reasonMatch = .mismatched
+                }
+            } else {
+                reasonMatch = .mismatched
+            }
+        } else {
+            // A reasonless native prompt must not match a stale terminal frame displaying a prior Reason block.
+            var hasPriorReason = false
+            var headerIndex = marker - 1
+            while headerIndex >= 0, !trimmed[headerIndex].isEmpty {
+                if trimmed[headerIndex].hasPrefix("Reason: ") {
+                    hasPriorReason = true
+                    break
+                }
+                headerIndex -= 1
+            }
+            reasonMatch = hasPriorReason ? .mismatched : .matched
+        }
+
+        if commandMatch == .mismatched || reasonMatch == .mismatched {
+            return .mismatched
+        }
+        if commandMatch == .matched, reasonMatch == .matched {
+            return .matched
+        }
+        return .unverifiable
     }
 
     private static func matchingStep(_ data: Data, context: AntigravityNativePermissionContext) -> AntigravityNativeFields? {
@@ -101,14 +237,31 @@ enum AntigravityNativePermission {
             let args = try? JSONSerialization.jsonObject(with: arguments) as? [String: Any],
             let command = args["CommandLine"] as? String, !command.isEmpty,
             let origin = metadata.message(20), origin.integer(2) == UInt64(context.step), origin.text(4) == context.conversationID,
-            let confirmation = step.message(147), confirmation.values[2] == nil,
-            let prompt = confirmation.message(1)?.message(21), let resource = prompt.message(1),
+            let prompt = pendingCommandPrompt(in: step), let resource = prompt.message(1),
             resource.text(1) == "command", resource.text(2) == command,
             prompt.message(6)?.integer(1) == 5, let reason = prompt.text(4), !reason.isEmpty,
             let decisions = metadata.values[34], decisions.count == 2,
             let first = AntigravityNativeFields(decisions[0]), first.text(4) == "auto_approve",
             let last = AntigravityNativeFields(decisions[1]), last.text(4) == "ask", last.text(5) == reason else { return false }
         return matchesCommand(command, reason: reason, lines: lines)
+    }
+
+    /// Native step format 0 stores live pending interactions in `requested_interaction` (56),
+    /// while legacy records/fixtures store an unanswered `completed_interactions` entry (147, no response 2).
+    /// Ambiguous records carrying both fields, repeated pending fields, or conflicting `oneof` interaction
+    /// fields stay manual.
+    private static func pendingCommandPrompt(in step: AntigravityNativeFields) -> AntigravityNativeFields? {
+        if step.values[56] != nil {
+            guard step.values[147] == nil, let interaction = step.message(56) else { return nil }
+            return permissionPrompt(in: interaction)
+        }
+        guard let confirmation = step.message(147), confirmation.values[2] == nil, let interaction = confirmation.message(1) else { return nil }
+        return permissionPrompt(in: interaction)
+    }
+
+    private static func permissionPrompt(in interaction: AntigravityNativeFields) -> AntigravityNativeFields? {
+        guard interaction.fieldCount == 1 else { return nil }
+        return interaction.message(21)
     }
 
     /// Match the complete visible command, allowing native display wrapping only.

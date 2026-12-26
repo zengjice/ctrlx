@@ -128,11 +128,15 @@ extension AppCoordinator {
                 unavailableReason: readiness.launchIssue
             ))
         }
-        var seen: Set<UUID> = []
-        let sessions = tmuxService.panes.compactMap { pane -> AgentWorkflowLaunchCatalog.Session? in
-            guard let identity = pane.workspaceIdentity, seen.insert(identity.sessionID).inserted else { return nil }
-            return .init(name: pane.sessionName, identity: identity, directory: pane.currentPath)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let sessionPanes: [PaneInfo]
+        if refresh {
+            sessionPanes = try await tmuxService.readWorkspacePanes()
+        } else if let liveRoutes = try? await tmuxService.readWorkspacePanes() {
+            sessionPanes = liveRoutes
+        } else {
+            sessionPanes = tmuxService.panes
+        }
+        let sessions = Self.workflowLaunchSessions(from: sessionPanes)
 
         var models: [AgentModelOption]?
         var modelsUnavailableReason: String?
@@ -158,14 +162,85 @@ extension AppCoordinator {
         )
     }
 
+    static func workflowLaunchSessions(from panes: [PaneInfo]) -> [AgentWorkflowLaunchCatalog.Session] {
+        var seen: Set<AgentWorkflowSessionReference> = []
+        return panes.compactMap { pane -> AgentWorkflowLaunchCatalog.Session? in
+            guard let identity = pane.workspaceIdentity else { return nil }
+            let ref = AgentWorkflowSessionReference(identity)
+            guard seen.insert(ref).inserted else { return nil }
+            return .init(name: pane.sessionName, identity: identity, directory: pane.currentPath)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    static func workflowLivePaneSnapshot(from panes: [PaneInfo]) -> AgentWorkflowLivePaneSnapshot {
+        var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+        for session in workflowLaunchSessions(from: panes) {
+            sessionDirectories[AgentWorkflowSessionReference(session.identity)] = session.directory
+        }
+        var paneDirectories: [AgentWorkflowLivePaneSnapshot.PaneKey: String] = [:]
+        for pane in panes {
+            guard let identity = pane.workspaceIdentity else { continue }
+            let key = AgentWorkflowLivePaneSnapshot.PaneKey(workspacePane: identity, paneID: pane.paneId)
+            if paneDirectories[key] == nil {
+                paneDirectories[key] = pane.currentPath
+            }
+        }
+        return AgentWorkflowLivePaneSnapshot(
+            sessionDirectories: sessionDirectories,
+            paneDirectories: paneDirectories
+        )
+    }
+
+    func workflowLivePaneSnapshot() async throws -> AgentWorkflowLivePaneSnapshot {
+        let livePanes: [PaneInfo]
+        do {
+            livePanes = try await tmuxService.readWorkspacePanes()
+        } catch {
+            throw AgentWorkflowStartRejection(
+                "Could not verify live Room working directories from tmux (\(error.localizedDescription)). Retry once tmux responds."
+            )
+        }
+        return Self.workflowLivePaneSnapshot(from: livePanes)
+    }
+
     func validateWorkflowAutoCreateRoles(
         _ definition: AgentWorkflowDefinition,
-        instances: [AgentWorkflowInstance]
+        instances: [AgentWorkflowInstance],
+        panes: [PaneInfo]? = nil
     ) async throws -> [UUID: AgentWorkflowCapabilities] {
         guard let specs = definition.agentLaunchSpecs, !specs.isEmpty else { return [:] }
-        @Dependency(RoomDirectoryClient.self) var directories
-        var capabilitiesByRole: [UUID: AgentWorkflowCapabilities] = [:]
         let usedRoleIDs = definition.agentInstanceIDs
+        let needsLivePanes = panes == nil && definition.agents.contains { role in
+            guard usedRoleIDs.contains(role.id), let spec = specs[role.id] else { return false }
+            switch spec.destination {
+            case .existingRoom:
+                return true
+            case .followBoundRole:
+                if case .existingRoom = definition.followDestinationSource(for: role.id, in: instances) {
+                    return true
+                }
+                return false
+            case .newRoom:
+                return false
+            }
+        }
+        let livePanes: [PaneInfo]
+        if let panes {
+            livePanes = panes
+        } else if needsLivePanes {
+            do {
+                livePanes = try await tmuxService.readWorkspacePanes()
+            } catch {
+                throw AgentWorkflowStartRejection(
+                    "Could not verify live Room state from tmux (\(error.localizedDescription)). Retry once tmux responds."
+                )
+            }
+        } else {
+            livePanes = tmuxService.panes
+        }
+        @Dependency(RoomDirectoryClient.self) var directories
+        let workflowTargetDir = definition.normalizedWorkingDirectoryInput
+        var capabilitiesByRole: [UUID: AgentWorkflowCapabilities] = [:]
         for role in definition.agents where usedRoleIDs.contains(role.id) {
             guard let spec = specs[role.id] else { continue }
             guard
@@ -205,9 +280,10 @@ extension AppCoordinator {
                     throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                 }
             }
+            let explicitOrTargetDir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? workflowTargetDir
             switch spec.destination {
             case .followBoundRole:
-                if let explicit = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                if let explicit = explicitOrTargetDir {
                     do {
                         _ = try await directories.resolve(explicit)
                     } catch {
@@ -222,7 +298,7 @@ extension AppCoordinator {
                         break
                     case let .existingRoom(sessionRef, otherDir):
                         guard
-                            let pane = tmuxService.panes.first(where: {
+                            let pane = livePanes.first(where: {
                                 $0.workspaceIdentity?.serverID == sessionRef.serverID && $0.workspaceIdentity?.sessionID == sessionRef.sessionID
                             }) else {
                             throw AgentWorkflowStartRejection("\(role.name): The room referenced by the followed role is no longer available.")
@@ -245,19 +321,18 @@ extension AppCoordinator {
                     throw AgentWorkflowStartRejection("\(role.name): Choose an existing room before starting.")
                 }
                 guard
-                    let pane = tmuxService.panes.first(where: {
+                    let pane = livePanes.first(where: {
                         $0.workspaceIdentity?.serverID == sessionRef.serverID && $0.workspaceIdentity?.sessionID == sessionRef.sessionID
                     }) else {
                     throw AgentWorkflowStartRejection("\(role.name): The configured room is no longer available. Choose another room or switch to New room.")
                 }
-                let dir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
                 do {
-                    _ = try await directories.resolve((dir?.isEmpty == false ? dir! : pane.currentPath))
+                    _ = try await directories.resolve(explicitOrTargetDir ?? pane.currentPath)
                 } catch {
                     throw AgentWorkflowStartRejection("\(role.name): \(error.localizedDescription)")
                 }
             case .newRoom:
-                guard let dir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty else {
+                guard let dir = explicitOrTargetDir else {
                     throw AgentWorkflowStartRejection("\(role.name): Specify a working directory for the new room.")
                 }
                 do {
@@ -276,6 +351,8 @@ extension AppCoordinator {
         roleID: UUID,
         spec: AgentWorkflowAgentLaunchSpec,
         record: AgentWorkflowProvisionedRole,
+        readyComposerSettleDelay: Duration = AgentStartupComposerSettleTracker.defaultDelay,
+        readinessPollInterval: Duration = .seconds(1),
         verifyBeforeLaunch: @escaping @Sendable () async throws -> Void = { },
         onPaneCreated: @escaping @Sendable (String, String, String?) async throws -> Void
     ) async throws -> AgentWorkflowProvisionedResult {
@@ -288,6 +365,7 @@ extension AppCoordinator {
             throw AgentWorkflowError("The Host changed while launching \(roleName).")
         }
 
+        let pinnedDirectory = run.pinnedAutoCreateDirectories?[roleID]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
         // Authoritative atomic tmux lookup: distinguishes confirmed absence from query
         // failures or ambiguous matches so restarts/Continue never spawn duplicate Agents.
         let lookup = try await lookupExistingWorkflowPane(
@@ -299,6 +377,11 @@ extension AppCoordinator {
         var targetServerID: String?
         switch lookup {
         case let .found(match):
+            try AgentWorkflowExecution.verifyPinnedDirectory(
+                roleName: roleName,
+                actualDirectory: match.workingDirectory,
+                pinnedDirectory: pinnedDirectory
+            )
             targetPaneID = match.paneID
             targetServerID = match.serverID
             if record.paneID != match.paneID || record.serverID != match.serverID {
@@ -344,16 +427,36 @@ extension AppCoordinator {
                 workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchIDEnvKey] = record.creationID.uuidString
                 workflowLaunchEnv[WorkflowProvisionedPaneLookup.launchModelEnvKey] = encoded
             }
-            let resolved = try resolveWorkflowLaunchDestination(run: run, roleID: roleID, roleName: roleName, spec: spec)
+            let provisioningPanes: [PaneInfo]? = switch spec.destination {
+            case .existingRoom,
+                 .followBoundRole:
+                try? await tmuxService.readWorkspacePanes()
+            case .newRoom:
+                nil
+            }
+            let resolved = try resolveWorkflowLaunchDestination(
+                run: run,
+                roleID: roleID,
+                roleName: roleName,
+                spec: spec,
+                panes: provisioningPanes
+            )
             let shortcutDefaults = newAgentModelShortcuts(pluginID: spec.pluginID, providerID: spec.providerID)
             let createdPaneID: String
             let createdServerID: String
             let createdDir: String?
             try await verifyBeforeLaunch()
             if let session = resolved.session {
+                @Dependency(RoomDirectoryClient.self) var directories
+                let verifiedDir: String
+                do {
+                    verifiedDir = try await directories.resolve(resolved.workingDirectory)
+                } catch {
+                    throw AgentWorkflowError("\(roleName): The pinned start directory is unavailable (\(error.localizedDescription)).")
+                }
                 let request = CreateTmuxWindow(
                     sessionName: session.sessionName,
-                    workingDirectory: resolved.workingDirectory,
+                    workingDirectory: verifiedDir,
                     pluginID: spec.pluginID,
                     providerID: spec.providerID,
                     windowName: roleName,
@@ -371,7 +474,7 @@ extension AppCoordinator {
                     beforeCreate: verifyBeforeLaunch
                 )
                 createdServerID = session.identity.serverID
-                createdDir = resolved.workingDirectory
+                createdDir = verifiedDir
             } else {
                 let prepared = try await RoomLaunchPreparation.prepare(
                     path: resolved.workingDirectory,
@@ -422,17 +525,49 @@ extension AppCoordinator {
         }
         let expected = AgentWorkflowCreatedAgent(paneID: paneID, scope: .init(hostID: hostID, serverID: serverID), pluginID: spec.pluginID)
         let deadline = Date().addingTimeInterval(45)
+        var startupReadiness = AgentStartupComposerSettleTracker(delay: readyComposerSettleDelay)
         var lastIssue: String?
         while Date() < deadline {
             try Task.checkCancellation()
             try await verifyBeforeLaunch()
-            let catalog = try await service.refreshInstancesCatalog()
-            if let match = catalog.first(where: { expected.matches($0) }) {
-                if let issue = match.capabilityIssue {
-                    throw AgentWorkflowError("\(roleName) (\(match.displayName)): \(issue)")
+            let entries: [AgentRuntimeCatalog.SnapshotEntry]
+            do {
+                entries = try await service.refreshInstancesCatalogEntries()
+            } catch let changed as AgentWorkflowCatalogChanged {
+                if
+                    let observed = changed.observedByPane[paneID],
+                    startupReadiness.recordObservedProcess(
+                        processID: observed.processID,
+                        processRuntimeID: observed.processRuntimeID
+                    ) == .processChanged {
+                    throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
                 }
+                startupReadiness.reset()
+                lastIssue = "Re-verifying the Agent's startup state."
+                let sleepDuration: Duration = min(readinessPollInterval, .milliseconds(250))
+                try await Task.sleep(for: sleepDuration)
+                continue
+            }
+            if let entry = entries.first(where: { expected.matches($0.instance) }) {
+                let match = entry.instance
                 let hasConversation = !match.conversationID.isEmpty || AgentWorkflowBridgeEvidence.createsConversationOnFirstInput(pluginID: match.pluginID)
-                if match.readiness == .ready, hasConversation, (match.capabilities?.maximumInputBytes ?? 0) > 0 {
+                let readyForProvision = match.capabilityIssue == nil && match.readiness == .ready && hasConversation && (match.capabilities?.maximumInputBytes ?? 0) > 0
+                let observedReadiness: AgentWorkflowReadiness = readyForProvision ? .ready : .unavailable
+                switch startupReadiness.observeForReadinessWait(
+                    processID: match.processID,
+                    processRuntimeID: match.processRuntimeID,
+                    readiness: observedReadiness,
+                    isStartupSplashSkeleton: entry.isStartupSplashSkeleton,
+                    canPinProcess: match.capabilityIssue == nil
+                ) {
+                case .processChanged:
+                    throw AgentWorkflowError("\(roleName): The newly created Agent process changed before becoming ready. Check its tab, then click Continue.")
+                case .settled:
+                    try AgentWorkflowExecution.verifyPinnedDirectory(
+                        roleName: roleName,
+                        actualDirectory: match.workingDirectory,
+                        pinnedDirectory: pinnedDirectory
+                    )
                     // Verify process-bound launch evidence directly from the live OS process
                     // environment (`KERN_PROCARGS2`) so a manually restarted replacement process
                     // in the same pane can never inherit the initial launch model bypass.
@@ -443,9 +578,16 @@ extension AppCoordinator {
                         expectedCreationID: record.creationID
                     )
                     return AgentWorkflowProvisionedResult(instance: match, launchedModelSelection: verifiedModel)
+                case .settlingSplash:
+                    lastIssue = "Waiting for the Agent startup prompt to settle."
+                case .notReady:
+                    if let issue = match.capabilityIssue {
+                        throw AgentWorkflowError("\(roleName) (\(match.displayName)): \(issue)")
+                    }
+                    lastIssue = match.inputIssue ?? match.readiness.rawValue
                 }
-                lastIssue = match.inputIssue ?? match.readiness.rawValue
             } else {
+                startupReadiness.reset()
                 _ = await tmuxService.refreshPanes()
                 if
                     tmuxService.hasAuthoritativePaneSnapshot,
@@ -453,7 +595,10 @@ extension AppCoordinator {
                     throw AgentWorkflowError("\(roleName): The newly created Agent tab closed before becoming ready.")
                 }
             }
-            try await Task.sleep(for: .seconds(1))
+            let sleepDuration: Duration = startupReadiness.isSettlingSplash
+                ? min(readinessPollInterval, .milliseconds(250))
+                : readinessPollInterval
+            try await Task.sleep(for: sleepDuration)
         }
         let detail = lastIssue.map { " (\($0))" } ?? ""
         throw AgentWorkflowError("\(roleName): Created \(spec.pluginID) tab in \(paneID), but the Agent is not ready yet\(detail). Complete any login or trust prompt in its terminal, then click Continue.")
@@ -474,22 +619,27 @@ extension AppCoordinator {
         )
     }
 
-    private func resolveWorkflowLaunchDestination(
+    func resolveWorkflowLaunchDestination(
         run: AgentWorkflowRun,
         roleID: UUID,
         roleName: String,
-        spec: AgentWorkflowAgentLaunchSpec
+        spec: AgentWorkflowAgentLaunchSpec,
+        panes: [PaneInfo]? = nil
     ) throws -> (session: (sessionName: String, identity: WorkspacePaneIdentity)?, workingDirectory: String, roomName: String) {
+        let livePanes = panes ?? tmuxService.panes
         let defaultRoomName = spec.roomName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? run.definition.name.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             ?? roleName
-        let explicitDir = spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let pinnedDir = run.pinnedAutoCreateDirectories?[roleID]?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        let explicitDir = pinnedDir
+            ?? spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? run.definition.normalizedWorkingDirectoryInput
         switch spec.destination {
         case .followBoundRole:
             switch run.definition.followDestinationSource(for: roleID, in: run.instances) {
             case let .boundInstance(bound):
                 if
-                    let pane = tmuxService.panes.first(where: {
+                    let pane = livePanes.first(where: {
                         $0.workspaceIdentity?.serverID == bound.workspacePane.serverID
                             && $0.workspaceIdentity?.sessionID == bound.workspacePane.sessionID
                     }),
@@ -499,7 +649,7 @@ extension AppCoordinator {
                 return (nil, explicitDir ?? bound.workingDirectory, defaultRoomName)
             case let .existingRoom(sessionRef, otherDir):
                 if
-                    let pane = tmuxService.panes.first(where: {
+                    let pane = livePanes.first(where: {
                         $0.workspaceIdentity?.serverID == sessionRef.serverID
                             && $0.workspaceIdentity?.sessionID == sessionRef.sessionID
                     }),
@@ -521,7 +671,7 @@ extension AppCoordinator {
         case .existingRoom:
             guard
                 let sessionRef = spec.session,
-                let pane = tmuxService.panes.first(where: {
+                let pane = livePanes.first(where: {
                     $0.workspaceIdentity?.serverID == sessionRef.serverID && $0.workspaceIdentity?.sessionID == sessionRef.sessionID
                 }),
                 let identity = pane.workspaceIdentity else {

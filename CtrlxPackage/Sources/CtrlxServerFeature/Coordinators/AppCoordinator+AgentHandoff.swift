@@ -360,12 +360,12 @@ extension AppCoordinator {
         guard let catalog = agentRuntimeCatalog else {
             throw AgentForkError("The Agent runtime catalog is unavailable.")
         }
-        let instances = try await catalog.snapshot(refresh: true)
+        let entries = try await catalog.snapshotEntries(refresh: true)
         guard
-            let instance = instances.first(where: { candidate in
-                candidate.paneID == paneID
-                    && candidate.pluginID == targetPluginID
-                    && (expectedWorkspacePane == nil || expectedWorkspacePane?.isSamePane(as: candidate.workspacePane) == true)
+            let entry = entries.first(where: { candidate in
+                candidate.instance.paneID == paneID
+                    && candidate.instance.pluginID == targetPluginID
+                    && (expectedWorkspacePane == nil || expectedWorkspacePane?.isSamePane(as: candidate.instance.workspacePane) == true)
             }) else {
             return AgentHandoffService.TargetDiscovery(
                 instance: nil,
@@ -373,8 +373,9 @@ extension AppCoordinator {
             )
         }
         return AgentHandoffService.TargetDiscovery(
-            instance: instance,
-            issue: instance.capabilityIssue ?? instance.inputIssue
+            instance: entry.instance,
+            issue: entry.instance.capabilityIssue ?? entry.instance.inputIssue,
+            isStartupSplashSkeleton: entry.isStartupSplashSkeleton
         )
     }
 

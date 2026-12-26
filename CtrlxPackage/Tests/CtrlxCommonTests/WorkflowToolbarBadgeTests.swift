@@ -209,6 +209,7 @@ struct WorkflowPaneStatusLabelTests {
         #expect(WorkflowPaneStatusLabel.accessibilityText(for: ended) == "Workflow · Ended · ctrlx Bugfix · Round 1")
     }
 
+    @MainActor
     @Test("Attention states prepend concise reason and preserve VoiceOver reason even while verifying")
     func attentionStatesKeepReasonAndBeatVerifying() {
         let awaiting = makeStatus(runStatus: .running, round: 1, nodeName: "Reproduce", awaitingStepCompletion: true)
@@ -279,5 +280,95 @@ struct WorkflowPaneStatusLabelTests {
         #expect(WorkflowPaneStatusLabel.badge(for: verifyingAndAwaiting) == .attention)
         #expect(WorkflowPaneStatusLabel.foregroundColor(for: verifyingAndAwaiting) == .orange)
         #expect(WorkflowPaneStatusLabel.accessibilityText(for: verifyingAndAwaiting) == "Workflow · Waiting for reply · ctrlx Bugfix · Round 1 · Review, Implement")
+
+        // Background wait stays informational blue (.running badge, .secondary color, needsAttention == false)
+        // and escalates to orange "May be stuck" once stalled.
+        var bgRun = AgentWorkflowRun(
+            definition: .init(name: "ctrlx Bugfix", hostID: hostID, nodes: [devNode], edges: [], entryNodeID: devNode.id),
+            instances: [dev], createdAt: Date(), authorizationExpiresAt: .distantFuture
+        )
+        let bgCallID = UUID()
+        var bgCall = AgentWorkflowInvocation(
+            id: bgCallID, nodeID: devNode.id, round: 1,
+            delivery: .init(runID: bgRun.id, round: 1, invocationID: bgCallID, toAgentID: dev.id, sources: [], input: .init()),
+            createdAt: Date()
+        )
+        bgCall.instance = dev
+        bgCall.status = .running
+        bgCall.nativeTurnID = "t-bg"
+        bgRun.invocations = [bgCall]
+        let bgState = AgentWorkflowRunState(bgRun, currentInstances: [dev], backgroundWaitingInvocationIDs: [bgCallID])
+        #expect(bgState.summary.waitingForBackgroundWork == true)
+        #expect(bgState.progressTitle == "Waiting on background")
+        #expect(WorkflowToolbarBadge(run: bgState, viewedCompletion: false) == .running)
+        #expect(AgentWorkflowDiagram.statusTitle(bgState.nodes[0], in: bgState) == "Waiting on background")
+
+        let bgPane = AgentWorkflowPaneStatus(run: bgRun, hostID: hostID, paneID: dev.workspacePane.paneID, backgroundWaitingInvocationIDs: [bgCallID])
+        #expect(bgPane.waitingForBackgroundWork == true && !bgPane.needsAttention)
+        #expect(WorkflowPaneStatusLabel.displayText(for: bgPane) == "Waiting on background · ctrlx Bugfix · R1 · Implement")
+        #expect(WorkflowPaneStatusLabel.badge(for: bgPane) == .running)
+        #expect(WorkflowPaneStatusLabel.foregroundColor(for: bgPane) == .secondary)
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: bgPane) == "Workflow · Waiting on background · ctrlx Bugfix · Round 1 · Implement")
+
+        // Paused run clears waitingForBackgroundWork on both summary and pane status, and exposes backgroundResultInvocation for paused `.running`.
+        bgRun.status = .paused
+        let pausedState = AgentWorkflowRunState(bgRun, currentInstances: [dev], backgroundWaitingInvocationIDs: [bgCallID])
+        #expect(pausedState.summary.waitingForBackgroundWork == nil)
+        #expect(pausedState.nodes[0].invocation?.waitingForBackgroundWork == nil)
+        var pausedResponse = AgentWorkflowResponse(hostID: hostID)
+        pausedResponse.run = pausedState
+        pausedResponse.backgroundResultInvocationIDs = [bgCallID]
+        #expect(pausedResponse.backgroundResultInvocation?.id == bgCallID)
+
+        // R7: Parallel step A waiting on background + step B awaitingAcceptance (verifying)
+        // must consistently show "Waiting on background" across Run State, Pane Status, displayText, and VoiceOver.
+        var parallelBgRun = AgentWorkflowRun(
+            definition: .init(name: "ctrlx Bugfix", hostID: hostID, nodes: [devNode, revNode], edges: [], entryNodeID: devNode.id),
+            instances: [dev, rev], createdAt: Date(), authorizationExpiresAt: .distantFuture
+        )
+        let parallelBgCallID = UUID()
+        var parallelBgCall = AgentWorkflowInvocation(
+            id: parallelBgCallID, nodeID: devNode.id, round: 1,
+            delivery: .init(runID: parallelBgRun.id, round: 1, invocationID: parallelBgCallID, toAgentID: dev.id, sources: [], input: .init()),
+            createdAt: Date()
+        )
+        parallelBgCall.instance = dev
+        parallelBgCall.status = .running
+        parallelBgCall.nativeTurnID = "t-bg-parallel"
+        parallelBgRun.invocations = [parallelBgCall, verifyingCall]
+        let parallelBgState = AgentWorkflowRunState(parallelBgRun, currentInstances: [dev, rev], backgroundWaitingInvocationIDs: [parallelBgCallID])
+        #expect(parallelBgState.summary.waitingForBackgroundWork == true)
+        #expect(parallelBgState.progressTitle == "Waiting on background")
+        let parallelBgPane = AgentWorkflowPaneStatus(
+            run: parallelBgRun, hostID: hostID, paneID: dev.workspacePane.paneID, backgroundWaitingInvocationIDs: [parallelBgCallID]
+        )
+        #expect(parallelBgPane.verifying && parallelBgPane.waitingForBackgroundWork == true)
+        #expect(parallelBgPane.title == "Waiting on background")
+        #expect(WorkflowPaneStatusLabel.displayText(for: parallelBgPane) == "Waiting on background · ctrlx Bugfix · R1 · Implement, Review")
+        #expect(WorkflowPaneStatusLabel.accessibilityText(for: parallelBgPane) == "Workflow · Waiting on background · ctrlx Bugfix · Round 1 · Implement, Review")
+
+        // R6: `.finishing` run waiting on background shows "Waiting on background" (blue),
+        // and once stalled escalates to orange "May be stuck".
+        bgRun.status = .finishing
+        let finishingBgState = AgentWorkflowRunState(bgRun, currentInstances: [dev], backgroundWaitingInvocationIDs: [bgCallID])
+        #expect(finishingBgState.summary.waitingForBackgroundWork == true)
+        #expect(finishingBgState.progressTitle == "Waiting on background")
+        #expect(AgentWorkflowDiagram.statusTitle(finishingBgState.nodes[0], in: finishingBgState) == "Waiting on background")
+        let finishingBgPane = AgentWorkflowPaneStatus(run: bgRun, hostID: hostID, paneID: dev.workspacePane.paneID, backgroundWaitingInvocationIDs: [bgCallID])
+        #expect(finishingBgPane.waitingForBackgroundWork == true && !finishingBgPane.needsAttention)
+        #expect(finishingBgPane.title == "Waiting on background")
+        #expect(WorkflowPaneStatusLabel.displayText(for: finishingBgPane) == "Waiting on background · ctrlx Bugfix · R1 · Implement")
+        #expect(WorkflowPaneStatusLabel.badge(for: finishingBgPane) == .running)
+
+        bgRun.invocations[0].stalledSince = Date()
+        bgRun.invocations[0].stallReason = "No progress while waiting on background work after a completion request."
+        let finishingStalledState = AgentWorkflowRunState(bgRun, currentInstances: [dev], backgroundWaitingInvocationIDs: [bgCallID])
+        #expect(finishingStalledState.summary.stalledStep == true)
+        #expect(finishingStalledState.progressTitle == "May be stuck")
+        let finishingStalledPane = AgentWorkflowPaneStatus(run: bgRun, hostID: hostID, paneID: dev.workspacePane.paneID, backgroundWaitingInvocationIDs: [bgCallID])
+        #expect(finishingStalledPane.stalled == true && finishingStalledPane.needsAttention)
+        #expect(finishingStalledPane.title == "May be stuck")
+        #expect(WorkflowPaneStatusLabel.badge(for: finishingStalledPane) == .attention)
+        #expect(AgentWorkflowContinuationBanner.shouldDisplay(for: finishingStalledPane))
     }
 }

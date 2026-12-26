@@ -175,6 +175,7 @@ public struct SessionStateMessage: Codable, Sendable {
     /// Host accepts bulk acknowledgement of unread completed workflows up to a
     /// snapshot watermark sequence. Optional for wire compatibility with older Hosts.
     public let supportsAcknowledgeCompletedWorkflows: Bool?
+    public let supportsWorkflowDirectoryGuard: Bool?
     /// Unread completed workflow runs on this Host. Optional for wire compatibility with older Hosts.
     public let unreadCompletedWorkflows: [AgentWorkflowCompletedAlert]?
     /// Total unread completed workflow count when larger than `unreadCompletedWorkflows`
@@ -291,6 +292,7 @@ public struct SessionStateMessage: Codable, Sendable {
         case supportsWorkflowStartAttachmentMerge
         case supportsWorkflowStartNotify
         case supportsAcknowledgeCompletedWorkflows
+        case supportsWorkflowDirectoryGuard
         case unreadCompletedWorkflows
         case unreadCompletedWorkflowCount
         case unreadCompletedWorkflowWatermark
@@ -386,6 +388,7 @@ public struct SessionStateMessage: Codable, Sendable {
         supportsWorkflowStartAttachmentMerge: Bool? = nil,
         supportsWorkflowStartNotify: Bool? = nil,
         supportsAcknowledgeCompletedWorkflows: Bool? = nil,
+        supportsWorkflowDirectoryGuard: Bool? = nil,
         unreadCompletedWorkflows: [AgentWorkflowCompletedAlert]? = nil,
         unreadCompletedWorkflowCount: Int? = nil,
         unreadCompletedWorkflowWatermark: UInt64? = nil,
@@ -480,6 +483,7 @@ public struct SessionStateMessage: Codable, Sendable {
         self.supportsWorkflowStartAttachmentMerge = supportsWorkflowStartAttachmentMerge
         self.supportsWorkflowStartNotify = supportsWorkflowStartNotify
         self.supportsAcknowledgeCompletedWorkflows = supportsAcknowledgeCompletedWorkflows
+        self.supportsWorkflowDirectoryGuard = supportsWorkflowDirectoryGuard
         self.unreadCompletedWorkflows = unreadCompletedWorkflows
         self.unreadCompletedWorkflowCount = unreadCompletedWorkflowCount
         self.unreadCompletedWorkflowWatermark = unreadCompletedWorkflowWatermark
@@ -736,6 +740,7 @@ public struct SessionStateMessage: Codable, Sendable {
             supportsWorkflowStartAttachmentMerge: supportsWorkflowStartAttachmentMerge,
             supportsWorkflowStartNotify: supportsWorkflowStartNotify,
             supportsAcknowledgeCompletedWorkflows: supportsAcknowledgeCompletedWorkflows,
+            supportsWorkflowDirectoryGuard: supportsWorkflowDirectoryGuard,
             unreadCompletedWorkflows: unreadCompletedWorkflows,
             unreadCompletedWorkflowCount: unreadCompletedWorkflowCount,
             unreadCompletedWorkflowWatermark: unreadCompletedWorkflowWatermark,

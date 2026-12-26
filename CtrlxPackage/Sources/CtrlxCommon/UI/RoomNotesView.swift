@@ -21,6 +21,8 @@ public struct RoomNotesView: View {
     let registerPresentation: (@escaping @MainActor (PresentationAction) async -> Bool) -> Void
     let close: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.calendar) private var calendar
+    @Environment(\.timeZone) private var timeZone
     @Dependency(RoomNoteClipboardClient.self) private var clipboard
     @Dependency(PreferencesService.self) private var preferences
     @Dependency(\.continuousClock) private var clock
@@ -92,8 +94,10 @@ public struct RoomNotesView: View {
     @State private var draft = RoomNoteContent()
     @State private var editorID = UUID()
     @State private var selectedIndex = 0
-    @State private var keyboardScrollRequest = 0
+    @State private var scrollSelectionNonce = 0
     @State private var gridColumns = 2
+    @State private var thumbnailCache = RoomNoteDecodedThumbnailCache()
+    @State private var reminderClockDate: Date?
     @State private var closing = false
     @State private var presented = true
     @State private var error: String?
@@ -149,6 +153,10 @@ public struct RoomNotesView: View {
 
     private var doneCount: Int {
         notes.count(where: \.isCompleted)
+    }
+
+    private var hasActiveReminder: Bool {
+        notes.contains { !$0.isCompleted && $0.reminderDate != nil }
     }
 
     private var visibleNotes: [RoomNoteSummary] {
@@ -817,49 +825,70 @@ public struct RoomNotesView: View {
     private var cardsList: some View {
         GeometryReader { geometry in
             let columns = RoomNoteCardNavigation.columns(for: geometry.size.width)
+            let currentVisible = visibleNotes
+            let colorIndexByID = Dictionary(notes.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
             VStack(spacing: 0) {
-                if visibleNotes.isEmpty {
+                if currentVisible.isEmpty {
                     emptyListView
                 } else {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            #if os(macOS)
-                                LazyVGrid(
-                                    columns: Array(repeating: GridItem(.flexible(minimum: 180), spacing: 12, alignment: .top), count: columns),
-                                    spacing: 12
-                                ) {
-                                    ForEach(Array(visibleNotes.enumerated()), id: \.element.id) { index, note in
-                                        noteCardItem(note: note, index: index, compactList: false)
-                                            .id(note.id)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 6)
-                            #else
-                                LazyVStack(spacing: 10) {
-                                    ForEach(Array(visibleNotes.enumerated()), id: \.element.id) { index, note in
-                                        noteCardItem(note: note, index: index, compactList: true)
-                                            .id(note.id)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 6)
-                            #endif
+                    #if os(macOS)
+                        let reminderDate: Date = if !showingDone, hasActiveReminder {
+                            {
+                                var resolvedCalendar = calendar
+                                resolvedCalendar.timeZone = timeZone
+                                return resolvedCalendar.startOfDay(for: reminderClockDate ?? now)
+                            }()
+                        } else {
+                            .distantPast
                         }
-                        .id(showingDone)
-                        .scrollDisabled(editing)
-                        .onChange(of: keyboardScrollRequest) { _, _ in
-                            guard !editing, visibleNotes.indices.contains(selectedIndex) else { return }
-                            let targetID = visibleNotes[selectedIndex].id
-                            if reduceMotion {
-                                proxy.scrollTo(targetID)
-                            } else {
-                                withAnimation(.easeOut(duration: 0.15)) {
-                                    proxy.scrollTo(targetID)
+                        macCardsGrid(
+                            notes: currentVisible,
+                            colorIndexByID: colorIndexByID,
+                            columns: columns,
+                            reminderNow: reminderDate
+                        )
+                        .background {
+                            if !showingDone, hasActiveReminder {
+                                TimelineView(.periodic(from: .now, by: 60)) { context in
+                                    Color.clear
+                                        .onChange(of: context.date, initial: true) { _, date in
+                                            reminderClockDate = date
+                                        }
                                 }
                             }
                         }
-                    }
+                    #else
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(spacing: 10) {
+                                    ForEach(Array(currentVisible.enumerated()), id: \.element.id) { index, note in
+                                        noteCardItem(
+                                            note: note,
+                                            index: index,
+                                            colorIndex: colorIndexByID[note.id] ?? index,
+                                            compactList: true
+                                        )
+                                        .id(note.id)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 6)
+                            }
+                            .id(showingDone)
+                            .scrollDisabled(editing)
+                            .onChange(of: scrollSelectionNonce) { _, _ in
+                                guard !editing, currentVisible.indices.contains(selectedIndex) else { return }
+                                let targetID = currentVisible[selectedIndex].id
+                                if reduceMotion {
+                                    proxy.scrollTo(targetID)
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        proxy.scrollTo(targetID)
+                                    }
+                                }
+                            }
+                        }
+                    #endif
                 }
                 listFooterBar
             }
@@ -963,75 +992,113 @@ public struct RoomNotesView: View {
         .padding(.vertical, 10)
     }
 
-    private func noteCardItem(note: RoomNoteSummary, index: Int, compactList: Bool) -> some View {
-        let isSelected = selectedIndex == index
-        let previous = previousStatus(for: note)
-        return Button { open(note) } label: {
-            AgentNoteCard(
-                note: note,
-                colorIndex: notes.firstIndex(where: { $0.id == note.id }) ?? index,
-                selected: isSelected,
-                compactList: compactList,
-                hasRevertAction: previous != nil,
-                thumbnail: access.thumbnail
+    #if os(macOS)
+        private func macCardsGrid(
+            notes currentVisible: [RoomNoteSummary],
+            colorIndexByID: [UUID: Int],
+            columns: Int,
+            reminderNow: Date
+        ) -> some View {
+            RoomNotesCollectionView(
+                configuration: .init(
+                    notes: currentVisible,
+                    colorIndexByID: colorIndexByID,
+                    showingDone: showingDone,
+                    selectedIndex: min(selectedIndex, max(0, currentVisible.count - 1)),
+                    scrollSelectionNonce: scrollSelectionNonce,
+                    columns: columns,
+                    isActive: !editing && presented && !closing,
+                    isEnabled: !editing && contentRequest == nil && !busy && !closing && !sendingToTerminal,
+                    canChangeStatus: canChangeStatus,
+                    supportsStatus: access.supportsStatus(),
+                    hasTerminalSender: terminalSender != nil,
+                    terminalAvailable: terminalSender?.isAvailable ?? false,
+                    terminalCanSendImages: terminalSender?.canSendImages() ?? false,
+                    reduceMotion: reduceMotion,
+                    reminderNow: reminderNow,
+                    calendar: calendar,
+                    timeZone: timeZone
+                ),
+                thumbnailCache: thumbnailCache,
+                callbacks: .init(
+                    fetchThumbnail: access.thumbnail,
+                    onOpen: { open($0) },
+                    onCopy: { contentRequest = .init(note: $0, purpose: .copy) },
+                    onSendToTerminal: { sendCardToTerminal($0) },
+                    onAdvance: { note in Task { await advanceStatus(note) } },
+                    onRevert: { note in Task { await revertStatus(note) } },
+                    onDelete: { activeAlert = .delete($0) }
+                )
             )
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Note \(index + 1): \(String(note.preview.prefix(100)))")
-        .accessibilityHint("Open and select all text")
-        .accessibilityValue(noteAccessibilityValue(note, selected: isSelected))
-        .accessibilityIdentifier("agent-note-open-\(note.id)")
-        .accessibilityActions {
-            if let previous {
-                Button(previous.revertActionTitle) {
-                    Task { await revertStatus(note) }
+    #endif
+
+    #if !os(macOS)
+        private func noteCardItem(note: RoomNoteSummary, index: Int, colorIndex: Int, compactList: Bool) -> some View {
+            let isSelected = selectedIndex == index
+            let previous = previousStatus(for: note)
+            return Button { open(note) } label: {
+                AgentNoteCard(
+                    note: note,
+                    colorIndex: colorIndex,
+                    selected: isSelected,
+                    compactList: compactList,
+                    hasRevertAction: previous != nil,
+                    thumbnailCache: thumbnailCache,
+                    thumbnail: access.thumbnail
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Note \(index + 1): \(String(note.preview.prefix(100)))")
+            .accessibilityHint("Open and select all text")
+            .accessibilityValue(noteAccessibilityValue(note, selected: isSelected))
+            .accessibilityIdentifier("agent-note-open-\(note.id)")
+            .accessibilityActions {
+                if let previous {
+                    Button(previous.revertActionTitle) {
+                        Task { await revertStatus(note) }
+                    }
+                }
+                if let terminalSender {
+                    Button("Send to Terminal") {
+                        sendCardToTerminal(note)
+                    }
+                    .disabled(!terminalSender.isAvailable || (note.imageID != nil && !terminalSender.canSendImages()))
                 }
             }
-            if let terminalSender {
-                Button("Send to Terminal") {
-                    sendCardToTerminal(note)
+            .overlay(alignment: .bottomTrailing) {
+                RoomNoteCardStatusOverlay(
+                    status: note.status,
+                    nextActionTitle: nextStatus(for: note).actionTitle,
+                    previousStatus: previous,
+                    noteID: note.id,
+                    canChangeStatus: canChangeStatus,
+                    onRevert: { Task { await revertStatus(note) } },
+                    onAdvance: { Task { await advanceStatus(note) } }
+                )
+            }
+            .contextMenu {
+                Button("Open") { open(note) }
+                Button("Copy") { contentRequest = .init(note: note, purpose: .copy) }
+                if let terminalSender {
+                    Button { sendCardToTerminal(note) } label: {
+                        Label("Send to Terminal", symbol: .paperplaneFill)
+                    }
+                    .disabled(!terminalSender.isAvailable || (note.imageID != nil && !terminalSender.canSendImages()))
                 }
-                .disabled(!terminalSender.isAvailable || (note.imageID != nil && !terminalSender.canSendImages()))
-            }
-        }
-        .overlay(alignment: .bottomTrailing) {
-            RoomNoteCardStatusOverlay(
-                status: note.status,
-                nextActionTitle: nextStatus(for: note).actionTitle,
-                previousStatus: previous,
-                noteID: note.id,
-                canChangeStatus: canChangeStatus,
-                onRevert: { Task { await revertStatus(note) } },
-                onAdvance: { Task { await advanceStatus(note) } }
-            )
-        }
-        #if os(macOS)
-        .onHover { hovering in
-            if hovering, !editing, selectedIndex != index {
-                selectedIndex = index
-            }
-        }
-        #endif
-        .contextMenu {
-            Button("Open") { open(note) }
-            Button("Copy") { contentRequest = .init(note: note, purpose: .copy) }
-            if let terminalSender {
-                Button { sendCardToTerminal(note) } label: {
-                    Label("Send to Terminal", symbol: .paperplaneFill)
+                Divider()
+                Button(nextStatus(for: note).actionTitle) { Task { await advanceStatus(note) } }
+                    .disabled(!canChangeStatus)
+                if let previous {
+                    Button { Task { await revertStatus(note) } } label: {
+                        Label(previous.revertActionTitle, symbol: .annotationUndo)
+                    }
+                    .disabled(!canChangeStatus)
                 }
-                .disabled(!terminalSender.isAvailable || (note.imageID != nil && !terminalSender.canSendImages()))
+                Button("Delete", role: .destructive) { activeAlert = .delete(note) }
             }
-            Divider()
-            Button(nextStatus(for: note).actionTitle) { Task { await advanceStatus(note) } }
-                .disabled(!canChangeStatus)
-            if let previous {
-                Button { Task { await revertStatus(note) } } label: {
-                    Label(previous.revertActionTitle, symbol: .annotationUndo)
-                }
-            }
-            Button("Delete", role: .destructive) { activeAlert = .delete(note) }
         }
-    }
+    #endif
 
     // MARK: - Actions & Data Flow
 
@@ -1055,16 +1122,18 @@ public struct RoomNotesView: View {
         imageImport = .init(editorID: editorID, sources: sources)
     }
 
-    private func noteAccessibilityValue(_ note: RoomNoteSummary, selected: Bool) -> String {
-        var value = note.status.title
-        if let date = note.reminderDate {
-            value += ", Reminder date: \(date.description)"
+    #if !os(macOS)
+        private func noteAccessibilityValue(_ note: RoomNoteSummary, selected: Bool) -> String {
+            var value = note.status.title
+            if let date = note.reminderDate {
+                value += ", Reminder date: \(date.description)"
+            }
+            if selected {
+                value += ", Selected"
+            }
+            return value
         }
-        if selected {
-            value += ", Selected"
-        }
-        return value
-    }
+    #endif
 
     private func matchesCurrentRevision(_ revision: UUID?) -> Bool {
         guard let revision, snapshotRevision != nil else { return false }
@@ -1120,7 +1189,7 @@ public struct RoomNotesView: View {
     private func moveSelection(_ direction: RoomNoteCardNavigation.Direction, columns: Int) {
         guard let next = RoomNoteCardNavigation.move(from: selectedIndex, direction: direction, count: visibleNotes.count, columns: columns) else { return }
         selectedIndex = next
-        keyboardScrollRequest &+= 1
+        scrollSelectionNonce &+= 1
     }
 
     @discardableResult
@@ -1218,6 +1287,7 @@ public struct RoomNotesView: View {
     private func changeFilter(showingDone: Bool) {
         self.showingDone = showingDone
         selectedIndex = 0
+        scrollSelectionNonce &+= 1
     }
 
     private func updateNotes(_ operation: ManageRoomNotes.Operation) async throws {
@@ -1226,6 +1296,7 @@ public struct RoomNotesView: View {
         try Task.checkCancellation()
         let selectedID = !editing && visibleNotes.indices.contains(selectedIndex) ? visibleNotes[selectedIndex].id : nil
         notes = loaded.notes
+        thumbnailCache.prune(retaining: Set(loaded.notes.compactMap(\.imageID)))
         if let selectedID, let index = visibleNotes.firstIndex(where: { $0.id == selectedID }) {
             selectedIndex = index
         } else {
@@ -1657,14 +1728,19 @@ struct AgentNoteCard: View {
     var selected = false
     var compactList = false
     var hasRevertAction = false
+    var thumbnailCache: RoomNoteDecodedThumbnailCache?
     let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
 
     @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var timeZone
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            card(at: context.date)
+        if note.reminderDate != nil, !note.isCompleted {
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                card(at: context.date)
+            }
+        } else {
+            card(at: .distantPast)
         }
     }
 
@@ -1688,8 +1764,9 @@ struct AgentNoteCard: View {
                 }
             }
             if note.imageID != nil {
-                AgentNotePreview(note: note, thumbnail: thumbnail)
-                    .frame(maxWidth: .infinity, maxHeight: compactList ? 120 : 96)
+                let previewHeight: CGFloat = compactList ? 120 : 96
+                AgentNotePreview(note: note, thumbnailCache: thumbnailCache, thumbnail: thumbnail)
+                    .frame(maxWidth: .infinity, minHeight: previewHeight, maxHeight: previewHeight)
             }
             Text(note.preview)
                 .font(.system(size: 14))
@@ -1726,31 +1803,80 @@ struct AgentNoteCard: View {
             RoundedRectangle(cornerRadius: 13)
                 .strokeBorder(selected ? color.opacity(0.7) : due ? color.opacity(0.5) : .primary.opacity(0.1), lineWidth: selected ? 1.5 : 0.5)
         )
-        .shadow(color: .black.opacity(selected ? 0.14 : 0.06), radius: selected ? 8 : 4, x: 0, y: 2)
     }
 }
 
 private struct AgentNotePreview: View {
     let note: RoomNoteSummary
+    let thumbnailCache: RoomNoteDecodedThumbnailCache?
     let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
-    @State private var image: RoomNoteImage?
+    @Dependency(RoomNoteThumbnailClient.self) private var renderer
+    @State private var decoded: RoomNoteNativeImage?
+    @State private var decodedID: String?
     @State private var failed = false
 
     var body: some View {
+        let image = (decodedID == note.imageID ? decoded : nil) ?? note.imageID.flatMap { thumbnailCache?.peekImage(for: $0) }
         Group {
             if let image {
-                RoomNoteThumbnail(image: image)
+                #if os(macOS)
+                    Image(nsImage: image).resizable().scaledToFit()
+                #else
+                    Image(uiImage: image).resizable().scaledToFit()
+                #endif
             } else {
                 Symbols.photo.image.foregroundStyle(.secondary).accessibilityLabel(failed ? "Image preview unavailable" : "Image note")
             }
         }
         .task(id: note.imageID) {
-            image = nil
+            guard let imageID = note.imageID else {
+                decoded = nil
+                decodedID = nil
+                failed = false
+                return
+            }
+            if let cached = thumbnailCache?.cachedImage(for: imageID) {
+                decoded = cached
+                decodedID = imageID
+                failed = false
+                return
+            }
+            if thumbnailCache?.isKnownDecodeFailure(for: imageID) == true {
+                decoded = nil
+                decodedID = nil
+                failed = true
+                return
+            }
+            decoded = nil
+            decodedID = nil
             failed = false
             do {
-                let preview = try await thumbnail(note)
-                try Task.checkCancellation()
-                image = preview
+                if let thumbnailCache {
+                    let loaded = try await thumbnailCache.image(for: note, fetch: thumbnail)
+                    try Task.checkCancellation()
+                    decoded = loaded
+                    decodedID = loaded == nil ? nil : imageID
+                    failed = loaded == nil
+                } else {
+                    guard let encoded = try await thumbnail(note) else {
+                        try Task.checkCancellation()
+                        failed = true
+                        return
+                    }
+                    try Task.checkCancellation()
+                    guard let cgImage = await renderer.decodeImage(encoded) else {
+                        try Task.checkCancellation()
+                        failed = true
+                        return
+                    }
+                    try Task.checkCancellation()
+                    #if os(macOS)
+                        decoded = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+                    #else
+                        decoded = UIImage(cgImage: cgImage)
+                    #endif
+                    decodedID = imageID
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 failed = true
@@ -1759,7 +1885,7 @@ private struct AgentNotePreview: View {
     }
 }
 
-private extension RoomNoteStatus {
+extension RoomNoteStatus {
     var title: String {
         switch self {
         case .active: "Active"

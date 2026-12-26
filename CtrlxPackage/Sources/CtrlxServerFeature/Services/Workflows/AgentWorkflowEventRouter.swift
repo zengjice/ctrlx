@@ -108,6 +108,7 @@ actor AgentWorkflowEventRouter {
     private let onFailure: @Sendable (String) -> Void
     private let inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     private let recheckConversation: @Sendable (PluginEvent, PluginIngressPeer, Bool) async -> AgentWorkflowStore.SubmissionDisposition
+    private let hasPendingQuestions: @Sendable (PluginEvent) async -> Bool
     private let provider: @Sendable (String) async -> (any AgentWorkflowProviding)?
 
     init(
@@ -116,6 +117,7 @@ actor AgentWorkflowEventRouter {
         verificationTimeout: Duration = .seconds(60),
         clock: AnyClock<Duration> = AnyClock(ContinuousClock()),
         recheckConversation: @escaping @Sendable (PluginEvent, PluginIngressPeer, Bool) async -> AgentWorkflowStore.SubmissionDisposition = { _, _, _ in .superseded },
+        hasPendingQuestions: @escaping @Sendable (PluginEvent) async -> Bool = { _ in false },
         provider: @escaping @Sendable (String) async -> (any AgentWorkflowProviding)? = { _ in nil },
         onVerified: @escaping @Sendable (AgentWorkflowTurnContext) async -> Void = { _ in },
         onFailure: @escaping @Sendable (String) -> Void = { _ in }
@@ -125,6 +127,7 @@ actor AgentWorkflowEventRouter {
         self.catalog = catalog
         self.inspect = inspect
         self.recheckConversation = recheckConversation
+        self.hasPendingQuestions = hasPendingQuestions
         self.verificationTimeout = verificationTimeout
         self.clock = clock
         self.provider = provider
@@ -626,7 +629,11 @@ actor AgentWorkflowEventRouter {
                         || invocation.stepTurn?.stopped == true,
                         native.nativeTurnID != invocation.resultTurnID || invocation.stepTurn?.stopped == true || submission.isStepContinuation,
                         invocation.stepTurn?.completionRequested != true,
-                        run.acceptsStepContinuation(for: invocation, submittedText: native.text),
+                        run.acceptsStepContinuation(
+                            for: invocation,
+                            submittedText: native.text,
+                            hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: invocation)
+                        ),
                         submission.continuationOnly ? receipt.couldResume(submission.context.instance)
                         : event.sessionID == submission.context.instance.conversationID && receipt.owns(submission.context.instance) else { continue }
                     try await enqueuePendingContinuation(receipt, run: run, invocation: invocation, bound: submission.context.instance)
@@ -637,7 +644,11 @@ actor AgentWorkflowEventRouter {
                     !turn.completionRequested,
                     native.nativeTurnID != turn.id || turn.stopped || invocation.continuationInstance != nil || invocation.checkInPending == true,
                     let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
-                    run.acceptsStepContinuation(for: invocation, submittedText: native.text) else { continue }
+                    run.acceptsStepContinuation(
+                        for: invocation,
+                        submittedText: native.text,
+                        hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: invocation)
+                    ) else { continue }
                 let prompt = AgentWorkflowPrompt.continuation(definition: run.definition, nodeID: node.id, invocationID: invocation.id)
                 let isManualContinuation = invocation.continuationTurnID != turn.id || native.text != prompt
                 let participant = run.definition.instance(for: node.agentInstanceID, in: run.instances)
@@ -782,9 +793,22 @@ actor AgentWorkflowEventRouter {
         }
         for run in archive.runs where !run.status.isTerminal {
             for call in run.invocations where call.round == run.round && [.writing, .running, .uncertain, .awaitingAcceptance].contains(call.status) {
+                guard let bound = run.instance(for: call) else { continue }
+                let matchesRecordedTurn: Bool = {
+                    if AgentReplyEvidence.turn(native, id: call.resultTurnID, path: call.resultTranscriptPath) {
+                        return bound.conversationID == event.sessionID
+                    }
+                    guard
+                        call.nativeTurnID == nil,
+                        let receipt = archive.pendingReceipts?[call.id],
+                        receipt.conversationID == event.sessionID else { return false }
+                    return AgentReplyEvidence.turn(native, id: receipt.turn.nativeTurnID, path: receipt.turn.transcriptPath)
+                }()
                 guard
-                    run.allowsStepContinuation(for: call),
-                    let bound = run.instance(for: call),
+                    run.allowsStepContinuation(
+                        for: call,
+                        hasUnresolvedBackgroundTurn: !matchesRecordedTurn && archive.hasUnresolvedBackgroundCompletion(for: call)
+                    ),
                     let writer = ([bound] + archive.instances + (archive.pendingReceipts?[call.id]?.continuations?.map(\.writer) ?? [])).first(where: {
                         $0.agentID == bound.agentID && AgentReplyEvidence.owns(event, instance: $0, peer: peer)
                     }) else { continue }
@@ -809,6 +833,10 @@ actor AgentWorkflowEventRouter {
             try await store.recordQuestion(event, peer: peer)
         } else if event.notification?.isQuestion == true {
             try await store.recordQuestion(event, peer: peer)
+        } else if event.allQuestionsResolved == true || event.resolvedQuestionIDs?.isEmpty == false {
+            if await !hasPendingQuestions(event) {
+                try await store.clearResolvedQuestion(event, peer: peer)
+            }
         }
         guard !stopped, let native = event.workflow else { return nil }
         if try await bufferPendingCompletion(event, peer: peer) {
@@ -880,7 +908,11 @@ actor AgentWorkflowEventRouter {
         let delivery = matchingDelivery(native, in: archive, pluginID: instance.pluginID) { run, invocation, writer in
             writer.matchesProcess(instance) || (invocation.nativeTurnID != nil && writer.matchesConversation(instance))
                 || (!run.status.isTerminal && invocation.status == .running && invocation.stepTurn?.completionRequested == false
-                    && run.acceptsStepContinuation(for: invocation, submittedText: native.text)
+                    && run.acceptsStepContinuation(
+                        for: invocation,
+                        submittedText: native.text,
+                        hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: invocation)
+                    )
                     && (run.isMultiTurnStep(for: invocation) || writer.matchesBinding(instance))
                     && writer.agentID == instance.agentID && writer.pluginID == instance.pluginID)
         }
@@ -921,7 +953,11 @@ actor AgentWorkflowEventRouter {
                     && archive.runs.contains { run in
                         run.id == entry.value.context.runID && !run.status.isTerminal
                             && run.invocations.first(where: { $0.id == entry.key }).map {
-                                run.acceptsStepContinuation(for: $0, submittedText: native.text)
+                                run.acceptsStepContinuation(
+                                    for: $0,
+                                    submittedText: native.text,
+                                    hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: $0)
+                                )
                             } == true
                     }
             })?.key {
@@ -953,7 +989,11 @@ actor AgentWorkflowEventRouter {
                 guard let bound = run.instance(for: $0) else { return false }
                 if
                     !run.status.isTerminal, $0.status == .running, $0.stepTurn?.completionRequested == false,
-                    run.acceptsStepContinuation(for: $0, submittedText: native.text) {
+                    run.acceptsStepContinuation(
+                        for: $0,
+                        submittedText: native.text,
+                        hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: $0)
+                    ) {
                     if run.isMultiTurnStep(for: $0) {
                         return bound.matchesProcess(instance) || (bound.agentID == instance.agentID && bound.pluginID == instance.pluginID)
                     }
@@ -965,7 +1005,11 @@ actor AgentWorkflowEventRouter {
                 !run.status.isTerminal,
                 let invocation = invocations.first(where: {
                     $0.status == .running && $0.stepTurn?.completionRequested == false
-                        && run.acceptsStepContinuation(for: $0, submittedText: native.text)
+                        && run.acceptsStepContinuation(
+                            for: $0,
+                            submittedText: native.text,
+                            hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: $0)
+                        )
                 }) {
                 if let previous = pending[invocation.id] {
                     let oldWriter = previous.context.instance
@@ -1281,7 +1325,18 @@ actor AgentWorkflowEventRouter {
             let run = archive.runs.first(where: { Self.isUnsettled(id, in: $0) }),
             let call = run.invocations.first(where: { $0.id == id }), let bound = run.instance(for: call),
             let initial = archive.pendingReceipts?[id] else { return }
-        var ordered = entries.filter { $0.isRetired != true }
+        var ordered = entries.filter { entry in
+            guard entry.isRetired != true else { return false }
+            if call.nativeTurnID != nil, archive.hasUnresolvedBackgroundCompletion(for: call) {
+                return entry.submission.nativeTurnID == call.resultTurnID
+                    || run.acceptsStepContinuation(
+                        for: call,
+                        submittedText: entry.submission.text,
+                        hasUnresolvedBackgroundTurn: true
+                    )
+            }
+            return true
+        }
         guard !ordered.isEmpty else { return }
         if ordered.allSatisfy({ $0.submittedAt != nil }) {
             ordered.sort { ($0.submittedAt ?? .distantPast) < ($1.submittedAt ?? .distantPast) }

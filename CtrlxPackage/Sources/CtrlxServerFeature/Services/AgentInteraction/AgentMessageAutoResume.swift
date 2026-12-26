@@ -51,6 +51,8 @@ actor AgentMessageAutoResume {
                     }
                 } catch is AgentWorkflowInspectionUnavailable {
                     // A native failure can precede the terminal's idle prompt.
+                } catch is AgentWorkflowCatalogChanged {
+                    // Another pane's transient catalog change retries within the deadline.
                 }
                 guard ContinuousClock.now < deadline else { throw AgentRestartError(issue) }
                 try await Task.sleep(for: .milliseconds(100))
@@ -60,17 +62,54 @@ actor AgentMessageAutoResume {
         }
     }
 
+    struct StartupInspection: Sendable {
+        let instance: AgentWorkflowInstance
+        let isStartupSplashSkeleton: Bool
+
+        init(instance: AgentWorkflowInstance, isStartupSplashSkeleton: Bool = false) {
+            self.instance = instance
+            self.isStartupSplashSkeleton = isStartupSplashSkeleton
+        }
+    }
+
     static func waitForReady(
         _ original: AgentWorkflowInstance, timeout: Duration = .seconds(60),
         deadline explicitDeadline: ContinuousClock.Instant? = nil,
+        readyComposerSettleDelay: Duration = AgentStartupComposerSettleTracker.defaultDelay,
         validate: @Sendable () async throws -> Void,
         startupPrompts: Set<AgentPromptAction> = [.skipUpdate],
         handleStartup: @Sendable (Set<AgentPromptAction>) async throws -> AgentPromptAction? = { _ in nil },
         snapshot: @Sendable () async throws -> [AgentWorkflowInstance],
         inspect: @Sendable (AgentWorkflowInstance) async throws -> AgentWorkflowInstance
     ) async throws -> AgentWorkflowInstance {
+        try await waitForReady(
+            original,
+            timeout: timeout,
+            deadline: explicitDeadline,
+            readyComposerSettleDelay: readyComposerSettleDelay,
+            validate: validate,
+            startupPrompts: startupPrompts,
+            handleStartup: handleStartup,
+            snapshot: snapshot,
+            inspectStartup: { candidate in
+                try await StartupInspection(instance: inspect(candidate))
+            }
+        )
+    }
+
+    static func waitForReady(
+        _ original: AgentWorkflowInstance, timeout: Duration = .seconds(60),
+        deadline explicitDeadline: ContinuousClock.Instant? = nil,
+        readyComposerSettleDelay: Duration = AgentStartupComposerSettleTracker.defaultDelay,
+        validate: @Sendable () async throws -> Void,
+        startupPrompts: Set<AgentPromptAction> = [.skipUpdate],
+        handleStartup: @Sendable (Set<AgentPromptAction>) async throws -> AgentPromptAction? = { _ in nil },
+        snapshot: @Sendable () async throws -> [AgentWorkflowInstance],
+        inspectStartup: @Sendable (AgentWorkflowInstance) async throws -> StartupInspection
+    ) async throws -> AgentWorkflowInstance {
         let deadline = explicitDeadline ?? ContinuousClock.now.advanced(by: timeout)
         var pending = startupPrompts
+        var startupReadiness = AgentStartupComposerSettleTracker(delay: readyComposerSettleDelay)
         while true {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else {
@@ -83,6 +122,7 @@ actor AgentMessageAutoResume {
                         throw AgentRestartError(startupTimeout)
                     }
                     if let handled = try await handleStartup(pending) {
+                        startupReadiness.reset()
                         pending.remove(handled)
                     }
                 }
@@ -91,20 +131,62 @@ actor AgentMessageAutoResume {
                         throw AgentRestartError("The resumed Agent conversation changed. Nothing was retried.")
                     }
                     if current.processRuntimeID != original.processRuntimeID {
-                        let live = try await inspect(current)
+                        if
+                            current.capabilityIssue == nil,
+                            startupReadiness.recordObservedProcess(
+                                processID: current.processID,
+                                processRuntimeID: current.processRuntimeID
+                            ) == .processChanged {
+                            try await validate()
+                            throw AgentRestartError("The resumed Agent changed. Nothing was retried.")
+                        }
+                        let sample = try await inspectStartup(current)
+                        let live = sample.instance
                         guard live.matchesBinding(current) else {
                             throw AgentRestartError("The resumed Agent changed. Nothing was retried.")
                         }
-                        if live.capabilityIssue == nil, live.readiness == .ready {
+                        let observedReadiness: AgentWorkflowReadiness = (live.capabilityIssue == nil && live.readiness == .ready) ? .ready : .unavailable
+                        let state = startupReadiness.observeForReadinessWait(
+                            processID: live.processID,
+                            processRuntimeID: live.processRuntimeID,
+                            readiness: observedReadiness,
+                            isStartupSplashSkeleton: sample.isStartupSplashSkeleton,
+                            canPinProcess: live.capabilityIssue == nil
+                        )
+                        switch state {
+                        case .processChanged:
+                            try await validate()
+                            throw AgentRestartError("The resumed Agent changed. Nothing was retried.")
+                        case .settled:
                             try await validate()
                             return live
+                        case .settlingSplash:
+                            break
+                        case .notReady:
+                            guard live.capabilityIssue != nil || [.busy, .unavailable].contains(live.readiness) else {
+                                throw AgentRestartError("The resumed Agent needs input or has a terminal draft. Nothing was retried.")
+                            }
                         }
-                        guard live.capabilityIssue != nil || [.busy, .unavailable].contains(live.readiness) else {
-                            throw AgentRestartError("The resumed Agent needs input or has a terminal draft. Nothing was retried.")
-                        }
+                    } else {
+                        startupReadiness.reset()
                     }
+                } else {
+                    startupReadiness.reset()
                 }
+            } catch let changed as AgentWorkflowCatalogChanged {
+                if
+                    let observed = changed.observedByPane[original.paneID],
+                    observed.processRuntimeID != original.processRuntimeID,
+                    startupReadiness.recordObservedProcess(
+                        processID: observed.processID,
+                        processRuntimeID: observed.processRuntimeID
+                    ) == .processChanged {
+                    try await validate()
+                    throw AgentRestartError("The resumed Agent changed. Nothing was retried.")
+                }
+                startupReadiness.reset()
             } catch is AgentWorkflowInspectionUnavailable {
+                startupReadiness.reset()
                 // The native process and composer may not be verifiable during startup.
             }
             guard ContinuousClock.now < deadline else {

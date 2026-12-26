@@ -33,14 +33,14 @@ struct AgentWorkflowAgentListView: View {
     @State private var loading = false
     @State private var featuredRun: AgentWorkflowRunState?
     @State private var changing = false
-    @State private var authorizationRun: AgentWorkflowRunState?
+    @State private var continuePrompt: AgentWorkflowContinuePrompt?
     @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
     @State private var backgroundResultIDs: [UUID] = []
     @State private var pendingContinueRetry: AgentWorkflowRetryConfirmation?
-    @State private var authorizationRetryConfirmation: AgentWorkflowRetryConfirmation?
     @State private var refreshGeneration = 0
     @State private var error: String?
     @State private var controlError: String?
+    @Environment(\.agentWorkflowNow) private var now
     @Dependency(\.continuousClock) private var clock
 
     private var configurations: [AgentWorkflowDefinitionSummary] {
@@ -333,23 +333,21 @@ struct AgentWorkflowAgentListView: View {
                 }
             }
         }
-        .sheet(isPresented: Binding(get: { authorizationRun != nil }, set: {
-            if !$0 {
-                authorizationRun = nil
-                authorizationRetryConfirmation = nil
-            }
-        })) {
-            if authorizationRun != nil {
-                AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isConnected, cancel: {
-                    authorizationRun = nil
-                    authorizationRetryConfirmation = nil
-                }, confirm: { expiresAt in
-                    let confirmedRetry = authorizationRetryConfirmation
-                    authorizationRun = nil
-                    authorizationRetryConfirmation = nil
-                    continueRun(authorizationExpiresAt: expiresAt, confirmedRetry: confirmedRetry)
-                })
-            }
+        .sheet(item: $continuePrompt) { prompt in
+            AgentWorkflowContinueSheet(
+                prompt: prompt,
+                canSubmit: !changing && endpoint.isConnected,
+                submitting: changing,
+                cancel: { continuePrompt = nil },
+                confirm: { roundLimit, expiresAt in
+                    continueRun(
+                        fromPrompt: prompt,
+                        roundLimit: roundLimit,
+                        authorizationExpiresAt: expiresAt,
+                        confirmedRetry: prompt.confirmedRetry
+                    )
+                }
+            )
         }
         .task(id: "\(scenePhase):\(endpoint.isConnected)") {
             guard scenePhase == .active, endpoint.isConnected else { return }
@@ -368,7 +366,7 @@ struct AgentWorkflowAgentListView: View {
     }
 
     private func refresh() async {
-        guard !loading, !changing, authorizationRun == nil, pendingContinueRetry == nil, configurationAction == nil, reviewingBackgroundResult == nil, !showingNewWorkflowPicker, reviewingApprovalRun == nil else { return }
+        guard !loading, !changing, continuePrompt == nil, pendingContinueRetry == nil, configurationAction == nil, reviewingBackgroundResult == nil, !showingNewWorkflowPicker, reviewingApprovalRun == nil else { return }
         refreshGeneration += 1
         let generation = refreshGeneration
         loading = true
@@ -431,7 +429,12 @@ struct AgentWorkflowAgentListView: View {
         }
     }
 
-    private func continueRun(authorizationExpiresAt: Date? = nil, confirmedRetry: AgentWorkflowRetryConfirmation? = nil) {
+    private func continueRun(
+        fromPrompt: AgentWorkflowContinuePrompt? = nil,
+        roundLimit: Int? = nil,
+        authorizationExpiresAt: Date? = nil,
+        confirmedRetry: AgentWorkflowRetryConfirmation? = nil
+    ) {
         guard !changing, let run = featuredRun, let overview else { return }
         if let confirmedRetry, confirmedRetry.hostID != overview.hostID || confirmedRetry.runID != run.summary.id {
             if let fresh = run.retryConfirmation(hostID: overview.hostID) {
@@ -441,14 +444,18 @@ struct AgentWorkflowAgentListView: View {
         }
         changing = true
         refreshGeneration += 1
+        let pinnedRevision = fromPrompt?.expectedRevision ?? (run.requiresRoundLimitIncreaseToContinue ? run.summary.revision : nil)
         Task {
             defer { changing = false }
             do {
                 let response = try await endpoint.continueWorkflow(
                     runID: run.summary.id,
                     hostID: overview.hostID,
+                    expectedRevision: pinnedRevision,
+                    roundLimit: roundLimit,
                     authorizationExpiresAt: authorizationExpiresAt,
-                    confirmedRetry: confirmedRetry
+                    confirmedRetry: confirmedRetry,
+                    now: { now() }
                 )
                 try Task.checkCancellation()
                 featuredRun = response.run
@@ -456,18 +463,91 @@ struct AgentWorkflowAgentListView: View {
                 controlError = nil
                 error = nil
                 if let invocation = response.backgroundResultInvocation {
+                    continuePrompt = nil
                     reviewingBackgroundResult = invocation
-                } else if let updated = response.run, updated.summary.status == .paused, !updated.summary.requiresActionReview {
-                    if let freshRetry = updated.retryConfirmation(hostID: overview.hostID), freshRetry != confirmedRetry {
+                } else if let updated = response.run, updated.summary.status == .paused {
+                    if
+                        let activePrompt = fromPrompt,
+                        updated.summary.revision == activePrompt.expectedRevision,
+                        !updated.summary.requiresActionReview,
+                        authorizationExpiresAt == nil,
+                        updated.requiresAuthorizationRenewal(now: now()) {
+                        continuePrompt = activePrompt.requiringAuthorizationRenewal(
+                            updated,
+                            keptRoundLimit: roundLimit
+                        )
+                    } else if let pinnedRevision, updated.summary.revision != pinnedRevision {
+                        continuePrompt = nil
+                        controlError = AgentWorkflowEndpoint.staleContinueMessage(for: updated)
+                    } else if fromPrompt != nil {
+                        continuePrompt = nil
+                        controlError = AgentWorkflowEndpoint.staleContinueMessage(for: updated)
+                    } else if updated.summary.requiresActionReview {
+                        controlError = "Open the workflow and review the protected action."
+                    } else if let freshRetry = updated.retryConfirmation(hostID: overview.hostID), freshRetry != confirmedRetry {
                         pendingContinueRetry = freshRetry
-                    } else if updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
-                        authorizationRetryConfirmation = confirmedRetry
-                        authorizationRun = updated
+                    } else if
+                        let prompt = AgentWorkflowContinuePrompt.make(
+                            from: updated,
+                            hostID: overview.hostID,
+                            requestedRoundLimit: roundLimit,
+                            confirmedRetry: confirmedRetry,
+                            now: now()
+                        ) {
+                        continuePrompt = prompt
+                    }
+                } else {
+                    continuePrompt = nil
+                }
+            } catch let continueError as AgentWorkflowContinueError {
+                guard !Task.isCancelled else { return }
+                switch continueError {
+                case let .authorizationRenewedButResumeFailed(latest, message):
+                    featuredRun = latest.run ?? featuredRun
+                    backgroundResultIDs = latest.backgroundResultInvocationIDs ?? []
+                    if
+                        let activePrompt = fromPrompt,
+                        let latestRun = latest.run,
+                        let updatedPrompt = activePrompt.afterAuthorizationRenewed(
+                            latestRun,
+                            keptRoundLimit: roundLimit,
+                            message: message
+                        ) {
+                        continuePrompt = updatedPrompt
+                    } else {
+                        continuePrompt = nil
+                        if
+                            let latestRun = latest.run,
+                            let freshRetry = latestRun.retryConfirmation(hostID: overview.hostID),
+                            freshRetry != confirmedRetry {
+                            pendingContinueRetry = freshRetry
+                        } else {
+                            controlError = continueError.localizedDescription
+                        }
+                    }
+                case let .workflowChanged(latest, message):
+                    featuredRun = latest.run ?? featuredRun
+                    backgroundResultIDs = latest.backgroundResultInvocationIDs ?? []
+                    continuePrompt = nil
+                    controlError = message
+                case let .resumeFailed(latest, message):
+                    if let latest {
+                        featuredRun = latest.run ?? featuredRun
+                        backgroundResultIDs = latest.backgroundResultInvocationIDs ?? []
+                    }
+                    if let activePrompt = fromPrompt {
+                        continuePrompt = activePrompt.withError(message, keptRoundLimit: roundLimit)
+                    } else {
+                        controlError = message
                     }
                 }
             } catch {
                 if !Task.isCancelled {
-                    controlError = error.localizedDescription
+                    if let activePrompt = fromPrompt {
+                        continuePrompt = activePrompt.withError(error.localizedDescription, keptRoundLimit: roundLimit)
+                    } else {
+                        controlError = error.localizedDescription
+                    }
                 }
             }
         }

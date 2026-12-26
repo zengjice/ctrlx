@@ -236,19 +236,40 @@ final class OrbieManagementService {
             ]
         }
         if request.method == "orbie.workflows.validate" || request.method == "orbie.workflows.save" {
-            try OrbieAPIParameters.only(p, ["definition", "revision"])
+            try OrbieAPIParameters.only(p, request.method == "orbie.workflows.save" ? ["definition", "revision", "clearWorkingDirectory"] : ["definition", "revision"])
             guard let value = p["definition"] else { throw AgentWorkflowError("Expected a workflow definition.") }
-            let definition = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(value))
+            let decodedDefinition = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(value))
+            let (definition, clearedByBlank) = decodedDefinition.normalizingWorkingDirectoryForSave()
             guard definition.hostID == caller.hostID else { throw AgentWorkflowError("The definition belongs to another Host.") }
-            try AgentWorkflowWire.validate(definition)
             if request.method == "orbie.workflows.validate" {
+                try AgentWorkflowWire.validate(definition)
                 return try ["valid": .bool(true), "definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(definition))]
             }
             guard p["revision"] == nil || p["revision"]?.intValue != nil else { throw AgentWorkflowError("Expected an integer revision.") }
-            let saved = try await service.save(definition, expectedRevision: p["revision"]?.intValue)
+            let explicitClearFlag: Bool?
+            if let rawClear = p["clearWorkingDirectory"], rawClear != .null {
+                guard let flag = rawClear.boolValue else { throw AgentWorkflowError("Expected a boolean clearWorkingDirectory.") }
+                explicitClearFlag = flag
+            } else {
+                explicitClearFlag = nil
+            }
+            guard !(explicitClearFlag == true && definition.workingDirectory != nil) else {
+                throw AgentWorkflowError("Cannot both set and clear a workflow target working directory.")
+            }
+            let explicitNullInJSON = if case let .object(defObj) = value, defObj["workingDirectory"] == .null {
+                true
+            } else {
+                false
+            }
+            let clearWorkingDirectory: Bool? = (explicitClearFlag == true || explicitNullInJSON || clearedByBlank) ? true : nil
+            let expectedRevision = p["revision"]?.intValue
+            if expectedRevision == nil || definition.workingDirectory != nil || clearWorkingDirectory == true {
+                try AgentWorkflowWire.validate(definition)
+            }
+            let saved = try await service.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory)
             return try ["definition": OrbieAPIParameters.encode(AgentWorkflowDefinitionSummary(saved))]
         }
-        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify"] : ["id", "revision", "requestID", "expiresAt"])
+        try OrbieAPIParameters.only(p, request.method == "orbie.workflows.start" ? ["id", "revision", "requestID", "expiresAt", "initialInput", "roleBindings", "roleLaunchSpecs", "parentMessageID", "summarize", "notify", "allowDirectoryMismatch"] : ["id", "revision", "requestID", "expiresAt"])
         let id = try OrbieAPIParameters.uuid(p, "id")
         guard let revision = p["revision"]?.intValue, revision >= 1 else { throw AgentWorkflowError("Use the latest revision from workflows show or run.") }
         let run: AgentWorkflowRun
@@ -256,6 +277,13 @@ final class OrbieManagementService {
         case "orbie.workflows.start":
             let requestID = try OrbieAPIParameters.uuid(p, "requestID")
             guard let expires = p["expiresAt"]?.stringValue.flatMap({ ISO8601DateFormatter().date(from: $0) }) else { throw AgentWorkflowError("Provide an explicit ISO-8601 authorization expiry.") }
+            let allowDirectoryMismatch: Bool?
+            if let rawAllow = p["allowDirectoryMismatch"], rawAllow != .null {
+                guard let flag = rawAllow.boolValue else { throw AgentWorkflowError("Expected a boolean allowDirectoryMismatch.") }
+                allowDirectoryMismatch = flag ? true : nil
+            } else {
+                allowDirectoryMismatch = nil
+            }
             let input = try p["initialInput"].map { try JSONDecoder().decode(AgentWorkflowInput.self, from: JSONEncoder().encode($0)) }
             let (bindings, expected) = try await resolveRoleBindings(p["roleBindings"], caller: caller.agentID, requestID: requestID, service: service)
             let launchSpecs = try resolveRoleLaunchSpecs(p["roleLaunchSpecs"])
@@ -266,7 +294,11 @@ final class OrbieManagementService {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = .sortedKeys
                 let parent = try await interaction.store.message(parentID)
-                let existing = try await service.snapshot().existingStart(requestID, definitionID: id, revision: revision, initialInput: input, roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected)
+                let existing = try await service.snapshot().existingStart(
+                    requestID, definitionID: id, revision: revision, initialInput: input,
+                    roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected,
+                    allowDirectoryMismatch: allowDirectoryMismatch
+                )
                 if existing != nil, parent?.delegations?.contains(where: { $0.requestID == requestID && $0.workflowDefinitionID == id }) != true {
                     throw AgentWorkflowError("This run belongs to an earlier request. Inspect it instead of starting it again.")
                 }
@@ -280,7 +312,8 @@ final class OrbieManagementService {
             do {
                 run = try await service.start(
                     definitionID: id, expectedRevision: revision, requestID: requestID, authorizationExpiresAt: expires,
-                    initialInput: input, roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected, retain: parentID != nil
+                    initialInput: input, roleBindings: bindings, roleLaunchSpecs: launchSpecs, expectedInstances: expected, retain: parentID != nil,
+                    allowDirectoryMismatch: allowDirectoryMismatch
                 )
                 if let parentID, let link {
                     try await interaction.store.changeLink(parentID: parentID, messageID: link.messageID) { $0.issue = nil }
@@ -356,7 +389,11 @@ final class OrbieManagementService {
             }
             let data = try JSONEncoder().encode(entry)
             let spec = try JSONDecoder().decode(AgentWorkflowAgentLaunchSpec.self, from: data)
-            try spec.validate()
+            if spec.destination == .newRoom, spec.workingDirectory == nil {
+                try spec.validate(fallbackWorkingDirectory: "/workflow-target")
+            } else {
+                try spec.validate()
+            }
             specs[role] = spec
         }
         return specs

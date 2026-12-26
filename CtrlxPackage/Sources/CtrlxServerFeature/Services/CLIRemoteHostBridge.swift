@@ -577,7 +577,9 @@
                     resolveHostID: resolveRemoteHostID,
                     perform: performWorkflow,
                     supportsStartAttachmentMerge: transport.state?.supportsWorkflowStartAttachmentMerge == true,
-                    supportsStartNotifyOverride: transport.state?.supportsWorkflowStartNotify == true
+                    supportsStartNotifyOverride: transport.state?.supportsWorkflowStartNotify == true,
+                    supportsDirectoryGuard: transport.state?.supportsWorkflowDirectoryGuard == true,
+                    remoteHomeDirectory: transport.state?.homeDirectory
                 )
                 if var result = response.result {
                     result["host"] = .string(transport.pairID)

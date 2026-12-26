@@ -61,6 +61,8 @@ struct AgentWorkflowStepsTests {
         #expect(review.contains("Review the current implementation and tests"))
         #expect(review.contains("this workflow's changes only"))
         #expect(review.contains("never modify or write files"))
+        #expect(review.contains("reachable edge/concurrency/state/failure bugs"))
+        #expect(review.contains("skip unreachable hypotheticals"))
         #expect(review.contains("provide concrete reproduction steps for Repair"))
         #expect(review.contains("focus on open findings and regressions from the latest repair"))
         #expect(review.contains("never re-block on a Rejected finding without new evidence"))

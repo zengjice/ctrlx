@@ -14,6 +14,7 @@ struct AgentWorkflowObservation: Sendable {
     var readiness: AgentWorkflowReadiness
     var capabilityIssue: String? = nil
     var inputIssue: String? = nil
+    var isStartupSplashSkeleton = false
 
     func matchesProcess(_ instance: AgentWorkflowInstance) -> Bool {
         pluginID == instance.pluginID && processID == instance.processID
@@ -305,6 +306,10 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     /// time (when `initialInput == nil`), preserved so retries stay idempotent even after the
     /// saved definition is edited or deleted while conflicting retries are still rejected (R69).
     var startAppendedAttachmentIDs: [UUID: [UUID]]?
+    /// Explicit one-shot directory-mismatch override supplied at start time (CLI/Orbie).
+    var startAllowDirectoryMismatch: [UUID: Bool]?
+    /// Confirmed directory fingerprint supplied by UI at start time for idempotent retries.
+    var startConfirmedDirectoryFingerprints: [UUID: String]?
     var pendingReceipts: [UUID: AgentWorkflowPendingReceipt]?
     var earlyCompletions: [UUID: [AgentWorkflowContinuationCompletion]]?
     var notifications: [UUID: AgentWorkflowNotification]?
@@ -427,7 +432,7 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     func runLevelAttentionRunIDs(livePaneIDs: Set<UUID>?) -> Set<UUID> {
         Set(runs.compactMap { run in
             guard let notice = notification(for: run.id), notice.needsAttention else { return nil }
-            if run.status == .running, notice.approvalRequestID == nil, notice.awaitingStepReply == true || notice.stalledStep == true {
+            if [.running, .finishing].contains(run.status), notice.approvalRequestID == nil, notice.awaitingStepReply == true || notice.stalledStep == true {
                 let isStalled = notice.awaitingStepReply != true && notice.stalledStep == true
                 let candidateCalls = isStalled ? run.stalledCalls : run.awaitingStepCompletionCalls
                 let hasRepresentablePane = candidateCalls.contains { call in
@@ -579,6 +584,27 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         return receipt.hasUnresolvedBackgroundTurn(for: turn) ? turn : nil
     }
 
+    /// Invocations in `run` that are actively running and have an unresolved background
+    /// Stop (`hasPendingWork == true`) waiting for background tasks to finish.
+    /// Paused and terminal runs never report background-wait status.
+    func backgroundWaitingInvocationIDs(in run: AgentWorkflowRun) -> Set<UUID> {
+        guard [.running, .finishing].contains(run.status) else { return [] }
+        return Set(run.invocations.compactMap { call in
+            guard
+                call.round == run.round,
+                call.status == .running,
+                call.stepTurn?.stopped != true,
+                unresolvedBackgroundTurn(for: call) != nil else { return nil }
+            return call.id
+        })
+    }
+
+    func allBackgroundWaitingInvocationIDs() -> Set<UUID> {
+        runs.reduce(into: Set<UUID>()) { result, run in
+            result.formUnion(backgroundWaitingInvocationIDs(in: run))
+        }
+    }
+
     /// True when the invocation has an active background Stop (`hasPendingWork == true`)
     /// for its current turn (accepted or unaccepted, direct or buffered) that has
     /// not been superseded by a final completion or failure event.
@@ -600,11 +626,14 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
         _ requestID: UUID, definitionID: UUID, revision: Int, initialInput: AgentWorkflowInput?,
         roleBindings: [UUID: AgentWorkflowTarget]?, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
         expectedInstances: [UUID: AgentWorkflowInstance]?,
-        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
+        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil,
+        allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil
     ) throws -> AgentWorkflowRun? {
         guard let run = runs.first(where: { $0.id == requestID }) else { return nil }
         let normalizedAdditional = AgentWorkflowStore.normalizedAttachmentIDs(additionalAttachmentIDs)
         let normalizedSpecs = roleLaunchSpecs?.isEmpty == true ? nil : roleLaunchSpecs
+        let normalizedAllowMismatch = allowDirectoryMismatch == true
+        let normalizedFingerprint = try AgentWorkflowStore.normalizedDirectoryFingerprint(confirmedDirectoryFingerprint)
         guard
             run.definition.id == definitionID, run.definition.revision == revision,
             initialInput == nil
@@ -613,6 +642,8 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
             notifyOnAgentCompletion == nil || run.definition.notifyOnAgentCompletion == notifyOnAgentCompletion,
             Self.sameStartSelection(startSelections?[requestID], expectedInstances),
             startLaunchSpecs?[requestID] == normalizedSpecs,
+            (startAllowDirectoryMismatch?[requestID] ?? false) == normalizedAllowMismatch,
+            startConfirmedDirectoryFingerprints?[requestID] == normalizedFingerprint,
             roleBindings?.allSatisfy({ run.definition.agentTargets?[$0.key]?.agentID == $0.value.agentID }) ?? true else {
             throw AgentWorkflowError("This request ID already belongs to a different workflow start.")
         }
@@ -667,15 +698,85 @@ struct AgentWorkflowArchive: Codable, Equatable, Sendable {
     }
 }
 
-struct AgentWorkflowCatalogChanged: LocalizedError, Sendable {
+protocol AgentWorkflowObservedProcessesCarrying: Error, Sendable {
+    var observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity] { get }
+}
+
+struct AgentWorkflowCatalogChanged: LocalizedError, AgentWorkflowObservedProcessesCarrying {
+    /// Verified interactive Agent processes (`capabilityIssue == nil`) observed
+    /// during this scan before ownership verification failed or another pane changed.
+    /// Startup waiters use this to retain the originally observed target process
+    /// identity across retries (including transient final-recheck failures) without
+    /// falsely rejecting the same process when it remains alive on the next scan.
+    let observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity]
+
+    init(observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity] = [:]) {
+        self.observedByPane = observedByPane
+    }
+
+    init(observations: [AgentWorkflowObservation]) {
+        var map: [String: AgentStartupComposerSettleTracker.ProcessIdentity] = [:]
+        for observation in observations where observation.capabilityIssue == nil {
+            map[observation.paneID] = .init(
+                processID: observation.processID,
+                processRuntimeID: observation.processRuntimeID
+            )
+        }
+        self.observedByPane = map
+    }
+
     var errorDescription: String? {
         "An Agent's conversation was confirmed during inspection. Refresh the Agent list."
+    }
+}
+
+/// Preserves verified interactive Agent processes observed during a catalog scan
+/// when another pane's inspection throws a non-catalog error, so callers that
+/// keep polling across transient scan errors (such as Handoff) still retain
+/// process pinning while callers that fail loud on non-catalog errors still fail.
+struct AgentWorkflowCatalogInspectionError: LocalizedError, AgentWorkflowObservedProcessesCarrying {
+    let underlying: any Error
+    let observedByPane: [String: AgentStartupComposerSettleTracker.ProcessIdentity]
+
+    var errorDescription: String? {
+        underlying.localizedDescription
     }
 }
 
 /// Owns the single-Host ledger. Each mutation writes a complete atomic snapshot
 /// before exposing it; no await can interleave a check and its committed change.
 /// Terminal writes happen outside this actor, after the writing intent is saved.
+struct AgentWorkflowLivePaneSnapshot: Equatable, Sendable {
+    struct PaneKey: Hashable, Sendable {
+        let workspacePane: WorkspacePaneIdentity
+        let paneID: String
+
+        init(workspacePane: WorkspacePaneIdentity, paneID: String) {
+            self.workspacePane = workspacePane
+            self.paneID = paneID
+        }
+
+        init(_ instance: AgentWorkflowInstance) {
+            self.workspacePane = instance.workspacePane
+            self.paneID = instance.paneID
+        }
+    }
+
+    var sessionDirectories: [AgentWorkflowSessionReference: String]
+    /// Non-nil when derived from a live tmux `readWorkspacePanes()` snapshot.
+    /// Allows `start` to verify participating bound Agents' pane identities and
+    /// live directories from the exact same snapshot as Room directories (R1).
+    var paneDirectories: [PaneKey: String]?
+
+    init(
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        paneDirectories: [PaneKey: String]? = nil
+    ) {
+        self.sessionDirectories = sessionDirectories
+        self.paneDirectories = paneDirectories
+    }
+}
+
 actor AgentWorkflowStore {
     enum SubmissionDisposition {
         case ready
@@ -728,6 +829,7 @@ actor AgentWorkflowStore {
         let authorization: AgentWorkflowWriteAuthorization
         let resultTurnID: String?
         let transcriptPath: String?
+        let expectedLatestTurn: PluginWorkflowTurn?
         let expectedCompletion: PluginWorkflowEvent?
         let expectedBackgroundTurn: PluginWorkflowTurn?
         var revoked = false
@@ -1067,12 +1169,18 @@ actor AgentWorkflowStore {
         guard
             var receipt = archive.pendingReceipts?[invocationID], receipt.turn == proof.turn,
             let invocation = archive.runs.lazy.flatMap(\.invocations).first(where: { $0.id == invocationID }),
-            let input = proof.matchedInput, proof.nativeStart?.inputOffset != nil, proof.isCurrent,
+            let input = proof.matchedInput, let newStart = proof.nativeStart, newStart.inputOffset != nil, proof.isCurrent,
             let writer = archive.runs.first(where: { $0.invocations.contains(where: { $0.id == invocationID }) })?.instance(for: invocation),
             input == invocation.submissionText(pluginID: writer.pluginID) else { return }
-        receipt.originalSubmissionStart = proof.nativeStart
+        if let existing = receipt.originalSubmissionStart {
+            guard existing.identifies(newStart) else { return }
+        }
+        receipt.originalSubmissionStart = newStart
         if let selected = receipt.selectedSubmission, receipt.isOriginalSubmission(selected, prompt: input) {
-            receipt.selectedSubmission?.nativeStart = proof.nativeStart
+            if let existing = selected.nativeStart {
+                guard existing.identifies(newStart) else { return }
+            }
+            receipt.selectedSubmission?.nativeStart = newStart
         }
         if receipt != archive.pendingReceipts?[invocationID] {
             archive.pendingReceipts?[invocationID] = receipt
@@ -1113,7 +1221,9 @@ actor AgentWorkflowStore {
             invocationID: invocationID,
             instance: entry.writer,
             turn: .init(id: entry.submission.nativeTurnID, transcriptPath: entry.submission.transcriptPath, prompt: entry.submission.text),
-            reason: reason, interrupted: interrupted
+            reason: reason,
+            interrupted: interrupted,
+            hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: invocation)
         )
         if interrupted {
             archive.pendingReceipts?[invocationID]?.continuations?.removeAll { $0 == entry }
@@ -1278,7 +1388,8 @@ actor AgentWorkflowStore {
         if let verifiedTranscript, verifiedTranscript.turn != turn || !verifiedTranscript.isCurrent {
             return .deferred
         }
-        let runs = try load().runs
+        let archive = try load()
+        let runs = archive.runs
         // Historical receipts must not select the current turn of a later run.
         if
             runs.contains(where: { run in
@@ -1303,7 +1414,11 @@ actor AgentWorkflowStore {
             let matchesContinuation = runs.contains { run in
                 !run.status.isTerminal && run.invocations.contains {
                     $0.round == run.round && $0.status == .running && $0.stepTurn?.completionRequested == false
-                        && run.acceptsStepContinuation(for: $0, submittedText: submission.text)
+                        && run.acceptsStepContinuation(
+                            for: $0,
+                            submittedText: submission.text,
+                            hasUnresolvedBackgroundTurn: archive.hasUnresolvedBackgroundCompletion(for: $0)
+                        )
                         && $0.resultTurnID != turn.nativeTurnID && run.instance(for: $0)?.matchesConversation(instance) == true
                 }
             }
@@ -1367,6 +1482,14 @@ actor AgentWorkflowStore {
         return .ready
     }
 
+    func latestConversationTurn(for instance: AgentWorkflowInstance) -> PluginWorkflowTurn? {
+        guard
+            !instance.conversationID.isEmpty,
+            let latest = latestConversationTurns[instance.agentID],
+            latest.conversationID == instance.conversationID else { return nil }
+        return latest.turn
+    }
+
     func isConversationSuperseded(for instance: AgentWorkflowInstance, expectedTurnID: String?, expectedPath: String?) -> Bool {
         guard
             !instance.conversationID.isEmpty,
@@ -1379,12 +1502,39 @@ actor AgentWorkflowStore {
         guard !instance.conversationID.isEmpty else { return }
         latestConversationTurns[instance.agentID] = (instance.conversationID, turn)
         for (id, var pending) in checkInAuthorizations where !pending.revoked && pending.instance.agentID == instance.agentID {
+            let allowedTurnID = pending.expectedLatestTurn?.nativeTurnID ?? pending.resultTurnID
+            let allowedPath = pending.expectedLatestTurn?.transcriptPath ?? pending.transcriptPath
             if
                 pending.instance.conversationID == instance.conversationID,
-                pending.resultTurnID != turn.nativeTurnID || pending.transcriptPath != turn.transcriptPath {
+                allowedTurnID != turn.nativeTurnID || allowedPath != turn.transcriptPath {
                 pending.authorization.revoke()
                 pending.revoked = true
                 checkInAuthorizations[id] = pending
+            }
+        }
+    }
+
+    private static func hasOtherActiveRun(
+        on instance: AgentWorkflowInstance,
+        excludingRunID: UUID,
+        in archive: AgentWorkflowArchive
+    ) -> Bool {
+        archive.runs.contains { run in
+            guard run.id != excludingRunID, !run.status.isTerminal else { return false }
+            let matchedInstance = run.instances.contains { other in
+                other.agentID == instance.agentID
+                    || (!instance.conversationID.isEmpty && other.matchesConversation(instance))
+            }
+            if matchedInstance {
+                return true
+            }
+            return run.invocations.contains { call in
+                guard
+                    call.round == run.round,
+                    [.writing, .awaitingAcceptance, .running, .uncertain].contains(call.status),
+                    let bound = run.instance(for: call) else { return false }
+                return bound.agentID == instance.agentID
+                    || (!instance.conversationID.isEmpty && bound.matchesConversation(instance))
             }
         }
     }
@@ -1400,20 +1550,81 @@ actor AgentWorkflowStore {
 
     func requestLoopExit(
         runID: UUID, invocationID: UUID, instance: AgentWorkflowInstance,
-        verifiedTranscript: AgentWorkflowTranscriptFile.VerifiedSubmission, reason: String, now: Date
+        verifiedTranscript: AgentWorkflowTranscriptFile.VerifiedSubmission,
+        verifiedUniqueOwnership: Bool = false,
+        reason: String, now: Date
     ) throws -> AgentWorkflowRun {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        let currentRun = updated.runs[index]
         let turn = verifiedTranscript.turn
         let observed = submittedTurns[instance.id].flatMap { $0.runID == runID ? $0 : nil }
-        return try update(runID: runID) { execution in
-            guard
-                verifiedTranscript.isCurrent,
-                observed.map({ $0.conversationID == instance.conversationID && $0.latest == turn }) ?? true,
-                let invocation = execution.run.invocations.first(where: { $0.id == invocationID }),
-                invocation.resultTurnID == turn.nativeTurnID, invocation.resultTranscriptPath == turn.transcriptPath else {
-                throw AgentWorkflowError("The current Agent turn does not match this workflow step. Request loop exit from the accepted workflow turn.")
-            }
-            try execution.requestFinish(invocationID: invocationID, instance: instance, reason: reason, now: now, exitsLoop: true)
+        guard
+            verifiedTranscript.isCurrent,
+            observed.map({ $0.conversationID == instance.conversationID && $0.latest == turn }) ?? true,
+            !isConversationSuperseded(for: instance, expectedTurnID: turn.nativeTurnID, expectedPath: turn.transcriptPath),
+            let invocation = currentRun.invocations.first(where: { $0.id == invocationID }),
+            invocation.resultTurnID == turn.nativeTurnID, invocation.resultTranscriptPath == turn.transcriptPath else {
+            throw AgentWorkflowError("The current Agent turn does not match this workflow step. Request loop exit from the accepted workflow turn.")
         }
+        if updated.hasUnresolvedBackgroundCompletion(for: invocation), !verifiedUniqueOwnership {
+            throw AgentWorkflowError("A background reply arrived while verifying the loop exit request. Retry from the active workflow turn, or pause the workflow to review replies.")
+        }
+        var execution = try AgentWorkflowExecution(validating: currentRun)
+        try execution.requestFinish(invocationID: invocationID, instance: instance, reason: reason, now: now, exitsLoop: true)
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return execution.run
+    }
+
+    func requestCompletionOrFinish(
+        runID: UUID,
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        expectedResultTurnID: String?,
+        expectedTranscriptPath: String?,
+        expectedStepTurnID: String?,
+        verifiedBackgroundTurn: AgentWorkflowTranscriptFile.VerifiedSubmission?,
+        completesStep: Bool,
+        reason: String,
+        now: Date
+    ) throws -> AgentWorkflowRun {
+        var updated = try load()
+        guard let index = updated.runs.firstIndex(where: { $0.id == runID }) else {
+            throw AgentWorkflowError("The workflow run does not exist.")
+        }
+        let currentRun = updated.runs[index]
+        guard
+            let currentCall = currentRun.invocations.first(where: { $0.id == invocationID }),
+            currentCall.resultTurnID == expectedResultTurnID,
+            currentCall.resultTranscriptPath == expectedTranscriptPath else {
+            throw AgentWorkflowError("The Agent started another turn while verifying the completion request. Retry from the current turn.")
+        }
+        if isConversationSuperseded(for: instance, expectedTurnID: currentCall.resultTurnID, expectedPath: currentCall.resultTranscriptPath) {
+            throw AgentWorkflowError("The current Agent turn does not match this workflow step. Complete or finish from the active workflow turn, or pause the workflow to review replies.")
+        }
+        if updated.hasUnresolvedBackgroundCompletion(for: currentCall) {
+            guard
+                let verifiedBackgroundTurn,
+                verifiedBackgroundTurn.turn.nativeTurnID == currentCall.resultTurnID,
+                verifiedBackgroundTurn.turn.transcriptPath == currentCall.resultTranscriptPath,
+                verifiedBackgroundTurn.isCurrent else {
+                throw AgentWorkflowError("A background reply arrived or the native transcript changed before saving the completion request. Retry from the active workflow turn, or pause the workflow to review replies.")
+            }
+        } else if let verifiedBackgroundTurn, !verifiedBackgroundTurn.isCurrent {
+            throw AgentWorkflowError("The native transcript changed before saving the completion request. Retry from the active workflow turn, or pause the workflow to review replies.")
+        }
+        var execution = try AgentWorkflowExecution(validating: currentRun)
+        if completesStep {
+            try execution.requestStepCompletion(invocationID: invocationID, instance: instance, turnID: expectedStepTurnID, now: now)
+        } else {
+            try execution.requestFinish(invocationID: invocationID, instance: instance, reason: reason, now: now)
+        }
+        updated.runs[index] = execution.run
+        try commit(updated)
+        return execution.run
     }
 
     func changes() -> AsyncStream<Void> {
@@ -1476,7 +1687,7 @@ actor AgentWorkflowStore {
             // Readiness was checked against the old join key. Reinspect instead
             // of combining a confirmed conversation with that stale result.
             if observation.conversationID.isEmpty, let existing, !existing.conversationID.isEmpty {
-                throw AgentWorkflowCatalogChanged()
+                throw AgentWorkflowCatalogChanged(observations: observations)
             }
             return observation.instance(hostID: hostID, id: existing?.id ?? UUID())
         }
@@ -1508,17 +1719,31 @@ actor AgentWorkflowStore {
     }
 
     @discardableResult
-    func saveDefinition(_ definition: AgentWorkflowDefinition, expectedRevision: Int?) throws -> AgentWorkflowDefinition {
+    func saveDefinition(
+        _ definition: AgentWorkflowDefinition,
+        expectedRevision: Int?,
+        clearWorkingDirectory: Bool? = nil
+    ) throws -> AgentWorkflowDefinition {
         var updated = try load()
         guard definition.hostID == hostID else { throw AgentWorkflowError("This workflow belongs to a different Host.") }
-        try validateAttachments(definition.attachmentIDs, in: updated)
-        let previousAttachments = updated.definitions.first { $0.id == definition.id }?.attachmentIDs ?? []
-        var saved = definition
+        let (normalizedDefinition, clearedByBlank) = definition.normalizingWorkingDirectoryForSave()
+        let effectiveClear = clearWorkingDirectory == true || clearedByBlank
+        guard !(clearWorkingDirectory == true && normalizedDefinition.workingDirectory != nil) else {
+            throw AgentWorkflowError("Cannot both set and clear a workflow target working directory.")
+        }
+        try validateAttachments(normalizedDefinition.attachmentIDs, in: updated)
+        let previousAttachments = updated.definitions.first { $0.id == normalizedDefinition.id }?.attachmentIDs ?? []
+        var saved = normalizedDefinition
         saved.rememberTargets(from: updated.instances)
         saved.migrateToRoles(from: updated.instancesForNames)
-        if let index = updated.definitions.firstIndex(where: { $0.id == definition.id }) {
+        if let index = updated.definitions.firstIndex(where: { $0.id == normalizedDefinition.id }) {
             guard expectedRevision == updated.definitions[index].revision else {
                 throw AgentWorkflowError("Another Viewer changed this workflow. Reload before saving.")
+            }
+            // Preserve an existing target directory when an older client omits the field
+            // rather than explicitly requesting a clear (D1).
+            if saved.workingDirectory == nil, !effectiveClear {
+                saved.workingDirectory = updated.definitions[index].workingDirectory
             }
             saved.revision = updated.definitions[index].revision + 1
             try AgentWorkflowWire.validate(saved)
@@ -1567,6 +1792,18 @@ actor AgentWorkflowStore {
         definition.initialInput.attachmentIDs = merged
     }
 
+    static func normalizedDirectoryFingerprint(_ value: String?) throws -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard
+            !trimmed.isEmpty,
+            trimmed.utf8.count <= 128,
+            !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw AgentWorkflowError("Invalid directory confirmation fingerprint.")
+        }
+        return trimmed
+    }
+
     @discardableResult
     func start(
         definitionID: UUID, expectedRevision: Int, requestID: UUID, now: Date, authorizationExpiresAt: Date,
@@ -1574,18 +1811,26 @@ actor AgentWorkflowStore {
         roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
         expectedInstances: [UUID: AgentWorkflowInstance]? = nil,
         autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:],
-        retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
+        retain: Bool = false, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil,
+        sessionDirectories: [AgentWorkflowSessionReference: String] = [:],
+        livePaneDirectories: [AgentWorkflowLivePaneSnapshot.PaneKey: String]? = nil,
+        hostHomeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path,
+        allowDirectoryMismatch: Bool? = nil,
+        confirmedDirectoryFingerprint: String? = nil
     ) throws -> AgentWorkflowRun {
         var updated = try load()
         let normalizedAdditional = Self.normalizedAttachmentIDs(additionalAttachmentIDs)
         let normalizedLaunchSpecs = roleLaunchSpecs?.isEmpty == true ? nil : roleLaunchSpecs
+        let normalizedFingerprint = try Self.normalizedDirectoryFingerprint(confirmedDirectoryFingerprint)
         if
             let existing = try updated.existingStart(
                 requestID, definitionID: definitionID, revision: expectedRevision,
                 initialInput: initialInput, roleBindings: roleBindings, roleLaunchSpecs: normalizedLaunchSpecs,
                 expectedInstances: expectedInstances,
                 notifyOnAgentCompletion: notifyOnAgentCompletion,
-                additionalAttachmentIDs: normalizedAdditional
+                additionalAttachmentIDs: normalizedAdditional,
+                allowDirectoryMismatch: allowDirectoryMismatch,
+                confirmedDirectoryFingerprint: normalizedFingerprint
             ) {
             return existing
         }
@@ -1629,8 +1874,23 @@ actor AgentWorkflowStore {
         guard conflicts.isEmpty else {
             throw AgentWorkflowStartRejection("These Agents already belong to an unfinished workflow.", conflicts: conflicts)
         }
-        let instances = definition.agents.compactMap { participant in
+        var instances = definition.agents.compactMap { participant in
             boundRoleIDs.contains(participant.id) ? definition.instance(for: participant.id, in: updated.instances) : nil
+        }
+        var instancesForDirectoryCheck = updated.instances
+        if let livePaneDirectories {
+            for index in instances.indices {
+                let key = AgentWorkflowLivePaneSnapshot.PaneKey(instances[index])
+                guard let liveDirectory = livePaneDirectories[key] else {
+                    throw AgentWorkflowStartRejection("The Agent pane changed before starting. Refresh Agents and try again.")
+                }
+                if instances[index].workingDirectory != liveDirectory {
+                    instances[index].workingDirectory = liveDirectory
+                    if let updatedIndex = instancesForDirectoryCheck.firstIndex(where: { $0.id == instances[index].id }) {
+                        instancesForDirectoryCheck[updatedIndex].workingDirectory = liveDirectory
+                    }
+                }
+            }
         }
         if let expectedInstances {
             guard
@@ -1646,16 +1906,76 @@ actor AgentWorkflowStore {
             }
             updated.startSelections?[requestID] = expectedInstances
         }
+        let directoryCheck = AgentWorkflowDirectoryCheck.evaluate(
+            definition: definition,
+            instances: instancesForDirectoryCheck,
+            sessionDirectories: sessionDirectories,
+            homeDirectory: hostHomeDirectory
+        )
+        var pinnedAutoCreateDirectories: [UUID: String] = [:]
+        for role in definition.agents where instanceIDs.contains(role.id) && definition.agentLaunchSpecs?[role.id] != nil {
+            guard
+                let rawDir = definition.resolvedWorkingDirectory(for: role.id, in: instancesForDirectoryCheck, sessionDirectories: sessionDirectories),
+                case let normalized = AgentWorkflowDirectoryPath.normalize(rawDir, homeDirectory: hostHomeDirectory),
+                !normalized.isEmpty else {
+                throw AgentWorkflowStartRejection("\(role.name): Could not determine the starting working directory for this auto-created role. Verify the target Room or directory and try again.")
+            }
+            pinnedAutoCreateDirectories[role.id] = normalized
+        }
         let execution = try AgentWorkflowExecution(
             definition: definition,
             instances: instances,
             id: requestID,
             now: now,
-            authorizationExpiresAt: authorizationExpiresAt
+            authorizationExpiresAt: authorizationExpiresAt,
+            pinnedAutoCreateDirectories: pinnedAutoCreateDirectories.isEmpty ? nil : pinnedAutoCreateDirectories
         )
         // Check Agent support after readiness so a missing capability is not
         // misreported as an unsupported image. No run has been committed yet.
         try validateStartAttachments(definition, instances: instances, autoCreateCapabilities: autoCreateCapabilities)
+        // Reject participating Agents whose working directory could not be verified
+        // whenever a target directory or strict cross-role check applies (R7).
+        let requiresDirectoryVerification = directoryCheck.normalizedTargetDirectory != nil
+            || (directoryCheck.isStrictScenario && instanceIDs.count > 1)
+        if requiresDirectoryVerification, directoryCheck.hasUnresolvedRoles {
+            let unresolvedNames = directoryCheck.roles
+                .filter { $0.source == .unresolved }
+                .map(\.roleName)
+                .joined(separator: ", ")
+            let suffix = unresolvedNames.isEmpty ? "" : " (\(unresolvedNames))"
+            throw AgentWorkflowStartRejection(
+                "Could not verify the working directory for all participating Agents\(suffix). Refresh Agents or verify their panes before starting.",
+                directoryMismatch: directoryCheck.boundedForWire()
+            )
+        }
+        // Enforce directory consistency on the exact committed instance snapshot
+        // before creating the run (AC5, D2, D7, R4).
+        if let normalizedFingerprint {
+            guard normalizedFingerprint == directoryCheck.fingerprint else {
+                let bounded = directoryCheck.boundedForWire()
+                let message = directoryCheck.requiresConfirmation
+                    ? bounded.rejectionMessage()
+                    : "Role working directories changed after confirmation. Review the updated directories before starting."
+                throw AgentWorkflowStartRejection(message, directoryMismatch: bounded)
+            }
+        } else if directoryCheck.requiresConfirmation {
+            guard allowDirectoryMismatch == true else {
+                let bounded = directoryCheck.boundedForWire()
+                throw AgentWorkflowStartRejection(bounded.rejectionMessage(), directoryMismatch: bounded)
+            }
+        }
+        if allowDirectoryMismatch == true {
+            if updated.startAllowDirectoryMismatch == nil {
+                updated.startAllowDirectoryMismatch = [:]
+            }
+            updated.startAllowDirectoryMismatch?[requestID] = true
+        }
+        if let normalizedFingerprint {
+            if updated.startConfirmedDirectoryFingerprints == nil {
+                updated.startConfirmedDirectoryFingerprints = [:]
+            }
+            updated.startConfirmedDirectoryFingerprints?[requestID] = normalizedFingerprint
+        }
         updated.runs.append(execution.run)
         if retain {
             updated.retainedRunIDs = (updated.retainedRunIDs ?? []) + [requestID]
@@ -1986,6 +2306,7 @@ actor AgentWorkflowStore {
         isAutomatic: Bool,
         maxAutomaticCheckIns: Int?,
         expectedTurn: AgentWorkflowTerminalTransport.ExpectedTurn? = nil,
+        expectedLatestTurn: PluginWorkflowTurn? = nil,
         now: Date = Date()
     ) throws -> CheckInAuthorizationResult {
         var updated = try load()
@@ -2008,7 +2329,24 @@ actor AgentWorkflowStore {
         if updated.hasPendingFinalCompletion(for: stored) {
             return .stale
         }
-        if isConversationSuperseded(for: instance, expectedTurnID: stored.resultTurnID, expectedPath: stored.resultTranscriptPath) {
+        if let takeoverLatest = expectedLatestTurn {
+            guard !isAutomatic else {
+                return .superseded
+            }
+            guard !Self.hasOtherActiveRun(on: instance, excludingRunID: currentRun.id, in: updated) else {
+                return .superseded
+            }
+            if
+                !instance.conversationID.isEmpty,
+                let latest = latestConversationTurns[instance.agentID],
+                latest.conversationID == instance.conversationID {
+                let matchesExpectedLatest = latest.turn == takeoverLatest
+                let matchesOriginal = latest.turn.nativeTurnID == stored.resultTurnID && latest.turn.transcriptPath == stored.resultTranscriptPath
+                guard matchesExpectedLatest || matchesOriginal else {
+                    return .superseded
+                }
+            }
+        } else if isConversationSuperseded(for: instance, expectedTurnID: stored.resultTurnID, expectedPath: stored.resultTranscriptPath) {
             return .superseded
         }
         let receipt = updated.pendingReceipts?[invocation.id]
@@ -2039,6 +2377,7 @@ actor AgentWorkflowStore {
             authorization: authorization,
             resultTurnID: stored.resultTurnID,
             transcriptPath: stored.resultTranscriptPath,
+            expectedLatestTurn: expectedLatestTurn,
             expectedCompletion: receipt?.completion,
             expectedBackgroundTurn: receipt?.backgroundTurn
         )
@@ -2073,7 +2412,7 @@ actor AgentWorkflowStore {
         }
         let currentRun = updated.runs[index]
         guard
-            currentRun.status == .running,
+            [.running, .finishing].contains(currentRun.status),
             currentRun.authorizationExpiresAt > since,
             updated.pendingFailure(in: currentRun) == nil,
             let stored = currentRun.invocations.first(where: { $0.id == invocationID }),
@@ -2142,6 +2481,8 @@ actor AgentWorkflowStore {
         updated.startSelections?[id] = nil
         updated.startLaunchSpecs?[id] = nil
         updated.startAppendedAttachmentIDs?[id] = nil
+        updated.startAllowDirectoryMismatch?[id] = nil
+        updated.startConfirmedDirectoryFingerprints?[id] = nil
         try commit(updated)
         cleanUnreferencedAttachments(removed.attachmentIDs)
     }
@@ -2254,15 +2595,20 @@ actor AgentWorkflowStore {
                 }
             }
         }
-        try execution.observeStepTurn(
+        let accepted = try execution.observeStepTurn(
             invocationID: invocationID,
             instance: instance,
             turn: turn,
             confirmsContinuation: reopening != nil,
             allowingTerminal: updated.pendingReceipts?[invocationID]?.continuations?.contains(where: {
                 $0.submission.nativeTurnID == turn.id && $0.completion?.kind == .failed
-            }) == true || updated.pendingReceipts?[invocationID]?.continuationFailure != nil
+            }) == true || updated.pendingReceipts?[invocationID]?.continuationFailure != nil,
+            hasUnresolvedBackgroundTurn: updated.hasUnresolvedBackgroundCompletion(for: invocation)
         )
+        guard accepted else {
+            recordLatestConversationTurn(.init(nativeTurnID: turn.id, transcriptPath: turn.transcriptPath), for: instance)
+            return true
+        }
         if let selected = execution.run.invocations.first(where: { $0.id == invocationID })?.stepTurn, selected != previous || reopening != nil || invocation.checkInPending == true {
             var receipts = updated.pendingReceipts ?? [:]
             if let boundary = reopening?.afterStop, !selected.stopped {
@@ -2411,7 +2757,7 @@ actor AgentWorkflowStore {
                     (run.controlRevision ?? 0) == (old.controlRevision ?? 0) {
                     kind = .attention
                 } else if
-                    run.status == .running,
+                    [.running, .finishing].contains(run.status),
                     (run.controlRevision ?? 0) == (old.controlRevision ?? 0) {
                     let oldAwaiting = old.awaitingStepCompletionCalls
                     let newAwaiting = run.awaitingStepCompletionCalls
@@ -2733,14 +3079,21 @@ actor AgentWorkflowStore {
             }
         }
         for (id, var pending) in checkInAuthorizations where !pending.revoked {
+            let allowedTurnID = pending.expectedLatestTurn?.nativeTurnID ?? pending.resultTurnID
+            let allowedPath = pending.expectedLatestTurn?.transcriptPath ?? pending.transcriptPath
             let valid = updated.runs.contains { run in
                 run.status == .running && updated.pendingFailure(in: run) == nil
+                    && run.finishRequest?.invocationID != id
+                    && run.loopExitRequest?.invocationID != id
                     && !updated.hasActiveApproval(for: id, agentID: pending.instance.agentID, in: run)
-                    && !isConversationSuperseded(for: pending.instance, expectedTurnID: pending.resultTurnID, expectedPath: pending.transcriptPath)
+                    && !isConversationSuperseded(for: pending.instance, expectedTurnID: allowedTurnID, expectedPath: allowedPath)
+                    && (pending.expectedLatestTurn == nil || !Self.hasOtherActiveRun(on: pending.instance, excludingRunID: run.id, in: updated))
                     && run.instances.contains { $0.matchesBinding(pending.instance) }
                     && updated.instances.contains {
-                        $0.matchesBinding(pending.instance) && $0.readiness != .unavailable
-                            && $0.readiness != .awaitingHuman && $0.readiness != .draft
+                        $0.matchesBinding(pending.instance)
+                            && (pending.expectedLatestTurn != nil
+                                ? $0.readiness == .ready
+                                : ($0.readiness != .unavailable && $0.readiness != .awaitingHuman && $0.readiness != .draft))
                     }
                     && run.invocations.contains { call in
                         call.id == id && call.status == .running

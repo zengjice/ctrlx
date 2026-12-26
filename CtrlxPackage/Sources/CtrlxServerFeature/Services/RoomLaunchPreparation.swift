@@ -19,13 +19,21 @@ struct RoomLaunchPreparation: Sendable {
     let launch: LaunchCommand?
     let createdWorktreeDirectory: String?
     let expectedConversationID: String?
+    let hasCreatedSession: Bool
     private let environmentToUnset: [String]
 
-    init(workingDirectory: String?, launch: LaunchCommand?, createdWorktreeDirectory: String? = nil, expectedConversationID: String? = nil) {
+    init(
+        workingDirectory: String?,
+        launch: LaunchCommand?,
+        createdWorktreeDirectory: String? = nil,
+        expectedConversationID: String? = nil,
+        hasCreatedSession: Bool = false
+    ) {
         self.workingDirectory = workingDirectory
         self.launch = launch
         self.createdWorktreeDirectory = createdWorktreeDirectory
         self.expectedConversationID = expectedConversationID
+        self.hasCreatedSession = hasCreatedSession
         self.environmentToUnset = launch?.unsetEnvironment ?? []
     }
 
@@ -34,7 +42,31 @@ struct RoomLaunchPreparation: Sendable {
         self.launch = fork.command
         self.createdWorktreeDirectory = nil
         self.expectedConversationID = fork.expectedConversationID
+        self.hasCreatedSession = fork.createdSession != nil
         self.environmentToUnset = Self.unique(fork.command.unsetEnvironment + fork.unsetEnvironment)
+    }
+
+    private init(
+        workingDirectory: String?,
+        launch: LaunchCommand?,
+        createdWorktreeDirectory: String?,
+        expectedConversationID: String?,
+        hasCreatedSession: Bool,
+        environmentToUnset: [String]
+    ) {
+        self.workingDirectory = workingDirectory
+        self.launch = launch
+        self.createdWorktreeDirectory = createdWorktreeDirectory
+        self.expectedConversationID = expectedConversationID
+        self.hasCreatedSession = hasCreatedSession
+        self.environmentToUnset = environmentToUnset
+    }
+
+    func folderTrustLaunchMode(isFork: Bool) -> AgentFolderTrustLaunchMode? {
+        guard let conversationID = expectedConversationID else { return nil }
+        return isFork && !hasCreatedSession
+            ? .fork(conversationID: conversationID)
+            : .resume(conversationID: conversationID)
     }
 
     #if os(macOS)
@@ -56,22 +88,9 @@ struct RoomLaunchPreparation: Sendable {
                 launch: updatedLaunch,
                 createdWorktreeDirectory: createdWorktreeDirectory,
                 expectedConversationID: expectedConversationID,
+                hasCreatedSession: hasCreatedSession,
                 environmentToUnset: environmentToUnset
             )
-        }
-
-        private init(
-            workingDirectory: String?,
-            launch: LaunchCommand?,
-            createdWorktreeDirectory: String?,
-            expectedConversationID: String?,
-            environmentToUnset: [String]
-        ) {
-            self.workingDirectory = workingDirectory
-            self.launch = launch
-            self.createdWorktreeDirectory = createdWorktreeDirectory
-            self.expectedConversationID = expectedConversationID
-            self.environmentToUnset = environmentToUnset
         }
     #endif
 
@@ -100,7 +119,9 @@ struct RoomLaunchPreparation: Sendable {
                 unsetEnvironment: launch.unsetEnvironment
             ),
             createdWorktreeDirectory: createdWorktreeDirectory,
-            expectedConversationID: expectedConversationID
+            expectedConversationID: expectedConversationID,
+            hasCreatedSession: hasCreatedSession,
+            environmentToUnset: environmentToUnset
         )
     }
 

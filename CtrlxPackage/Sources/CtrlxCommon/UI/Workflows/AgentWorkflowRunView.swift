@@ -37,11 +37,13 @@ struct AgentWorkflowRunView: View {
     @State private var reviewingAction: ApprovalReview?
     @State private var confirmingEnd = false
     @State private var confirmingDelete = false
-    @State private var renewingAuthorization = false
+    @State private var continuePrompt: AgentWorkflowContinuePrompt?
+    @State private var controlNotice: String?
     @State private var showingRunAgain = false
     @State private var inspectedInvocation: InspectedInvocation?
     @State private var selectedDiagramStepID: UUID?
-    @State private var roundLimit = 1
+    @State private var roundLimitText = "1"
+    @State private var hasEditedInlineRoundLimit = false
     @State private var taskRefresh = 0
     @State private var detailVisible = false
     @State private var supportsNotificationRead = false
@@ -60,8 +62,9 @@ struct AgentWorkflowRunView: View {
     @State private var reviewingLatestReply: AgentWorkflowInvocationSummary?
     @State private var confirmingRetryStep: RetryInvocationSelection?
     @State private var pendingContinueRetry: AgentWorkflowRetryConfirmation?
-    @State private var authorizationRetryConfirmation: AgentWorkflowRetryConfirmation?
     @State private var notificationReadError: String?
+    @FocusState private var inlineRoundLimitFocused: Bool
+    @Environment(\.agentWorkflowNow) private var now
     @Dependency(\.continuousClock) private var clock
     @Dependency(ClipboardClient.self) private var clipboard
 
@@ -173,8 +176,16 @@ struct AgentWorkflowRunView: View {
                 Section { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(state?.summary.name ?? "Workflow")
         .toolbar {
+            #if os(iOS)
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { inlineRoundLimitFocused = false }
+                        .accessibilityIdentifier("workflow-inline-keyboard-done")
+                }
+            #endif
             ToolbarItemGroup(placement: .primaryAction) {
                 if let state, !state.summary.status.isTerminal {
                     let paused = state.summary.status == .paused
@@ -255,7 +266,10 @@ struct AgentWorkflowRunView: View {
             if let confirmation = pendingContinueRetry {
                 Button("Continue and retry") {
                     pendingContinueRetry = nil
-                    continueRun(confirmedRetry: confirmation)
+                    continueRun(
+                        requestedRoundLimit: pendingInlineRoundLimit(for: state),
+                        confirmedRetry: confirmation
+                    )
                 }
                 .disabled(changing || !endpoint.isReady)
                 .accessibilityIdentifier("workflow-confirm-continue-retry")
@@ -272,17 +286,29 @@ struct AgentWorkflowRunView: View {
                 }
             }
         }
-        .sheet(isPresented: $renewingAuthorization) {
-            AgentWorkflowAuthorizationSheet(canSubmit: !changing && endpoint.isReady, cancel: {
-                renewingAuthorization = false
-                authorizationRetryConfirmation = nil
-            }, confirm: { expiresAt in
-                let confirmedRetry = authorizationRetryConfirmation
-                renewingAuthorization = false
-                authorizationRetryConfirmation = nil
-                continueRun(authorizationExpiresAt: expiresAt, confirmedRetry: confirmedRetry)
-            })
+        .sheet(item: $continuePrompt) { prompt in
+            AgentWorkflowContinueSheet(
+                prompt: prompt,
+                canSubmit: !changing && endpoint.isReady,
+                submitting: changing,
+                cancel: { continuePrompt = nil },
+                confirm: { roundLimit, expiresAt in
+                    continueRun(
+                        fromPrompt: prompt,
+                        requestedRoundLimit: roundLimit,
+                        authorizationExpiresAt: expiresAt,
+                        confirmedRetry: prompt.confirmedRetry
+                    )
+                }
+            )
         }
+        .alert("Workflow control", isPresented: Binding(get: { controlNotice != nil }, set: {
+            if !$0 {
+                controlNotice = nil
+            }
+        })) {
+            Button("OK") { controlNotice = nil }
+        } message: { Text(controlNotice ?? "") }
         .sheet(isPresented: $showingRunAgain) {
             if let state, let navigation {
                 AgentWorkflowStartView(
@@ -436,7 +462,7 @@ struct AgentWorkflowRunView: View {
                         }
                     }
                 }
-                if state.summary.status == .running, state.summary.stalledStep == true {
+                if [.running, .finishing].contains(state.summary.status), state.summary.stalledStep == true {
                     let stalled = state.nodes.filter {
                         $0.invocation?.status == .running && $0.invocation?.stalledSince != nil && $0.invocation?.awaitingStepCompletion == false
                     }
@@ -451,7 +477,7 @@ struct AgentWorkflowRunView: View {
                                         .tint(.orange)
                                         .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                                 }
-                                if let invocation = node.invocation, node.requiresApproval != true {
+                                if let invocation = node.invocation, canCheckProgress(node: node, invocation: invocation, in: state) {
                                     Button("Check progress") {
                                         change(.checkInStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
                                     }
@@ -459,23 +485,82 @@ struct AgentWorkflowRunView: View {
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-check-in-step-\(invocation.id)")
                                 }
+                                if let invocation = node.invocation, invocation.waitingForBackgroundWork == true, node.requiresApproval != true {
+                                    Button("Pause & review saved reply…") {
+                                        pauseAndReviewBackground(invocation: invocation, expectedRevision: state.summary.revision)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(changing || !endpoint.isReady)
+                                    .accessibilityIdentifier("workflow-pause-review-background-\(invocation.id)")
+                                }
+                            }
+                        }
+                    }
+                }
+                if [.running, .finishing].contains(state.summary.status), state.summary.waitingForBackgroundWork == true {
+                    let backgroundWaiting = state.nodes.filter {
+                        $0.invocation?.status == .running
+                            && $0.invocation?.waitingForBackgroundWork == true
+                            && $0.invocation?.awaitingStepCompletion == false
+                            && $0.invocation?.stalledSince == nil
+                    }
+                    ForEach(backgroundWaiting) { node in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("\(node.name) already sent a reply, but is waiting on unfinished background work before handoff. Pause to review the saved reply if a background task is stuck.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("workflow-background-wait-notice-\(node.id)")
+                            HStack(spacing: 12) {
+                                if let instance = node.instance {
+                                    Button("Open Agent tab") { openAgent(instance) }
+                                        .buttonStyle(.bordered)
+                                        .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
+                                }
+                                if let invocation = node.invocation, node.requiresApproval != true {
+                                    Button("Pause & review saved reply…") {
+                                        pauseAndReviewBackground(invocation: invocation, expectedRevision: state.summary.revision)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(changing || !endpoint.isReady)
+                                    .accessibilityIdentifier("workflow-pause-review-background-\(invocation.id)")
+                                }
                             }
                         }
                     }
                 }
                 if !state.summary.status.isTerminal {
                     if state.summary.status == .paused, !state.summary.requiresActionReview, state.summary.isLooping {
-                        HStack {
-                            Text("Maximum rounds").font(.caption).foregroundStyle(.secondary)
-                            TextField("Maximum rounds", value: $roundLimit, format: .number)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Maximum rounds").font(.caption).foregroundStyle(.secondary)
+                                TextField(
+                                    "",
+                                    text: inlineRoundLimitBinding(for: state),
+                                    prompt: Text("\(state.summary.roundLimit)")
+                                )
+                                .labelsHidden()
                                 .frame(maxWidth: 80)
+                                .focused($inlineRoundLimitFocused)
+                                #if os(iOS)
+                                    .keyboardType(.numberPad)
+                                #endif
+                                    .accessibilityLabel("Maximum rounds")
+                                    .accessibilityIdentifier("workflow-inline-round-limit-field")
+                            }
+                            if let inlineError = inlineRoundLimitError(for: state) {
+                                Text(inlineError)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .accessibilityIdentifier("workflow-inline-round-limit-error")
+                            }
                         }
                     }
                     HStack(spacing: 12) {
                         if state.summary.status == .paused {
                             if !state.summary.requiresActionReview {
-                                Button(state.summary.authorizationExpiresAt <= Date() ? "Renew & continue…" : "Continue", action: requestContinueRun)
+                                Button(state.summary.authorizationExpiresAt <= now() ? "Renew & continue…" : "Continue", action: requestContinueRun)
                                     .buttonStyle(.borderedProminent)
+                                    .accessibilityIdentifier("workflow-run-continue")
                             }
                         } else {
                             Button("Pause workflow") { change(.pause(runID, expectedRevision: state.summary.revision)) }
@@ -528,8 +613,11 @@ struct AgentWorkflowRunView: View {
         if state.summary.status == .running, state.summary.awaitingStepCompletion == true {
             return (.bubbleLeftAndExclamationmarkBubbleRight, .orange)
         }
-        if state.summary.status == .running, state.summary.stalledStep == true {
+        if [.running, .finishing].contains(state.summary.status), state.summary.stalledStep == true {
             return (.exclamationmarkTriangle, .orange)
+        }
+        if [.running, .finishing].contains(state.summary.status), state.summary.waitingForBackgroundWork == true {
+            return (.hourglass, .blue)
         }
         switch state.summary.status {
         case .running: return (.playFill, .blue)
@@ -569,9 +657,9 @@ struct AgentWorkflowRunView: View {
                     .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                     .accessibilityIdentifier("workflow-open-agent-\(node.id)")
                 if
-                    let invocation, state.summary.status == .running, invocation.status == .running,
-                    !invocation.awaitingStepCompletion, invocation.stalledSince == nil,
-                    node.requiresApproval != true,
+                    let invocation,
+                    canCheckProgress(node: node, invocation: invocation, in: state),
+                    invocation.stalledSince == nil,
                     instance.readiness != .unavailable {
                     Button {
                         change(.checkInStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
@@ -673,12 +761,13 @@ struct AgentWorkflowRunView: View {
     }
 
     private func refresh() async {
-        guard !changing, endpoint.isReady else { return }
+        guard !changing, continuePrompt == nil, endpoint.isReady else { return }
         do {
             let response = try await endpoint.request(.run(runID), hostID: hostID)
             guard var updated = response.run else { throw AgentWorkflowError("The Host did not return this workflow.") }
             try Task.checkCancellation()
-            guard !changing, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
+            guard !changing, continuePrompt == nil, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
+            let hadState = state != nil
             supportsNotificationRead = response.supportsNotificationRead == true
             backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
             recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
@@ -690,10 +779,10 @@ struct AgentWorkflowRunView: View {
             if updated.summary.status == .completed {
                 viewedCompletion = true
             }
-            roundLimit = max(roundLimit, updated.summary.roundLimit)
+            syncInlineRoundLimit(with: updated, force: !hadState || updated.summary.status != .paused)
             let invocations = try await endpoint.invocations(runID: runID, hostID: hostID)
             try Task.checkCancellation()
-            guard !changing, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
+            guard !changing, continuePrompt == nil, updated.summary.revision >= (state?.summary.revision ?? 0) else { return }
             history = invocations
             error = nil
         } catch is CancellationError {
@@ -703,6 +792,48 @@ struct AgentWorkflowRunView: View {
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    private func inlineRoundLimitBinding(for state: AgentWorkflowRunState) -> Binding<String> {
+        Binding(
+            get: { roundLimitText },
+            set: { newValue in
+                roundLimitText = newValue
+                hasEditedInlineRoundLimit = (newValue != String(state.summary.roundLimit))
+            }
+        )
+    }
+
+    private func inlineRoundLimitError(for state: AgentWorkflowRunState) -> String? {
+        guard state.summary.status == .paused, state.summary.isLooping, hasEditedInlineRoundLimit else { return nil }
+        return AgentWorkflowRoundLimitInput.validate(roundLimitText, minimum: state.summary.roundLimit)
+            .errorMessage(requiresIncrease: false)
+    }
+
+    private func pendingInlineRoundLimit(for state: AgentWorkflowRunState?) -> Int? {
+        guard let state, state.summary.isLooping, hasEditedInlineRoundLimit else { return nil }
+        guard let parsed = AgentWorkflowRoundLimitInput.validate(roundLimitText, minimum: state.summary.roundLimit).value else {
+            return nil
+        }
+        return parsed == state.summary.roundLimit ? nil : parsed
+    }
+
+    private func syncInlineRoundLimit(with updated: AgentWorkflowRunState, force: Bool) {
+        let serverText = String(updated.summary.roundLimit)
+        if force || !hasEditedInlineRoundLimit || roundLimitText == serverText {
+            roundLimitText = serverText
+            hasEditedInlineRoundLimit = false
+        }
+    }
+
+    private func applyRunResponse(_ response: AgentWorkflowResponse, forceSyncRoundLimit: Bool) {
+        if let updated = response.run {
+            state = updated
+            syncInlineRoundLimit(with: updated, force: forceSyncRoundLimit || updated.summary.status != .paused)
+        }
+        backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
+        recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
+        latestReplyIDs = response.latestReplyInvocationIDs ?? []
     }
 
     private var notificationToRead: AgentWorkflowNotification? {
@@ -738,43 +869,166 @@ struct AgentWorkflowRunView: View {
 
     private func requestContinueRun() {
         guard let state, !changing, state.summary.status == .paused else { return }
+        inlineRoundLimitFocused = false
+        if !state.requiresRoundLimitIncreaseToContinue, let inlineError = inlineRoundLimitError(for: state) {
+            controlNotice = inlineError
+            return
+        }
         if backgroundResultIDs.isEmpty, let confirmation = state.retryConfirmation(hostID: hostID) {
             pendingContinueRetry = confirmation
             return
         }
-        continueRun()
+        continueRun(requestedRoundLimit: pendingInlineRoundLimit(for: state))
     }
 
-    private func continueRun(authorizationExpiresAt: Date? = nil, confirmedRetry: AgentWorkflowRetryConfirmation? = nil) {
+    private func continueRun(
+        fromPrompt: AgentWorkflowContinuePrompt? = nil,
+        requestedRoundLimit: Int? = nil,
+        authorizationExpiresAt: Date? = nil,
+        confirmedRetry: AgentWorkflowRetryConfirmation? = nil
+    ) {
         guard let state, !changing else { return }
         guard state.summary.status == .paused else { return }
-        let requestedRoundLimit = roundLimit == state.summary.roundLimit ? nil : roundLimit
         changing = true
+        let pinnedRevision = fromPrompt?.expectedRevision ?? (state.requiresRoundLimitIncreaseToContinue ? state.summary.revision : nil)
         Task {
             defer { changing = false }
             do {
                 let response = try await endpoint.continueWorkflow(
                     runID: runID,
                     hostID: hostID,
+                    expectedRevision: pinnedRevision,
                     roundLimit: requestedRoundLimit,
                     authorizationExpiresAt: authorizationExpiresAt,
-                    confirmedRetry: confirmedRetry
+                    confirmedRetry: confirmedRetry,
+                    now: { now() }
                 )
                 try Task.checkCancellation()
-                self.state = response.run
+                let resumed = response.run?.summary.status != .paused
+                applyRunResponse(response, forceSyncRoundLimit: resumed)
+                error = nil
+                if let invocation = response.backgroundResultInvocation {
+                    continuePrompt = nil
+                    reviewingBackgroundResult = invocation
+                } else if let updated = response.run, updated.summary.status == .paused {
+                    if
+                        let activePrompt = fromPrompt,
+                        updated.summary.revision == activePrompt.expectedRevision,
+                        !updated.summary.requiresActionReview,
+                        authorizationExpiresAt == nil,
+                        updated.requiresAuthorizationRenewal(now: now()) {
+                        continuePrompt = activePrompt.requiringAuthorizationRenewal(
+                            updated,
+                            keptRoundLimit: requestedRoundLimit
+                        )
+                    } else if let pinnedRevision, updated.summary.revision != pinnedRevision {
+                        continuePrompt = nil
+                        syncInlineRoundLimit(with: updated, force: true)
+                        controlNotice = AgentWorkflowEndpoint.staleContinueMessage(for: updated)
+                    } else if fromPrompt != nil {
+                        continuePrompt = nil
+                        syncInlineRoundLimit(with: updated, force: true)
+                        controlNotice = AgentWorkflowEndpoint.staleContinueMessage(for: updated)
+                    } else if updated.summary.requiresActionReview {
+                        controlNotice = "Review the protected action before continuing."
+                    } else if let freshRetry = updated.retryConfirmation(hostID: hostID), freshRetry != confirmedRetry {
+                        pendingContinueRetry = freshRetry
+                    } else if
+                        let prompt = AgentWorkflowContinuePrompt.make(
+                            from: updated,
+                            hostID: hostID,
+                            requestedRoundLimit: requestedRoundLimit,
+                            confirmedRetry: confirmedRetry,
+                            now: now()
+                        ) {
+                        continuePrompt = prompt
+                    }
+                } else {
+                    continuePrompt = nil
+                }
+            } catch let continueError as AgentWorkflowContinueError {
+                guard !Task.isCancelled else { return }
+                switch continueError {
+                case let .authorizationRenewedButResumeFailed(latest, message):
+                    applyRunResponse(latest, forceSyncRoundLimit: false)
+                    if
+                        let activePrompt = fromPrompt,
+                        let latestRun = latest.run,
+                        let updatedPrompt = activePrompt.afterAuthorizationRenewed(
+                            latestRun,
+                            keptRoundLimit: requestedRoundLimit,
+                            message: message
+                        ) {
+                        continuePrompt = updatedPrompt
+                    } else {
+                        continuePrompt = nil
+                        if
+                            let latestRun = latest.run,
+                            let freshRetry = latestRun.retryConfirmation(hostID: hostID),
+                            freshRetry != confirmedRetry {
+                            pendingContinueRetry = freshRetry
+                        } else {
+                            error = continueError.localizedDescription
+                        }
+                    }
+                case let .workflowChanged(latest, message):
+                    applyRunResponse(latest, forceSyncRoundLimit: true)
+                    continuePrompt = nil
+                    controlNotice = message
+                case let .resumeFailed(latest, message):
+                    if let latest {
+                        applyRunResponse(latest, forceSyncRoundLimit: false)
+                    }
+                    if let activePrompt = fromPrompt {
+                        continuePrompt = activePrompt.withError(message, keptRoundLimit: requestedRoundLimit)
+                    } else {
+                        error = message
+                    }
+                }
+            } catch {
+                if !Task.isCancelled {
+                    if let activePrompt = fromPrompt {
+                        continuePrompt = activePrompt.withError(error.localizedDescription, keptRoundLimit: requestedRoundLimit)
+                    } else {
+                        self.error = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    private func canCheckProgress(
+        node: AgentWorkflowRunState.Node,
+        invocation: AgentWorkflowInvocationSummary,
+        in state: AgentWorkflowRunState
+    ) -> Bool {
+        state.summary.status == .running
+            && invocation.status == .running
+            && !invocation.awaitingStepCompletion
+            && node.requiresApproval != true
+            && invocation.completionRequested != true
+            && state.finishRequest?.invocationID != invocation.id
+            && state.loopExitRequest?.invocationID != invocation.id
+    }
+
+    private func pauseAndReviewBackground(invocation: AgentWorkflowInvocationSummary, expectedRevision: Int) {
+        guard !changing else { return }
+        changing = true
+        Task {
+            defer { changing = false }
+            do {
+                let response = try await endpoint.request(.pause(runID, expectedRevision: expectedRevision), hostID: hostID)
+                if let updated = response.run {
+                    state = updated
+                }
                 backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
                 recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
                 latestReplyIDs = response.latestReplyInvocationIDs ?? []
                 error = nil
-                if let invocation = response.backgroundResultInvocation {
-                    reviewingBackgroundResult = invocation
-                } else if let updated = response.run, updated.summary.status == .paused, !updated.summary.requiresActionReview {
-                    if let freshRetry = updated.retryConfirmation(hostID: hostID), freshRetry != confirmedRetry {
-                        pendingContinueRetry = freshRetry
-                    } else if updated.summary.authorizationExpiresAt <= Date(), authorizationExpiresAt == nil {
-                        authorizationRetryConfirmation = confirmedRetry
-                        renewingAuthorization = true
-                    }
+                if backgroundResultIDs.contains(invocation.id) {
+                    reviewingBackgroundResult = response.run?.nodes.compactMap(\.invocation).first(where: { $0.id == invocation.id }) ?? invocation
+                } else {
+                    error = "Workflow paused. This step's saved background reply is not ready to review yet; wait for the Agent to become idle and refresh."
                 }
             } catch {
                 if !Task.isCancelled {
@@ -791,12 +1045,7 @@ struct AgentWorkflowRunView: View {
             defer { changing = false }
             do {
                 let response = try await endpoint.request(operation, hostID: hostID)
-                if let updated = response.run {
-                    state = updated
-                }
-                backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
-                recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
-                latestReplyIDs = response.latestReplyInvocationIDs ?? []
+                applyRunResponse(response, forceSyncRoundLimit: false)
                 if case .deleteRun = operation {
                     if let onDeleted {
                         onDeleted()

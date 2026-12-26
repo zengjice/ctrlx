@@ -65,6 +65,8 @@ struct AgentWorkflowScenarioTests {
             #expect(draft.nodes.count == 1 && !draft.nodes[0].input.text.localizedCaseInsensitiveContains("duplicates"))
             #expect(draft.nodes[0].input.text.contains("Reuse unchanged evidence"))
             #expect(draft.nodes[0].input.text.contains("give repro steps if writes are needed"))
+            #expect(draft.nodes[0].input.text.contains("reachable edge/concurrency/state/failure bugs"))
+            #expect(draft.nodes[0].input.text.contains("skip hypotheticals"))
         } else {
             #expect(draft.nodes.first?.allowsFinish == true)
             #expect(draft.nodes.first?.completion == .explicit)
@@ -77,6 +79,8 @@ struct AgentWorkflowScenarioTests {
         #expect(review.input.text.contains("this workflow's changes"))
         #expect(review.input.text.contains("Reuse unchanged evidence"))
         #expect(review.input.text.contains("give repro steps if writes are needed"))
+        #expect(review.input.text.contains("reachable edge/concurrency/state/failure bugs"))
+        #expect(review.input.text.contains("skip hypotheticals"))
         #expect(review.input.text.contains("(location, trigger, evidence)"))
         #expect(review.input.text.contains("focus on open items/regressions"))
         #expect(review.input.text.contains("never re-block a Rejected item without new evidence"))
@@ -91,10 +95,23 @@ struct AgentWorkflowScenarioTests {
         #expect(repair.input.text.contains("one consolidated affected regression"))
         #expect(repair.input.text.contains("Reject, Needs context or user ruling"))
         if scenario == .feature {
+            let defineAcceptance = try #require(draft.nodes.first { $0.name == "Define acceptance" })
+            #expect(defineAcceptance.input.text.contains("simplest in-scope design"))
             let designReview = try #require(draft.nodes.first { $0.name == "Review design" })
             #expect(designReview.completion == .explicit)
+            #expect(designReview.input.text.contains("question inertia"))
+            #expect(designReview.input.text.contains("without expanding scope"))
             #expect(review.initialTask == .omit)
         } else {
+            if scenario == .refactor {
+                let refactorStep = try #require(draft.nodes.first { $0.name == "Refactor and compare" })
+                #expect(refactorStep.input.text.contains("Simplify by subtraction first"))
+                #expect(refactorStep.input.text.contains("without sacrificing clarity or error handling"))
+            } else if scenario == .performance {
+                let perfStep = try #require(draft.nodes.first { $0.name == "Optimize and measure" })
+                #expect(perfStep.input.text.contains("order-of-magnitude gains first"))
+                #expect(perfStep.input.text.contains("bounded by lower layers"))
+            }
             #expect(review.initialTask == .textAndAttachments && review.initialTaskScope == .firstRoundOnly)
             // First-round baseline feeds Review directly alongside the implementation step.
             #expect(draft.edges.contains(.init(source: draft.nodes[0].id, target: review.id, includesResult: true)))
@@ -117,12 +134,14 @@ struct AgentWorkflowScenarioTests {
 
     @Test
     func publicationPromptKeepsTheManifestRequiredByTheApprovalGateAndLoopsOnBlockers() throws {
+        let defaultRelease = try AgentWorkflowScenario.release.definition(hostID: hostID)
+        #expect(defaultRelease.loop == nil)
         let draft = try AgentWorkflowScenario.release.definition(hostID: hostID, publish: true)
         let gate = try #require(draft.nodes.first { $0.requiresArtifacts == true })
         let verifier = try #require(draft.upstream(of: gate.id).first)
         #expect(verifier.completion == .replyEnded)
         #expect(verifier.initialTask == .textAndAttachments && verifier.initialTaskScope == .firstRoundOnly)
-        #expect(draft.loop?.entryNodeID == draft.nodes[1].id && draft.loop?.finalNodeID == verifier.id && draft.loop?.exitNodeID == gate.id && draft.loop?.maximumRounds == 3)
+        #expect(draft.loop?.entryNodeID == draft.nodes[1].id && draft.loop?.finalNodeID == verifier.id && draft.loop?.exitNodeID == gate.id && draft.loop?.maximumRounds == 10)
         let example = try #require(verifier.input.text.split(separator: "\n").first { $0.hasPrefix("{") })
         let candidate = try JSONDecoder().decode(AgentWorkflowCandidate.self, from: Data(example.utf8))
         #expect(!candidate.artifacts.isEmpty)
@@ -132,12 +151,25 @@ struct AgentWorkflowScenarioTests {
         let remoteRelease = try AgentWorkflowScenario.release.definition(hostID: hostID, publish: true, requiresArtifacts: false)
         let remoteGate = try #require(remoteRelease.nodes.first { $0.kind == .approval })
         #expect(remoteGate.requiresArtifacts == false)
+        #expect(remoteRelease.loop?.maximumRounds == 10)
         #expect(throws: AgentWorkflowError.self) { try AgentWorkflowScenario.release.definition(hostID: hostID, publish: false, requiresArtifacts: false) }
         #expect(throws: AgentWorkflowError.self) { try AgentWorkflowScenario.bugfix.definition(hostID: hostID, requiresArtifacts: false) }
     }
 
     @Test(arguments: AgentWorkflowScenario.allCases)
     func saveReloadBindAndStart(_ scenario: AgentWorkflowScenario) async throws {
+        let expectedRounds: Int? = switch scenario {
+        case .feature: 30
+        case .bugfix,
+             .refactor,
+             .performance: 20
+        case .hotfix: 10
+        case .release,
+             .investigation,
+             .codeReview: nil
+        }
+        #expect(AgentWorkflowScenario.currentVersion == 6)
+        #expect(scenario.defaultMaximumRounds() == expectedRounds)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("ledger.json")
         defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         let store = AgentWorkflowStore(fileURL: file, hostID: hostID)
@@ -148,7 +180,7 @@ struct AgentWorkflowScenarioTests {
         #expect(first.agents.count == (scenario.group == .analysis ? 1 : 2))
         #expect(!first.nodes.contains { ["Commit", "Merge", "Publish once"].contains($0.name) })
         #expect(first.nodes.first?.initialTask == .textAndAttachments)
-        #expect(first.loop?.maximumRounds == (scenario.group == .development ? (scenario == .hotfix ? 2 : 5) : nil))
+        #expect(first.loop?.maximumRounds == expectedRounds)
         if scenario.group == .analysis {
             #expect(first.nodes.allSatisfy { $0.input.text.contains("Read only") })
         }
@@ -162,6 +194,7 @@ struct AgentWorkflowScenarioTests {
         for _ in 0..<2 {
             let run = try await service.start(definitionID: saved.id, expectedRevision: saved.revision, requestID: id, authorizationExpiresAt: now.addingTimeInterval(600), initialInput: input, roleBindings: roles)
             #expect(run.definition.initialInput == input && run.instances.count == roles.count)
+            #expect(run.roundLimit == (expectedRounds ?? 1))
         }
         let snapshot = try await reopened.snapshot()
         #expect(snapshot.runs.count == 1 && snapshot.definitions == [saved])
@@ -261,14 +294,145 @@ struct AgentWorkflowScenarioTests {
     }
 
     @Test
-    func roundLimitPausesAfterTwoHotfixReviews() throws {
+    func roundLimitPausesAfterTenHotfixReviews() throws {
         var execution = try bound(.hotfix)
         let nodes = execution.run.definition.nodes
+        #expect(execution.run.roundLimit == 10)
+        // Round 1 runs the first-round prep + patch + review/judge/repair loop body; round 2 continues running.
         for node in nodes.prefix(5) + nodes[2...4] {
             try execute(node, in: &execution)
         }
-        #expect(execution.run.round == 2 && execution.run.status == .paused)
+        #expect(execution.run.round == 3 && execution.run.status == .running)
+        // Complete rounds 3 through 10 -> pauses after round 10 while prep step still ran only once.
+        for _ in 3...10 {
+            for node in nodes[2...4] {
+                try execute(node, in: &execution)
+            }
+        }
+        #expect(execution.run.round == 10 && execution.run.status == .paused)
         #expect(execution.run.invocations.filter { $0.nodeID == nodes[0].id }.count == 1)
+    }
+
+    @Test(
+        "Legacy v4 definitions preserve their saved round limits (5, 3, 2) across reload, edit, save, and start",
+        arguments: [
+            (AgentWorkflowScenario.feature, false, 5),
+            (AgentWorkflowScenario.release, true, 3),
+            (AgentWorkflowScenario.hotfix, false, 2),
+        ]
+    )
+    func legacyV4SavedDefinitionsKeepOriginalRoundLimitsAcrossReloadEditAndStart(
+        scenario: AgentWorkflowScenario,
+        publish: Bool,
+        legacyRounds: Int
+    ) async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("ledger.json")
+        let store = AgentWorkflowStore(fileURL: file, hostID: hostID)
+
+        // Build a fixed v4 snapshot carrying the historical round limit (5, 3, or 2).
+        var legacy = try scenario.definition(hostID: hostID, publish: publish)
+        legacy.template = .init(scenarioID: scenario.id, version: 4, taskHint: scenario.taskHint)
+        legacy.loop?.maximumRounds = legacyRounds
+        let encoded = try JSONEncoder().encode(legacy)
+        let decoded = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: encoded)
+        #expect(decoded.template?.version == 4 && decoded.loop?.maximumRounds == legacyRounds)
+
+        let saved = try await store.saveDefinition(decoded, expectedRevision: nil)
+        #expect(saved.template?.version == 4 && saved.loop?.maximumRounds == legacyRounds)
+
+        // Reload from disk in a fresh store, edit unrelated fields, and re-save -> limit remains unchanged.
+        let reopened = AgentWorkflowStore(fileURL: file, hostID: hostID)
+        var reloaded = try #require(await reopened.snapshot().definitions.first { $0.id == saved.id })
+        #expect(reloaded.template?.version == 4 && reloaded.loop?.maximumRounds == legacyRounds)
+        reloaded.name = "Legacy \(scenario.title) Edited"
+        let resaved = try await reopened.saveDefinition(reloaded, expectedRevision: reloaded.revision)
+        #expect(resaved.template?.version == 4 && resaved.loop?.maximumRounds == legacyRounds)
+
+        // Starting the reloaded legacy definition preserves its historical roundLimit instead of overwriting with v5 defaults.
+        let agents = try await reopened.reconcile(observations())
+        let roles = Dictionary(uniqueKeysWithValues: zip(resaved.agents.map(\.id), agents.map(\.target)))
+        let service = AgentWorkflowService(store: reopened, scan: { _ in agents.map(AgentWorkflowObservation.init) }, schedule: { _ in }, now: { now })
+        let run = try await service.start(
+            definitionID: resaved.id,
+            expectedRevision: resaved.revision,
+            requestID: UUID(),
+            authorizationExpiresAt: now.addingTimeInterval(600),
+            initialInput: .init(text: "Run legacy \(scenario.id)"),
+            roleBindings: roles
+        )
+        #expect(run.roundLimit == legacyRounds)
+        #expect(run.definition.loop?.maximumRounds == legacyRounds)
+        #expect(run.definition.template?.version == 4)
+    }
+
+    @Test
+    @MainActor
+    func operatorCLITemplatesReturnCurrentVersionAndUpdatedRoundLimits() async throws {
+        let authorizer = CLICallerAuthorizer(
+            isOperatorCLIEnabled: { true },
+            managedAgents: { ManagedAgentProcessSnapshot(agents: []) },
+            confirmOperator: { _, _, _ in .approved }
+        )
+
+        func call(_ method: String, _ params: [String: JSONValue] = [:]) async -> JSONRPCResponse {
+            await WorkflowOperatorCLIService.handle(
+                JSONRPCRequest(id: UUID().uuidString, method: method, params: params),
+                peer: nil,
+                authorizer: authorizer,
+                hostLabel: nil,
+                resolveHostID: { hostID },
+                perform: { _, _ in throw AgentWorkflowError("Templates must not dispatch workflow mutations") }
+            )
+        }
+
+        let expectedListRounds: [String: Int?] = [
+            "feature": 30,
+            "bugfix": 20,
+            "refactor": 20,
+            "performance": 20,
+            "hotfix": 10,
+            "release": nil,
+            "investigation": nil,
+            "code-review": nil,
+        ]
+
+        let list = await call("workflow.templates")
+        #expect(list.ok)
+        let templates = try #require(list.result?["templates"]?.arrayValue)
+        #expect(templates.count == 8)
+        for item in templates {
+            let entry = try #require(item.objectValue)
+            let id = try #require(entry["id"]?.stringValue)
+            #expect(entry["version"] == .int(6))
+            let expected = try #require(expectedListRounds[id])
+            #expect(entry["loop_max_rounds"] == (expected.map(JSONValue.int) ?? .null), "Unexpected CLI loop_max_rounds for \(id)")
+        }
+
+        for scenario in AgentWorkflowScenario.allCases {
+            let response = await call("workflow.template", ["scenario": .string(scenario.id)])
+            #expect(response.ok)
+            let rawDef = try #require(response.result?["definition"])
+            let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
+            let expected = try #require(expectedListRounds[scenario.id])
+            #expect(draft.template?.version == 6)
+            #expect(draft.loop?.maximumRounds == expected)
+        }
+
+        // Release with publish=true (both default artifacts and --no-artifacts) uses 10 rounds at v6.
+        for requiresArtifacts in [true, false] {
+            let response = await call(
+                "workflow.template",
+                ["scenario": .string("release"), "publish": .bool(true), "requires_artifacts": .bool(requiresArtifacts)]
+            )
+            #expect(response.ok)
+            let rawDef = try #require(response.result?["definition"])
+            let draft = try JSONDecoder().decode(AgentWorkflowDefinition.self, from: JSONEncoder().encode(rawDef))
+            #expect(draft.template?.version == 6)
+            #expect(draft.loop?.maximumRounds == 10)
+            #expect(draft.nodes.first { $0.kind == .approval }?.requiresArtifacts == requiresArtifacts)
+        }
     }
 
     @Test

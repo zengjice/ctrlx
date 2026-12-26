@@ -170,6 +170,8 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsDashboard = false
     public private(set) var hostAgentWorkflowVersion: Int?
     public private(set) var hostSupportsAcknowledgeCompletedWorkflows = false
+    public private(set) var hostSupportsWorkflowDirectoryGuard = false
+    public private(set) var hostHomeDirectory: String?
     public private(set) var hostOrbieChatVersion: Int?
     public private(set) var hostAgentChatVersion: Int?
     public private(set) var hostWorkflowAgentPluginIDs: Set<String> = []
@@ -1787,6 +1789,9 @@ final public class ViewerRelayClient {
             hostSupportsDashboard = sessionState.supportsDashboard == true
             hostAgentWorkflowVersion = sessionState.agentWorkflowVersion
             hostSupportsAcknowledgeCompletedWorkflows = sessionState.supportsAcknowledgeCompletedWorkflows == true
+            hostSupportsWorkflowDirectoryGuard = sessionState.supportsWorkflowDirectoryGuard == true
+            let trimmedHome = sessionState.homeDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            hostHomeDirectory = trimmedHome.isEmpty ? nil : trimmedHome
             hostOrbieChatVersion = sessionState.orbieChatVersion
             hostAgentChatVersion = sessionState.agentChatVersion
             hostWorkflowAgentPluginIDs = Set(sessionState.workflowAgentPluginIDs ?? [])
@@ -2594,6 +2599,8 @@ final public class ViewerRelayClient {
         hostSupportsDashboard = false
         hostAgentWorkflowVersion = nil
         hostSupportsAcknowledgeCompletedWorkflows = false
+        hostSupportsWorkflowDirectoryGuard = false
+        hostHomeDirectory = nil
         hostOrbieChatVersion = nil
         hostAgentChatVersion = nil
         hostWorkflowAgentPluginIDs = []

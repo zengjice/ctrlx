@@ -7,6 +7,19 @@
 - **Upstream**: [gpambrozio/Gallager](https://github.com/gpambrozio/Gallager)
 - **License**: GNU AGPL-3.0
 
+## 3.1.56 — Workflow notifications, Room Notes, and Agent recovery
+
+- Show unread completed Workflows in the app bell and badges. Surface
+  background waits, recover stalled tasks, and allow changing the round limit
+  when continuing a run.
+- Give Workflow roles explicit working directories and prevent directory
+  conflicts between roles.
+- Keep the Room Notes grid and scroll position stable while opening and closing
+  the editor. Cache thumbnails to improve list scrolling.
+- Preview staged chat images and make cross-account Codex forks work with
+  paginated rollouts.
+- Improve Antigravity permission confirmations and Codex startup prompt handling.
+
 ## 3.1.55 — Agent accounts, cross-account forks, and Workflow recovery
 
 - Manage Antigravity accounts and use custom providers through CtrlXVault.

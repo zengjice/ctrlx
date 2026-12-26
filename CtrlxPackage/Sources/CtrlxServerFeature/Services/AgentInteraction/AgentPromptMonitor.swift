@@ -37,11 +37,13 @@ final class AgentPromptMonitor {
     private let onFailure: (Error) -> Void
     private let timeout: Duration
     private let pollInterval: Duration
+    private let readyComposerSettleDelay: Duration
     private var tasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
 
     init(
         hostID: UUID, gate: AgentWorkflowInputGate,
         timeout: Duration = .seconds(60), pollInterval: Duration = .milliseconds(200),
+        readyComposerSettleDelay: Duration = AgentResumePromptGuard.defaultReadyComposerSettleDelay,
         provider: @escaping (String) -> (any AgentPromptProviding)?,
         capture: @escaping (String) async throws -> AgentPromptAction.Snapshot?,
         validate: @escaping (AgentWorkflowInstance) async throws -> Void,
@@ -59,11 +61,13 @@ final class AgentPromptMonitor {
         self.onFailure = onFailure
         self.timeout = timeout
         self.pollInterval = pollInterval
+        self.readyComposerSettleDelay = readyComposerSettleDelay
     }
 
     convenience init(
         hostID: UUID, gate: AgentWorkflowInputGate,
         timeout: Duration = .seconds(60), pollInterval: Duration = .milliseconds(200),
+        readyComposerSettleDelay: Duration = AgentResumePromptGuard.defaultReadyComposerSettleDelay,
         provider: @escaping (String) -> (any AgentPromptProviding)?,
         capture: @escaping (String) async throws -> AgentPromptAction.Snapshot?,
         validate: @escaping (AgentWorkflowInstance) async throws -> Void,
@@ -76,6 +80,7 @@ final class AgentPromptMonitor {
             gate: gate,
             timeout: timeout,
             pollInterval: pollInterval,
+            readyComposerSettleDelay: readyComposerSettleDelay,
             provider: provider,
             capture: capture,
             validate: validate,
@@ -154,11 +159,12 @@ final class AgentPromptMonitor {
             try checkWrite()
             let snapshot = try await self.capture(claim.paneID)
             try checkWrite()
-            if let snapshot, let workflow = self.provider(snapshot.binding.pluginID) as? any AgentWorkflowProviding {
-                let state = AgentWorkflowComposerInspection.inspect(snapshot.terminal, composer: workflow.workflowComposer).readiness
-                if [.ready, .draft, .awaitingHuman].contains(state) {
-                    throw CancellationError()
-                }
+            if
+                let snapshot,
+                let provider = self.provider(snapshot.binding.pluginID),
+                let inspection = AgentPromptAction.composerInspection(snapshot.terminal, provider: provider),
+                AgentStartupComposerSettleTracker.stopsPromptMonitorImmediately(inspection) {
+                throw CancellationError()
             }
             return snapshot
         }
@@ -170,6 +176,7 @@ final class AgentPromptMonitor {
             }
         }
         var expected: AgentWorkflowInstance?
+        var settleTracker = AgentStartupComposerSettleTracker(delay: readyComposerSettleDelay)
         var initialPending: Set<AgentPromptAction> = [.skipUpdate, .skipFeedback, .skipHookReview]
         if folderTrust != nil {
             initialPending.insert(.trustFolder)
@@ -230,6 +237,16 @@ final class AgentPromptMonitor {
                     if pending.remaining.isEmpty {
                         return
                     }
+                    let inspection = AgentPromptAction.composerInspection(snapshot.terminal, provider: provider)
+                    switch settleTracker.observeForPromptGuard(inspection) {
+                    case .endStartup:
+                        return
+                    case .waitSettlingSplash:
+                        try await Task.sleep(for: pollInterval)
+                        continue
+                    case .checkPrompts:
+                        break
+                    }
                     do {
                         if
                             let handled = try await AgentPromptAction.handleIfPresent(
@@ -272,6 +289,7 @@ final class AgentPromptMonitor {
                                     }
                                 }
                             ) {
+                            settleTracker.reset()
                             pending.remaining.remove(handled)
                         }
                     } catch is AgentPromptTrustRevokedError {

@@ -188,4 +188,26 @@ struct AgentWorkflowModelTests {
         paneRun.invocations = [call]
         #expect(AgentWorkflowPaneStatus(run: paneRun, hostID: hostID, paneID: publisher.workspacePane.paneID).canContinueInterruptedStep == nil)
     }
+
+    @Test
+    func defaultLoopAndScenarioRoundLimitsMatchV5TableAndDecodeLegacyValues() throws {
+        #expect(AgentWorkflowLoop.defaultMaximumRounds == 20)
+        #expect(AgentWorkflowLoop(finalNodeID: UUID()).maximumRounds == 20)
+        #expect(AgentWorkflowScenario.currentVersion == 6)
+        #expect(AgentWorkflowScenario.feature.defaultMaximumRounds() == 30)
+        #expect(AgentWorkflowScenario.bugfix.defaultMaximumRounds() == 20)
+        #expect(AgentWorkflowScenario.refactor.defaultMaximumRounds() == 20)
+        #expect(AgentWorkflowScenario.performance.defaultMaximumRounds() == 20)
+        #expect(AgentWorkflowScenario.hotfix.defaultMaximumRounds() == 10)
+        #expect(AgentWorkflowScenario.release.defaultMaximumRounds() == nil)
+        #expect(AgentWorkflowScenario.release.defaultMaximumRounds(publish: true) == 10)
+        #expect(AgentWorkflowScenario.investigation.defaultMaximumRounds() == nil)
+        #expect(AgentWorkflowScenario.codeReview.defaultMaximumRounds() == nil)
+
+        for legacyRounds in [2, 3, 5] {
+            let original = AgentWorkflowLoop(finalNodeID: UUID(), maximumRounds: legacyRounds)
+            let decoded = try JSONDecoder().decode(AgentWorkflowLoop.self, from: JSONEncoder().encode(original))
+            #expect(decoded.maximumRounds == legacyRounds)
+        }
+    }
 }

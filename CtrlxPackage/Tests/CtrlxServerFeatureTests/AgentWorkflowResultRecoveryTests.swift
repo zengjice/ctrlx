@@ -102,8 +102,23 @@ struct AgentWorkflowResultRecoveryTests {
             }
             return instance
         }, provider: { _ in AntigravityPluginCore(sidecar: EchoPluginCore()) }, originalProcessHasExited: recovery.originalProcessHasExited)
-        await #expect(throws: (any Error).self) {
-            try await checked.backgroundResult(runID: f.run.id, invocationID: call.id)
+        if scenario == "proposal" {
+            // Non-approval explicit steps without complete-step are reviewable with
+            // completionNotRequested=true, while legacy clients without explicit confirmation are rejected.
+            let proof = try await checked.backgroundResult(runID: f.run.id, invocationID: call.id)
+            #expect(proof.descriptor.completionNotRequested == true)
+            await #expect(throws: AgentWorkflowError.self) {
+                try await checked.acceptBackgroundResult(
+                    runID: f.run.id,
+                    invocationID: call.id,
+                    expectedRevision: proof.descriptor.revision,
+                    sha256: proof.descriptor.sha256
+                )
+            }
+        } else {
+            await #expect(throws: (any Error).self) {
+                try await checked.backgroundResult(runID: f.run.id, invocationID: call.id)
+            }
         }
         #expect(try await f.store.snapshot().runs[0].invocations[0].result == nil)
     }

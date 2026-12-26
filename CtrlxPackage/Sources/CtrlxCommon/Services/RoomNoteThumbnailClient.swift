@@ -1,3 +1,4 @@
+import CoreGraphics
 import CtrlxNetworking
 import Dependencies
 import DependenciesMacros
@@ -8,15 +9,20 @@ import UniformTypeIdentifiers
 @DependencyClient
 struct RoomNoteThumbnailClient: Sendable {
     var render: @Sendable (RoomNoteImage) async -> Data? = { _ in nil }
+    var decodeImage: @Sendable (RoomNoteImage) async -> CGImage? = { _ in nil }
     var preview: @Sendable (RoomNoteImage) async -> RoomNoteImage? = { _ in nil }
 }
 
 extension RoomNoteThumbnailClient: DependencyKey {
-    static let liveValue = Self(render: renderThumbnail, preview: { await $0.makePreview() })
+    static let liveValue = Self(
+        render: renderThumbnail,
+        decodeImage: decodeThumbnailCGImage,
+        preview: { await $0.makePreview() }
+    )
     static let testValue = liveValue
 
     @concurrent
-    private static func renderThumbnail(_ image: RoomNoteImage) async -> Data? {
+    private static func decodeThumbnailCGImage(_ image: RoomNoteImage) async -> CGImage? {
         guard
             !Task.isCancelled,
             let source = CGImageSourceCreateWithData(image.data as CFData, nil),
@@ -24,7 +30,14 @@ extension RoomNoteThumbnailClient: DependencyKey {
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: 400,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-            ] as CFDictionary) else { return nil }
+            ] as CFDictionary),
+            !Task.isCancelled else { return nil }
+        return preview
+    }
+
+    @concurrent
+    private static func renderThumbnail(_ image: RoomNoteImage) async -> Data? {
+        guard let preview = await decodeThumbnailCGImage(image) else { return nil }
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(destination, preview, nil)

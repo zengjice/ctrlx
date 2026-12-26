@@ -100,6 +100,10 @@ public struct ClaudeWorkflowTranscript: AgentWorkflowTranscriptParser {
     }
 
     private func submission(in record: [String: Any]) -> String? {
+        Self.humanSubmissionTurnID(in: record, conversationID: conversationID)
+    }
+
+    static func humanSubmissionTurnID(in record: [String: Any], conversationID: String) -> String? {
         guard
             record["type"] as? String == "user",
             record["sessionId"] as? String == conversationID,
@@ -116,6 +120,30 @@ public struct ClaudeWorkflowTranscript: AgentWorkflowTranscriptParser {
             return nil
         }
         return record["promptId"] as? String
+    }
+
+    static func isUnblockedStopHookSummary(_ record: [String: Any]) -> Bool {
+        guard
+            record["type"] as? String == "system",
+            record["subtype"] as? String == "stop_hook_summary",
+            let errors = record["hookErrors"] as? [Any], errors.isEmpty,
+            let context = record["hookAdditionalContext"] as? [Any], context.isEmpty,
+            record["preventedContinuation"] as? Bool == false,
+            record["stopReason"] as? String == "" else { return false }
+        return true
+    }
+
+    static func isHookRejectedSubmission(_ record: [String: Any], conversationID: String) -> Bool {
+        guard
+            record["sessionId"] as? String == conversationID,
+            record["isSidechain"] as? Bool == false,
+            record["type"] as? String == "system",
+            record["subtype"] as? String == "informational",
+            record["preventContinuation"] as? Bool == true,
+            let submission = record["promptSubmitEnding"] as? [String: Any],
+            let ending = submission["ending"] as? [String: Any],
+            ending["kind"] as? String == "blocked_by_hook" else { return false }
+        return true
     }
 
     public var submissionRejectionMarker: String? {
@@ -230,12 +258,7 @@ public struct ClaudeWorkflowTranscript: AgentWorkflowTranscriptParser {
             }
         } else if type == "system", record["subtype"] as? String == "stop_hook_summary" {
             completedAnswer = nil
-            guard
-                isEndTurn,
-                let errors = record["hookErrors"] as? [Any], errors.isEmpty,
-                let context = record["hookAdditionalContext"] as? [Any], context.isEmpty,
-                record["preventedContinuation"] as? Bool == false,
-                record["stopReason"] as? String == "" else { return nil }
+            guard isEndTurn, Self.isUnblockedStopHookSummary(record) else { return nil }
             // Native Stop trims the text while the transcript retains outer whitespace.
             let final = answer.joined(separator: "\n")
             completedAnswer = final

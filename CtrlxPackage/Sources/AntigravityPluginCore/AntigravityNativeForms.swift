@@ -23,7 +23,8 @@ enum AntigravityNativeFormResponseState: Sendable, Equatable {
 }
 
 struct AntigravityNativeForm: Sendable {
-    let requestID: String
+    let baseRequestID: String
+    var requestID: String
     let conversationID: String
     let sequence: UInt64
     let callID: String
@@ -33,7 +34,54 @@ struct AntigravityNativeForm: Sendable {
     var permissionSignature: String?
     var permissionSuggestions: [PermissionSuggestionOption] = []
     var nativePermission: AntigravityNativePermissionContext?
+    var nativeGeneration: Int?
+    var provisionalSameSignature = false
+    var expired = false
     var autoReview = false
+
+    init(
+        baseRequestID: String? = nil,
+        requestID: String,
+        conversationID: String,
+        sequence: UInt64,
+        callID: String,
+        nativeTool: String,
+        permission: Bool,
+        questions: AskUserQuestionRequest,
+        permissionSignature: String? = nil,
+        permissionSuggestions: [PermissionSuggestionOption] = [],
+        nativePermission: AntigravityNativePermissionContext? = nil,
+        nativeGeneration: Int? = nil,
+        provisionalSameSignature: Bool = false,
+        expired: Bool = false,
+        autoReview: Bool = false
+    ) {
+        self.baseRequestID = baseRequestID ?? requestID
+        self.requestID = requestID
+        self.conversationID = conversationID
+        self.sequence = sequence
+        self.callID = callID
+        self.nativeTool = nativeTool
+        self.permission = permission
+        self.questions = questions
+        self.permissionSignature = permissionSignature
+        self.permissionSuggestions = permissionSuggestions
+        self.nativePermission = nativePermission
+        self.nativeGeneration = nativeGeneration
+        self.provisionalSameSignature = provisionalSameSignature
+        self.expired = expired
+        self.autoReview = autoReview
+    }
+}
+
+private struct PublishedNativePermission: Sendable {
+    let base: PluginEvent
+    let requestID: String
+    let generation: Int
+    let revision: Int
+    let signature: String
+    let provisionalSameSignature: Bool
+    let provisionalFastPollUntil: ContinuousClock.Instant?
 }
 
 extension AntigravityPluginCore {
@@ -69,80 +117,317 @@ extension AntigravityPluginCore {
         let permission = name != "ask_question"
         let raw = (call["args"] as? [String: Any])?["questions"] as? [[String: Any]]
         guard let questions = permission ? AskUserQuestionRequest(questions: []) : raw.flatMap(Self.questions) else { return false }
-        let requestID = conversation + ":" + turn + ":" + callID
-        if nativeForms[pane]?.requestID == requestID {
+        let baseRequestID = conversation + ":" + turn + ":" + callID
+        if nativeForms[pane]?.baseRequestID == baseRequestID {
             return true
         }
         formTasks.removeValue(forKey: pane)?.cancel()
-        let form = AntigravityNativeForm(requestID: requestID, conversationID: conversation, sequence: payload["sourceSequence"] as? UInt64 ?? 0, callID: callID, nativeTool: name, permission: permission, questions: questions, nativePermission: permission ? .init(payload: payload, callID: callID, tool: name) : nil)
+        let form = AntigravityNativeForm(baseRequestID: baseRequestID, requestID: baseRequestID, conversationID: conversation, sequence: payload["sourceSequence"] as? UInt64 ?? 0, callID: callID, nativeTool: name, permission: permission, questions: questions, nativePermission: permission ? .init(payload: payload, callID: callID, tool: name) : nil)
         nativeForms[pane] = form
         formTasks[pane] = Task { [weak self] in
             let deadline = ContinuousClock.now.advanced(by: .seconds(15))
             var origin: PluginEventOrigin?
             var nextOriginCheck = ContinuousClock.now
-            var published = false
+            var cachedBase: PluginEvent?
+            var published: PublishedNativePermission?
+            var fastPolledRequestID: String?
+            var fastPollUntil: ContinuousClock.Instant?
+            var sawPromptCleared = false
+            var sameSignatureWaited = 0
+            var sawProvisionalClear = false
             while !Task.isCancelled {
-                guard await self?.isCurrentNativeForm(form, pane: pane) == true else { return }
-                if ContinuousClock.now >= nextOriginCheck {
+                guard await self?.isCurrentNativeForm(baseRequestID: baseRequestID, pane: pane) == true else { return }
+                let now = ContinuousClock.now
+                if published != nil, let deliveredID = await self?.deliveredResponseRequestID(pane: pane), deliveredID != fastPolledRequestID {
+                    fastPolledRequestID = deliveredID
+                    fastPollUntil = now.advanced(by: .seconds(5))
+                }
+                let runOriginCheck = now >= nextOriginCheck
+                var currentOrigin: PluginEventOrigin?
+                if runOriginCheck {
                     let current = await host.eventOrigin(paneID: pane)
                     let panes = await host.agentPanesIfAvailable()
                     if
                         let current, current.pluginID != Self.pluginID || current.conversationID != conversation
                         || origin.map({ $0.runtimeID != current.runtimeID || !$0.workspacePane.isSamePane(as: current.workspacePane) }) == true {
-                        await self?.retireNativeForm(form, pane: pane)
+                        await self?.retireNativeForm(baseRequestID: baseRequestID, pane: pane)
                         return
                     }
                     if let panes, !panes.contains(pane) {
-                        await self?.retireNativeForm(form, pane: pane)
+                        await self?.retireNativeForm(baseRequestID: baseRequestID, pane: pane)
                         return
                     }
-                    @Dependency(AntigravityNativePermissionClient.self) var native
-                    if let context = form.nativePermission, await native.isSettled(context) {
-                        await self?.retireNativeForm(form, pane: pane)
-                        return
-                    }
+                    currentOrigin = current
                     origin = origin ?? current
-                    nextOriginCheck = ContinuousClock.now.advanced(by: .seconds(1))
+                    nextOriginCheck = now.advanced(by: .seconds(1))
                 }
-                if !published, let lines = await host.terminalSnapshot(paneID: pane), permission ? Self.permissionDenyIndex(lines, tool: name) != nil : Self.questionPosition(lines, questions: questions) == 0 {
-                    await self?.emitNativeForm(frame, form: form, pane: pane, lines: lines, emit: emit)
+                let inDeliveryFastPoll = fastPollUntil.map { now < $0 } ?? false
+                let inProvisionalFastPoll = published?.provisionalSameSignature == true
+                    && (sawProvisionalClear || (published?.provisionalFastPollUntil.map { now < $0 } ?? false))
+                let awaitingFollowUp = sawPromptCleared || sameSignatureWaited > 0
+                let checkNativeState = runOriginCheck || (published != nil && (inDeliveryFastPoll || inProvisionalFastPoll || awaitingFollowUp))
+                var followUpPending = false
+                if checkNativeState, let context = form.nativePermission {
+                    @Dependency(AntigravityNativePermissionClient.self) var native
+                    let state = await native.stepState(context, [])
+                    switch state {
+                    case .settled:
+                        await self?.retireNativeForm(baseRequestID: baseRequestID, pane: pane)
+                        return
+                    case nil:
+                        if await native.isSettled(context) {
+                            await self?.retireNativeForm(baseRequestID: baseRequestID, pane: pane)
+                            return
+                        }
+                    case let .pending(generation, _):
+                        if let currentPublished = published {
+                            if generation > currentPublished.generation {
+                                await self?.markNativeFormExpired(pane: pane, requestID: currentPublished.requestID)
+                            }
+                            if await self?.isResponseInFlight(pane: pane) == false {
+                                if generation == currentPublished.generation {
+                                    await self?.bindNativeGenerationIfUnset(generation, baseRequestID: baseRequestID, pane: pane)
+                                }
+                                if generation > currentPublished.generation {
+                                    followUpPending = true
+                                    sawProvisionalClear = false
+                                    if let lines = await host.terminalSnapshot(paneID: pane) {
+                                        if Self.permissionDenyIndex(lines, tool: name) != nil {
+                                            let visibleState = await native.stepState(context, lines)
+                                            switch visibleState {
+                                            case .settled:
+                                                await self?.retireNativeForm(baseRequestID: baseRequestID, pane: pane)
+                                                return
+                                            case nil:
+                                                break
+                                            case let .pending(currentGen, visiblePrompt):
+                                                guard currentGen > currentPublished.generation else { break }
+                                                let signature = Self.permissionSignature(lines, tool: name)
+                                                let provisional = visiblePrompt == .mismatched || (signature == currentPublished.signature && !sawPromptCleared)
+                                                let ready = !provisional || sameSignatureWaited >= 3
+                                                if ready {
+                                                    let liveOrigin: PluginEventOrigin?
+                                                    if let currentOrigin {
+                                                        liveOrigin = currentOrigin
+                                                    } else {
+                                                        let refreshed = await host.eventOrigin(paneID: pane)
+                                                        if
+                                                            let refreshed, refreshed.pluginID != Self.pluginID || refreshed.conversationID != conversation
+                                                            || origin.map({ $0.runtimeID != refreshed.runtimeID || !$0.workspacePane.isSamePane(as: refreshed.workspacePane) }) == true {
+                                                            await self?.retireNativeForm(baseRequestID: baseRequestID, pane: pane)
+                                                            return
+                                                        }
+                                                        origin = origin ?? refreshed
+                                                        liveOrigin = refreshed
+                                                    }
+                                                    if
+                                                        let liveOrigin,
+                                                        let nextPublished = await self?.emitFollowUpNativePermission(
+                                                            base: currentPublished.base,
+                                                            form: form,
+                                                            generation: currentGen,
+                                                            revision: 0,
+                                                            provisionalSameSignature: provisional,
+                                                            pane: pane,
+                                                            lines: lines,
+                                                            origin: liveOrigin
+                                                        ) {
+                                                        published = nextPublished
+                                                        sawPromptCleared = false
+                                                        sameSignatureWaited = 0
+                                                        fastPollUntil = nil
+                                                        followUpPending = false
+                                                    }
+                                                } else {
+                                                    sameSignatureWaited += 1
+                                                }
+                                            }
+                                        } else {
+                                            sawPromptCleared = true
+                                            sameSignatureWaited = 0
+                                        }
+                                    }
+                                } else if currentPublished.provisionalSameSignature, generation == currentPublished.generation {
+                                    sawPromptCleared = false
+                                    sameSignatureWaited = 0
+                                    if await self?.hasNoResponseState(pane: pane) == false {
+                                        published = .init(
+                                            base: currentPublished.base,
+                                            requestID: currentPublished.requestID,
+                                            generation: currentPublished.generation,
+                                            revision: currentPublished.revision,
+                                            signature: currentPublished.signature,
+                                            provisionalSameSignature: false,
+                                            provisionalFastPollUntil: nil
+                                        )
+                                        await self?.confirmProvisionalNativeForm(baseRequestID: baseRequestID, pane: pane)
+                                        sawProvisionalClear = false
+                                    } else if let lines = await host.terminalSnapshot(paneID: pane) {
+                                        if Self.permissionDenyIndex(lines, tool: name) != nil {
+                                            let visibleState = await native.stepState(context, lines)
+                                            switch visibleState {
+                                            case .settled:
+                                                await self?.retireNativeForm(baseRequestID: baseRequestID, pane: pane)
+                                                return
+                                            case nil:
+                                                followUpPending = true
+                                            case let .pending(currentGen, visiblePrompt):
+                                                guard currentGen == generation else {
+                                                    followUpPending = true
+                                                    break
+                                                }
+                                                let signature = Self.permissionSignature(lines, tool: name)
+                                                if signature != currentPublished.signature {
+                                                    followUpPending = true
+                                                    guard visiblePrompt != .mismatched else { break }
+                                                    let liveOrigin: PluginEventOrigin?
+                                                    if let currentOrigin {
+                                                        liveOrigin = currentOrigin
+                                                    } else {
+                                                        let refreshed = await host.eventOrigin(paneID: pane)
+                                                        if
+                                                            let refreshed, refreshed.pluginID != Self.pluginID || refreshed.conversationID != conversation
+                                                            || origin.map({ $0.runtimeID != refreshed.runtimeID || !$0.workspacePane.isSamePane(as: refreshed.workspacePane) }) == true {
+                                                            await self?.retireNativeForm(baseRequestID: baseRequestID, pane: pane)
+                                                            return
+                                                        }
+                                                        origin = origin ?? refreshed
+                                                        liveOrigin = refreshed
+                                                    }
+                                                    if
+                                                        let liveOrigin,
+                                                        let nextPublished = await self?.emitFollowUpNativePermission(
+                                                            base: currentPublished.base,
+                                                            form: form,
+                                                            generation: generation,
+                                                            revision: currentPublished.revision + 1,
+                                                            provisionalSameSignature: false,
+                                                            pane: pane,
+                                                            lines: lines,
+                                                            origin: liveOrigin
+                                                        ) {
+                                                        published = nextPublished
+                                                        sawProvisionalClear = false
+                                                        fastPollUntil = nil
+                                                        followUpPending = false
+                                                    }
+                                                } else if sawProvisionalClear, visiblePrompt != .mismatched {
+                                                    published = .init(
+                                                        base: currentPublished.base,
+                                                        requestID: currentPublished.requestID,
+                                                        generation: currentPublished.generation,
+                                                        revision: currentPublished.revision,
+                                                        signature: currentPublished.signature,
+                                                        provisionalSameSignature: false,
+                                                        provisionalFastPollUntil: nil
+                                                    )
+                                                    await self?.confirmProvisionalNativeForm(baseRequestID: baseRequestID, pane: pane)
+                                                    sawProvisionalClear = false
+                                                }
+                                            }
+                                        } else {
+                                            sawProvisionalClear = true
+                                            followUpPending = true
+                                        }
+                                    } else {
+                                        // Preserve provisional tracking while terminal capture is unavailable (e.g. copy mode).
+                                        followUpPending = true
+                                    }
+                                } else {
+                                    sawPromptCleared = false
+                                    sameSignatureWaited = 0
+                                }
+                            }
+                        }
+                    }
+                }
+                if published == nil, let lines = await host.terminalSnapshot(paneID: pane), permission ? Self.permissionDenyIndex(lines, tool: name) != nil : Self.questionPosition(lines, questions: questions) == 0 {
                     if !permission {
+                        _ = await self?.emitNativeForm(frame, cachedBase: nil, form: form, pane: pane, lines: lines, emit: emit)
                         return
                     }
-                    published = await self?.isPublishedNativePermission(form, pane: pane) == true
+                    let outcome = await self?.emitNativeForm(frame, cachedBase: cachedBase, form: form, pane: pane, lines: lines, emit: emit)
+                    if let base = outcome?.base {
+                        cachedBase = base
+                    }
+                    published = outcome?.published
+                    if published != nil, let deliveredID = await self?.deliveredResponseRequestID(pane: pane), deliveredID != fastPolledRequestID {
+                        fastPolledRequestID = deliveredID
+                        fastPollUntil = ContinuousClock.now.advanced(by: .seconds(5))
+                    }
                 }
                 if !permission, ContinuousClock.now >= deadline {
                     // Preserve the question notification when inspection is unavailable.
-                    await self?.emitNativeQuestionAlert(frame, requestID: requestID, pane: pane, emit: emit)
+                    await self?.emitNativeQuestionAlert(frame, baseRequestID: baseRequestID, pane: pane, emit: emit)
                     return
                 }
+                let sleepFast = if let currentPublished = published {
+                    followUpPending
+                        || (fastPollUntil.map { ContinuousClock.now < $0 } ?? false)
+                        || (currentPublished.provisionalSameSignature
+                            && (sawProvisionalClear || (currentPublished.provisionalFastPollUntil.map { ContinuousClock.now < $0 } ?? false)))
+                } else {
+                    cachedBase != nil || ContinuousClock.now < deadline
+                }
                 do {
-                    try await Task.sleep(for: !published && ContinuousClock.now < deadline ? .milliseconds(100) : .seconds(1))
+                    try await Task.sleep(for: sleepFast ? .milliseconds(100) : .seconds(1))
                 } catch { return }
             }
         }
         return true
     }
 
-    private func isCurrentNativeForm(_ form: AntigravityNativeForm, pane: String) -> Bool {
-        nativeForms[pane]?.requestID == form.requestID
+    private func isCurrentNativeForm(baseRequestID: String, pane: String) -> Bool {
+        nativeForms[pane]?.baseRequestID == baseRequestID
     }
 
-    private func isPublishedNativePermission(_ form: AntigravityNativeForm, pane: String) -> Bool {
-        isCurrentNativeForm(form, pane: pane) && nativeForms[pane]?.permissionSignature != nil
+    private func isResponseInFlight(pane: String) -> Bool {
+        if case .inFlight = nativeFormResponses[pane] {
+            return true
+        }
+        return false
     }
 
-    private func retireNativeForm(_ form: AntigravityNativeForm, pane: String) {
-        guard isCurrentNativeForm(form, pane: pane) else { return }
+    private func hasNoResponseState(pane: String) -> Bool {
+        nativeFormResponses[pane] == nil
+    }
+
+    private func bindNativeGenerationIfUnset(_ generation: Int, baseRequestID: String, pane: String) {
+        guard isCurrentNativeForm(baseRequestID: baseRequestID, pane: pane), nativeForms[pane]?.nativeGeneration == nil else { return }
+        nativeForms[pane]?.nativeGeneration = generation
+    }
+
+    private func confirmProvisionalNativeForm(baseRequestID: String, pane: String) {
+        guard isCurrentNativeForm(baseRequestID: baseRequestID, pane: pane) else { return }
+        nativeForms[pane]?.provisionalSameSignature = false
+    }
+
+    private func markNativeFormExpired(pane: String, requestID: String) {
+        guard nativeForms[pane]?.requestID == requestID else { return }
+        nativeForms[pane]?.expired = true
+    }
+
+    private func isActiveNativeForm(pane: String, requestID: String) -> Bool {
+        guard let form = nativeForms[pane] else { return false }
+        return form.requestID == requestID && !form.expired
+    }
+
+    private func deliveredResponseRequestID(pane: String) -> String? {
+        guard case let .delivered(requestID, _) = nativeFormResponses[pane] else { return nil }
+        return requestID
+    }
+
+    private func retireNativeForm(baseRequestID: String, pane: String) {
+        guard isCurrentNativeForm(baseRequestID: baseRequestID, pane: pane) else { return }
         nativeForms.removeValue(forKey: pane)
         nativeFormResponses.removeValue(forKey: pane)
         formTasks.removeValue(forKey: pane)
     }
 
-    private func emitNativeQuestionAlert(_ frame: IngressFrame, requestID: String, pane: String, emit: @Sendable (PluginEvent) async -> Void) async {
-        guard !Task.isCancelled, nativeForms[pane]?.requestID == requestID else { return }
+    private func emitNativeQuestionAlert(_ frame: IngressFrame, baseRequestID: String, pane: String, emit: @Sendable (PluginEvent) async -> Void) async {
+        guard !Task.isCancelled, nativeForms[pane]?.baseRequestID == baseRequestID else { return }
         let event = await sidecar.handleIngress(frame)
-        guard !Task.isCancelled, nativeForms[pane]?.requestID == requestID else { return }
+        guard !Task.isCancelled, nativeForms[pane]?.baseRequestID == baseRequestID else { return }
         nativeForms.removeValue(forKey: pane)
         formTasks.removeValue(forKey: pane)
         if let event {
@@ -150,37 +435,185 @@ extension AntigravityPluginCore {
         }
     }
 
-    private func emitNativeForm(_ frame: IngressFrame, form: AntigravityNativeForm, pane: String, lines: [String], emit: @Sendable (PluginEvent) async -> Void) async {
-        guard
-            !Task.isCancelled, nativeForms[pane]?.requestID == form.requestID,
-            let base = await sidecar.handleIngress(frame),
-            !Task.isCancelled, nativeForms[pane]?.requestID == form.requestID else { return }
+    private func emitNativeForm(
+        _ frame: IngressFrame,
+        cachedBase: PluginEvent?,
+        form: AntigravityNativeForm,
+        pane: String,
+        lines: [String],
+        emit: @Sendable (PluginEvent) async -> Void
+    ) async -> (base: PluginEvent, published: PublishedNativePermission?)? {
+        let base: PluginEvent
+        if let cachedBase {
+            guard !Task.isCancelled, nativeForms[pane]?.baseRequestID == form.baseRequestID else { return nil }
+            base = cachedBase
+        } else {
+            guard
+                !Task.isCancelled, nativeForms[pane]?.baseRequestID == form.baseRequestID,
+                let translated = await sidecar.handleIngress(frame),
+                !Task.isCancelled, nativeForms[pane]?.baseRequestID == form.baseRequestID else { return nil }
+            base = translated
+        }
         if !form.permission {
             formTasks.removeValue(forKey: pane)
+            await emit(.init(
+                pluginID: Self.pluginID,
+                sessionID: form.conversationID,
+                state: .awaitingReplies(form.questions, requestID: form.requestID),
+                notification: base.notification,
+                tmuxPane: pane,
+                projectPath: base.projectPath,
+                workflowBridgeVersion: base.workflowBridgeVersion,
+                sourceSequence: base.sourceSequence
+            ))
+            return (base: base, published: nil)
         }
-        let suggestions = form.permission ? Self.permissionSuggestions(lines, tool: form.nativeTool) : []
-        @Dependency(AntigravityNativePermissionClient.self) var native
-        let autoReview: Bool = if let context = form.nativePermission {
-            await native.isAutoReview(context, lines)
+        // Re-snapshot after sidecar translation so a prompt that advanced while suspended is never paired with stale menu text.
+        let currentLines: [String]
+        if cachedBase == nil {
+            guard let refreshed = await host?.terminalSnapshot(paneID: pane) else {
+                return (base: base, published: nil)
+            }
+            guard !Task.isCancelled, isCurrentNativeForm(baseRequestID: form.baseRequestID, pane: pane) else { return nil }
+            currentLines = refreshed
         } else {
-            false
+            currentLines = lines
         }
-        guard !Task.isCancelled, isCurrentNativeForm(form, pane: pane) else { return }
-        if form.permission {
-            nativeForms[pane]?.permissionSignature = Self.permissionSignature(lines, tool: form.nativeTool)
-            nativeForms[pane]?.permissionSuggestions = suggestions
-            nativeForms[pane]?.autoReview = autoReview
+        guard
+            Self.permissionDenyIndex(currentLines, tool: form.nativeTool) != nil,
+            let signature = Self.permissionSignature(currentLines, tool: form.nativeTool) else {
+            return (base: base, published: nil)
         }
+        let suggestions = Self.permissionSuggestions(currentLines, tool: form.nativeTool)
+        @Dependency(AntigravityNativePermissionClient.self) var native
+        let boundGeneration: Int?
+        let visiblePrompt: AntigravityNativePromptMatch
+        let autoReview: Bool
+        if let context = form.nativePermission {
+            switch await native.stepState(context, currentLines) {
+            case .settled:
+                retireNativeForm(baseRequestID: form.baseRequestID, pane: pane)
+                return (base: base, published: nil)
+            case let .pending(generation, match):
+                boundGeneration = generation
+                visiblePrompt = match
+            case nil:
+                boundGeneration = nil
+                visiblePrompt = .unverifiable
+            }
+            autoReview = await native.isAutoReview(context, currentLines)
+        } else {
+            boundGeneration = nil
+            visiblePrompt = .unverifiable
+            autoReview = false
+        }
+        guard !Task.isCancelled, isCurrentNativeForm(baseRequestID: form.baseRequestID, pane: pane) else { return nil }
+        guard
+            let confirmedLines = await host?.terminalSnapshot(paneID: pane),
+            Self.permissionSignature(confirmedLines, tool: form.nativeTool) == signature else {
+            return (base: base, published: nil)
+        }
+        guard !Task.isCancelled, isCurrentNativeForm(baseRequestID: form.baseRequestID, pane: pane) else { return nil }
+        let provisional = visiblePrompt == .mismatched
+        nativeForms[pane]?.permissionSignature = signature
+        nativeForms[pane]?.permissionSuggestions = suggestions
+        nativeForms[pane]?.nativeGeneration = boundGeneration
+        nativeForms[pane]?.provisionalSameSignature = provisional
+        nativeForms[pane]?.expired = false
+        nativeForms[pane]?.autoReview = autoReview
         await emit(.init(
             pluginID: Self.pluginID,
             sessionID: form.conversationID,
-            state: form.permission ? .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: autoReview, suggestions: suggestions), requestID: form.requestID) : .awaitingReplies(form.questions, requestID: form.requestID),
-            notification: base.notification ?? (form.permission ? .init(title: "Antigravity", body: "An action needs your permission.", kind: .approval) : nil),
+            state: .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(currentLines, tool: form.nativeTool), isAutoApprovable: autoReview, suggestions: suggestions), requestID: form.requestID),
+            notification: base.notification ?? .init(title: "Antigravity", body: "An action needs your permission.", kind: .approval),
             tmuxPane: pane,
             projectPath: base.projectPath,
             workflowBridgeVersion: base.workflowBridgeVersion,
             sourceSequence: base.sourceSequence
         ))
+        guard isCurrentNativeForm(baseRequestID: form.baseRequestID, pane: pane) else { return nil }
+        return (
+            base: base,
+            published: .init(
+                base: base,
+                requestID: form.requestID,
+                generation: boundGeneration ?? 0,
+                revision: 0,
+                signature: signature,
+                provisionalSameSignature: provisional,
+                provisionalFastPollUntil: provisional ? ContinuousClock.now.advanced(by: .seconds(2)) : nil
+            )
+        )
+    }
+
+    private func emitFollowUpNativePermission(
+        base: PluginEvent,
+        form: AntigravityNativeForm,
+        generation: Int,
+        revision: Int,
+        provisionalSameSignature: Bool,
+        pane: String,
+        lines: [String],
+        origin: PluginEventOrigin
+    ) async -> PublishedNativePermission? {
+        guard
+            !Task.isCancelled,
+            let host,
+            isCurrentNativeForm(baseRequestID: form.baseRequestID, pane: pane),
+            revision == 0 ? !isResponseInFlight(pane: pane) : hasNoResponseState(pane: pane),
+            let signature = Self.permissionSignature(lines, tool: form.nativeTool) else { return nil }
+        var effectiveProvisional = provisionalSameSignature
+        if let context = form.nativePermission {
+            @Dependency(AntigravityNativePermissionClient.self) var native
+            switch await native.stepState(context, lines) {
+            case .settled:
+                retireNativeForm(baseRequestID: form.baseRequestID, pane: pane)
+                return nil
+            case let .pending(currentGeneration, visiblePrompt):
+                guard currentGeneration == generation else { return nil }
+                if revision > 0, visiblePrompt == .mismatched {
+                    return nil
+                }
+                if visiblePrompt == .mismatched {
+                    effectiveProvisional = true
+                }
+            case nil:
+                return nil
+            }
+        }
+        guard
+            !Task.isCancelled,
+            isCurrentNativeForm(baseRequestID: form.baseRequestID, pane: pane),
+            revision == 0 ? !isResponseInFlight(pane: pane) : hasNoResponseState(pane: pane) else { return nil }
+        let nextRequestID = revision == 0 ? "\(form.baseRequestID):\(generation)" : "\(form.baseRequestID):\(generation):\(revision)"
+        let suggestions = Self.permissionSuggestions(lines, tool: form.nativeTool)
+        nativeForms[pane]?.requestID = nextRequestID
+        nativeForms[pane]?.permissionSignature = signature
+        nativeForms[pane]?.permissionSuggestions = suggestions
+        nativeForms[pane]?.nativeGeneration = generation
+        nativeForms[pane]?.provisionalSameSignature = effectiveProvisional
+        nativeForms[pane]?.expired = false
+        nativeForms[pane]?.autoReview = false
+        nativeFormResponses.removeValue(forKey: pane)
+        await host.emit(.init(
+            pluginID: Self.pluginID,
+            sessionID: form.conversationID,
+            state: .awaitingPermission(.init(title: form.nativeTool == "run_command" ? "Run command" : "Change file", description: Self.permissionDescription(lines, tool: form.nativeTool), isAutoApprovable: false, suggestions: suggestions), requestID: nextRequestID),
+            notification: .init(title: "Antigravity", body: "An action needs your permission.", kind: .approval),
+            tmuxPane: pane,
+            projectPath: base.projectPath,
+            sourceSequence: nextObservedSequence()
+        ), origin: origin)
+        guard isCurrentNativeForm(baseRequestID: form.baseRequestID, pane: pane) else { return nil }
+        return .init(
+            base: base,
+            requestID: nextRequestID,
+            generation: generation,
+            revision: revision,
+            signature: signature,
+            provisionalSameSignature: effectiveProvisional,
+            provisionalFastPollUntil: effectiveProvisional ? ContinuousClock.now.advanced(by: .seconds(2)) : nil
+        )
     }
 
     static func questions(_ raw: [[String: Any]]) -> AskUserQuestionRequest? {
@@ -416,7 +849,10 @@ extension AntigravityPluginCore {
     }
 
     public func autoApprovePermission(sessionID: String, requestID: String) async -> Bool {
-        guard let form = nativeForms[sessionID], form.requestID == requestID, form.permission, form.nativeTool == "run_command", form.autoReview else { return false }
+        guard
+            isActiveNativeForm(pane: sessionID, requestID: requestID),
+            let form = nativeForms[sessionID],
+            form.permission, form.nativeTool == "run_command", form.autoReview, (form.nativeGeneration ?? 0) == 0 else { return false }
         return await deliverAutomaticPermission(form, pane: sessionID)
     }
 
@@ -427,17 +863,17 @@ extension AntigravityPluginCore {
             let lines = await host.terminalSnapshot(paneID: pane), let denyIndex = Self.permissionDenyIndex(lines, tool: form.nativeTool),
             let signature = form.permissionSignature, signature == Self.permissionSignature(lines, tool: form.nativeTool),
             let cursor = Self.selectedMenuIndex(lines), cursor <= denyIndex + 1,
-            nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane]?.requestID != requestID else { return false }
+            isActiveNativeForm(pane: pane, requestID: requestID), nativeFormResponses[pane]?.requestID != requestID else { return false }
         @Dependency(AntigravityNativePermissionClient.self) var native
         guard
             cursor == 1, let context = form.nativePermission, await native.isAutoReview(context, lines),
-            !Task.isCancelled, nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane]?.requestID != requestID else { return false }
+            !Task.isCancelled, isActiveNativeForm(pane: pane, requestID: requestID), nativeFormResponses[pane]?.requestID != requestID else { return false }
         // A user may amend the native menu while its persisted cause is read.
         guard
             let current = await host.terminalSnapshot(paneID: pane),
             Self.permissionSignature(current, tool: form.nativeTool) == signature,
             Self.selectedMenuIndex(current) == cursor,
-            nativeForms[pane]?.requestID == requestID, nativeFormResponses[pane]?.requestID != requestID else { return false }
+            isActiveNativeForm(pane: pane, requestID: requestID), nativeFormResponses[pane]?.requestID != requestID else { return false }
         nativeFormResponses[pane] = .inFlight(requestID)
         let delivered = await host.sendPermissionKeys(sessionID: pane, [.enter])
         if delivered {
@@ -452,6 +888,9 @@ extension AntigravityPluginCore {
 
     private func deliverVerifiedNativePermission(_ form: AntigravityNativeForm, pane: String, response: AgentResponse) async throws {
         let requestID = form.requestID
+        guard !form.expired else {
+            throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
+        }
         guard case let .permission(decision, suggestionID) = response else {
             throw AgentWorkflowError("Invalid response for this Antigravity permission request.")
         }
@@ -507,7 +946,49 @@ extension AntigravityPluginCore {
         case .denyWithFeedback:
             throw AgentWorkflowError("Antigravity native approvals do not support custom deny feedback. Use Deny or review in Terminal.")
         }
-        guard nativeForms[pane]?.requestID == requestID else {
+        if let context = form.nativePermission {
+            @Dependency(AntigravityNativePermissionClient.self) var native
+            switch await native.stepState(context, lines) {
+            case .settled:
+                markNativeFormExpired(pane: pane, requestID: requestID)
+                throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
+            case let .pending(currentGeneration, visiblePrompt):
+                if let expectedGeneration = form.nativeGeneration {
+                    guard currentGeneration == expectedGeneration else {
+                        markNativeFormExpired(pane: pane, requestID: requestID)
+                        throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
+                    }
+                } else if currentGeneration > 0 {
+                    markNativeFormExpired(pane: pane, requestID: requestID)
+                    throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
+                } else {
+                    bindNativeGenerationIfUnset(currentGeneration, baseRequestID: form.baseRequestID, pane: pane)
+                }
+                if visiblePrompt == .mismatched {
+                    throw AgentWorkflowError("The Antigravity permission prompt is still updating. Refresh or review in Terminal.")
+                }
+                if form.provisionalSameSignature, visiblePrompt != .matched {
+                    throw AgentWorkflowError("The Antigravity permission prompt is still updating. Refresh or review in Terminal.")
+                }
+            case nil:
+                if await native.isSettled(context) {
+                    markNativeFormExpired(pane: pane, requestID: requestID)
+                    throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
+                }
+                if form.nativeGeneration != nil || form.provisionalSameSignature {
+                    throw AgentWorkflowError("Could not verify the current Antigravity permission state. Try submitting again or review in Terminal.")
+                }
+            }
+            guard
+                let currentLines = await host.terminalSnapshot(paneID: pane),
+                let currentDenyIndex = Self.permissionDenyIndex(currentLines, tool: form.nativeTool),
+                Self.permissionSignature(currentLines, tool: form.nativeTool) == signature,
+                Self.selectedMenuIndex(currentLines) == cursor,
+                currentDenyIndex == denyIndex else {
+                throw AgentWorkflowError("The Antigravity permission prompt in the terminal changed or could not be verified. Open Terminal to review it.")
+            }
+        }
+        guard isActiveNativeForm(pane: pane, requestID: requestID) else {
             throw AgentWorkflowError("This Antigravity request is no longer active. Refresh or check Terminal.")
         }
         if try checkExistingResponseState(sessionID: pane, requestID: requestID, payload: payload) {

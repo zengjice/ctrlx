@@ -25,7 +25,9 @@ actor AgentWorkflowService {
     let models: @Sendable (AgentWorkflowInstance, Bool) async throws -> AgentModelSnapshot
     let launchCatalog: @Sendable (String?, String?, Bool) async throws -> AgentWorkflowLaunchCatalog
     private let validateAutoCreateRoles: @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities]
-    private var refreshing: Task<[AgentWorkflowInstance], Error>?
+    private let livePaneSnapshot: @Sendable () async throws -> AgentWorkflowLivePaneSnapshot
+    private let hostHomeDirectory: @Sendable () -> String?
+    private var refreshing: Task<[AgentRuntimeCatalog.SnapshotEntry], Error>?
     private var monitoring: Task<Void, Never>?
     private var idleSince: [UUID: Date] = [:]
     private var activityTrackers: [UUID: (sample: AgentWorkflowActivitySample, lastProgressAt: Date)] = [:]
@@ -62,6 +64,8 @@ actor AgentWorkflowService {
             AgentWorkflowLaunchCatalog(engines: [], sessions: [])
         },
         validateAutoCreateRoles: @escaping @Sendable (AgentWorkflowDefinition, [AgentWorkflowInstance]) async throws -> [UUID: AgentWorkflowCapabilities] = { _, _ in [:] },
+        livePaneSnapshot: @escaping @Sendable () async throws -> AgentWorkflowLivePaneSnapshot = { .init() },
+        hostHomeDirectory: @escaping @Sendable () -> String? = { FileManager.default.homeDirectoryForCurrentUser.path },
         now: @escaping @Sendable () -> Date = { Date() },
         automaticResume: AgentWorkflowAutoResume? = nil,
         retryConfiguration: @escaping @Sendable () async -> AgentWorkflowRetryConfiguration = { .init() },
@@ -84,6 +88,8 @@ actor AgentWorkflowService {
         self.models = models
         self.launchCatalog = launchCatalog
         self.validateAutoCreateRoles = validateAutoCreateRoles
+        self.livePaneSnapshot = livePaneSnapshot
+        self.hostHomeDirectory = hostHomeDirectory
         self.now = now
         self.automaticResume = automaticResume
         self.retryConfiguration = retryConfiguration
@@ -166,13 +172,17 @@ actor AgentWorkflowService {
                 guard timestamp.timeIntervalSince(since) >= completionGrace else { continue }
                 // Verified idle also bounds an earlier pending-work hint when
                 // the final Stop is missing. It never proves success or failure.
+                let hasBackgroundReply = archive.unresolvedBackgroundTurn(for: invocation) != nil
                 try await store.update(runID: run.id) { execution in
                     guard
                         execution.run.status == run.status, execution.run.controlRevision == run.controlRevision,
                         !execution.run.hasAskedQuestion(for: bound) else { return }
+                    let reason = hasBackgroundReply
+                        ? "\(bound.displayName) already sent a reply while background work remained active, then returned to its input without a verified final Stop. Review the saved background reply or check its terminal; this task will not be resent automatically."
+                        : "\(bound.displayName) returned to its input without a verified final result. Check its terminal; this task will not be resent automatically."
                     execution.waitForResult(
                         invocationID: invocation.id, turnID: invocation.resultTurnID,
-                        reason: "\(bound.displayName) returned to its input without a verified final result. Check its terminal; this task will not be resent automatically."
+                        reason: reason
                     )
                 }
             }
@@ -202,12 +212,11 @@ actor AgentWorkflowService {
         let configuration = await stallConfiguration()
         var trackedIDs: Set<UUID> = []
 
-        for run in archive.runs where run.status == .running && run.authorizationExpiresAt > timestamp {
+        for run in archive.runs where [.running, .finishing].contains(run.status) && run.authorizationExpiresAt > timestamp {
             for invocation in run.invocations where invocation.round == run.round && invocation.status == .running {
                 guard
                     invocation.nativeTurnID != nil,
                     invocation.stepTurn?.stopped != true,
-                    invocation.stepTurn?.completionRequested != true,
                     invocation.hasAskedQuestion != true,
                     !archive.hasPendingFinalCompletion(for: invocation),
                     let bound = run.instance(for: invocation),
@@ -261,10 +270,21 @@ actor AgentWorkflowService {
                     lastAgentActivityAt: sample.lastAgentActivityAt,
                     hasAgentActivityExpectation: true
                 )
-                if run.definition.requiresApproval(invocation.nodeID) {
-                    let reason = isBackgroundWait
-                        ? "No progress for \(minutes)m on this approved action while waiting on background work. Open the Agent tab to inspect its status."
-                        : "No progress for \(minutes)m on this approved action. Open the Agent tab to inspect its status."
+                if
+                    run.definition.requiresApproval(invocation.nodeID)
+                    || run.status == .finishing
+                    || invocation.stepTurn?.completionRequested == true
+                    || run.finishRequest?.invocationID == invocation.id
+                    || run.loopExitRequest?.invocationID == invocation.id {
+                    let reason: String = if run.definition.requiresApproval(invocation.nodeID) {
+                        isBackgroundWait
+                            ? "No progress for \(minutes)m on this approved action while waiting on background work. Open the Agent tab to inspect its status."
+                            : "No progress for \(minutes)m on this approved action. Open the Agent tab to inspect its status."
+                    } else if isBackgroundWait {
+                        "No progress for \(minutes)m while waiting on background work after a completion request. Pause the workflow to review the saved reply or inspect the Agent tab."
+                    } else {
+                        "No progress for \(minutes)m after a completion request. Pause the workflow to inspect or review the Agent's reply."
+                    }
                     _ = try await recordStall(
                         runID: run.id,
                         invocation: invocation,
@@ -632,19 +652,36 @@ actor AgentWorkflowService {
     /// evidence. A failed scan preserves the existing catalog and run bindings.
     @discardableResult
     func refreshInstancesCatalog() async throws -> [AgentWorkflowInstance] {
+        do {
+            return try await refreshInstancesCatalogEntries().map(\.instance)
+        } catch let changed as AgentWorkflowCatalogChanged where !changed.observedByPane.isEmpty {
+            return try await refreshInstancesCatalogEntries().map(\.instance)
+        }
+    }
+
+    /// Returns reconciled instances paired atomically with the startup splash
+    /// skeleton flag captured by the same scan, avoiding cache-interleaving races.
+    func refreshInstancesCatalogEntries() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
         if let refreshing {
             return try await refreshing.value
         }
         let task = Task { [store, scan] in
-            func scanAndReconcile() async throws -> [AgentWorkflowInstance] {
+            func scanAndReconcile() async throws -> [AgentRuntimeCatalog.SnapshotEntry] {
                 try Task.checkCancellation()
                 let previous = try await store.snapshot().instances
                 let observations = try await scan(previous)
                 try Task.checkCancellation()
-                return try await store.reconcile(observations)
+                let reconciled = try await store.reconcile(observations)
+                return reconciled.map { instance in
+                    let isSplash = instance.readiness == .ready && observations.contains {
+                        $0.matchesProcess(instance) && $0.readiness == .ready && $0.isStartupSplashSkeleton
+                    }
+                    return AgentRuntimeCatalog.SnapshotEntry(instance: instance, isStartupSplashSkeleton: isSplash)
+                }
             }
-            do { return try await scanAndReconcile() }
-            catch is AgentWorkflowCatalogChanged {
+            do {
+                return try await scanAndReconcile()
+            } catch let changed as AgentWorkflowCatalogChanged where changed.observedByPane.isEmpty {
                 // A first receipt can bind the conversation while scanning.
                 // Retry once from the confirmed identity; never patch readiness.
                 return try await scanAndReconcile()
@@ -655,9 +692,16 @@ actor AgentWorkflowService {
         return try await task.value
     }
 
-    func save(_ definition: AgentWorkflowDefinition, expectedRevision: Int?) async throws -> AgentWorkflowDefinition {
-        try AgentWorkflowWire.validate(definition)
-        return try await store.saveDefinition(definition, expectedRevision: expectedRevision)
+    func save(
+        _ definition: AgentWorkflowDefinition,
+        expectedRevision: Int?,
+        clearWorkingDirectory: Bool? = nil
+    ) async throws -> AgentWorkflowDefinition {
+        try await store.saveDefinition(
+            definition,
+            expectedRevision: expectedRevision,
+            clearWorkingDirectory: clearWorkingDirectory
+        )
     }
 
     func deleteDefinition(id: UUID, expectedRevision: Int) async throws {
@@ -669,7 +713,8 @@ actor AgentWorkflowService {
         initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil,
         roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil,
         expectedInstances: [UUID: AgentWorkflowInstance]? = nil, retain: Bool = false,
-        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil
+        notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil,
+        allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil
     ) async throws -> AgentWorkflowRun {
         // A retry after a lost reply must return the original run even when the
         // Agent is now busy, the template changed, or a new scan is unavailable.
@@ -679,26 +724,15 @@ actor AgentWorkflowService {
                 initialInput: initialInput, roleBindings: roleBindings, roleLaunchSpecs: roleLaunchSpecs,
                 expectedInstances: expectedInstances,
                 notifyOnAgentCompletion: notifyOnAgentCompletion,
-                additionalAttachmentIDs: additionalAttachmentIDs
+                additionalAttachmentIDs: additionalAttachmentIDs,
+                allowDirectoryMismatch: allowDirectoryMismatch,
+                confirmedDirectoryFingerprint: confirmedDirectoryFingerprint
             ) {
             return existing
         }
-        if try await store.snapshot().definitions.first(where: { $0.id == definitionID })?.agentInstanceIDs.isEmpty == false {
-            _ = try await refreshInstancesCatalog()
-        }
-        let snapshot = try await store.snapshot()
-        var autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:]
-        if let saved = snapshot.definitions.first(where: { $0.id == definitionID }) {
-            let definition = try saved.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
-            for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
-                if let instance = definition.instance(for: participant.id, in: snapshot.instances) {
-                    try await checkInputOwner(instance.agentID)
-                }
-            }
-            if definition.agentLaunchSpecs?.isEmpty == false {
-                autoCreateCapabilities = try await validateAutoCreateRoles(definition, snapshot.instances)
-            }
-        }
+        // Run attachment and known-owner preflight BEFORE the final authoritative
+        // directory snapshot so directory changes during slow preflight cannot bypass
+        // confirmation or pin stale directories (R1).
         let attachments = try await store.definitionAttachments(
             id: definitionID,
             revision: expectedRevision,
@@ -706,6 +740,54 @@ actor AgentWorkflowService {
             additionalAttachmentIDs: additionalAttachmentIDs
         )
         try await attachmentReader.validate(attachments)
+        let preSnapshot = try await store.snapshot()
+        var checkedOwnerIDs: Set<AgentID> = []
+        var autoCreateCapabilities: [UUID: AgentWorkflowCapabilities] = [:]
+        var hasRoles = false
+        if let saved = preSnapshot.definitions.first(where: { $0.id == definitionID }) {
+            let definition = try saved.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+            hasRoles = !definition.agentInstanceIDs.isEmpty
+            for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
+                guard definition.agentLaunchSpecs?[participant.id] == nil else { continue }
+                if let agentID = definition.agentTargets?[participant.id]?.agentID {
+                    try await checkInputOwner(agentID)
+                    checkedOwnerIDs.insert(agentID)
+                }
+            }
+            if definition.agentLaunchSpecs?.isEmpty == false {
+                if hasRoles {
+                    _ = try await refreshInstancesCatalog()
+                }
+                let autoCreateSnapshot = try await store.snapshot()
+                autoCreateCapabilities = try await validateAutoCreateRoles(definition, autoCreateSnapshot.instances)
+            }
+        }
+        var needsRoomDirs = false
+        if hasRoles {
+            _ = try await refreshInstancesCatalog()
+            let postSnapshot = try await store.snapshot()
+            var checkedLegacyOwner = false
+            if let saved = postSnapshot.definitions.first(where: { $0.id == definitionID }) {
+                let definition = try saved.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                needsRoomDirs = Self.needsRoomSessionDirectories(definition)
+                for participant in definition.agents where definition.agentInstanceIDs.contains(participant.id) {
+                    if
+                        let instance = definition.instance(for: participant.id, in: postSnapshot.instances),
+                        checkedOwnerIDs.insert(instance.agentID).inserted {
+                        try await checkInputOwner(instance.agentID)
+                        checkedLegacyOwner = true
+                    }
+                }
+            }
+            if checkedLegacyOwner {
+                _ = try await refreshInstancesCatalog()
+            }
+        }
+        let currentPaneSnapshot: AgentWorkflowLivePaneSnapshot = if needsRoomDirs {
+            try await livePaneSnapshot()
+        } else {
+            .init()
+        }
         let run = try await store.start(
             definitionID: definitionID, expectedRevision: expectedRevision,
             requestID: requestID, now: now(), authorizationExpiresAt: authorizationExpiresAt, initialInput: initialInput,
@@ -713,10 +795,24 @@ actor AgentWorkflowService {
             expectedInstances: expectedInstances, autoCreateCapabilities: autoCreateCapabilities,
             retain: retain,
             notifyOnAgentCompletion: notifyOnAgentCompletion,
-            additionalAttachmentIDs: additionalAttachmentIDs
+            additionalAttachmentIDs: additionalAttachmentIDs,
+            sessionDirectories: currentPaneSnapshot.sessionDirectories,
+            livePaneDirectories: currentPaneSnapshot.paneDirectories,
+            hostHomeDirectory: hostHomeDirectory(),
+            allowDirectoryMismatch: allowDirectoryMismatch,
+            confirmedDirectoryFingerprint: confirmedDirectoryFingerprint
         )
         await schedule(run.id)
         return run
+    }
+
+    private static func needsRoomSessionDirectories(_ definition: AgentWorkflowDefinition) -> Bool {
+        guard definition.normalizedWorkingDirectoryInput == nil else { return false }
+        return definition.agentInstanceIDs.contains { roleID in
+            guard let spec = definition.launchSpec(for: roleID) else { return false }
+            guard spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false else { return false }
+            return spec.destination == .existingRoom
+        }
     }
 
     func decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool, operatorName: String = "Host") async throws -> AgentWorkflowRun {
@@ -805,6 +901,11 @@ actor AgentWorkflowService {
         guard !original.definition.requiresApproval(call.nodeID) else {
             throw AgentWorkflowError("Protected approval actions cannot receive progress check-ins. Check the Agent tab directly.")
         }
+        guard
+            original.finishRequest?.invocationID != call.id,
+            original.loopExitRequest?.invocationID != call.id else {
+            throw AgentWorkflowError("This step already requested workflow completion or loop exit. Pause the workflow to review its saved reply instead.")
+        }
         guard call.hasAskedQuestion != true else {
             throw AgentWorkflowError("Answer the Agent's open question in its tab instead.")
         }
@@ -812,6 +913,11 @@ actor AgentWorkflowService {
             throw AgentWorkflowError("This step already finished and is awaiting verification.")
         }
         let initialReceipt = archive.pendingReceipts?[call.id]
+        let initialLatestConversationTurn: PluginWorkflowTurn? = if let bound = original.instance(for: call) {
+            await store.latestConversationTurn(for: bound)
+        } else {
+            nil
+        }
         let expectedTurn = AgentWorkflowTerminalTransport.ExpectedTurn(
             resultTurnID: call.resultTurnID,
             transcriptPath: call.resultTranscriptPath,
@@ -833,6 +939,8 @@ actor AgentWorkflowService {
         let activeReceipt = latest.pendingReceipts?[active.id]
         guard
             !latest.hasPendingFinalCompletion(for: active),
+            current.finishRequest?.invocationID != active.id,
+            current.loopExitRequest?.invocationID != active.id,
             active.resultTurnID == expectedTurn.resultTurnID,
             active.resultTranscriptPath == expectedTurn.transcriptPath,
             activeReceipt?.completionHookStartedAt == expectedTurn.completionHookStartedAt,
@@ -840,9 +948,6 @@ actor AgentWorkflowService {
             activeReceipt?.completion == expectedTurn.completion,
             activeReceipt?.backgroundTurn == expectedTurn.backgroundTurn else {
             throw AgentWorkflowError("This step already progressed to a newer turn. Reload before checking progress.")
-        }
-        guard await !store.isConversationSuperseded(for: agent, expectedTurnID: expectedTurn.resultTurnID, expectedPath: expectedTurn.transcriptPath) else {
-            throw AgentWorkflowError("Another task is active in this Agent's conversation. Check its terminal before checking progress.")
         }
         guard agent.readiness != .unavailable, agent.readiness != .awaitingHuman, agent.readiness != .draft else {
             throw AgentWorkflowError("\(agent.displayName) is not ready to receive a progress check-in (\(agent.inputIssue ?? "check its terminal")).")
@@ -861,6 +966,7 @@ actor AgentWorkflowService {
             isAutomatic: false,
             maxAutomaticCheckIns: nil,
             expectedTurn: expectedTurn,
+            initialLatestConversationTurn: initialLatestConversationTurn,
             now: now()
         )
         let outcome = try await performCheckIn(active, agent, request)
@@ -940,7 +1046,7 @@ actor AgentWorkflowService {
             if let backgroundRecovery {
                 let status = await backgroundRecovery.backgroundReplyStatus(for: call, in: current, receipt: receipt, turn: bgTurn, bound: original, archive: archive)
                 guard case .provenSuperseded = status else {
-                    throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to exit before marking this step for retry.")
+                    throw AgentWorkflowError("Review the saved background reply or wait for the original Agent process to become idle or exit before marking this step for retry.")
                 }
                 allowSupersededBackgroundTurn = true
             } else {

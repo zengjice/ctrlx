@@ -7,6 +7,18 @@ import CtrlxPluginProtocol
 import Dependencies
 
 extension AppCoordinator {
+    static func forkPromptLaunch(
+        pluginID: String,
+        preparation: RoomLaunchPreparation,
+        agentLaunchPresent: Bool
+    ) -> TmuxService.AgentPromptLaunchContext? {
+        guard
+            agentLaunchPresent,
+            let directory = preparation.workingDirectory,
+            let mode = preparation.folderTrustLaunchMode(isFork: true) else { return nil }
+        return .init(pluginID: pluginID, mode: mode, directory: directory)
+    }
+
     func agentForkSourceInvocation(_ source: AgentForkSource) async throws -> AgentResumeInvocation {
         let (identity, invocation, _, _, _) = try await forkSourceInvocation(source)
         try await validateForkProcess(identity)
