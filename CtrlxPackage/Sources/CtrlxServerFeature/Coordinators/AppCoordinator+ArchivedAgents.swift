@@ -1214,10 +1214,12 @@ extension AppCoordinator {
         guard
             agentLaunchPresent,
             let directory = preparation.workingDirectory,
-            let conversationID = preparation.expectedConversationID else { return nil }
-        let mode: AgentFolderTrustLaunchMode = isFork && launch.createdSession == nil
-            ? .fork(conversationID: conversationID)
-            : .resume(conversationID: conversationID)
+            let baseMode = preparation.folderTrustLaunchMode(isFork: isFork) else { return nil }
+        let mode: AgentFolderTrustLaunchMode = if case let .fork(conversationID) = baseMode, launch.createdSession != nil {
+            .resume(conversationID: conversationID)
+        } else {
+            baseMode
+        }
         return .init(pluginID: record.descriptor.pluginID, mode: mode, directory: directory)
     }
 

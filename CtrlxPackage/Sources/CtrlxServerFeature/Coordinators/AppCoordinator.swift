@@ -354,14 +354,11 @@
                         throw OrbieSessionPlacement.NotStarted(reason: error.localizedDescription)
                     }
                     let agentLaunch = vaultLaunch.agentLaunch
-                    let forkPromptLaunch: TmuxService.AgentPromptLaunchContext? = if
-                        agentLaunch != nil,
-                        let directory = prepared.workingDirectory,
-                        let forkConversationID = prepared.expectedConversationID {
-                        .init(pluginID: source.pluginID, mode: .fork(conversationID: forkConversationID), directory: directory)
-                    } else {
-                        nil
-                    }
+                    let forkPromptLaunch = Self.forkPromptLaunch(
+                        pluginID: source.pluginID,
+                        preparation: vaultLaunch.preparation,
+                        agentLaunchPresent: agentLaunch != nil
+                    )
                     let paneID: String
                     do {
                         if let creationID {
