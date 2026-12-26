@@ -41,7 +41,7 @@ final class ArchivedAgentCaptureTracker {
         var descriptor: AgentResumeDescriptor?
         var lastActiveAt: Date
         var agentExited: Bool
-        var autoFollowTitle: Bool? = nil
+        var autoFollowTitle: Bool?
     }
 
     private var trackedByPane: [UUID: TrackedSession] = [:]

@@ -611,7 +611,7 @@ struct AgentTabAutoTitleTests {
         let descriptor = AgentResumeDescriptor(
             pluginID: "codex", sessionID: sid, projectPath: "/repo",
             configurationRoot: "/tmp/codex", usesDefaultConfiguration: false,
-            executable: "/codex", cliVersion: "0.175.0", arguments: []
+            executable: "/codex", cliVersion: "0.175.1", arguments: []
         )
 
         let autoSummary = ArchivedAgentTabSummary(
@@ -1434,7 +1434,7 @@ struct AgentTabAutoTitleTests {
             ),
         ]
 
-        var freshPanesResult: [PaneInfo]? = nil
+        var freshPanesResult: [PaneInfo]?
         var freshDetectedAgents: Set<String>? = ["%1"]
         var writes = 0
         let sid = UUID().uuidString.lowercased()

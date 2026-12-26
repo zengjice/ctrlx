@@ -227,8 +227,8 @@ struct WorkspaceRecoveryWindow: Codable, Equatable, Sendable {
     var runtimeID: String
     var index: Int
     var name: String
-    var manualTitle: Bool? = nil
-    var autoTitle: String? = nil
+    var manualTitle: Bool?
+    var autoTitle: String?
     var selectedPaneID: UUID?
     var layout: WorkspaceRecoveryLayout
     var panes: [WorkspaceRecoveryPane]

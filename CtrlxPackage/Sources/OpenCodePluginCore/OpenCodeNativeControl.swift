@@ -85,7 +85,7 @@ extension OpenCodeNativeControlClient: DependencyKey {
             guard verifyPrivateSocket(directory: dir, socketPath: sockPath) else {
                 return .unavailable
             }
-            let effectiveTimeout = max(0.25, min(timeout, 2.0))
+            let effectiveTimeout = max(0.25, min(timeout, 2))
             return await Task.detached(priority: .userInitiated) {
                 guard let fd = connectVerifiedSocket(path: sockPath, expectedPID: processID, timeout: effectiveTimeout) else {
                     return .unavailable
@@ -126,7 +126,7 @@ extension OpenCodeNativeControlClient: DependencyKey {
             guard verifyPrivateSocket(directory: dir, socketPath: sockPath) else {
                 return .unavailable
             }
-            let effectiveTimeout = max(0.25, min(timeout, 2.0))
+            let effectiveTimeout = max(0.25, min(timeout, 2))
             return await Task.detached(priority: .utility) {
                 guard let fd = connectVerifiedSocket(path: sockPath, expectedPID: processID, timeout: effectiveTimeout) else {
                     return .unavailable
