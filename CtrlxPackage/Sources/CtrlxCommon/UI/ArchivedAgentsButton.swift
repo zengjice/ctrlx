@@ -23,19 +23,13 @@ public struct ArchivedAgentsButton: View {
 
     public var body: some View {
         Button(action: action) {
-            Label("Archived Agents", symbol: .archivebox)
-        }
-        .overlay(alignment: .topTrailing) {
-            if let badgeText {
-                Text(badgeText)
-                    .font(.system(size: 9, weight: .bold).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 4)
-                    .frame(minWidth: 14, minHeight: 14)
-                    .background(Color.secondary, in: Capsule())
-                    .offset(x: 4, y: -4)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+            Label {
+                Text("Archived Agents")
+            } icon: {
+                ToolbarBadgedSymbol(
+                    symbol: .archivebox,
+                    badge: badgeText.map { .count($0, tint: .secondary) }
+                )
             }
         }
         .accessibilityValue(accessibilitySummary)
