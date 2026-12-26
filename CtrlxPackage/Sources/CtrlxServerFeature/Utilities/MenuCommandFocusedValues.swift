@@ -20,6 +20,7 @@ public struct WorkbenchMenuActions {
     public var showAgentNotes: (@MainActor () -> Void)? = nil
     public var showWorkflows: (@MainActor () -> Void)? = nil
     public var reloadsBrowser = false
+    public var allowsRoomContentActions = true
 }
 
 public struct WorkbenchMenuActionsKey: FocusedValueKey {

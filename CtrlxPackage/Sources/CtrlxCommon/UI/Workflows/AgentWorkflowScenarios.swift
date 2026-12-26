@@ -304,6 +304,7 @@ struct AgentWorkflowCreationSheet: View {
     var preboundAgent: AgentWorkflowTarget?
     var fromSplitSidebar = false
     var onStartSaved: ((AgentWorkflowDefinitionSummary) -> Void)?
+    @Environment(\.dismiss) private var dismiss
     @State private var stage: Stage = .picker
 
     var body: some View {
@@ -314,7 +315,12 @@ struct AgentWorkflowCreationSheet: View {
                 title: title,
                 existingConfigurations: existingConfigurations,
                 startExisting: { saved in
-                    stage = .startSaved(saved)
+                    if fromSplitSidebar, let onStartSaved {
+                        onStartSaved(saved)
+                        dismiss()
+                    } else {
+                        stage = .startSaved(saved)
+                    }
                 },
                 onChooseBlank: {
                     var blank = AgentWorkflowDefinition(name: "", hostID: hostID, nodes: [], edges: [], entryNodeID: UUID())

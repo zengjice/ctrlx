@@ -20,6 +20,11 @@ struct AgentWorkflowImageInput: View {
     @Binding var importing: Bool
     @Binding var activeImport: AgentWorkflowImageImport?
     var totalImageCount: Int? = nil
+    var isVisible = true
+    var focusRequestToken = 0
+    var onFocusConsumed: (Int) -> Void = { _ in }
+    var shouldDiscardLateCancelledImport: () -> Bool = { false }
+    var onDiscardLateCancelledImport: ((UUID) -> Void)?
     @State private var request: Import?
     @State private var queuedSources: [AgentWorkflowImageSource] = []
     @State private var pendingCount = 0
@@ -45,7 +50,10 @@ struct AgentWorkflowImageInput: View {
                 canAddPhotos: remainingPhotoSlots > 0,
                 receive: receive, remove: { id in ids.removeAll { $0 == id } },
                 progress: request == nil ? nil : (name, progress), error: error,
-                thumbnails: thumbnails, pasteError: { error = $0 }
+                thumbnails: thumbnails, pasteError: { error = $0 },
+                isVisible: isVisible,
+                focusRequestToken: focusRequestToken,
+                onFocusConsumed: onFocusConsumed
             )
             if let preview {
                 AgentWorkflowImageThumbnail(data: preview).frame(height: 80)
@@ -148,6 +156,10 @@ struct AgentWorkflowImageInput: View {
                 let attachment = try await endpoint.importImage(image, hostID: hostID) { sent, total in
                     guard request?.id == operation.id else { return }
                     progress = total > 0 ? Double(sent) / Double(total) : 0
+                }
+                if request?.id != operation.id || Task.isCancelled, shouldDiscardLateCancelledImport() {
+                    onDiscardLateCancelledImport?(attachment.id)
+                    return
                 }
                 // Keep acknowledged imports even if the sheet is cancelled at
                 // this boundary; its owner can discard only unreferenced files.

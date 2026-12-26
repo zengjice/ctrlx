@@ -18,6 +18,9 @@ struct AgentWorkflowTaskInput: View {
     let error: String?
     var thumbnails: [UUID: Data] = [:]
     var pasteError: (String) -> Void = { _ in }
+    var isVisible = true
+    var focusRequestToken = 0
+    var onFocusConsumed: (Int) -> Void = { _ in }
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.agentChatVoiceCorrection) private var voiceCorrection
@@ -41,7 +44,10 @@ struct AgentWorkflowTaskInput: View {
         error: String?,
         thumbnails: [UUID: Data] = [:],
         pasteError: @escaping (String) -> Void = { _ in },
-        voice: VoiceInputController? = nil
+        voice: VoiceInputController? = nil,
+        isVisible: Bool = true,
+        focusRequestToken: Int = 0,
+        onFocusConsumed: @escaping (Int) -> Void = { _ in }
     ) {
         self.title = title
         self._text = text
@@ -57,6 +63,9 @@ struct AgentWorkflowTaskInput: View {
         self.thumbnails = thumbnails
         self.pasteError = pasteError
         self._voice = State(initialValue: voice ?? VoiceInputController())
+        self.isVisible = isVisible
+        self.focusRequestToken = focusRequestToken
+        self.onFocusConsumed = onFocusConsumed
     }
 
     var body: some View {
@@ -70,7 +79,10 @@ struct AgentWorkflowTaskInput: View {
                 isEditable: isEnabled,
                 receive: receive,
                 pasteError: pasteError,
-                onCompositionChange: { isComposing = $0 }
+                onCompositionChange: { isComposing = $0 },
+                isVisible: isVisible,
+                focusRequestToken: focusRequestToken,
+                onFocusConsumed: onFocusConsumed
             )
             // A locked task still allows selection and copying.
             .environment(\.isEnabled, true)

@@ -28,6 +28,7 @@ struct AgentWorkflowRunView: View {
     let onDeleted: (() -> Void)?
     @AppStorage private var viewedCompletion: Bool
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isWorkflowWorkspaceVisible) private var isWorkflowWorkspaceVisible
     @Environment(\.dismiss) private var dismiss
     @State private var state: AgentWorkflowRunState?
     @State private var loadedDefinition: (runID: UUID, value: AgentWorkflowDefinition)?
@@ -60,6 +61,10 @@ struct AgentWorkflowRunView: View {
     @State private var latestReplyIDs: [UUID] = []
     @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
     @State private var reviewingLatestReply: AgentWorkflowInvocationSummary?
+    @State private var approvalSheetID = UUID()
+    @State private var continueSheetID = UUID()
+    @State private var backgroundSheetID = UUID()
+    @State private var latestReplySheetID = UUID()
     @State private var confirmingRetryStep: RetryInvocationSelection?
     @State private var pendingContinueRetry: AgentWorkflowRetryConfirmation?
     @State private var notificationReadError: String?
@@ -277,16 +282,23 @@ struct AgentWorkflowRunView: View {
         } message: {
             Text(pendingContinueRetry?.message ?? "Failed steps in this round will be retried. Already succeeded steps will not be rerun.")
         }
-        .sheet(item: $reviewingAction) { review in
+        .sheet(item: $reviewingAction, onDismiss: {
+            navigation?.unregisterInternalSheet(approvalSheetID)
+            navigation?.flushQueuedExternalNavigationIfClean()
+        }) { review in
             let snapshot = review.snapshot
             if let id = snapshot.summary.pendingApprovalID, let approval = snapshot.approvals?[id] {
                 AgentWorkflowApprovalView(endpoint: endpoint, hostID: hostID, summary: snapshot.summary, invocationID: id, approval: approval) { updated in
                     state = updated
                     taskRefresh += 1
                 }
+                .onAppear { navigation?.registerInternalSheet(approvalSheetID, blocksAutoDismiss: true) }
             }
         }
-        .sheet(item: $continuePrompt) { prompt in
+        .sheet(item: $continuePrompt, onDismiss: {
+            navigation?.unregisterInternalSheet(continueSheetID)
+            navigation?.flushQueuedExternalNavigationIfClean()
+        }) { prompt in
             AgentWorkflowContinueSheet(
                 prompt: prompt,
                 canSubmit: !changing && endpoint.isReady,
@@ -301,6 +313,7 @@ struct AgentWorkflowRunView: View {
                     )
                 }
             )
+            .onAppear { navigation?.registerInternalSheet(continueSheetID, blocksAutoDismiss: true) }
         }
         .alert("Workflow control", isPresented: Binding(get: { controlNotice != nil }, set: {
             if !$0 {
@@ -309,7 +322,9 @@ struct AgentWorkflowRunView: View {
         })) {
             Button("OK") { controlNotice = nil }
         } message: { Text(controlNotice ?? "") }
-        .sheet(isPresented: $showingRunAgain) {
+        .sheet(isPresented: $showingRunAgain, onDismiss: {
+            navigation?.flushQueuedExternalNavigationIfClean()
+        }) {
             if let state, let navigation {
                 AgentWorkflowStartView(
                     endpoint: endpoint,
@@ -322,6 +337,14 @@ struct AgentWorkflowRunView: View {
                     openAgent: openAgent
                 )
             }
+        }
+        .onChange(of: navigation?.dismissInternalSheetsToken ?? 0) { _, _ in
+            showingRunAgain = false
+            inspectedInvocation = nil
+            reviewingAction = nil
+            continuePrompt = nil
+            reviewingBackgroundResult = nil
+            reviewingLatestReply = nil
         }
         .sheet(item: $inspectedInvocation) { item in
             NavigationStack {
@@ -336,7 +359,10 @@ struct AgentWorkflowRunView: View {
             .frame(minWidth: 520, idealWidth: 640, minHeight: 420, idealHeight: 560)
             #endif
         }
-        .sheet(item: $reviewingBackgroundResult) { invocation in
+        .sheet(item: $reviewingBackgroundResult, onDismiss: {
+            navigation?.unregisterInternalSheet(backgroundSheetID)
+            navigation?.flushQueuedExternalNavigationIfClean()
+        }) { invocation in
             NavigationStack {
                 AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: invocation.id, accepted: { updated in
                     state = updated
@@ -347,8 +373,12 @@ struct AgentWorkflowRunView: View {
                     Task { await refresh() }
                 })
             }
+            .onAppear { navigation?.registerInternalSheet(backgroundSheetID, blocksAutoDismiss: true) }
         }
-        .sheet(item: $reviewingLatestReply) { invocation in
+        .sheet(item: $reviewingLatestReply, onDismiss: {
+            navigation?.unregisterInternalSheet(latestReplySheetID)
+            navigation?.flushQueuedExternalNavigationIfClean()
+        }) { invocation in
             NavigationStack {
                 AgentWorkflowLatestReplyView(endpoint: endpoint, hostID: hostID, runID: runID, invocationID: invocation.id, accepted: { response in
                     if let updated = response.run {
@@ -361,9 +391,10 @@ struct AgentWorkflowRunView: View {
                     Task { await refresh() }
                 })
             }
+            .onAppear { navigation?.registerInternalSheet(latestReplySheetID, blocksAutoDismiss: true) }
         }
-        .task(id: "\(endpoint.id):\(hostID):\(runID):\(scenePhase):\(endpoint.isReady)") {
-            guard scenePhase == .active else { return }
+        .task(id: "\(endpoint.id):\(hostID):\(runID):\(scenePhase):\(isWorkflowWorkspaceVisible):\(endpoint.isReady)") {
+            guard scenePhase == .active, isWorkflowWorkspaceVisible else { return }
             guard endpoint.isReady else { error = nil
                 return
             }
@@ -373,7 +404,13 @@ struct AgentWorkflowRunView: View {
             }
         }
         .onAppear { detailVisible = true }
-        .onDisappear { detailVisible = false }
+        .onDisappear {
+            detailVisible = false
+            navigation?.unregisterInternalSheet(approvalSheetID)
+            navigation?.unregisterInternalSheet(continueSheetID)
+            navigation?.unregisterInternalSheet(backgroundSheetID)
+            navigation?.unregisterInternalSheet(latestReplySheetID)
+        }
         .task(id: notificationToRead?.target) {
             guard let event = notificationToRead else { return }
             await acknowledgeNotification(event.target)
@@ -838,7 +875,7 @@ struct AgentWorkflowRunView: View {
 
     private var notificationToRead: AgentWorkflowNotification? {
         guard
-            detailVisible, scenePhase == .active, endpoint.isReady, supportsNotificationRead,
+            detailVisible, isWorkflowWorkspaceVisible, scenePhase == .active, endpoint.isReady, supportsNotificationRead,
             let event = state?.notification, event.viewedAt == nil,
             event.target.hostID == hostID, event.target.runID == runID,
             event.approvalRequestID == nil, event.action == nil else { return nil }

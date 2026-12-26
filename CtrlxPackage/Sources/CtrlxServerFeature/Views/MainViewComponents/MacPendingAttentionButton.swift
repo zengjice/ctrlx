@@ -107,11 +107,13 @@ struct MacPendingAttentionButton: View {
     private func open(_ item: PendingAttentionItem) {
         showingList = false
         if let workflow = item.workflow {
-            coordinator.workflowNavigation.open(workflow, route: item.id.pairId)
-            openWindow(id: "workflows")
+            coordinator.openMainWorkflows(
+                path: [.host(item.id.pairId), .run(route: item.id.pairId, hostID: workflow.hostID, id: workflow.runID)],
+                source: .externalNotification,
+                openWindow: openWindow
+            )
         } else if item.opensWorkflowHost {
-            coordinator.workflowNavigation.openHost(route: item.id.pairId)
-            openWindow(id: "workflows")
+            coordinator.openMainWorkflows(route: item.id.pairId, source: .userSelection, openWindow: openWindow)
         } else {
             coordinator.openAgentNotification(item.agentID, pairID: item.id.pairId == "local" ? nil : item.id.pairId)
         }

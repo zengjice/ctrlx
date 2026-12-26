@@ -495,11 +495,21 @@ struct TmuxPaneMirrorApp: App {
         )
         .restorationBehavior(coordinator.settings.restoresWorkspaceOnLaunch ? .disabled : .automatic)
         .commands {
-            WorkbenchKeyboardCommands(settings: coordinator.settings) {
-                NSApp.setActivationPolicy(.regular)
-                openWindow(id: "workflows")
-                MenuBarExtraView.bringAppToFront()
-            }
+            WorkbenchKeyboardCommands(
+                settings: coordinator.settings,
+                openRooms: {
+                    coordinator.mainSidebarTab = .rooms
+                    NSApp.setActivationPolicy(.regular)
+                    openWindow(id: "panes")
+                    MenuBarExtraView.bringAppToFront()
+                },
+                openWorkflows: {
+                    coordinator.openMainWorkflows(source: .userSelection, openWindow: openWindow)
+                },
+                openStandaloneWorkflows: {
+                    coordinator.openStandaloneWorkflows(openWindow: openWindow)
+                }
+            )
             IPAInstallerCommands()
             // App menu - custom About window
             CommandGroup(replacing: .appInfo) {

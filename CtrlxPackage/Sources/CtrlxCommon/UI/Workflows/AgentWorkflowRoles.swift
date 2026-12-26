@@ -1,36 +1,6 @@
 import CtrlxNetworking
 import SwiftUI
 
-enum AgentWorkflowOccupancy: Equatable {
-    case unknown
-    case known([AgentWorkflowRunSummary])
-
-    init(runs: [AgentWorkflowRunSummary]?) {
-        guard let runs else {
-            self = .unknown
-            return
-        }
-        let unfinished = runs.filter { !$0.status.isTerminal }
-        guard unfinished.allSatisfy({ $0.agentIDs != nil }) else {
-            self = .unknown
-            return
-        }
-        self = .known(unfinished)
-    }
-
-    var isKnown: Bool {
-        if case .known = self {
-            return true
-        }
-        return false
-    }
-
-    func occupyingRun(for instance: AgentWorkflowInstance) -> AgentWorkflowRunSummary? {
-        guard case let .known(runs) = self else { return nil }
-        return runs.first { $0.agentIDs?.contains(instance.agentID) == true }
-    }
-}
-
 @MainActor
 struct AgentWorkflowDirectoryWarningBanner: View {
     enum Context {
@@ -100,11 +70,25 @@ struct AgentWorkflowRoles: View {
     var checkingOccupancy = false
     var directoryCheck: AgentWorkflowDirectoryCheck?
     var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    var sessions: [AgentWorkflowLaunchCatalog.Session] = []
+    var homeDirectory: String?
+    var preferredRoomID: String?
     var editable = false
+    var compact = false
+    var unassignedRoleIDs: Set<UUID> = []
+    var sameDirectorySuggestions: [UUID: AgentWorkflowInstance] = [:]
+    var applySameDirectorySuggestion: ((UUID, AgentWorkflowInstance) -> Void)?
+    var usePopoverPicker = false
+    var refreshingPicker = false
+    var pickerError: String?
+    var refreshPicker: (() async -> Void)?
+    var selectAgentInline: ((UUID, AgentWorkflowInstance) -> Void)?
     let chooseAgent: (AgentWorkflowParticipant) -> Void
     var configureAutoCreate: ((AgentWorkflowParticipant) -> Void)?
     var newAgent: ((AgentWorkflowParticipant) -> Void)?
     var onRemoveRole: ((UUID) -> Void)?
+
+    @State private var popoverRoleID: UUID?
 
     var body: some View {
         ForEach(definition.agents) { role in
@@ -113,94 +97,294 @@ struct AgentWorkflowRoles: View {
             let occupied = instance.flatMap { occupancy.occupyingRun(for: $0) }
             let roleDirectory = directoryCheck?.roles.first { $0.roleID == role.id }
             let directoryDiffers = roleDirectory?.differsFromTarget == true || roleDirectory?.differsFromPeers == true
-            VStack(alignment: .leading, spacing: 8) {
-                if editable {
-                    TextField("Role name", text: Binding(get: {
-                        definition.agents.first { $0.id == role.id }?.name ?? ""
-                    }, set: { value in
-                        guard let index = definition.participants?.firstIndex(where: { $0.id == role.id }) else { return }
-                        definition.participants?[index].name = value
-                    }))
-                    .accessibilityIdentifier("workflow-role-name-\(role.id)")
-                } else {
-                    Text(role.name).font(.headline)
-                }
-                if let instance {
-                    HStack(spacing: 6) {
-                        Text(instance.displayName)
-                            .font(.caption).foregroundStyle(.secondary)
-                        Text(instance.pluginID)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(.quaternary, in: .capsule)
-                        statusPill(for: instance, occupied: occupied)
-                            .accessibilityIdentifier("workflow-role-status-\(role.id)")
-                    }
-                    Text(instance.workingDirectory)
-                        .font(.caption)
-                        .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("workflow-role-directory-\(role.id)")
-                    if let occupied {
-                        Text("Reserved by “\(occupied.name)” (\(occupied.status.title)). Choose another Agent or finish that run first.")
-                            .font(.caption).foregroundStyle(.orange)
-                    } else if let issue = instance.capabilityIssue {
-                        Text(issue).font(.caption).foregroundStyle(.orange)
-                    } else if instance.readiness != .ready {
-                        Text(instance.readiness.title).font(.caption).foregroundStyle(.orange)
-                    }
-                } else if let launchSpec {
-                    HStack(spacing: 6) {
-                        Label("Auto-create", symbol: .sparkles)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .foregroundStyle(.blue)
-                            .background(Color.blue.opacity(0.14), in: .capsule)
-                            .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
-                        Text(launchSpec.summaryText)
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Text(launchDestinationSummary(launchSpec, roleID: role.id, roleDirectory: roleDirectory))
-                        .font(.caption)
-                        .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
-                        .accessibilityIdentifier("workflow-role-directory-\(role.id)")
-                } else {
-                    Text(definition.agentTargets?[role.id] == nil ? "No Agent assigned" : "Agent unavailable")
-                        .font(.caption)
-                        .foregroundStyle(definition.agentTargets?[role.id] == nil ? Color.secondary : .orange)
-                }
-                Button(definition.agentTargets?[role.id] == nil ? "Add existing Agent" : "Change Agent…") { chooseAgent(role) }
-                    .accessibilityIdentifier("workflow-role-agent-\(role.id)")
-                if let configureAutoCreate {
-                    Button(launchSpec == nil ? "Auto-create…" : "Edit auto-create…") { configureAutoCreate(role) }
-                        .accessibilityIdentifier("workflow-role-autocreate-\(role.id)")
-                }
-                if let newAgent {
-                    Button("New Agent…") { newAgent(role) }
-                        .accessibilityIdentifier("workflow-role-new-agent-\(role.id)")
-                }
-                if editable {
-                    Button("Remove role", role: .destructive) {
-                        definition.setLaunchSpec(nil, for: role.id)
-                        definition.agentTargets?[role.id] = nil
-                        if definition.agentTargets?.isEmpty == true {
-                            definition.agentTargets = nil
-                        }
-                        definition.participants?.removeAll { $0.id == role.id }
-                        onRemoveRole?(role.id)
-                    }
-                    .disabled(definition.nodes.contains { $0.agentInstanceID == role.id })
-                }
+            let needsAssignment = unassignedRoleIDs.contains(role.id) && instance == nil && launchSpec == nil
+
+            if compact && !editable {
+                compactRoleRow(
+                    role: role,
+                    instance: instance,
+                    launchSpec: launchSpec,
+                    occupied: occupied,
+                    roleDirectory: roleDirectory,
+                    directoryDiffers: directoryDiffers,
+                    needsAssignment: needsAssignment
+                )
+            } else {
+                standardRoleRow(
+                    role: role,
+                    instance: instance,
+                    launchSpec: launchSpec,
+                    occupied: occupied,
+                    roleDirectory: roleDirectory,
+                    directoryDiffers: directoryDiffers,
+                    needsAssignment: needsAssignment
+                )
             }
-            .buttonStyle(.borderless)
         }
         if editable {
             Button { definition.addRole() } label: { Label("Add role", symbol: .plus) }
                 .buttonStyle(.borderless)
                 .accessibilityIdentifier("workflow-add-role")
         }
+    }
+
+    @ViewBuilder
+    private func compactRoleRow(
+        role: AgentWorkflowParticipant,
+        instance: AgentWorkflowInstance?,
+        launchSpec: AgentWorkflowAgentLaunchSpec?,
+        occupied: AgentWorkflowRunSummary?,
+        roleDirectory: AgentWorkflowDirectoryCheck.RoleDirectory?,
+        directoryDiffers: Bool,
+        needsAssignment: Bool
+    ) -> some View {
+        let openPicker: () -> Void = {
+            if usePopoverPicker {
+                popoverRoleID = role.id
+            } else {
+                chooseAgent(role)
+            }
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(role.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                if let instance {
+                    Text(instance.displayName)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(instance.pluginID)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                    statusPill(for: instance, occupied: occupied)
+                        .accessibilityIdentifier("workflow-role-status-\(role.id)")
+                } else if let launchSpec {
+                    Label("Auto-create", symbol: .sparkles)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .foregroundStyle(.blue)
+                        .background(Color.blue.opacity(0.14), in: .capsule)
+                        .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                    Text(launchSpec.summaryText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } else if needsAssignment {
+                    Text("Needs Agent")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .foregroundStyle(.orange)
+                        .background(Color.orange.opacity(0.16), in: .capsule)
+                        .accessibilityIdentifier("workflow-role-needs-agent-\(role.id)")
+                } else {
+                    Text(definition.agentTargets?[role.id] == nil ? "No Agent assigned" : "Agent unavailable")
+                        .font(.caption)
+                        .foregroundStyle(definition.agentTargets?[role.id] == nil ? Color.secondary : .orange)
+                }
+
+                Spacer(minLength: 4)
+            }
+
+            if let instance {
+                let dirDisplay = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: homeDirectory) ?? instance.workingDirectory
+                Text(dirDisplay)
+                    .font(.caption)
+                    .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("workflow-role-directory-\(role.id)")
+                if let occupied {
+                    Text("Reserved by “\(occupied.name)” (\(occupied.status.title)). Choose another Agent or finish that run first.")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if let issue = instance.capabilityIssue {
+                    Text(issue).font(.caption).foregroundStyle(.orange)
+                } else if instance.readiness != .ready {
+                    Text(instance.readiness.title).font(.caption).foregroundStyle(.orange)
+                }
+            } else if let launchSpec {
+                Text(launchDestinationSummary(launchSpec, roleID: role.id, roleDirectory: roleDirectory))
+                    .font(.caption)
+                    .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
+                    .lineLimit(2)
+                    .accessibilityIdentifier("workflow-role-directory-\(role.id)")
+            } else if needsAssignment {
+                Text("Choose an Agent, auto-create one, or reset to saved defaults before starting.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack(spacing: 12) {
+                Button(instance == nil && launchSpec == nil ? "Choose Agent…" : "Change Agent…") {
+                    openPicker()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .accessibilityIdentifier("workflow-role-agent-\(role.id)")
+                .popover(isPresented: Binding(
+                    get: { usePopoverPicker && popoverRoleID == role.id },
+                    set: {
+                        if !$0 && popoverRoleID == role.id {
+                            popoverRoleID = nil
+                        }
+                    }
+                ), arrowEdge: .bottom) {
+                    AgentWorkflowAgentPicker(
+                        instances: instances,
+                        definition: definition,
+                        purpose: .role(role.id),
+                        occupancy: occupancy,
+                        checkingOccupancy: checkingOccupancy,
+                        sessions: sessions,
+                        sessionDirectories: sessionDirectories,
+                        homeDirectory: homeDirectory,
+                        preferredRoomID: preferredRoomID,
+                        isPopover: true,
+                        refreshing: refreshingPicker,
+                        error: pickerError,
+                        refresh: { await refreshPicker?() },
+                        onAutoCreate: configureAutoCreate.map { action in { action(role) } },
+                        onNewAgent: newAgent.map { action in { action(role) } }
+                    ) { picked in
+                        selectAgentInline?(role.id, picked)
+                    }
+                }
+
+                if let configureAutoCreate {
+                    Button(launchSpec == nil ? "Auto-create…" : "Edit auto-create…") {
+                        configureAutoCreate(role)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .accessibilityIdentifier("workflow-role-autocreate-\(role.id)")
+                }
+
+                if let newAgent {
+                    Button("New Agent…") {
+                        newAgent(role)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .accessibilityIdentifier("workflow-role-new-agent-\(role.id)")
+                }
+            }
+
+            if let suggestion = sameDirectorySuggestions[role.id], let apply = applySameDirectorySuggestion {
+                Button {
+                    apply(role.id, suggestion)
+                } label: {
+                    Label("Use \(suggestion.displayName) (same dir)", symbol: .wandAndStars)
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(.accentColor)
+                .accessibilityIdentifier("workflow-role-align-dir-\(role.id)")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func standardRoleRow(
+        role: AgentWorkflowParticipant,
+        instance: AgentWorkflowInstance?,
+        launchSpec: AgentWorkflowAgentLaunchSpec?,
+        occupied: AgentWorkflowRunSummary?,
+        roleDirectory: AgentWorkflowDirectoryCheck.RoleDirectory?,
+        directoryDiffers: Bool,
+        needsAssignment: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if editable {
+                TextField("Role name", text: Binding(get: {
+                    definition.agents.first { $0.id == role.id }?.name ?? ""
+                }, set: { value in
+                    guard let index = definition.participants?.firstIndex(where: { $0.id == role.id }) else { return }
+                    definition.participants?[index].name = value
+                }))
+                .accessibilityIdentifier("workflow-role-name-\(role.id)")
+            } else {
+                Text(role.name).font(.headline)
+            }
+            if let instance {
+                HStack(spacing: 6) {
+                    Text(instance.displayName)
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(instance.pluginID)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.quaternary, in: .capsule)
+                    statusPill(for: instance, occupied: occupied)
+                        .accessibilityIdentifier("workflow-role-status-\(role.id)")
+                }
+                Text(instance.workingDirectory)
+                    .font(.caption)
+                    .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("workflow-role-directory-\(role.id)")
+                if let occupied {
+                    Text("Reserved by “\(occupied.name)” (\(occupied.status.title)). Choose another Agent or finish that run first.")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if let issue = instance.capabilityIssue {
+                    Text(issue).font(.caption).foregroundStyle(.orange)
+                } else if instance.readiness != .ready {
+                    Text(instance.readiness.title).font(.caption).foregroundStyle(.orange)
+                }
+            } else if let launchSpec {
+                HStack(spacing: 6) {
+                    Label("Auto-create", symbol: .sparkles)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .foregroundStyle(.blue)
+                        .background(Color.blue.opacity(0.14), in: .capsule)
+                        .accessibilityIdentifier("workflow-role-autocreate-badge-\(role.id)")
+                    Text(launchSpec.summaryText)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text(launchDestinationSummary(launchSpec, roleID: role.id, roleDirectory: roleDirectory))
+                    .font(.caption)
+                    .foregroundStyle(directoryDiffers ? Color.orange : Color.secondary)
+                    .accessibilityIdentifier("workflow-role-directory-\(role.id)")
+            } else if needsAssignment {
+                Text("Needs Agent — choose an Agent, auto-create one, or reset.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("workflow-role-needs-agent-\(role.id)")
+            } else {
+                Text(definition.agentTargets?[role.id] == nil ? "No Agent assigned" : "Agent unavailable")
+                    .font(.caption)
+                    .foregroundStyle(definition.agentTargets?[role.id] == nil ? Color.secondary : .orange)
+            }
+            Button(definition.agentTargets?[role.id] == nil ? "Add existing Agent" : "Change Agent…") { chooseAgent(role) }
+                .accessibilityIdentifier("workflow-role-agent-\(role.id)")
+            if let configureAutoCreate {
+                Button(launchSpec == nil ? "Auto-create…" : "Edit auto-create…") { configureAutoCreate(role) }
+                    .accessibilityIdentifier("workflow-role-autocreate-\(role.id)")
+            }
+            if let newAgent {
+                Button("New Agent…") { newAgent(role) }
+                    .accessibilityIdentifier("workflow-role-new-agent-\(role.id)")
+            }
+            if editable {
+                Button("Remove role", role: .destructive) {
+                    definition.setLaunchSpec(nil, for: role.id)
+                    definition.agentTargets?[role.id] = nil
+                    if definition.agentTargets?.isEmpty == true {
+                        definition.agentTargets = nil
+                    }
+                    definition.participants?.removeAll { $0.id == role.id }
+                    onRemoveRole?(role.id)
+                }
+                .disabled(definition.nodes.contains { $0.agentInstanceID == role.id })
+            }
+        }
+        .buttonStyle(.borderless)
     }
 
     private func launchDestinationSummary(

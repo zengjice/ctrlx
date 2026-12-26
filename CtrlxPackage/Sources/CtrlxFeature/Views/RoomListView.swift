@@ -42,13 +42,6 @@
         @State private var editMode: EditMode = .inactive
         @State private var clockNow = Date()
 
-        private var workflowSummary: WorkflowEntrySummary {
-            let statuses = settings.pairedHosts.flatMap { host in
-                roomStore.rooms(for: host.id).flatMap(\.windows).flatMap(\.panes).compactMap(\.workflow)
-            }
-            return WorkflowEntrySummary(statuses: statuses)
-        }
-
         private var isMultiHost: Bool {
             settings.pairedHosts.count > 1
         }
@@ -159,12 +152,6 @@
                         Symbols.gearshape.image
                     }
                     .accessibilityLabel("Settings")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    WorkflowEntryButton(summary: workflowSummary) {
-                        roomCreation.cancel()
-                        onOpenWorkflows()
-                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     IOSDashboardStatusButton(status: status, openDashboard: onOpenDashboard)

@@ -136,9 +136,7 @@ public struct MenuBarExtraView: View {
             .accessibilityIdentifier("menubar-orbie")
         }
         Button("Workflows…") {
-            NSApp.setActivationPolicy(.regular)
-            openWindow(id: "workflows")
-            Self.bringAppToFront()
+            coordinator.openMainWorkflows(source: .userSelection, openWindow: openWindow)
         }
         .accessibilityIdentifier("menubar-workflows")
 
@@ -237,10 +235,11 @@ public struct MenuBarExtraView: View {
         let rows = panes.pendingAttentionPanes.filter(\.showsWorkflowAttention).compactMap(\.workflow)
         ForEach(rows, id: \.runID) { workflow in
             Button {
-                coordinator.workflowNavigation.open(.init(hostID: workflow.hostID, runID: workflow.runID, eventID: workflow.runID), route: route)
-                NSApp.setActivationPolicy(.regular)
-                openWindow(id: "workflows")
-                Self.bringAppToFront()
+                coordinator.openMainWorkflows(
+                    path: [.host(route), .run(route: route, hostID: workflow.hostID, id: workflow.runID)],
+                    source: .externalNotification,
+                    openWindow: openWindow
+                )
             } label: {
                 Label("\(workflow.name) · Needs attention", symbol: .exclamationmarkTriangle)
             }
@@ -265,10 +264,11 @@ public struct MenuBarExtraView: View {
             let titleBase = name.isEmpty ? "Workflow · Completed" : "\(name) · Completed"
             let title = hostSuffix.map { "\(titleBase) · \($0)" } ?? titleBase
             Button {
-                coordinator.workflowNavigation.open(alert.target, route: route)
-                NSApp.setActivationPolicy(.regular)
-                openWindow(id: "workflows")
-                Self.bringAppToFront()
+                coordinator.openMainWorkflows(
+                    path: [.host(route), .run(route: route, hostID: alert.target.hostID, id: alert.target.runID)],
+                    source: .externalNotification,
+                    openWindow: openWindow
+                )
             } label: {
                 Label(title, symbol: .checkmarkCircleFill)
             }
@@ -280,10 +280,7 @@ public struct MenuBarExtraView: View {
                 : "+\(overflow) more completed \(noun)"
             let title = hostSuffix.map { "\(titleBase) · \($0)" } ?? titleBase
             Button {
-                coordinator.workflowNavigation.openHost(route: route)
-                NSApp.setActivationPolicy(.regular)
-                openWindow(id: "workflows")
-                Self.bringAppToFront()
+                coordinator.openMainWorkflows(route: route, source: .userSelection, openWindow: openWindow)
             } label: {
                 Label(title, symbol: .flowchart)
             }

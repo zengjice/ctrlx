@@ -553,27 +553,216 @@ public struct MainView: View {
     @State private var seedingRemoteSessions: [RemoteRoomTabsKey: UUID] = [:]
     @State private var lastPersistedRemoteLayouts: [RemoteRoomTabsKey: SavedFolderLayout] = [:]
     @State private var pendingRemoteLayoutSaves: [RemoteRoomTabsKey: Task<Void, Never>] = [:]
+    @State private var hasVisitedWorkflowsTab = false
+    @State private var workflowAgentOpenError: String?
+    @State private var openingWorkflowAgent = false
+
+    static func allowsRoomWorkspaceActions(
+        hasDetachedWorkspace: Bool,
+        mainSidebarTab: AppCoordinator.MainSidebarTab
+    ) -> Bool {
+        hasDetachedWorkspace || mainSidebarTab == .rooms
+    }
+
+    private var isRoomWorkspaceVisible: Bool {
+        Self.allowsRoomWorkspaceActions(
+            hasDetachedWorkspace: detachedWorkspace != nil,
+            mainSidebarTab: coordinator.mainSidebarTab
+        )
+    }
 
     @ViewBuilder private var workspaceContent: some View {
         if detachedWorkspace != nil {
             ObservationScope { detailContent }
+                .environment(\.isRoomWorkspaceVisible, true)
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { detailPaneSize = $0 }
         } else {
             NavigationSplitView(columnVisibility: $columnVisibility) {
-                ObservationScope { sidebarContent }
-                    .background(settings.theme.sidebarBackgroundColor)
-            } detail: {
-                ObservationScope { detailContent }
-                    .background(settings.theme.workspaceBackgroundColor)
-                    .onGeometryChange(for: CGSize.self) { proxy in
-                        proxy.size
-                    } action: { newSize in
-                        if detailPaneSize != newSize {
-                            detailPaneSize = newSize
-                        }
+                VStack(spacing: 0) {
+                    mainSidebarTabBar
+                    Divider()
+                    if coordinator.mainSidebarTab == .rooms {
+                        ObservationScope { sidebarContent }
+                    } else {
+                        AgentWorkflowSidebarListView(
+                            endpoints: workflowEndpoints,
+                            openAgent: openWorkflowAgent,
+                            createAgent: createWorkflowAgent,
+                            navigation: coordinator.workflowNavigation
+                        )
                     }
+                }
+                .background(settings.theme.sidebarBackgroundColor)
+            } detail: {
+                ZStack {
+                    ObservationScope { detailContent }
+                        .environment(\.isRoomWorkspaceVisible, isRoomWorkspaceVisible)
+                        .opacity(isRoomWorkspaceVisible ? 1 : 0)
+                        .allowsHitTesting(isRoomWorkspaceVisible)
+                        .accessibilityHidden(!isRoomWorkspaceVisible)
+                    if hasVisitedWorkflowsTab || coordinator.mainSidebarTab == .workflows {
+                        AgentWorkflowDetailPaneView(
+                            endpoints: workflowEndpoints,
+                            openAgent: openWorkflowAgent,
+                            createAgent: createWorkflowAgent,
+                            navigation: coordinator.workflowNavigation
+                        )
+                        .environment(\.isWorkflowWorkspaceVisible, !isRoomWorkspaceVisible)
+                        .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
+                        .opacity(isRoomWorkspaceVisible ? 0 : 1)
+                        .allowsHitTesting(!isRoomWorkspaceVisible)
+                        .accessibilityHidden(isRoomWorkspaceVisible)
+                    }
+                }
+                .background(settings.theme.workspaceBackgroundColor)
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    proxy.size
+                } action: { newSize in
+                    if detailPaneSize != newSize {
+                        detailPaneSize = newSize
+                    }
+                }
             }
             .navigationSplitViewStyle(.balanced)
+            .onChange(of: coordinator.mainSidebarTab, initial: true) { _, tab in
+                if tab == .workflows {
+                    hasVisitedWorkflowsTab = true
+                    agentNotesPanel.dismiss()
+                }
+            }
+            .alert("Could not open Agent", isPresented: Binding(
+                get: { workflowAgentOpenError != nil },
+                set: {
+                    if !$0 {
+                        workflowAgentOpenError = nil
+                    }
+                }
+            )) {
+                Button("OK") { workflowAgentOpenError = nil }
+            } message: { Text(workflowAgentOpenError ?? "") }
+        }
+    }
+
+    private var mainSidebarTabBar: some View {
+        let summary = globalWorkflowSummary
+        return HStack(spacing: 4) {
+            mainSidebarTabButton(
+                title: "Rooms",
+                symbol: .rectangleStack,
+                isSelected: coordinator.mainSidebarTab == .rooms,
+                badgeCount: 0,
+                badgeColor: .accentColor,
+                identifier: "main-sidebar-tab-rooms"
+            ) {
+                coordinator.mainSidebarTab = .rooms
+            }
+            mainSidebarTabButton(
+                title: "Workflows",
+                symbol: .flowchart,
+                isSelected: coordinator.mainSidebarTab == .workflows,
+                badgeCount: summary.badgeCount,
+                badgeColor: summary.hasAttention ? .orange : .accentColor,
+                identifier: "main-sidebar-tab-workflows"
+            ) {
+                if coordinator.workflowNavigation.path.isEmpty {
+                    coordinator.workflowNavigation.openHost(route: selectedRemoteRoom?.hostId ?? "local", source: .userSelection)
+                }
+                coordinator.mainSidebarTab = .workflows
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
+
+    private func mainSidebarTabButton(
+        title: String,
+        symbol: Symbols,
+        isSelected: Bool,
+        badgeCount: Int,
+        badgeColor: Color,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                symbol.image
+                    .font(.caption.weight(.medium))
+                Text(title)
+                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+                if badgeCount > 0 {
+                    Text(badgeCount > 99 ? "99+" : String(badgeCount))
+                        .font(.caption2.weight(.semibold))
+                        .monospacedDigit()
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .foregroundStyle(.white)
+                        .background(badgeColor, in: .capsule)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 6)
+            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func workflowEndpoints() -> [AgentWorkflowEndpoint] {
+        [coordinator.localWorkflowEndpoint()] + settings.pairedHosts.map {
+            .remote($0, manager: coordinator.viewerConnectionManager)
+        }
+    }
+
+    private func createWorkflowAgent(route: String, hostID: UUID) async throws -> AgentWorkflowAgentCreation {
+        if route == "local" {
+            return try await coordinator.workflowAgentCreation(hostID: hostID)
+        }
+        guard let store = coordinator.remoteRoomStore else { throw AgentWorkflowError("The Host is unavailable.") }
+        return try .remote(
+            hostID: hostID,
+            pairID: route,
+            connection: coordinator.viewerConnectionManager?.connection(for: route),
+            store: store
+        )
+    }
+
+    private func openWorkflowAgent(host: String, instance: AgentWorkflowInstance) {
+        guard !openingWorkflowAgent, let endpoint = workflowEndpoints().first(where: { $0.id == host }) else { return }
+        openingWorkflowAgent = true
+        Task {
+            defer { openingWorkflowAgent = false }
+            do {
+                let current = try await endpoint.currentInstance(instance)
+                let pane: PaneState? = if host == "local" {
+                    windowManager.paneStates[current.paneID]
+                } else {
+                    coordinator.remoteRoomStore?.paneState(for: current.paneID, hostId: host)
+                }
+                guard
+                    let pane, current.workspacePane.isSamePane(as: pane.workspaceIdentity),
+                    host == "local" || coordinator.remoteRoomStore?.workspaceCatalogsByHost[host]?.scope.hostID == current.hostID else {
+                    throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
+                }
+                coordinator.detachedWindows.sourcePaneRequest = .init(hostID: host == "local" ? nil : host, pane: pane)
+                let owner = coordinator.detachedWindows.owner(hostID: host == "local" ? nil : host, windowID: pane.stableWindowId)
+                if !coordinator.detachedWindows.focusNativeWindow(workspaceID: owner) {
+                    if let owner {
+                        openWindow(id: "detached-terminal", value: owner)
+                    } else {
+                        coordinator.mainSidebarTab = .rooms
+                        openWindow(id: "panes")
+                    }
+                }
+            } catch {
+                workflowAgentOpenError = error.localizedDescription
+            }
         }
     }
 
@@ -607,7 +796,9 @@ public struct MainView: View {
             .environment(\.agentChatQuickPhrases, settings.quickPhrases)
             .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
             .environment(\.agentWorkflowNavigation, coordinator.workflowNavigation)
-            .environment(\.openWorkflowsWindow) { openWindow(id: "workflows") }
+            .environment(\.openWorkflowsWindow) {
+                coordinator.openMainWorkflows(source: .userSelection, openWindow: openWindow)
+            }
             .environment(\.terminalViewportInteraction, fitTerminalOnInteraction)
             .environment(\.terminalContentMenu, terminalContentMenuItems)
             .environment(\.agentManagementMenu, agentManagementMenuItems)
@@ -1298,7 +1489,7 @@ public struct MainView: View {
                     applyPendingLocalSplits(sessionName: sessionName)
                 }
             }
-            .focusedSceneValue(\.closeCurrentTabAction, handleCloseCurrentTab)
+            .focusedSceneValue(\.closeCurrentTabAction, isRoomWorkspaceVisible ? handleCloseCurrentTab : nil)
             .onChange(of: terminalQuickActions.active?.id) {
                 guard
                     let endpoint = terminalQuickActions.active, endpoint.isAvailable,
@@ -1332,37 +1523,70 @@ public struct MainView: View {
     }
 
     private var menuCommands: MenuCommandsModifier {
-        let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && !isPresentingRoomPicker ? openRoomSwitcher : nil
-        let voice: (@MainActor () -> Void)? = settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
+        let roomActive = isRoomWorkspaceVisible
+        let switchRoom: (@MainActor () -> Void)? = detachedWorkspace == nil && roomActive && !isPresentingRoomPicker ? openRoomSwitcher : nil
+        let voice: (@MainActor () -> Void)? = roomActive && settings.showStatusBar && terminalQuickActions.active?.isAvailable == true && !isPresentingRoomPicker
             ? terminalQuickActions.toggleVoiceInput : nil
-        let notesSupported = roomNoteTarget != nil && hostSupportsRoomNotes
+        let notesSupported = roomActive && roomNoteTarget != nil && hostSupportsRoomNotes
         let newNote: (@MainActor () -> Void)? = !notesSupported || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: true) }
         let showNotes: (@MainActor () -> Void)? = !notesSupported || isPresentingRoomPicker ? nil : { @MainActor in showRoomNotes(newNote: false, toggle: true) }
         return MenuCommandsModifier(
-            onOpenContentSearch: { handleOpenContentSearch() },
-            tabCount: navigableTabCount,
-            canSelectAdjacentTab: canSelectAdjacentTab,
-            onSelectTabAtIndex: { selectTab(at: $0) },
-            onSelectPreviousTab: { selectAdjacentTab(direction: -1) },
-            onSelectNextTab: { selectAdjacentTab(direction: 1) },
-            onSelectPreviousRoom: { selectAdjacentRoom(direction: -1) },
-            onSelectNextRoom: { selectAdjacentRoom(direction: 1) },
+            onOpenContentSearch: {
+                if roomActive {
+                    handleOpenContentSearch()
+                }
+            },
+            tabCount: roomActive ? navigableTabCount : 0,
+            canSelectAdjacentTab: roomActive && canSelectAdjacentTab,
+            onSelectTabAtIndex: { index in
+                if roomActive {
+                    selectTab(at: index)
+                }
+            },
+            onSelectPreviousTab: {
+                if roomActive {
+                    selectAdjacentTab(direction: -1)
+                }
+            },
+            onSelectNextTab: {
+                if roomActive {
+                    selectAdjacentTab(direction: 1)
+                }
+            },
+            onSelectPreviousRoom: {
+                if roomActive {
+                    selectAdjacentRoom(direction: -1)
+                }
+            },
+            onSelectNextRoom: {
+                if roomActive {
+                    selectAdjacentRoom(direction: 1)
+                }
+            },
             onNewLocalRoom: {
+                coordinator.mainSidebarTab = .rooms
                 showingNewLocalRoom = true
             },
-            onNewTab: newTabShortcutAction,
-            onNewTerminal: newTerminalShortcutAction,
-            onFork: forkShortcutAction,
+            onNewTab: roomActive ? newTabShortcutAction : nil,
+            onNewTerminal: roomActive ? newTerminalShortcutAction : nil,
+            onFork: roomActive ? forkShortcutAction : nil,
             onSwitchRoom: switchRoom,
             onToggleVoiceInput: voice,
-            allowsRoomNavigation: detachedWorkspace == nil && !isPresentingRoomPicker,
+            allowsRoomNavigation: detachedWorkspace == nil && roomActive && !isPresentingRoomPicker,
             onNewAgentNote: newNote,
             onShowAgentNotes: showNotes,
             onShowWorkflows: {
-                coordinator.workflowNavigation.openHost(route: selectedRemoteRoom?.hostId ?? "local")
-                openWindow(id: "workflows")
+                let fallbackRoute = coordinator.workflowNavigation.path.isEmpty
+                    ? (selectedRemoteRoom?.hostId ?? "local")
+                    : nil
+                coordinator.openMainWorkflows(
+                    route: fallbackRoute,
+                    source: .userSelection,
+                    openWindow: openWindow
+                )
             },
-            reloadsBrowser: menuBrowserIsSelected
+            reloadsBrowser: roomActive && menuBrowserIsSelected,
+            allowsRoomContentActions: roomActive
         )
     }
 
@@ -2334,7 +2558,7 @@ public struct MainView: View {
                         GeometryReader { geometry in
                             WorkbenchTabSwipe(
                                 tabs: remoteTabs,
-                                isEnabled: !isPresentingRoomPicker,
+                                isEnabled: !isPresentingRoomPicker && isRoomWorkspaceVisible,
                                 excludedRects: exclusions.map { geometry[$0] },
                                 allowsSwipe: { remoteTabs.allowsTabSwipe(onRight: $0) },
                                 onSwipe: selectSwipedTab
@@ -2345,7 +2569,7 @@ public struct MainView: View {
             }
             .background {
                 if let remoteTabs {
-                    WorkbenchSplitFocus(tabs: remoteTabs) { recordUserTabSelection() }
+                    WorkbenchSplitFocus(tabs: remoteTabs, isEnabled: isRoomWorkspaceVisible) { recordUserTabSelection() }
                 }
             }
             .id("\(remote.hostId)-\(remote.sessionName)")
@@ -2522,7 +2746,7 @@ public struct MainView: View {
                         GeometryReader { geometry in
                             WorkbenchTabSwipe(
                                 tabs: sessionTabs,
-                                isEnabled: !isPresentingRoomPicker,
+                                isEnabled: !isPresentingRoomPicker && isRoomWorkspaceVisible,
                                 excludedRects: exclusions.map { geometry[$0] },
                                 allowsSwipe: { sessionTabs.allowsTabSwipe(onRight: $0, leftFileBrowserActive: isFileBrowserActive) },
                                 onSwipe: selectSwipedTab
@@ -2533,7 +2757,7 @@ public struct MainView: View {
             }
             .background {
                 if let sessionTabs {
-                    WorkbenchSplitFocus(tabs: sessionTabs) {
+                    WorkbenchSplitFocus(tabs: sessionTabs, isEnabled: isRoomWorkspaceVisible) {
                         tabStore.pendingPaneSelection = nil
                         if coordinator.workspaceRecoveryReady, coordinator.workspaceRecovery?.phase != .restoring {
                             tabStore.userDidSelectRoom()
@@ -3344,10 +3568,19 @@ public struct MainView: View {
             }
             ToolbarItem(id: "ctrlx.toolbar.workflows", placement: .automatic) {
                 WorkflowEntryButton(summary: globalWorkflowSummary) {
-                    coordinator.workflowNavigation.openHost(route: selectedRemoteRoom?.hostId ?? "local")
-                    openWindow(id: "workflows")
+                    if coordinator.mainSidebarTab == .workflows {
+                        coordinator.mainSidebarTab = .rooms
+                    } else {
+                        if coordinator.workflowNavigation.path.isEmpty {
+                            coordinator.workflowNavigation.openHost(
+                                route: selectedRemoteRoom?.hostId ?? "local",
+                                source: .userSelection
+                            )
+                        }
+                        coordinator.mainSidebarTab = .workflows
+                    }
                 }
-                .macShortcutHelp("All Workflows", action: .showWorkflows)
+                .macShortcutHelp("Workflows", action: .showWorkflows)
             }
             ToolbarItem(id: "ctrlx.toolbar.dashboard", placement: .automatic) {
                 Button { openWindow(id: "dashboard") } label: {
@@ -3407,12 +3640,12 @@ public struct MainView: View {
 
         ToolbarItemGroup(placement: .primaryAction) {
             ObservationScope {
-                if selectedRemoteRoom != nil || currentLocalRoomName != nil {
+                if isRoomWorkspaceVisible, selectedRemoteRoom != nil || currentLocalRoomName != nil {
                     activeWorkflowControl
                 }
             }
             ObservationScope {
-                if let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
+                if isRoomWorkspaceVisible, let sessionName = selectedRemoteRoom?.sessionName ?? currentLocalRoomName {
                     makeTabToolbar(sessionName: sessionName)
                 }
             }
@@ -4019,6 +4252,7 @@ public struct MainView: View {
             return
         }
         coordinator.pendingMenuBarSelection = nil
+        coordinator.mainSidebarTab = .rooms
         tabStore.pendingPaneSelection = nil
         switch selection {
         case .agent: return
@@ -5055,6 +5289,9 @@ public struct MainView: View {
             let request = coordinator.detachedWindows.sourcePaneRequest,
             ownsTerminal(hostID: request.hostID, windowID: request.pane.stableWindowId) else { return }
         coordinator.detachedWindows.sourcePaneRequest = nil
+        if detachedWorkspace == nil {
+            coordinator.mainSidebarTab = .rooms
+        }
         if request.isRoomMove {
             let name = request.pane.sessionName
             if let hostID = request.hostID {
@@ -6218,6 +6455,7 @@ public struct MainView: View {
     /// window. Lifted out so the body's modifier chain stays small enough
     /// for the type checker to handle.
     private func handleCloseCurrentTab() {
+        guard isRoomWorkspaceVisible else { return }
         if agentNotesPanel.window?.isKeyWindow == true {
             agentNotesPanel.dismiss()
             return

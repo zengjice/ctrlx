@@ -8,6 +8,7 @@ public struct AgentWorkflowContinuationBanner: View {
     let paneID: UUID?
     let openRun: (() -> Void)?
     @Environment(\.agentWorkflowNavigation) private var navigation
+    @Environment(\.openWorkflowsWindow) private var openWorkflowsWindow
     @State private var changing = false
     @State private var error: String?
     @State private var pendingRetryConfirmation: AgentWorkflowRetryConfirmation?
@@ -43,6 +44,7 @@ public struct AgentWorkflowContinuationBanner: View {
             openRun()
         } else {
             navigation?.open(.init(hostID: status.hostID, runID: status.runID, eventID: UUID()), route: endpoint.id)
+            openWorkflowsWindow?()
         }
     }
 

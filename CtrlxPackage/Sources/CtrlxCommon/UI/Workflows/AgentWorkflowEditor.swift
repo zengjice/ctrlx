@@ -31,6 +31,7 @@ struct AgentWorkflowEditor: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var draft: AgentWorkflowDefinition
     @State private var instances: [AgentWorkflowInstance] = []
+    @State private var launchCatalog: AgentWorkflowLaunchCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var legacyRoleIDs: Set<UUID>
     @State private var loadedInstances: Bool
@@ -649,11 +650,24 @@ struct AgentWorkflowEditor: View {
                 purpose: .role(role.id),
                 occupancy: occupancy,
                 checkingOccupancy: refreshingOccupancy,
+                sessions: launchCatalog?.sessions ?? [],
+                sessionDirectories: sessionDirectories,
+                homeDirectory: endpoint.hostHomeDirectory,
+                isPopover: false,
                 refreshing: refreshing,
                 error: agentError,
                 refresh: {
                     occupancyRefreshRequest += 1
                     await refreshInstances()
+                },
+                onAutoCreate: {
+                    guard !importing else { return }
+                    autoCreatingRole = role
+                },
+                onNewAgent: createAgent == nil ? nil : {
+                    guard createdAgent == nil, !importing else { return }
+                    creatingRoleID = role.id
+                    showingCreation = true
                 }
             ) { instance in
                 guard !importing else { return }
@@ -745,6 +759,7 @@ struct AgentWorkflowEditor: View {
         do {
             let response = try await endpoint.request(.launchCatalog(pluginID: nil, providerID: nil, refresh: false), hostID: draft.hostID)
             try Task.checkCancellation()
+            launchCatalog = response.launchCatalog
             var map: [AgentWorkflowSessionReference: String] = [:]
             for session in response.launchCatalog?.sessions ?? [] {
                 let ref = AgentWorkflowSessionReference(session.identity)

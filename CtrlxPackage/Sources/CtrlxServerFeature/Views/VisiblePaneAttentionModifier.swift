@@ -10,7 +10,13 @@ struct VisiblePaneAttentionModifier: ViewModifier {
     var connection: ViewerConnection?
 
     @Environment(\.agentChatTerminalVisible) private var terminalVisible
+    @Environment(\.isRoomWorkspaceVisible) private var isRoomWorkspaceVisible
     @Environment(AppCoordinator.self) private var coordinator
+
+    private var isEffectivelyVisible: Bool {
+        terminalVisible && isRoomWorkspaceVisible
+    }
+
     @State private var isVisible = false
     @State private var visibilityToken = UUID()
 
@@ -47,7 +53,7 @@ struct VisiblePaneAttentionModifier: ViewModifier {
                 windowManager: coordinator.windowManager,
                 remoteStore: coordinator.remoteRoomStore
             )) { markHandledIfActive() }
-            .onChange(of: terminalVisible) {
+            .onChange(of: isEffectivelyVisible) {
                 updateVisibleLocalRegistration()
                 markHandledIfActive()
             }
@@ -58,13 +64,13 @@ struct VisiblePaneAttentionModifier: ViewModifier {
     }
 
     private func updateVisibleLocalRegistration() {
-        let localPaneId = connection == nil && isVisible && terminalVisible ? paneId : nil
+        let localPaneId = connection == nil && isVisible && isEffectivelyVisible ? paneId : nil
         coordinator.windowManager.setVisibleLocalAttentionPane(localPaneId, for: visibilityToken)
     }
 
     private func markHandledIfActive() {
         guard
-            terminalVisible, canAcknowledge, target.markHandledIfNeeded(
+            isEffectivelyVisible, canAcknowledge, target.markHandledIfNeeded(
                 isVisible: isVisible,
                 isAppActive: NSApp.isActive,
                 windowManager: coordinator.windowManager,

@@ -218,7 +218,9 @@
             guard let openWindowAction, let openSettingsAction else { return }
             coordinator.configureOrbiePanel(openWindow: openWindowAction)
             coordinator.openSettingsAction = { openSettingsAction() }
-            coordinator.openWorkflowsAction = { openWindowAction(id: "workflows") }
+            coordinator.openWorkflowsAction = {
+                openWindowAction(id: "panes")
+            }
             flushPendingIPAFiles()
         }
 
@@ -483,11 +485,10 @@
                     symbol: .exclamationmarkTriangle
                 ) { [weak self] in
                     guard let self else { return }
-                    coordinator.workflowNavigation.open(
-                        .init(hostID: workflow.hostID, runID: workflow.runID, eventID: workflow.runID),
-                        route: route
+                    coordinator.openMainWorkflows(
+                        path: [.host(route), .run(route: route, hostID: workflow.hostID, id: workflow.runID)],
+                        source: .externalNotification
                     )
-                    showWorkflows()
                 })
             }
         }
@@ -512,8 +513,10 @@
                     symbol: .checkmarkCircleFill
                 ) { [weak self] in
                     guard let self else { return }
-                    coordinator.workflowNavigation.open(alert.target, route: route)
-                    showWorkflows()
+                    coordinator.openMainWorkflows(
+                        path: [.host(route), .run(route: route, hostID: alert.target.hostID, id: alert.target.runID)],
+                        source: .externalNotification
+                    )
                 })
             }
             let effectiveTotal = max(eligible.count, max(0, (totalCount ?? eligible.count) - excludedCount))
@@ -529,8 +532,7 @@
                     symbol: .flowchart
                 ) { [weak self] in
                     guard let self else { return }
-                    coordinator.workflowNavigation.openHost(route: route)
-                    showWorkflows()
+                    coordinator.openMainWorkflows(route: route, source: .userSelection)
                 })
             }
         }
@@ -790,9 +792,7 @@
         }
 
         private func showWorkflows() {
-            NSApp.setActivationPolicy(.regular)
-            openWindowAction?(id: "workflows")
-            MenuBarExtraView.bringAppToFront()
+            coordinator.openMainWorkflows(source: .userSelection)
         }
 
         private func showSettings() {

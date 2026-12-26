@@ -15,6 +15,7 @@ public struct AgentChatPane<Terminal: View>: View {
     let showsHeader: Bool
     @Environment(\.agentChatEnabled) private var isChatEnabled
     @Environment(\.agentChatPresentation) private var sharedPresentation
+    @Environment(\.isRoomWorkspaceVisible) private var isRoomWorkspaceVisible
     @State private var localPresentation = AgentChatPresentation()
     @State private var openedChat = false
     @Dependency(PreferencesService.self) private var preferences
@@ -61,18 +62,19 @@ public struct AgentChatPane<Terminal: View>: View {
                 .padding(.horizontal, 10).padding(.vertical, 5)
                 Divider()
             }
+            let effectiveTerminalVisible = !isShowingChat && isRoomWorkspaceVisible
             ZStack {
-                terminal(!isShowingChat)
-                    .environment(\.agentChatTerminalVisible, !isShowingChat)
+                terminal(effectiveTerminalVisible)
+                    .environment(\.agentChatTerminalVisible, effectiveTerminalVisible)
                     .opacity(isShowingChat ? 0 : 1)
-                    .allowsHitTesting(!isShowingChat)
-                    .accessibilityHidden(isShowingChat)
+                    .allowsHitTesting(!isShowingChat && isRoomWorkspaceVisible)
+                    .accessibilityHidden(isShowingChat || !isRoomWorkspaceVisible)
                 if openedChat, let endpoint {
-                    AgentChatConversationView(endpoint: endpoint, isVisible: isShowingChat, isActive: isActive, onActivate: onActivate, fileSource: fileSource, openTerminal: { showsChat = false }, preferences: preferences)
+                    AgentChatConversationView(endpoint: endpoint, isVisible: isShowingChat && isRoomWorkspaceVisible, isActive: isActive && isRoomWorkspaceVisible, onActivate: onActivate, fileSource: fileSource, openTerminal: { showsChat = false }, preferences: preferences)
                         .id(endpoint.id)
                         .opacity(isShowingChat ? 1 : 0)
-                        .allowsHitTesting(isShowingChat)
-                        .accessibilityHidden(!isShowingChat)
+                        .allowsHitTesting(isShowingChat && isRoomWorkspaceVisible)
+                        .accessibilityHidden(!isShowingChat || !isRoomWorkspaceVisible)
                 }
             }
         }
@@ -93,10 +95,19 @@ private struct AgentChatTerminalVisibilityKey: EnvironmentKey {
     static let defaultValue = true
 }
 
+private struct RoomWorkspaceVisibilityKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
 public extension EnvironmentValues {
     var agentChatTerminalVisible: Bool {
         get { self[AgentChatTerminalVisibilityKey.self] }
         set { self[AgentChatTerminalVisibilityKey.self] = newValue }
+    }
+
+    var isRoomWorkspaceVisible: Bool {
+        get { self[RoomWorkspaceVisibilityKey.self] }
+        set { self[RoomWorkspaceVisibilityKey.self] = newValue }
     }
 }
 

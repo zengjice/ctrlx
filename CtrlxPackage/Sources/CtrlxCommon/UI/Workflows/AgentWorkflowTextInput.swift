@@ -13,6 +13,9 @@ import UniformTypeIdentifiers
         let receive: ([AgentWorkflowImageSource]) -> Void
         var pasteError: (String) -> Void = { _ in }
         var onCompositionChange: (Bool) -> Void = { _ in }
+        var isVisible = true
+        var focusRequestToken = 0
+        var onFocusConsumed: (Int) -> Void = { _ in }
 
         func makeNSView(context: Context) -> NSScrollView {
             let scroll = NSScrollView()
@@ -48,6 +51,30 @@ import UniformTypeIdentifiers
             view.pasteError = pasteError
             view.onCompositionChange = onCompositionChange
             view.setAccessibilityLabel(title)
+            if focusRequestToken > context.coordinator.lastAppliedFocusToken, isEditable, isVisible {
+                let targetToken = focusRequestToken
+                let onFocusConsumed = onFocusConsumed
+                if let window = view.window {
+                    context.coordinator.lastAppliedFocusToken = targetToken
+                    window.makeFirstResponder(view)
+                    Task { @MainActor in onFocusConsumed(targetToken) }
+                } else {
+                    let coordinator = context.coordinator
+                    Task { @MainActor [weak view, weak coordinator] in
+                        guard
+                            let view, let coordinator,
+                            coordinator.parent.isVisible,
+                            coordinator.parent.focusRequestToken == targetToken,
+                            view.isEditable,
+                            targetToken > coordinator.lastAppliedFocusToken else { return }
+                        if let window = view.window {
+                            coordinator.lastAppliedFocusToken = targetToken
+                            window.makeFirstResponder(view)
+                            coordinator.parent.onFocusConsumed(targetToken)
+                        }
+                    }
+                }
+            }
         }
 
         func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: NSScrollView, context: Context) -> CGSize? {
@@ -70,6 +97,7 @@ import UniformTypeIdentifiers
 
         final class Coordinator: NSObject, NSTextViewDelegate {
             var parent: AgentWorkflowTextInput
+            var lastAppliedFocusToken = 0
             init(_ parent: AgentWorkflowTextInput) {
                 self.parent = parent
             }
@@ -168,6 +196,8 @@ import UniformTypeIdentifiers
         var isVisible = true
         var includesImageMarkers = true
         var verticalInset: CGFloat?
+        var focusRequestToken = 0
+        var onFocusConsumed: (Int) -> Void = { _ in }
 
         func makeUIView(context: Context) -> TextView {
             let view = TextView()
@@ -203,6 +233,28 @@ import UniformTypeIdentifiers
             view.receive = receive
             view.pasteError = pasteError
             view.onCompositionChange = onCompositionChange
+            if focusRequestToken > context.coordinator.lastAppliedFocusToken, isEditable, isVisible {
+                let targetToken = focusRequestToken
+                let onFocusConsumed = onFocusConsumed
+                if view.window != nil {
+                    context.coordinator.lastAppliedFocusToken = targetToken
+                    view.becomeFirstResponder()
+                    Task { @MainActor in onFocusConsumed(targetToken) }
+                } else {
+                    let coordinator = context.coordinator
+                    Task { @MainActor [weak view, weak coordinator] in
+                        guard
+                            let view, let coordinator,
+                            coordinator.parent.isVisible,
+                            coordinator.parent.focusRequestToken == targetToken,
+                            view.isEditable, view.acceptsEditing,
+                            targetToken > coordinator.lastAppliedFocusToken else { return }
+                        coordinator.lastAppliedFocusToken = targetToken
+                        view.becomeFirstResponder()
+                        coordinator.parent.onFocusConsumed(targetToken)
+                    }
+                }
+            }
         }
 
         static func dismantleUIView(_ view: TextView, coordinator _: Coordinator) {
@@ -233,6 +285,7 @@ import UniformTypeIdentifiers
 
         final class Coordinator: NSObject, UITextViewDelegate {
             var parent: AgentWorkflowTextInput
+            var lastAppliedFocusToken = 0
             init(_ parent: AgentWorkflowTextInput) {
                 self.parent = parent
             }

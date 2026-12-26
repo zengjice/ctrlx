@@ -9,6 +9,7 @@ public struct AgentWorkflowsView: View {
     private let close: (() -> Void)?
     private let navigation: AgentWorkflowNavigation
     private let usesSplitView: Bool
+    private let isEmbeddedTab: Bool
     private let openAllWorkflows: ((String) -> Void)?
 
     public init(
@@ -18,6 +19,7 @@ public struct AgentWorkflowsView: View {
         close: (() -> Void)? = nil,
         navigation: AgentWorkflowNavigation = .init(),
         usesSplitView: Bool = false,
+        isEmbeddedTab: Bool = false,
         openAllWorkflows: ((String) -> Void)? = nil
     ) {
         self.endpoints = endpoints
@@ -26,6 +28,7 @@ public struct AgentWorkflowsView: View {
         self.close = close
         self.navigation = navigation
         self.usesSplitView = usesSplitView
+        self.isEmbeddedTab = isEmbeddedTab
         self.openAllWorkflows = openAllWorkflows
     }
 
@@ -33,8 +36,12 @@ public struct AgentWorkflowsView: View {
         Group {
             if usesSplitView {
                 splitViewBody
+            } else if isEmbeddedTab {
+                embeddedTabBody
+                    .modifier(AgentWorkflowDraftNavigationAlert(navigation: navigation))
             } else {
                 stackBody
+                    .modifier(AgentWorkflowDraftNavigationAlert(navigation: navigation))
             }
         }
         .accessibilityIdentifier("agent-workflows")
@@ -49,7 +56,7 @@ public struct AgentWorkflowsView: View {
                         NavigationLink(value: AgentWorkflowNavigation.Destination.host(endpoint.id)) {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(endpoint.name)
-                                Text(hostStatusLabel(for: endpoint))
+                                Text(AgentWorkflowHostStatusText.label(for: endpoint))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -67,32 +74,7 @@ public struct AgentWorkflowsView: View {
             }
             .navigationTitle("Workflows")
             .navigationDestination(for: AgentWorkflowNavigation.Destination.self) { destination in
-                if let endpoint = endpoints().first(where: { $0.id == destination.route }) {
-                    let open: (AgentWorkflowInstance) -> Void = { instance in
-                        openAgent(endpoint.id, instance)
-                    }
-                    let create = createAgent.map { action in { hostID in try await action(endpoint.id, hostID) } }
-                    switch destination {
-                    case .host:
-                        AgentWorkflowHostView(endpoint: endpoint, createAgent: create, navigation: navigation, openAgent: open)
-                            .id(endpoint.id)
-                    case let .configuration(_, hostID, id):
-                        AgentWorkflowConfigurationView(endpoint: endpoint, hostID: hostID, definitionID: id, openAgent: open, createAgent: create, navigation: navigation)
-                    case let .run(_, hostID, id):
-                        AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: id, openAgent: open, navigation: navigation, createAgent: create)
-                    case let .agent(_, pane):
-                        AgentWorkflowAgentListView(
-                            endpoint: endpoint,
-                            pane: pane,
-                            navigation: navigation,
-                            openAgent: open,
-                            createAgent: create,
-                            openAllWorkflows: openAllWorkflows.map { action in { action(endpoint.id) } }
-                        )
-                    }
-                } else {
-                    ContentUnavailableView("Host unavailable", image: Symbols.exclamationmarkTriangle.rawValue)
-                }
+                destinationView(for: destination, in: endpoints(), showsQuickStartFirst: false)
             }
         }
         .toolbar {
@@ -106,36 +88,27 @@ public struct AgentWorkflowsView: View {
         }
     }
 
-    private var splitViewBody: some View {
+    private var embeddedTabBody: some View {
         let available = endpoints()
-        let selectedRoute = resolvedSplitHostRoute(in: available)
-        let activeEndpoint = available.first { $0.id == selectedRoute }
-        let detail = resolvedSplitDetail(for: selectedRoute)
-        return NavigationSplitView {
-            VStack(spacing: 0) {
-                if available.count > 1, let selectedRoute {
-                    HStack(spacing: 8) {
-                        Picker("Host", selection: Binding(
-                            get: { selectedRoute },
-                            set: { newRoute in
-                                guard newRoute != selectedRoute else { return }
-                                navigation.path = [.host(newRoute)]
-                            }
-                        )) {
-                            ForEach(available) { endpoint in
-                                Text("\(endpoint.name) · \(hostStatusShortLabel(for: endpoint))").tag(endpoint.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .accessibilityIdentifier("workflow-split-host-picker")
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    Divider()
+        let selectedRoute = AgentWorkflowRouteResolution.resolvedHostRoute(in: available, navigation: navigation)
+        let detailPath = Binding<[AgentWorkflowNavigation.Destination]>(
+            get: {
+                guard let selectedRoute else { return [] }
+                let filtered = navigation.path.filter { $0.route == selectedRoute }
+                if case .host = filtered.first {
+                    return Array(filtered.dropFirst())
                 }
-                if let activeEndpoint {
+                return filtered
+            },
+            set: { newDetail in
+                guard let selectedRoute else { return }
+                let targetPath = [.host(selectedRoute)] + newDetail
+                navigation.requestNavigation(to: targetPath, source: .userSelection)
+            }
+        )
+        return NavigationStack(path: detailPath) {
+            Group {
+                if let selectedRoute, let activeEndpoint = available.first(where: { $0.id == selectedRoute }) {
                     let open: (AgentWorkflowInstance) -> Void = { instance in
                         openAgent(activeEndpoint.id, instance)
                     }
@@ -145,71 +118,52 @@ public struct AgentWorkflowsView: View {
                         createAgent: create,
                         navigation: navigation,
                         openAgent: open,
-                        selectionMode: .splitDetail(selected: detail)
+                        selectionMode: .stack,
+                        hostSwitcher: available.count > 1 ? .init(
+                            endpoints: available,
+                            selectedRoute: selectedRoute,
+                            onSelect: { newRoute in
+                                guard newRoute != selectedRoute else { return }
+                                navigation.requestNavigation(to: [.host(newRoute)], source: .userSelection)
+                            }
+                        ) : nil
                     )
                     .id(activeEndpoint.id)
                 } else {
                     ContentUnavailableView(
-                        "No Host Available",
+                        "No Host Paired",
                         symbol: .laptopcomputer,
-                        description: "Pair a Host to create and monitor workflows."
+                        description: "Pair a Host Mac to create and monitor workflows."
                     )
+                    .navigationTitle("Workflows")
                 }
             }
+            .navigationDestination(for: AgentWorkflowNavigation.Destination.self) { destination in
+                destinationView(for: destination, in: available, showsQuickStartFirst: true)
+            }
+        }
+        .task(id: selectedRoute) {
+            guard let selectedRoute, navigation.path.isEmpty, navigation.activeStartDraft?.blocksNavigation != true else { return }
+            navigation.applyNavigationImmediately(to: [.host(selectedRoute)])
+        }
+    }
+
+    private var splitViewBody: some View {
+        NavigationSplitView {
+            AgentWorkflowSidebarListView(
+                endpoints: endpoints,
+                openAgent: openAgent,
+                createAgent: createAgent,
+                navigation: navigation
+            )
             .navigationSplitViewColumnWidth(min: 280, ideal: 340, max: 440)
         } detail: {
-            NavigationStack {
-                if let detail, let endpoint = available.first(where: { $0.id == detail.route }) {
-                    let open: (AgentWorkflowInstance) -> Void = { instance in
-                        openAgent(endpoint.id, instance)
-                    }
-                    let create = createAgent.map { action in { hostID in try await action(endpoint.id, hostID) } }
-                    switch detail {
-                    case .host:
-                        splitEmptyDetail
-                    case let .configuration(_, hostID, id):
-                        AgentWorkflowConfigurationView(
-                            endpoint: endpoint,
-                            hostID: hostID,
-                            definitionID: id,
-                            openAgent: open,
-                            createAgent: create,
-                            navigation: navigation,
-                            onDeleted: {
-                                if navigation.path.last == .configuration(route: endpoint.id, hostID: hostID, id: id) {
-                                    navigation.path = [.host(endpoint.id)]
-                                }
-                            }
-                        )
-                    case let .run(_, hostID, id):
-                        AgentWorkflowRunView(
-                            endpoint: endpoint,
-                            hostID: hostID,
-                            runID: id,
-                            openAgent: open,
-                            navigation: navigation,
-                            createAgent: create,
-                            onDeleted: {
-                                if navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: id) {
-                                    navigation.path = [.host(endpoint.id)]
-                                }
-                            }
-                        )
-                    case let .agent(_, pane):
-                        AgentWorkflowAgentListView(
-                            endpoint: endpoint,
-                            pane: pane,
-                            navigation: navigation,
-                            openAgent: open,
-                            createAgent: create,
-                            openAllWorkflows: { navigation.path = [.host(endpoint.id)] }
-                        )
-                    }
-                } else {
-                    splitEmptyDetail
-                }
-            }
-            .id(detail)
+            AgentWorkflowDetailPaneView(
+                endpoints: endpoints,
+                openAgent: openAgent,
+                createAgent: createAgent,
+                navigation: navigation
+            )
         }
         .toolbar {
             if let close {
@@ -220,6 +174,212 @@ public struct AgentWorkflowsView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func destinationView(
+        for destination: AgentWorkflowNavigation.Destination,
+        in available: [AgentWorkflowEndpoint],
+        showsQuickStartFirst: Bool
+    ) -> some View {
+        if let endpoint = available.first(where: { $0.id == destination.route }) {
+            let open: (AgentWorkflowInstance) -> Void = { instance in
+                openAgent(endpoint.id, instance)
+            }
+            let create = createAgent.map { action in { hostID in try await action(endpoint.id, hostID) } }
+            switch destination {
+            case .host:
+                AgentWorkflowHostView(endpoint: endpoint, createAgent: create, navigation: navigation, openAgent: open)
+                    .id(endpoint.id)
+            case let .configuration(_, hostID, id):
+                if showsQuickStartFirst {
+                    AgentWorkflowConfigurationDetailHost(
+                        endpoint: endpoint,
+                        hostID: hostID,
+                        definitionID: id,
+                        openAgent: open,
+                        createAgent: create,
+                        navigation: navigation,
+                        fromSplitSidebar: false,
+                        onDeleted: {
+                            if navigation.path.last == .configuration(route: endpoint.id, hostID: hostID, id: id) {
+                                navigation.applyNavigationImmediately(to: [.host(endpoint.id)])
+                            }
+                        }
+                    )
+                } else {
+                    AgentWorkflowConfigurationView(endpoint: endpoint, hostID: hostID, definitionID: id, openAgent: open, createAgent: create, navigation: navigation)
+                }
+            case let .run(_, hostID, id):
+                AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: id, openAgent: open, navigation: navigation, createAgent: create)
+            case let .agent(_, pane):
+                AgentWorkflowAgentListView(
+                    endpoint: endpoint,
+                    pane: pane,
+                    navigation: navigation,
+                    openAgent: open,
+                    createAgent: create,
+                    openAllWorkflows: openAllWorkflows.map { action in { action(endpoint.id) } }
+                )
+            }
+        } else {
+            ContentUnavailableView("Host unavailable", image: Symbols.exclamationmarkTriangle.rawValue)
+        }
+    }
+}
+
+/// Reusable Workflows sidebar list column shared by Mac main window's Workflows tab
+/// and the standalone Workflows split window.
+@MainActor
+public struct AgentWorkflowSidebarListView: View {
+    private let endpoints: () -> [AgentWorkflowEndpoint]
+    private let openAgent: (String, AgentWorkflowInstance) -> Void
+    private let createAgent: ((String, UUID) async throws -> AgentWorkflowAgentCreation)?
+    private let navigation: AgentWorkflowNavigation
+
+    public init(
+        endpoints: @escaping () -> [AgentWorkflowEndpoint],
+        openAgent: @escaping (String, AgentWorkflowInstance) -> Void,
+        createAgent: ((String, UUID) async throws -> AgentWorkflowAgentCreation)? = nil,
+        navigation: AgentWorkflowNavigation
+    ) {
+        self.endpoints = endpoints
+        self.openAgent = openAgent
+        self.createAgent = createAgent
+        self.navigation = navigation
+    }
+
+    public var body: some View {
+        let available = endpoints()
+        let selectedRoute = AgentWorkflowRouteResolution.resolvedHostRoute(in: available, navigation: navigation)
+        let activeEndpoint = available.first { $0.id == selectedRoute }
+        let detail = AgentWorkflowRouteResolution.resolvedSplitDetail(for: selectedRoute, navigation: navigation)
+        return VStack(spacing: 0) {
+            if available.count > 1, let selectedRoute {
+                HStack(spacing: 8) {
+                    Picker("Host", selection: Binding(
+                        get: { selectedRoute },
+                        set: { newRoute in
+                            guard newRoute != selectedRoute else { return }
+                            navigation.requestNavigation(to: [.host(newRoute)], source: .userSelection)
+                        }
+                    )) {
+                        ForEach(available) { endpoint in
+                            Text("\(endpoint.name) · \(AgentWorkflowHostStatusText.shortLabel(for: endpoint))").tag(endpoint.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("workflow-split-host-picker")
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Divider()
+            }
+            if let activeEndpoint {
+                let open: (AgentWorkflowInstance) -> Void = { instance in
+                    openAgent(activeEndpoint.id, instance)
+                }
+                let create = createAgent.map { action in { hostID in try await action(activeEndpoint.id, hostID) } }
+                AgentWorkflowHostView(
+                    endpoint: activeEndpoint,
+                    createAgent: create,
+                    navigation: navigation,
+                    openAgent: open,
+                    selectionMode: .splitDetail(selected: detail)
+                )
+                .id(activeEndpoint.id)
+            } else {
+                ContentUnavailableView(
+                    "No Host Available",
+                    symbol: .laptopcomputer,
+                    description: "Pair a Host to create and monitor workflows."
+                )
+            }
+        }
+    }
+}
+
+/// Reusable Workflows detail pane shared by Mac main window's Workflows tab
+/// and the standalone Workflows split window.
+@MainActor
+public struct AgentWorkflowDetailPaneView: View {
+    private let endpoints: () -> [AgentWorkflowEndpoint]
+    private let openAgent: (String, AgentWorkflowInstance) -> Void
+    private let createAgent: ((String, UUID) async throws -> AgentWorkflowAgentCreation)?
+    private let navigation: AgentWorkflowNavigation
+
+    public init(
+        endpoints: @escaping () -> [AgentWorkflowEndpoint],
+        openAgent: @escaping (String, AgentWorkflowInstance) -> Void,
+        createAgent: ((String, UUID) async throws -> AgentWorkflowAgentCreation)? = nil,
+        navigation: AgentWorkflowNavigation
+    ) {
+        self.endpoints = endpoints
+        self.openAgent = openAgent
+        self.createAgent = createAgent
+        self.navigation = navigation
+    }
+
+    public var body: some View {
+        let available = endpoints()
+        let selectedRoute = AgentWorkflowRouteResolution.resolvedHostRoute(in: available, navigation: navigation)
+        let detail = AgentWorkflowRouteResolution.resolvedSplitDetail(for: selectedRoute, navigation: navigation)
+        return NavigationStack {
+            if let detail, let endpoint = available.first(where: { $0.id == detail.route }) {
+                let open: (AgentWorkflowInstance) -> Void = { instance in
+                    openAgent(endpoint.id, instance)
+                }
+                let create = createAgent.map { action in { hostID in try await action(endpoint.id, hostID) } }
+                switch detail {
+                case .host:
+                    splitEmptyDetail
+                case let .configuration(_, hostID, id):
+                    AgentWorkflowConfigurationDetailHost(
+                        endpoint: endpoint,
+                        hostID: hostID,
+                        definitionID: id,
+                        openAgent: open,
+                        createAgent: create,
+                        navigation: navigation,
+                        fromSplitSidebar: true,
+                        onDeleted: {
+                            if navigation.path.last == .configuration(route: endpoint.id, hostID: hostID, id: id) {
+                                navigation.applyNavigationImmediately(to: [.host(endpoint.id)])
+                            }
+                        }
+                    )
+                case let .run(_, hostID, id):
+                    AgentWorkflowRunView(
+                        endpoint: endpoint,
+                        hostID: hostID,
+                        runID: id,
+                        openAgent: open,
+                        navigation: navigation,
+                        createAgent: create,
+                        onDeleted: {
+                            if navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: id) {
+                                navigation.applyNavigationImmediately(to: [.host(endpoint.id)])
+                            }
+                        }
+                    )
+                case let .agent(_, pane):
+                    AgentWorkflowAgentListView(
+                        endpoint: endpoint,
+                        pane: pane,
+                        navigation: navigation,
+                        openAgent: open,
+                        createAgent: create,
+                        openAllWorkflows: { navigation.requestNavigation(to: [.host(endpoint.id)], source: .userSelection) }
+                    )
+                }
+            } else {
+                splitEmptyDetail
+            }
+        }
+        .id(detail)
+        .modifier(AgentWorkflowDraftNavigationAlert(navigation: navigation))
     }
 
     private var splitEmptyDetail: some View {
@@ -230,15 +390,30 @@ public struct AgentWorkflowsView: View {
         )
         .accessibilityIdentifier("workflow-split-empty")
     }
+}
 
-    private func resolvedSplitHostRoute(in available: [AgentWorkflowEndpoint]) -> String? {
+private enum AgentWorkflowHostStatusText {
+    @MainActor
+    static func label(for endpoint: AgentWorkflowEndpoint) -> String {
+        endpoint.isReady ? (endpoint.isSupported ? "Available" : "Update Host to use workflows") : (endpoint.isConnected ? "Loading Host information…" : "Offline")
+    }
+
+    @MainActor
+    static func shortLabel(for endpoint: AgentWorkflowEndpoint) -> String {
+        endpoint.isReady ? (endpoint.isSupported ? "Online" : "Update needed") : (endpoint.isConnected ? "Connecting" : "Offline")
+    }
+}
+
+@MainActor
+enum AgentWorkflowRouteResolution {
+    static func resolvedHostRoute(in available: [AgentWorkflowEndpoint], navigation: AgentWorkflowNavigation) -> String? {
         if let route = navigation.path.first?.route, available.contains(where: { $0.id == route }) {
             return route
         }
         return available.first(where: \.isConnected)?.id ?? available.first?.id
     }
 
-    private func resolvedSplitDetail(for selectedRoute: String?) -> AgentWorkflowNavigation.Destination? {
+    static func resolvedSplitDetail(for selectedRoute: String?, navigation: AgentWorkflowNavigation) -> AgentWorkflowNavigation.Destination? {
         guard let selectedRoute, let last = navigation.path.last, last.route == selectedRoute else { return nil }
         switch last {
         case .host: return nil
@@ -247,13 +422,150 @@ public struct AgentWorkflowsView: View {
              .agent: return last
         }
     }
+}
 
-    private func hostStatusLabel(for endpoint: AgentWorkflowEndpoint) -> String {
-        endpoint.isReady ? (endpoint.isSupported ? "Available" : "Update Host to use workflows") : (endpoint.isConnected ? "Loading Host information…" : "Offline")
+@MainActor
+private struct AgentWorkflowDraftNavigationAlert: ViewModifier {
+    let navigation: AgentWorkflowNavigation
+
+    func body(content: Content) -> some View {
+        let isUnconfirmed = navigation.activeStartDraft?.hasUnconfirmedStart == true
+        return content.alert(
+            isUnconfirmed ? "Leave unconfirmed workflow start?" : "Discard workflow start draft?",
+            isPresented: Binding(
+                get: { navigation.pendingUserNavigation != nil },
+                set: {
+                    if !$0 {
+                        navigation.cancelPendingUserNavigation()
+                    }
+                }
+            )
+        ) {
+            Button(isUnconfirmed ? "Leave Anyway" : "Discard & Switch", role: .destructive) {
+                guard let claimed = navigation.claimPendingUserNavigationForConfirmation() else { return }
+                Task { await navigation.completeConfirmedNavigation(claimed.request, action: claimed.action) }
+            }
+            .accessibilityIdentifier("workflow-draft-confirm-discard")
+            Button("Keep Editing", role: .cancel) {
+                navigation.cancelPendingUserNavigation()
+            }
+            .accessibilityIdentifier("workflow-draft-keep-editing")
+        } message: {
+            Text(isUnconfirmed
+                ? "This start request has not been confirmed yet. Leaving keeps the request on the Host if it already succeeded; you can check Runs or stay to retry with the same request."
+                : "Switching away will discard your unsaved task edits, role changes, and draft images for this run.")
+        }
+    }
+}
+
+/// Hosts a Configuration destination in Quick Start + Details dual mode:
+/// defaults to embedded `AgentWorkflowStartView` so users can immediately
+/// adjust roles, write the task, and Start, with 1-click toggle to full
+/// read-only Details or Edit.
+@MainActor
+private struct AgentWorkflowConfigurationDetailHost: View {
+    let endpoint: AgentWorkflowEndpoint
+    let hostID: UUID
+    let definitionID: UUID
+    let openAgent: (AgentWorkflowInstance) -> Void
+    let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
+    let navigation: AgentWorkflowNavigation
+    let fromSplitSidebar: Bool
+    var onDeleted: (() -> Void)?
+
+    @State private var editingDefinition: AgentWorkflowDefinition?
+    @State private var loadingEditor = false
+    @State private var editorError: String?
+    @State private var reloadToken = 0
+    @State private var editorSheetID = UUID()
+
+    var body: some View {
+        Group {
+            if navigation.configurationPresentation == .details {
+                AgentWorkflowConfigurationView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    definitionID: definitionID,
+                    openAgent: openAgent,
+                    createAgent: createAgent,
+                    navigation: navigation,
+                    onBackToQuickStart: {
+                        navigation.configurationPresentation = .quickStart
+                    },
+                    onDeleted: onDeleted
+                )
+            } else {
+                AgentWorkflowStartView(
+                    endpoint: endpoint,
+                    hostID: hostID,
+                    definitionID: definitionID,
+                    createAgent: createAgent,
+                    fromSplitSidebar: fromSplitSidebar,
+                    presentationStyle: .embedded(
+                        onOpenDetails: {
+                            navigation.requestNavigation(
+                                to: navigation.path,
+                                source: .userSelection,
+                                configurationPresentation: .details
+                            )
+                        },
+                        onEdit: { openEditor() },
+                        onDeleted: onDeleted
+                    ),
+                    reloadToken: reloadToken,
+                    navigation: navigation,
+                    openAgent: openAgent
+                )
+            }
+        }
+        .sheet(item: $editingDefinition, onDismiss: {
+            navigation.unregisterInternalSheet(editorSheetID)
+            reloadToken &+= 1
+            navigation.flushQueuedExternalNavigationIfClean()
+        }) { draft in
+            AgentWorkflowEditor(
+                endpoint: endpoint,
+                definition: draft,
+                isNew: false,
+                createAgent: createAgent
+            )
+            .onAppear { navigation.registerInternalSheet(editorSheetID, blocksAutoDismiss: true) }
+        }
+        .onChange(of: navigation.dismissInternalSheetsToken) { _, _ in
+            editingDefinition = nil
+        }
+        .onDisappear {
+            navigation.unregisterInternalSheet(editorSheetID)
+        }
+        .alert("Could not open editor", isPresented: Binding(
+            get: { editorError != nil },
+            set: {
+                if !$0 {
+                    editorError = nil
+                }
+            }
+        )) {
+            Button("OK") { editorError = nil }
+        } message: {
+            Text(editorError ?? "")
+        }
     }
 
-    private func hostStatusShortLabel(for endpoint: AgentWorkflowEndpoint) -> String {
-        endpoint.isReady ? (endpoint.isSupported ? "Online" : "Update needed") : (endpoint.isConnected ? "Connecting" : "Offline")
+    private func openEditor() {
+        guard !loadingEditor else { return }
+        loadingEditor = true
+        Task {
+            defer { loadingEditor = false }
+            do {
+                let response = try await endpoint.request(.definition(definitionID), hostID: hostID)
+                guard let value = response.definition else {
+                    throw AgentWorkflowError("The configuration is unavailable.")
+                }
+                editingDefinition = value
+            } catch {
+                editorError = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -262,12 +574,17 @@ struct AgentWorkflowListLink<Content: View>: View {
     let destination: AgentWorkflowNavigation.Destination
     let navigation: AgentWorkflowNavigation
     var replacesDetail = false
+    var configurationPresentation: AgentWorkflowNavigation.ConfigurationPresentation?
     @ViewBuilder let content: Content
 
     var body: some View {
         if replacesDetail {
             Button {
-                navigation.path = [.host(destination.route), destination]
+                navigation.requestNavigation(
+                    to: [.host(destination.route), destination],
+                    source: .userSelection,
+                    configurationPresentation: configurationPresentation
+                )
             } label: { content }
                 .buttonStyle(.plain)
         } else {
@@ -276,7 +593,11 @@ struct AgentWorkflowListLink<Content: View>: View {
                 // Each click should push, even when it targets the same row again.
                 Button {
                     guard navigation.path.last != destination else { return }
-                    navigation.path.append(destination)
+                    navigation.requestNavigation(
+                        to: navigation.path + [destination],
+                        source: .userSelection,
+                        configurationPresentation: configurationPresentation
+                    )
                 } label: { content }
                     .buttonStyle(.plain)
             #else
@@ -288,6 +609,12 @@ struct AgentWorkflowListLink<Content: View>: View {
 
 @MainActor
 private struct AgentWorkflowHostView: View {
+    struct HostSwitcher {
+        let endpoints: [AgentWorkflowEndpoint]
+        let selectedRoute: String
+        let onSelect: (String) -> Void
+    }
+
     enum SelectionMode: Equatable {
         case stack
         case splitDetail(selected: AgentWorkflowNavigation.Destination?)
@@ -330,11 +657,14 @@ private struct AgentWorkflowHostView: View {
     let navigation: AgentWorkflowNavigation
     let openAgent: (AgentWorkflowInstance) -> Void
     var selectionMode: SelectionMode = .stack
+    var hostSwitcher: HostSwitcher?
     @State private var searchQuery = ""
     @State private var showingHistory = true
     @State private var showingNewWorkflowPicker = false
     @State private var savedForStart: StartRequest?
     @State private var starting: StartRequest?
+    @State private var creationSheetID = UUID()
+    @State private var editorSheetID = UUID()
     @State private var configurations: (hostID: UUID, items: [AgentWorkflowDefinitionSummary])?
     @State private var runs: [AgentWorkflowRunSummary]?
     @State private var editing: EditorDraft?
@@ -504,7 +834,12 @@ private struct AgentWorkflowHostView: View {
             .accessibilityIdentifier("workflow-open-run-\(run.id)")
             if canRerun {
                 Button {
-                    starting = StartRequest(definitionID: run.definitionID, expectedRevision: nil, sourceRunID: run.id)
+                    let request = StartRequest(definitionID: run.definitionID, expectedRevision: nil, sourceRunID: run.id)
+                    if selectionMode.isSplit {
+                        navigation.requestProtectedAction { starting = request }
+                    } else {
+                        starting = request
+                    }
                 } label: { Label("Run again", symbol: .arrowClockwise).labelStyle(.iconOnly) }
                     .buttonStyle(.borderless)
                     .disabled(duplicating || deleting || !endpoint.isConnected)
@@ -521,7 +856,12 @@ private struct AgentWorkflowHostView: View {
         .contextMenu {
             if canRerun {
                 Button {
-                    starting = StartRequest(definitionID: run.definitionID, expectedRevision: nil, sourceRunID: run.id)
+                    let request = StartRequest(definitionID: run.definitionID, expectedRevision: nil, sourceRunID: run.id)
+                    if selectionMode.isSplit {
+                        navigation.requestProtectedAction { starting = request }
+                    } else {
+                        starting = request
+                    }
                 } label: { Label("Run again", symbol: .arrowClockwise) }
                     .disabled(duplicating || deleting || !endpoint.isConnected)
             }
@@ -577,14 +917,28 @@ private struct AgentWorkflowHostView: View {
                             let destination = AgentWorkflowNavigation.Destination.configuration(route: endpoint.id, hostID: configurations.hostID, id: definition.id)
                             let isSelected = selectionMode.selectedDestination == destination
                             HStack {
-                                AgentWorkflowListLink(destination: destination, navigation: navigation, replacesDetail: selectionMode.isSplit) {
+                                AgentWorkflowListLink(
+                                    destination: destination,
+                                    navigation: navigation,
+                                    replacesDetail: selectionMode.isSplit,
+                                    configurationPresentation: .quickStart
+                                ) {
                                     definitionLabel(definition)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .contentShape(Rectangle())
                                 }
                                 .accessibilityIdentifier("workflow-open-configuration-\(definition.id)")
                                 Button {
-                                    starting = StartRequest(definitionID: definition.id, expectedRevision: definition.revision)
+                                    if selectionMode.isSplit {
+                                        navigation.requestNavigation(
+                                            to: [.host(endpoint.id), destination],
+                                            source: .userSelection,
+                                            configurationPresentation: .quickStart,
+                                            focusTaskInput: true
+                                        )
+                                    } else {
+                                        starting = StartRequest(definitionID: definition.id, expectedRevision: definition.revision)
+                                    }
                                 } label: { Label("Start workflow", symbol: .playFill).labelStyle(.iconOnly) }
                                     .buttonStyle(.borderless)
                                     .disabled(duplicating || !endpoint.isConnected)
@@ -675,8 +1029,32 @@ private struct AgentWorkflowHostView: View {
                 }
             }
         }
-        .navigationTitle(endpoint.name)
+        .navigationTitle(hostSwitcher != nil ? "Workflows" : endpoint.name)
         .toolbar {
+            if let hostSwitcher, !selectionMode.isSplit {
+                ToolbarItem(placement: .cancellationAction) {
+                    Menu {
+                        ForEach(hostSwitcher.endpoints) { candidate in
+                            Button {
+                                hostSwitcher.onSelect(candidate.id)
+                            } label: {
+                                let title = "\(candidate.name) · \(AgentWorkflowHostStatusText.shortLabel(for: candidate))"
+                                if candidate.id == hostSwitcher.selectedRoute {
+                                    Label(title, symbol: .checkmark)
+                                } else {
+                                    Text(title)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(endpoint.name).lineLimit(1)
+                            Symbols.chevronDown.image.font(.caption2)
+                        }
+                    }
+                    .accessibilityIdentifier("workflow-tab-host-picker")
+                }
+            }
             if !selectionMode.isSplit {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -690,8 +1068,17 @@ private struct AgentWorkflowHostView: View {
             }
         }
         .sheet(isPresented: $showingNewWorkflowPicker, onDismiss: {
-            starting = savedForStart
-            savedForStart = nil
+            navigation.unregisterInternalSheet(creationSheetID)
+            if let request = savedForStart {
+                savedForStart = nil
+                if selectionMode.isSplit {
+                    navigation.requestProtectedAction { starting = request }
+                } else {
+                    starting = request
+                }
+            } else {
+                navigation.flushQueuedExternalNavigationIfClean()
+            }
             Task { await refresh() }
         }) {
             if let configurations {
@@ -707,11 +1094,21 @@ private struct AgentWorkflowHostView: View {
                     fromSplitSidebar: selectionMode.isSplit,
                     onStartSaved: { savedForStart = StartRequest(definitionID: $0.id, expectedRevision: $0.revision) }
                 )
+                .onAppear { navigation.registerInternalSheet(creationSheetID, blocksAutoDismiss: true) }
             }
         }
         .sheet(item: $editing, onDismiss: {
-            starting = savedForStart
-            savedForStart = nil
+            navigation.unregisterInternalSheet(editorSheetID)
+            if let request = savedForStart {
+                savedForStart = nil
+                if selectionMode.isSplit {
+                    navigation.requestProtectedAction { starting = request }
+                } else {
+                    starting = request
+                }
+            } else {
+                navigation.flushQueuedExternalNavigationIfClean()
+            }
             Task { await refresh() }
         }) { draft in
             AgentWorkflowEditor(
@@ -726,8 +1123,12 @@ private struct AgentWorkflowHostView: View {
                 initialBlank: draft.isBlank,
                 expandRolesOnOpen: draft.expandRoles
             )
+            .onAppear { navigation.registerInternalSheet(editorSheetID, blocksAutoDismiss: true) }
         }
-        .sheet(item: $starting, onDismiss: { Task { await refresh() } }) { request in
+        .sheet(item: $starting, onDismiss: {
+            navigation.flushQueuedExternalNavigationIfClean()
+            Task { await refresh() }
+        }) { request in
             if let hostID = configurations?.hostID {
                 AgentWorkflowStartView(
                     endpoint: endpoint,
@@ -742,6 +1143,15 @@ private struct AgentWorkflowHostView: View {
                     openAgent: openAgent
                 )
             }
+        }
+        .onChange(of: navigation.dismissInternalSheetsToken) { _, _ in
+            starting = nil
+            showingNewWorkflowPicker = false
+            editing = nil
+        }
+        .onDisappear {
+            navigation.unregisterInternalSheet(creationSheetID)
+            navigation.unregisterInternalSheet(editorSheetID)
         }
         .confirmationDialog("Delete this run and its handoff history?", isPresented: $confirmingDelete, presenting: pendingDeletion) { run in
             Button("Delete run", role: .destructive) { delete(run) }
@@ -831,7 +1241,7 @@ private struct AgentWorkflowHostView: View {
                 _ = try await endpoint.request(.deleteRun(run.id, expectedRevision: run.revision), hostID: hostID)
                 runs?.removeAll { $0.id == run.id }
                 if navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: run.id) {
-                    navigation.path = [.host(endpoint.id)]
+                    navigation.applyNavigationImmediately(to: [.host(endpoint.id)])
                 }
                 error = nil
             } catch { self.error = error.localizedDescription }
@@ -852,6 +1262,7 @@ struct AgentWorkflowConfigurationView: View {
     let openAgent: (AgentWorkflowInstance) -> Void
     let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
     var navigation = AgentWorkflowNavigation()
+    var onBackToQuickStart: (() -> Void)?
     var onDeleted: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var definition: AgentWorkflowDefinition?
@@ -860,6 +1271,7 @@ struct AgentWorkflowConfigurationView: View {
     @State private var attachments: [UUID: AgentWorkflowAttachment]?
     @State private var attachmentReads: [Set<UUID>: Task<[UUID: AgentWorkflowAttachment], Error>] = [:]
     @State private var editing: AgentWorkflowDefinition?
+    @State private var editorSheetID = UUID()
     @State private var instances: [AgentWorkflowInstance]?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var instanceRead: (selection: CatalogSelection, task: Task<[AgentWorkflowInstance], Error>)?
@@ -977,8 +1389,14 @@ struct AgentWorkflowConfigurationView: View {
                     } else {
                         Text("Run once after all dependencies finish.")
                     }
-                    Button("Start workflow…") { showingStart = true }
-                        .disabled(busy || !endpoint.isConnected)
+                    Button("Start workflow…") {
+                        if let onBackToQuickStart {
+                            onBackToQuickStart()
+                        } else {
+                            showingStart = true
+                        }
+                    }
+                    .disabled(busy || !endpoint.isConnected)
                 } footer: {
                     Text("Starting authorizes these Agents to exchange task results. Steps with finish permission can request completion. Other instances receive no access.")
                 }
@@ -999,19 +1417,36 @@ struct AgentWorkflowConfigurationView: View {
         .formStyle(.grouped)
         .navigationTitle(definition?.name ?? "Configuration")
         .toolbar {
+            if let onBackToQuickStart {
+                ToolbarItem(placement: .automatic) {
+                    Button("Quick Start") { onBackToQuickStart() }
+                        .accessibilityIdentifier("workflow-back-to-quick-start")
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button("Edit") { editing = definition }.disabled(definition == nil || busy || !endpoint.isConnected)
                     .accessibilityIdentifier("workflow-edit-configuration")
             }
         }
-        .sheet(item: $editing, onDismiss: editorDismissed) { draft in
+        .sheet(item: $editing, onDismiss: {
+            navigation.unregisterInternalSheet(editorSheetID)
+            editorDismissed()
+            navigation.flushQueuedExternalNavigationIfClean()
+        }) { draft in
             AgentWorkflowEditor(
                 endpoint: endpoint, definition: draft, isNew: false, createAgent: createAgent, initialInstances: instances,
                 readInstances: readInstances, readAttachments: { try await readAttachments(draft.attachmentIDs) }
             )
+            .onAppear { navigation.registerInternalSheet(editorSheetID, blocksAutoDismiss: true) }
         }
-        .sheet(isPresented: $showingStart) {
+        .sheet(isPresented: $showingStart, onDismiss: {
+            navigation.flushQueuedExternalNavigationIfClean()
+        }) {
             AgentWorkflowStartView(endpoint: endpoint, hostID: hostID, definitionID: definitionID, createAgent: createAgent, navigation: navigation, openAgent: openAgent)
+        }
+        .onChange(of: navigation.dismissInternalSheetsToken) { _, _ in
+            editing = nil
+            showingStart = false
         }
         .confirmationDialog("Delete this configuration?", isPresented: $confirmingDelete) {
             if let definition {
@@ -1034,6 +1469,7 @@ struct AgentWorkflowConfigurationView: View {
         .onAppear { detailVisible = true }
         .onDisappear {
             detailVisible = false
+            navigation.unregisterInternalSheet(editorSheetID)
             if editing == nil {
                 cancelReads()
             }

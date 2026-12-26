@@ -75,7 +75,9 @@ struct MacOrbitersView: View {
             HStack {
                 Text("Orbiters").font(.title2.bold())
                 Spacer()
-                Button("Workflows…") { openWindow(id: "workflows") }
+                Button("Workflows…") {
+                    coordinator.openMainWorkflows(source: .userSelection, openWindow: openWindow)
+                }
                 if coordinator.orbieSessionPlacementIssue != nil {
                     Button("Retry Grouping") { Task { await coordinator.refreshOrbieSessionPlacement() } }
                 }
@@ -390,8 +392,11 @@ struct MacOrbitersView: View {
             if action.hasPrefix("orbiter:") {
                 selectedID = String(action.dropFirst("orbiter:".count))
             } else if action.hasPrefix("workflow-run:"), let runID = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
-                coordinator.workflowNavigation.path = [.host("local"), .run(route: "local", hostID: state.hostID, id: runID)]
-                openWindow(id: "workflows")
+                coordinator.openMainWorkflows(
+                    path: [.host("local"), .run(route: "local", hostID: state.hostID, id: runID)],
+                    source: .userSelection,
+                    openWindow: openWindow
+                )
             } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                 perform {
                     try await coordinator.openOrbieWorkflow(workflowID, openWindow: openWindow)

@@ -41,8 +41,19 @@
         /// Host-owned desktop app update status and installer.
         let ctrlXAppUpdateService = CtrlXAppUpdateService()
 
+        public enum MainSidebarTab: String, Equatable, Hashable, Sendable {
+            case rooms
+            case workflows
+        }
+
+        public var mainSidebarTab: MainSidebarTab = .rooms
         let detachedWindows = DetachedTerminalWindows()
-        let workflowNavigation = AgentWorkflowNavigation()
+        /// Shared unconfirmed-start store across main window, standalone window, and Agent popovers.
+        let unconfirmedWorkflowStartStore = AgentWorkflowUnconfirmedStartStore()
+        /// Navigation for the main window's embedded Workflows sidebar tab.
+        let workflowNavigation: AgentWorkflowNavigation
+        /// Independent navigation for the standalone `Window("Workflows", id: "workflows")` scene.
+        let standaloneWorkflowNavigation: AgentWorkflowNavigation
         @ObservationIgnored var orbieModelCatalogCache: [String: OrbieModelCatalogCacheEntry] = [:]
         @ObservationIgnored lazy var orbiePanel = OrbiePanelController(settings: settings) { [weak self] in self?.orbie?.record?.enabled == true }
         var showsOrbitersRequested = false
@@ -59,6 +70,36 @@
         /// once from a view that's guaranteed to run at launch and stored here.
         public var openSettingsAction: (() -> Void)?
         public var openWorkflowsAction: (() -> Void)?
+
+        /// Switches the main window to the embedded Workflows tab, optionally routing
+        /// to a Host, Configuration, or Run while honoring active Start draft guards.
+        public func openMainWorkflows(
+            path: [AgentWorkflowNavigation.Destination]? = nil,
+            route: String? = nil,
+            source: AgentWorkflowNavigation.PendingNavigationRequest.Source = .userSelection
+        ) {
+            prepareMainWorkflowsNavigation(path: path, route: route, source: source)
+            NSApp?.setActivationPolicy(.regular)
+            openWorkflowsAction?()
+            if NSApp != nil {
+                MenuBarExtraView.bringAppToFront()
+            }
+        }
+
+        func prepareMainWorkflowsNavigation(
+            path: [AgentWorkflowNavigation.Destination]? = nil,
+            route: String? = nil,
+            source: AgentWorkflowNavigation.PendingNavigationRequest.Source = .userSelection
+        ) {
+            if let path {
+                workflowNavigation.requestNavigation(to: path, source: source)
+            } else if let route {
+                workflowNavigation.openHost(route: route, source: source)
+            } else if workflowNavigation.path.isEmpty {
+                workflowNavigation.openHost(route: "local", source: source)
+            }
+            mainSidebarTab = .workflows
+        }
 
         /// Tmux interaction service
         public let tmuxService: TmuxService
@@ -601,6 +642,8 @@
         /// Synchronous initialization sets up core services. Call `setupAllServices()` asynchronously
         /// to complete service initialization and start connections.
         public init(settings: AppSettings = AppSettings(), agentBrowser: AgentBrowserService = AgentBrowserService()) {
+            self.workflowNavigation = AgentWorkflowNavigation(unconfirmedStartStore: unconfirmedWorkflowStartStore)
+            self.standaloneWorkflowNavigation = AgentWorkflowNavigation(unconfirmedStartStore: unconfirmedWorkflowStartStore)
             let modelPreferences = AgentModelPreferences()
             self.agentModelPreferences = modelPreferences
             self.viewerWorkspaceRecovery = WorkspaceViewerRecovery(modelPreferences: modelPreferences)
@@ -5748,10 +5791,11 @@
                     showUnavailableNotificationTarget(hostID: pairID)
                     return
                 }
-                workflowNavigation.open(target, route: pairID ?? "local")
-                NSApp.setActivationPolicy(.regular)
-                openWorkflowsAction?()
-                MenuBarExtraView.bringAppToFront()
+                let route = pairID ?? "local"
+                openMainWorkflows(
+                    path: [.host(route), .run(route: route, hostID: target.hostID, id: target.runID)],
+                    source: .externalNotification
+                )
             }
 
             // Trial-expiry alerts open the shared Relay authorization settings.

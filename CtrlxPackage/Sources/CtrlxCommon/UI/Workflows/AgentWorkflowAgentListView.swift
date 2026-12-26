@@ -40,6 +40,11 @@ struct AgentWorkflowAgentListView: View {
     @State private var refreshGeneration = 0
     @State private var error: String?
     @State private var controlError: String?
+    @State private var creationSheetID = UUID()
+    @State private var editSheetID = UUID()
+    @State private var approvalSheetID = UUID()
+    @State private var backgroundSheetID = UUID()
+    @State private var continueSheetID = UUID()
     @Environment(\.agentWorkflowNow) private var now
     @Dependency(\.continuousClock) private var clock
 
@@ -245,9 +250,12 @@ struct AgentWorkflowAgentListView: View {
         }
         .refreshable { await refresh() }
         .sheet(isPresented: $showingNewWorkflowPicker, onDismiss: {
+            navigation.unregisterInternalSheet(creationSheetID)
             if let saved = savedForStart {
                 savedForStart = nil
                 configurationAction = .start(saved.id, expectedRevision: saved.revision)
+            } else {
+                navigation.flushQueuedExternalNavigationIfClean()
             }
             Task { await refresh() }
         }) {
@@ -264,13 +272,19 @@ struct AgentWorkflowAgentListView: View {
                     preboundAgent: currentAgentTarget(hostID: overview.hostID),
                     onStartSaved: { savedForStart = .init(id: $0.id, revision: $0.revision) }
                 )
+                .onAppear { navigation.registerInternalSheet(creationSheetID, blocksAutoDismiss: true) }
             }
         }
-        .sheet(item: $configurationAction, onDismiss: { Task { await refresh() } }) { action in
+        .sheet(item: $configurationAction, onDismiss: {
+            navigation.unregisterInternalSheet(editSheetID)
+            navigation.flushQueuedExternalNavigationIfClean()
+            Task { await refresh() }
+        }) { action in
             if let overview {
                 switch action {
                 case let .edit(id):
                     AgentWorkflowEditSheet(endpoint: endpoint, hostID: overview.hostID, definitionID: id, createAgent: createAgent, initialActiveRuns: overview.runs)
+                        .onAppear { navigation.registerInternalSheet(editSheetID, blocksAutoDismiss: true) }
                 case let .start(id, expectedRevision):
                     AgentWorkflowStartView(
                         endpoint: endpoint,
@@ -289,12 +303,16 @@ struct AgentWorkflowAgentListView: View {
             if $0 == nil {
                 reviewingApprovalRun = nil
             }
-        })) { item in
+        }), onDismiss: {
+            navigation.unregisterInternalSheet(approvalSheetID)
+            navigation.flushQueuedExternalNavigationIfClean()
+        }) { item in
             if let overview, let approvalID = item.run.summary.pendingApprovalID, let approval = item.run.approvals?[approvalID] {
                 AgentWorkflowApprovalView(endpoint: endpoint, hostID: overview.hostID, summary: item.run.summary, invocationID: approvalID, approval: approval) { updated in
                     featuredRun = updated
                     refreshGeneration += 1
                 }
+                .onAppear { navigation.registerInternalSheet(approvalSheetID, blocksAutoDismiss: true) }
             }
         }
         .confirmationDialog(
@@ -323,7 +341,10 @@ struct AgentWorkflowAgentListView: View {
         })) {
             Button("OK") { controlError = nil }
         } message: { Text(controlError ?? "") }
-        .sheet(item: $reviewingBackgroundResult) { invocation in
+        .sheet(item: $reviewingBackgroundResult, onDismiss: {
+            navigation.unregisterInternalSheet(backgroundSheetID)
+            navigation.flushQueuedExternalNavigationIfClean()
+        }) { invocation in
             if let run = featuredRun, let overview {
                 NavigationStack {
                     AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: overview.hostID, runID: run.summary.id, invocationID: invocation.id, accepted: { updated in
@@ -331,9 +352,13 @@ struct AgentWorkflowAgentListView: View {
                         refreshGeneration += 1
                     })
                 }
+                .onAppear { navigation.registerInternalSheet(backgroundSheetID, blocksAutoDismiss: true) }
             }
         }
-        .sheet(item: $continuePrompt) { prompt in
+        .sheet(item: $continuePrompt, onDismiss: {
+            navigation.unregisterInternalSheet(continueSheetID)
+            navigation.flushQueuedExternalNavigationIfClean()
+        }) { prompt in
             AgentWorkflowContinueSheet(
                 prompt: prompt,
                 canSubmit: !changing && endpoint.isConnected,
@@ -348,6 +373,21 @@ struct AgentWorkflowAgentListView: View {
                     )
                 }
             )
+            .onAppear { navigation.registerInternalSheet(continueSheetID, blocksAutoDismiss: true) }
+        }
+        .onChange(of: navigation.dismissInternalSheetsToken) { _, _ in
+            showingNewWorkflowPicker = false
+            configurationAction = nil
+            reviewingApprovalRun = nil
+            reviewingBackgroundResult = nil
+            continuePrompt = nil
+        }
+        .onDisappear {
+            navigation.unregisterInternalSheet(creationSheetID)
+            navigation.unregisterInternalSheet(editSheetID)
+            navigation.unregisterInternalSheet(approvalSheetID)
+            navigation.unregisterInternalSheet(backgroundSheetID)
+            navigation.unregisterInternalSheet(continueSheetID)
         }
         .task(id: "\(scenePhase):\(endpoint.isConnected)") {
             guard scenePhase == .active, endpoint.isConnected else { return }

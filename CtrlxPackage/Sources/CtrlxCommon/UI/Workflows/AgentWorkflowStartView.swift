@@ -4,6 +4,27 @@ import SwiftUI
 
 @MainActor
 struct AgentWorkflowStartView: View {
+    enum PresentationStyle {
+        case sheet
+        case embedded(
+            onOpenDetails: () -> Void,
+            onEdit: () -> Void,
+            onDeleted: (() -> Void)?
+        )
+
+        var isEmbedded: Bool {
+            if case .embedded = self {
+                return true
+            }
+            return false
+        }
+    }
+
+    @MainActor
+    final private class LateImportGuard {
+        var abandonLateImports = false
+    }
+
     let endpoint: AgentWorkflowEndpoint
     let hostID: UUID
     let definitionID: UUID
@@ -13,12 +34,26 @@ struct AgentWorkflowStartView: View {
     var initialInputOverride: AgentWorkflowInput?
     var sourceRunID: UUID?
     var fromSplitSidebar = false
+    var presentationStyle: PresentationStyle = .sheet
+    var reloadToken = 0
     let navigation: AgentWorkflowNavigation
     let openAgent: (AgentWorkflowInstance) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.isWorkflowWorkspaceVisible) private var isWorkflowWorkspaceVisible
+    @Environment(\.agentWorkflowNow) private var now
     @State private var definition: AgentWorkflowDefinition?
+    @State private var savedDefinition: AgentWorkflowDefinition?
+    @State private var savedInitialInput = AgentWorkflowInput()
+    @State private var taskInputModified = false
+    @State private var modifiedRoleIDs: Set<UUID> = []
+    @State private var isRestoringState = false
+    @State private var sheetRegistrationID = UUID()
+    @State private var autoCreateSheetID = UUID()
+    @State private var creationSheetID = UUID()
+    @State private var lateImportGuard = LateImportGuard()
     @State private var instances: [AgentWorkflowInstance] = []
     @State private var hasLoadedInstances = false
+    @State private var launchCatalog: AgentWorkflowLaunchCatalog?
     @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var refreshingSessionDirectories = false
     @State private var hasLoadedSessionDirectories = false
@@ -29,6 +64,12 @@ struct AgentWorkflowStartView: View {
     @State private var occupancyGeneration = 0
     @State private var occupancyRefreshRequest = 0
     @State private var agentError: String?
+    @State private var selectedRoomID: String?
+    @State private var roomFillNotice: String?
+    @State private var roomFillUnavailableEngineNotice: String?
+    @State private var unfilledRoleIDs: Set<UUID> = []
+    @State private var roleEditGeneration = 0
+    @State private var autoCreatingRemaining = false
     @State private var choosingRoleAgent: AgentWorkflowParticipant?
     @State private var autoCreatingRole: AgentWorkflowParticipant?
     @State private var creatingRoleID: UUID?
@@ -43,8 +84,13 @@ struct AgentWorkflowStartView: View {
     @State private var importing = false
     @State private var activeImport: AgentWorkflowImageImport?
     @State private var busy = false
+    @State private var isDismissingSheet = false
+    @State private var deletingDefinition = false
+    @State private var confirmingDeleteDefinition = false
     @State private var expiresAt = Date().addingTimeInterval(86_400)
+    @State private var expiresAtModified = false
     @State private var pendingStart: ManageAgentWorkflows.Operation?
+    @State private var pendingConflictTakeover: AgentWorkflowNavigation.StoredStartDraft?
     @State private var startRejection: AgentWorkflowStartRejection?
     @State private var rejectedDirectoryFallback: AgentWorkflowDirectoryCheck?
     @State private var confirmedDirectoryFingerprint: String?
@@ -61,6 +107,8 @@ struct AgentWorkflowStartView: View {
         initialInputOverride: AgentWorkflowInput? = nil,
         sourceRunID: UUID? = nil,
         fromSplitSidebar: Bool = false,
+        presentationStyle: PresentationStyle = .sheet,
+        reloadToken: Int = 0,
         navigation: AgentWorkflowNavigation,
         openAgent: @escaping (AgentWorkflowInstance) -> Void
     ) {
@@ -73,13 +121,84 @@ struct AgentWorkflowStartView: View {
         self.initialInputOverride = initialInputOverride
         self.sourceRunID = sourceRunID
         self.fromSplitSidebar = fromSplitSidebar
+        self.presentationStyle = presentationStyle
+        self.reloadToken = reloadToken
         self.navigation = navigation
         self.openAgent = openAgent
         self._occupancy = State(initialValue: AgentWorkflowOccupancy(runs: initialActiveRuns))
     }
 
+    private var draftKey: AgentWorkflowNavigation.StartDraftKey {
+        AgentWorkflowNavigation.StartDraftKey(route: endpoint.id, hostID: hostID, definitionID: definitionID)
+    }
+
     private var blocksInitialStartForNewAgent: Bool {
         pendingStart == nil && createdAgent != nil
+    }
+
+    private var unassignedRoleIDs: Set<UUID> {
+        unfilledRoleIDs
+    }
+
+    private var blocksStartForUnassignedRoles: Bool {
+        pendingStart == nil && !unfilledRoleIDs.isEmpty
+    }
+
+    private var rolesModifiedFromSaved: Bool {
+        guard let definition, let savedDefinition else { return false }
+        return definition.agentTargets != savedDefinition.agentTargets
+            || definition.agentLaunchSpecs != savedDefinition.agentLaunchSpecs
+            || !unfilledRoleIDs.isEmpty
+    }
+
+    private var hasUncommittedDraftChanges: Bool {
+        guard definition != nil else { return !importedIDs.isEmpty }
+        return taskInputModified
+            || input != savedInitialInput
+            || !importedIDs.isEmpty
+            || rolesModifiedFromSaved
+            || expiresAtModified
+    }
+
+    private var activeFocusRequestID: Int {
+        guard presentationStyle.isEmbedded, isWorkflowWorkspaceVisible else { return 0 }
+        guard let pending = navigation.pendingTaskFocus, pending.key == draftKey else { return 0 }
+        return pending.id
+    }
+
+    private var roomGroups: [AgentWorkflowRoomGroup] {
+        AgentWorkflowRoomGroup.buildGroups(
+            instances: instances,
+            sessions: launchCatalog?.sessions ?? [],
+            occupancy: occupancy,
+            homeDirectory: endpoint.hostHomeDirectory,
+            preferredRoomID: selectedRoomID,
+            includeEmptySessions: true
+        )
+    }
+
+    private var selectedRoomGroup: AgentWorkflowRoomGroup? {
+        guard let selectedRoomID else { return nil }
+        return roomGroups.first { $0.id == selectedRoomID }
+    }
+
+    private var sameDirectorySuggestions: [UUID: AgentWorkflowInstance] {
+        guard let definition, occupancy.isKnown else { return [:] }
+        var suggestions: [UUID: AgentWorkflowInstance] = [:]
+        for role in AgentWorkflowRoleMatcher.activeRoles(in: definition) {
+            if
+                let suggestion = AgentWorkflowRoleMatcher.sameDirectorySuggestion(
+                    for: role.id,
+                    definition: definition,
+                    instances: instances,
+                    occupancy: occupancy,
+                    sessionDirectories: sessionDirectories,
+                    homeDirectory: endpoint.hostHomeDirectory
+                ) {
+                suggestions[role.id] = suggestion
+            }
+        }
+        return suggestions
     }
 
     private var localDirectoryCheck: AgentWorkflowDirectoryCheck? {
@@ -161,401 +280,1388 @@ struct AgentWorkflowStartView: View {
         return confirmedDirectoryFingerprint != check.fingerprint
     }
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                if let definition {
-                    let currentDirectoryCheck = directoryCheck
-                    if !definition.agents.isEmpty {
-                        Section("Roles for this run") {
-                            if let legacyBlock = legacyHostDirectoryVerificationBlockMessage {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(legacyBlock)
-                                        .font(.caption).foregroundStyle(.orange)
-                                        .accessibilityIdentifier("workflow-start-legacy-host-directory-pending")
-                                    if !refreshingAgents, !refreshingSessionDirectories {
-                                        Button("Retry directory check") {
-                                            Task {
-                                                _ = await refreshInstances()
-                                                if needsSessionDirectories {
-                                                    _ = await refreshSessionDirectories()
-                                                }
-                                            }
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .disabled(busy || importing || !endpoint.isConnected)
-                                        .accessibilityIdentifier("workflow-start-retry-directory-check")
-                                    }
-                                }
-                            } else if rejectedDirectoryFallback != nil {
-                                Text("Could not confirm the latest role working directories. Refresh directories or choose another Agent before starting.")
-                                    .font(.caption).foregroundStyle(.orange)
-                                    .accessibilityIdentifier("workflow-start-directory-refresh-required")
-                            } else if let currentDirectoryCheck, currentDirectoryCheck.hasWarning {
-                                AgentWorkflowDirectoryWarningBanner(check: currentDirectoryCheck, context: .start)
-                                if currentDirectoryCheck.requiresConfirmation {
-                                    if endpoint.supportsDirectoryGuard {
-                                        Toggle(
-                                            "Run across different directories for this run",
-                                            isOn: Binding(
-                                                get: { confirmedDirectoryFingerprint == currentDirectoryCheck.fingerprint },
-                                                set: { confirmedDirectoryFingerprint = $0 ? currentDirectoryCheck.fingerprint : nil }
-                                            )
-                                        )
-                                        .disabled(busy || pendingStart != nil)
-                                        .accessibilityIdentifier("workflow-start-confirm-directory-mismatch")
-                                    } else {
-                                        Text("Update CtrlX on this Host Mac to confirm cross-directory runs, or choose Agents in the same directory.")
-                                            .font(.caption).foregroundStyle(.orange)
-                                            .accessibilityIdentifier("workflow-start-legacy-host-directory-block")
-                                    }
-                                }
-                            }
-                            if currentDirectoryCheck?.hasWarning == true || startRejection?.directoryMismatch != nil || rejectedDirectoryFallback != nil {
-                                Button("Refresh directories") {
-                                    Task {
-                                        let instancesOK = await refreshInstances(clearingDirectoryRejection: false)
-                                        let sessionsOK = needsSessionDirectories
-                                            ? await refreshSessionDirectories(clearingDirectoryRejection: false)
-                                            : true
-                                        if instancesOK, sessionsOK, canClearDirectoryRejection {
-                                            rejectedDirectoryFallback = nil
-                                            if startRejection?.directoryMismatch != nil {
-                                                startRejection = nil
-                                                confirmedDirectoryFingerprint = nil
-                                            }
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(busy || importing || refreshingAgents || refreshingSessionDirectories || pendingStart != nil || !endpoint.isConnected)
-                                .accessibilityIdentifier("workflow-start-refresh-directories")
-                            }
-                            AgentWorkflowRoles(
-                                definition: Binding(get: { self.definition ?? definition }, set: { self.definition = $0 }),
-                                instances: instances,
-                                occupancy: occupancy,
-                                checkingOccupancy: refreshingOccupancy,
-                                directoryCheck: currentDirectoryCheck,
-                                sessionDirectories: sessionDirectories,
-                                chooseAgent: { choosingRoleAgent = $0 },
-                                configureAutoCreate: { role in
-                                    guard !busy, !importing, pendingStart == nil else { return }
-                                    autoCreatingRole = role
-                                },
-                                newAgent: createAgent == nil ? nil : { role in
-                                    guard createdAgent == nil, !importing else { return }
-                                    creatingRoleID = role.id
-                                    creationError = nil
-                                    showingCreation = true
-                                }
-                            )
-                            .disabled(busy || pendingStart != nil)
-                            if createdAgent != nil {
-                                Text("Waiting for the new Agent to appear before starting. Complete any setup in its terminal, or choose another Agent.")
-                                    .font(.caption).foregroundStyle(.orange)
-                                    .accessibilityIdentifier("workflow-start-awaiting-new-agent")
-                                Button("Choose another Agent") {
-                                    createdAgent = nil
-                                    creatingRoleID = nil
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(busy || importing)
-                                .accessibilityIdentifier("workflow-start-cancel-new-agent")
-                            }
-                            Text("Changes apply only to this run. The saved role assignments stay unchanged.")
-                                .font(.caption).foregroundStyle(.secondary)
-                            if let agentError {
-                                Text(agentError).foregroundStyle(.red)
-                            }
-                        }
-                    }
-                    Section {
-                        if let hint = definition.template?.taskHint, !hint.isEmpty {
-                            Text(hint).font(.callout).foregroundStyle(.secondary)
-                        }
-                        AgentWorkflowImageInput(
-                            endpoint: endpoint,
-                            hostID: hostID,
-                            title: "Task for this run",
-                            text: $input.text,
-                            ids: $input.attachmentIDs,
-                            attachments: $attachments,
-                            importedIDs: $importedIDs,
-                            importing: $importing, activeImport: $activeImport,
-                            totalImageCount: Set(definition.nodes.flatMap { $0.input.attachmentIDs }).union(input.attachmentIDs).count
-                        )
-                        .disabled(busy || pendingStart != nil)
-                        if !input.text.isEmpty || !input.attachmentIDs.isEmpty {
-                            Button("Clear task") {
-                                input = .init()
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(busy || importing || pendingStart != nil)
-                            .accessibilityIdentifier("workflow-start-clear-task")
-                        }
-                    } header: { Text("Initial task") } footer: { Text("Used for this run. The saved configuration stays available for the next task.") }
-                    Section {
-                        Text("\(definition.name) · \(definition.nodes.count) steps")
-                        LabeledContent("Host", value: endpoint.name)
-                        if let targetDir = definition.normalizedWorkingDirectoryInput {
-                            LabeledContent("Target directory", value: targetDir)
-                                .textSelection(.enabled)
-                                .accessibilityIdentifier("workflow-start-target-directory")
-                        }
-                        DisclosureGroup("Workflow map and actions") {
-                            AgentWorkflowDiagram(definition: definition)
-                            ForEach(Array(definition.nodes.enumerated()), id: \.element.id) { index, node in
-                                DisclosureGroup {
-                                    Text(verbatim: node.input.text).textSelection(.enabled)
-                                } label: {
-                                    AgentWorkflowStepPreviewHeader(index: index, node: node, definition: definition)
-                                }
-                            }
-                        }
-                        ForEach(definition.agents) { role in
-                            if let agent = definition.instance(for: role.id, in: instances) {
-                                LabeledContent(role.name, value: agent.workingDirectory).textSelection(.enabled)
-                            } else if let spec = definition.launchSpec(for: role.id) {
-                                let resolved = definition.resolvedWorkingDirectory(
-                                    for: role.id,
-                                    in: instances,
-                                    sessionDirectories: sessionDirectories
-                                )
-                                let value = (resolved?.isEmpty == false)
-                                    ? "\(spec.summaryText) · \(resolved!)"
-                                    : "\(spec.summaryText) · directory resolved on Host"
-                                LabeledContent(role.name, value: "Auto-create · \(value)").textSelection(.enabled)
-                            }
-                        }
-                        DisclosureGroup("Run options") {
-                            DatePicker("Authorization expires", selection: $expiresAt, in: Date()..., displayedComponents: [.date, .hourAndMinute])
-                                .disabled(busy || pendingStart != nil)
-                        }
-                        if pendingStart != nil {
-                            Text("The start has not been confirmed. Retry checks the same task and request; you can also check Runs.")
-                                .font(.caption).foregroundStyle(.secondary)
-                                .accessibilityIdentifier("workflow-start-unconfirmed")
-                        }
-                    }
-                } else if error == nil {
-                    ProgressView("Loading task…")
-                }
-                if let startRejection {
-                    Section {
-                        Text(startRejection.message).foregroundStyle(.red).textSelection(.enabled)
-                            .accessibilityIdentifier("workflow-start-rejection")
-                        ForEach(startRejection.conflicts) { conflict in
-                            NavigationLink {
-                                AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: conflict.id, openAgent: openAgent)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(conflict.run.name)
-                                    Text(conflict.agentNames.joined(separator: ", "))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                    Text("\(conflict.run.status.title) · View workflow")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            .accessibilityIdentifier("workflow-start-conflict-\(conflict.id)")
-                        }
-                    } header: { Text("Workflow not started") } footer: {
-                        if !startRejection.conflicts.isEmpty {
-                            Text("Paused workflows still reserve their Agents. Open the workflow to continue or end it, or choose other Agents for this run.")
-                        }
-                    }
-                }
-                if let error {
-                    Section {
-                        Text(error).foregroundStyle(.red).textSelection(.enabled)
-                        if definition == nil {
-                            Button("Retry") { loadRetry += 1 }
-                                .disabled(!endpoint.isConnected)
-                                .accessibilityIdentifier("workflow-start-retry-load")
-                        }
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            .navigationTitle("Start workflow")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(pendingStart == nil ? "Start" : "Retry") {
-                        if let definition {
-                            start(definition)
-                        }
-                    }
-                    #if os(macOS)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .help(pendingStart == nil ? "Start workflow (⌘↩)" : "Retry start (⌘↩)")
-                    #endif
-                    .disabled(definition == nil || busy || importing || !endpoint.isConnected || blocksInitialStartForNewAgent || blocksStartForDirectoryMismatch)
-                    .accessibilityIdentifier("workflow-start-confirm")
-                }
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(importing ? "Stop upload" : "Close") {
-                        if importing {
-                            if activeImport == nil {
-                                importing = false
-                            }
-                            activeImport = nil
-                        } else {
-                            close()
-                        }
-                    }.disabled(busy)
-                        .accessibilityIdentifier("workflow-start-close")
-                }
-            }
-        }
+    private var startDisabled: Bool {
+        definition == nil
+            || busy
+            || deletingDefinition
+            || importing
+            || !endpoint.isConnected
+            || blocksInitialStartForNewAgent
+            || blocksStartForDirectoryMismatch
+            || blocksStartForUnassignedRoles
+    }
+
+    private var usePopoverPicker: Bool {
         #if os(macOS)
-        .frame(minWidth: 480, idealWidth: 600, minHeight: 400, idealHeight: 560)
+            return presentationStyle.isEmbedded
+        #else
+            return false
         #endif
-        .interactiveDismissDisabled(busy || importing || !importedIDs.isEmpty || pendingStart != nil)
-        .sheet(item: $autoCreatingRole) { role in
-            if let definition {
-                AgentWorkflowAutoCreateRoleView(
-                    endpoint: endpoint,
-                    hostID: hostID,
-                    role: role,
-                    initial: definition.launchSpec(for: role.id),
-                    workflowWorkingDirectory: definition.workingDirectory,
-                    allowsRemoval: false
-                ) { spec in
-                    if creatingRoleID == role.id {
-                        createdAgent = nil
-                        creatingRoleID = nil
+    }
+
+    var body: some View {
+        attachDraftLifecycle(attachSheetsAndDialogs(rootContent))
+    }
+
+    @ViewBuilder
+    private var rootContent: some View {
+        switch presentationStyle {
+        case .sheet:
+            NavigationStack {
+                VStack(spacing: 0) {
+                    if navigation.queuedExternalNavigation != nil {
+                        queuedNotificationBanner
+                        Divider()
                     }
-                    updateRoleAssignment(for: role.id) { $0.setLaunchSpec(spec, for: role.id) }
+                    formContent
                 }
-            }
-        }
-        .sheet(item: $choosingRoleAgent) { role in
-            if let definition {
-                AgentWorkflowAgentPicker(
-                    instances: instances,
-                    definition: definition,
-                    purpose: .role(role.id),
-                    occupancy: occupancy,
-                    checkingOccupancy: refreshingOccupancy,
-                    refreshing: refreshingAgents,
-                    error: agentError,
-                    refresh: {
-                        occupancyRefreshRequest += 1
-                        _ = await refreshInstances()
+                .navigationTitle("Start workflow")
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        startButton
                     }
-                ) { instance in
-                    if creatingRoleID == role.id {
-                        createdAgent = nil
-                        creatingRoleID = nil
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(importing ? "Stop upload" : "Close") {
+                            if importing {
+                                if activeImport == nil {
+                                    importing = false
+                                }
+                                activeImport = nil
+                            } else {
+                                close()
+                            }
+                        }
+                        .disabled(busy)
+                        .accessibilityIdentifier("workflow-start-close")
                     }
-                    updateRoleAssignment(for: role.id) { $0.bind(instance.target, to: role.id) }
-                }
-            }
-        }
-        .sheet(isPresented: $showingCreation, onDismiss: {
-            creation = nil
-            if createdAgent == nil {
-                creatingRoleID = nil
-            }
-        }) {
-            VStack {
-                if let creation {
-                    AgentWorkflowNewAgentView(creation: creation, preferredSession: definition?.creationSession, workflowName: definition?.name ?? "") {
-                        createdAgent = $0
-                        showingCreation = false
-                    }
-                } else if let creationError {
-                    VStack(spacing: 12) {
-                        Text(creationError).textSelection(.enabled)
-                        Button("Close") { showingCreation = false }
-                    }.padding()
-                } else {
-                    ProgressView("Loading Agent launch options…").padding()
                 }
             }
             #if os(macOS)
-            .frame(minWidth: 480, idealWidth: 480, minHeight: 600, idealHeight: 620)
+            .frame(minWidth: 500, idealWidth: 620, minHeight: 420, idealHeight: 580)
             #endif
-            .task {
-                guard let createAgent, !loadingCreation else { return }
-                loadingCreation = true
-                creationError = nil
-                defer { loadingCreation = false }
-                do {
-                    let options = try await createAgent(hostID)
-                    try Task.checkCancellation()
-                    creation = options
-                } catch {
-                    if !Task.isCancelled {
-                        creationError = error.localizedDescription
+            .interactiveDismissDisabled(busy || importing || !importedIDs.isEmpty || pendingStart != nil)
+
+        case let .embedded(onOpenDetails, onEdit, _):
+            VStack(spacing: 0) {
+                embeddedHeader(onOpenDetails: onOpenDetails, onEdit: onEdit)
+                Divider()
+                if navigation.queuedExternalNavigation != nil {
+                    queuedNotificationBanner
+                    Divider()
+                }
+                formContent
+            }
+        }
+    }
+
+    private func attachSheetsAndDialogs<Content: View>(_ content: Content) -> some View {
+        content
+            .sheet(item: $autoCreatingRole, onDismiss: {
+                navigation.unregisterInternalSheet(autoCreateSheetID)
+                navigation.flushQueuedExternalNavigationIfClean()
+            }) { role in
+                if let definition {
+                    AgentWorkflowAutoCreateRoleView(
+                        endpoint: endpoint,
+                        hostID: hostID,
+                        role: role,
+                        initial: definition.launchSpec(for: role.id),
+                        workflowWorkingDirectory: definition.workingDirectory,
+                        allowsRemoval: false
+                    ) { spec in
+                        updateRoleAssignment(for: role.id) { $0.setLaunchSpec(spec, for: role.id) }
+                    }
+                    .onAppear { navigation.registerInternalSheet(autoCreateSheetID, blocksAutoDismiss: true) }
+                }
+            }
+            .sheet(item: $choosingRoleAgent) { role in
+                if let definition {
+                    AgentWorkflowAgentPicker(
+                        instances: instances,
+                        definition: definition,
+                        purpose: .role(role.id),
+                        occupancy: occupancy,
+                        checkingOccupancy: refreshingOccupancy,
+                        sessions: launchCatalog?.sessions ?? [],
+                        sessionDirectories: sessionDirectories,
+                        homeDirectory: endpoint.hostHomeDirectory,
+                        preferredRoomID: selectedRoomID,
+                        isPopover: false,
+                        refreshing: refreshingAgents,
+                        error: agentError,
+                        refresh: {
+                            occupancyRefreshRequest += 1
+                            _ = await refreshInstances()
+                        },
+                        onAutoCreate: {
+                            guard !busy, !importing, pendingStart == nil else { return }
+                            autoCreatingRole = role
+                        },
+                        onNewAgent: createAgent == nil ? nil : {
+                            guard createdAgent == nil, !importing else { return }
+                            creatingRoleID = role.id
+                            creationError = nil
+                            showingCreation = true
+                        }
+                    ) { instance in
+                        updateRoleAssignment(for: role.id) { $0.bind(instance.target, to: role.id) }
                     }
                 }
             }
-        }
-        .task(id: createdAgent) {
-            guard createdAgent != nil else { return }
-            for _ in 0..<10 {
-                _ = await refreshInstances()
-                guard createdAgent != nil, !Task.isCancelled else { return }
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
-            }
-        }
-        .task(id: activeImport?.id) {
-            guard let activeImport else { return }
-            await activeImport.perform()
-        }
-        .onChange(of: directoryCheck?.fingerprint) { _, newFingerprint in
-            if confirmedDirectoryFingerprint != newFingerprint {
-                confirmedDirectoryFingerprint = nil
-            }
-        }
-        .task(id: needsSessionDirectories) {
-            guard needsSessionDirectories else { return }
-            _ = await refreshSessionDirectories(clearingDirectoryRejection: false)
-        }
-        .task(id: "\(definition?.agents.isEmpty ?? true):\(occupancyRefreshRequest)") {
-            guard definition?.agents.isEmpty == false else { return }
-            await refreshOccupancy()
-        }
-        .task(id: loadRetry) {
-            error = nil
-            hasLoadedInstances = false
-            hasLoadedSessionDirectories = false
-            sessionDirectoriesError = nil
-            rejectedDirectoryFallback = nil
-            do {
-                let response = try await endpoint.request(.definition(definitionID), hostID: hostID)
-                guard let value = response.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
-                guard expectedRevision == nil || expectedRevision == value.revision else {
-                    throw AgentWorkflowError("The configuration changed. Reopen it to review the latest revision before starting.")
+            .sheet(isPresented: $showingCreation, onDismiss: {
+                creation = nil
+                if createdAgent == nil {
+                    creatingRoleID = nil
                 }
-                let effectiveInput: AgentWorkflowInput
-                if let initialInputOverride {
-                    effectiveInput = initialInputOverride
-                } else if let sourceRunID {
-                    let frozen = try await endpoint.request(.runDefinition(sourceRunID), hostID: hostID)
-                    guard let sourceDefinition = frozen.definition else {
-                        throw AgentWorkflowError("The previous run's initial task is unavailable.")
+                navigation.unregisterInternalSheet(creationSheetID)
+                navigation.flushQueuedExternalNavigationIfClean()
+            }) {
+                VStack {
+                    if let creation {
+                        AgentWorkflowNewAgentView(creation: creation, preferredSession: definition?.creationSession, workflowName: definition?.name ?? "") {
+                            createdAgent = $0
+                            showingCreation = false
+                        }
+                    } else if let creationError {
+                        VStack(spacing: 12) {
+                            Text(creationError).textSelection(.enabled)
+                            Button("Close") { showingCreation = false }
+                        }.padding()
+                    } else {
+                        ProgressView("Loading Agent launch options…").padding()
                     }
-                    effectiveInput = sourceDefinition.initialInput
+                }
+                #if os(macOS)
+                .frame(minWidth: 480, idealWidth: 480, minHeight: 600, idealHeight: 620)
+                #endif
+                .onAppear { navigation.registerInternalSheet(creationSheetID, blocksAutoDismiss: true) }
+                .task {
+                    guard let createAgent, !loadingCreation else { return }
+                    loadingCreation = true
+                    creationError = nil
+                    defer { loadingCreation = false }
+                    do {
+                        let options = try await createAgent(hostID)
+                        try Task.checkCancellation()
+                        creation = options
+                    } catch {
+                        if !Task.isCancelled {
+                            creationError = error.localizedDescription
+                        }
+                    }
+                }
+            }
+            .confirmationDialog("Delete this configuration?", isPresented: $confirmingDeleteDefinition) {
+                if let definition, case let .embedded(_, _, onDeleted) = presentationStyle {
+                    Button("Delete configuration", role: .destructive) {
+                        deleteEmbeddedDefinition(definition, onDeleted: onDeleted)
+                    }
+                    .disabled(busy || deletingDefinition || !endpoint.isConnected)
+                }
+            } message: {
+                Text("Existing runs keep their saved configuration and results.")
+            }
+            .alert(
+                "Replace draft with pending start?",
+                isPresented: Binding(
+                    get: { pendingConflictTakeover != nil },
+                    set: {
+                        if !$0 {
+                            pendingConflictTakeover = nil
+                        }
+                    }
+                )
+            ) {
+                Button("Discard Draft & Load Retry", role: .destructive) {
+                    guard let expectedRequestID = pendingConflictTakeover?.pendingStartRequestID else {
+                        pendingConflictTakeover = nil
+                        return
+                    }
+                    pendingConflictTakeover = nil
+                    if
+                        let latest = navigation.unconfirmedStartStore.draft(for: draftKey),
+                        latest.hasUnconfirmedStart,
+                        latest.pendingStartRequestID == expectedRequestID {
+                        adoptExternalUnconfirmedStart(latest)
+                        error = "Loaded the pending unconfirmed start. Review and retry it."
+                    } else if navigation.unconfirmedStartStore.draft(for: draftKey)?.hasUnconfirmedStart == true {
+                        error = "The pending start changed in another window. Your draft was kept; click Start again to review the latest pending request."
+                    } else {
+                        error = "The pending start already finished. Review your draft before starting."
+                    }
+                }
+                .accessibilityIdentifier("workflow-conflict-confirm-adopt")
+                Button("Keep Editing", role: .cancel) {
+                    pendingConflictTakeover = nil
+                }
+                .accessibilityIdentifier("workflow-conflict-keep-editing")
+            } message: {
+                Text("Another window already has an unconfirmed start for this workflow. Loading it to retry will discard your unsaved task edits, role changes, and draft images in this window.")
+            }
+            .task(id: createdAgent) {
+                guard createdAgent != nil else { return }
+                for _ in 0..<10 {
+                    _ = await refreshInstances()
+                    guard createdAgent != nil, !Task.isCancelled else { return }
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                }
+            }
+            .task(id: activeImport?.id) {
+                guard let activeImport else { return }
+                await activeImport.perform()
+            }
+            .onChange(of: directoryCheck?.fingerprint) { _, newFingerprint in
+                if confirmedDirectoryFingerprint != newFingerprint {
+                    confirmedDirectoryFingerprint = nil
+                }
+            }
+    }
+
+    private func attachDraftLifecycle<Content: View>(_ content: Content) -> some View {
+        content
+            .onChange(of: hasUncommittedDraftChanges) { _, _ in
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
+                navigation.flushQueuedExternalNavigationIfClean()
+            }
+            .onChange(of: pendingStart != nil) { _, _ in
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
+                navigation.flushQueuedExternalNavigationIfClean()
+            }
+            .onChange(of: importing) { _, isImporting in
+                if isImporting {
+                    lateImportGuard.abandonLateImports = false
+                }
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
+                navigation.flushQueuedExternalNavigationIfClean()
+            }
+            .onChange(of: busy) { _, _ in
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
+                navigation.flushQueuedExternalNavigationIfClean()
+            }
+            .onChange(of: input) { _, _ in
+                if !isRestoringState, definition != nil {
+                    taskInputModified = input != savedInitialInput
+                }
+                syncActiveStartDraft()
+            }
+            .onChange(of: importedIDs) { _, _ in
+                syncActiveStartDraft()
+            }
+            .onChange(of: definition?.agentTargets) { _, _ in
+                syncActiveStartDraft()
+            }
+            .onChange(of: definition?.agentLaunchSpecs) { _, _ in
+                syncActiveStartDraft()
+            }
+            .onChange(of: unfilledRoleIDs) { _, _ in
+                syncActiveStartDraft()
+            }
+            .onChange(of: selectedRoomID) { _, _ in
+                syncActiveStartDraft()
+            }
+            .onChange(of: expiresAt) { _, _ in
+                syncActiveStartDraft()
+            }
+            .onChange(of: expiresAtModified) { _, _ in
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
+            }
+            .onChange(of: isWorkflowWorkspaceVisible) { _, visible in
+                if presentationStyle.isEmbedded, !visible {
+                    navigation.clearTaskFocus(for: draftKey)
+                }
+            }
+            .onChange(of: navigation.draftResetToken) { _, _ in
+                guard presentationStyle.isEmbedded, pendingStart == nil else { return }
+                resetEmbeddedDraftAfterConfirmedDiscard()
+            }
+            .onChange(of: navigation.dismissInternalSheetsToken) { _, _ in
+                autoCreatingRole = nil
+                choosingRoleAgent = nil
+                showingCreation = false
+            }
+            .onChange(of: navigation.resolvedStartRequestVersion) { _, _ in
+                guard
+                    case let .start(_, _, requestID, _, _, _, _, _, _, _, _) = pendingStart,
+                    navigation.isStartRequestResolved(requestID) else { return }
+                clearResolvedExternalPendingStart()
+            }
+            .onChange(of: navigation.discardedAttachmentsVersion) { _, _ in
+                stripExternallyDiscardedAttachments()
+            }
+            .onChange(of: navigation.hasInternalSheet) { wasShowing, isShowing in
+                guard presentationStyle.isEmbedded, wasShowing, !isShowing else { return }
+                syncActiveStartDraft()
+            }
+            .onAppear {
+                isDismissingSheet = false
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
+            }
+            .onDisappear {
+                // Keep persisted embedded draft and unconfirmed pendingStart intact across
+                // transient disappearances (iOS Tab switches, conflict Run push/pop) and
+                // across sheet dismissals so unconfirmed starts remain idempotently retryable.
+                navigation.unregisterInternalSheet(autoCreateSheetID)
+                navigation.unregisterInternalSheet(creationSheetID)
+                if presentationStyle.isEmbedded {
+                    persistEmbeddedDraftState()
+                    navigation.clearTaskFocus(for: draftKey)
                 } else {
-                    effectiveInput = value.initialInput
+                    persistUnconfirmedSheetStartIfNeeded()
+                    navigation.unregisterInternalSheet(sheetRegistrationID)
+                    navigation.flushQueuedExternalNavigationIfClean()
                 }
-                let attachmentIDs = Set(value.nodes.flatMap(\.input.attachmentIDs)).union(effectiveInput.attachmentIDs)
-                let metadata = try await endpoint.attachments(Array(attachmentIDs), hostID: hostID)
-                try Task.checkCancellation()
+            }
+            .task(id: needsSessionDirectories) {
+                guard needsSessionDirectories else { return }
+                _ = await refreshSessionDirectories(clearingDirectoryRejection: false, refreshHost: true)
+            }
+            .task(id: "\(definition?.id.uuidString ?? ""):\(definition?.agents.isEmpty ?? true):\(needsSessionDirectories)") {
+                guard definition?.agents.isEmpty == false, !needsSessionDirectories, launchCatalog == nil else { return }
+                _ = await refreshOptionalLaunchCatalog()
+            }
+            .task(id: "\(definition?.agents.isEmpty ?? true):\(occupancyRefreshRequest)") {
+                guard definition?.agents.isEmpty == false else { return }
+                await refreshOccupancy()
+            }
+            .task(id: "\(loadRetry):\(reloadToken)") {
+                await loadInitialState()
+            }
+    }
+
+    private var startButton: some View {
+        Button(pendingStart == nil ? "Start" : "Retry") {
+            if let definition {
+                start(definition)
+            }
+        }
+        #if os(macOS)
+        .keyboardShortcut(.return, modifiers: .command)
+        .help(pendingStart == nil ? "Start workflow (⌘↩)" : "Retry start (⌘↩)")
+        #endif
+        .disabled(startDisabled)
+        .accessibilityIdentifier("workflow-start-confirm")
+    }
+
+    private func embeddedHeader(onOpenDetails: @escaping () -> Void, onEdit: @escaping () -> Void) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(definition?.name ?? "Start workflow")
+                    .font(.headline)
+                    .lineLimit(1)
+                if let definition {
+                    Text("\(definition.nodes.count) steps · \(endpoint.name)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            Button("Details") { onOpenDetails() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(definition == nil || busy)
+                .accessibilityIdentifier("workflow-open-configuration-details")
+            Button("Edit") { onEdit() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(definition == nil || busy || !endpoint.isConnected || pendingStart != nil)
+                .accessibilityIdentifier("workflow-edit-configuration")
+            startButton
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private var queuedNotificationBanner: some View {
+        HStack(spacing: 10) {
+            Symbols.bellBadgeFill.image
+                .foregroundStyle(.orange)
+            Text(
+                navigation.queuedExternalNavigation?.externalTag == nil
+                    ? "A workflow update arrived while editing this draft."
+                    : "A notification arrived while editing this draft."
+            )
+            .font(.caption)
+            .foregroundStyle(.primary)
+            Spacer(minLength: 4)
+            Button(pendingStart != nil ? "Leave & Open" : "Discard & Open") {
+                Task { await handleConfirmQueuedNotification() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityIdentifier("workflow-queued-notification-open")
+            Button("Stay") {
+                navigation.dismissQueuedExternalNavigation()
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .accessibilityIdentifier("workflow-queued-notification-dismiss")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.08))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("workflow-queued-notification-banner")
+    }
+
+    private var formContent: some View {
+        Form {
+            if let definition {
+                let currentDirectoryCheck = directoryCheck
+                if !definition.agents.isEmpty {
+                    Section {
+                        roomQuickFillBar(definition: definition)
+                        if let legacyBlock = legacyHostDirectoryVerificationBlockMessage {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(legacyBlock)
+                                    .font(.caption).foregroundStyle(.orange)
+                                    .accessibilityIdentifier("workflow-start-legacy-host-directory-pending")
+                                if !refreshingAgents, !refreshingSessionDirectories {
+                                    Button("Retry directory check") {
+                                        Task {
+                                            _ = await refreshInstances()
+                                            if needsSessionDirectories {
+                                                _ = await refreshSessionDirectories()
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(busy || importing || !endpoint.isConnected)
+                                    .accessibilityIdentifier("workflow-start-retry-directory-check")
+                                }
+                            }
+                        } else if rejectedDirectoryFallback != nil {
+                            Text("Could not confirm the latest role working directories. Refresh directories or choose another Agent before starting.")
+                                .font(.caption).foregroundStyle(.orange)
+                                .accessibilityIdentifier("workflow-start-directory-refresh-required")
+                        } else if let currentDirectoryCheck, currentDirectoryCheck.hasWarning {
+                            AgentWorkflowDirectoryWarningBanner(check: currentDirectoryCheck, context: .start)
+                            if currentDirectoryCheck.requiresConfirmation {
+                                if endpoint.supportsDirectoryGuard {
+                                    Toggle(
+                                        "Run across different directories for this run",
+                                        isOn: Binding(
+                                            get: { confirmedDirectoryFingerprint == currentDirectoryCheck.fingerprint },
+                                            set: { confirmedDirectoryFingerprint = $0 ? currentDirectoryCheck.fingerprint : nil }
+                                        )
+                                    )
+                                    .disabled(busy || pendingStart != nil)
+                                    .accessibilityIdentifier("workflow-start-confirm-directory-mismatch")
+                                } else {
+                                    Text("Update CtrlX on this Host Mac to confirm cross-directory runs, or choose Agents in the same directory.")
+                                        .font(.caption).foregroundStyle(.orange)
+                                        .accessibilityIdentifier("workflow-start-legacy-host-directory-block")
+                                }
+                            }
+                        }
+                        if currentDirectoryCheck?.hasWarning == true || startRejection?.directoryMismatch != nil || rejectedDirectoryFallback != nil {
+                            Button("Refresh directories") {
+                                Task {
+                                    let instancesOK = await refreshInstances(clearingDirectoryRejection: false)
+                                    let sessionsOK = needsSessionDirectories
+                                        ? await refreshSessionDirectories(clearingDirectoryRejection: false)
+                                        : true
+                                    if instancesOK, sessionsOK, canClearDirectoryRejection {
+                                        rejectedDirectoryFallback = nil
+                                        if startRejection?.directoryMismatch != nil {
+                                            startRejection = nil
+                                            confirmedDirectoryFingerprint = nil
+                                        }
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(busy || importing || refreshingAgents || refreshingSessionDirectories || pendingStart != nil || !endpoint.isConnected)
+                            .accessibilityIdentifier("workflow-start-refresh-directories")
+                        }
+                        AgentWorkflowRoles(
+                            definition: Binding(get: { self.definition ?? definition }, set: { self.definition = $0 }),
+                            instances: instances,
+                            occupancy: occupancy,
+                            checkingOccupancy: refreshingOccupancy,
+                            directoryCheck: currentDirectoryCheck,
+                            sessionDirectories: sessionDirectories,
+                            sessions: launchCatalog?.sessions ?? [],
+                            homeDirectory: endpoint.hostHomeDirectory,
+                            preferredRoomID: selectedRoomID,
+                            compact: true,
+                            unassignedRoleIDs: unassignedRoleIDs,
+                            sameDirectorySuggestions: sameDirectorySuggestions,
+                            applySameDirectorySuggestion: { roleID, instance in
+                                updateRoleAssignment(for: roleID) { $0.bind(instance.target, to: roleID) }
+                            },
+                            usePopoverPicker: usePopoverPicker,
+                            refreshingPicker: refreshingAgents,
+                            pickerError: agentError,
+                            refreshPicker: {
+                                occupancyRefreshRequest += 1
+                                _ = await refreshInstances()
+                            },
+                            selectAgentInline: { roleID, instance in
+                                updateRoleAssignment(for: roleID) { $0.bind(instance.target, to: roleID) }
+                            },
+                            chooseAgent: { choosingRoleAgent = $0 },
+                            configureAutoCreate: { role in
+                                guard !busy, !importing, pendingStart == nil else { return }
+                                autoCreatingRole = role
+                            },
+                            newAgent: createAgent == nil ? nil : { role in
+                                guard createdAgent == nil, !importing else { return }
+                                creatingRoleID = role.id
+                                creationError = nil
+                                showingCreation = true
+                            }
+                        )
+                        .disabled(busy || pendingStart != nil)
+                        if createdAgent != nil {
+                            Text("Waiting for the new Agent to appear before starting. Complete any setup in its terminal, or choose another Agent.")
+                                .font(.caption).foregroundStyle(.orange)
+                                .accessibilityIdentifier("workflow-start-awaiting-new-agent")
+                            Button("Choose another Agent") {
+                                createdAgent = nil
+                                creatingRoleID = nil
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(busy || importing)
+                            .accessibilityIdentifier("workflow-start-cancel-new-agent")
+                        }
+                        Text("Changes apply only to this run. The saved role assignments stay unchanged.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let agentError {
+                            Text(agentError).foregroundStyle(.red)
+                        }
+                    } header: {
+                        HStack {
+                            Text("Roles for this run")
+                            Spacer()
+                            if AgentWorkflowRoleMatcher.activeRoles(in: definition).count == 2 {
+                                Button {
+                                    swapActiveRoles()
+                                } label: {
+                                    Label("Swap", symbol: .arrowUpArrowDown)
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(busy || importing || pendingStart != nil)
+                                .accessibilityIdentifier("workflow-start-swap-roles")
+                            }
+                            if rolesModifiedFromSaved {
+                                Button("Reset") {
+                                    resetRoleAssignments()
+                                }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
+                                .disabled(busy || importing || pendingStart != nil)
+                                .accessibilityIdentifier("workflow-start-reset-roles")
+                            }
+                        }
+                    }
+                }
+                Section {
+                    if let hint = definition.template?.taskHint, !hint.isEmpty {
+                        Text(hint).font(.callout).foregroundStyle(.secondary)
+                    }
+                    AgentWorkflowImageInput(
+                        endpoint: endpoint,
+                        hostID: hostID,
+                        title: "Task for this run",
+                        text: $input.text,
+                        ids: $input.attachmentIDs,
+                        attachments: $attachments,
+                        importedIDs: $importedIDs,
+                        importing: $importing, activeImport: $activeImport,
+                        totalImageCount: Set(definition.nodes.flatMap { $0.input.attachmentIDs }).union(input.attachmentIDs).count,
+                        isVisible: presentationStyle.isEmbedded ? isWorkflowWorkspaceVisible : true,
+                        focusRequestToken: activeFocusRequestID,
+                        onFocusConsumed: { id in navigation.consumeTaskFocus(id: id) },
+                        shouldDiscardLateCancelledImport: { lateImportGuard.abandonLateImports },
+                        onDiscardLateCancelledImport: { id in
+                            Task { await discard([id]) }
+                        }
+                    )
+                    .disabled(busy || pendingStart != nil)
+                    if !input.text.isEmpty || !input.attachmentIDs.isEmpty {
+                        Button("Clear task") {
+                            input = .init()
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(busy || importing || pendingStart != nil)
+                        .accessibilityIdentifier("workflow-start-clear-task")
+                    }
+                } header: { Text("Initial task") } footer: { Text("Used for this run. The saved configuration stays available for the next task.") }
+                Section {
+                    if !presentationStyle.isEmbedded {
+                        Text("\(definition.name) · \(definition.nodes.count) steps")
+                        LabeledContent("Host", value: endpoint.name)
+                    }
+                    if let targetDir = definition.normalizedWorkingDirectoryInput {
+                        LabeledContent("Target directory", value: targetDir)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("workflow-start-target-directory")
+                    }
+                    DisclosureGroup("Workflow map and actions") {
+                        AgentWorkflowDiagram(definition: definition)
+                        ForEach(Array(definition.nodes.enumerated()), id: \.element.id) { index, node in
+                            DisclosureGroup {
+                                Text(verbatim: node.input.text).textSelection(.enabled)
+                            } label: {
+                                AgentWorkflowStepPreviewHeader(index: index, node: node, definition: definition)
+                            }
+                        }
+                    }
+                    ForEach(definition.agents) { role in
+                        if let agent = definition.instance(for: role.id, in: instances) {
+                            LabeledContent(role.name, value: agent.workingDirectory).textSelection(.enabled)
+                        } else if let spec = definition.launchSpec(for: role.id) {
+                            let resolved = definition.resolvedWorkingDirectory(
+                                for: role.id,
+                                in: instances,
+                                sessionDirectories: sessionDirectories
+                            )
+                            let value = (resolved?.isEmpty == false)
+                                ? "\(spec.summaryText) · \(resolved!)"
+                                : "\(spec.summaryText) · directory resolved on Host"
+                            LabeledContent(role.name, value: "Auto-create · \(value)").textSelection(.enabled)
+                        }
+                    }
+                    DisclosureGroup("Run options") {
+                        DatePicker(
+                            "Authorization expires",
+                            selection: Binding(
+                                get: { expiresAt },
+                                set: { newValue in
+                                    if newValue != expiresAt {
+                                        expiresAt = newValue
+                                        expiresAtModified = true
+                                    }
+                                }
+                            ),
+                            in: Date()...,
+                            displayedComponents: [.date, .hourAndMinute]
+                        )
+                        .disabled(busy || pendingStart != nil)
+                    }
+                }
+                if case let .embedded(_, _, onDeleted) = presentationStyle, onDeleted != nil {
+                    Section {
+                        Button("Delete configuration", role: .destructive) {
+                            confirmingDeleteDefinition = true
+                        }
+                        .disabled(busy || deletingDefinition || !endpoint.isConnected || pendingStart != nil)
+                        .accessibilityIdentifier("workflow-delete-configuration")
+                    }
+                }
+                if pendingStart != nil {
+                    Section {
+                        Text("The start has not been confirmed. Retry checks the same task and request; you can also check Runs.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("workflow-start-unconfirmed")
+                    }
+                }
+            } else if error == nil {
+                ProgressView("Loading task…")
+            }
+            if let startRejection {
+                Section {
+                    Text(startRejection.message).foregroundStyle(.red).textSelection(.enabled)
+                        .accessibilityIdentifier("workflow-start-rejection")
+                    ForEach(startRejection.conflicts) { conflict in
+                        NavigationLink {
+                            AgentWorkflowRunView(endpoint: endpoint, hostID: hostID, runID: conflict.id, openAgent: openAgent)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(conflict.run.name)
+                                Text(conflict.agentNames.joined(separator: ", "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Text("\(conflict.run.status.title) · View workflow")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .accessibilityIdentifier("workflow-start-conflict-\(conflict.id)")
+                    }
+                } header: { Text("Workflow not started") } footer: {
+                    if !startRejection.conflicts.isEmpty {
+                        Text("Paused workflows still reserve their Agents. Open the workflow to continue or end it, or choose other Agents for this run.")
+                    }
+                }
+            }
+            if let error {
+                Section {
+                    Text(error).foregroundStyle(.red).textSelection(.enabled)
+                    if definition == nil {
+                        Button("Retry") { loadRetry += 1 }
+                            .disabled(!endpoint.isConnected)
+                            .accessibilityIdentifier("workflow-start-retry-load")
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func roomQuickFillBar(definition: AgentWorkflowDefinition) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label("Room", symbol: .folder)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Menu {
+                    Button {
+                        selectedRoomID = nil
+                        roomFillNotice = nil
+                        roomFillUnavailableEngineNotice = nil
+                    } label: {
+                        if selectedRoomID == nil {
+                            Label("All Rooms (custom)", symbol: .checkmark)
+                        } else {
+                            Text("All Rooms (custom)")
+                        }
+                    }
+                    if !roomGroups.isEmpty {
+                        Divider()
+                        ForEach(roomGroups) { group in
+                            Button {
+                                applyRoomQuickFill(group)
+                            } label: {
+                                let dirText = AgentWorkflowRoomGroup.shortenedDisplayPath(group.directory, homeDirectory: endpoint.hostHomeDirectory)
+                                let suffix = occupancy.isKnown
+                                    ? " (\(group.readyFreeCount) ready)"
+                                    : ""
+                                let label = dirText.map { "\(group.name) · \($0)\(suffix)" } ?? "\(group.name)\(suffix)"
+                                if selectedRoomID == group.id {
+                                    Label(label, symbol: .checkmark)
+                                } else {
+                                    Text(label)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(selectedRoomGroup?.name ?? "All Rooms")
+                            .font(.caption.weight(.medium))
+                        Symbols.chevronDown.image
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(busy || importing || pendingStart != nil || !occupancy.isKnown || roomGroups.isEmpty)
+                .accessibilityIdentifier("workflow-start-room-picker")
+
+                Spacer(minLength: 4)
+                if !occupancy.isKnown {
+                    Text(refreshingOccupancy ? "Checking availability…" : "Availability unverified")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("workflow-start-occupancy-unknown")
+                }
+            }
+
+            if let roomFillNotice {
+                HStack(spacing: 8) {
+                    Text(roomFillNotice)
+                        .font(.caption)
+                        .foregroundStyle(unfilledRoleIDs.isEmpty ? Color.secondary : Color.orange)
+                        .accessibilityIdentifier("workflow-start-room-fill-notice")
+                    Spacer(minLength: 4)
+                    if !unfilledRoleIDs.isEmpty, let room = selectedRoomGroup {
+                        let canAutoCreateAny = launchCatalog == nil || canAutoCreateRemaining(in: room, definition: definition)
+                        if canAutoCreateAny {
+                            Button("Auto-create remaining") {
+                                Task { await autoCreateRemainingRoles(in: room) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(busy || importing || autoCreatingRemaining || pendingStart != nil)
+                            .accessibilityIdentifier("workflow-start-autocreate-remaining")
+                        }
+                    }
+                }
+            }
+            if let roomFillUnavailableEngineNotice {
+                Text(roomFillUnavailableEngineNotice)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("workflow-start-autocreate-unavailable")
+            }
+        }
+    }
+
+    private func canAutoCreateRemaining(in room: AgentWorkflowRoomGroup, definition: AgentWorkflowDefinition) -> Bool {
+        guard let engines = launchCatalog?.engines, !engines.isEmpty else { return false }
+        let baseline = savedDefinition ?? definition
+        return unfilledRoleIDs.contains { roleID in
+            AgentWorkflowRoleMatcher.autoCreateSpec(
+                for: roleID,
+                originalDefinition: baseline,
+                instances: instances,
+                room: room,
+                engines: engines
+            ) != nil
+        }
+    }
+
+    private func applyRoomQuickFill(_ room: AgentWorkflowRoomGroup) {
+        guard var updated = definition, pendingStart == nil else { return }
+        switch AgentWorkflowRoleMatcher.plan(
+            for: updated,
+            originalDefinition: savedDefinition,
+            room: room,
+            instances: instances,
+            occupancy: occupancy,
+            homeDirectory: endpoint.hostHomeDirectory
+        ) {
+        case .occupancyUnknown:
+            roomFillNotice = "Agent availability is still being verified. Choose Agents manually or retry."
+            return
+        case let .planned(plan):
+            roleEditGeneration &+= 1
+            createdAgent = nil
+            creatingRoleID = nil
+            AgentWorkflowRoleMatcher.apply(plan, to: &updated)
+            definition = updated
+            selectedRoomID = room.id
+            unfilledRoleIDs = Set(plan.unfilledRoleIDs)
+            reconcileModifiedRoleIDs()
+            roomFillUnavailableEngineNotice = nil
+            startRejection = nil
+            rejectedDirectoryFallback = nil
+            confirmedDirectoryFingerprint = nil
+            if plan.isComplete {
+                roomFillNotice = "Matched \(plan.appliedBindingsCount)/\(plan.totalActiveRoleCount) roles in \(room.name)."
+            } else {
+                roomFillNotice = "Matched \(plan.appliedBindingsCount)/\(plan.totalActiveRoleCount) roles in \(room.name). \(plan.unfilledRoleIDs.count) role(s) still need an Agent."
+                if launchCatalog != nil, !canAutoCreateRemaining(in: room, definition: updated) {
+                    roomFillUnavailableEngineNotice = "No available engine for automatic creation — choose an Agent manually or Reset."
+                }
+            }
+        }
+    }
+
+    private func autoCreateRemainingRoles(in room: AgentWorkflowRoomGroup) async {
+        guard pendingStart == nil else { return }
+        let ticket = AgentWorkflowRoleMatcher.AutoCreateTicket(roomID: room.id, generation: roleEditGeneration)
+        autoCreatingRemaining = true
+        defer { autoCreatingRemaining = false }
+        if launchCatalog == nil {
+            _ = await refreshOptionalLaunchCatalog()
+        }
+        guard
+            !Task.isCancelled,
+            roleEditGeneration == ticket.generation,
+            selectedRoomID == ticket.roomID,
+            pendingStart == nil else { return }
+        guard var updated = definition, let engines = launchCatalog?.engines, !engines.isEmpty else {
+            roomFillUnavailableEngineNotice = "No available engine for automatic creation — choose an Agent manually or Reset."
+            return
+        }
+        let baseline = savedDefinition ?? updated
+        let latestRoom: AgentWorkflowRoomGroup
+        if let exact = roomGroups.first(where: { $0.id == ticket.roomID }) {
+            latestRoom = exact
+        } else if let sessionID = room.sessionReference?.sessionID {
+            let matches = roomGroups.filter { $0.sessionReference?.sessionID == sessionID }
+            latestRoom = matches.count == 1 ? matches[0] : room
+        } else {
+            latestRoom = room
+        }
+        if selectedRoomID == ticket.roomID, latestRoom.id != ticket.roomID {
+            selectedRoomID = latestRoom.id
+        }
+        let resolvedTicket = AgentWorkflowRoleMatcher.AutoCreateTicket(
+            roomID: latestRoom.id,
+            generation: ticket.generation
+        )
+        let outcome = AgentWorkflowRoleMatcher.applyAutoCreateRemaining(
+            ticket: resolvedTicket,
+            currentRoomID: selectedRoomID,
+            currentGeneration: roleEditGeneration,
+            unfilledRoleIDs: unfilledRoleIDs,
+            room: latestRoom,
+            originalDefinition: baseline,
+            instances: instances,
+            engines: engines,
+            to: &updated
+        )
+        guard outcome.applied else { return }
+        createdAgent = nil
+        creatingRoleID = nil
+        roleEditGeneration &+= 1
+        definition = updated
+        unfilledRoleIDs = outcome.stillUnfilled
+        reconcileModifiedRoleIDs()
+        startRejection = nil
+        rejectedDirectoryFallback = nil
+        confirmedDirectoryFingerprint = nil
+        if outcome.stillUnfilled.isEmpty {
+            roomFillNotice = "Configured \(latestRoom.name) (\(outcome.filledCount) auto-created)."
+            roomFillUnavailableEngineNotice = nil
+        } else {
+            roomFillUnavailableEngineNotice = "Could not auto-create \(outcome.stillUnfilled.count) role(s) because their engine is unavailable. Choose an Agent manually."
+        }
+    }
+
+    private func swapActiveRoles() {
+        guard var updated = definition, pendingStart == nil else { return }
+        guard AgentWorkflowRoleMatcher.swapTwoActiveRoles(in: &updated) else { return }
+        roleEditGeneration &+= 1
+        createdAgent = nil
+        creatingRoleID = nil
+        definition = updated
+        // Recompute unfilled roles and actual delta against savedDefinition cleanly after swap.
+        unfilledRoleIDs = Set(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: updated, instances: instances))
+        reconcileModifiedRoleIDs()
+        startRejection = nil
+        rejectedDirectoryFallback = nil
+        confirmedDirectoryFingerprint = nil
+    }
+
+    private func resetRoleAssignments() {
+        guard var updated = definition, let savedDefinition, pendingStart == nil else { return }
+        roleEditGeneration &+= 1
+        createdAgent = nil
+        creatingRoleID = nil
+        AgentWorkflowRoleMatcher.resetRoles(in: &updated, to: savedDefinition)
+        definition = updated
+        selectedRoomID = nil
+        roomFillNotice = nil
+        roomFillUnavailableEngineNotice = nil
+        unfilledRoleIDs = []
+        reconcileModifiedRoleIDs()
+        startRejection = nil
+        rejectedDirectoryFallback = nil
+        confirmedDirectoryFingerprint = nil
+    }
+
+    private func reconcileModifiedRoleIDs() {
+        guard let definition, let savedDefinition else { return }
+        modifiedRoleIDs = Set(definition.agents.map(\.id)).filter { roleID in
+            definition.agentTargets?[roleID] != savedDefinition.agentTargets?[roleID]
+                || definition.launchSpec(for: roleID) != savedDefinition.launchSpec(for: roleID)
+                || unfilledRoleIDs.contains(roleID)
+        }
+    }
+
+    private func syncInternalSheetRegistration() {
+        guard !presentationStyle.isEmbedded, !isDismissingSheet else { return }
+        navigation.registerInternalSheet(
+            sheetRegistrationID,
+            blocksAutoDismiss: hasUncommittedDraftChanges || pendingStart != nil || importing || busy
+        )
+    }
+
+    private var unresolvedPendingStart: ManageAgentWorkflows.Operation? {
+        guard let pendingStart else { return nil }
+        if
+            case let .start(_, _, requestID, _, _, _, _, _, _, _, _) = pendingStart,
+            navigation.isStartRequestResolved(requestID) {
+            return nil
+        }
+        return pendingStart
+    }
+
+    private func makeStoredStartDraft(
+        definition: AgentWorkflowDefinition,
+        pendingStart: ManageAgentWorkflows.Operation?
+    ) -> AgentWorkflowNavigation.StoredStartDraft {
+        .init(
+            input: input,
+            taskInputModified: taskInputModified || input != savedInitialInput,
+            attachments: attachments,
+            importedIDs: importedIDs,
+            roleTargets: definition.agentTargets,
+            roleLaunchSpecs: definition.agentLaunchSpecs,
+            modifiedRoleIDs: modifiedRoleIDs,
+            unfilledRoleIDs: unfilledRoleIDs,
+            selectedRoomID: selectedRoomID,
+            roomFillNotice: roomFillNotice,
+            roomFillUnavailableEngineNotice: roomFillUnavailableEngineNotice,
+            expiresAt: expiresAt,
+            expiresAtModified: expiresAtModified,
+            pendingStart: pendingStart
+        )
+    }
+
+    private func persistUnconfirmedSheetStartIfNeeded() {
+        guard !presentationStyle.isEmbedded, let definition, let activePending = unresolvedPendingStart else { return }
+        navigation.storeStartDraft(
+            makeStoredStartDraft(definition: definition, pendingStart: activePending),
+            for: draftKey
+        )
+    }
+
+    private func handleConfirmQueuedNotification() async {
+        let activePending = unresolvedPendingStart
+        if activePending == nil {
+            lateImportGuard.abandonLateImports = true
+            activeImport = nil
+            importing = false
+        }
+        if !presentationStyle.isEmbedded {
+            if activePending != nil {
+                persistUnconfirmedSheetStartIfNeeded()
+            } else if !importedIDs.isEmpty {
+                let ids = importedIDs
+                importedIDs.removeAll()
+                await discard(ids)
+            }
+            isDismissingSheet = true
+            navigation.unregisterInternalSheet(sheetRegistrationID)
+            dismiss()
+        }
+        await navigation.confirmQueuedExternalNavigation()
+    }
+
+    private func resetEmbeddedDraftAfterConfirmedDiscard() {
+        isRestoringState = true
+        defer { isRestoringState = false }
+        lateImportGuard.abandonLateImports = true
+        activeImport = nil
+        importing = false
+        roleEditGeneration &+= 1
+        if let savedDefinition {
+            definition = savedDefinition
+        }
+        input = savedInitialInput
+        taskInputModified = false
+        modifiedRoleIDs.removeAll()
+        importedIDs.removeAll()
+        selectedRoomID = nil
+        roomFillNotice = nil
+        roomFillUnavailableEngineNotice = nil
+        unfilledRoleIDs.removeAll()
+        expiresAt = Date().addingTimeInterval(86_400)
+        expiresAtModified = false
+        startRejection = nil
+        rejectedDirectoryFallback = nil
+        confirmedDirectoryFingerprint = nil
+        pendingConflictTakeover = nil
+        loadRetry &+= 1
+    }
+
+    private var isCurrentQuickStartActive: Bool {
+        navigation.path.last == .configuration(route: endpoint.id, hostID: hostID, id: definitionID)
+            && navigation.configurationPresentation == .quickStart
+    }
+
+    private func clearResolvedExternalPendingStart(syncNavigation: Bool = true) {
+        let ownedDraftAttachments = importedIDs.subtracting(Set(savedInitialInput.attachmentIDs))
+        pendingStart = nil
+        importedIDs.removeAll()
+        if !ownedDraftAttachments.isEmpty {
+            input.attachmentIDs.removeAll { ownedDraftAttachments.contains($0) }
+            for id in ownedDraftAttachments {
+                attachments.removeValue(forKey: id)
+            }
+        }
+        if syncNavigation {
+            if !presentationStyle.isEmbedded || !navigation.hasInternalSheet {
+                syncActiveStartDraft()
+            }
+            syncInternalSheetRegistration()
+        }
+    }
+
+    private func stripExternallyDiscardedAttachments() {
+        let discarded = navigation.unconfirmedStartStore.discardedAttachmentIDs
+            .subtracting(Set(savedInitialInput.attachmentIDs))
+        guard !discarded.isEmpty else { return }
+        let affected = !importedIDs.isDisjoint(with: discarded)
+            || input.attachmentIDs.contains { discarded.contains($0) }
+        guard affected else { return }
+        importedIDs.subtract(discarded)
+        input.attachmentIDs.removeAll { discarded.contains($0) }
+        for id in discarded {
+            attachments.removeValue(forKey: id)
+        }
+        if !presentationStyle.isEmbedded || !navigation.hasInternalSheet {
+            syncActiveStartDraft()
+        }
+        syncInternalSheetRegistration()
+    }
+
+    private var shouldSuppressEmbeddedDraftRegistrationForActiveSheet: Bool {
+        presentationStyle.isEmbedded
+            && navigation.hasInternalSheet
+            && navigation.activeStartDraft == nil
+    }
+
+    private func handleConflictingExternalUnconfirmedStart(_ existing: AgentWorkflowNavigation.StoredStartDraft) {
+        if hasUncommittedDraftChanges || !importedIDs.isEmpty {
+            pendingConflictTakeover = existing
+            error = "An unconfirmed start for this workflow is already pending in another window. Keep editing or confirm replacing this draft to retry that request."
+        } else {
+            adoptExternalUnconfirmedStart(existing)
+            error = "An unconfirmed start for this workflow is already pending. Review and retry it instead of starting a duplicate."
+        }
+    }
+
+    private func adoptExternalUnconfirmedStart(_ existing: AgentWorkflowNavigation.StoredStartDraft) {
+        let orphanedLocalImports = importedIDs
+            .subtracting(existing.importedIDs)
+            .subtracting(Set(savedInitialInput.attachmentIDs))
+        isRestoringState = true
+        defer { isRestoringState = false }
+        if let base = savedDefinition ?? definition {
+            let roleIDs = Set(base.agents.map(\.id))
+            let draftModifiedRoles = existing.modifiedRoleIDs.union(roleIDs)
+            let mergedRoles = AgentWorkflowRoleMatcher.mergeDraftRoles(
+                draftTargets: draftModifiedRoles.isEmpty ? nil : existing.roleTargets,
+                draftLaunchSpecs: draftModifiedRoles.isEmpty ? nil : existing.roleLaunchSpecs,
+                modifiedRoleIDs: draftModifiedRoles,
+                unfilledRoleIDs: existing.unfilledRoleIDs,
+                into: base
+            )
+            definition = mergedRoles.definition
+            unfilledRoleIDs = mergedRoles.unfilledRoleIDs
+            modifiedRoleIDs = existing.modifiedRoleIDs
+                .intersection(roleIDs)
+                .filter { roleID in
+                    mergedRoles.definition.agentTargets?[roleID] != base.agentTargets?[roleID]
+                        || mergedRoles.definition.launchSpec(for: roleID) != base.launchSpec(for: roleID)
+                        || mergedRoles.unfilledRoleIDs.contains(roleID)
+                }
+        }
+        input = existing.input
+        taskInputModified = existing.taskInputModified || existing.input != savedInitialInput
+        importedIDs = existing.importedIDs
+        for (id, item) in existing.attachments {
+            attachments[id] = item
+        }
+        selectedRoomID = existing.selectedRoomID
+        roomFillNotice = existing.roomFillNotice
+        roomFillUnavailableEngineNotice = existing.roomFillUnavailableEngineNotice
+        expiresAt = existing.expiresAt
+        expiresAtModified = existing.expiresAtModified
+        pendingStart = existing.pendingStart
+        startRejection = nil
+        rejectedDirectoryFallback = nil
+        confirmedDirectoryFingerprint = nil
+        if !orphanedLocalImports.isEmpty {
+            Task { await discard(orphanedLocalImports) }
+        }
+        syncActiveStartDraft()
+        syncInternalSheetRegistration()
+    }
+
+    private func persistEmbeddedDraftState() {
+        guard presentationStyle.isEmbedded, let definition else { return }
+        let activePending = unresolvedPendingStart
+        if pendingStart != nil, activePending == nil {
+            clearResolvedExternalPendingStart(syncNavigation: false)
+            return
+        }
+        guard isCurrentQuickStartActive || activePending != nil else { return }
+        if hasUncommittedDraftChanges || activePending != nil {
+            navigation.storeStartDraft(
+                makeStoredStartDraft(definition: definition, pendingStart: activePending),
+                for: draftKey
+            )
+        } else {
+            navigation.storeStartDraft(nil, for: draftKey)
+        }
+    }
+
+    private func syncActiveStartDraft() {
+        guard presentationStyle.isEmbedded else { return }
+        guard !shouldSuppressEmbeddedDraftRegistrationForActiveSheet else { return }
+        guard isCurrentQuickStartActive else {
+            if pendingStart != nil {
+                persistEmbeddedDraftState()
+            }
+            return
+        }
+        persistEmbeddedDraftState()
+        guard definition != nil || !importedIDs.isEmpty || pendingStart != nil || importing || busy else { return }
+        navigation.activeStartDraft = .init(
+            route: endpoint.id,
+            hostID: hostID,
+            definitionID: definitionID,
+            hasUncommittedChanges: hasUncommittedDraftChanges || importing || busy,
+            hasUnconfirmedStart: pendingStart != nil
+        )
+        let key = draftKey
+        let lateImportGuard = lateImportGuard
+        let localImportedIDs = importedIDs
+        let protectedSavedIDs = Set(savedInitialInput.attachmentIDs)
+        navigation.pendingStartDraftCleanup = { [endpoint, hostID, navigation, lateImportGuard, localImportedIDs, protectedSavedIDs] in
+            lateImportGuard.abandonLateImports = true
+            let draftIDs = (navigation.localStartDraft(for: key)?.importedIDs ?? []).union(localImportedIDs)
+            navigation.storeStartDraft(nil, for: key)
+            // Never discard attachments owned by the saved definition or by another
+            // window's shared unconfirmed start for this configuration.
+            let sharedUnconfirmedIDs = navigation.unconfirmedStartStore.draft(for: key)?.importedIDs ?? []
+            let ids = draftIDs
+                .subtracting(sharedUnconfirmedIDs)
+                .subtracting(protectedSavedIDs)
+            guard !ids.isEmpty else { return }
+            let values = Array(ids)
+            for offset in stride(from: 0, to: values.count, by: AgentWorkflowWire.maximumAttachments) {
+                let end = min(values.count, offset + AgentWorkflowWire.maximumAttachments)
+                let batch = Array(values[offset..<end])
+                do {
+                    _ = try await endpoint.request(.discardAttachments(batch), hostID: hostID)
+                    navigation.markAttachmentsDiscarded(Set(batch))
+                } catch {
+                    Logger(subsystem: "com.jicezeng.ctrlx", category: "WorkflowUploads").debug("Could not discard draft images: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func loadInitialState() async {
+        lateImportGuard.abandonLateImports = false
+        error = nil
+        hasLoadedInstances = false
+        hasLoadedSessionDirectories = false
+        sessionDirectoriesError = nil
+        rejectedDirectoryFallback = nil
+        do {
+            let response = try await endpoint.request(.definition(definitionID), hostID: hostID)
+            guard let value = response.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
+            let initialSharedUnconfirmed = navigation.unconfirmedStartStore.draft(for: draftKey)
+            let initialRestoringUnconfirmedFromSheet = !presentationStyle.isEmbedded && initialSharedUnconfirmed?.hasUnconfirmedStart == true
+            guard initialRestoringUnconfirmedFromSheet || expectedRevision == nil || expectedRevision == value.revision else {
+                throw AgentWorkflowError("The configuration changed. Reopen it to review the latest revision before starting.")
+            }
+            let effectiveInput: AgentWorkflowInput
+            if let initialInputOverride {
+                effectiveInput = initialInputOverride
+            } else if let sourceRunID {
+                let frozen = try await endpoint.request(.runDefinition(sourceRunID), hostID: hostID)
+                guard let sourceDefinition = frozen.definition else {
+                    throw AgentWorkflowError("The previous run's initial task is unavailable.")
+                }
+                effectiveInput = sourceDefinition.initialInput
+            } else {
+                effectiveInput = value.initialInput
+            }
+            let preFetchDraft: AgentWorkflowNavigation.StoredStartDraft? = if presentationStyle.isEmbedded {
+                navigation.localStartDraft(for: draftKey) ?? navigation.unconfirmedStartStore.draft(for: draftKey)
+            } else if initialRestoringUnconfirmedFromSheet {
+                navigation.unconfirmedStartStore.draft(for: draftKey)
+            } else {
+                nil
+            }
+            let cachedAttachments = preFetchDraft?.attachments ?? attachments
+            let preFetchShouldRestoreInput = preFetchDraft.map { $0.taskInputModified || !$0.importedIDs.isEmpty || $0.hasUnconfirmedStart } ?? false
+            let draftInputIDs = preFetchShouldRestoreInput ? (preFetchDraft?.input.attachmentIDs ?? []) : []
+            let attachmentIDs = Set(value.nodes.flatMap(\.input.attachmentIDs))
+                .union(effectiveInput.attachmentIDs)
+                .union(Set(draftInputIDs).subtracting(cachedAttachments.keys))
+            let metadata = try await endpoint.attachments(Array(attachmentIDs), hostID: hostID)
+            try Task.checkCancellation()
+
+            // Re-evaluate live form state and shared unconfirmed starts AFTER all awaits
+            // so delayed attachment metadata can never overwrite edits or starts made in-flight.
+            if unresolvedPendingStart != nil {
+                for item in metadata {
+                    attachments[item.id] = item
+                }
+                return
+            }
+            let latestLocalDraft = navigation.localStartDraft(for: draftKey)
+            let latestSharedUnconfirmed = navigation.unconfirmedStartStore.draft(for: draftKey)
+            let restoringUnconfirmedFromSheet = !presentationStyle.isEmbedded && latestSharedUnconfirmed?.hasUnconfirmedStart == true
+            guard restoringUnconfirmedFromSheet || expectedRevision == nil || expectedRevision == value.revision else {
+                throw AgentWorkflowError("The configuration changed. Reopen it to review the latest revision before starting.")
+            }
+            let persisted: AgentWorkflowNavigation.StoredStartDraft?
+            if presentationStyle.isEmbedded, let liveDefinition = definition {
+                if hasUncommittedDraftChanges || !importedIDs.isEmpty || importing {
+                    persisted = makeStoredStartDraft(definition: liveDefinition, pendingStart: nil)
+                } else {
+                    persisted = nil
+                }
+            } else if presentationStyle.isEmbedded {
+                persisted = latestLocalDraft ?? latestSharedUnconfirmed
+            } else if restoringUnconfirmedFromSheet {
+                persisted = latestSharedUnconfirmed
+            } else {
+                persisted = nil
+            }
+            let shouldRestoreInput = persisted.map { $0.taskInputModified || !$0.importedIDs.isEmpty || $0.hasUnconfirmedStart } ?? false
+
+            isRestoringState = true
+            savedDefinition = value
+            savedInitialInput = effectiveInput
+            if let persisted {
+                let draftModifiedRoles = persisted.hasUnconfirmedStart
+                    ? persisted.modifiedRoleIDs.union(Set(value.agents.map(\.id)))
+                    : persisted.modifiedRoleIDs
+                let mergedRoles = AgentWorkflowRoleMatcher.mergeDraftRoles(
+                    draftTargets: draftModifiedRoles.isEmpty ? nil : persisted.roleTargets,
+                    draftLaunchSpecs: draftModifiedRoles.isEmpty ? nil : persisted.roleLaunchSpecs,
+                    modifiedRoleIDs: draftModifiedRoles,
+                    unfilledRoleIDs: persisted.unfilledRoleIDs,
+                    into: value
+                )
+                definition = mergedRoles.definition
+                unfilledRoleIDs = mergedRoles.unfilledRoleIDs
+                modifiedRoleIDs = persisted.modifiedRoleIDs
+                    .intersection(Set(value.agents.map(\.id)))
+                    .filter { roleID in
+                        mergedRoles.definition.agentTargets?[roleID] != value.agentTargets?[roleID]
+                            || mergedRoles.definition.launchSpec(for: roleID) != value.launchSpec(for: roleID)
+                            || mergedRoles.unfilledRoleIDs.contains(roleID)
+                    }
+                input = shouldRestoreInput ? persisted.input : effectiveInput
+                taskInputModified = shouldRestoreInput && (persisted.taskInputModified || persisted.input != effectiveInput)
+                importedIDs = persisted.importedIDs
+                selectedRoomID = persisted.selectedRoomID
+                if !mergedRoles.conflictedRoleIDs.isEmpty {
+                    roomFillNotice = "A configuration update assigned the same Agent to another role. Choose a different Agent or Reset before starting."
+                } else {
+                    roomFillNotice = persisted.roomFillNotice
+                }
+                roomFillUnavailableEngineNotice = persisted.roomFillUnavailableEngineNotice
+                if persisted.expiresAtModified || persisted.hasUnconfirmedStart {
+                    expiresAt = persisted.expiresAt
+                    expiresAtModified = persisted.expiresAtModified
+                } else {
+                    expiresAtModified = false
+                }
+                pendingStart = persisted.pendingStart
+                attachments = persisted.attachments
+            } else {
+                roleEditGeneration &+= 1
                 definition = value
                 input = effectiveInput
-                attachments = Dictionary(uniqueKeysWithValues: metadata.map { ($0.id, $0) })
-                if value.agents.isEmpty {
-                    hasLoadedInstances = true
-                } else {
-                    _ = await refreshInstances(clearingDirectoryRejection: false)
-                }
-            } catch {
-                if !Task.isCancelled {
-                    self.error = error.localizedDescription
-                }
+                taskInputModified = false
+                modifiedRoleIDs = []
+                importedIDs = []
+                selectedRoomID = nil
+                roomFillNotice = nil
+                roomFillUnavailableEngineNotice = nil
+                unfilledRoleIDs = []
+                expiresAtModified = false
+                pendingStart = nil
+                attachments = [:]
+            }
+            for item in metadata {
+                attachments[item.id] = item
+            }
+            isRestoringState = false
+            syncActiveStartDraft()
+            syncInternalSheetRegistration()
+            if value.agents.isEmpty {
+                hasLoadedInstances = true
+            } else {
+                _ = await refreshInstances(clearingDirectoryRejection: false)
+            }
+        } catch {
+            if !Task.isCancelled {
+                self.error = error.localizedDescription
             }
         }
     }
@@ -570,6 +1676,13 @@ struct AgentWorkflowStartView: View {
             try Task.checkCancellation()
             instances = values
             hasLoadedInstances = true
+            if let saved = savedDefinition, saved.usesRoles != true {
+                let resolvedSaved = saved.resolvingAgents(in: values)
+                savedDefinition = resolvedSaved
+                if definition == saved {
+                    definition = resolvedSaved
+                }
+            }
             if let target = createdAgent, let instance = values.first(where: { target.matches($0) }) {
                 if let creatingRoleID {
                     updateRoleAssignment(for: creatingRoleID) { $0.bind(instance.target, to: creatingRoleID) }
@@ -596,13 +1709,38 @@ struct AgentWorkflowStartView: View {
     }
 
     @discardableResult
-    private func refreshSessionDirectories(clearingDirectoryRejection: Bool = true) async -> Bool {
+    private func refreshOptionalLaunchCatalog() async -> Bool {
+        guard !refreshingSessionDirectories else { return false }
+        do {
+            let response = try await endpoint.request(.launchCatalog(pluginID: nil, providerID: nil, refresh: false), hostID: hostID)
+            try Task.checkCancellation()
+            launchCatalog = response.launchCatalog
+            var map: [AgentWorkflowSessionReference: String] = [:]
+            for session in response.launchCatalog?.sessions ?? [] {
+                let ref = AgentWorkflowSessionReference(session.identity)
+                if map[ref] == nil {
+                    map[ref] = session.directory
+                }
+            }
+            if !map.isEmpty {
+                sessionDirectories = map
+            }
+            return true
+        } catch {
+            // Older Hosts or transient catalog errors degrade gracefully to instances-only Room grouping.
+            return false
+        }
+    }
+
+    @discardableResult
+    private func refreshSessionDirectories(clearingDirectoryRejection: Bool = true, refreshHost: Bool = true) async -> Bool {
         guard !refreshingSessionDirectories else { return false }
         refreshingSessionDirectories = true
         defer { refreshingSessionDirectories = false }
         do {
-            let response = try await endpoint.request(.launchCatalog(pluginID: nil, providerID: nil, refresh: true), hostID: hostID)
+            let response = try await endpoint.request(.launchCatalog(pluginID: nil, providerID: nil, refresh: refreshHost), hostID: hostID)
             try Task.checkCancellation()
+            launchCatalog = response.launchCatalog
             var map: [AgentWorkflowSessionReference: String] = [:]
             for session in response.launchCatalog?.sessions ?? [] {
                 let ref = AgentWorkflowSessionReference(session.identity)
@@ -632,16 +1770,26 @@ struct AgentWorkflowStartView: View {
 
     private func updateRoleAssignment(for roleID: UUID, _ mutate: (inout AgentWorkflowDefinition) -> Void) {
         guard var updated = definition else { return }
+        roleEditGeneration &+= 1
+        if creatingRoleID == roleID {
+            createdAgent = nil
+            creatingRoleID = nil
+        }
         let previousAgentID = updated.instance(for: roleID, in: instances)?.agentID ?? updated.agentTargets?[roleID]?.agentID
         let previousSpec = updated.launchSpec(for: roleID)
         mutate(&updated)
         let currentAgentID = updated.instance(for: roleID, in: instances)?.agentID ?? updated.agentTargets?[roleID]?.agentID
         let currentSpec = updated.launchSpec(for: roleID)
         definition = updated
+        if updated.agentTargets?[roleID] != nil || updated.launchSpec(for: roleID) != nil {
+            unfilledRoleIDs.remove(roleID)
+        }
+        reconcileModifiedRoleIDs()
         if previousAgentID != currentAgentID || previousSpec != currentSpec {
             startRejection = nil
             rejectedDirectoryFallback = nil
             confirmedDirectoryFingerprint = nil
+            roomFillUnavailableEngineNotice = nil
         }
     }
 
@@ -668,8 +1816,76 @@ struct AgentWorkflowStartView: View {
         }
     }
 
+    static func isDefiniteRevisionMismatch(_ error: Error) -> Bool {
+        guard let workflowError = error as? AgentWorkflowError else { return false }
+        return workflowError.message == "The workflow changed. Reload before starting."
+    }
+
+    static func isDefiniteAuthorizationExpired(_ error: Error) -> Bool {
+        guard let workflowError = error as? AgentWorkflowError else { return false }
+        return workflowError.message == "The workflow authorization has expired."
+    }
+
+    static func validateBeforeInitialStart(
+        savedDefinition: AgentWorkflowDefinition? = nil,
+        definition: AgentWorkflowDefinition,
+        initialInput: AgentWorkflowInput,
+        authorizationExpiresAt: Date,
+        now: Date
+    ) throws {
+        guard authorizationExpiresAt > now else {
+            throw AgentWorkflowError("The workflow authorization has expired.")
+        }
+        // Mirror Host's two sequential validation stages:
+        // 1. AgentWorkflowStore.definitionAttachments validates savedDefinition + initialInput before role overrides.
+        if var savedCandidate = savedDefinition, savedCandidate != definition {
+            savedCandidate.initialInput = initialInput
+            try AgentWorkflowWire.validate(savedCandidate)
+        }
+        // 2. Host then validates the definition after applying role overrides.
+        var candidate = try definition.applyingRoleOverrides(
+            bindings: definition.agentTargets,
+            launchSpecs: definition.agentLaunchSpecs
+        )
+        candidate.initialInput = initialInput
+        try AgentWorkflowWire.validate(candidate)
+    }
+
+    private func clearStoredUnconfirmedDraftIfMatching(_ attempt: ManageAgentWorkflows.Operation) {
+        guard case let .start(_, _, attemptRequestID, _, _, _, _, _, _, _, _) = attempt else { return }
+        navigation.markStartRequestResolved(attemptRequestID, for: draftKey)
+    }
+
     private func start(_ definition: AgentWorkflowDefinition) {
-        guard !busy, !importing, !blocksInitialStartForNewAgent, !blocksStartForDirectoryMismatch else { return }
+        guard !startDisabled else { return }
+        let isInitialAttempt = pendingStart == nil
+        if !isInitialAttempt, unresolvedPendingStart == nil {
+            clearResolvedExternalPendingStart()
+            error = "The previous start request has already been resolved. Review and start again if needed."
+            return
+        }
+        if isInitialAttempt, let existing = navigation.unconfirmedStartStore.draft(for: draftKey), existing.hasUnconfirmedStart {
+            handleConflictingExternalUnconfirmedStart(existing)
+            return
+        }
+        if navigation.unconfirmedStartStore.isInFlight(for: draftKey) {
+            error = "A start request for this workflow is already in progress."
+            return
+        }
+        if isInitialAttempt {
+            do {
+                try Self.validateBeforeInitialStart(
+                    savedDefinition: savedDefinition,
+                    definition: definition,
+                    initialInput: input,
+                    authorizationExpiresAt: expiresAt,
+                    now: now()
+                )
+            } catch {
+                self.error = error.localizedDescription
+                return
+            }
+        }
         let confirmedFingerprint: String? = if
             let check = directoryCheck,
             check.requiresConfirmation,
@@ -689,6 +1905,24 @@ struct AgentWorkflowStartView: View {
             roleLaunchSpecs: definition.agentLaunchSpecs,
             confirmedDirectoryFingerprint: confirmedFingerprint
         )
+        let claim = navigation.unconfirmedStartStore.claimStart(
+            makeStoredStartDraft(definition: definition, pendingStart: attempt),
+            for: draftKey
+        )
+        switch claim {
+        case .claimed:
+            break
+        case let .conflict(existing):
+            handleConflictingExternalUnconfirmedStart(existing)
+            return
+        case .alreadyResolved:
+            clearResolvedExternalPendingStart()
+            error = "The previous start request has already been resolved. Review and start again if needed."
+            return
+        case .alreadyInFlight:
+            error = "A start request for this workflow is already in progress."
+            return
+        }
         pendingStart = attempt
         startRejection = nil
         rejectedDirectoryFallback = nil
@@ -703,7 +1937,8 @@ struct AgentWorkflowStartView: View {
                     hostID: hostID,
                     configurationID: definition.id,
                     sourceRunID: sourceRunID,
-                    fromSplitSidebar: fromSplitSidebar
+                    fromSplitSidebar: fromSplitSidebar || presentationStyle.isEmbedded,
+                    clearsEmbeddedDraft: presentationStyle.isEmbedded
                 )
                 pendingStart = nil
                 confirmedDirectoryFingerprint = nil
@@ -711,10 +1946,28 @@ struct AgentWorkflowStartView: View {
                 // Run-owned images are retained; remove only discarded draft images.
                 await discard(importedIDs.subtracting(Set(input.attachmentIDs)))
                 importedIDs.removeAll()
-                dismiss()
+                if !presentationStyle.isEmbedded {
+                    isDismissingSheet = true
+                    navigation.unregisterInternalSheet(sheetRegistrationID)
+                    dismiss()
+                }
+            } catch let preflightError as AgentWorkflowPreflightError {
+                // Only unlock when this initial request never reached the Host;
+                // a retry preflight failure (for example Host reconnecting before ready)
+                // MUST preserve the already-sent unconfirmed requestID and draft protection.
+                if isInitialAttempt {
+                    pendingStart = nil
+                    clearStoredUnconfirmedDraftIfMatching(attempt)
+                    syncActiveStartDraft()
+                    syncInternalSheetRegistration()
+                }
+                self.error = preflightError.localizedDescription
             } catch let rejection as AgentWorkflowStartRejection {
                 pendingStart = nil
                 confirmedDirectoryFingerprint = nil
+                clearStoredUnconfirmedDraftIfMatching(attempt)
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
                 startRejection = rejection
                 if let hostMismatch = rejection.directoryMismatch {
                     rejectedDirectoryFallback = hostMismatch
@@ -726,19 +1979,79 @@ struct AgentWorkflowStartView: View {
                         rejectedDirectoryFallback = nil
                     }
                 }
-            } catch { self.error = error.localizedDescription }
+            } catch let expiredError where Self.isDefiniteAuthorizationExpired(expiredError) {
+                // Host checks existingStart(requestID) before authorization expiry, so this error
+                // proves requestID never created a Run. Unlock so the user can pick a future expiry.
+                pendingStart = nil
+                confirmedDirectoryFingerprint = nil
+                clearStoredUnconfirmedDraftIfMatching(attempt)
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
+                self.error = expiredError.localizedDescription
+            } catch let revisionError where Self.isDefiniteRevisionMismatch(revisionError) {
+                // Host checks existingStart(requestID) before checking expectedRevision, so this
+                // error proves requestID was never started. Release the lock and reload the new revision.
+                pendingStart = nil
+                confirmedDirectoryFingerprint = nil
+                clearStoredUnconfirmedDraftIfMatching(attempt)
+                syncActiveStartDraft()
+                syncInternalSheetRegistration()
+                if presentationStyle.isEmbedded {
+                    await loadInitialState()
+                    if self.error == nil {
+                        self.error = "The workflow changed and was reloaded. Review before starting."
+                    }
+                } else {
+                    self.error = revisionError.localizedDescription
+                }
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func deleteEmbeddedDefinition(_ definition: AgentWorkflowDefinition, onDeleted: (() -> Void)?) {
+        guard !busy, !deletingDefinition else { return }
+        deletingDefinition = true
+        Task {
+            defer { deletingDefinition = false }
+            do {
+                _ = try await endpoint.request(.deleteDefinition(definition.id, expectedRevision: definition.revision), hostID: hostID)
+                if pendingStart == nil, !importedIDs.isEmpty {
+                    let ids = importedIDs
+                    importedIDs.removeAll()
+                    await discard(ids)
+                }
+                if navigation.activeStartDraft?.definitionID == definition.id {
+                    navigation.activeStartDraft = nil
+                    navigation.pendingStartDraftCleanup = nil
+                }
+                navigation.storeStartDraft(nil, for: draftKey)
+                onDeleted?()
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 
     private func close() {
         busy = true
         Task {
-            // An unconfirmed start may already own the images on the Host.
-            if pendingStart == nil {
+            // An unconfirmed start may already own the images on the Host; persist it
+            // so reopening this configuration restores idempotent Retry.
+            if unresolvedPendingStart != nil {
+                persistUnconfirmedSheetStartIfNeeded()
+            } else {
+                lateImportGuard.abandonLateImports = true
+                activeImport = nil
+                importing = false
                 await discard(importedIDs)
+                importedIDs.removeAll()
             }
-            importedIDs.removeAll()
+            isDismissingSheet = true
             busy = false
+            navigation.unregisterInternalSheet(sheetRegistrationID)
+            navigation.flushQueuedExternalNavigationIfClean()
             dismiss()
         }
     }
@@ -747,8 +2060,13 @@ struct AgentWorkflowStartView: View {
         let values = Array(ids)
         for offset in stride(from: 0, to: values.count, by: AgentWorkflowWire.maximumAttachments) {
             let end = min(values.count, offset + AgentWorkflowWire.maximumAttachments)
-            do { _ = try await endpoint.request(.discardAttachments(Array(values[offset..<end])), hostID: hostID) }
-            catch { Logger(subsystem: "com.jicezeng.ctrlx", category: "WorkflowUploads").debug("Could not discard draft images: \(error.localizedDescription)") }
+            let batch = Array(values[offset..<end])
+            do {
+                _ = try await endpoint.request(.discardAttachments(batch), hostID: hostID)
+                navigation.markAttachmentsDiscarded(Set(batch))
+            } catch {
+                Logger(subsystem: "com.jicezeng.ctrlx", category: "WorkflowUploads").debug("Could not discard draft images: \(error.localizedDescription)")
+            }
         }
     }
 }

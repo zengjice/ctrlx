@@ -427,8 +427,11 @@ struct RemoteOrbieConversation: View {
                 onRoleAction: handleRoleAction,
                 onOpenWorkflow: { hostID, runID in
                     onDismiss?()
-                    coordinator.workflowNavigation.path = [.host(host.id), .run(route: host.id, hostID: hostID, id: runID)]
-                    openWindow(id: "workflows")
+                    coordinator.openMainWorkflows(
+                        path: [.host(host.id), .run(route: host.id, hostID: hostID, id: runID)],
+                        source: .userSelection,
+                        openWindow: openWindow
+                    )
                 },
                 onDismiss: { onDismiss?() },
                 statusCard: { state in remoteStatusCard(state) },
@@ -615,12 +618,18 @@ struct RemoteOrbieConversation: View {
                 select(String(action.dropFirst("orbiter:".count)))
             } else if action.hasPrefix("workflow-run:"), let runID = UUID(uuidString: String(action.dropFirst("workflow-run:".count))) {
                 onDismiss?()
-                coordinator.workflowNavigation.path = [.host(host.id), .run(route: host.id, hostID: captured.hostID, id: runID)]
-                openWindow(id: "workflows")
+                coordinator.openMainWorkflows(
+                    path: [.host(host.id), .run(route: host.id, hostID: captured.hostID, id: runID)],
+                    source: .userSelection,
+                    openWindow: openWindow
+                )
             } else if action.hasPrefix("workflow:"), let workflowID = UUID(uuidString: String(action.dropFirst("workflow:".count))) {
                 onDismiss?()
-                coordinator.workflowNavigation.path = [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: workflowID)]
-                openWindow(id: "workflows")
+                coordinator.openMainWorkflows(
+                    path: [.host(host.id), .configuration(route: host.id, hostID: captured.hostID, id: workflowID)],
+                    source: .userSelection,
+                    openWindow: openWindow
+                )
             }
         }
     }

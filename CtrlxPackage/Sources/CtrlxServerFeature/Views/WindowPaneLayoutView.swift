@@ -253,8 +253,11 @@ struct WindowPaneLayoutView: View {
                         endpoint: coordinator.localWorkflowEndpoint(),
                         paneID: paneState.workspaceIdentity?.paneID,
                         openRun: {
-                            coordinator.workflowNavigation.open(.init(hostID: status.hostID, runID: status.runID, eventID: UUID()), route: "local")
-                            openWindow(id: "workflows")
+                            coordinator.openMainWorkflows(
+                                path: [.host("local"), .run(route: "local", hostID: status.hostID, id: status.runID)],
+                                source: .userSelection,
+                                openWindow: openWindow
+                            )
                         }
                     )
                 }

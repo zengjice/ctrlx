@@ -5,13 +5,22 @@ import SwiftUI
 /// Standard menu routing keeps shortcuts in the active workbench scene.
 public struct WorkbenchKeyboardCommands: Commands {
     private let settings: AppSettings
+    private let openRooms: (@MainActor () -> Void)?
     private let openWorkflows: (@MainActor () -> Void)?
+    private let openStandaloneWorkflows: (@MainActor () -> Void)?
     @FocusedValue(\.workbenchMenuActions) private var actions
     @Environment(\.openWindow) private var openWindow
 
-    public init(settings: AppSettings, openWorkflows: (@MainActor () -> Void)? = nil) {
+    public init(
+        settings: AppSettings,
+        openRooms: (@MainActor () -> Void)? = nil,
+        openWorkflows: (@MainActor () -> Void)? = nil,
+        openStandaloneWorkflows: (@MainActor () -> Void)? = nil
+    ) {
         self.settings = settings
+        self.openRooms = openRooms
         self.openWorkflows = openWorkflows
+        self.openStandaloneWorkflows = openStandaloneWorkflows
     }
 
     public var body: some Commands {
@@ -40,9 +49,13 @@ public struct WorkbenchKeyboardCommands: Commands {
         }
         CommandGroup(before: .windowList) {
             Button("Show Rooms") {
-                NSApp.setActivationPolicy(.regular)
-                openWindow(id: "panes")
-                MenuBarExtraView.bringAppToFront()
+                if let openRooms {
+                    openRooms()
+                } else {
+                    NSApp.setActivationPolicy(.regular)
+                    openWindow(id: "panes")
+                    MenuBarExtraView.bringAppToFront()
+                }
             }
             .macKeyboardShortcut(.showRooms, settings: settings.keyboardShortcuts)
             Button("Workflows") {
@@ -54,6 +67,15 @@ public struct WorkbenchKeyboardCommands: Commands {
             }
             .macKeyboardShortcut(.showWorkflows, settings: settings.keyboardShortcuts)
             .disabled(actions?.showWorkflows == nil && openWorkflows == nil)
+            Button("Open Workflows in New Window") {
+                if let openStandaloneWorkflows {
+                    openStandaloneWorkflows()
+                } else {
+                    NSApp.setActivationPolicy(.regular)
+                    openWindow(id: "workflows")
+                    MenuBarExtraView.bringAppToFront()
+                }
+            }
             Divider()
             Button("Switch Room…") { actions?.switchRoom?() }
                 .macKeyboardShortcut(.switchRoom, settings: settings.keyboardShortcuts)
@@ -84,7 +106,7 @@ public struct WorkbenchKeyboardCommands: Commands {
         CommandGroup(after: .textEditing) {
             Button("Find in Files…") { actions?.openContentSearch() }
                 .macKeyboardShortcut(.findInFiles, settings: settings.keyboardShortcuts)
-                .disabled(actions == nil)
+                .disabled(actions?.allowsRoomContentActions != true)
             Button("Start / Stop Voice Input") { actions?.toggleVoiceInput?() }
                 .macKeyboardShortcut(.voiceInput, settings: settings.keyboardShortcuts)
                 .disabled(actions?.toggleVoiceInput == nil)
@@ -104,7 +126,7 @@ public struct WorkbenchKeyboardCommands: Commands {
                 NotificationCenter.default.post(name: .refreshPaneList, object: nil)
             }
             .macKeyboardShortcut(.refresh, settings: settings.keyboardShortcuts)
-            .disabled(actions == nil)
+            .disabled(actions?.allowsRoomContentActions != true)
             Divider()
             Toggle("Show Status Bar", isOn: Bindable(settings).showStatusBar)
                 .macKeyboardShortcut(.showStatusBar, settings: settings.keyboardShortcuts)

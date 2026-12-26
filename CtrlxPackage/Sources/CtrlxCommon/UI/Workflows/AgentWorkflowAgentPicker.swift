@@ -5,6 +5,12 @@ import SwiftUI
 struct AgentWorkflowAgentPicker: View {
     enum Purpose {
         case role(UUID)
+
+        var roleID: UUID {
+            switch self {
+            case let .role(id): id
+            }
+        }
     }
 
     let instances: [AgentWorkflowInstance]
@@ -12,138 +18,555 @@ struct AgentWorkflowAgentPicker: View {
     let purpose: Purpose
     var occupancy: AgentWorkflowOccupancy = .unknown
     var checkingOccupancy = false
+    var sessions: [AgentWorkflowLaunchCatalog.Session] = []
+    var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
+    var homeDirectory: String?
+    var preferredRoomID: String?
+    var isPopover = false
     let refreshing: Bool
     let error: String?
     let refresh: () async -> Void
+    var onAutoCreate: (() -> Void)?
+    var onNewAgent: (() -> Void)?
     let choose: (AgentWorkflowInstance) -> Void
+
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
+    @State private var availableOnly = true
+    @State private var sameDirectoryOnly = false
+    @State private var selectedPluginID: String?
+    @State private var showUnavailableSection = false
+    @State private var highlightedAgentID: AgentID?
+    @FocusState private var searchFocused: Bool
 
-    private var available: [AgentWorkflowInstance] {
-        let candidates: [AgentWorkflowInstance]
-        switch purpose {
-        case let .role(roleID):
-            let currentIDs = Set(definition.agents.filter { $0.id != roleID }.compactMap { definition.instance(for: $0.id, in: instances)?.id })
-            candidates = instances.filter { !currentIDs.contains($0.id) }
-        }
-        return candidates.enumerated().sorted { lhs, rhs in
-            let leftRank = availabilityRank(for: lhs.element)
-            let rightRank = availabilityRank(for: rhs.element)
-            if leftRank != rightRank {
-                return leftRank < rightRank
-            }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
+    private var model: AgentWorkflowAgentPickerModel {
+        AgentWorkflowAgentPickerModel.build(
+            instances: instances,
+            definition: definition,
+            roleID: purpose.roleID,
+            occupancy: occupancy,
+            sessions: sessions,
+            sessionDirectories: sessionDirectories,
+            homeDirectory: homeDirectory,
+            preferredRoomID: preferredRoomID,
+            searchQuery: search,
+            availableOnly: availableOnly,
+            sameDirectoryOnly: sameDirectoryOnly,
+            selectedPluginID: selectedPluginID
+        )
     }
 
-    private func availabilityRank(for instance: AgentWorkflowInstance) -> Int {
-        if occupancy.occupyingRun(for: instance) != nil {
-            return 3
-        }
-        if instance.capabilityIssue != nil || instance.readiness == .unavailable {
-            return 2
-        }
-        return instance.readiness == .ready ? 0 : 1
-    }
-
-    private var filtered: [AgentWorkflowInstance] {
-        available.filter { instance in
-            guard !search.isEmpty else { return true }
-            let occupiedName = occupancy.occupyingRun(for: instance)?.name ?? ""
-            let statusTerm = occupancy.occupyingRun(for: instance) != nil
-                ? "In use"
-                : (instance.readiness == .ready && !occupancy.isKnown ? "Status unverified" : instance.readiness.shortTitle)
-            return [
-                instance.displayName,
-                instance.workingDirectory,
-                instance.paneID,
-                instance.pluginID,
-                statusTerm,
-                occupiedName,
-            ].contains { $0.localizedCaseInsensitiveContains(search) }
-        }
-    }
-
-    @ViewBuilder
-    private var emptyState: some View {
-        switch purpose {
-        case .role:
-            ContentUnavailableView("No more Agents available", symbol: .sparkles, description: "Start an Agent tab on this Host, then refresh this list.")
-        }
+    private var effectivelyShowingUnavailable: Bool {
+        showUnavailableSection
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                ForEach(filtered) { instance in
-                    let occupied = occupancy.occupyingRun(for: instance)
-                    Button {
-                        choose(instance)
-                        dismiss()
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text("\(instance.displayName) · \(instance.paneID)")
-                                    .font(.body)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text(instance.pluginID)
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(.quaternary, in: .capsule)
-                                statusPill(for: instance, occupied: occupied)
-                            }
-                            Text(instance.workingDirectory)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                            if let occupied {
-                                Text("In use by “\(occupied.name)” (\(occupied.status.title))")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            } else if let issue = instance.capabilityIssue {
-                                Text(issue)
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("workflow-choose-agent-\(instance.id)")
-                }
-                if filtered.isEmpty {
-                    if refreshing {
-                        ProgressView("Loading Agents…")
-                    } else if available.isEmpty {
-                        emptyState.accessibilityIdentifier("workflow-agent-picker-empty")
-                    } else {
-                        ContentUnavailableView.search(text: search)
-                    }
-                }
-                if let error {
-                    Text(error).foregroundStyle(.red)
-                }
+        let currentModel = model
+        Group {
+            if isPopover {
+                popoverBody(currentModel)
+            } else {
+                sheetBody(currentModel)
             }
-            .searchable(text: $search, prompt: "Find by name, engine, directory or status")
+        }
+        .task {
+            searchFocused = true
+            await refresh()
+        }
+        .onChange(of: search) { _, _ in
+            syncHighlight(in: model)
+        }
+        .onChange(of: availableOnly) { _, _ in
+            syncHighlight(in: model)
+        }
+        .onChange(of: sameDirectoryOnly) { _, _ in
+            syncHighlight(in: model)
+        }
+        .onChange(of: selectedPluginID) { _, _ in
+            syncHighlight(in: model)
+        }
+        .onChange(of: instances.map(\.agentID)) { _, _ in
+            syncHighlight(in: model)
+        }
+        #if os(macOS)
+        .onKeyPress(.downArrow) {
+            moveHighlight(delta: 1, in: model)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveHighlight(delta: -1, in: model)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            selectHighlighted(in: model)
+        }
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+        #endif
+    }
+
+    private func popoverBody(_ currentModel: AgentWorkflowAgentPickerModel) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Choose Agent")
+                    .font(.headline)
+                Spacer()
+                Button { Task { await refresh() } } label: {
+                    Label("Refresh Agents", symbol: .arrowClockwise).labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .disabled(refreshing)
+                .help("Refresh Agents")
+                .accessibilityIdentifier("workflow-agent-picker-refresh")
+                Button { dismiss() } label: {
+                    Label("Close", symbol: .xmark).labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .help("Close")
+                .accessibilityIdentifier("workflow-agent-picker-cancel")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            searchFieldBar
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+
+            filterBar(currentModel)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+
+            Divider()
+            pickerList(currentModel)
+            footerActions
+        }
+        .frame(width: 440, height: 480)
+    }
+
+    private func sheetBody(_ currentModel: AgentWorkflowAgentPickerModel) -> some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                searchFieldBar
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+                filterBar(currentModel)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                Divider()
+                pickerList(currentModel)
+                footerActions
+            }
             .navigationTitle("Choose role's Agent")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.accessibilityIdentifier("workflow-agent-picker-cancel")
+                    Button("Cancel") { dismiss() }
+                        .accessibilityIdentifier("workflow-agent-picker-cancel")
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button { Task { await refresh() } } label: { Label("Refresh Agents", symbol: .arrowClockwise) }.disabled(refreshing)
+                    Button { Task { await refresh() } } label: {
+                        Label("Refresh Agents", symbol: .arrowClockwise)
+                    }
+                    .disabled(refreshing)
+                    .accessibilityIdentifier("workflow-agent-picker-refresh")
                 }
             }
-            .task { await refresh() }
         }
         #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 580, minHeight: 360, idealHeight: 500)
+        .frame(minWidth: 460, idealWidth: 580, minHeight: 380, idealHeight: 520)
         #endif
+    }
+
+    private var searchFieldBar: some View {
+        HStack(spacing: 6) {
+            Symbols.magnifyingglass.image
+                .foregroundStyle(.secondary)
+                .font(.caption)
+            TextField("Find by room, tab, engine or directory", text: $search)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .accessibilityIdentifier("workflow-agent-picker-search")
+            if !search.isEmpty {
+                Button { search = "" } label: {
+                    Symbols.xmarkCircleFill.image
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func filterBar(_ currentModel: AgentWorkflowAgentPickerModel) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                filterChip(
+                    title: "Available only",
+                    isSelected: availableOnly,
+                    identifier: "workflow-agent-filter-available"
+                ) {
+                    availableOnly.toggle()
+                    showUnavailableSection = !availableOnly
+                }
+                if currentModel.referenceDirectory != nil {
+                    filterChip(
+                        title: "Same dir",
+                        isSelected: sameDirectoryOnly,
+                        identifier: "workflow-agent-filter-same-dir"
+                    ) {
+                        sameDirectoryOnly.toggle()
+                    }
+                }
+                if currentModel.availablePluginIDs.count >= 2 {
+                    Divider().frame(height: 14)
+                    filterChip(
+                        title: "All engines",
+                        isSelected: selectedPluginID == nil,
+                        identifier: "workflow-agent-filter-plugin-all"
+                    ) {
+                        selectedPluginID = nil
+                    }
+                    ForEach(currentModel.availablePluginIDs, id: \.self) { pluginID in
+                        filterChip(
+                            title: pluginID,
+                            isSelected: selectedPluginID == pluginID,
+                            identifier: "workflow-agent-filter-plugin-\(pluginID)"
+                        ) {
+                            selectedPluginID = selectedPluginID == pluginID ? nil : pluginID
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func filterChip(title: String, isSelected: Bool, identifier: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(isSelected ? .semibold : .regular))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                .background(
+                    isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.12),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func pickerList(_ currentModel: AgentWorkflowAgentPickerModel) -> some View {
+        List {
+            if !currentModel.occupancyKnown {
+                HStack(spacing: 8) {
+                    Symbols.infoCircle.image
+                        .foregroundStyle(.secondary)
+                    Text(checkingOccupancy
+                        ? "Checking Agent availability… Automatic recommendations are paused; you can still choose manually."
+                        : "Agent availability is unverified. Automatic recommendations are paused; you can still choose manually.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityIdentifier("workflow-agent-picker-occupancy-unknown")
+            }
+
+            if !currentModel.recommended.isEmpty {
+                Section {
+                    ForEach(currentModel.recommended) { instance in
+                        agentRow(instance, showRoomName: true, roomDirectory: nil)
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Label("Recommended · same directory", symbol: .wandAndStars)
+                        if let dir = currentModel.referenceDisplayDirectory {
+                            Text(dir)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+            }
+
+            ForEach(currentModel.roomSections) { section in
+                Section {
+                    ForEach(section.instances) { instance in
+                        agentRow(instance, showRoomName: false, roomDirectory: section.displayDirectory)
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text(section.roomName)
+                            .font(.caption.weight(.semibold))
+                        if let dir = section.displayDirectory {
+                            Text(dir)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 4)
+                        if section.availableCount > 0 {
+                            Text("\(section.availableCount) ready")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
+                    }
+                }
+            }
+
+            if currentModel.primaryVisibleInstances.isEmpty && !currentModel.unavailableOrOccupied.isEmpty && !effectivelyShowingUnavailable {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No ready, free Agents available right now.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        Button("Show busy or in-use (\(currentModel.unavailableOrOccupied.count))") {
+                            showUnavailableSection = true
+                            availableOnly = false
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("workflow-agent-picker-show-unavailable-empty")
+                        if sameDirectoryOnly || selectedPluginID != nil || !search.isEmpty {
+                            Button("Clear filters") {
+                                search = ""
+                                sameDirectoryOnly = false
+                                selectedPluginID = nil
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("workflow-agent-picker-clear-filters")
+                        }
+                    }
+                }
+                .padding(.vertical, 6)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("workflow-agent-picker-no-available")
+            }
+
+            if !currentModel.unavailableOrOccupied.isEmpty {
+                Section {
+                    HStack {
+                        Text("Busy, in use, or unavailable · \(currentModel.unavailableOrOccupied.count)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(showUnavailableSection ? "Hide" : "Show") {
+                            showUnavailableSection.toggle()
+                            availableOnly = !showUnavailableSection
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("workflow-agent-picker-toggle-unavailable")
+                    }
+                    if effectivelyShowingUnavailable {
+                        ForEach(currentModel.unavailableOrOccupied) { instance in
+                            agentRow(instance, showRoomName: true, roomDirectory: nil)
+                        }
+                    }
+                }
+            }
+
+            if currentModel.primaryVisibleInstances.isEmpty && currentModel.unavailableOrOccupied.isEmpty {
+                if refreshing {
+                    ProgressView("Loading Agents…")
+                } else if currentModel.totalCandidateCount == 0 {
+                    ContentUnavailableView(
+                        "No more Agents available",
+                        symbol: .sparkles,
+                        description: "Start an Agent tab on this Host or use Auto-create below."
+                    )
+                    .accessibilityIdentifier("workflow-agent-picker-empty")
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("No Agents match the current filters.")
+                            .foregroundStyle(.secondary)
+                        if availableOnly || sameDirectoryOnly || selectedPluginID != nil || !search.isEmpty {
+                            Button("Clear filters") {
+                                search = ""
+                                availableOnly = false
+                                sameDirectoryOnly = false
+                                selectedPluginID = nil
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("workflow-agent-picker-clear-filters")
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+
+            if let error {
+                Text(error).foregroundStyle(.red)
+            }
+        }
+        #if os(macOS)
+        .listStyle(.inset)
+        #endif
+    }
+
+    private func agentRow(_ instance: AgentWorkflowInstance, showRoomName: Bool, roomDirectory: String?) -> some View {
+        let occupied = occupancy.occupyingRun(for: instance)
+        let isHighlighted = highlightedAgentID == instance.agentID
+        let tabTitle = AgentWorkflowRoomGroup.tabName(fromDisplayName: instance.displayName)
+        let roomTitle = AgentWorkflowRoomGroup.roomName(fromDisplayName: instance.displayName)
+        let shortenedDir = AgentWorkflowRoomGroup.shortenedDisplayPath(instance.workingDirectory, homeDirectory: homeDirectory) ?? instance.workingDirectory
+        let showDir = showRoomName || shortenedDir != roomDirectory
+        let statusLabel = statusAccessibilityLabel(for: instance, occupied: occupied)
+        var accessibilityParts = [
+            instance.displayName,
+            instance.workingDirectory,
+            instance.paneID,
+            instance.pluginID,
+            statusLabel,
+        ]
+        if let occupied {
+            accessibilityParts.append("In use by “\(occupied.name)” (\(occupied.status.title))")
+        } else if let issue = instance.capabilityIssue {
+            accessibilityParts.append(issue)
+        }
+        let combinedAccessibilityLabel = accessibilityParts.joined(separator: ", ")
+
+        return Button {
+            choose(instance)
+            dismiss()
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(showRoomName ? "\(roomTitle) · \(tabTitle)" : tabTitle)
+                        .font(.body)
+                        .lineLimit(1)
+                    Text(instance.paneID)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 4)
+                    Text(instance.pluginID)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.quaternary, in: .capsule)
+                    statusPill(for: instance, occupied: occupied)
+                }
+                if showDir {
+                    Text(shortenedDir)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if let occupied {
+                    Text("In use by “\(occupied.name)” (\(occupied.status.title))")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if let issue = instance.capabilityIssue {
+                    Text(issue)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(isHighlighted ? Color.accentColor.opacity(0.16) : nil)
+        .accessibilityLabel(combinedAccessibilityLabel)
+        .accessibilityIdentifier("workflow-choose-agent-\(instance.id)")
+    }
+
+    private func statusAccessibilityLabel(
+        for instance: AgentWorkflowInstance,
+        occupied: AgentWorkflowRunSummary?
+    ) -> String {
+        if let occupied {
+            return "In use · \(occupied.status.title)"
+        }
+        if instance.readiness != .ready {
+            return instance.readiness.shortTitle
+        }
+        if occupancy.isKnown {
+            return instance.readiness.shortTitle
+        }
+        return checkingOccupancy ? "Checking…" : "Status unverified"
+    }
+
+    @ViewBuilder
+    private var footerActions: some View {
+        if onAutoCreate != nil || onNewAgent != nil {
+            Divider()
+            HStack(spacing: 10) {
+                if let onAutoCreate {
+                    Button {
+                        dismiss()
+                        onAutoCreate()
+                    } label: {
+                        Label("Auto-create…", symbol: .sparkles)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.callout)
+                    .accessibilityIdentifier("workflow-agent-picker-autocreate")
+                }
+                if let onNewAgent {
+                    Button {
+                        dismiss()
+                        onNewAgent()
+                    } label: {
+                        Label("New Agent…", symbol: .plus)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.callout)
+                    .accessibilityIdentifier("workflow-agent-picker-new-agent")
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func syncHighlight(in currentModel: AgentWorkflowAgentPickerModel) {
+        let primary = currentModel.primaryVisibleInstances
+        if let highlightedAgentID {
+            let navigable = currentModel.keyboardNavigableInstances(includingUnavailable: effectivelyShowingUnavailable)
+            if navigable.contains(where: { $0.agentID == highlightedAgentID }) {
+                return
+            }
+        }
+        // Only auto-highlight verified primary candidates so Return never
+        // accidentally selects a busy, occupied, or unavailable Agent.
+        highlightedAgentID = primary.first?.agentID
+    }
+
+    private func moveHighlight(delta: Int, in currentModel: AgentWorkflowAgentPickerModel) {
+        let items = currentModel.keyboardNavigableInstances(includingUnavailable: effectivelyShowingUnavailable)
+        guard !items.isEmpty else {
+            highlightedAgentID = nil
+            return
+        }
+        guard
+            let current = highlightedAgentID,
+            let index = items.firstIndex(where: { $0.agentID == current }) else {
+            highlightedAgentID = delta >= 0 ? items.first?.agentID : items.last?.agentID
+            return
+        }
+        let nextIndex = (index + delta + items.count) % items.count
+        highlightedAgentID = items[nextIndex].agentID
+    }
+
+    private func selectHighlighted(in currentModel: AgentWorkflowAgentPickerModel) -> KeyPress.Result {
+        let navigable = currentModel.keyboardNavigableInstances(includingUnavailable: effectivelyShowingUnavailable)
+        let target = highlightedAgentID.flatMap { id in navigable.first { $0.agentID == id } }
+            ?? currentModel.primaryVisibleInstances.first
+        guard let target else { return .ignored }
+        choose(target)
+        dismiss()
+        return .handled
     }
 
     @ViewBuilder

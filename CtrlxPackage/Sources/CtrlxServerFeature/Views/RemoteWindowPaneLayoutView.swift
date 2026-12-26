@@ -148,8 +148,11 @@ struct RemoteWindowPaneLayoutView: View {
                     endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager),
                     paneID: pane.workspaceIdentity?.paneID,
                     openRun: {
-                        coordinator.workflowNavigation.open(.init(hostID: status.hostID, runID: status.runID, eventID: UUID()), route: connection.id)
-                        openWindow(id: "workflows")
+                        coordinator.openMainWorkflows(
+                            path: [.host(connection.id), .run(route: connection.id, hostID: status.hostID, id: status.runID)],
+                            source: .userSelection,
+                            openWindow: openWindow
+                        )
                     }
                 )
             }
@@ -260,8 +263,11 @@ struct RemoteWindowPaneLayoutView: View {
                         endpoint: .remote(connection.pairedDevice, manager: coordinator.viewerConnectionManager),
                         paneID: paneState.workspaceIdentity?.paneID,
                         openRun: {
-                            coordinator.workflowNavigation.open(.init(hostID: status.hostID, runID: status.runID, eventID: UUID()), route: connection.id)
-                            openWindow(id: "workflows")
+                            coordinator.openMainWorkflows(
+                                path: [.host(connection.id), .run(route: connection.id, hostID: status.hostID, id: status.runID)],
+                                source: .userSelection,
+                                openWindow: openWindow
+                            )
                         }
                     )
                 }

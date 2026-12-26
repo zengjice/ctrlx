@@ -76,6 +76,7 @@
                     #expect(id == primary.id)
                     response.definition = primary
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
+                case .launchCatalog: break
                 case let .save(definition, expectedRevision, _):
                     #expect(definition.id == primary.id && expectedRevision == primary.revision)
                     saves += 1
@@ -299,6 +300,8 @@
                         createdRunID = started.id
                         response.run = .init(started, currentInstances: instances)
                     }
+                case .launchCatalog:
+                    break
                 default:
                     Issue.record("Unexpected operation: \(request.operation)")
                 }
@@ -344,6 +347,8 @@
             // 2. D2: Re-selecting the SAME occupied Agent A must NOT clear the rejection banner.
             let chooseButton = try await waitForElement("workflow-role-agent-\(roleID)")
             _ = press(chooseButton)
+            let showUnavailable = try await waitForElement("workflow-agent-picker-toggle-unavailable")
+            _ = press(showUnavailable)
             let sameAgentOption = try await waitForElement("workflow-choose-agent-\(a.id)")
             _ = press(sameAgentOption)
             try await Task.sleep(for: .milliseconds(80))
@@ -1542,6 +1547,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [original, replacement], nextOffset: nil)
+                case .launchCatalog: break
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .start(_, revision, id, expires, _, bindings, _, _, _, _, _):
                     #expect(revision == saved.revision)
@@ -1583,6 +1589,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .launchCatalog: break
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     if failFirstUpload && !failedOnce {
@@ -1681,6 +1688,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .launchCatalog: break
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .run(id):
                     #expect(id == occupied.id)
@@ -1817,6 +1825,7 @@
                 switch request.operation {
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
+                case .launchCatalog: break
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case let .uploadAttachment(.image(id, name, mediaType, bytes, hash)):
                     uploaded.append(id)

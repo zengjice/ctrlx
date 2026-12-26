@@ -106,8 +106,11 @@ extension AppCoordinator {
             throw AgentWorkflowError("This Workflow is no longer available on this Host.")
         }
         orbiePanel.dismiss(restoreFocus: false)
-        workflowNavigation.path = [.host("local"), .configuration(route: "local", hostID: hostID, id: id)]
-        openWindow(id: "workflows")
+        openMainWorkflows(
+            path: [.host("local"), .configuration(route: "local", hostID: hostID, id: id)],
+            source: .userSelection,
+            openWindow: openWindow
+        )
     }
 
     func resolveOrbiterPane(_ id: String) async throws -> PaneState {

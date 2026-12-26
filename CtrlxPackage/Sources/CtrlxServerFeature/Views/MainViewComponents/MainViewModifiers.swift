@@ -87,6 +87,7 @@ struct MenuCommandsModifier: ViewModifier {
     var onShowAgentNotes: (@MainActor () -> Void)? = nil
     var onShowWorkflows: (@MainActor () -> Void)? = nil
     var reloadsBrowser = false
+    var allowsRoomContentActions = true
 
     func body(content: Content) -> some View {
         content
@@ -108,7 +109,8 @@ struct MenuCommandsModifier: ViewModifier {
                 newAgentNote: onNewAgentNote,
                 showAgentNotes: onShowAgentNotes,
                 showWorkflows: onShowWorkflows,
-                reloadsBrowser: reloadsBrowser
+                reloadsBrowser: reloadsBrowser,
+                allowsRoomContentActions: allowsRoomContentActions
             ))
     }
 }

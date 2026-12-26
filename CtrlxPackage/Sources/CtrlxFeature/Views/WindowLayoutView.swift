@@ -27,6 +27,7 @@
         @Environment(ViewerConnectionManager.self) private var connectionManager
         @Environment(\.dismiss) private var dismiss
         @Environment(\.agentWorkflowNavigation) private var workflowNavigation
+        @Environment(\.openAgentWorkflowsSheet) private var openAgentWorkflowsSheet
 
         /// The currently selected window within the session
         @State private var selectedWindowId: String?
@@ -1579,10 +1580,17 @@
                     pane.agentSession != nil, let identity = pane.workspaceIdentity,
                     let host = settings.pairedHosts.first(where: { $0.id == hostId }) {
                     ToolbarItem(placement: .topBarTrailing) {
-                        let openWorkflows: (() -> Void)? = workflowNavigation.map { navigation in
+                        let openWorkflows: (() -> Void)? = if let openAgentWorkflowsSheet {
                             {
-                                navigation.open(for: identity, route: host.id)
+                                openAgentWorkflowsSheet(host.id, identity)
                                 isKeyboardActive = false
+                            }
+                        } else {
+                            workflowNavigation.map { navigation in
+                                {
+                                    navigation.open(for: identity, route: host.id)
+                                    isKeyboardActive = false
+                                }
                             }
                         }
                         AgentWorkflowControlButton(endpoint: .remote(host, manager: connectionManager), pane: identity, openWorkflows: openWorkflows)

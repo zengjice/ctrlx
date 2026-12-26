@@ -332,14 +332,25 @@
         @Environment(\.agentModelSwitches) private var agentModelSwitches
 
         @State private var roomsNavigationPath = NavigationPath()
+        @State private var selectedTab: IOSRootTab = .rooms
         @State private var notificationNavigationIssue: String?
         @State private var showingSettings = false
         @State private var showingDashboard = false
         @State private var dashboardDestination: RoomNavigation?
         @State private var showingAttention = false
         @State private var pendingWorkflowHostRoute: String?
-        @State private var workflowNavigation = AgentWorkflowNavigation()
+        @State private var workflowNavigation: AgentWorkflowNavigation
+        @State private var agentSheetWorkflowNavigation: AgentWorkflowNavigation
+        private enum DeferredAgentSheetExternalAction: Equatable {
+            case workflow(AgentWorkflowNavigation.PendingNavigationRequest)
+            case dashboard
+            case deepLink(PushNotificationService.DeepLinkInfo)
+        }
+
+        @State private var queuedAgentSheetExternalAction: DeferredAgentSheetExternalAction?
+        @State private var pendingAgentSheetExternalAction: DeferredAgentSheetExternalAction?
         @State private var workflowDestination: RoomNavigation?
+        @State private var pendingWorkflowTabRoute: String?
         @State private var orbieChat: OrbieChatNavigation?
         @State private var pendingOrbieChat: OrbieChatNavigation?
         private enum PendingOrbieWorkflowLaunch {
@@ -353,49 +364,93 @@
 
         @State private var pushService = PushNotificationService.shared
 
+        init() {
+            let sharedUnconfirmedStarts = AgentWorkflowUnconfirmedStartStore()
+            self._workflowNavigation = State(initialValue: AgentWorkflowNavigation(
+                unconfirmedStartStore: sharedUnconfirmedStarts
+            ))
+            self._agentSheetWorkflowNavigation = State(initialValue: AgentWorkflowNavigation(
+                handoffsExternalNotificationsToParent: true,
+                unconfirmedStartStore: sharedUnconfirmedStarts
+            ))
+        }
+
+        private var workflowSummary: WorkflowEntrySummary {
+            let statuses = settings.pairedHosts.flatMap { host in
+                roomStore.rooms(for: host.id).flatMap(\.windows).flatMap(\.panes).compactMap(\.workflow)
+            }
+            return WorkflowEntrySummary(statuses: statuses)
+        }
+
         var body: some View {
-            // Wrapping the NavigationStack in a Group lets the `.sheet`
-            // modifier sit at a peer level of the navigation transition,
-            // so dismissing the Settings sheet and pushing onto the nav
-            // stack don't fight each other (avoids a sleep workaround in
-            // handleDeepLink).
-            NavigationStack(path: $roomsNavigationPath) {
-                RoomListView(
-                    navigationPath: $roomsNavigationPath,
-                    onOpenSettings: {
-                        pushService.pendingWorkflow = nil
-                        _ = pushService.consumePendingDeepLink()
-                        showingSettings = true
+            TabView(selection: $selectedTab) {
+                NavigationStack(path: $roomsNavigationPath) {
+                    RoomListView(
+                        navigationPath: $roomsNavigationPath,
+                        onOpenSettings: {
+                            pushService.pendingWorkflow = nil
+                            _ = pushService.consumePendingDeepLink()
+                            showingSettings = true
+                        },
+                        onOpenDashboard: {
+                            pushService.pendingWorkflow = nil
+                            _ = pushService.consumePendingDeepLink()
+                            showingDashboard = true
+                        },
+                        onOpenAttention: openAttention,
+                        onOpenWorkflows: {
+                            pushService.pendingWorkflow = nil
+                            _ = pushService.consumePendingDeepLink()
+                            openWorkflowsDirectly()
+                        },
+                        onOpenOrbie: { host in
+                            pushService.pendingWorkflow = nil
+                            _ = pushService.consumePendingDeepLink()
+                            orbieChat = .init(pairID: host.id)
+                        }
+                    )
+                }
+                .tabItem {
+                    Label("Rooms", symbol: .rectangleStack)
+                }
+                .tag(IOSRootTab.rooms)
+
+                IOSWorkflowsView(
+                    openSession: { destination in
+                        roomsNavigationPath = NavigationPath([destination])
+                        selectedTab = .rooms
                     },
-                    onOpenDashboard: {
-                        pushService.pendingWorkflow = nil
-                        _ = pushService.consumePendingDeepLink()
-                        showingDashboard = true
-                    },
-                    onOpenAttention: openAttention,
-                    onOpenWorkflows: {
-                        pushService.pendingWorkflow = nil
-                        _ = pushService.consumePendingDeepLink()
-                        openWorkflowsDirectly()
-                    },
-                    onOpenOrbie: { host in
-                        pushService.pendingWorkflow = nil
-                        _ = pushService.consumePendingDeepLink()
-                        orbieChat = .init(pairID: host.id)
-                    }
+                    navigation: workflowNavigation,
+                    isEmbeddedTab: true
                 )
+                .environment(\.isWorkflowWorkspaceVisible, selectedTab == .workflows)
+                .tabItem {
+                    Label("Workflows", symbol: .flowchart)
+                }
+                .badge(workflowSummary.badgeCount)
+                .tag(IOSRootTab.workflows)
+            }
+            .onChange(of: selectedTab) { _, newTab in
+                if newTab == .workflows {
+                    IOSWorkflowTabRouting.syncHostForDirectTabEntry(
+                        navigation: workflowNavigation,
+                        hosts: pairedWorkflowHosts
+                    )
+                }
             }
             .sheet(item: $orbieChat, onDismiss: {
                 if let destination = orbieSessionDestination {
                     orbieSessionDestination = nil
                     roomsNavigationPath = NavigationPath([destination])
+                    selectedTab = .rooms
                 } else if let launch = pendingOrbieWorkflowLaunch {
                     pendingOrbieWorkflowLaunch = nil
                     switch launch {
                     case .preferredHost:
                         openWorkflowsDirectly()
                     case let .destination(path):
-                        workflowNavigation.open(path: path)
+                        workflowNavigation.open(path: path, source: .userSelection)
+                        selectedTab = .workflows
                     }
                 }
                 if pushService.pendingDashboard {
@@ -448,6 +503,7 @@
                     dashboardDestination = nil
                     roomsNavigationPath = NavigationPath()
                     roomsNavigationPath.append(destination)
+                    selectedTab = .rooms
                 }
                 openWorkflowNotification()
                 completeNotificationSheetDismissal()
@@ -468,11 +524,34 @@
                 IOSPendingAttentionView(open: openAttentionItem)
                     .presentationDetents([.medium, .large])
             }
-            .sheet(isPresented: $workflowNavigation.isPresented, onDismiss: {
-                if let destination = workflowDestination {
+            .sheet(isPresented: $agentSheetWorkflowNavigation.isPresented, onDismiss: {
+                agentSheetWorkflowNavigation.transferUnconfirmedStartDrafts(to: workflowNavigation)
+                queuedAgentSheetExternalAction = nil
+                if let action = pendingAgentSheetExternalAction {
+                    pendingAgentSheetExternalAction = nil
+                    switch action {
+                    case let .workflow(handoff):
+                        selectedTab = IOSWorkflowTabRouting.completeAgentSheetExternalHandoff(
+                            handoff,
+                            agentSheetNavigation: agentSheetWorkflowNavigation,
+                            mainNavigation: workflowNavigation
+                        )
+                    case .dashboard:
+                        showingDashboard = true
+                    case let .deepLink(deepLink):
+                        pushService.pendingDeepLink = deepLink
+                    }
+                } else if let destination = workflowDestination {
                     workflowDestination = nil
                     roomsNavigationPath = NavigationPath()
                     roomsNavigationPath.append(destination)
+                    selectedTab = .rooms
+                } else if let route = pendingWorkflowTabRoute {
+                    pendingWorkflowTabRoute = nil
+                    selectedTab = IOSWorkflowTabRouting.completeAgentSheetAllWorkflows(
+                        route: route,
+                        mainNavigation: workflowNavigation
+                    )
                 }
                 if pushService.pendingDashboard {
                     openDashboardNotification()
@@ -480,8 +559,38 @@
                 openWorkflowNotification()
                 completeNotificationSheetDismissal()
             }) {
-                IOSWorkflowsView(openSession: { workflowDestination = $0 }, navigation: workflowNavigation)
-                    .presentationDetents([.large])
+                IOSWorkflowsView(
+                    openSession: { workflowDestination = $0 },
+                    navigation: agentSheetWorkflowNavigation,
+                    isEmbeddedTab: false,
+                    openAllWorkflows: { route in
+                        pendingWorkflowTabRoute = route
+                        agentSheetWorkflowNavigation.isPresented = false
+                    }
+                )
+                .presentationDetents([.large])
+            }
+            .onChange(of: agentSheetWorkflowNavigation.readyExternalNotificationHandoff) { _, _ in
+                guard let handoff = agentSheetWorkflowNavigation.consumeReadyExternalNotificationHandoff() else { return }
+                agentSheetWorkflowNavigation.transferUnconfirmedStartDrafts(to: workflowNavigation)
+                switch IOSWorkflowTabRouting.resolveAgentSheetExternalHandoff(
+                    handoff,
+                    queuedExternalAction: &queuedAgentSheetExternalAction
+                ) {
+                case let .externalAction(queued):
+                    pendingAgentSheetExternalAction = queued
+                    agentSheetWorkflowNavigation.isPresented = false
+                case let .workflow(workflowHandoff):
+                    pendingAgentSheetExternalAction = .workflow(workflowHandoff)
+                    agentSheetWorkflowNavigation.isPresented = false
+                case .ignoreUnmatchedExternalTag:
+                    break
+                }
+            }
+            .onChange(of: agentSheetWorkflowNavigation.queuedExternalNavigation == nil) { _, isCleared in
+                if isCleared, agentSheetWorkflowNavigation.readyExternalNotificationHandoff == nil {
+                    queuedAgentSheetExternalAction = nil
+                }
             }
             .task(id: pushService.pendingWorkflow) { openWorkflowNotification() }
             .onChange(of: pushService.pendingDashboard) { _, pending in
@@ -506,6 +615,16 @@
                 }
             }
             .environment(\.agentWorkflowNavigation, workflowNavigation)
+            .environment(\.openWorkflowsWindow) {
+                selectedTab = .workflows
+            }
+            .environment(\.openAgentWorkflowsSheet) { route, pane in
+                IOSWorkflowTabRouting.openAgentSheet(
+                    sheetNavigation: agentSheetWorkflowNavigation,
+                    pane: pane,
+                    route: route
+                )
+            }
         }
 
         @ViewBuilder
@@ -528,67 +647,115 @@
             }
         }
 
-        private func openWorkflowsDirectly() {
-            let hosts = settings.pairedHosts.map { host in
+        private var pairedWorkflowHosts: [(route: String, isConnected: Bool)] {
+            settings.pairedHosts.map { host in
                 (route: host.id, isConnected: connectionManager.connection(for: host.id)?.isHostConnected == true)
             }
-            workflowNavigation.openPreferredHost(hosts: hosts)
+        }
+
+        private func openWorkflowsDirectly() {
+            selectedTab = IOSWorkflowTabRouting.openWorkflowsDirectly(
+                navigation: workflowNavigation,
+                hosts: pairedWorkflowHosts
+            )
         }
 
         private func openWorkflowNotification() {
             guard let pending = pushService.pendingWorkflow else { return }
+            let pairedHostIDs = Set(settings.pairedHosts.map(\.id))
+            guard pairedHostIDs.contains(pending.pairID) else {
+                pushService.pendingWorkflow = nil
+                notificationNavigationIssue = "This notification's Host is no longer paired."
+                return
+            }
             pendingWorkflowHostRoute = nil
-            notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
             pendingOrbieChat = nil
             orbieSessionDestination = nil
             pendingOrbieWorkflowLaunch = nil
             _ = pushService.consumePendingDeepLink()
             workflowDestination = nil
+            pendingWorkflowTabRoute = nil
             dashboardDestination = nil
             if orbieChat != nil {
+                notificationSheetIsDismissing = true
                 orbieChat = nil
                 return
             }
             if showingSettings {
+                notificationSheetIsDismissing = true
                 showingSettings = false
                 return
             }
             if showingDashboard {
+                notificationSheetIsDismissing = true
                 showingDashboard = false
                 return
             }
             if showingAttention {
+                notificationSheetIsDismissing = true
                 showingAttention = false
                 return
             }
-            pushService.pendingWorkflow = nil
-            guard settings.pairedHosts.contains(where: { $0.id == pending.pairID }) else {
-                notificationNavigationIssue = "This notification's Host is no longer paired."
+            let outcome = IOSWorkflowTabRouting.routeWorkflowNotification(
+                target: pending.target,
+                pairID: pending.pairID,
+                pairedHostIDs: pairedHostIDs,
+                mainNavigation: workflowNavigation,
+                agentSheetNavigation: agentSheetWorkflowNavigation
+            )
+            if outcome.replacesQueuedExternalAction {
+                queuedAgentSheetExternalAction = nil
+            }
+            if outcome.consumePending {
+                pushService.pendingWorkflow = nil
+            }
+            if outcome.dismissAgentSheet {
+                notificationSheetIsDismissing = true
+                agentSheetWorkflowNavigation.isPresented = false
                 return
             }
-            workflowNavigation.open(pending.target, route: pending.pairID)
+            if let issue = outcome.issue {
+                notificationNavigationIssue = issue
+                return
+            }
+            if let tab = outcome.tab {
+                selectedTab = tab
+            }
         }
 
         private func openDashboardNotification() {
             pendingWorkflowHostRoute = nil
-            notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
             pendingOrbieChat = nil
             orbieSessionDestination = nil
             pendingOrbieWorkflowLaunch = nil
             _ = pushService.consumePendingDeepLink()
             if orbieChat != nil {
+                notificationSheetIsDismissing = true
                 orbieChat = nil
                 return
             }
             if showingAttention {
+                notificationSheetIsDismissing = true
                 showingAttention = false
                 return
             }
-            if workflowNavigation.isPresented {
-                workflowNavigation.isPresented = false
+            switch IOSWorkflowTabRouting.routeNonWorkflowInterruption(
+                tag: "dashboard",
+                agentSheetNavigation: agentSheetWorkflowNavigation
+            ) {
+            case .queuedInBlockingAgentSheet:
+                pushService.pendingDashboard = false
+                queuedAgentSheetExternalAction = .dashboard
                 return
+            case .dismissCleanAgentSheet:
+                notificationSheetIsDismissing = true
+                agentSheetWorkflowNavigation.isPresented = false
+                return
+            case .proceedImmediately:
+                break
             }
             if showingSettings {
+                notificationSheetIsDismissing = true
                 showingSettings = false
                 return
             }
@@ -636,15 +803,31 @@
         private func openPendingWorkflowHost() {
             guard let route = pendingWorkflowHostRoute else { return }
             pendingWorkflowHostRoute = nil
-            guard settings.pairedHosts.contains(where: { $0.id == route }) else {
-                notificationNavigationIssue = "This Host is no longer paired."
+            let result = IOSWorkflowTabRouting.openWorkflowHost(
+                route: route,
+                pairedHostIDs: Set(settings.pairedHosts.map(\.id)),
+                navigation: workflowNavigation
+            )
+            if let issue = result.issue {
+                notificationNavigationIssue = issue
                 return
             }
-            workflowNavigation.openHost(route: route)
+            if let tab = result.tab {
+                selectedTab = tab
+            }
         }
 
         /// Open the exact Host pane once its session metadata is available.
         private func handleDeepLink(_ deepLink: PushNotificationService.DeepLinkInfo) async {
+            if
+                IOSWorkflowTabRouting.routeNonWorkflowInterruption(
+                    tag: "deep-link",
+                    agentSheetNavigation: agentSheetWorkflowNavigation
+                ) == .queuedInBlockingAgentSheet {
+                let deferred = pushService.consumePendingDeepLink() ?? deepLink
+                queuedAgentSheetExternalAction = .deepLink(deferred)
+                return
+            }
             pendingOrbieChat = nil
             pendingWorkflowHostRoute = nil
             notificationSheetIsDismissing = notificationSheetIsDismissing || hasPresentedNotificationSheet
@@ -653,10 +836,11 @@
             orbieChat = nil
             dashboardDestination = nil
             workflowDestination = nil
+            pendingWorkflowTabRoute = nil
             showingSettings = false
             showingDashboard = false
             showingAttention = false
-            workflowNavigation.isPresented = false
+            agentSheetWorkflowNavigation.isPresented = false
             notificationNavigationIssue = nil
 
             let result: Result<RoomNavigation, NotificationNavigation.Issue>
@@ -690,6 +874,7 @@
                     }
                 } else {
                     roomsNavigationPath = NavigationPath([destination])
+                    selectedTab = .rooms
                 }
             case let .failure(issue):
                 Logger(label: "com.jicezeng.ctrlx.notificationnavigation").warning("Notification navigation failed", metadata: [
@@ -706,7 +891,7 @@
         }
 
         private var hasPresentedNotificationSheet: Bool {
-            orbieChat != nil || showingSettings || showingDashboard || showingAttention || workflowNavigation.isPresented
+            orbieChat != nil || showingSettings || showingDashboard || showingAttention || agentSheetWorkflowNavigation.isPresented
         }
 
         private func completeNotificationSheetDismissal() {

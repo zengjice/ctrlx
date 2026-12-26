@@ -7,6 +7,8 @@
     struct IOSWorkflowsView: View {
         let openSession: (RoomNavigation) -> Void
         let navigation: AgentWorkflowNavigation
+        var isEmbeddedTab = false
+        var openAllWorkflows: ((String) -> Void)?
         @Environment(RoomStore.self) private var roomStore
         @Environment(ViewerConnectionManager.self) private var connections
         @Environment(IOSFileBrowserWorkspaceStore.self) private var workspaces
@@ -16,16 +18,24 @@
         @State private var opening = false
 
         var body: some View {
-            AgentWorkflowsView(endpoints: endpoints, openAgent: openAgent, createAgent: createAgent, close: { dismiss() }, navigation: navigation)
-                .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
-                .preferredColorScheme(settings.appearanceMode.colorScheme)
-                .alert("Could not open Agent", isPresented: Binding(get: { error != nil }, set: {
-                    if !$0 {
-                        error = nil
-                    }
-                })) {
-                    Button("OK") { error = nil }
-                } message: { Text(error ?? "") }
+            AgentWorkflowsView(
+                endpoints: endpoints,
+                openAgent: openAgent,
+                createAgent: createAgent,
+                close: isEmbeddedTab ? nil : { dismiss() },
+                navigation: navigation,
+                isEmbeddedTab: isEmbeddedTab,
+                openAllWorkflows: openAllWorkflows
+            )
+            .environment(\.agentChatVoiceCorrection, settings.voiceCorrection)
+            .preferredColorScheme(settings.appearanceMode.colorScheme)
+            .alert("Could not open Agent", isPresented: Binding(get: { error != nil }, set: {
+                if !$0 {
+                    error = nil
+                }
+            })) {
+                Button("OK") { error = nil }
+            } message: { Text(error ?? "") }
         }
 
         private func endpoints() -> [AgentWorkflowEndpoint] {
@@ -50,7 +60,9 @@
                         throw AgentWorkflowError("Waiting for the Host’s current terminal layout. Try again.")
                     }
                     openSession(destination)
-                    dismiss()
+                    if !isEmbeddedTab {
+                        dismiss()
+                    }
                 } catch { self.error = error.localizedDescription }
             }
         }

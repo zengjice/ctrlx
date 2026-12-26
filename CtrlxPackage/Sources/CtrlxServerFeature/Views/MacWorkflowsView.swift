@@ -25,12 +25,11 @@
                 openAgent: openAgent,
                 createAgent: createAgent,
                 close: close ?? { dismissWindow(id: "workflows") },
-                navigation: navigation ?? coordinator.workflowNavigation,
+                navigation: navigation ?? coordinator.standaloneWorkflowNavigation,
                 usesSplitView: isStandalone,
                 openAllWorkflows: isStandalone ? nil : { route in
-                    coordinator.workflowNavigation.openHost(route: route)
                     close?()
-                    openWindow(id: "workflows")
+                    coordinator.openMainWorkflows(route: route, source: .userSelection, openWindow: openWindow)
                 }
             )
             .environment(\.agentChatVoiceCorrection, coordinator.settings.voiceCorrection)
@@ -85,6 +84,7 @@
                         if let owner {
                             openWindow(id: "detached-terminal", value: owner)
                         } else {
+                            coordinator.mainSidebarTab = .rooms
                             openWindow(id: "panes")
                         }
                     }
@@ -95,22 +95,54 @@
 
     @MainActor
     struct MacAgentWorkflowsButton: View {
+        @Environment(AppCoordinator.self) private var coordinator
         let endpoint: AgentWorkflowEndpoint
         let pane: WorkspacePaneIdentity
         @State private var showing = false
-        @State private var navigation = AgentWorkflowNavigation()
+        @State private var navigation: AgentWorkflowNavigation?
 
         var body: some View {
             AgentWorkflowControlButton(endpoint: endpoint, pane: pane) {
+                let nav = navigation ?? AgentWorkflowNavigation(
+                    unconfirmedStartStore: coordinator.unconfirmedWorkflowStartStore
+                )
+                navigation = nav
                 if !showing {
-                    navigation.open(for: pane, route: endpoint.id)
+                    nav.open(for: pane, route: endpoint.id)
                 }
                 showing.toggle()
             }
             .popover(isPresented: $showing, arrowEdge: .bottom) {
-                MacWorkflowsView(navigation: navigation, close: { showing = false })
-                    .frame(width: 560, height: 600)
+                if let navigation {
+                    MacWorkflowsView(navigation: navigation, close: { showing = false })
+                        .frame(width: 560, height: 600)
+                }
             }
+        }
+    }
+
+    @MainActor
+    public extension AppCoordinator {
+        func openMainWorkflows(
+            path: [AgentWorkflowNavigation.Destination]? = nil,
+            route: String? = nil,
+            source: AgentWorkflowNavigation.PendingNavigationRequest.Source = .userSelection,
+            openWindow: OpenWindowAction
+        ) {
+            prepareMainWorkflowsNavigation(path: path, route: route, source: source)
+            NSApp?.setActivationPolicy(.regular)
+            openWindow(id: "panes")
+            MenuBarExtraView.bringAppToFront()
+        }
+
+        func openStandaloneWorkflows(openWindow: OpenWindowAction) {
+            if standaloneWorkflowNavigation.path.isEmpty {
+                let initialRoute = workflowNavigation.path.first?.route ?? "local"
+                standaloneWorkflowNavigation.applyNavigationImmediately(to: [.host(initialRoute)])
+            }
+            NSApp?.setActivationPolicy(.regular)
+            openWindow(id: "workflows")
+            MenuBarExtraView.bringAppToFront()
         }
     }
 #endif

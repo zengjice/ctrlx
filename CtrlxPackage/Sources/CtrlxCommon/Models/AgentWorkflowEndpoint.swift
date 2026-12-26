@@ -13,6 +13,20 @@ extension EnvironmentValues {
     }
 }
 
+/// Error thrown before a workflow request is sent to the Host (offline, not ready,
+/// unsupported protocol, client-side validation, or encoded size limit).
+public struct AgentWorkflowPreflightError: LocalizedError, Equatable, Sendable {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public var errorDescription: String? {
+        message
+    }
+}
+
 /// Mac Host and both Viewers share the same operator API. The route ID belongs
 /// to the client; response.hostID is the durable identity used for mutations.
 @MainActor
@@ -65,7 +79,7 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.perform = perform
     }
 
-    public func request(_ operation: ManageAgentWorkflows.Operation, hostID: UUID? = nil) async throws -> AgentWorkflowResponse {
+    func prepareCommand(_ operation: ManageAgentWorkflows.Operation, hostID: UUID? = nil) throws -> ManageAgentWorkflows {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Its workflows continue there.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host's workflow information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to manage Agent workflows.") }
@@ -89,11 +103,20 @@ public struct AgentWorkflowEndpoint: Identifiable {
         guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
             throw AgentWorkflowError("The workflow request is too large.")
         }
+        return command
+    }
+
+    func sendPreparedCommand(_ command: ManageAgentWorkflows, hostID: UUID? = nil) async throws -> AgentWorkflowResponse {
         let response = try await perform(command)
         guard response.version == AgentWorkflowWire.version, hostID == nil || response.hostID == hostID else {
             throw AgentWorkflowError("The Host or workflow protocol changed. Reload before continuing.")
         }
         return response
+    }
+
+    public func request(_ operation: ManageAgentWorkflows.Operation, hostID: UUID? = nil) async throws -> AgentWorkflowResponse {
+        let command = try prepareCommand(operation, hostID: hostID)
+        return try await sendPreparedCommand(command, hostID: hostID)
     }
 
     public static func remote(_ host: PairedHost, manager: ViewerConnectionManager?) -> Self {

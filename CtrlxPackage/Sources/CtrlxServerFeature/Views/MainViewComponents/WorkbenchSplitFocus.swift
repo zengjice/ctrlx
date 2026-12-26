@@ -4,6 +4,7 @@ import SwiftUI
 /// Observe clicks without consuming them, including native terminal and browser views.
 struct WorkbenchSplitFocus: NSViewRepresentable {
     let tabs: RoomFileTabsState
+    var isEnabled = true
     var onInteraction: () -> Void = { }
 
     func makeNSView(context: Context) -> WorkbenchSplitFocusView {
@@ -12,6 +13,7 @@ struct WorkbenchSplitFocus: NSViewRepresentable {
 
     func updateNSView(_ view: WorkbenchSplitFocusView, context: Context) {
         view.tabs = tabs
+        view.isEnabled = isEnabled
         view.onInteraction = onInteraction
     }
 
@@ -23,6 +25,7 @@ struct WorkbenchSplitFocus: NSViewRepresentable {
 @MainActor
 final class WorkbenchSplitFocusView: NSView {
     weak var tabs: RoomFileTabsState?
+    var isEnabled = true
     var onInteraction: () -> Void = { }
     private var monitor: Any?
 
@@ -41,7 +44,7 @@ final class WorkbenchSplitFocusView: NSView {
     }
 
     func record(_ event: NSEvent) {
-        guard let tabs, event.window === window, !isHiddenOrHasHiddenAncestor else { return }
+        guard isEnabled, let tabs, event.window === window, !isHiddenOrHasHiddenAncestor else { return }
         let point = convert(event.locationInWindow, from: nil)
         guard bounds.contains(point) else { return }
         onInteraction()
