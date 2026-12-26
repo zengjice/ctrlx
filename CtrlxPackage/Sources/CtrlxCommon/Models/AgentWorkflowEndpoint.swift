@@ -22,6 +22,8 @@ public struct AgentWorkflowEndpoint: Identifiable {
     private let connected: @MainActor @Sendable () -> Bool
     private let supported: @MainActor @Sendable () -> Bool
     private let ready: @MainActor @Sendable () -> Bool
+    private let supportsDirectoryGuardCheck: @MainActor @Sendable () -> Bool
+    private let hostHomeDirectoryProvider: @MainActor @Sendable () -> String?
     private let perform: @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
 
     public var isConnected: Bool {
@@ -36,11 +38,21 @@ public struct AgentWorkflowEndpoint: Identifiable {
         isConnected && ready()
     }
 
+    public var supportsDirectoryGuard: Bool {
+        supportsDirectoryGuardCheck()
+    }
+
+    public var hostHomeDirectory: String? {
+        hostHomeDirectoryProvider()
+    }
+
     public init(
         id: String, name: String,
         connected: @escaping @MainActor @Sendable () -> Bool,
         supported: @escaping @MainActor @Sendable () -> Bool,
         ready: @escaping @MainActor @Sendable () -> Bool = { true },
+        supportsDirectoryGuard: @escaping @MainActor @Sendable () -> Bool = { true },
+        hostHomeDirectory: @escaping @MainActor @Sendable () -> String? = { nil },
         perform: @escaping @MainActor @Sendable (ManageAgentWorkflows) async throws -> AgentWorkflowResponse
     ) {
         self.id = id
@@ -48,6 +60,8 @@ public struct AgentWorkflowEndpoint: Identifiable {
         self.connected = connected
         self.supported = supported
         self.ready = ready
+        self.supportsDirectoryGuardCheck = supportsDirectoryGuard
+        self.hostHomeDirectoryProvider = hostHomeDirectory
         self.perform = perform
     }
 
@@ -55,12 +69,25 @@ public struct AgentWorkflowEndpoint: Identifiable {
         guard isConnected else { throw AgentWorkflowError("The Host is offline. Its workflows continue there.") }
         guard isReady else { throw AgentWorkflowError("Waiting for the Host's workflow information.") }
         guard isSupported else { throw AgentWorkflowError("Update the Host Mac to manage Agent workflows.") }
+        if case let .save(definition, _, clearWorkingDirectory) = operation {
+            let (normalized, clearedByBlank) = definition.normalizingWorkingDirectoryForSave()
+            if !supportsDirectoryGuard, normalized.workingDirectory != nil || clearedByBlank || clearWorkingDirectory == true {
+                throw AgentWorkflowError("Update CtrlX on the Host Mac to save a workflow target working directory.")
+            }
+            guard !(clearWorkingDirectory == true && normalized.workingDirectory != nil) else {
+                throw AgentWorkflowError("Cannot both set and clear a workflow target working directory.")
+            }
+            try AgentWorkflowWire.validate(normalized)
+        }
+        if
+            case let .start(_, _, _, _, _, _, _, _, _, allowDirectoryMismatch, confirmedDirectoryFingerprint) = operation,
+            !supportsDirectoryGuard,
+            allowDirectoryMismatch == true || confirmedDirectoryFingerprint != nil {
+            throw AgentWorkflowError("Update CtrlX on the Host Mac to confirm cross-directory workflow starts.")
+        }
         let command = ManageAgentWorkflows(operation, expectedHostID: hostID)
         guard try JSONEncoder().encode(command).count <= command.maximumEncodedBytes else {
             throw AgentWorkflowError("The workflow request is too large.")
-        }
-        if case let .save(definition, _) = operation {
-            try AgentWorkflowWire.validate(definition)
         }
         let response = try await perform(command)
         guard response.version == AgentWorkflowWire.version, hostID == nil || response.hostID == hostID else {
@@ -75,7 +102,9 @@ public struct AgentWorkflowEndpoint: Identifiable {
             id: host.id, name: host.displayName,
             connected: { connection?.isHostConnected == true },
             supported: { connection?.relayClient.hostAgentWorkflowVersion == AgentWorkflowWire.version },
-            ready: { connection?.relayClient.hasReceivedSessionState == true }
+            ready: { connection?.relayClient.hasReceivedSessionState == true },
+            supportsDirectoryGuard: { connection?.relayClient.hostSupportsWorkflowDirectoryGuard == true },
+            hostHomeDirectory: { connection?.relayClient.hostHomeDirectory }
         ) { command in
             guard let connection else { throw ViewerRelayClientError.notConnected }
             let response = try await connection.relayClient.sendCommand(command, paneId: "", timeout: 30).get()
@@ -466,7 +495,9 @@ extension AgentWorkflowResponse {
         guard let run, run.summary.status == .paused else { return nil }
         let ids = backgroundResultInvocationIDs ?? []
         return run.nodes.compactMap(\.invocation).first {
-            $0.round == run.summary.round && $0.status == .uncertain && ids.contains($0.id)
+            $0.round == run.summary.round
+                && [.uncertain, .running].contains($0.status)
+                && ids.contains($0.id)
         }
     }
 }

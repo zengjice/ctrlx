@@ -123,6 +123,65 @@ struct RoomWorkflowPresentationTests {
         let selected4 = RoomWorkflowPresentation.displayedStatuses(for: reversed ? Array(pair4.reversed()) : pair4)
         #expect(selected4.count == 1)
         #expect(selected4.first?.needsAttention == true)
+
+        // 5. Waiting on background vs regular running -> Waiting on background wins (still blue / not needsAttention);
+        //    May be stuck vs Waiting on background -> May be stuck wins; Needs attention vs Waiting on background -> Needs attention wins.
+        var bgCall = AgentWorkflowInvocation(
+            id: UUID(), nodeID: devNode.id, round: 1,
+            delivery: .init(runID: run.id, round: 1, invocationID: UUID(), toAgentID: dev.id, sources: [], input: .init()),
+            createdAt: Date()
+        )
+        bgCall.instance = dev
+        bgCall.status = .running
+        bgCall.nativeTurnID = "t-bg"
+        var plainCall = AgentWorkflowInvocation(
+            id: UUID(), nodeID: revNode.id, round: 1,
+            delivery: .init(runID: run.id, round: 1, invocationID: UUID(), toAgentID: rev.id, sources: [], input: .init()),
+            createdAt: Date()
+        )
+        plainCall.instance = rev
+        plainCall.status = .running
+        plainCall.nativeTurnID = "t-plain"
+        run.invocations = [bgCall, plainCall]
+        let bgAndRegular = AgentWorkflowPaneStatus.presentations(
+            runs: [run], hostID: hostID, attentionRunIDs: [], backgroundWaitingInvocationIDs: [bgCall.id]
+        )
+        let pair5 = [
+            makePane(dev, workflow: bgAndRegular[dev.workspacePane]),
+            makePane(rev, workflow: bgAndRegular[rev.workspacePane]),
+        ]
+        let selected5 = RoomWorkflowPresentation.displayedStatuses(for: reversed ? Array(pair5.reversed()) : pair5)
+        #expect(selected5.count == 1)
+        #expect(selected5.first?.waitingForBackgroundWork == true)
+        #expect(selected5.first?.needsAttention == false)
+
+        run.invocations = [bgCall, stalledCall]
+        let bgAndStalled = AgentWorkflowPaneStatus.presentations(
+            runs: [run], hostID: hostID, attentionRunIDs: [], backgroundWaitingInvocationIDs: [bgCall.id]
+        )
+        let pair6 = [
+            makePane(dev, workflow: bgAndStalled[dev.workspacePane]),
+            makePane(rev, workflow: bgAndStalled[rev.workspacePane]),
+        ]
+        let selected6 = RoomWorkflowPresentation.displayedStatuses(for: reversed ? Array(pair6.reversed()) : pair6)
+        #expect(selected6.count == 1)
+        #expect(selected6.first?.stalled == true)
+
+        // R6: `.finishing` run waiting on background still ranks above regular pane and reports "Waiting on background".
+        var finishingRun = run
+        finishingRun.status = .finishing
+        finishingRun.invocations = [bgCall, plainCall]
+        let finishingBg = AgentWorkflowPaneStatus.presentations(
+            runs: [finishingRun], hostID: hostID, attentionRunIDs: [], backgroundWaitingInvocationIDs: [bgCall.id]
+        )
+        let pair7 = [
+            makePane(dev, workflow: finishingBg[dev.workspacePane]),
+            makePane(rev, workflow: finishingBg[rev.workspacePane]),
+        ]
+        let selected7 = RoomWorkflowPresentation.displayedStatuses(for: reversed ? Array(pair7.reversed()) : pair7)
+        #expect(selected7.count == 1)
+        #expect(selected7.first?.waitingForBackgroundWork == true)
+        #expect(selected7.first?.title == "Waiting on background")
     }
 
     @Test("Distinct active runs stay separate and terminal runs are filtered out")

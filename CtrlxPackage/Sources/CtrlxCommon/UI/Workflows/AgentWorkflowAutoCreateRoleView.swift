@@ -7,6 +7,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
     let hostID: UUID
     let role: AgentWorkflowParticipant
     let initial: AgentWorkflowAgentLaunchSpec?
+    var workflowWorkingDirectory: String?
     var allowsRemoval = true
     let onSave: (AgentWorkflowAgentLaunchSpec?) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -32,6 +33,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
         hostID: UUID,
         role: AgentWorkflowParticipant,
         initial: AgentWorkflowAgentLaunchSpec?,
+        workflowWorkingDirectory: String? = nil,
         allowsRemoval: Bool = true,
         onSave: @escaping (AgentWorkflowAgentLaunchSpec?) -> Void
     ) {
@@ -39,6 +41,7 @@ struct AgentWorkflowAutoCreateRoleView: View {
         self.hostID = hostID
         self.role = role
         self.initial = initial
+        self.workflowWorkingDirectory = workflowWorkingDirectory
         self.allowsRemoval = allowsRemoval
         self.onSave = onSave
         self._pluginID = State(initialValue: initial?.pluginID ?? "")
@@ -90,12 +93,19 @@ struct AgentWorkflowAutoCreateRoleView: View {
         )
     }
 
+    private var normalizedWorkflowDirectory: String? {
+        guard let trimmed = workflowWorkingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     private var validationError: String? {
         guard let spec = builtSpec else {
             return "Choose an Agent engine."
         }
         do {
-            try spec.validate()
+            try spec.validate(fallbackWorkingDirectory: normalizedWorkflowDirectory)
             return nil
         } catch {
             return error.localizedDescription
@@ -194,8 +204,13 @@ struct AgentWorkflowAutoCreateRoleView: View {
                     case .followBoundRole:
                         TextField("Working directory override (optional)", text: $workingDirectory)
                             .accessibilityIdentifier("workflow-autocreate-directory")
-                        Text("Creates a fresh Agent tab in the bound role's Room and working directory when this role is first reached. The tab stays open after the run finishes.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        if let target = normalizedWorkflowDirectory {
+                            Text("Defaults to the workflow target directory (\(target)) unless overridden above. Creates a fresh Agent tab in the bound role's Room.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Creates a fresh Agent tab in the bound role's Room and working directory when this role is first reached. The tab stays open after the run finishes.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     case .existingRoom:
                         Picker("Target Room", selection: $session) {
                             Text("Choose a Room").tag(AgentWorkflowSessionReference?.none)
@@ -209,15 +224,28 @@ struct AgentWorkflowAutoCreateRoleView: View {
                         .accessibilityIdentifier("workflow-autocreate-room")
                         TextField("Working directory override (optional)", text: $workingDirectory)
                             .accessibilityIdentifier("workflow-autocreate-directory")
-                        Text("Creates a fresh Agent tab inside the selected Room when this role is first reached.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        if let target = normalizedWorkflowDirectory {
+                            Text("Defaults to the workflow target directory (\(target)) inside the selected Room unless overridden above.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Creates a fresh Agent tab inside the selected Room when this role is first reached.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     case .newRoom:
                         TextField("Room name (optional)", text: $roomName)
                             .accessibilityIdentifier("workflow-autocreate-room-name")
-                        TextField("Working directory", text: $workingDirectory)
-                            .accessibilityIdentifier("workflow-autocreate-directory")
-                        Text("Creates a new Room and Agent tab in this directory when this role is first reached.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        TextField(
+                            normalizedWorkflowDirectory == nil ? "Working directory" : "Working directory (defaults to workflow target)",
+                            text: $workingDirectory
+                        )
+                        .accessibilityIdentifier("workflow-autocreate-directory")
+                        if let target = normalizedWorkflowDirectory {
+                            Text("Leaves room creation in the workflow target directory (\(target)) when blank.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Creates a new Room and Agent tab in this directory when this role is first reached.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
 

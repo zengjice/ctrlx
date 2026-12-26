@@ -152,6 +152,9 @@ struct AgentWorkflowDiagram: View {
             if invocation.status == .running, invocation.stalledSince != nil {
                 return "May be stuck"
             }
+            if [.running, .finishing].contains(state.summary.status), invocation.status == .running, invocation.waitingForBackgroundWork == true {
+                return "Waiting on background"
+            }
             return invocation.status.title
         }
         if state.summary.status.isTerminal {

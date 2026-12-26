@@ -11,7 +11,8 @@ struct AgentWorkflowExecution: Sendable {
         instances: [AgentWorkflowInstance],
         id: UUID = UUID(),
         now: Date,
-        authorizationExpiresAt: Date
+        authorizationExpiresAt: Date,
+        pinnedAutoCreateDirectories: [UUID: String]? = nil
     ) throws {
         try definition.validate()
         var definition = definition.resolvingAgents(in: instances)
@@ -50,13 +51,15 @@ struct AgentWorkflowExecution: Sendable {
                 throw AgentWorkflowStartRejection("\(instance.displayName): \(issue)")
             }
         }
-        self.run = AgentWorkflowRun(
+        var newRun = AgentWorkflowRun(
             id: id,
             definition: definition,
             instances: instances,
             createdAt: now,
             authorizationExpiresAt: authorizationExpiresAt
         )
+        newRun.pinnedAutoCreateDirectories = pinnedAutoCreateDirectories?.isEmpty == false ? pinnedAutoCreateDirectories : nil
+        self.run = newRun
     }
 
     init(validating run: AgentWorkflowRun) throws {
@@ -637,7 +640,12 @@ struct AgentWorkflowExecution: Sendable {
 
     /// A verified failure remains authoritative after a later turn requests completion.
     mutating func failContinuation(
-        invocationID: UUID, instance: AgentWorkflowInstance, turn: AgentWorkflowStepTurn, reason: String, interrupted: Bool = false
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        turn: AgentWorkflowStepTurn,
+        reason: String,
+        interrupted: Bool = false,
+        hasUnresolvedBackgroundTurn: Bool = false
     ) throws {
         let index = try index(of: invocationID)
         let invocation = run.invocations[index]
@@ -645,7 +653,11 @@ struct AgentWorkflowExecution: Sendable {
             let bound = run.instance(for: invocation), bound.agentID == instance.agentID,
             bound.pluginID == instance.pluginID, bound.workspacePane.isSamePane(as: instance.workspacePane),
             invocation.nativeTurnID != nil, [.running, .uncertain].contains(invocation.status),
-            run.acceptsStepContinuation(for: invocation, submittedText: turn.prompt) else {
+            run.acceptsStepContinuation(
+                for: invocation,
+                submittedText: turn.prompt,
+                hasUnresolvedBackgroundTurn: hasUnresolvedBackgroundTurn
+            ) else {
             throw AgentWorkflowError("The failed continuation does not belong to this workflow task.")
         }
         var failedTurn = turn
@@ -661,9 +673,16 @@ struct AgentWorkflowExecution: Sendable {
     }
 
     /// Human turns are observed, not treated as new workflow deliveries.
+    /// Returns `true` when the turn was accepted and updated the step; `false` when ignored.
+    @discardableResult
     mutating func observeStepTurn(
-        invocationID: UUID, instance: AgentWorkflowInstance, turn: AgentWorkflowStepTurn, confirmsContinuation: Bool = false, allowingTerminal: Bool = false
-    ) throws {
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        turn: AgentWorkflowStepTurn,
+        confirmsContinuation: Bool = false,
+        allowingTerminal: Bool = false,
+        hasUnresolvedBackgroundTurn: Bool = false
+    ) throws -> Bool {
         let index = try index(of: invocationID)
         let invocation = run.invocations[index]
         guard
@@ -673,9 +692,13 @@ struct AgentWorkflowExecution: Sendable {
         }
         guard
             !run.status.isTerminal || allowingTerminal, [.running, .uncertain].contains(invocation.status),
-            run.acceptsStepContinuation(for: invocation, submittedText: turn.prompt),
+            run.acceptsStepContinuation(
+                for: invocation,
+                submittedText: turn.prompt,
+                hasUnresolvedBackgroundTurn: hasUnresolvedBackgroundTurn
+            ),
             run.isMultiTurnStep(for: invocation) || bound.matchesBinding(instance),
-            invocation.nativeTurnID != nil, invocation.stepTurn?.completionRequested != true else { return }
+            invocation.nativeTurnID != nil, invocation.stepTurn?.completionRequested != true else { return false }
         if invocation.stepTurn?.id == turn.id {
             guard invocation.stepTurn?.transcriptPath == turn.transcriptPath else {
                 throw AgentWorkflowError("The native turn changed its transcript path.")
@@ -712,6 +735,7 @@ struct AgentWorkflowExecution: Sendable {
             run.invocations[index].interruptionContinued = true
         }
         changed()
+        return true
     }
 
     mutating func beginContinuation(_ expected: AgentWorkflowInvocation, instance: AgentWorkflowInstance, now: Date) throws {
@@ -793,6 +817,11 @@ struct AgentWorkflowExecution: Sendable {
         let invocation = run.invocations[index]
         guard !run.definition.requiresApproval(invocation.nodeID) else {
             throw AgentWorkflowError("Protected approval actions cannot receive progress check-ins. Check the Agent tab directly.")
+        }
+        guard
+            run.finishRequest?.invocationID != invocationID,
+            run.loopExitRequest?.invocationID != invocationID else {
+            throw AgentWorkflowError("This step already requested workflow completion or loop exit. Pause the workflow to review its saved reply instead.")
         }
         guard !prompt.isEmpty else {
             throw AgentWorkflowError("The progress check-in prompt cannot be empty.")
@@ -888,12 +917,11 @@ struct AgentWorkflowExecution: Sendable {
     @discardableResult
     mutating func markStalled(invocationID: UUID, reason: String, since: Date) -> Bool {
         guard
-            run.status == .running,
+            [.running, .finishing].contains(run.status),
             let index = run.invocations.firstIndex(where: { $0.id == invocationID }),
             run.invocations[index].round == run.round,
             run.invocations[index].status == .running,
             run.invocations[index].stepTurn?.stopped != true,
-            run.invocations[index].stepTurn?.completionRequested != true,
             run.invocations[index].hasAskedQuestion != true else { return false }
         let targetSince = run.invocations[index].stalledSince ?? since
         guard run.invocations[index].stalledSince != targetSince || run.invocations[index].stallReason != reason else {
@@ -946,6 +974,23 @@ struct AgentWorkflowExecution: Sendable {
         run.invocations[index].stalledSince = nil
         run.invocations[index].stallReason = nil
         changed()
+    }
+
+    mutating func clearResolvedQuestion(instance: AgentWorkflowInstance) {
+        guard
+            !run.status.isTerminal,
+            run.instances.contains(where: { $0.matchesBinding(instance) }) else { return }
+        var cleared = false
+        for index in run.invocations.indices where
+            run.invocations[index].delivery.toAgentID == instance.id
+            && [.writing, .awaitingAcceptance, .running].contains(run.invocations[index].status)
+            && run.invocations[index].hasAskedQuestion == true {
+            run.invocations[index].hasAskedQuestion = nil
+            cleared = true
+        }
+        if cleared {
+            changed()
+        }
     }
 
     mutating func waitForResult(invocationID: UUID, turnID: String?, reason: String) {
@@ -1263,10 +1308,32 @@ struct AgentWorkflowExecution: Sendable {
         changed()
     }
 
+    static func verifyPinnedDirectory(
+        roleName: String,
+        actualDirectory: String?,
+        pinnedDirectory: String?,
+        homeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path
+    ) throws {
+        guard let pinned = pinnedDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !pinned.isEmpty else {
+            return
+        }
+        let expectedNorm = AgentWorkflowDirectoryPath.normalize(pinned, homeDirectory: homeDirectory)
+        guard
+            let actual = actualDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !actual.isEmpty else {
+            throw AgentWorkflowError("\(roleName): Could not verify the auto-created Agent's working directory against the pinned start directory '\(pinned)'.")
+        }
+        let actualNorm = AgentWorkflowDirectoryPath.normalize(actual, homeDirectory: homeDirectory)
+        guard actualNorm == expectedNorm else {
+            throw AgentWorkflowError("\(roleName): The auto-created Agent is in '\(actual)' instead of the pinned start directory '\(pinned)'. Adjust its directory or start a new run.")
+        }
+    }
+
     mutating func bindProvisionedRole(
         roleID: UUID,
         instance: AgentWorkflowInstance,
-        launchedModelSelection: AgentModelSelection? = nil
+        launchedModelSelection: AgentModelSelection? = nil,
+        homeDirectory: String? = FileManager.default.homeDirectoryForCurrentUser.path
     ) throws {
         guard run.status == .running else {
             throw AgentWorkflowError("Only a running workflow can bind an auto-created Agent.")
@@ -1277,6 +1344,13 @@ struct AgentWorkflowExecution: Sendable {
         guard run.definition.agentLaunchSpecs?[roleID] != nil else {
             throw AgentWorkflowError("This role is not configured for runtime auto-creation.")
         }
+        let roleName = run.definition.agents.first { $0.id == roleID }?.name ?? instance.displayName
+        try Self.verifyPinnedDirectory(
+            roleName: roleName,
+            actualDirectory: instance.workingDirectory,
+            pinnedDirectory: run.pinnedAutoCreateDirectories?[roleID],
+            homeDirectory: homeDirectory
+        )
         guard
             instance.hostID == run.definition.hostID,
             !run.instances.contains(where: { $0.agentID == instance.agentID }),
@@ -1443,6 +1517,120 @@ struct AgentWorkflowExecution: Sendable {
         _ = try AgentWorkflowExecution(validating: run)
     }
 
+    /// Prepares a tentative execution copy with operator-confirmed background reply
+    /// metadata so candidate artifact verification runs accurately before commit.
+    mutating func prepareOperatorBackgroundResultVerification(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        nativeTurnID: String,
+        transcriptPath: String,
+        allowUnrequestedExplicitCompletion: Bool
+    ) throws {
+        let index = try index(of: invocationID)
+        let invocation = run.invocations[index]
+        try validate(instance, for: invocation)
+        guard
+            run.status == .paused, !run.status.isTerminal,
+            run.pendingApproval == nil,
+            invocation.round == run.round,
+            let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
+            node.kind == .agent,
+            self.invocation(nodeID: invocation.nodeID, round: run.round)?.id == invocationID,
+            [.uncertain, .running].contains(invocation.status),
+            !nativeTurnID.isEmpty,
+            invocation.resultTurnID == nativeTurnID else {
+            throw AgentWorkflowError("This step cannot accept the saved reply.")
+        }
+        if node.completion == .explicit, invocation.stepTurn?.completionRequested != true {
+            guard !run.definition.requiresApproval(node.id) else {
+                throw AgentWorkflowError("Protected approval actions require an explicit completion request from the Agent before their saved reply can be adopted.")
+            }
+            guard allowUnrequestedExplicitCompletion else {
+                throw AgentWorkflowError("This step has not requested completion. Confirm explicit force-completion before adopting its saved reply.")
+            }
+            var adopted = invocation.stepTurn ?? AgentWorkflowStepTurn(
+                id: nativeTurnID,
+                transcriptPath: transcriptPath,
+                prompt: invocation.submissionText(pluginID: instance.pluginID)
+            )
+            adopted.completionRequested = true
+            run.invocations[index].stepTurn = adopted
+        }
+    }
+
+    mutating func operatorAcceptBackgroundResult(
+        invocationID: UUID,
+        instance: AgentWorkflowInstance,
+        nativeTurnID: String,
+        transcriptPath: String,
+        text: String,
+        now: Date,
+        allowUnrequestedExplicitCompletion: Bool,
+        candidateVerified: Bool = false,
+        manifestFailure: String? = nil
+    ) throws {
+        try prepareOperatorBackgroundResultVerification(
+            invocationID: invocationID,
+            instance: instance,
+            nativeTurnID: nativeTurnID,
+            transcriptPath: transcriptPath,
+            allowUnrequestedExplicitCompletion: allowUnrequestedExplicitCompletion
+        )
+        let index = try index(of: invocationID)
+        if let manifestFailure {
+            run.invocations[index].status = .failed
+            run.invocations[index].issue = manifestFailure
+            run.invocations[index].stepTurn = nil
+            run.invocations[index].interruptedTurnID = nil
+            run.invocations[index].interruptionResumeRequested = nil
+            run.invocations[index].interruptionContinued = nil
+            run.invocations[index].continuationTurnID = nil
+            run.invocations[index].continuationInstance = nil
+            run.invocations[index].checkInPending = nil
+            run.invocations[index].pendingCheckInPrompt = nil
+            run.invocations[index].stalledSince = nil
+            run.invocations[index].stallReason = nil
+            run.invocations[index].hasAskedQuestion = nil
+            if run.finishRequest?.invocationID == invocationID {
+                run.finishRequest = nil
+            }
+            if run.loopExitRequest?.invocationID == invocationID {
+                run.loopExitRequest = nil
+            }
+            run.status = .paused
+            run.automaticRetrySuppressed = true
+            run.issue = manifestFailure
+            run.controlRevision = (run.controlRevision ?? 0) + 1
+            changed()
+            _ = try AgentWorkflowExecution(validating: run)
+            return
+        }
+        run.invocations[index].status = .succeeded
+        run.invocations[index].result = .init(
+            invocationID: invocationID,
+            nativeTurnID: nativeTurnID,
+            text: text,
+            completedAt: now,
+            operatorConfirmedAt: now,
+            candidateVerified: candidateVerified ? true : nil
+        )
+        run.invocations[index].issue = nil
+        run.invocations[index].interruptionResumeRequested = nil
+        run.invocations[index].continuationTurnID = nil
+        run.invocations[index].continuationInstance = nil
+        run.invocations[index].checkInPending = nil
+        run.invocations[index].pendingCheckInPrompt = nil
+        run.invocations[index].stalledSince = nil
+        run.invocations[index].stallReason = nil
+        run.invocations[index].hasAskedQuestion = nil
+        run.status = .paused
+        run.automaticRetrySuppressed = true
+        run.issue = "Saved background reply confirmed by operator. Continue when ready."
+        run.controlRevision = (run.controlRevision ?? 0) + 1
+        changed()
+        _ = try AgentWorkflowExecution(validating: run)
+    }
+
     /// Prepares a tentative execution copy with the adopted turn and explicit
     /// completion marker so candidate artifact verification runs accurately before commit.
     mutating func prepareOperatorLatestReplyVerification(
@@ -1455,21 +1643,28 @@ struct AgentWorkflowExecution: Sendable {
         let invocation = run.invocations[index]
         guard
             run.status == .paused, !run.status.isTerminal,
+            run.pendingApproval == nil,
             invocation.round == run.round,
             let node = run.definition.nodes.first(where: { $0.id == invocation.nodeID }),
             node.kind == .agent,
             self.invocation(nodeID: invocation.nodeID, round: run.round)?.id == invocationID,
-            invocation.status == .uncertain || (invocation.status == .running && invocation.interruptedTurnID != nil),
+            invocation.status == .uncertain || invocation.status == .running,
             let originalTurnID = invocation.nativeTurnID, !originalTurnID.isEmpty,
             !turnID.isEmpty, !transcriptPath.isEmpty else {
             throw AgentWorkflowError("This step is no longer eligible to adopt a latest reply.")
         }
-        if run.definition.requiresApproval(node.id), isFollowUpTurn {
-            throw AgentWorkflowError("Protected approval actions can only verify the original task's original turn. Cross-turn replies cannot be adopted.")
+        if run.definition.requiresApproval(node.id) {
+            if isFollowUpTurn {
+                throw AgentWorkflowError("Protected approval actions can only verify the original task's original turn. Cross-turn replies cannot be adopted.")
+            }
+            if node.completion == .explicit, invocation.stepTurn?.completionRequested != true {
+                throw AgentWorkflowError("Protected approval actions require an explicit completion request from the Agent before their reply can be adopted.")
+            }
         }
         guard let bound = run.instance(for: invocation) else {
             throw AgentWorkflowError("This step's Agent binding is unavailable.")
         }
+        let anchorTurnID = invocation.resultTurnID ?? originalTurnID
         if isFollowUpTurn {
             if run.finishRequest?.invocationID == invocationID {
                 run.finishRequest = nil
@@ -1477,7 +1672,7 @@ struct AgentWorkflowExecution: Sendable {
             if run.loopExitRequest?.invocationID == invocationID {
                 run.loopExitRequest = nil
             }
-            run.invocations[index].interruptedTurnID = invocation.interruptedTurnID ?? originalTurnID
+            run.invocations[index].interruptedTurnID = invocation.interruptedTurnID ?? anchorTurnID
             var adopted = AgentWorkflowStepTurn(
                 id: turnID,
                 transcriptPath: transcriptPath,
@@ -1487,8 +1682,8 @@ struct AgentWorkflowExecution: Sendable {
             adopted.completionRequested = node.completion == .explicit
             run.invocations[index].stepTurn = adopted
         } else {
-            guard turnID == originalTurnID else {
-                throw AgentWorkflowError("The selected reply does not match the original task turn.")
+            guard turnID == anchorTurnID else {
+                throw AgentWorkflowError("The selected reply does not match the active task turn.")
             }
             if node.completion == .explicit {
                 var adopted = invocation.stepTurn ?? AgentWorkflowStepTurn(
@@ -1507,8 +1702,12 @@ struct AgentWorkflowExecution: Sendable {
                 adopted.completionRequested = true
                 run.invocations[index].stepTurn = adopted
             } else {
-                run.invocations[index].stepTurn = nil
-                run.invocations[index].interruptedTurnID = nil
+                if invocation.resultTurnID == originalTurnID {
+                    run.invocations[index].stepTurn = nil
+                    run.invocations[index].interruptedTurnID = nil
+                } else {
+                    run.invocations[index].stepTurn?.stopped = true
+                }
             }
         }
     }

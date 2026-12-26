@@ -462,7 +462,7 @@ struct AgentWorkflowRunView: View {
                         }
                     }
                 }
-                if state.summary.status == .running, state.summary.stalledStep == true {
+                if [.running, .finishing].contains(state.summary.status), state.summary.stalledStep == true {
                     let stalled = state.nodes.filter {
                         $0.invocation?.status == .running && $0.invocation?.stalledSince != nil && $0.invocation?.awaitingStepCompletion == false
                     }
@@ -477,13 +477,52 @@ struct AgentWorkflowRunView: View {
                                         .tint(.orange)
                                         .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                                 }
-                                if let invocation = node.invocation, node.requiresApproval != true {
+                                if let invocation = node.invocation, canCheckProgress(node: node, invocation: invocation, in: state) {
                                     Button("Check progress") {
                                         change(.checkInStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
                                     }
                                     .buttonStyle(.bordered)
                                     .disabled(changing || !endpoint.isReady)
                                     .accessibilityIdentifier("workflow-check-in-step-\(invocation.id)")
+                                }
+                                if let invocation = node.invocation, invocation.waitingForBackgroundWork == true, node.requiresApproval != true {
+                                    Button("Pause & review saved reply…") {
+                                        pauseAndReviewBackground(invocation: invocation, expectedRevision: state.summary.revision)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(changing || !endpoint.isReady)
+                                    .accessibilityIdentifier("workflow-pause-review-background-\(invocation.id)")
+                                }
+                            }
+                        }
+                    }
+                }
+                if [.running, .finishing].contains(state.summary.status), state.summary.waitingForBackgroundWork == true {
+                    let backgroundWaiting = state.nodes.filter {
+                        $0.invocation?.status == .running
+                            && $0.invocation?.waitingForBackgroundWork == true
+                            && $0.invocation?.awaitingStepCompletion == false
+                            && $0.invocation?.stalledSince == nil
+                    }
+                    ForEach(backgroundWaiting) { node in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("\(node.name) already sent a reply, but is waiting on unfinished background work before handoff. Pause to review the saved reply if a background task is stuck.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("workflow-background-wait-notice-\(node.id)")
+                            HStack(spacing: 12) {
+                                if let instance = node.instance {
+                                    Button("Open Agent tab") { openAgent(instance) }
+                                        .buttonStyle(.bordered)
+                                        .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
+                                }
+                                if let invocation = node.invocation, node.requiresApproval != true {
+                                    Button("Pause & review saved reply…") {
+                                        pauseAndReviewBackground(invocation: invocation, expectedRevision: state.summary.revision)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(changing || !endpoint.isReady)
+                                    .accessibilityIdentifier("workflow-pause-review-background-\(invocation.id)")
                                 }
                             }
                         }
@@ -574,8 +613,11 @@ struct AgentWorkflowRunView: View {
         if state.summary.status == .running, state.summary.awaitingStepCompletion == true {
             return (.bubbleLeftAndExclamationmarkBubbleRight, .orange)
         }
-        if state.summary.status == .running, state.summary.stalledStep == true {
+        if [.running, .finishing].contains(state.summary.status), state.summary.stalledStep == true {
             return (.exclamationmarkTriangle, .orange)
+        }
+        if [.running, .finishing].contains(state.summary.status), state.summary.waitingForBackgroundWork == true {
+            return (.hourglass, .blue)
         }
         switch state.summary.status {
         case .running: return (.playFill, .blue)
@@ -615,9 +657,9 @@ struct AgentWorkflowRunView: View {
                     .disabled(!endpoint.isConnected || instance.readiness == .unavailable)
                     .accessibilityIdentifier("workflow-open-agent-\(node.id)")
                 if
-                    let invocation, state.summary.status == .running, invocation.status == .running,
-                    !invocation.awaitingStepCompletion, invocation.stalledSince == nil,
-                    node.requiresApproval != true,
+                    let invocation,
+                    canCheckProgress(node: node, invocation: invocation, in: state),
+                    invocation.stalledSince == nil,
                     instance.readiness != .unavailable {
                     Button {
                         change(.checkInStep(runID: runID, invocationID: invocation.id, expectedRevision: state.summary.revision))
@@ -950,6 +992,47 @@ struct AgentWorkflowRunView: View {
                     } else {
                         self.error = error.localizedDescription
                     }
+                }
+            }
+        }
+    }
+
+    private func canCheckProgress(
+        node: AgentWorkflowRunState.Node,
+        invocation: AgentWorkflowInvocationSummary,
+        in state: AgentWorkflowRunState
+    ) -> Bool {
+        state.summary.status == .running
+            && invocation.status == .running
+            && !invocation.awaitingStepCompletion
+            && node.requiresApproval != true
+            && invocation.completionRequested != true
+            && state.finishRequest?.invocationID != invocation.id
+            && state.loopExitRequest?.invocationID != invocation.id
+    }
+
+    private func pauseAndReviewBackground(invocation: AgentWorkflowInvocationSummary, expectedRevision: Int) {
+        guard !changing else { return }
+        changing = true
+        Task {
+            defer { changing = false }
+            do {
+                let response = try await endpoint.request(.pause(runID, expectedRevision: expectedRevision), hostID: hostID)
+                if let updated = response.run {
+                    state = updated
+                }
+                backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
+                recoverableUncertainIDs = response.recoverableUncertainInvocationIDs ?? []
+                latestReplyIDs = response.latestReplyInvocationIDs ?? []
+                error = nil
+                if backgroundResultIDs.contains(invocation.id) {
+                    reviewingBackgroundResult = response.run?.nodes.compactMap(\.invocation).first(where: { $0.id == invocation.id }) ?? invocation
+                } else {
+                    error = "Workflow paused. This step's saved background reply is not ready to review yet; wait for the Agent to become idle and refresh."
+                }
+            } catch {
+                if !Task.isCancelled {
+                    self.error = error.localizedDescription
                 }
             }
         }

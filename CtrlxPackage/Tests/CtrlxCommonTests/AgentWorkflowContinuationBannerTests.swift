@@ -379,5 +379,90 @@
             #expect(element("workflow-banner-check-in", in: window) == nil)
             #expect(element("workflow-banner-open-run", in: window) != nil)
         }
+
+        @Test(
+            "R6 (round 2): Stalled banner hides Check progress after complete-step or exit-loop while preserving May be stuck reminder and legacy ordinary stalled check-in",
+            arguments: ["complete-step", "exit-loop"]
+        )
+        func completionOrLoopExitRequestedStalledBannerOmitsCheckProgressButton(mode: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let pane = WorkspacePaneIdentity(serverID: "fixture", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let agent = AgentWorkflowInstance(hostID: hostID, pluginID: "codex", processID: 1, processRuntimeID: "a", workspacePane: pane, paneID: "%1", conversationID: "s1", displayName: "Dev", workingDirectory: "/a", capabilities: .init(maximumInputBytes: 10_000), readiness: .busy)
+            let node = AgentWorkflowNode(name: "Implement", agentInstanceID: agent.id, completion: .explicit)
+            let definition = AgentWorkflowDefinition(name: "Background wait", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            var run = AgentWorkflowRun(definition: definition, instances: [agent], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+            let callID = UUID()
+            var call = AgentWorkflowInvocation(id: callID, nodeID: node.id, round: 1, delivery: .init(runID: run.id, round: 1, invocationID: callID, toAgentID: agent.id, sources: [], input: .init(text: "Task")), createdAt: Date())
+            call.instance = agent
+            call.status = .running
+            call.nativeTurnID = "turn-1"
+            var turn = AgentWorkflowStepTurn(id: "turn-1", transcriptPath: "/tmp/t", prompt: "Task")
+            if mode == "complete-step" {
+                turn.completionRequested = true
+            }
+            call.stepTurn = turn
+            call.stalledSince = Date().addingTimeInterval(-300)
+            call.stallReason = "No progress for 5m while waiting on background work after a completion request."
+            run.invocations = [call]
+            if mode == "exit-loop" {
+                run.loopExitRequest = .init(invocationID: callID, reason: "Approved", requestedAt: Date())
+            }
+            let status = AgentWorkflowPaneStatus(run: run, hostID: hostID, paneID: pane.paneID)
+            #expect(status.status == .running && status.stalled == true && status.canCheckStalledProgress == false)
+            #expect(AgentWorkflowContinuationBanner.shouldDisplay(for: status))
+            let endpoint = AgentWorkflowEndpoint(id: "fixture-r6", name: "Host", connected: { true }, supported: { true }) { _ in
+                Issue.record("Stalled banner after \(mode) must not send check-in requests")
+                return AgentWorkflowResponse(hostID: hostID)
+            }
+            var openedRun = false
+            let host = NSHostingView(rootView: AgentWorkflowContinuationBanner(status: status, endpoint: endpoint, paneID: pane.paneID, openRun: { openedRun = true }).environment(\.scenePhase, .active))
+            let window = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 180), styleMask: .titled, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            for _ in 0..<100 where element("workflow-stalled-banner", in: window) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(element("workflow-banner-check-in", in: window) == nil)
+            let openButton = try #require(element("workflow-banner-open-run", in: window))
+            #expect(try action("accessibilityPerformPress", on: openButton))
+            #expect(openedRun)
+
+            // Contrast: legacy Host payload omitting `canCheckStalledProgress` on an ordinary stalled step still shows Check progress.
+            var ordinaryRun = run
+            ordinaryRun.loopExitRequest = nil
+            ordinaryRun.invocations[0].stepTurn?.completionRequested = false
+            ordinaryRun.revision = 9
+            let legacyJSON = """
+            {"hostID":"\(hostID.uuidString)","runID":"\(ordinaryRun.id.uuidString)","name":"Background wait","status":"running","round":1,"verifying":false,"needsAttention":true,"stalled":true}
+            """
+            let legacyStatus = try JSONDecoder().decode(AgentWorkflowPaneStatus.self, from: Data(legacyJSON.utf8))
+            #expect(legacyStatus.canCheckStalledProgress == nil)
+            var operations: [ManageAgentWorkflows.Operation] = []
+            let ordinaryEndpoint = AgentWorkflowEndpoint(id: "fixture-r6-legacy", name: "Host", connected: { true }, supported: { true }) { request in
+                operations.append(request.operation)
+                var response = AgentWorkflowResponse(hostID: hostID)
+                response.run = .init(ordinaryRun, currentInstances: [agent])
+                return response
+            }
+            let legacyHost = NSHostingView(rootView: AgentWorkflowContinuationBanner(status: legacyStatus, endpoint: ordinaryEndpoint, paneID: pane.paneID, openRun: { }).environment(\.scenePhase, .active))
+            let legacyWindow = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 180), styleMask: .titled, backing: .buffered, defer: false)
+            legacyWindow.isReleasedWhenClosed = false
+            legacyWindow.contentView = legacyHost
+            legacyWindow.orderBack(nil)
+            defer { legacyWindow.close() }
+            for _ in 0..<100 where element("workflow-banner-check-in", in: legacyWindow) == nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let checkIn = try #require(element("workflow-banner-check-in", in: legacyWindow))
+            #expect(try action("accessibilityPerformPress", on: checkIn))
+            for _ in 0..<100 where operations.count < 2 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(operations == [.run(ordinaryRun.id), .checkInStep(runID: ordinaryRun.id, invocationID: callID, expectedRevision: 9)])
+        }
     }
 #endif

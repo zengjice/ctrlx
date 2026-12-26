@@ -56,9 +56,9 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case terminal(WorkspacePaneIdentity)
         case definitions(offset: Int)
         case definition(UUID)
-        case save(AgentWorkflowDefinition, expectedRevision: Int?)
+        case save(AgentWorkflowDefinition, expectedRevision: Int?, clearWorkingDirectory: Bool? = nil)
         case deleteDefinition(UUID, expectedRevision: Int)
-        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil)
+        case start(definitionID: UUID, expectedRevision: Int, requestID: UUID, authorizationExpiresAt: Date, initialInput: AgentWorkflowInput? = nil, roleBindings: [UUID: AgentWorkflowTarget]? = nil, roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]? = nil, notifyOnAgentCompletion: Bool? = nil, additionalAttachmentIDs: [UUID]? = nil, allowDirectoryMismatch: Bool? = nil, confirmedDirectoryFingerprint: String? = nil)
         case runs(offset: Int)
         case run(UUID)
         case acknowledgeNotification(runID: UUID, eventID: UUID)
@@ -66,10 +66,26 @@ public struct ManageAgentWorkflows: CommandSpec, Equatable {
         case invocations(runID: UUID, offset: Int)
         case text(runID: UUID, invocationID: UUID, part: TextPart, offset: Int)
         case backgroundResult(runID: UUID, invocationID: UUID, offset: Int)
-        case acceptBackgroundResult(runID: UUID, invocationID: UUID, expectedRevision: Int, sha256: String)
+        case acceptBackgroundResult(
+            runID: UUID,
+            invocationID: UUID,
+            expectedRevision: Int,
+            sha256: String,
+            expectedTurnID: String? = nil,
+            confirmedLiveProcess: Bool? = nil,
+            confirmedLaterConversation: Bool? = nil,
+            confirmedUnrequestedCompletion: Bool? = nil
+        )
         case retryUncertainStep(runID: UUID, invocationID: UUID, expectedRevision: Int)
         case latestReply(runID: UUID, invocationID: UUID, offset: Int)
-        case acceptLatestReply(runID: UUID, invocationID: UUID, expectedRevision: Int, turnID: String, sha256: String)
+        case acceptLatestReply(
+            runID: UUID,
+            invocationID: UUID,
+            expectedRevision: Int,
+            turnID: String,
+            sha256: String,
+            confirmedUnrequestedCompletion: Bool? = nil
+        )
         case decideApproval(runID: UUID, invocationID: UUID, expectedRevision: Int, approve: Bool)
         case pause(UUID, expectedRevision: Int)
         case remindStep(runID: UUID, invocationID: UUID, expectedRevision: Int)
@@ -192,6 +208,7 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
     public let blockedApprovedAction: Bool?
     public let awaitingStepCompletion: Bool?
     public let stalledStep: Bool?
+    public let waitingForBackgroundWork: Bool?
     /// Names from this run's bindings; absent in summaries from older Hosts.
     public let agentNames: [String]?
     public let agentIDs: [AgentID]?
@@ -204,7 +221,13 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.init(run, includingAgents: false)
     }
 
-    public init(_ run: AgentWorkflowRun, includingAgents: Bool, includingInitialTask: Bool = true, automaticRetry: AgentWorkflowRetryStatus? = nil) {
+    public init(
+        _ run: AgentWorkflowRun,
+        includingAgents: Bool,
+        includingInitialTask: Bool = true,
+        automaticRetry: AgentWorkflowRetryStatus? = nil,
+        backgroundWaitingInvocationIDs: Set<UUID> = []
+    ) {
         self.id = run.id
         self.definitionID = run.definition.id
         self.name = run.definition.name
@@ -219,6 +242,13 @@ public struct AgentWorkflowRunSummary: Codable, Equatable, Identifiable, Sendabl
         self.blockedApprovedAction = run.hasBlockedApprovedAction ? true : nil
         self.awaitingStepCompletion = run.hasAwaitingStepCompletion ? true : nil
         self.stalledStep = run.hasStalledStep ? true : nil
+        let isWaitingForBackground = [.running, .finishing].contains(run.status) && run.invocations.contains {
+            $0.round == run.round
+                && $0.status == .running
+                && $0.stepTurn?.stopped != true
+                && backgroundWaitingInvocationIDs.contains($0.id)
+        }
+        self.waitingForBackgroundWork = isWaitingForBackground ? true : nil
         let pendingAutoCreateNames = run.definition.agents.compactMap { role -> String? in
             guard
                 run.definition.agentInstanceIDs.contains(role.id),
@@ -245,6 +275,8 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
     public let checkInPending: Bool?
     public let stalledSince: Date?
     public let stallReason: String?
+    public let waitingForBackgroundWork: Bool?
+    public let completionRequested: Bool?
     public let createdAt: Date
     public let completedAt: Date?
     public let operatorConfirmedAt: Date?
@@ -253,6 +285,10 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
     public let resultAttachmentIDs: [UUID]
 
     public init(_ invocation: AgentWorkflowInvocation) {
+        self.init(invocation, waitingForBackgroundWork: false)
+    }
+
+    public init(_ invocation: AgentWorkflowInvocation, waitingForBackgroundWork: Bool) {
         self.id = invocation.id
         self.nodeID = invocation.nodeID
         self.round = invocation.round
@@ -263,6 +299,8 @@ public struct AgentWorkflowInvocationSummary: Codable, Equatable, Identifiable, 
         self.checkInPending = invocation.checkInPending
         self.stalledSince = invocation.stalledSince
         self.stallReason = invocation.stallReason
+        self.waitingForBackgroundWork = (waitingForBackgroundWork && invocation.status == .running && invocation.stepTurn?.stopped != true) ? true : nil
+        self.completionRequested = invocation.stepTurn?.completionRequested == true ? true : nil
         self.createdAt = invocation.createdAt
         self.completedAt = invocation.result?.completedAt
         self.operatorConfirmedAt = invocation.result?.operatorConfirmedAt
@@ -296,10 +334,21 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
     public var notification: AgentWorkflowNotification?
     public let approvals: [UUID: AgentWorkflowApproval]?
 
-    public init(_ run: AgentWorkflowRun, currentInstances: [AgentWorkflowInstance], automaticRetry: AgentWorkflowRetryStatus? = nil) {
+    public init(
+        _ run: AgentWorkflowRun,
+        currentInstances: [AgentWorkflowInstance],
+        automaticRetry: AgentWorkflowRetryStatus? = nil,
+        backgroundWaitingInvocationIDs: Set<UUID> = []
+    ) {
         let decisions = run.invocations.compactMap { call in call.approval.map { (call.id, $0) } }
         self.approvals = decisions.isEmpty ? nil : Dictionary(uniqueKeysWithValues: decisions)
-        self.summary = .init(run, includingAgents: false, automaticRetry: automaticRetry)
+        let activeBackgroundIDs = [.running, .finishing].contains(run.status) ? backgroundWaitingInvocationIDs : []
+        self.summary = .init(
+            run,
+            includingAgents: false,
+            automaticRetry: automaticRetry,
+            backgroundWaitingInvocationIDs: activeBackgroundIDs
+        )
         self.finishRequest = run.finishRequest
         self.loopExitRequest = run.loopExitRequest
         self.hasExitedLoop = run.hasExitedLoop ? true : nil
@@ -322,7 +371,7 @@ public struct AgentWorkflowRunState: Codable, Equatable, Sendable {
             return Node(
                 id: node.id, kind: node.kind, name: node.name, instance: current ?? bound,
                 upstreamIDs: node.id == run.definition.entryNodeID(round: run.round) ? [] : run.definition.upstream(of: node.id).map(\.id),
-                invocation: invocation.map(AgentWorkflowInvocationSummary.init),
+                invocation: invocation.map { AgentWorkflowInvocationSummary($0, waitingForBackgroundWork: activeBackgroundIDs.contains($0.id)) },
                 isSkipped: !active.contains(node.id) && invocation == nil && !afterLoop.contains(node.id),
                 waitsForLoopExit: waitsForExit ? true : nil,
                 participantName: (current ?? bound)?.displayName ?? node.agentInstanceID.flatMap { id in run.definition.agents.first { $0.id == id }?.name },
@@ -351,11 +400,37 @@ public struct AgentWorkflowBackgroundResult: Codable, Equatable, Sendable {
     public let invocationID: UUID
     public let revision: Int
     public let sha256: String
+    /// Native turn ID of the saved background reply. Absent on older Hosts.
+    public let turnID: String?
+    /// True when the original or emitting Agent process is still alive (idle) rather than confirmed exited.
+    public let originalProcessStillRunning: Bool?
+    /// True when later conversation turns exist after this saved background reply.
+    public let hasLaterConversationTurns: Bool?
+    /// True when this non-approval explicit step has not yet called `complete-step`.
+    public let completionNotRequested: Bool?
 
-    public init(invocationID: UUID, revision: Int, sha256: String) {
+    public init(
+        invocationID: UUID,
+        revision: Int,
+        sha256: String,
+        turnID: String? = nil,
+        originalProcessStillRunning: Bool? = nil,
+        hasLaterConversationTurns: Bool? = nil,
+        completionNotRequested: Bool? = nil
+    ) {
         self.invocationID = invocationID
         self.revision = revision
         self.sha256 = sha256
+        self.turnID = turnID
+        self.originalProcessStillRunning = originalProcessStillRunning
+        self.hasLaterConversationTurns = hasLaterConversationTurns
+        self.completionNotRequested = completionNotRequested
+    }
+
+    public var requiresElevatedConfirmation: Bool {
+        originalProcessStillRunning == true
+            || hasLaterConversationTurns == true
+            || completionNotRequested == true
     }
 }
 
@@ -367,13 +442,27 @@ public struct AgentWorkflowLatestReply: Codable, Equatable, Sendable {
     public let turnID: String
     public let isFollowUpTurn: Bool
     public let sha256: String
+    /// True when this non-approval explicit step has not yet called `complete-step`.
+    public let completionNotRequested: Bool?
+    /// True when an unresolved background reply still exists for this step's prior turn.
+    public let hasBackgroundReply: Bool?
 
-    public init(invocationID: UUID, revision: Int, turnID: String, isFollowUpTurn: Bool, sha256: String) {
+    public init(
+        invocationID: UUID,
+        revision: Int,
+        turnID: String,
+        isFollowUpTurn: Bool,
+        sha256: String,
+        completionNotRequested: Bool? = nil,
+        hasBackgroundReply: Bool? = nil
+    ) {
         self.invocationID = invocationID
         self.revision = revision
         self.turnID = turnID
         self.isFollowUpTurn = isFollowUpTurn
         self.sha256 = sha256
+        self.completionNotRequested = completionNotRequested
+        self.hasBackgroundReply = hasBackgroundReply
     }
 }
 
@@ -394,13 +483,15 @@ public struct AgentWorkflowStartRejection: Codable, Equatable, Sendable, Localiz
 
     public let message: String
     public let conflicts: [Conflict]
+    public let directoryMismatch: AgentWorkflowDirectoryCheck?
     public var errorDescription: String? {
         message
     }
 
-    public init(_ message: String, conflicts: [Conflict] = []) {
+    public init(_ message: String, conflicts: [Conflict] = [], directoryMismatch: AgentWorkflowDirectoryCheck? = nil) {
         self.message = message
         self.conflicts = conflicts
+        self.directoryMismatch = directoryMismatch
     }
 }
 

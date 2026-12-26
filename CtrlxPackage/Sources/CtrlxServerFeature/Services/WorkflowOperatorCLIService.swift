@@ -12,6 +12,9 @@
         let rejection: AgentWorkflowStartRejection
 
         var message: String {
+            if rejection.directoryMismatch != nil {
+                return "\(rejection.message) Pass --allow-directory-mismatch to confirm this run."
+            }
             guard !rejection.conflicts.isEmpty else {
                 return rejection.message
             }
@@ -86,6 +89,8 @@
             perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse,
             supportsStartAttachmentMerge: Bool = true,
             supportsStartNotifyOverride: Bool = true,
+            supportsDirectoryGuard: Bool = true,
+            remoteHomeDirectory: String? = nil,
             openAttachmentStream: @escaping (String, Int) throws -> FilesCLIService.UploadStream = FilesCLIService.openRegularUploadStream
         ) async -> JSONRPCResponse {
             do {
@@ -98,6 +103,8 @@
                     perform: perform,
                     supportsStartAttachmentMerge: supportsStartAttachmentMerge,
                     supportsStartNotifyOverride: supportsStartNotifyOverride,
+                    supportsDirectoryGuard: supportsDirectoryGuard,
+                    remoteHomeDirectory: remoteHomeDirectory,
                     openAttachmentStream: openAttachmentStream
                 )
                 return .init(id: request.id, result: result)
@@ -127,6 +134,8 @@
             perform: @escaping @MainActor (ManageAgentWorkflows, String) async throws -> AgentWorkflowResponse,
             supportsStartAttachmentMerge: Bool,
             supportsStartNotifyOverride: Bool,
+            supportsDirectoryGuard: Bool,
+            remoteHomeDirectory: String?,
             openAttachmentStream: (String, Int) throws -> FilesCLIService.UploadStream
         ) async throws -> [String: JSONValue] {
             let p = request.params
@@ -351,7 +360,8 @@
                 guard let defValue = p["definition"] else {
                     throw APIError.invalidParams("definition JSON object is required.")
                 }
-                let definition = try defValue.decode(AgentWorkflowDefinition.self)
+                let decoded = try defValue.decode(AgentWorkflowDefinition.self)
+                let (definition, _) = decoded.normalizingWorkingDirectoryForSave()
                 try AgentWorkflowWire.validate(definition)
                 return try ["valid": .bool(true), "definition": JSONValue(encoding: AgentWorkflowDefinitionSummary(definition))]
 
@@ -360,12 +370,42 @@
                 guard let defValue = p["definition"] else {
                     throw APIError.invalidParams("definition JSON object is required.")
                 }
-                let definition = try defValue.decode(AgentWorkflowDefinition.self)
-                try AgentWorkflowWire.validate(definition)
+                let decoded = try defValue.decode(AgentWorkflowDefinition.self)
+                let (definition, clearedByBlank) = decoded.normalizingWorkingDirectoryForSave()
+                let explicitClearFlag: Bool?
+                if let rawClear = p["clear_working_directory"], rawClear != .null {
+                    guard let value = rawClear.boolValue else {
+                        throw APIError.invalidParams("clear_working_directory must be a boolean.")
+                    }
+                    explicitClearFlag = value
+                } else {
+                    explicitClearFlag = nil
+                }
+                if explicitClearFlag == true, definition.workingDirectory != nil {
+                    throw APIError.invalidParams("Cannot both set workingDirectory and clear_working_directory.")
+                }
+                let explicitNullInJSON = if case let .object(defObj) = defValue, defObj["workingDirectory"] == .null {
+                    true
+                } else {
+                    false
+                }
+                let clearWorkingDirectory: Bool? = (explicitClearFlag == true || explicitNullInJSON || clearedByBlank) ? true : nil
+                if !supportsDirectoryGuard, definition.workingDirectory != nil || clearWorkingDirectory == true || explicitClearFlag != nil {
+                    let target = hostLabel ?? "remote Host"
+                    throw CLIRemoteHostBridge.BridgeError(
+                        code: "unsupported_on_remote_host",
+                        message: "Workflow target workingDirectory is not supported by '\(target)'. Update CtrlX on that Mac."
+                    )
+                }
                 let expectedRevision = p["revision"]?.intValue
+                // Defer full validation to Host when updating without an explicit target
+                // directory so the Host can merge an existing workingDirectory first (D1).
+                if expectedRevision == nil || definition.workingDirectory != nil || clearWorkingDirectory == true {
+                    try AgentWorkflowWire.validate(definition)
+                }
                 let hostID = try await expectedMutationHostID()
                 let response = try await perform(
-                    .init(.save(definition, expectedRevision: expectedRevision), expectedHostID: hostID),
+                    .init(.save(definition, expectedRevision: expectedRevision, clearWorkingDirectory: clearWorkingDirectory), expectedHostID: hostID),
                     "CLI"
                 )
                 return try encodeResponse(response)
@@ -410,6 +450,22 @@
                     notifyOnCompletion = value
                 } else {
                     notifyOnCompletion = nil
+                }
+                let allowDirectoryMismatch: Bool?
+                if let rawAllow = p["allow_directory_mismatch"], rawAllow != .null {
+                    guard let value = rawAllow.boolValue else {
+                        throw APIError.invalidParams("allow_directory_mismatch must be a boolean.")
+                    }
+                    guard supportsDirectoryGuard else {
+                        let target = hostLabel ?? "remote Host"
+                        throw CLIRemoteHostBridge.BridgeError(
+                            code: "unsupported_on_remote_host",
+                            message: "Per-run --allow-directory-mismatch on workflow start is not supported by '\(target)'. Update CtrlX on that Mac."
+                        )
+                    }
+                    allowDirectoryMismatch = value ? true : nil
+                } else {
+                    allowDirectoryMismatch = nil
                 }
                 var initialInput: AgentWorkflowInput? = try p["initial_input"].map { try $0.decode(AgentWorkflowInput.self) }
                 var additionalAttachmentIDs: [UUID]?
@@ -475,12 +531,109 @@
                         guard map[roleUUID] == nil else {
                             throw APIError.invalidParams("Duplicate role UUID '\(roleUUID.uuidString)' in role_launch_specs.")
                         }
-                        try v.validate()
+                        if supportsDirectoryGuard, v.destination == .newRoom, v.workingDirectory == nil {
+                            // Allow inheriting the saved definition's workflow workingDirectory;
+                            // Host `applyingRoleOverrides` validates the resolved directory (D6).
+                            try v.validate(fallbackWorkingDirectory: "/workflow-target")
+                        } else {
+                            try v.validate()
+                        }
                         map[roleUUID] = v
                     }
                     roleLaunchSpecs = map
                 } else {
                     roleLaunchSpecs = nil
+                }
+                if !supportsDirectoryGuard {
+                    let alreadyStarted: Bool
+                    do {
+                        alreadyStarted = try await perform(.init(.run(requestID)), "CLI").run != nil
+                    } catch {
+                        if error.localizedDescription == "This workflow run no longer exists." {
+                            alreadyStarted = false
+                        } else {
+                            throw error
+                        }
+                    }
+                    if !alreadyStarted {
+                        let savedDef: AgentWorkflowDefinition?
+                        do {
+                            savedDef = try await perform(.init(.definition(id)), "CLI").definition
+                        } catch {
+                            if error.localizedDescription == "This workflow configuration no longer exists." {
+                                savedDef = nil
+                            } else {
+                                throw error
+                            }
+                        }
+                        if let savedDef, savedDef.revision == revision {
+                            let effective = try savedDef.applyingRoleOverrides(bindings: roleBindings, launchSpecs: roleLaunchSpecs)
+                            let needsDirectoryCheck = effective.normalizedWorkingDirectoryInput != nil
+                                || (AgentWorkflowDirectoryCheck.isStrictScenario(effective.template?.scenarioID) && effective.agentInstanceIDs.count > 1)
+                            if needsDirectoryCheck {
+                                var remoteInstances: [AgentWorkflowInstance] = []
+                                var offset = 0
+                                while true {
+                                    guard let page = try await perform(.init(.catalog(offset: offset)), "CLI").instances else {
+                                        throw CLIRemoteHostBridge.BridgeError(
+                                            code: "remote_host_error",
+                                            message: "Remote Host did not return Agent directory data required to verify workflow directories."
+                                        )
+                                    }
+                                    remoteInstances.append(contentsOf: page.items)
+                                    guard let next = page.nextOffset else { break }
+                                    guard next > offset else {
+                                        throw CLIRemoteHostBridge.BridgeError(
+                                            code: "remote_host_error",
+                                            message: "Remote Host returned an invalid Agent catalog pagination offset."
+                                        )
+                                    }
+                                    offset = next
+                                }
+                                var sessionDirs: [AgentWorkflowSessionReference: String] = [:]
+                                let needsRoomDirs = effective.agentInstanceIDs.contains { roleID in
+                                    guard let spec = effective.launchSpec(for: roleID) else { return false }
+                                    return spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                                        && effective.normalizedWorkingDirectoryInput == nil
+                                        && (spec.destination == .existingRoom || spec.destination == .followBoundRole)
+                                }
+                                if needsRoomDirs {
+                                    guard let catalog = try await perform(.init(.launchCatalog(pluginID: nil, providerID: nil, refresh: true)), "CLI").launchCatalog else {
+                                        throw CLIRemoteHostBridge.BridgeError(
+                                            code: "remote_host_error",
+                                            message: "Remote Host did not return Room directory data required to verify workflow directories."
+                                        )
+                                    }
+                                    for session in catalog.sessions {
+                                        let ref = AgentWorkflowSessionReference(session.identity)
+                                        if sessionDirs[ref] == nil {
+                                            sessionDirs[ref] = session.directory
+                                        }
+                                    }
+                                }
+                                let check = AgentWorkflowDirectoryCheck.evaluate(
+                                    definition: effective,
+                                    instances: remoteInstances,
+                                    sessionDirectories: sessionDirs,
+                                    homeDirectory: remoteHomeDirectory
+                                )
+                                if check.requiresConfirmation {
+                                    let target = hostLabel ?? "remote Host"
+                                    throw CLIRemoteHostBridge.BridgeError(
+                                        code: "unsupported_on_remote_host",
+                                        message: "\(check.rejectionMessage()) Update CtrlX on '\(target)' or choose Agents in the same directory."
+                                    )
+                                }
+                                if check.hasUnresolvedRoles {
+                                    let target = hostLabel ?? "remote Host"
+                                    throw CLIRemoteHostBridge.BridgeError(
+                                        code: "remote_host_error",
+                                        message: "Could not verify all participating role working directories on '\(target)'. Update CtrlX on that Mac or verify the target Room and Agents before starting."
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 let hostID = try await expectedMutationHostID()
                 let response = try await perform(
@@ -493,7 +646,8 @@
                         roleBindings: roleBindings,
                         roleLaunchSpecs: roleLaunchSpecs,
                         notifyOnAgentCompletion: notifyOnCompletion,
-                        additionalAttachmentIDs: additionalAttachmentIDs
+                        additionalAttachmentIDs: additionalAttachmentIDs,
+                        allowDirectoryMismatch: allowDirectoryMismatch
                     ), expectedHostID: hostID),
                     "CLI"
                 )
@@ -643,9 +797,36 @@
                     }
                     invocationID = only
                 }
+                let expectedTurnID = p["expected_turn_id"]?.stringValue
+                if p["expected_turn_id"] != nil {
+                    guard let expectedTurnID, !expectedTurnID.isEmpty else {
+                        throw APIError.invalidParams("expected_turn_id must be a non-empty string.")
+                    }
+                }
+                let confirmedLiveProcess = p["confirmed_live_process"]?.boolValue
+                if p["confirmed_live_process"] != nil, confirmedLiveProcess == nil {
+                    throw APIError.invalidParams("confirmed_live_process must be a boolean.")
+                }
+                let confirmedLaterConversation = p["confirmed_later_conversation"]?.boolValue
+                if p["confirmed_later_conversation"] != nil, confirmedLaterConversation == nil {
+                    throw APIError.invalidParams("confirmed_later_conversation must be a boolean.")
+                }
+                let confirmedUnrequestedCompletion = p["confirmed_unrequested_completion"]?.boolValue
+                if p["confirmed_unrequested_completion"] != nil, confirmedUnrequestedCompletion == nil {
+                    throw APIError.invalidParams("confirmed_unrequested_completion must be a boolean.")
+                }
                 let hostID = try await expectedMutationHostID()
                 let response = try await perform(
-                    .init(.acceptBackgroundResult(runID: runID, invocationID: invocationID, expectedRevision: revision, sha256: sha256), expectedHostID: hostID),
+                    .init(.acceptBackgroundResult(
+                        runID: runID,
+                        invocationID: invocationID,
+                        expectedRevision: revision,
+                        sha256: sha256,
+                        expectedTurnID: expectedTurnID,
+                        confirmedLiveProcess: confirmedLiveProcess,
+                        confirmedLaterConversation: confirmedLaterConversation,
+                        confirmedUnrequestedCompletion: confirmedUnrequestedCompletion
+                    ), expectedHostID: hostID),
                     "CLI"
                 )
                 return try encodeResponse(response)

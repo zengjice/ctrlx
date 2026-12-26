@@ -18,8 +18,27 @@ struct AgentWorkflowBackgroundResultView: View {
     var body: some View {
         List {
             Section {
-                Text("Background completion has not been verified. A saved reply can be adopted only after the original Agent has exited.")
-                Text("Review the saved reply before deciding whether to use it as this step's result.")
+                Text("Background completion has not been verified. Review the saved reply before deciding whether to use it as this step's result.")
+                if let descriptor = reviewed?.descriptor {
+                    if descriptor.originalProcessStillRunning == true {
+                        Text("The original Agent process is still running (currently idle). Unfinished or stuck background tasks may still be alive.")
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("workflow-background-live-warning")
+                    } else {
+                        Text("The original Agent process has exited. Adopting this reply does not verify unfinished background work.")
+                            .foregroundStyle(.secondary)
+                    }
+                    if descriptor.hasLaterConversationTurns == true {
+                        Text("Later conversation turns exist after this saved reply. Confirm that you want to adopt this earlier background reply instead of the latest reply.")
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("workflow-background-later-turns-warning")
+                    }
+                    if descriptor.completionNotRequested == true {
+                        Text("This explicit step has not called complete-step yet. Confirming will force-complete the step with this saved reply while keeping the workflow paused.")
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("workflow-background-unrequested-warning")
+                    }
+                }
             }
             if let reviewed {
                 Section("Saved reply · needs your confirmation") {
@@ -56,7 +75,7 @@ struct AgentWorkflowBackgroundResultView: View {
                     .disabled(reviewed == nil || changing || !endpoint.isReady)
                     .accessibilityIdentifier("workflow-background-confirm")
             } message: {
-                Text("Confirm only if this is the result you want to hand off. This does not verify the unfinished background work. The workflow remains paused until you choose Continue.")
+                Text(confirmationMessage)
             }
             .task(id: "\(endpoint.isReady):\(refresh)") {
                 reviewed = nil
@@ -77,15 +96,41 @@ struct AgentWorkflowBackgroundResultView: View {
             }
     }
 
+    private var confirmationMessage: String {
+        var parts = ["Confirm only if this is the result you want to hand off. This does not verify unfinished background work."]
+        if let descriptor = reviewed?.descriptor {
+            if descriptor.originalProcessStillRunning == true {
+                parts.append("The original Agent process is still alive (idle).")
+            }
+            if descriptor.hasLaterConversationTurns == true {
+                parts.append("Later conversation turns exist after this reply.")
+            }
+            if descriptor.completionNotRequested == true {
+                parts.append("This will force-complete an explicit step that has not called complete-step.")
+            }
+        }
+        parts.append("The workflow remains paused until you choose Continue.")
+        return parts.joined(separator: " ")
+    }
+
     private func confirm() {
         guard let reviewed, !changing, endpoint.isReady else { return }
         changing = true
         Task {
             defer { changing = false }
             do {
+                let descriptor = reviewed.descriptor
+                let hasNewHostMetadata = descriptor.turnID != nil
+                    || descriptor.requiresElevatedConfirmation
                 let response = try await endpoint.request(.acceptBackgroundResult(
-                    runID: runID, invocationID: invocationID,
-                    expectedRevision: reviewed.descriptor.revision, sha256: reviewed.descriptor.sha256
+                    runID: runID,
+                    invocationID: invocationID,
+                    expectedRevision: descriptor.revision,
+                    sha256: descriptor.sha256,
+                    expectedTurnID: descriptor.turnID,
+                    confirmedLiveProcess: hasNewHostMetadata ? (descriptor.originalProcessStillRunning == true) : nil,
+                    confirmedLaterConversation: hasNewHostMetadata ? (descriptor.hasLaterConversationTurns == true) : nil,
+                    confirmedUnrequestedCompletion: hasNewHostMetadata ? (descriptor.completionNotRequested == true) : nil
                 ), hostID: hostID)
                 guard let run = response.run else { throw AgentWorkflowError("The Host did not return the confirmed result. Refresh the run before trying again.") }
                 accepted(run)

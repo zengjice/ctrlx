@@ -1588,8 +1588,13 @@ struct CLIFullCapabilityHostTests {
                     resp.invocations = AgentWorkflowPage(items: [], nextOffset: nil)
                 case let .backgroundResult(_, invocationID, _):
                     recordedOps.append("bg:\(invocationID.uuidString)")
-                case let .acceptBackgroundResult(_, invocationID, rev, sha):
-                    recordedOps.append("acc:\(invocationID.uuidString):\(rev):\(sha)")
+                case let .acceptBackgroundResult(_, invocationID, rev, sha, turnID, live, later, unrequested):
+                    if turnID == nil, live == nil, later == nil, unrequested == nil {
+                        recordedOps.append("acc:\(invocationID.uuidString):\(rev):\(sha)")
+                    } else {
+                        let flags = [turnID ?? "", live.map(String.init) ?? "", later.map(String.init) ?? "", unrequested.map(String.init) ?? ""].joined(separator: ",")
+                        recordedOps.append("acc:\(invocationID.uuidString):\(rev):\(sha):\(flags)")
+                    }
                 case let .deleteRun(_, rev):
                     recordedOps.append("del:\(rev)")
                 default:
@@ -1628,6 +1633,34 @@ struct CLIFullCapabilityHostTests {
             peer: operatorPeer, authorizer: authorizer, hostLabel: nil, resolveHostID: { hostID }, perform: makeHandler()
         )
         #expect(!bgAmbiguous.ok)
+
+        // Elevated accept-background forwards explicit turn ID and risk confirmations, and rejects invalid parameter types.
+        let accElevated = await WorkflowOperatorCLIService.handle(
+            .init(id: "acc2", method: "workflow.accept_background", params: [
+                "run_id": .string(runID.uuidString),
+                "invocation_id": .string(inv1.uuidString),
+                "revision": .int(8),
+                "sha256": .string("ef01"),
+                "expected_turn_id": .string("turn-1"),
+                "confirmed_live_process": .bool(true),
+                "confirmed_later_conversation": .bool(true),
+                "confirmed_unrequested_completion": .bool(true),
+            ]),
+            peer: operatorPeer, authorizer: authorizer, hostLabel: nil, resolveHostID: { hostID }, perform: makeHandler()
+        )
+        #expect(accElevated.ok)
+        #expect(recordedOps.snapshot.last == "acc:\(inv1.uuidString):8:ef01:turn-1,true,true,true")
+        let accBadType = await WorkflowOperatorCLIService.handle(
+            .init(id: "acc3", method: "workflow.accept_background", params: [
+                "run_id": .string(runID.uuidString),
+                "invocation_id": .string(inv1.uuidString),
+                "revision": .int(8),
+                "sha256": .string("ef01"),
+                "confirmed_live_process": .string("yes"),
+            ]),
+            peer: operatorPeer, authorizer: authorizer, hostLabel: nil, resolveHostID: { hostID }, perform: makeHandler()
+        )
+        #expect(!accBadType.ok)
     }
 
     // MARK: - Round 3 Host Regressions: R03, R08, R41, R48, R51, R53, R55, R56, R58, R59
@@ -4537,7 +4570,7 @@ struct CLIFullCapabilityHostTests {
                     var received = try JSONDecoder().decode(ManageAgentWorkflows.self, from: encoded)
                     if
                         simulateBaselineV13Decoder,
-                        case let .start(defID, rev, reqID, exp, input, bindings, _, _, _) = received.operation {
+                        case let .start(defID, rev, reqID, exp, input, bindings, _, _, _, _, _) = received.operation {
                         // Baseline v13 decoder has no `notifyOnAgentCompletion` or `additionalAttachmentIDs`.
                         received = ManageAgentWorkflows(
                             .start(

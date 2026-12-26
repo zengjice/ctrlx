@@ -381,7 +381,7 @@ private struct AgentWorkflowHostView: View {
         if run.pendingApprovalID != nil {
             return 0
         }
-        if run.status == .running, run.awaitingStepCompletion == true || run.stalledStep == true {
+        if [.running, .finishing].contains(run.status), run.awaitingStepCompletion == true || run.stalledStep == true {
             return 1
         }
         if run.status == .paused {
@@ -403,13 +403,16 @@ private struct AgentWorkflowHostView: View {
     private func runStatusLabel(_ run: AgentWorkflowRunSummary) -> some View {
         let needsApproval = run.pendingApprovalID != nil
         let awaitingReply = run.status == .running && run.awaitingStepCompletion == true
-        let stalled = run.status == .running && run.stalledStep == true
+        let stalled = [.running, .finishing].contains(run.status) && run.stalledStep == true
+        let waitingOnBackground = [.running, .finishing].contains(run.status) && run.waitingForBackgroundWork == true
         let (symbol, color, title): (Symbols, Color, String) = if needsApproval {
             (.shield, .orange, "Needs approval")
         } else if awaitingReply {
             (.bubbleLeftAndExclamationmarkBubbleRight, .orange, "Waiting for reply")
         } else if stalled {
             (.exclamationmarkTriangle, .orange, "May be stuck")
+        } else if waitingOnBackground {
+            (.hourglass, .blue, "Waiting on background")
         } else {
             switch run.status {
             case .running: (.playFill, .blue, run.status.title)
@@ -858,6 +861,7 @@ struct AgentWorkflowConfigurationView: View {
     @State private var attachmentReads: [Set<UUID>: Task<[UUID: AgentWorkflowAttachment], Error>] = [:]
     @State private var editing: AgentWorkflowDefinition?
     @State private var instances: [AgentWorkflowInstance]?
+    @State private var sessionDirectories: [AgentWorkflowSessionReference: String] = [:]
     @State private var instanceRead: (selection: CatalogSelection, task: Task<[AgentWorkflowInstance], Error>)?
     @State private var catalogSelection = CatalogSelection()
     @State private var showingStart = false
@@ -875,13 +879,34 @@ struct AgentWorkflowConfigurationView: View {
         attachments == nil && attachmentError == nil && definition?.attachmentIDs.isEmpty == false
     }
 
+    private var needsSessionDirectories: Bool {
+        guard let definition else { return false }
+        return definition.agentInstanceIDs.contains { roleID in
+            guard let spec = definition.launchSpec(for: roleID) else { return false }
+            return spec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                && definition.normalizedWorkingDirectoryInput == nil
+                && (spec.destination == .existingRoom || spec.destination == .followBoundRole)
+        }
+    }
+
     var body: some View {
         let attachmentIDs = definition?.attachmentIDs
         let selection = catalogSelection
         Form {
             if let definition {
+                let directoryCheck = AgentWorkflowDirectoryCheck.evaluate(
+                    definition: definition,
+                    instances: instances ?? [],
+                    sessionDirectories: sessionDirectories,
+                    homeDirectory: endpoint.hostHomeDirectory
+                )
                 Section("Initial task") {
                     Text(verbatim: definition.initialInput.text).textSelection(.enabled)
+                    if let targetDir = definition.normalizedWorkingDirectoryInput {
+                        LabeledContent("Target directory", value: targetDir)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("workflow-configuration-target-directory")
+                    }
                     if loadingAttachments, !definition.initialInput.attachmentIDs.isEmpty {
                         ProgressView("Loading attachments…")
                     } else {
@@ -889,19 +914,32 @@ struct AgentWorkflowConfigurationView: View {
                     }
                 }
                 Section("Roles") {
+                    if directoryCheck.hasWarning {
+                        AgentWorkflowDirectoryWarningBanner(check: directoryCheck, context: .detail)
+                    }
                     ForEach(definition.agents) { participant in
                         let instance = definition.instance(for: participant.id, in: instances ?? [])
                         let launchSpec = definition.launchSpec(for: participant.id)
+                        let roleCheck = directoryCheck.roles.first { $0.roleID == participant.id }
+                        let differs = roleCheck?.differsFromTarget == true || roleCheck?.differsFromPeers == true
                         VStack(alignment: .leading) {
                             Text(participant.name).font(.headline)
                             if let instance {
                                 Text(instance.displayName).font(.caption).foregroundStyle(.secondary)
-                                Text(instance.workingDirectory).font(.caption).foregroundStyle(.secondary)
+                                Text(instance.workingDirectory)
+                                    .font(.caption)
+                                    .foregroundStyle(differs ? Color.orange : Color.secondary)
                             } else if let launchSpec {
                                 Text("Auto-create · \(launchSpec.summaryText)").font(.caption).foregroundStyle(.secondary)
-                                let dir = launchSpec.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
-                                Text((dir?.isEmpty == false) ? dir! : launchSpec.destination.title)
-                                    .font(.caption).foregroundStyle(.secondary)
+                                let resolved = roleCheck?.rawDirectory
+                                    ?? definition.resolvedWorkingDirectory(
+                                        for: participant.id,
+                                        in: instances ?? [],
+                                        sessionDirectories: sessionDirectories
+                                    )
+                                Text(resolved ?? "\(launchSpec.destination.title) (directory resolved on Host)")
+                                    .font(.caption)
+                                    .foregroundStyle(differs ? Color.orange : Color.secondary)
                             } else {
                                 Text(missingAgentLabel).font(.caption).foregroundStyle(.secondary)
                             }
@@ -1006,6 +1044,23 @@ struct AgentWorkflowConfigurationView: View {
             _ = try? await readAttachments(attachmentIDs)
         }
         .task(id: selection) { await readParticipatingAgents(selection) }
+        .task(id: needsSessionDirectories) {
+            guard needsSessionDirectories else { return }
+            do {
+                let response = try await endpoint.request(.launchCatalog(pluginID: nil, providerID: nil, refresh: false), hostID: hostID)
+                try Task.checkCancellation()
+                var map: [AgentWorkflowSessionReference: String] = [:]
+                for session in response.launchCatalog?.sessions ?? [] {
+                    let ref = AgentWorkflowSessionReference(session.identity)
+                    if map[ref] == nil {
+                        map[ref] = session.directory
+                    }
+                }
+                sessionDirectories = map
+            } catch {
+                // Optional room directory resolution falls back to Host validation on start.
+            }
+        }
     }
 
     private func nodeLabel(_ node: AgentWorkflowNode, definition: AgentWorkflowDefinition) -> some View {

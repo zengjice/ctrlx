@@ -52,6 +52,24 @@ extension AgentWorkflowStore {
         }
     }
 
+    func clearResolvedQuestion(_ event: PluginEvent, peer: PluginIngressPeer) throws {
+        let archive = try load()
+        guard
+            var instance = archive.instances.first(where: {
+                $0.pluginID == event.pluginID && $0.paneID == event.tmuxPane
+                    && peer.contains(processID: $0.processID, runtimeID: $0.processRuntimeID)
+            }) else { return }
+        instance.conversationID = event.sessionID
+        try clearResolvedQuestion(for: instance)
+    }
+
+    func clearResolvedQuestion(for instance: AgentWorkflowInstance) throws {
+        let archive = try load()
+        for run in archive.runs where !run.status.isTerminal && run.instances.contains(where: { $0.matchesBinding(instance) }) {
+            try update(runID: run.id) { $0.clearResolvedQuestion(instance: instance) }
+        }
+    }
+
     func bridgeIssue(for instance: AgentWorkflowInstance, allowsFirstSubmission: Bool = false) throws -> String? {
         guard let evidence = try load().bridgeEvidence?.first(where: { $0.matchesProcess(instance) }) else {
             // Codex and Antigravity start hooks on their first prompt, including after resume.

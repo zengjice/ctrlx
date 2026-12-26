@@ -267,6 +267,9 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     public var loopExitRequest: AgentWorkflowFinishRequest?
     /// Tracks lazily provisioned auto-create roles by role UUID.
     public var provisionedRoles: [UUID: AgentWorkflowProvisionedRole]?
+    /// Resolved working directories pinned at start time for auto-created roles so
+    /// delayed provisioning and restarts never silently drift to another directory.
+    public var pinnedAutoCreateDirectories: [UUID: String]?
 
     public var hasExitedLoop: Bool {
         guard let request = loopExitRequest else { return false }
@@ -291,7 +294,7 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var stalledCalls: [AgentWorkflowInvocation] {
-        guard status == .running else { return [] }
+        guard [.running, .finishing].contains(status) else { return [] }
         return invocations.filter {
             $0.round == round && $0.status == .running && $0.stalledSince != nil
                 && $0.stepTurn?.stopped != true && $0.hasAskedQuestion != true
@@ -300,6 +303,18 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
 
     public var hasStalledStep: Bool {
         !stalledCalls.isEmpty
+    }
+
+    public func canCheckProgress(for invocation: AgentWorkflowInvocation) -> Bool {
+        status == .running
+            && invocation.round == round
+            && invocation.status == .running
+            && invocation.stepTurn?.stopped != true
+            && invocation.hasAskedQuestion != true
+            && !definition.requiresApproval(invocation.nodeID)
+            && invocation.stepTurn?.completionRequested != true
+            && finishRequest?.invocationID != invocation.id
+            && loopExitRequest?.invocationID != invocation.id
     }
 
     /// Whether this invocation belongs to an explicit multi-turn step or an interrupted step
@@ -320,17 +335,28 @@ public struct AgentWorkflowRun: Codable, Equatable, Identifiable, Sendable {
     }
 
     /// Whether this invocation may currently accept a follow-up submission in its tab.
-    public func allowsStepContinuation(for invocation: AgentWorkflowInvocation) -> Bool {
+    /// Steps holding an unresolved background reply only accept an authorized Host progress check-in.
+    public func allowsStepContinuation(
+        for invocation: AgentWorkflowInvocation,
+        hasUnresolvedBackgroundTurn: Bool = false
+    ) -> Bool {
         guard !definition.requiresApproval(invocation.nodeID) else { return false }
-        return isMultiTurnStep(for: invocation)
-            || (invocation.checkInPending == true && invocation.pendingCheckInPrompt?.isEmpty == false)
+        if isMultiTurnStep(for: invocation), !hasUnresolvedBackgroundTurn {
+            return true
+        }
+        return invocation.checkInPending == true && invocation.pendingCheckInPrompt?.isEmpty == false
     }
 
     /// Whether a specific native submission text is authorized to take over this invocation's turn.
-    /// `replyEnded` steps accept only an unconsumed, exact Host-delivered progress check-in once.
-    public func acceptsStepContinuation(for invocation: AgentWorkflowInvocation, submittedText: String) -> Bool {
+    /// `replyEnded` steps — and any step holding an unresolved background reply — accept only
+    /// an unconsumed, exact Host-delivered progress check-in once.
+    public func acceptsStepContinuation(
+        for invocation: AgentWorkflowInvocation,
+        submittedText: String,
+        hasUnresolvedBackgroundTurn: Bool = false
+    ) -> Bool {
         guard !definition.requiresApproval(invocation.nodeID) else { return false }
-        if isMultiTurnStep(for: invocation) {
+        if isMultiTurnStep(for: invocation), !hasUnresolvedBackgroundTurn {
             return true
         }
         guard

@@ -234,21 +234,7 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
             if activeTurnID == nativeTurnID {
                 activeTurnID = nil
             }
-            if let error = payload["error"], !(error is NSNull) {
-                let message = (error as? [String: Any])?["message"] as? String ?? error as? String
-                let reason = if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    message
-                } else {
-                    "The native \(agentName) turn completed with an error."
-                }
-                outcome = .failed(reason)
-                return outcome
-            }
-            guard let answer = payload["last_agent_message"] as? String, !answer.isEmpty else {
-                outcome = .failed("The native \(agentName) turn has no final answer to hand off.")
-                return outcome
-            }
-            outcome = .succeeded(answer)
+            outcome = Self.completionOutcome(from: payload, agentName: agentName)
             return outcome
         case "turn_aborted":
             if activeTurnID == nativeTurnID {
@@ -261,7 +247,23 @@ public struct CodexWorkflowTranscript: AgentWorkflowTranscriptParser {
         }
     }
 
-    private static func isNativeResponseExecutionItem(_ payload: [String: Any]) -> Bool {
+    static func completionOutcome(from payload: [String: Any], agentName: String) -> AgentWorkflowTranscriptOutcome {
+        if let error = payload["error"], !(error is NSNull) {
+            let message = (error as? [String: Any])?["message"] as? String ?? error as? String
+            let reason = if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                message
+            } else {
+                "The native \(agentName) turn completed with an error."
+            }
+            return .failed(reason)
+        }
+        guard let answer = payload["last_agent_message"] as? String, !answer.isEmpty else {
+            return .failed("The native \(agentName) turn has no final answer to hand off.")
+        }
+        return .succeeded(answer)
+    }
+
+    static func isNativeResponseExecutionItem(_ payload: [String: Any]) -> Bool {
         switch payload["type"] as? String {
         case "function_call",
              "function_call_output",

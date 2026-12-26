@@ -492,7 +492,7 @@
                 case .definition: response.definition = definition
                 case .catalog: response.instances = .init(items: catalog, nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, _, id, expires, _, bindings, _, _, _):
+                case let .start(_, _, id, expires, _, bindings, _, _, _, _, _):
                     submittedBindings = bindings
                     response.run = .init(.init(id: id, definition: definition, instances: [newlyCreated], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: catalog)
                 default: break
@@ -581,7 +581,7 @@
                 switch request.operation {
                 case .catalog: response.instances = .init(items: catalog, nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
-                case let .save(draft, _):
+                case let .save(draft, _, _):
                     saved = draft
                     response.definition = draft
                 default: break
@@ -668,7 +668,7 @@
                     response.definition = frozenDefinition
                 case let .attachments(ids):
                     response.attachments = ids.contains(frozenAttachment.id) ? [frozenAttachment] : []
-                case let .start(_, _, id, expires, input, _, _, _, _):
+                case let .start(_, _, id, expires, input, _, _, _, _, _, _):
                     startedInput = input
                     response.run = .init(.init(id: id, definition: savedDefinition, instances: [], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: [])
                 default: break
@@ -1008,7 +1008,7 @@
                     response.instances = .init(items: includeNewAgent ? [original, other, created] : [original, other], nextOffset: nil)
                 case .attachments:
                     response.attachments = []
-                case let .save(draft, _):
+                case let .save(draft, _, _):
                     saveCount += 1
                     var persisted = draft
                     persisted.revision = 1
@@ -1016,7 +1016,7 @@
                     response.definition = persisted
                 case .definition:
                     response.definition = savedDefinition
-                case let .start(_, _, id, expires, _, bindings, _, _, _):
+                case let .start(_, _, id, expires, _, bindings, _, _, _, _, _):
                     startedBindings = bindings
                     let effective = try #require(savedDefinition)
                     response.run = .init(.init(id: id, definition: effective, instances: [], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: [])
@@ -1191,7 +1191,7 @@
                     response.instances = .init(items: [original, competing], nextOffset: nil)
                 case .attachments:
                     response.attachments = []
-                case let .save(draft, _):
+                case let .save(draft, _, _):
                     var persisted = draft
                     persisted.revision = 1
                     savedDefinition = persisted
@@ -1206,7 +1206,7 @@
                         }
                         response.definition = latest
                     }
-                case let .start(_, revision, id, expires, _, _, _, _, _):
+                case let .start(_, revision, id, expires, _, _, _, _, _, _, _):
                     startCount += 1
                     startedRevision = revision
                     let effective = try #require(savedDefinition)
@@ -1301,7 +1301,7 @@
                         throw AgentWorkflowError("Read up to 32 attachments at a time.")
                     }
                     response.attachments = ids.compactMap { allAttachments[$0] }
-                case let .start(_, _, id, expires, input, _, _, _, _):
+                case let .start(_, _, id, expires, input, _, _, _, _, _, _):
                     startedInput = input
                     response.run = .init(.init(id: id, definition: savedDefinition, instances: [], createdAt: Date(), authorizationExpiresAt: expires), currentInstances: [])
                 default: break
@@ -1425,7 +1425,7 @@
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
                 case .attachments: response.attachments = []
-                case let .save(definition, _):
+                case let .save(definition, _, _):
                     try AgentWorkflowWire.validate(definition)
                     saved = definition
                     response.definition = definition

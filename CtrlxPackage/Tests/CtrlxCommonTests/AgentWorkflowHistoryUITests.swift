@@ -76,11 +76,11 @@
                     #expect(id == primary.id)
                     response.definition = primary
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
-                case let .save(definition, expectedRevision):
+                case let .save(definition, expectedRevision, _):
                     #expect(definition.id == primary.id && expectedRevision == primary.revision)
                     saves += 1
                     response.definition = definition
-                case let .start(id, _, _, _, _, _, _, _, _):
+                case let .start(id, _, _, _, _, _, _, _, _, _, _):
                     #expect(id == primary.id)
                     starts += 1
                     let started = AgentWorkflowRun(definition: primary, instances: [a], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
@@ -269,7 +269,7 @@
                     response.definition = primary
                 case .catalog:
                     response.instances = .init(items: instances, nextOffset: nil)
-                case let .start(id, expectedRevision, requestID, expiresAt, initialInput, roleBindings, roleLaunchSpecs, _, _):
+                case let .start(id, expectedRevision, requestID, expiresAt, initialInput, roleBindings, roleLaunchSpecs, _, _, _, _):
                     #expect(id == primary.id && expectedRevision == primary.revision)
                     startRequests += 1
                     var effective = primary
@@ -580,7 +580,7 @@
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
                 case .definition: response.definition = definition
                 case .catalog: response.instances = .init(items: [instance], nextOffset: nil)
-                case let .save(value, _):
+                case let .save(value, _, _):
                     saves += 1
                     response.definition = value
                 default: Issue.record("Editing in the popover must not start a workflow")
@@ -1299,7 +1299,7 @@
                     }
                     response.definition = original
                 case .catalog: response.instances = .init(items: [], nextOffset: nil)
-                case let .save(copy, revision):
+                case let .save(copy, revision, _):
                     saves += 1
                     #expect(revision == nil && request.expectedHostID == hostID)
                     #expect(copy.id != original.id && copy.revision == 1)
@@ -1543,7 +1543,7 @@
                 case .definition: response.definition = saved
                 case .catalog: response.instances = .init(items: [original, replacement], nextOffset: nil)
                 case .runs: response.runs = .init(items: [], nextOffset: nil)
-                case let .start(_, revision, id, expires, _, bindings, _, _, _):
+                case let .start(_, revision, id, expires, _, bindings, _, _, _, _, _):
                     #expect(revision == saved.revision)
                     #expect(bindings == [roleID: replacement.target])
                     let effective = try saved.applyingRoleBindings(bindings)
@@ -1595,7 +1595,7 @@
                     uploaded += 1
                 case .uploadAttachment(.cancel),
                      .discardAttachments: break
-                case let .start(_, revision, id, expires, input, _, _, _, _):
+                case let .start(_, revision, id, expires, input, _, _, _, _, _, _):
                     #expect(revision == saved.revision)
                     started = input
                     var definition = saved
@@ -1779,8 +1779,8 @@
                 try await wait { attempts.count == 2 }
                 if rejected {
                     guard
-                        case let .start(_, _, firstID, _, firstInput, _, _, _, _) = attempts[0],
-                        case let .start(_, _, nextID, _, nextInput, _, _, _, _) = attempts[1] else {
+                        case let .start(_, _, firstID, _, firstInput, _, _, _, _, _, _) = attempts[0],
+                        case let .start(_, _, nextID, _, nextInput, _, _, _, _, _, _) = attempts[1] else {
                         Issue.record("Expected start operations")
                         return
                     }
@@ -1829,7 +1829,7 @@
                         throw AgentWorkflowError("The Host refuses oversized cleanup or removal of run-owned images.")
                     }
                     remaining.subtract(ids)
-                case let .start(_, _, id, expires, input, _, _, _, _):
+                case let .start(_, _, id, expires, input, _, _, _, _, _, _):
                     var definition = saved
                     definition.initialInput = try #require(input)
                     owned = Set(definition.initialInput.attachmentIDs)

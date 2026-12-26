@@ -2306,6 +2306,11 @@
                 AntigravityHookTiming.current?.record(.stateRejected)
                 return
             }
+            let wasAwaitingReplies = if let paneID = tmuxPane, case .awaitingReplies = windowManager.paneStates[paneID]?.agentSession?.state {
+                true
+            } else {
+                false
+            }
             windowManager.applyState(
                 pluginID: pluginID,
                 sessionID: sessionID,
@@ -2369,6 +2374,9 @@
                 await clearWorkflowApprovalNotificationsIfNeeded(forPane: paneID)
             }
             await windowManager.reconcileResolvedQuestions(forPane: tmuxPane)
+            if wasAwaitingReplies, state.openForm == nil, let paneID = tmuxPane, !paneID.isEmpty {
+                await clearWorkflowResolvedQuestionIfNeeded(forPane: paneID)
+            }
             await connectedViewerManager?.pushSessionStateToAll()
             // The two pushes above only reach *connected* viewers over the live
             // WebSocket. When this state change CLEARS attention (the agent
@@ -2392,7 +2400,13 @@
         private func handlePluginQuestions(_ event: PluginEvent) async {
             guard currentPluginEventIsValid else { return }
             windowManager.applyQuestions(event)
-            await windowManager.reconcileResolvedQuestions(forPane: event.tmuxPane)
+            let reconciled = await windowManager.reconcileResolvedQuestions(forPane: event.tmuxPane)
+            if
+                let paneID = event.tmuxPane,
+                event.notification?.isQuestion != true,
+                event.allQuestionsResolved == true || event.resolvedQuestionIDs?.isEmpty == false || reconciled {
+                await clearWorkflowResolvedQuestionIfNeeded(forPane: paneID)
+            }
             await connectedViewerManager?.pushSessionStateToAll()
             await broadcastBadgeDecreaseIfNeeded()
         }
@@ -5556,6 +5570,7 @@
                     supportsFileTabInitialDirectory: true,
                     supportsWorkflowStartAttachmentMerge: true,
                     supportsWorkflowStartNotify: true,
+                    supportsWorkflowDirectoryGuard: true,
                     supportsArchivedAgents: true,
                     archivedAgentsRevision: await self?.archivedAgents.revision
                 )
