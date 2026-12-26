@@ -29,6 +29,9 @@ public struct AgentSession: Codable, Sendable, Equatable {
     public var processRuntimeID: String?
     /// Native completion represented by `doneWorking`; absent on legacy events.
     public var completionTurn: PluginWorkflowTurn?
+    /// Host-assigned completion event identifier for `doneWorking`; distinguishes
+    /// consecutive stops even for plugins that do not emit a native `completionTurn`.
+    public var completionID: UUID?
 
     public init(
         paneId: String,
@@ -36,7 +39,8 @@ public struct AgentSession: Codable, Sendable, Equatable {
         detectedProjectPath: String? = nil,
         state: AgentState = .idle,
         processRuntimeID: String? = nil,
-        completionTurn: PluginWorkflowTurn? = nil
+        completionTurn: PluginWorkflowTurn? = nil,
+        completionID: UUID? = nil
     ) {
         self.paneId = paneId
         self.pluginID = pluginID
@@ -44,6 +48,7 @@ public struct AgentSession: Codable, Sendable, Equatable {
         self.state = state
         self.processRuntimeID = processRuntimeID
         self.completionTurn = completionTurn
+        self.completionID = completionID
     }
 
     /// Derived for the many UI/sort read sites that still ask these questions.
@@ -109,6 +114,7 @@ public struct AgentSession: Codable, Sendable, Equatable {
     public mutating func markHandled() {
         if case .doneWorking = state {
             state = .idle
+            completionID = nil
         }
     }
 
@@ -124,6 +130,7 @@ public struct AgentSession: Codable, Sendable, Equatable {
         case pendingQuestionIDs
         case processRuntimeID
         case completionTurn
+        case completionID
     }
 
     public init(from decoder: Decoder) throws {
@@ -135,5 +142,6 @@ public struct AgentSession: Codable, Sendable, Equatable {
         self.pendingQuestionIDs = try container.decodeIfPresent([String].self, forKey: .pendingQuestionIDs)
         self.processRuntimeID = try container.decodeIfPresent(String.self, forKey: .processRuntimeID)
         self.completionTurn = try container.decodeIfPresent(PluginWorkflowTurn.self, forKey: .completionTurn)
+        self.completionID = try container.decodeIfPresent(UUID.self, forKey: .completionID)
     }
 }

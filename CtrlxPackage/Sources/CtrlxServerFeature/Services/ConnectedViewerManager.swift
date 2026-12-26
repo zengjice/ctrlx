@@ -304,6 +304,7 @@ final public class ConnectedViewerManager {
         state: AgentState,
         followUpState: AgentState? = nil,
         completionTurn: PluginWorkflowTurn? = nil,
+        completionID: UUID? = nil,
         conversationID: String? = nil
     ) async {
         // Enqueue synchronously on MainActor before awaiting child tasks so
@@ -320,6 +321,7 @@ final public class ConnectedViewerManager {
                 pluginId: pluginId,
                 states: states,
                 completionTurn: completionTurn,
+                completionID: completionID,
                 conversationID: conversationID
             )
         }

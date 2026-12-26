@@ -43,6 +43,7 @@
 
         let detachedWindows = DetachedTerminalWindows()
         let workflowNavigation = AgentWorkflowNavigation()
+        let completedAttentionClear = CompletedAttentionClearController()
         @ObservationIgnored var orbieModelCatalogCache: [String: OrbieModelCatalogCacheEntry] = [:]
         @ObservationIgnored lazy var orbiePanel = OrbiePanelController(settings: settings) { [weak self] in self?.orbie?.record?.enabled == true }
         var showsOrbitersRequested = false
@@ -883,6 +884,7 @@
         public func shutdown() async {
             stopSleepPrevention()
             orbiePanel.stop()
+            completedAttentionClear.cancel()
             async let ipaShutdown: Void = shutdownStage("ipa-installer") { await IPAInstaller.shared.shutdown() }
             agentWorkflowAgentService = nil
             await shutdownStage("agent-workflows") { await stopAgentWorkflows() }
@@ -2339,15 +2341,13 @@
                 )
                 windowManager.applyRecap(recap, forPane: paneId)
             }
-            var followUpState: AgentState?
-            if
-                let paneId = tmuxPane, !paneId.isEmpty,
-                case .doneWorking = state,
-                windowManager.acknowledgeLocallyViewedCompletionIfNeeded(
+            let broadcast = tmuxPane.flatMap { paneId -> (completionTurn: PluginWorkflowTurn?, completionID: UUID?, followUpState: AgentState?)? in
+                guard !paneId.isEmpty else { return nil }
+                return windowManager.preparePluginStatusBroadcast(
                     paneId: paneId,
+                    state: state,
                     isAppActive: NSApp?.isActive == true
-                ) {
-                followUpState = windowManager.paneStates[paneId]?.agentSession?.state ?? .idle
+                )
             }
             // High-frequency per-session update to iOS (spec §7.2). Keyed by the
             // pane, matching how the session is keyed locally. When Mac already
@@ -2360,8 +2360,9 @@
                     sessionId: paneId,
                     pluginId: pluginID,
                     state: state,
-                    followUpState: followUpState,
-                    completionTurn: windowManager.paneStates[paneId]?.agentSession?.completionTurn,
+                    followUpState: broadcast?.followUpState,
+                    completionTurn: broadcast?.completionTurn,
+                    completionID: broadcast?.completionID,
                     conversationID: windowManager.paneStates[paneId]?.claudeSessionID
                 )
             }
@@ -5059,6 +5060,9 @@
                 if case let .markHandled(completion) = command.command {
                     let wasNeeding = winManager.paneStates[command.paneId]?.agentSession?.needsAttention == true
                     guard winManager.markRoomHandled(paneId: command.paneId, expectedWorkspacePane: command.expectedWorkspacePane, completion: completion) else {
+                        if completion.completedAttentionOnly == true {
+                            return .success(for: command.id)
+                        }
                         return .failure(for: command.id, error: "The terminal changed. Select the restored terminal and try again.")
                     }
                     if wasNeeding {
@@ -5445,12 +5449,14 @@
                 // A Viewer snapshot is a read path. Periodic/control-event
                 // discovery keeps these models current; refreshing and writing
                 // them here made every remote read invalidate the Host UI.
-                let paneStates = await HostRoomStateSnapshot.make(
+                let windowSnapshot = await HostRoomStateSnapshot.capture(
                     windowManager: windowManager,
                     editorManager: editorManager,
-                    recovery: self?.workspaceRecovery
+                    recovery: self?.workspaceRecovery,
+                    tmux: self?.tmuxService
                 )
-                let authoritativePanes = await HostRoomStateSnapshot.isAuthoritative(paneStates, tmux: self?.tmuxService)
+                let paneStates = windowSnapshot.paneStates
+                let authoritativePanes = windowSnapshot.authoritativePanes
 
                 // The merged per-plugin project list (the cores own scanning now).
                 let agentProjects = await self?.currentAgentProjects() ?? []
@@ -5462,7 +5468,8 @@
                 let sharedTerminalLayouts = await windowManager.sharedTerminalLayoutsForViewers()
                 let recoveryHostID = await self?.workspaceRecovery?.hostID
                 let workspaceIdentity = HostRoomStateSnapshot.workspaceIdentity(hostID: recoveryHostID, panes: paneStates)
-                let unreadCompletedWorkflows = await windowManager.unreadCompletedWorkflows
+                let unreadCompletedWorkflows = windowSnapshot.unreadCompletedWorkflows
+                let unreadCompletedWorkflowWatermark = windowSnapshot.unreadCompletedWorkflowWatermark
 
                 // Open response forms ride `AgentSession.state` in `paneStates`, so a
                 // viewer connecting after a form opened still renders it from the
@@ -5557,9 +5564,10 @@
                     supportsFileTabInitialDirectory: true,
                     supportsWorkflowStartAttachmentMerge: true,
                     supportsWorkflowStartNotify: true,
+                    supportsAcknowledgeCompletedWorkflows: true,
                     supportsArchivedAgents: true,
                     archivedAgentsRevision: await self?.archivedAgents.revision
-                ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows)
+                ).fittingUnreadCompletedWorkflows(unreadCompletedWorkflows, watermark: unreadCompletedWorkflowWatermark)
             }
 
             // Set up partner key handler to persist keys to settings

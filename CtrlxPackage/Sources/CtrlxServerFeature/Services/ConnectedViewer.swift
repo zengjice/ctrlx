@@ -430,6 +430,7 @@ final public class ConnectedViewer: Identifiable {
         state: AgentState,
         followUpState: AgentState? = nil,
         completionTurn: PluginWorkflowTurn? = nil,
+        completionID: UUID? = nil,
         conversationID: String? = nil
     ) async {
         let states = followUpState.map { [state, $0] } ?? [state]
@@ -438,6 +439,7 @@ final public class ConnectedViewer: Identifiable {
             pluginId: pluginId,
             states: states,
             completionTurn: completionTurn,
+            completionID: completionID,
             conversationID: conversationID
         )?.value
     }
@@ -446,11 +448,41 @@ final public class ConnectedViewer: Identifiable {
     /// before any suspension so a locally handled `.doneWorking(summary)` → `.idle`
     /// pair stays contiguous in the encrypted send queue and cannot interleave
     /// with a subsequent `.working` turn.
+    static func makeAgentSessionStatusMessages(
+        pairId: String,
+        sessionId: String,
+        pluginId: String,
+        states: [AgentState],
+        completionTurn: PluginWorkflowTurn? = nil,
+        completionID: UUID? = nil,
+        conversationID: String? = nil,
+        timestamp: Date = Date()
+    ) -> [AgentSessionStatusMessage] {
+        states.map { state in
+            let eventCompletionID: UUID? = if case .doneWorking = state {
+                completionID
+            } else {
+                nil
+            }
+            return AgentSessionStatusMessage(
+                pairId: pairId,
+                sessionId: sessionId,
+                pluginId: pluginId,
+                state: state,
+                timestamp: timestamp,
+                completionTurn: completionTurn,
+                completionID: eventCompletionID,
+                conversationID: conversationID
+            )
+        }
+    }
+
     func enqueueAgentSessionStatuses(
         sessionId: String,
         pluginId: String,
         states: [AgentState],
         completionTurn: PluginWorkflowTurn? = nil,
+        completionID: UUID? = nil,
         conversationID: String? = nil
     ) -> Task<Void, Never>? {
         guard state.isConnected, !states.isEmpty else {
@@ -458,20 +490,17 @@ final public class ConnectedViewer: Identifiable {
             return nil
         }
         agentStatusRevision &+= 1
-        let timestamp = Date()
-        let tasks = states.map { state in
-            enqueueEncrypted(.agentSessionStatus(
-                AgentSessionStatusMessage(
-                    pairId: id,
-                    sessionId: sessionId,
-                    pluginId: pluginId,
-                    state: state,
-                    timestamp: timestamp,
-                    completionTurn: completionTurn,
-                    conversationID: conversationID
-                )
-            ))
-        }
+        let messages = Self.makeAgentSessionStatusMessages(
+            pairId: id,
+            sessionId: sessionId,
+            pluginId: pluginId,
+            states: states,
+            completionTurn: completionTurn,
+            completionID: completionID,
+            conversationID: conversationID,
+            timestamp: Date()
+        )
+        let tasks = messages.map { enqueueEncrypted(.agentSessionStatus($0)) }
         return Task {
             for task in tasks {
                 await task.value

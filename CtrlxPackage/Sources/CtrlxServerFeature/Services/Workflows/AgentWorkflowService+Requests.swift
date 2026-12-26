@@ -66,6 +66,8 @@ extension AgentWorkflowService {
             try await acknowledgeNotification(runID: runID, eventID: eventID)
             let current = try await snapshot()
             response.run = try await runState(Self.run(runID, in: current), in: current)
+        case let .acknowledgeCompletedNotifications(upToSequence):
+            response.acknowledgedNotificationCount = try await acknowledgeCompletedNotifications(upToSequence: upToSequence)
         case let .runDefinition(id):
             response.definition = try Self.run(id, in: archive).definition
         case let .invocations(runID, offset):

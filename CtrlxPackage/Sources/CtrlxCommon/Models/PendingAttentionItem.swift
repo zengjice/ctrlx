@@ -100,6 +100,8 @@ public struct PendingAttentionItem: Identifiable {
                 .reply
             } else if pane.isWorkflowStepStalled {
                 .stalled
+            } else if pane.cliSessionState == .waiting {
+                .waiting
             } else {
                 Status(pane.agentSession?.state)
             }
@@ -153,7 +155,8 @@ public struct PendingAttentionItem: Identifiable {
 
     public static func directTarget(in items: [Self], connectedHostIDs: Set<String>) -> Self? {
         guard
-            items.count == 1, let item = items.first, item.canOpen,
+            items.count == 1, let item = items.first, !item.opensWorkflowHost,
+            item.canOpen,
             connectedHostIDs.contains(item.id.pairId) else { return nil }
         return item
     }

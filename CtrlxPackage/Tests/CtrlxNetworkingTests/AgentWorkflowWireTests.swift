@@ -501,4 +501,150 @@ struct AgentWorkflowWireTests {
         let decoded = try JSONDecoder().decode(AgentWorkflowResponse.self, from: JSONEncoder().encode(response))
         #expect(decoded == response)
     }
+
+    @Test("Bulk completed workflow acknowledgement, watermark budgeting, and completedAttentionOnly guards round-trip cleanly")
+    func acknowledgeCompletedNotificationsAndWatermarkRoundTrip() throws {
+        let hostID = UUID()
+        let command = ManageAgentWorkflows(.acknowledgeCompletedNotifications(upToSequence: 42), expectedHostID: hostID)
+        #expect(command.version == AgentWorkflowWire.version)
+        #expect(AgentWorkflowWire.version == 16)
+        #expect(command.operation.isMutation)
+        #expect(command.operation.requiresAcknowledgeCompletedCapability)
+        #expect(command.commandType.requiresResponse)
+        #expect(try JSONDecoder().decode(ManageAgentWorkflows.self, from: JSONEncoder().encode(command)) == command)
+
+        var response = AgentWorkflowResponse(hostID: hostID)
+        response.acknowledgedNotificationCount = 99
+        let decodedResponse = try JSONDecoder().decode(AgentWorkflowResponse.self, from: JSONEncoder().encode(response))
+        #expect(decodedResponse.acknowledgedNotificationCount == 99)
+        let legacyResponse = try JSONDecoder().decode(
+            AgentWorkflowResponse.self,
+            from: Data("{\"version\":16,\"hostID\":\"\(hostID.uuidString)\"}".utf8)
+        )
+        #expect(legacyResponse.acknowledgedNotificationCount == nil)
+
+        // SessionStateMessage capability + watermark round-trip, withPairId forwarding, and legacy decode.
+        let now = Date(timeIntervalSince1970: 1_792_232_400)
+        let alert = AgentWorkflowCompletedAlert(
+            target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+            name: "Bugfix",
+            round: 2,
+            completedAt: now
+        )
+        let state = SessionStateMessage(
+            pairId: "",
+            paneStates: [:],
+            supportsAcknowledgeCompletedWorkflows: true,
+            unreadCompletedWorkflows: [alert],
+            unreadCompletedWorkflowCount: 99,
+            unreadCompletedWorkflowWatermark: 99
+        ).withPairId("office")
+        let decodedState = try JSONDecoder().decode(SessionStateMessage.self, from: JSONEncoder().encode(state))
+        #expect(decodedState.pairId == "office")
+        #expect(decodedState.supportsAcknowledgeCompletedWorkflows == true)
+        #expect(decodedState.unreadCompletedWorkflowWatermark == 99)
+        let legacyState = try JSONDecoder().decode(
+            SessionStateMessage.self,
+            from: Data("{\"pairId\":\"legacy\",\"paneStates\":{},\"homeDirectory\":\"\"}".utf8)
+        )
+        #expect(legacyState.supportsAcknowledgeCompletedWorkflows == nil)
+        #expect(legacyState.unreadCompletedWorkflowWatermark == nil)
+
+        // V2 and legacy frame budgeting preserve watermark even in count-only snapshots.
+        let backlog = (0..<60).map { index in
+            AgentWorkflowCompletedAlert(
+                target: .init(hostID: hostID, runID: UUID(), eventID: UUID()),
+                name: String(repeating: "W", count: 220) + "-\(index)",
+                round: 1,
+                completedAt: now.addingTimeInterval(Double(index))
+            )
+        }
+        let baseState = SessionStateMessage(
+            pairId: "office",
+            paneStates: [:],
+            supportsAcknowledgeCompletedWorkflows: true
+        )
+        let fullFitted = baseState.fittingUnreadCompletedWorkflows(backlog, watermark: 120)
+        #expect(fullFitted.unreadCompletedWorkflows?.count == AgentWorkflowCompletedAlert.maximumSnapshotItems)
+        #expect(fullFitted.unreadCompletedWorkflowCount == 60)
+        #expect(fullFitted.unreadCompletedWorkflowWatermark == 120)
+
+        let baseBytes = try RelayPayloadLimits.encodeFrame(.sessionState(baseState)).count
+        let countOnlyBudget = baseBytes + AgentWorkflowCompletedAlert.frameHeadroomMarginBytes + 140
+        let countOnlyFitted = baseState.fittingUnreadCompletedWorkflows(
+            backlog,
+            watermark: 120,
+            maximumFrameBytes: countOnlyBudget
+        )
+        #expect(countOnlyFitted.unreadCompletedWorkflows == nil)
+        #expect(countOnlyFitted.unreadCompletedWorkflowCount == 60)
+        #expect(countOnlyFitted.unreadCompletedWorkflowWatermark == 120)
+
+        let clearedFitted = countOnlyFitted.fittingUnreadCompletedWorkflows([], watermark: 120)
+        #expect(clearedFitted.unreadCompletedWorkflows == nil)
+        #expect(clearedFitted.unreadCompletedWorkflowCount == nil)
+        #expect(clearedFitted.unreadCompletedWorkflowWatermark == nil)
+
+        let senderKeyID = UUID().uuidString
+        let legacyEncryptedBase = try RelayPayloadLimits.encryptedFrameBytes(.sessionState(baseState), senderKeyID: senderKeyID)
+        let legacyCountOnly = fullFitted.fittingUnreadCompletedWorkflowsForLegacyFrame(
+            senderKeyID: senderKeyID,
+            maximumEncryptedFrameBytes: legacyEncryptedBase + 200
+        )
+        #expect(legacyCountOnly.unreadCompletedWorkflows == nil)
+        #expect(legacyCountOnly.unreadCompletedWorkflowCount == 60)
+        #expect(legacyCountOnly.unreadCompletedWorkflowWatermark == 120)
+
+        // MarkHandled(completedAttentionOnly: true) stays non-conditional for legacy Hosts while excluding manual Waiting (P2-4).
+        let completedOnly = MarkHandled(completedAttentionOnly: true)
+        #expect(!completedOnly.isConditional)
+        let decodedMark = try JSONDecoder().decode(MarkHandled.self, from: JSONEncoder().encode(completedOnly))
+        #expect(decodedMark == completedOnly)
+        #expect(try JSONDecoder().decode(MarkHandled.self, from: Data("{}".utf8)).completedAttentionOnly == nil)
+
+        var donePane = PaneState(paneId: "%1", sessionName: "work", agentSession: .init(paneId: "%1", state: .doneWorking(summary: "Done")))
+        #expect(donePane.isCompletedAgentAttention)
+        #expect(completedOnly.matches(donePane))
+
+        donePane.cliSessionState = .waiting
+        #expect(!donePane.isCompletedAgentAttention)
+        #expect(!completedOnly.matches(donePane))
+
+        donePane.cliSessionState = nil
+        donePane.agentSession?.recordQuestion("q1")
+        #expect(!donePane.isCompletedAgentAttention)
+        #expect(!completedOnly.matches(donePane))
+
+        // P2-3: Host-assigned completionID distinguishes turn-less stops (e.g. OMP) across wire round-trips.
+        let completionA = UUID()
+        let completionB = UUID()
+        var ompSession = AgentSession(paneId: "%2", pluginID: "omp", state: .doneWorking(summary: "First"), completionID: completionA)
+        let decodedSession = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(ompSession))
+        #expect(decodedSession.completionID == completionA)
+        let legacySession = try JSONDecoder().decode(AgentSession.self, from: Data("{\"paneId\":\"%2\"}".utf8))
+        #expect(legacySession.completionID == nil)
+
+        let statusMsg = AgentSessionStatusMessage(
+            pairId: "",
+            sessionId: "%2",
+            pluginId: "omp",
+            state: .doneWorking(summary: "First"),
+            timestamp: now,
+            completionID: completionA
+        ).withPairId("office")
+        let decodedStatus = try JSONDecoder().decode(AgentSessionStatusMessage.self, from: JSONEncoder().encode(statusMsg))
+        #expect(decodedStatus.pairId == "office" && decodedStatus.completionID == completionA)
+
+        let completionGuard = MarkHandled(expectedCompletionID: completionA, completedAttentionOnly: true)
+        #expect(!completionGuard.isConditional)
+        #expect(completionGuard.requiresCompletionIDCapability)
+        #expect(try JSONDecoder().decode(MarkHandled.self, from: JSONEncoder().encode(completionGuard)) == completionGuard)
+
+        var ompPane = PaneState(paneId: "%2", sessionName: "work", agentSession: ompSession)
+        #expect(completionGuard.matches(ompPane))
+        ompPane.agentSession?.completionID = completionB
+        #expect(!completionGuard.matches(ompPane))
+        ompSession.markHandled()
+        #expect(ompSession.state == .idle && ompSession.completionID == nil)
+    }
 }

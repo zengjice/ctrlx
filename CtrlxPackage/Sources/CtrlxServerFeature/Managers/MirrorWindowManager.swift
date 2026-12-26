@@ -51,6 +51,8 @@ final public class MirrorWindowManager {
     public private(set) var pendingAttentionSummary = PendingAttentionSummary()
     /// Unread completed workflow runs on this Host.
     public private(set) var unreadCompletedWorkflows: [AgentWorkflowCompletedAlert] = []
+    /// Exact completion sequence watermark for `unreadCompletedWorkflows`.
+    public private(set) var unreadCompletedWorkflowWatermark: UInt64?
     /// Set of pane IDs that have active agent sessions.
     public private(set) var activeSessionPaneIds: Set<String> = []
     /// Revision that bumps only when sidebar-visible core pane fields change.
@@ -71,12 +73,24 @@ final public class MirrorWindowManager {
 
     func applyWorkflowPresentation(
         _ statuses: [WorkspacePaneIdentity: AgentWorkflowPaneStatus],
-        completedAlerts: [AgentWorkflowCompletedAlert]? = nil
+        completedAlerts: [AgentWorkflowCompletedAlert]? = nil,
+        completedWatermark: UInt64?? = nil
     ) -> Bool {
         let nextCompleted = (completedAlerts ?? unreadCompletedWorkflows).normalizedCompletedWorkflowAlerts()
-        guard workflowPresentation != statuses || unreadCompletedWorkflows != nextCompleted else { return false }
+        let nextWatermark: UInt64? = if nextCompleted.isEmpty {
+            nil
+        } else if let completedWatermark {
+            completedWatermark
+        } else {
+            unreadCompletedWorkflowWatermark
+        }
+        guard
+            workflowPresentation != statuses
+            || unreadCompletedWorkflows != nextCompleted
+            || unreadCompletedWorkflowWatermark != nextWatermark else { return false }
         workflowPresentation = statuses
         unreadCompletedWorkflows = nextCompleted
+        unreadCompletedWorkflowWatermark = nextWatermark
         requestDerivedPaneSync()
         return true
     }
@@ -2114,8 +2128,10 @@ final public class MirrorWindowManager {
             session.state = state
             if case .doneWorking = state {
                 session.completionTurn = completionTurn
+                session.completionID = UUID()
             } else {
                 session.completionTurn = nil
+                session.completionID = nil
             }
             paneState.agentSession = session
             if previousPluginID != session.pluginID {
@@ -2292,6 +2308,26 @@ final public class MirrorWindowManager {
         return false
     }
 
+    /// Captures the active completion identity before synchronous local-view
+    /// acknowledgement clears `completionID` to `nil`, so the paired
+    /// `.doneWorking` → `.idle` incremental broadcast keeps the original ID on
+    /// the `.doneWorking` frame while clearing it on `.idle`.
+    func preparePluginStatusBroadcast(
+        paneId: String,
+        state: AgentState,
+        isAppActive: Bool
+    ) -> (completionTurn: PluginWorkflowTurn?, completionID: UUID?, followUpState: AgentState?) {
+        let completionTurn = paneStates[paneId]?.agentSession?.completionTurn
+        let completionID = paneStates[paneId]?.agentSession?.completionID
+        var followUpState: AgentState?
+        if
+            case .doneWorking = state,
+            acknowledgeLocallyViewedCompletionIfNeeded(paneId: paneId, isAppActive: isAppActive) {
+            followUpState = paneStates[paneId]?.agentSession?.state ?? .idle
+        }
+        return (completionTurn, completionID, followUpState)
+    }
+
     /// Marks a session as handled (user has seen it). Only a finished session
     /// (`doneWorking`) goes idle; an `awaiting*` form is owed an explicit response
     /// so it survives viewing — the guard now lives inside `AgentSession.markHandled`.
@@ -2301,10 +2337,17 @@ final public class MirrorWindowManager {
         if let expectedWorkspacePane, paneStates[paneId]?.workspaceIdentity?.isSamePane(as: expectedWorkspacePane) != true {
             return false
         }
-        if let completion, let pane = paneStates[paneId], !completion.matches(pane) {
-            return false
+        if let completion {
+            guard let pane = presentedPaneState(for: paneId) else {
+                return !(completion.isConditional || completion.requiresCompletionIDCapability || completion.completedAttentionOnly == true)
+            }
+            guard completion.matches(pane) else { return false }
         }
+        let previousState = paneStates[paneId]?.agentSession?.state
         paneStates[paneId]?.agentSession?.markHandled()
+        if completion?.completedAttentionOnly == true {
+            return paneStates[paneId]?.agentSession?.state != previousState
+        }
         return true
     }
 

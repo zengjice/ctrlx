@@ -48,6 +48,26 @@ public struct TerminalOnlyRoom: Equatable, Sendable, Identifiable {
     }
 }
 
+public extension PaneState {
+    /// Whether this pane belongs to the bell's `Completed` section (a finished
+    /// Agent turn without any active `Waiting for You` condition or manual
+    /// `cliSessionState == .waiting` pin).
+    var isCompletedAgentAttention: Bool {
+        guard
+            !showsWorkflowAttention,
+            agentSession?.hasPendingQuestions != true,
+            agentSession?.state.openForm == nil,
+            !isAwaitingWorkflowStepReply,
+            !isWorkflowStepStalled,
+            cliSessionState != .waiting,
+            displayedState == .waiting,
+            case .doneWorking = agentSession?.state else {
+            return false
+        }
+        return true
+    }
+}
+
 public extension Collection where Element == PaneState {
     /// The agent pane representing a session: attention, then working, then
     /// idle. Equal-priority agents retain the caller's window/pane order.

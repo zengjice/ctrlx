@@ -169,6 +169,7 @@ final public class ViewerRelayClient {
     public private(set) var hostSupportsSharedAgentModelShortcuts = false
     public private(set) var hostSupportsDashboard = false
     public private(set) var hostAgentWorkflowVersion: Int?
+    public private(set) var hostSupportsAcknowledgeCompletedWorkflows = false
     public private(set) var hostOrbieChatVersion: Int?
     public private(set) var hostAgentChatVersion: Int?
     public private(set) var hostWorkflowAgentPluginIDs: Set<String> = []
@@ -742,7 +743,9 @@ final public class ViewerRelayClient {
         expectedHostConnectionEpoch: UUID?, coalesce: Bool
     ) async -> Result<C.Response, Error> {
         let expectedEpoch: UUID?
-        if case let .markHandled(spec) = command.commandType, spec.isConditional {
+        if case let .markHandled(spec) = command.commandType, spec.isConditional || spec.requiresCompletionIDCapability {
+            expectedEpoch = expectedHostConnectionEpoch ?? hostConnectionEpoch
+        } else if case let .manageAgentWorkflows(spec) = command.commandType, spec.operation.requiresAcknowledgeCompletedCapability {
             expectedEpoch = expectedHostConnectionEpoch ?? hostConnectionEpoch
         } else {
             expectedEpoch = expectedHostConnectionEpoch
@@ -758,6 +761,8 @@ final public class ViewerRelayClient {
             }
         case let .markHandled(spec) where spec.isConditional && !workspaceInputState.supportsConditionalMarkHandled:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to synchronize read replies."))
+        case let .markHandled(spec) where spec.requiresCompletionIDCapability && !hostSupportsAcknowledgeCompletedWorkflows:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to synchronize completed attention."))
         case let .createTmuxWindow(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to add a terminal to this session."))
         case let .setSessionPinned(spec) where spec.resourceSessionID != nil && !hostSupportsIndependentResources:
@@ -815,6 +820,8 @@ final public class ViewerRelayClient {
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to chat with Orbie."))
         case .manageAgentWorkflows where hostAgentWorkflowVersion != AgentWorkflowWire.version:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to manage Agent workflows."))
+        case let .manageAgentWorkflows(spec) where spec.operation.requiresAcknowledgeCompletedCapability && !hostSupportsAcknowledgeCompletedWorkflows:
+            return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to mark all completed workflows read."))
         case .trustAgentHooks where !hostSupportsAgentHookTrust:
             return .failure(ViewerRelayClientError.commandFailed("Update the Host Mac to approve hooks from CtrlX."))
         case .setAgentModelShortcuts where !hostSupportsSharedAgentModelShortcuts:
@@ -1779,6 +1786,7 @@ final public class ViewerRelayClient {
             hostSupportsSharedAgentModelShortcuts = sessionState.agentModelShortcuts != nil
             hostSupportsDashboard = sessionState.supportsDashboard == true
             hostAgentWorkflowVersion = sessionState.agentWorkflowVersion
+            hostSupportsAcknowledgeCompletedWorkflows = sessionState.supportsAcknowledgeCompletedWorkflows == true
             hostOrbieChatVersion = sessionState.orbieChatVersion
             hostAgentChatVersion = sessionState.agentChatVersion
             hostWorkflowAgentPluginIDs = Set(sessionState.workflowAgentPluginIDs ?? [])
@@ -2221,6 +2229,16 @@ final public class ViewerRelayClient {
                     return false
                 }
                 if
+                    case let .command(command) = message, case let .markHandled(spec) = command.command,
+                    spec.requiresCompletionIDCapability, !self.hostSupportsAcknowledgeCompletedWorkflows {
+                    return false
+                }
+                if
+                    case let .command(command) = message, case let .manageAgentWorkflows(spec) = command.command,
+                    spec.operation.requiresAcknowledgeCompletedCapability, !self.hostSupportsAcknowledgeCompletedWorkflows {
+                    return false
+                }
+                if
                     case let .command(command) = message,
                     case .setWindowName = command.command,
                     !self.workspaceInputState.supportsGuardedAgentControl {
@@ -2247,6 +2265,16 @@ final public class ViewerRelayClient {
                 if
                     case let .command(command) = message, case let .markHandled(spec) = command.command,
                     spec.isConditional, !self.workspaceInputState.supportsConditionalMarkHandled {
+                    return false
+                }
+                if
+                    case let .command(command) = message, case let .markHandled(spec) = command.command,
+                    spec.requiresCompletionIDCapability, !self.hostSupportsAcknowledgeCompletedWorkflows {
+                    return false
+                }
+                if
+                    case let .command(command) = message, case let .manageAgentWorkflows(spec) = command.command,
+                    spec.operation.requiresAcknowledgeCompletedCapability, !self.hostSupportsAcknowledgeCompletedWorkflows {
                     return false
                 }
                 if
@@ -2278,6 +2306,16 @@ final public class ViewerRelayClient {
             if
                 case let .command(command) = message, case let .markHandled(spec) = command.command,
                 spec.isConditional, !workspaceInputState.supportsConditionalMarkHandled {
+                return false
+            }
+            if
+                case let .command(command) = message, case let .markHandled(spec) = command.command,
+                spec.requiresCompletionIDCapability, !hostSupportsAcknowledgeCompletedWorkflows {
+                return false
+            }
+            if
+                case let .command(command) = message, case let .manageAgentWorkflows(spec) = command.command,
+                spec.operation.requiresAcknowledgeCompletedCapability, !hostSupportsAcknowledgeCompletedWorkflows {
                 return false
             }
             if
@@ -2555,6 +2593,7 @@ final public class ViewerRelayClient {
         hostSupportsSharedAgentModelShortcuts = false
         hostSupportsDashboard = false
         hostAgentWorkflowVersion = nil
+        hostSupportsAcknowledgeCompletedWorkflows = false
         hostOrbieChatVersion = nil
         hostAgentChatVersion = nil
         hostWorkflowAgentPluginIDs = []

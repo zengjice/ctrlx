@@ -1004,17 +1004,45 @@ public struct MarkHandled: CommandSpec, Equatable {
 
     public let expectedInstance: AgentWorkflowInstance?
     public let expectedCompletion: PluginWorkflowTurn?
+    /// Host-assigned completion event identifier for `.doneWorking` states,
+    /// protecting plugins without a native `completionTurn` (e.g. OMP).
+    public let expectedCompletionID: UUID?
+    /// When true, restricts handling to panes currently in the bell's `Completed`
+    /// attention bucket (excluding manual `cliSessionState == .waiting`, open
+    /// questions/forms, and active workflow waiting/stalled states).
+    public let completedAttentionOnly: Bool?
 
-    public init(expectedInstance: AgentWorkflowInstance? = nil, expectedCompletion: PluginWorkflowTurn? = nil) {
+    public init(
+        expectedInstance: AgentWorkflowInstance? = nil,
+        expectedCompletion: PluginWorkflowTurn? = nil,
+        expectedCompletionID: UUID? = nil,
+        completedAttentionOnly: Bool? = nil
+    ) {
         self.expectedInstance = expectedInstance
         self.expectedCompletion = expectedCompletion
+        self.expectedCompletionID = expectedCompletionID
+        self.completedAttentionOnly = completedAttentionOnly
     }
 
     public var isConditional: Bool {
         expectedInstance != nil || expectedCompletion != nil
     }
 
+    public var requiresCompletionIDCapability: Bool {
+        expectedCompletionID != nil
+    }
+
     public func matches(_ pane: PaneState) -> Bool {
+        if completedAttentionOnly == true, !pane.isCompletedAgentAttention {
+            return false
+        }
+        if let expectedCompletionID {
+            guard
+                case .doneWorking = pane.agentSession?.state,
+                pane.agentSession?.completionID == expectedCompletionID else {
+                return false
+            }
+        }
         guard isConditional else { return true }
         guard
             let expectedInstance, let expectedCompletion,
