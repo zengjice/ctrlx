@@ -128,4 +128,27 @@ struct ClaudeModelControlsTests {
         let matchingFixed = try core.applyingLaunchModel(.init(model: "sonnet", effort: "low"), to: fixed)
         #expect(matchingFixed.args == ["--model", "sonnet", "--effort", "low"])
     }
+
+    @Test("Metadata model discovery disables nonessential traffic and strips CLAUDECODE")
+    func discoverySuppressesNonessentialTraffic() async throws {
+        try await withDependencies {
+            $0[ProcessRunner.self].runWithExactEnvironment = { _, _, env, _, _, _ in
+                #expect(env["CLAUDECODE"] == nil)
+                #expect(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1")
+                #expect(env["DISABLE_AUTOUPDATER"] == "1")
+                #expect(env["DISABLE_TELEMETRY"] == "1")
+                #expect(env["DISABLE_ERROR_REPORTING"] == "1")
+                #expect(env["CLAUDE_CONFIG_DIR"] == "/tmp/custom-claude")
+                return ProcessResult(exitCode: 0, stdout: Data(#"{"type":"control_response","response":{"response":{"models":[{"value":"sonnet","displayName":"Sonnet","supportedEffortLevels":["high"]}]}}}"#.utf8), stderr: Data())
+            }
+        } operation: {
+            let context = AgentModelContext(
+                invocation: .init(executable: "/fixture/claude", arguments: [], version: "2.1.358 (Claude Code)"),
+                environment: ["CLAUDECODE": "1", "CLAUDE_CONFIG_DIR": "/tmp/custom-claude"],
+                directory: "/fixture/project"
+            )
+            let models = try await ClaudeCodePluginCore().modelOptions(context)
+            #expect(models.map(\.id) == ["sonnet"])
+        }
+    }
 }

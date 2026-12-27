@@ -93,6 +93,13 @@ extension ClaudeCodePluginCore: AgentModelProviding {
         args += ["--settings", String(decoding: settingsData, as: UTF8.self), "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"]
         var environment = context.environment
         environment.removeValue(forKey: "CLAUDECODE")
+        // Suppress nonessential background traffic (update checks, telemetry,
+        // remote config polls) that can stall SDK `initialize` for 15s+ without
+        // affecting the returned model catalog.
+        environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        environment["DISABLE_AUTOUPDATER"] = "1"
+        environment["DISABLE_TELEMETRY"] = "1"
+        environment["DISABLE_ERROR_REPORTING"] = "1"
         let input = Data("{\"type\":\"control_request\",\"request_id\":\"ctrlx-models\",\"request\":{\"subtype\":\"initialize\"}}\n".utf8)
         let result = try await runner.runWithExactEnvironment("/usr/bin/env", args, environment, 15, 2 * 1_024 * 1_024, input)
         guard result.isSuccess, !result.outputTruncated else {

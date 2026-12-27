@@ -27,6 +27,55 @@
         }
     }
 
+    /// Client-side display cache for the iOS Model quick-action panel so reopening
+    /// it shows the pane's known model grid immediately while a fresh Host read
+    /// confirms the live conversation and selection.
+    @MainActor
+    final class TerminalAgentModelDisplayCache {
+        static let shared = TerminalAgentModelDisplayCache()
+        private static let maxEntries = 32
+
+        struct Key: Hashable {
+            let serverID: String
+            let paneID: UUID
+            let pluginID: String
+        }
+
+        private struct Entry {
+            let snapshot: AgentModelSnapshot
+            let updatedAt: ContinuousClock.Instant
+        }
+
+        private var entries: [Key: Entry] = [:]
+
+        /// Returns an unconfirmed preview snapshot (`conversationID = nil`) so
+        /// buttons stay non-actionable until the live Host read confirms identity.
+        func previewSnapshot(for key: Key) -> AgentModelSnapshot? {
+            guard let cached = entries[key]?.snapshot, !cached.models.isEmpty else {
+                return nil
+            }
+            return AgentModelSnapshot(
+                runtimeID: cached.runtimeID,
+                models: cached.models,
+                selection: cached.selection,
+                unavailableReason: nil,
+                catalogWarning: cached.catalogWarning,
+                conversationID: nil,
+                controlTransport: cached.controlTransport,
+                allowsSwitchWhileWorking: false
+            )
+        }
+
+        func store(_ snapshot: AgentModelSnapshot, for key: Key) {
+            guard !snapshot.models.isEmpty else { return }
+            entries[key] = Entry(snapshot: snapshot, updatedAt: ContinuousClock.now)
+            if entries.count > Self.maxEntries,
+               let oldest = entries.min(by: { $0.value.updatedAt < $1.value.updatedAt })?.key {
+                entries.removeValue(forKey: oldest)
+            }
+        }
+    }
+
     @MainActor
     struct TerminalAgentModelPanel: View {
         let captured: TerminalAgentModelPresentation
@@ -71,7 +120,7 @@
             if let reason = unavailableReason ?? inputUnavailableReason ?? readError ?? snapshot?.unavailableReason {
                 return reason
             }
-            if snapshot != nil, snapshot?.conversationID == nil {
+            if !refreshing, snapshot != nil, snapshot?.conversationID == nil {
                 return "The active conversation could not be verified. Refresh before switching models."
             }
             return nil
@@ -110,7 +159,7 @@
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
                         if refreshing || changing {
-                            ProgressView(changing ? "Switching…" : "Reading Models…")
+                            ProgressView(changing ? "Switching…" : (snapshot == nil ? "Reading Models…" : "Refreshing Models…"))
                                 .font(.subheadline)
                                 .accessibilityIdentifier("terminal-agent-model-progress")
                         }
@@ -128,6 +177,9 @@
             }
             .task(id: unavailableReason == nil) {
                 guard unavailableReason == nil else { return }
+                if snapshot == nil {
+                    snapshot = TerminalAgentModelDisplayCache.shared.previewSnapshot(for: displayCacheKey)
+                }
                 await refresh(force: false)
             }
             .alert("Model Change Failed", isPresented: Binding(
@@ -200,6 +252,10 @@
             .accessibilityAddTraits(selected ? .isSelected : [])
         }
 
+        private var displayCacheKey: TerminalAgentModelDisplayCache.Key {
+            .init(serverID: captured.pane.serverID, paneID: captured.pane.paneID, pluginID: captured.pluginID)
+        }
+
         private func refresh(force: Bool) async {
             guard !refreshing, !changing, unavailableReason == nil else { return }
             refreshing = true
@@ -209,6 +265,7 @@
                 let value = try await request(.init(workspacePane: captured.pane, refresh: force))
                 try Task.checkCancellation()
                 snapshot = value
+                TerminalAgentModelDisplayCache.shared.store(value, for: displayCacheKey)
             } catch is CancellationError { return }
             catch {
                 guard !Task.isCancelled else { return }
@@ -231,6 +288,7 @@
                     ))
                     try Task.checkCancellation()
                     self.snapshot = value
+                    TerminalAgentModelDisplayCache.shared.store(value, for: displayCacheKey)
                 } catch is CancellationError { return }
                 catch {
                     guard !Task.isCancelled else { return }

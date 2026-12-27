@@ -8,6 +8,11 @@ import Foundation
 
 @DependencyClient
 struct WorkspaceAgentProcessClient: Sendable {
+    /// When `true`, `liveValue.invocation` reads only `KERN_PROCARGS2`
+    /// configuration roots without `mappedImage` VM scans or `--version` probes,
+    /// while remaining 100% transparent to test mocks overriding `invocation`.
+    @TaskLocal static var configurationRootsOnly = false
+
     var invocation: @Sendable (_ processID: String, _ runtimeID: String) async throws -> AgentResumeInvocation
     var version: @Sendable (_ executable: String) async -> String?
     var modelContext: @Sendable (_ processID: String, _ runtimeID: String, _ directory: String, _ discoveryCommand: String?) async throws -> AgentModelContext = { _, _, _, _ in
@@ -22,7 +27,7 @@ extension WorkspaceAgentProcessClient: DependencyKey {
     static let liveValue: Self = {
         let reader = WorkspaceAgentProcessReader()
         return Self(
-            invocation: { try await reader.invocation(processID: $0, runtimeID: $1) },
+            invocation: { try await reader.invocation(processID: $0, runtimeID: $1, configurationRootsOnly: WorkspaceAgentProcessClient.configurationRootsOnly) },
             version: { await reader.version($0) },
             modelContext: { try await reader.modelContext(processID: $0, runtimeID: $1, directory: $2, discoveryCommand: $3) },
             environment: { reader.environment(processID: $0, runtimeID: $1) },
@@ -81,8 +86,12 @@ private actor WorkspaceAgentProcessReader {
         return value
     }
 
-    nonisolated func invocation(processID: String, runtimeID: String) async throws -> AgentResumeInvocation {
+    nonisolated func invocation(processID: String, runtimeID: String, configurationRootsOnly: Bool = false) async throws -> AgentResumeInvocation {
         let startup = try readStartup(processID: processID, runtimeID: runtimeID)
+        if configurationRootsOnly {
+            try verifyProcess(processID, runtimeID)
+            return invocation(startup, version: nil, processVersion: nil)
+        }
         if URL(fileURLWithPath: startup.executable).lastPathComponent == "opencode", startup.parsed.environment["OPENCODE_CONFIG_CONTENT"]?.isEmpty == false {
             throw WorkspaceRecoveryError("OpenCode inline configuration cannot be recorded safely. Use a configuration file before Fork or Resume.")
         }

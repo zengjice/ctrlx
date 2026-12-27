@@ -156,23 +156,6 @@ private struct CodexNativeRenamePayload: Decodable {
     let issue: String?
 }
 
-private struct CodexNativeModelsPayload: Decodable {
-    struct Option: Decodable {
-        let id: String
-        let name: String
-        let efforts: [String]
-        let defaultEffort: String?
-        let contextWindowTokens: Int?
-    }
-
-    let state: String
-    let conversationID: String?
-    let allowsSwitchWhileWorking: Bool?
-    let models: [Option]?
-    let selection: AgentModelSelection?
-    let issue: String?
-}
-
 private struct CodexNativeSetModelPayload: Decodable {
     let state: String
     let selection: AgentModelSelection?
@@ -182,6 +165,10 @@ private struct CodexNativeSetModelPayload: Decodable {
 
 @DependencyClient
 public struct CodexNativeChatClient: Sendable {
+    /// Task-local propagation for `forceRefresh` on `readModels`, preserving the
+    /// 4-parameter client signature for existing mocks and call sites.
+    @TaskLocal public static var forceModelRefresh = false
+
     public var binding: @Sendable (_ processID: Int32, _ runtimeID: String) async -> CodexNativeChatBinding?
     /// Synchronous recheck at the terminal process-launch boundary.
     public var bindingAtLaunch: @Sendable (_ processID: Int32, _ runtimeID: String) -> CodexNativeChatBinding?
@@ -296,54 +283,17 @@ extension CodexNativeChatClient: DependencyKey {
             return .uncertain(reason: payload.issue ?? "Codex did not confirm the session rename.")
         }
     }, readModels: { processID, runtimeID, conversationID, timeout in
-        guard let launcher = CodexNativeChatLaunch.launcherPath else { return nil }
-        guard timeout >= 0.5 else {
-            throw AgentModelError("Model controls timed out before reading native state.")
-        }
-        @Dependency(ProcessRunner.self) var processes
-        let processTimeout = timeout
-        let result = try await processes.runBoundedCancellable(
-            "/usr/bin/python3",
-            ["-I", launcher, "models", String(processID), runtimeID, conversationID, String(format: "%.2f", processTimeout)],
-            nil,
-            processTimeout + 0.5,
-            2 * 1_024 * 1_024
-        )
-        guard
-            result.isSuccess, !result.outputTruncated,
-            let payload = try? JSONDecoder().decode(CodexNativeModelsPayload.self, from: result.stdout) else {
-            throw AgentModelError("Codex native model inspection failed. Refresh before trying again.")
-        }
-        switch payload.state {
-        case "unsupported":
-            return nil
-        case "ok":
-            guard let models = payload.models, !models.isEmpty else {
-                return nil
-            }
-            guard let verifiedID = payload.conversationID, verifiedID == conversationID else {
-                throw AgentModelError("The active conversation changed. Reopen its model controls.")
-            }
-            let options = models.map {
-                AgentModelOption(
-                    id: $0.id,
-                    name: $0.name,
-                    efforts: $0.efforts,
-                    defaultEffort: $0.defaultEffort,
-                    contextWindowTokens: $0.contextWindowTokens
-                )
-            }
-            return AgentNativeModelState(
-                models: options,
-                selection: payload.selection,
-                conversationID: verifiedID,
-                allowsSwitchWhileWorking: payload.allowsSwitchWhileWorking == true
+        #if os(macOS)
+            return try await CodexNativeSocketClient.readModels(
+                processID: processID,
+                runtimeID: runtimeID,
+                conversationID: conversationID,
+                timeout: timeout,
+                forceRefresh: CodexNativeChatClient.forceModelRefresh
             )
-        case "notSent":
-            throw AgentModelError(payload.issue ?? "The active Codex conversation is no longer loaded. Refresh model controls before trying again.")
-        default:
-            throw AgentModelError(payload.issue ?? "Codex native model inspection failed. Refresh before trying again.")
-        }
+        #else
+            return nil
+        #endif
     }, setModel: { processID, runtimeID, conversationID, payloadFile, timeout, beforeWrite in
         guard let launcher = CodexNativeChatLaunch.launcherPath else {
             return .notSent(reason: "The native Chat launcher is unavailable.", fallbackEligible: true)

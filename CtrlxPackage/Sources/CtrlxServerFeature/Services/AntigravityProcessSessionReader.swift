@@ -40,23 +40,29 @@ extension AntigravityProcessSessionClient: DependencyKey {
         livePresence: { _, _ in .unavailable },
         livePresenceAtLaunch: { _, _, _ in .unavailable }
     )
+    private static func resolveConfigurationRoot(processID pid: String, runtimeID runtime: String) async -> String? {
+        @Dependency(WorkspaceAgentProcessClient.self) var processes
+        guard let invocation = try? await WorkspaceAgentProcessClient.$configurationRootsOnly.withValue(true, operation: {
+            try await processes.invocation(pid, runtime)
+        }) else {
+            return nil
+        }
+        return validatedConfigurationRoot(from: invocation.configurationRoots)
+    }
+
     static let liveValue: Self = {
         let reader = AntigravityProcessSessionReader()
         return Self(
             sessionID: { pid, runtime in
-                @Dependency(WorkspaceAgentProcessClient.self) var processes
-                guard
-                    let invocation = try? await processes.invocation(pid, runtime),
-                    let root = Self.validatedConfigurationRoot(from: invocation.configurationRoots)
-                else { return nil }
+                guard let root = await Self.resolveConfigurationRoot(processID: pid, runtimeID: runtime) else {
+                    return nil
+                }
                 return await reader.sessionID(processID: pid, runtimeID: runtime, configurationRoot: root)
             },
             livePresence: { pid, runtime in
-                @Dependency(WorkspaceAgentProcessClient.self) var processes
-                guard
-                    let invocation = try? await processes.invocation(pid, runtime),
-                    let root = Self.validatedConfigurationRoot(from: invocation.configurationRoots)
-                else { return .unknown }
+                guard let root = await Self.resolveConfigurationRoot(processID: pid, runtimeID: runtime) else {
+                    return .unknown
+                }
                 switch await reader.presenceState(processID: pid, runtimeID: runtime, configurationRoot: root) {
                 case let .verified(id):
                     return .verified(id, configurationRoot: root)

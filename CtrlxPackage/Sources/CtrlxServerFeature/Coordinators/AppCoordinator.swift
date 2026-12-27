@@ -249,6 +249,7 @@
 
         @ObservationIgnored private var pendingPluginSettings: [String: Data] = [:]
         @ObservationIgnored var agentModelCatalogs: [String: AgentModelRuntimeCache] = [:]
+        @ObservationIgnored var agentModelCatalogCache = AgentModelCatalogCache()
         @ObservationIgnored var agentHookTrustRequests: Set<String> = []
         @ObservationIgnored var skippedCodexHookReviews: [String: String] = [:]
         @ObservationIgnored var agentModelRequests: Set<String> = []
@@ -2246,6 +2247,7 @@
                 }
             }
             pendingPluginSettings.removeValue(forKey: id)
+            agentModelCatalogCache.invalidate(pluginID: id)
             pluginSettingsRevision += 1
             // Provider choices/defaults travel in plugin presentations. Republish
             // them so already-connected Viewers update without reconnecting.
@@ -2266,6 +2268,7 @@
         }
 
         func bumpPluginSettingsAndRepublish() async {
+            agentModelCatalogCache.invalidateAll()
             pluginSettingsRevision += 1
             await connectedViewerManager?.pushPluginPresentationsToAll(pluginPresentations())
         }

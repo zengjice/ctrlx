@@ -144,10 +144,49 @@ extension AntigravityPluginCore: AgentModelProviding {
         return supported ? nil : "Model controls require \(Self.supportedCLIVersions). Refresh after updating Antigravity CLI."
     }
 
+    private func isCustomAPIProviderID(_ providerID: String?) -> Bool {
+        guard let providerID, !providerID.isEmpty else { return false }
+        return providerID == AntigravitySettings.legacyGeminiProviderID
+            || (providerID != AntigravitySettings.adcProviderID
+                && providerID != AntigravitySettings.legacyCLIProviderID
+                && providerID != AntigravitySettings.builtInProviderID
+                && !providerID.hasPrefix("\(AntigravitySettings.builtInProviderID):"))
+    }
+
+    public func validateModelDiscoveryPrerequisites(_ context: AgentModelContext) async throws {
+        var environment = context.environment
+        environment["TMUX_PANE"] = ""
+        let defaultRoot = defaultConfigRootPath()
+        let rootOverride: String? = context.invocation.configurationRoots["ANTIGRAVITY_GEMINI_DIR"].flatMap { raw in
+            let std = URL(fileURLWithPath: raw).standardizedFileURL.path
+            return std == defaultRoot ? nil : std
+        }
+        #if os(macOS)
+            if let rootOverride, isManagedConfigRoot(rootOverride) {
+                environment["ANTIGRAVITY_GEMINI_DIR"] = rootOverride
+                let verify = accountProbe.verifyManagedIsolation
+                let executable = context.discoveryExecutable
+                let probeEnv = environment
+                try await Task.detached(priority: .userInitiated) {
+                    try verify(executable, probeEnv)
+                }.value
+            }
+        #endif
+        let providerID = context.invocation.providerID
+        if isCustomAPIProviderID(providerID) {
+            let profile = settings.providers.first(where: { $0.id == providerID })
+            let envKey = profile?.environmentKey ?? "GEMINI_API_KEY"
+            guard environment[envKey]?.isEmpty == false || environment["GEMINI_API_KEY"]?.isEmpty == false else {
+                throw AgentModelError("The active Agent's Gemini API key environment is unavailable. Use /model in its terminal.")
+            }
+        }
+    }
+
     public func modelOptions(_ context: AgentModelContext) async throws -> [AgentModelOption] {
         if context.discoveryVersion != nil, let issue = await resolveModelRuntimeIssue(context) {
             throw AgentModelError(issue)
         }
+        try await validateModelDiscoveryPrerequisites(context)
         @Dependency(ProcessRunner.self) var process
         var environment = context.environment
         environment["TMUX_PANE"] = ""
@@ -161,12 +200,6 @@ extension AntigravityPluginCore: AgentModelProviding {
             #if os(macOS)
                 if isManagedConfigRoot(rootOverride) {
                     environment["ANTIGRAVITY_GEMINI_DIR"] = rootOverride
-                    let verify = accountProbe.verifyManagedIsolation
-                    let executable = context.discoveryExecutable
-                    let probeEnv = environment
-                    try await Task.detached(priority: .userInitiated) {
-                        try verify(executable, probeEnv)
-                    }.value
                     environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
                     environment.removeValue(forKey: "AGY_UNIFIED_LOGIN")
                 }
@@ -177,21 +210,9 @@ extension AntigravityPluginCore: AgentModelProviding {
             environment.removeValue(forKey: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
         }
         let providerID = context.invocation.providerID
-        let isCustomAPIProvider: Bool = if let providerID, !providerID.isEmpty {
-            providerID == AntigravitySettings.legacyGeminiProviderID
-                || (providerID != AntigravitySettings.adcProviderID
-                    && providerID != AntigravitySettings.legacyCLIProviderID
-                    && providerID != AntigravitySettings.builtInProviderID
-                    && !providerID.hasPrefix("\(AntigravitySettings.builtInProviderID):"))
-        } else {
-            false
-        }
+        let isCustomAPIProvider = isCustomAPIProviderID(providerID)
         if isCustomAPIProvider {
             let profile = settings.providers.first(where: { $0.id == providerID })
-            let envKey = profile?.environmentKey ?? "GEMINI_API_KEY"
-            guard environment[envKey]?.isEmpty == false || environment["GEMINI_API_KEY"]?.isEmpty == false else {
-                throw AgentModelError("The active Agent's Gemini API key environment is unavailable. Use /model in its terminal.")
-            }
             var settingsPayload: [String: Any] = ["modelProvider": "gemini"]
             if let profile, profile.customModelsEnabled == true, !profile.modelIDs.isEmpty {
                 settingsPayload["customModelsConfig"] = Self.customModelsConfigObject(modelIDs: profile.modelIDs)

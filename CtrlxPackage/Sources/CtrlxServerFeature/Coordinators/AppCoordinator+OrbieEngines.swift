@@ -96,19 +96,28 @@ extension AppCoordinator {
             now.timeIntervalSince(entry.fetchedAt) < Self.orbieModelCatalogTTL {
             return entry.models
         }
-        let models = if let loadModels {
-            try await loadModels(pluginID, providerID)
+        let models: [AgentModelOption]
+        let isStaleResult: Bool
+        if let loadModels {
+            models = try await loadModels(pluginID, providerID)
+            isStaleResult = false
         } else {
-            try await agentProviderModels(pluginID: pluginID, providerID: providerID)
+            let resolution = try await agentProviderModelResolution(pluginID: pluginID, providerID: providerID, refresh: refresh)
+            models = resolution.models
+            isStaleResult = resolution.fromStaleCache || resolution.version == 0
         }
         guard pluginSettingsRevision == startRevision else {
             throw AgentModelError("Agent settings changed while loading models. Retry the request.")
         }
-        orbieModelCatalogCache[key] = OrbieModelCatalogCacheEntry(
-            settingsRevision: startRevision,
-            fetchedAt: now,
-            models: models
-        )
+        // R03: Do not stamp a stale SWR disk catalog with a fresh 5-minute Orbie
+        // TTL so the next read immediately promotes the background refresh result.
+        if !isStaleResult {
+            orbieModelCatalogCache[key] = OrbieModelCatalogCacheEntry(
+                settingsRevision: startRevision,
+                fetchedAt: now,
+                models: models
+            )
+        }
         return models
     }
 
