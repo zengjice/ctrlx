@@ -237,18 +237,21 @@ public struct AgentWorkflowSidebarListView: View {
     private let openAgent: (String, AgentWorkflowInstance) -> Void
     private let createAgent: ((String, UUID) async throws -> AgentWorkflowAgentCreation)?
     private let navigation: AgentWorkflowNavigation
+    private let isActive: () -> Bool
     @Dependency(ClipboardClient.self) private var clipboard
 
     public init(
         endpoints: @escaping () -> [AgentWorkflowEndpoint],
         openAgent: @escaping (String, AgentWorkflowInstance) -> Void,
         createAgent: ((String, UUID) async throws -> AgentWorkflowAgentCreation)? = nil,
-        navigation: AgentWorkflowNavigation
+        navigation: AgentWorkflowNavigation,
+        isActive: @escaping () -> Bool = { true }
     ) {
         self.endpoints = endpoints
         self.openAgent = openAgent
         self.createAgent = createAgent
         self.navigation = navigation
+        self.isActive = isActive
     }
 
     public var body: some View {
@@ -297,7 +300,8 @@ public struct AgentWorkflowSidebarListView: View {
                     createAgent: create,
                     navigation: navigation,
                     openAgent: open,
-                    selectionMode: .splitDetail(selected: detail)
+                    selectionMode: .splitDetail(selected: detail),
+                    isActive: isActive
                 )
                 .id(activeEndpoint.id)
             } else {
@@ -319,18 +323,21 @@ public struct AgentWorkflowDetailPaneView: View {
     private let openAgent: (String, AgentWorkflowInstance) -> Void
     private let createAgent: ((String, UUID) async throws -> AgentWorkflowAgentCreation)?
     private let navigation: AgentWorkflowNavigation
+    private let isActive: () -> Bool
     @Dependency(ClipboardClient.self) private var clipboard
 
     public init(
         endpoints: @escaping () -> [AgentWorkflowEndpoint],
         openAgent: @escaping (String, AgentWorkflowInstance) -> Void,
         createAgent: ((String, UUID) async throws -> AgentWorkflowAgentCreation)? = nil,
-        navigation: AgentWorkflowNavigation
+        navigation: AgentWorkflowNavigation,
+        isActive: @escaping () -> Bool = { true }
     ) {
         self.endpoints = endpoints
         self.openAgent = openAgent
         self.createAgent = createAgent
         self.navigation = navigation
+        self.isActive = isActive
     }
 
     public var body: some View {
@@ -885,16 +892,17 @@ private struct AgentWorkflowHostView: View {
         var sourceRunID: UUID?
     }
 
-    private static let featuredScenarios: [AgentWorkflowScenario] = [.bugfix, .feature, .codeReview]
-
     let endpoint: AgentWorkflowEndpoint
     let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
-    @Environment(\.scenePhase) private var scenePhase
     let navigation: AgentWorkflowNavigation
     let openAgent: (AgentWorkflowInstance) -> Void
     var selectionMode: SelectionMode = .stack
     var hostSwitcher: HostSwitcher?
+    var isActive: () -> Bool = { true }
+    private static let featuredScenarios: [AgentWorkflowScenario] = [.bugfix, .feature, .codeReview]
+
     @State private var searchQuery = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var showingHistory = true
     @State private var showingNewWorkflowPicker = false
     @State private var savedForStart: StartRequest?
@@ -905,11 +913,14 @@ private struct AgentWorkflowHostView: View {
     @State private var runs: [AgentWorkflowRunSummary]?
     @State private var editing: EditorDraft?
     @State private var error: String?
+    @State private var deleteError: String?
     @State private var loading = false
+    @State private var lastSuccessfulRefreshAt: ContinuousClock.Instant?
     @State private var pendingDeletion: AgentWorkflowRunSummary?
     @State private var confirmingDelete = false
     @State private var deleting = false
     @State private var duplicating = false
+    @State private var refreshBarrier = AgentWorkflowRefreshBarrier()
 
     private var filteredDefinitions: [AgentWorkflowDefinitionSummary] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1067,7 +1078,11 @@ private struct AgentWorkflowHostView: View {
                 Button {
                     let request = StartRequest(definitionID: run.definitionID, expectedRevision: nil, sourceRunID: run.id)
                     if selectionMode.isSplit {
-                        navigation.requestProtectedAction(targetRoute: endpoint.id) { starting = request }
+                        navigation.requestProtectedAction(targetRoute: endpoint.id) {
+                            if isActive() {
+                                starting = request
+                            }
+                        }
                     } else {
                         starting = request
                     }
@@ -1089,7 +1104,11 @@ private struct AgentWorkflowHostView: View {
                 Button {
                     let request = StartRequest(definitionID: run.definitionID, expectedRevision: nil, sourceRunID: run.id)
                     if selectionMode.isSplit {
-                        navigation.requestProtectedAction(targetRoute: endpoint.id) { starting = request }
+                        navigation.requestProtectedAction(targetRoute: endpoint.id) {
+                            if isActive() {
+                                starting = request
+                            }
+                        }
                     } else {
                         starting = request
                     }
@@ -1113,6 +1132,20 @@ private struct AgentWorkflowHostView: View {
         history: [AgentWorkflowRunSummary],
         attentionCount: Int
     ) -> some View {
+        if let deleteErrorMessage = deleteError {
+            Section {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(deleteErrorMessage)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("workflow-delete-error")
+                    Button("Dismiss") { deleteError = nil }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("workflow-delete-error-dismiss")
+                }
+            }
+        }
         if let configurations {
             if !active.isEmpty {
                 Section(attentionCount > 0 ? "Needs attention & active · \(active.count)" : "Active · \(active.count)") {
@@ -1280,6 +1313,34 @@ private struct AgentWorkflowHostView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+                // Keep sidebar search inline so mounting/hiding Workflows inside
+                // `NavigationSplitView` never mutates `NSWindow.toolbar`.
+                HStack(spacing: 6) {
+                    Symbols.magnifyingglass.image
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Search by name or tag", text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.subheadline)
+                        .focused($isSearchFocused)
+                        .accessibilityIdentifier("workflow-sidebar-search")
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Symbols.xmarkCircleFill.image
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: CtrlxCornerRadius.xs, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
                 Divider()
             }
             let active = activeRuns
@@ -1298,15 +1359,14 @@ private struct AgentWorkflowHostView: View {
                 )) {
                     hostListSections(active: active, history: history, attentionCount: attentionCount)
                 }
-                .searchable(text: $searchQuery, prompt: "Search by name or tag")
             } else {
                 List {
                     hostListSections(active: active, history: history, attentionCount: attentionCount)
                 }
                 .searchable(text: $searchQuery, prompt: "Search by name or tag")
+                .navigationTitle(hostSwitcher != nil ? "Workflows" : endpoint.name)
             }
         }
-        .navigationTitle(hostSwitcher != nil ? "Workflows" : endpoint.name)
         .toolbar {
             if let hostSwitcher, !selectionMode.isSplit {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1352,15 +1412,23 @@ private struct AgentWorkflowHostView: View {
             navigation.unregisterInternalSheet(creationSheetID)
             if let request = savedForStart {
                 savedForStart = nil
-                if selectionMode.isSplit {
-                    navigation.requestProtectedAction(targetRoute: endpoint.id) { starting = request }
-                } else {
-                    starting = request
+                if isActive() {
+                    if selectionMode.isSplit {
+                        navigation.requestProtectedAction(targetRoute: endpoint.id) {
+                            if isActive() {
+                                starting = request
+                            }
+                        }
+                    } else {
+                        starting = request
+                    }
                 }
             } else {
                 navigation.flushQueuedExternalNavigationIfClean(promoteQueuedRemovedHostDraft: selectionMode.isSplit)
             }
-            Task { await refresh() }
+            if isActive() {
+                Task { await refresh() }
+            }
         }) {
             if let configurations {
                 AgentWorkflowCreationSheet(
@@ -1382,15 +1450,23 @@ private struct AgentWorkflowHostView: View {
             navigation.unregisterInternalSheet(editorSheetID)
             if let request = savedForStart {
                 savedForStart = nil
-                if selectionMode.isSplit {
-                    navigation.requestProtectedAction(targetRoute: endpoint.id) { starting = request }
-                } else {
-                    starting = request
+                if isActive() {
+                    if selectionMode.isSplit {
+                        navigation.requestProtectedAction(targetRoute: endpoint.id) {
+                            if isActive() {
+                                starting = request
+                            }
+                        }
+                    } else {
+                        starting = request
+                    }
                 }
             } else {
                 navigation.flushQueuedExternalNavigationIfClean(promoteQueuedRemovedHostDraft: selectionMode.isSplit)
             }
-            Task { await refresh() }
+            if isActive() {
+                Task { await refresh() }
+            }
         }) { draft in
             AgentWorkflowEditor(
                 endpoint: endpoint,
@@ -1408,7 +1484,9 @@ private struct AgentWorkflowHostView: View {
         }
         .sheet(item: $starting, onDismiss: {
             navigation.flushQueuedExternalNavigationIfClean(promoteQueuedRemovedHostDraft: selectionMode.isSplit)
-            Task { await refresh() }
+            if isActive() {
+                Task { await refresh() }
+            }
         }) { request in
             if let hostID = configurations?.hostID {
                 AgentWorkflowStartView(
@@ -1433,6 +1511,7 @@ private struct AgentWorkflowHostView: View {
         .onDisappear {
             navigation.unregisterInternalSheet(creationSheetID)
             navigation.unregisterInternalSheet(editorSheetID)
+            refreshBarrier.signalAll()
         }
         .confirmationDialog("Delete this run and its handoff history?", isPresented: $confirmingDelete, presenting: pendingDeletion) { run in
             Button("Delete run", role: .destructive) { delete(run) }
@@ -1441,13 +1520,22 @@ private struct AgentWorkflowHostView: View {
         } message: { _ in
             Text("The configuration and Agent tabs stay available.")
         }
-        .refreshable { await refresh() }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
-            while !Task.isCancelled {
-                await refresh()
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-            }
+        .refreshable {
+            deleteError = nil
+            await refresh()
+        }
+        .background {
+            AgentWorkflowPollingDriver(
+                isActive: isActive,
+                canSkipImmediateRefresh: { configurations != nil && error == nil },
+                lastSuccessfulRefreshAt: { lastSuccessfulRefreshAt },
+                onDeactivate: {
+                    if isSearchFocused {
+                        isSearchFocused = false
+                    }
+                },
+                refresh: { await refresh() }
+            )
         }
     }
 
@@ -1479,10 +1567,18 @@ private struct AgentWorkflowHostView: View {
         )
     }
 
-    private func refresh() async {
-        guard !loading, !deleting, !duplicating else { return }
+    @discardableResult
+    private func refresh() async -> Bool {
+        while loading || deleting || duplicating {
+            await refreshBarrier.wait()
+            guard !Task.isCancelled else { return false }
+        }
+        guard isActive() else { return false }
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            refreshBarrier.signalAll()
+        }
         do {
             if let knownHostID = configurations?.hostID {
                 async let savedTask = endpoint.configurations(hostID: knownHostID)
@@ -1494,6 +1590,7 @@ private struct AgentWorkflowHostView: View {
                 let history = try await historyTask
                 try Task.checkCancellation()
                 runs = history
+                lastSuccessfulRefreshAt = .now
             } else {
                 let saved = try await endpoint.configurations(hostID: nil)
                 try Task.checkCancellation()
@@ -1502,10 +1599,15 @@ private struct AgentWorkflowHostView: View {
                 let history = try await endpoint.runs(hostID: saved.hostID)
                 try Task.checkCancellation()
                 runs = history
+                lastSuccessfulRefreshAt = .now
             }
+            return true
         } catch {
-            guard !Task.isCancelled else { return }
-            self.error = error.localizedDescription
+            guard !Task.isCancelled else { return false }
+            if isActive() {
+                self.error = error.localizedDescription
+            }
+            return true
         }
     }
 
@@ -1526,14 +1628,17 @@ private struct AgentWorkflowHostView: View {
             navigation.bringDetailToFront()
             return
         }
-        guard !loading, !deleting, !duplicating, let hostID = configurations?.hostID else { return }
+        guard isActive(), !loading, !deleting, !duplicating, let hostID = configurations?.hostID else { return }
         let path = navigation.path
         duplicating = true
         Task {
-            defer { duplicating = false }
+            defer {
+                duplicating = false
+                refreshBarrier.signalAll()
+            }
             do {
                 let source = try await endpoint.request(.definition(definition.id), hostID: hostID)
-                guard navigation.path == path else { return }
+                guard isActive(), navigation.path == path else { return }
                 if selectionMode.isSplit, navigation.blocksUserSidebarActions {
                     navigation.bringDetailToFront()
                     return
@@ -1541,23 +1646,38 @@ private struct AgentWorkflowHostView: View {
                 guard let original = source.definition else { throw AgentWorkflowError("The configuration is unavailable.") }
                 editing = EditorDraft(definition: original.duplicated(), scenario: nil, isBlank: false, expandRoles: false)
                 error = nil
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                guard isActive() else { return }
+                self.error = error.localizedDescription
+            }
         }
     }
 
     private func delete(_ run: AgentWorkflowRunSummary) {
-        guard !loading, !deleting, !duplicating, let hostID = configurations?.hostID else { return }
+        guard isActive(), !loading, !deleting, !duplicating, let hostID = configurations?.hostID else { return }
+        deleteError = nil
         deleting = true
         Task {
-            defer { deleting = false }
+            defer {
+                deleting = false
+                refreshBarrier.signalAll()
+            }
             do {
                 _ = try await endpoint.request(.deleteRun(run.id, expectedRevision: run.revision), hostID: hostID)
                 runs?.removeAll { $0.id == run.id }
                 if navigation.path.last == .run(route: endpoint.id, hostID: hostID, id: run.id) {
                     navigation.applyNavigationImmediately(to: [.host(endpoint.id)])
                 }
+                deleteError = nil
                 error = nil
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                deleteError = error.localizedDescription
+                if !isActive() {
+                    // Force a fresh reload upon returning to Workflows so stale run
+                    // revisions refresh immediately while preserving `deleteError`.
+                    lastSuccessfulRefreshAt = nil
+                }
+            }
         }
     }
 }
@@ -1985,5 +2105,88 @@ struct AgentWorkflowConfigurationView: View {
         }
         instanceRead = (catalogSelection, pending)
         return try await pending.value
+    }
+}
+
+/// Non-observed barrier allowing an incoming refresh to wait for an unwinding
+/// cancelled refresh or mutation before starting immediately without stalling
+/// for a full polling interval.
+@MainActor
+final private class AgentWorkflowRefreshBarrier {
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+    func wait() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                waiters[id] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resumeWaiter(id)
+            }
+        }
+    }
+
+    func signalAll() {
+        let current = waiters
+        waiters.removeAll()
+        for continuation in current.values {
+            continuation.resume()
+        }
+    }
+
+    private func resumeWaiter(_ id: UUID) {
+        waiters.removeValue(forKey: id)?.resume()
+    }
+}
+
+/// Drives periodic Workflows host refreshes in its own observation scope so
+/// toggling sidebar visibility or scene phase never invalidates `AgentWorkflowHostView.body`.
+@MainActor
+private struct AgentWorkflowPollingDriver: View {
+    private struct PollingKey: Equatable {
+        let scenePhase: ScenePhase
+        let isActive: Bool
+    }
+
+    @Environment(\.scenePhase) private var scenePhase
+    let isActive: () -> Bool
+    let canSkipImmediateRefresh: () -> Bool
+    let lastSuccessfulRefreshAt: () -> ContinuousClock.Instant?
+    let onDeactivate: () -> Void
+    let refresh: () async -> Bool
+
+    var body: some View {
+        let active = isActive()
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: active) { _, nowActive in
+                if !nowActive {
+                    onDeactivate()
+                }
+            }
+            .task(id: PollingKey(scenePhase: scenePhase, isActive: active)) {
+                guard scenePhase == .active, active else { return }
+                if canSkipImmediateRefresh(), let last = lastSuccessfulRefreshAt() {
+                    let elapsed = last.duration(to: .now)
+                    if elapsed < .seconds(5) {
+                        do { try await Task.sleep(for: .seconds(5) - elapsed) } catch { return }
+                    }
+                }
+                while !Task.isCancelled {
+                    let completed = await refresh()
+                    guard !Task.isCancelled, isActive() else { return }
+                    if !completed {
+                        await Task.yield()
+                        continue
+                    }
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                }
+            }
     }
 }

@@ -15,7 +15,7 @@ final class ArchivedAgentsPanelController: NSObject, NSWindowDelegate {
         self.makePanel = makePanel ?? { frame in
             ArchivedAgentsPanel(
                 contentRect: frame,
-                styleMask: [.borderless, .nonactivatingPanel, .resizable],
+                styleMask: FloatingUtilityPanelStyle.styleMask,
                 backing: .buffered,
                 defer: false
             )
@@ -53,16 +53,9 @@ final class ArchivedAgentsPanelController: NSObject, NSWindowDelegate {
         let defaultHeight = min(max(480, min(620, parent.frame.height - 80)), max(420, visible.height - 32))
         let panel = makePanel(.init(x: 0, y: 0, width: defaultWidth, height: defaultHeight))
         panel.minSize = NSSize(width: 520, height: 420)
-        panel.isReleasedWhenClosed = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovable = true
-        panel.collectionBehavior = [.fullScreenAuxiliary]
-        panel.appearance = parent.effectiveAppearance
+        FloatingUtilityPanelStyle.configure(panel, parent: parent, accessibilityIdentifier: "archived-agents-panel")
         panel.delegate = self
-        panel.setAccessibilityIdentifier("archived-agents-panel")
-        panel.contentView = NSHostingView(rootView: ArchivedAgentsView(
+        panel.contentView = FloatingUtilityPanelStyle.makeHostingView(rootView: ArchivedAgentsView(
             access: access,
             title: title,
             isHiddenRoomPreview: isHiddenRoomPreview,

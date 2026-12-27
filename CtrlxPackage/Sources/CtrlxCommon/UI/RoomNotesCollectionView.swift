@@ -93,6 +93,8 @@
             private let activeItems = NSHashTable<RoomNoteCollectionItem>.weakObjects()
             private var lastLaidOutWidth: CGFloat = 0
             private var lastColumnCount = 0
+            private var needsReloadWhenActive = false
+            private var pendingFilterChanged = false
             private var pendingScrollRequest: (index: Int, animated: Bool)?
             private var rowHeights: [CGFloat] = []
             private var formattedDates: [Date: String] = [:]
@@ -145,23 +147,52 @@
                 let dataChanged = next.dataDiffers(from: previous)
                 let columnsChanged = previous.columns != next.columns
 
-                if dataChanged || columnsChanged {
-                    if previous.calendar != next.calendar || previous.timeZone != next.timeZone {
-                        dateFormatter.calendar = next.calendar
-                        dateFormatter.timeZone = next.timeZone
-                        formattedDates.removeAll(keepingCapacity: true)
+                if previous.calendar != next.calendar || previous.timeZone != next.timeZone {
+                    dateFormatter.calendar = next.calendar
+                    dateFormatter.timeZone = next.timeZone
+                    formattedDates.removeAll(keepingCapacity: true)
+                }
+
+                // Avoid rebuilding heights and reloading an invisible `NSCollectionView`
+                // while editing or closing; coalesce and apply once the list returns.
+                if !next.isActive {
+                    if previous.isActive {
+                        deactivateVisibleItems()
+                        needsReloadWhenActive = true
                     }
+                    if dataChanged || columnsChanged {
+                        needsReloadWhenActive = true
+                        if filterChanged {
+                            pendingFilterChanged = true
+                            pendingScrollRequest = nil
+                        }
+                    }
+                    if
+                        next.scrollSelectionNonce != previous.scrollSelectionNonce,
+                        !(filterChanged && next.selectedIndex == 0),
+                        next.notes.indices.contains(next.selectedIndex) {
+                        pendingScrollRequest = (next.selectedIndex, !next.reduceMotion && !filterChanged)
+                    }
+                    return
+                }
+
+                let effectiveDataChanged = dataChanged || needsReloadWhenActive
+                let effectiveFilterChanged = filterChanged || pendingFilterChanged
+                needsReloadWhenActive = false
+                pendingFilterChanged = false
+
+                if effectiveDataChanged || columnsChanged {
                     rebuildRowHeights(columns: max(1, next.columns))
                 }
 
-                if dataChanged {
+                if effectiveDataChanged {
                     let savedOffset = hostView.scrollView.contentView.bounds.origin
-                    if filterChanged {
+                    if effectiveFilterChanged {
                         pendingScrollRequest = nil
                         cancelAllThumbnailLoads()
                     }
                     collectionView.reloadData()
-                    if filterChanged {
+                    if effectiveFilterChanged {
                         scrollToTop(in: hostView)
                     } else if next.scrollSelectionNonce == previous.scrollSelectionNonce {
                         clampAndRestoreScrollOffset(savedOffset, in: hostView)
@@ -175,17 +206,15 @@
                     }
                 }
 
-                if previous.isActive, !next.isActive {
-                    cancelAllThumbnailLoads()
-                } else if !previous.isActive, next.isActive {
+                if !previous.isActive, next.isActive {
                     resumeVisibleThumbnailLoads()
                 }
 
                 if
                     next.scrollSelectionNonce != previous.scrollSelectionNonce,
-                    !(filterChanged && next.selectedIndex == 0),
+                    !(effectiveFilterChanged && next.selectedIndex == 0),
                     next.notes.indices.contains(next.selectedIndex) {
-                    pendingScrollRequest = (next.selectedIndex, !next.reduceMotion && !filterChanged)
+                    pendingScrollRequest = (next.selectedIndex, !next.reduceMotion && !effectiveFilterChanged)
                 }
                 flushPendingScrollIfReady(in: hostView)
             }
@@ -196,10 +225,14 @@
                 if abs(size.width - lastLaidOutWidth) > 0.5 || columns != lastColumnCount {
                     lastLaidOutWidth = size.width
                     lastColumnCount = columns
+                    guard configuration.isActive else {
+                        needsReloadWhenActive = true
+                        return
+                    }
                     rebuildRowHeights(columns: columns)
                     hostView.collectionView.collectionViewLayout?.invalidateLayout()
                 }
-                if size.height > 0 {
+                if configuration.isActive, size.height > 0 {
                     flushPendingScrollIfReady(in: hostView)
                 }
             }
@@ -211,6 +244,16 @@
                 guard let collectionView = hostView?.collectionView else { return }
                 for item in collectionView.visibleItems() {
                     (item as? RoomNoteCollectionItem)?.cancelThumbnailLoad()
+                }
+            }
+
+            private func deactivateVisibleItems() {
+                for item in activeItems.allObjects {
+                    item.deactivateForHiddenGrid()
+                }
+                guard let collectionView = hostView?.collectionView else { return }
+                for item in collectionView.visibleItems() {
+                    (item as? RoomNoteCollectionItem)?.deactivateForHiddenGrid()
                 }
             }
 
@@ -884,6 +927,17 @@
             configureThumbnail(note: note, allowsAsyncLoad: true, cache: cache, fetchThumbnail: fetchThumbnail)
         }
 
+        func deactivateForHiddenGrid() {
+            cancelThumbnailLoad()
+            cardView.isInteractionEnabled = false
+            cardView.resetHover()
+            cardView.resetPointerTracking()
+            cardView.configureAccessibility(id: "", label: "", value: "", customActions: [])
+            revertButton.setAccessibilityIdentifier("")
+            doneButton.setAccessibilityIdentifier("")
+            reminderBadge.clearAccessibility()
+        }
+
         override func prepareForReuse() {
             super.prepareForReuse()
             cancelThumbnailLoad()
@@ -1278,6 +1332,7 @@
                 }
             }
         }
+
         private(set) var isHovered = false
 
         private var onOpen: (() -> Void)?

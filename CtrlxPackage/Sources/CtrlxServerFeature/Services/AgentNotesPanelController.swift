@@ -17,7 +17,7 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
 
     init(makePanel: ((NSRect) -> NSPanel)? = nil) {
         self.makePanel = makePanel ?? { frame in
-            NotesPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
+            NotesPanel(contentRect: frame, styleMask: FloatingUtilityPanelStyle.styleMask, backing: .buffered, defer: false)
         }
         super.init()
     }
@@ -77,16 +77,9 @@ final class AgentNotesPanelController: NSObject, NSWindowDelegate {
         let defaultHeight = min(max(480, min(600, parent.frame.height - 80)), max(400, visible.height - 32))
         let panel = makePanel(.init(x: 0, y: 0, width: defaultWidth, height: defaultHeight))
         panel.minSize = NSSize(width: 520, height: 400)
-        panel.isReleasedWhenClosed = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovable = true
-        panel.collectionBehavior = [.fullScreenAuxiliary]
-        panel.appearance = parent.effectiveAppearance
+        FloatingUtilityPanelStyle.configure(panel, parent: parent, accessibilityIdentifier: "agent-notes-panel")
         panel.delegate = self
-        panel.setAccessibilityIdentifier("agent-notes-panel")
-        panel.contentView = NSHostingView(rootView: RoomNotesView(
+        panel.contentView = FloatingUtilityPanelStyle.makeHostingView(rootView: RoomNotesView(
             access: access, title: title, newNote: newNote,
             terminalSender: terminalSender,
             registerClose: { [weak self, weak panel] handler in

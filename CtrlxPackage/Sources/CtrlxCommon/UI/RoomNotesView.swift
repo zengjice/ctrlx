@@ -98,7 +98,6 @@ public struct RoomNotesView: View {
     @State private var gridColumns = 2
     @State private var thumbnailCache = RoomNoteDecodedThumbnailCache()
     @State private var reminderClockDate: Date?
-    @State private var closing = false
     @State private var presented = true
     @State private var error: String?
     @State private var copyError: String?
@@ -250,10 +249,10 @@ public struct RoomNotesView: View {
         }
         .background {
             #if os(macOS)
-                RoundedRectangle(cornerRadius: 18).fill(.regularMaterial)
+                Color(nsColor: .windowBackgroundColor)
                     .overlay {
                         if editing {
-                            RoundedRectangle(cornerRadius: 18).fill(noteColor.opacity(0.08))
+                            noteColor.opacity(0.08)
                         }
                     }
             #else
@@ -266,9 +265,6 @@ public struct RoomNotesView: View {
                     .ignoresSafeArea()
             #endif
         }
-        #if os(macOS)
-        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.primary.opacity(0.1)))
-        #endif
         .overlay {
             if let request = contentRequest {
                 VStack(spacing: 12) {
@@ -322,9 +318,7 @@ public struct RoomNotesView: View {
                 }
             }
         }
-        .opacity(closing ? 0 : 1)
-        .scaleEffect(closing && !reduceMotion ? 0.96 : 1, anchor: .bottom)
-        .disabled(busy || closing || sendingToTerminal)
+        .disabled(busy || sendingToTerminal)
         #if os(macOS)
             .interactiveDismissDisabled(editing && hasContent || busy || sendingToTerminal || importingImages || choosingImages)
             .onExitCommand { Task { _ = await finish(animated: true) } }
@@ -365,8 +359,7 @@ public struct RoomNotesView: View {
                         _ = await finish(animated: true)
                         return false
                     }
-                    let reopening = !presented || closing
-                    closing = false
+                    let reopening = !presented
                     presented = true
                     switch action {
                     case .newNote:
@@ -400,7 +393,7 @@ public struct RoomNotesView: View {
                 do {
                     let note = try await access.content(request.note)
                     try Task.checkCancellation()
-                    guard contentRequest?.id == request.id, !closing else { return }
+                    guard contentRequest?.id == request.id, presented else { return }
                     contentRequest = nil
                     switch request.purpose {
                     case .open:
@@ -439,7 +432,7 @@ public struct RoomNotesView: View {
                 do {
                     let content = try await request.adding(to: originalDraft)
                     try Task.checkCancellation()
-                    guard imageImport?.id == request.id, request.editorID == editorID, editing, !closing else { return }
+                    guard imageImport?.id == request.id, request.editorID == editorID, editing, presented else { return }
                     guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
                     guard draft == originalDraft else { throw RoomNotesWire.Failure("The note changed while adding images. Its draft has been kept; select the images again.") }
                     draft = content
@@ -449,13 +442,6 @@ public struct RoomNotesView: View {
                     guard imageImport?.id == request.id, request.editorID == editorID else { return }
                     self.error = error.localizedDescription
                 }
-            }
-            .task(id: closing) {
-                guard closing else { return }
-                do { try await Task.sleep(for: .milliseconds(reduceMotion ? 70 : 200)) }
-                catch { return }
-                presented = false
-                close()
             }
             .task(id: copyFeedbackID) {
                 guard let receipt = copyFeedbackID else { return }
@@ -506,11 +492,7 @@ public struct RoomNotesView: View {
                 }
                 Spacer(minLength: 4)
             }
-            .contentShape(Rectangle())
-            #if os(macOS)
-                .gesture(WindowDragGesture())
-                .help("Drag to move Notes")
-            #endif
+            .allowsHitTesting(false)
             if editing, noteID == nil, hasContent {
                 Button("Discard", role: .destructive) {
                     discardUnsavedDraft()
@@ -544,6 +526,12 @@ public struct RoomNotesView: View {
         .buttonStyle(.borderless)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        #if os(macOS)
+            .background {
+                FloatingPanelDragArea()
+                    .help("Drag to move Notes")
+            }
+        #endif
     }
 
     private var headerButtonSize: CGFloat {
@@ -1007,8 +995,8 @@ public struct RoomNotesView: View {
                     selectedIndex: min(selectedIndex, max(0, currentVisible.count - 1)),
                     scrollSelectionNonce: scrollSelectionNonce,
                     columns: columns,
-                    isActive: !editing && presented && !closing,
-                    isEnabled: !editing && contentRequest == nil && !busy && !closing && !sendingToTerminal,
+                    isActive: !editing && presented,
+                    isEnabled: !editing && contentRequest == nil && !busy && !sendingToTerminal,
                     canChangeStatus: canChangeStatus,
                     supportsStatus: access.supportsStatus(),
                     hasTerminalSender: terminalSender != nil,
@@ -1113,7 +1101,7 @@ public struct RoomNotesView: View {
     }
 
     private func receiveImages(_ sources: [AgentWorkflowImageSource]) {
-        guard !sources.isEmpty, imagePickerEditorID == editorID, editing, presented, !closing, !importingImages else { return }
+        guard !sources.isEmpty, imagePickerEditorID == editorID, editing, presented, !importingImages else { return }
         guard access.supportsImages() else {
             error = "Update the Host Mac to use images in Room notes."
             return
@@ -1205,12 +1193,12 @@ public struct RoomNotesView: View {
     }
 
     private func copySelectedNote() {
-        guard !editing, !visibleNotes.isEmpty, !busy, !sendingToTerminal, !closing, contentRequest == nil else { return }
+        guard !editing, !visibleNotes.isEmpty, !busy, !sendingToTerminal, presented, contentRequest == nil else { return }
         contentRequest = .init(note: visibleNotes[min(selectedIndex, visibleNotes.count - 1)], purpose: .copy)
     }
 
     private func sendCardToTerminal(_ note: RoomNoteSummary) {
-        guard !busy, !sendingToTerminal, !closing, contentRequest == nil else { return }
+        guard !busy, !sendingToTerminal, presented, contentRequest == nil else { return }
         guard let target = terminalSender?.lockTarget() else {
             error = "No active terminal is available in this Room."
             return
@@ -1224,7 +1212,7 @@ public struct RoomNotesView: View {
     }
 
     private func sendCurrentDraftToTerminal() async {
-        guard editing, hasContent, !busy, !sendingToTerminal, !closing, !importingImages, !choosingImages else { return }
+        guard editing, hasContent, !busy, !sendingToTerminal, presented, !importingImages, !choosingImages else { return }
         // Lock the target Host/Room/Pane/Epoch BEFORE async saveDraft() runs.
         guard let lockedTarget = terminalSender?.lockTarget() else {
             error = "No active terminal is available in this Room."
@@ -1269,13 +1257,14 @@ public struct RoomNotesView: View {
     }
 
     private func executeLockedTerminalSend(content: RoomNoteContent, target: RoomNoteTerminalTarget) async {
-        guard !busy, !closing else { return }
+        guard !busy, presented else { return }
         busy = true
         defer { busy = false }
         do {
             try await target.send(content)
             error = nil
-            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) { closing = true }
+            presented = false
+            close()
         } catch is CancellationError where Task.isCancelled {
             return
         } catch {
@@ -1294,6 +1283,35 @@ public struct RoomNotesView: View {
         let observedRevision = access.revision()
         let loaded = try await access.load(operation)
         try Task.checkCancellation()
+        applyLoadedNotes(loaded, observedRevision: observedRevision, isMutation: operation.isMutation)
+    }
+
+    private func updateNotesBatch(_ operations: [ManageRoomNotes.Operation]) async throws {
+        let observedRevision = access.revision()
+        let loaded: RoomNotesAccess.LoadedCatalog
+        if let loadBatch = access.loadBatch {
+            loaded = try await loadBatch(operations)
+        } else {
+            var latest: RoomNotesAccess.LoadedCatalog?
+            for operation in operations {
+                latest = try await access.load(operation)
+            }
+            guard let latest else { return }
+            loaded = latest
+        }
+        try Task.checkCancellation()
+        applyLoadedNotes(
+            loaded,
+            observedRevision: observedRevision,
+            isMutation: operations.contains(where: \.isMutation)
+        )
+    }
+
+    private func applyLoadedNotes(
+        _ loaded: RoomNotesAccess.LoadedCatalog,
+        observedRevision: UUID?,
+        isMutation: Bool
+    ) {
         let selectedID = !editing && visibleNotes.indices.contains(selectedIndex) ? visibleNotes[selectedIndex].id : nil
         notes = loaded.notes
         thumbnailCache.prune(retaining: Set(loaded.notes.compactMap(\.imageID)))
@@ -1302,7 +1320,7 @@ public struct RoomNotesView: View {
         } else {
             selectedIndex = min(selectedIndex, max(0, visibleNotes.count - 1))
         }
-        if operation.isMutation {
+        if isMutation {
             if let previous = snapshotRevision, previous != loaded.revision, !acknowledgedWriteRevisions.contains(previous) {
                 acknowledgedWriteRevisions.append(previous)
                 if acknowledgedWriteRevisions.count > 16 {
@@ -1320,6 +1338,11 @@ public struct RoomNotesView: View {
         didLoad = true
     }
 
+    private var hasUnsavedDraftChanges: Bool {
+        guard editing, hasContent else { return false }
+        return draft != originalContent || draftReminderDate != originalReminderDate
+    }
+
     private func saveDraft() async -> Bool {
         guard !importingImages, !choosingImages else { return false }
         guard access.isAvailable() else {
@@ -1327,28 +1350,41 @@ public struct RoomNotesView: View {
             return false
         }
         guard editing, hasContent else { return true }
+        let contentChanged = draft != originalContent
         let dateChanged = draftReminderDate != originalReminderDate
-        guard draft != originalContent || dateChanged else { return true }
+        guard contentChanged || dateChanged else { return true }
         do {
             let id = noteID ?? pendingID
             let content = draft
             let reminderDate = draftReminderDate
             guard !dateChanged || access.supportsDates() else { throw RoomNotesWire.Failure("Update the Host Mac to set Room note reminder dates.") }
-            if content != originalContent {
-                let operation: ManageRoomNotes.Operation
+            var contentOperation: ManageRoomNotes.Operation?
+            if contentChanged {
                 if content.images.isEmpty, originalContent?.images.isEmpty != false {
-                    operation = .save(id: id, text: content.plainText, expectedText: originalContent?.plainText)
+                    contentOperation = .save(id: id, text: content.plainText, expectedText: originalContent?.plainText)
                 } else {
                     guard access.supportsImages() else { throw RoomNotesWire.Failure("Update the Host Mac to use images in Room notes.") }
-                    operation = .saveContent(id: id, content: content, expectedContent: originalContent)
+                    contentOperation = .saveContent(id: id, content: content, expectedContent: originalContent)
                 }
-                try await updateNotes(operation)
+            }
+            if let contentOperation, dateChanged, access.loadBatch != nil {
+                try await updateNotesBatch([
+                    contentOperation,
+                    .setReminderDate(id: id, date: reminderDate, expectedDate: originalReminderDate),
+                ])
                 noteID = id
                 originalContent = content
-            }
-            if dateChanged {
-                try await updateNotes(.setReminderDate(id: id, date: reminderDate, expectedDate: originalReminderDate))
                 originalReminderDate = reminderDate
+            } else {
+                if let contentOperation {
+                    try await updateNotes(contentOperation)
+                    noteID = id
+                    originalContent = content
+                }
+                if dateChanged {
+                    try await updateNotes(.setReminderDate(id: id, date: reminderDate, expectedDate: originalReminderDate))
+                    originalReminderDate = reminderDate
+                }
             }
             let dateUnchanged = draftReminderDate == reminderDate
             if !dateChanged, dateUnchanged {
@@ -1363,30 +1399,30 @@ public struct RoomNotesView: View {
         }
     }
 
-    private func finish(animated: Bool) async -> Bool {
+    private func finish(animated _: Bool) async -> Bool {
         guard !busy, !sendingToTerminal else { return false }
         contentRequest = nil
         activeAlert = nil
-        busy = true
-        defer { busy = false }
-        if closing {
-            if !animated {
-                close()
-            }
+        if !presented {
+            close()
             return true
         }
-        guard await saveDraft() else { return false }
-        if animated {
-            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) { closing = true }
-        } else {
+        guard !importingImages, !choosingImages else { return false }
+        if !hasUnsavedDraftChanges {
             presented = false
             close()
+            return true
         }
+        busy = true
+        defer { busy = false }
+        guard await saveDraft() else { return false }
+        presented = false
+        close()
         return true
     }
 
     private func saveInPlace() async {
-        guard !busy, !sendingToTerminal, !closing else { return }
+        guard !busy, !sendingToTerminal, presented else { return }
         busy = true
         defer { busy = false }
         _ = await saveDraft()
@@ -1402,7 +1438,8 @@ public struct RoomNotesView: View {
         pendingID = UUID()
         error = nil
         if notes.isEmpty {
-            CtrlxMotion.withAnimation(.snappy, reduceMotion: reduceMotion) { closing = true }
+            presented = false
+            close()
         } else {
             reconcileListFilterAfterCancelledNewNote()
             editing = false
@@ -1529,7 +1566,7 @@ public struct RoomNotesView: View {
         targetStatus: RoomNoteStatus,
         useStatusOperation: Bool
     ) async {
-        guard !busy, !sendingToTerminal, !closing, !importingImages, !choosingImages, contentRequest == nil else { return }
+        guard !busy, !sendingToTerminal, presented, !importingImages, !choosingImages, contentRequest == nil else { return }
         busy = true
         defer { busy = false }
         if editing {

@@ -73,10 +73,33 @@ final class AgentNotesStore {
         var firstPaneRooms: [UUID: UUID]
     }
 
+    fileprivate struct NoteFragmentKey: Hashable, Sendable {
+        let id: UUID
+        let contentToken: UUID
+        let text: String
+        let createdAt: Date
+        let updatedAt: Date
+        let completedAt: Date?
+        let status: RoomNoteStatus?
+        let pendingAcceptanceAt: Date?
+        let reminderDateKey: String?
+        let hasRichContent: Bool
+    }
+
     private struct MutationPlan: Equatable {
         let collections: [RoomNoteScope: [AgentNote]]
         let pending: [LegacyScope: [AgentNote]]
         let imports: [RoomNoteScope: Set<UUID>]
+        var changedScopes: Set<RoomNoteScope>?
+        var mutatedNoteID: UUID?
+        var contentMutated = true
+    }
+
+    private struct TokenResolution {
+        let tokensByScope: [RoomNoteScope: [UUID: UUID]]
+        let staleTokensByScope: [RoomNoteScope: Set<UUID>]
+        let staleRevisions: Set<UUID>
+        let changedScopes: Set<RoomNoteScope>
     }
 
     private struct Snapshot {
@@ -160,7 +183,9 @@ final class AgentNotesStore {
                     preferences: preferences,
                     storageKey: Self.storageKey
                 )
-                self?.applyLoadOutcome(outcome, notify: true)
+                guard let self else { return }
+                self.applyLoadOutcome(outcome, notify: true)
+                self.scheduleFragmentCachePrewarmIfNeeded()
             }
             self.loadTask = task
             self.pendingMutationTail = task
@@ -309,6 +334,19 @@ final class AgentNotesStore {
             }
         } catch {
             return .failed("Saved notes could not be read. The original data has been kept. \(error.localizedDescription)")
+        }
+    }
+
+    private func scheduleFragmentCachePrewarmIfNeeded() {
+        let hasRichNotes = collections.values.contains { notes in
+            notes.contains { $0.richContent != nil }
+        }
+        guard hasRichNotes else { return }
+        let snapshotCollections = collections
+        let snapshotTokens = noteContentTokens
+        let writer = persistenceWriter
+        Task.detached(priority: .utility) {
+            await writer.prewarm(collections: snapshotCollections, contentTokens: snapshotTokens)
         }
     }
 
@@ -699,7 +737,8 @@ final class AgentNotesStore {
                         pending: plan.pending,
                         imports: plan.imports
                     )
-                    let encoded = try await persistenceWriter.encode(archive)
+                    let tokenResolution = resolveTokens(for: plan)
+                    let encoded = try await persistenceWriter.encode(archive, contentTokens: tokenResolution.tokensByScope)
                     if !pendingReconciles.isEmpty {
                         for (hostID, entry) in pendingReconciles {
                             batch[hostID] = mergePendingReconcile(entry, into: batch[hostID])
@@ -740,7 +779,7 @@ final class AgentNotesStore {
                     diskDivergedFromMemory = false
                     issue = nil
                     if changed {
-                        publish(plan)
+                        publish(plan, precomputed: tokenResolution)
                     }
                     break
                 } catch {
@@ -793,6 +832,9 @@ final class AgentNotesStore {
         let applyOperation: @MainActor (ManageRoomNotes.Operation) async throws -> [RoomNote] = { operation in
             try await self.applyAsync(operation, for: scope, isAvailable: available)
         }
+        let applyBatch: @MainActor ([ManageRoomNotes.Operation]) async throws -> [RoomNote] = { operations in
+            try await self.applyBatchAsync(operations, for: scope, isAvailable: available)
+        }
         return .init(
             revision: { self.revision },
             isAvailable: available,
@@ -802,6 +844,17 @@ final class AgentNotesStore {
             },
             load: { operation in
                 let notes = try await applyOperation(operation)
+                let version = self.revision
+                let tokens = self.contentTokens(for: scope)
+                let summaries = await self.readCache.summaries(
+                    for: notes,
+                    scope: scope,
+                    contentTokens: tokens
+                )
+                return (summaries, version)
+            },
+            loadBatch: { operations in
+                let notes = try await applyBatch(operations)
                 let version = self.revision
                 let tokens = self.contentTokens(for: scope)
                 let summaries = await self.readCache.summaries(
@@ -1181,6 +1234,17 @@ final class AgentNotesStore {
         expectedRevision: UUID? = nil,
         isAvailable: (@MainActor () -> Bool)? = nil
     ) async throws -> [RoomNote] {
+        try await applyBatchAsync([operation], for: scope, expectedRevision: expectedRevision, isAvailable: isAvailable)
+    }
+
+    /// Applies one or more local operations to `scope` atomically in a single
+    /// archive encode, disk commit, and publish cycle.
+    func applyBatchAsync(
+        _ operations: [ManageRoomNotes.Operation],
+        for scope: RoomNoteScope,
+        expectedRevision: UUID? = nil,
+        isAvailable: (@MainActor () -> Bool)? = nil
+    ) async throws -> [RoomNote] {
         try await withSerializedMutation {
             while true {
                 if !pendingReconciles.isEmpty || diskDivergedFromMemory {
@@ -1192,7 +1256,7 @@ final class AgentNotesStore {
                 if let expectedRevision, revision != expectedRevision {
                     throw NoteError("Notes changed. Refresh the list or note and retry with its revision.")
                 }
-                guard let plan = try plannedApply(operation, for: scope) else {
+                guard let plan = try plannedBatchApply(operations, for: scope) else {
                     return notes(for: scope)
                 }
                 let committed = try await persistAndPublish(
@@ -1207,10 +1271,65 @@ final class AgentNotesStore {
         }
     }
 
-    private func plannedApply(_ operation: ManageRoomNotes.Operation, for scope: RoomNoteScope) throws -> MutationPlan? {
+    private func plannedBatchApply(_ operations: [ManageRoomNotes.Operation], for scope: RoomNoteScope) throws -> MutationPlan? {
         if let issue {
             throw NoteError(issue)
         }
+        var workingCollections = collections
+        var workingImports = importedIDs
+        var didMutate = false
+        var trackedNoteID: UUID?
+        var trackedSingleNote = true
+        var anyContentMutated = false
+
+        for operation in operations {
+            guard
+                let step = try plannedApply(
+                    operation,
+                    for: scope,
+                    collections: workingCollections,
+                    imports: workingImports
+                ) else {
+                continue
+            }
+            workingCollections = step.collections
+            workingImports = step.imports
+            didMutate = true
+            if step.contentMutated {
+                anyContentMutated = true
+            }
+            if let id = step.mutatedNoteID {
+                if trackedNoteID == nil {
+                    trackedNoteID = id
+                } else if trackedNoteID != id {
+                    trackedSingleNote = false
+                }
+            } else {
+                trackedSingleNote = false
+            }
+        }
+        guard didMutate else { return nil }
+        return MutationPlan(
+            collections: workingCollections,
+            pending: pendingPaneNotes,
+            imports: workingImports,
+            changedScopes: [scope],
+            mutatedNoteID: trackedSingleNote ? trackedNoteID : nil,
+            contentMutated: anyContentMutated
+        )
+    }
+
+    private func plannedApply(
+        _ operation: ManageRoomNotes.Operation,
+        for scope: RoomNoteScope,
+        collections sourceCollections: [RoomNoteScope: [AgentNote]]? = nil,
+        imports sourceImports: [RoomNoteScope: Set<UUID>]? = nil
+    ) throws -> MutationPlan? {
+        if let issue {
+            throw NoteError(issue)
+        }
+        let baseCollections = sourceCollections ?? collections
+        let baseImports = sourceImports ?? importedIDs
         switch operation {
         case .list:
             return nil
@@ -1225,7 +1344,7 @@ final class AgentNotesStore {
             throw NoteError("Use the Host notes transfer API to transfer chunks.")
         case let .save(id, text, expectedText):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw NoteError("A note cannot be empty.") }
-            var notes = notes(for: scope)
+            var notes = baseCollections[scope] ?? []
             if let index = notes.firstIndex(where: { $0.id == id }) {
                 if notes[index].text == text {
                     return nil
@@ -1240,20 +1359,32 @@ final class AgentNotesStore {
                 guard expectedText == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
                 notes.insert(.init(id: id, text: text, createdAt: now, updatedAt: now), at: 0)
             }
-            var updated = collections
+            var updated = baseCollections
             updated[scope] = notes
-            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
+            return MutationPlan(
+                collections: updated,
+                pending: pendingPaneNotes,
+                imports: baseImports,
+                changedScopes: [scope],
+                mutatedNoteID: id,
+                contentMutated: true
+            )
         case let .savePatch(id, patch, expectedContentID):
-            let existing = notes(for: scope).first { $0.id == id }
+            let existing = (baseCollections[scope] ?? []).first { $0.id == id }
             let content = try patch.materialize(from: existing?.content)
             guard existing?.content == content || existing?.content.contentID == expectedContentID else {
                 throw NoteError("This note changed on another device. Reopen it from the notes list before editing.")
             }
             guard existing != nil || expectedContentID == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
-            return try plannedApply(.saveContent(id: id, content: content, expectedContent: existing?.content), for: scope)
+            return try plannedApply(
+                .saveContent(id: id, content: content, expectedContent: existing?.content),
+                for: scope,
+                collections: baseCollections,
+                imports: baseImports
+            )
         case let .saveContent(id, content, expectedContent):
             try content.validate()
-            var notes = notes(for: scope)
+            var notes = baseCollections[scope] ?? []
             let richContent = content.images.isEmpty ? nil : content
             if let index = notes.firstIndex(where: { $0.id == id }) {
                 if notes[index].content == content {
@@ -1269,13 +1400,25 @@ final class AgentNotesStore {
                 guard expectedContent == nil else { throw NoteError("This note was deleted. Open the notes list again.") }
                 notes.insert(.init(id: id, text: content.plainText, createdAt: now, updatedAt: now, richContent: richContent), at: 0)
             }
-            var updated = collections
+            var updated = baseCollections
             updated[scope] = notes
-            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
+            return MutationPlan(
+                collections: updated,
+                pending: pendingPaneNotes,
+                imports: baseImports,
+                changedScopes: [scope],
+                mutatedNoteID: id,
+                contentMutated: true
+            )
         case let .setCompleted(id, completed):
-            return try plannedApply(.setStatus(id: id, status: completed ? .done : .active), for: scope)
+            return try plannedApply(
+                .setStatus(id: id, status: completed ? .done : .active),
+                for: scope,
+                collections: baseCollections,
+                imports: baseImports
+            )
         case let .setStatus(id, status):
-            var notes = notes(for: scope)
+            var notes = baseCollections[scope] ?? []
             guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
             guard notes[index].status != status else { return nil }
             var note = notes.remove(at: index)
@@ -1283,30 +1426,52 @@ final class AgentNotesStore {
             note.pendingAcceptanceAt = status == .pendingAcceptance ? now : nil
             note.updatedAt = now
             notes.insert(note, at: 0)
-            var updated = collections
+            var updated = baseCollections
             updated[scope] = notes
-            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
+            return MutationPlan(
+                collections: updated,
+                pending: pendingPaneNotes,
+                imports: baseImports,
+                changedScopes: [scope],
+                mutatedNoteID: id,
+                contentMutated: false
+            )
         case let .setReminderDate(id, date, expectedDate):
-            var notes = notes(for: scope)
+            var notes = baseCollections[scope] ?? []
             guard let index = notes.firstIndex(where: { $0.id == id }) else { throw NoteError("This note was deleted. Open the notes list again.") }
             guard notes[index].reminderDate != date else { return nil }
             guard notes[index].reminderDate == expectedDate else { throw NoteError("This note’s reminder date changed on another device. Reopen it from the notes list before editing.") }
             notes[index].reminderDate = date
             notes[index].updatedAt = now
-            var updated = collections
+            var updated = baseCollections
             updated[scope] = notes
-            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
+            return MutationPlan(
+                collections: updated,
+                pending: pendingPaneNotes,
+                imports: baseImports,
+                changedScopes: [scope],
+                mutatedNoteID: id,
+                contentMutated: false
+            )
         case let .delete(id):
-            var updated = collections
+            var updated = baseCollections
+            let countBefore = updated[scope]?.count ?? 0
             updated[scope]?.removeAll { $0.id == id }
             if updated[scope]?.isEmpty == true {
                 updated.removeValue(forKey: scope)
             }
-            guard updated != collections else { return nil }
-            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
+            guard (updated[scope]?.count ?? 0) != countBefore else { return nil }
+            return MutationPlan(
+                collections: updated,
+                pending: pendingPaneNotes,
+                imports: baseImports,
+                changedScopes: [scope],
+                mutatedNoteID: id,
+                contentMutated: true
+            )
         case let .importLegacy(legacy):
-            var notes = notes(for: scope)
-            var imported = importedIDs
+            var notes = baseCollections[scope] ?? []
+            var imported = baseImports
             for note in legacy where imported[scope]?.contains(note.id) != true {
                 if let content = note.richContent {
                     try content.validate()
@@ -1317,10 +1482,17 @@ final class AgentNotesStore {
                 imported[scope, default: []].insert(note.id)
             }
             notes.sort { $0.updatedAt == $1.updatedAt ? $0.id.uuidString < $1.id.uuidString : $0.updatedAt > $1.updatedAt }
-            var updated = collections
+            var updated = baseCollections
             updated[scope] = notes
-            guard updated != collections || imported != importedIDs else { return nil }
-            return MutationPlan(collections: updated, pending: pendingPaneNotes, imports: imported)
+            guard updated[scope] != baseCollections[scope] || imported[scope] != baseImports[scope] else { return nil }
+            return MutationPlan(
+                collections: updated,
+                pending: pendingPaneNotes,
+                imports: imported,
+                changedScopes: [scope],
+                mutatedNoteID: nil,
+                contentMutated: true
+            )
         }
     }
 
@@ -1348,8 +1520,15 @@ final class AgentNotesStore {
                 if updated[scope]?.isEmpty == true {
                     updated.removeValue(forKey: scope)
                 }
-                guard updated != collections else { return }
-                let plan = MutationPlan(collections: updated, pending: pendingPaneNotes, imports: importedIDs)
+                guard updated[scope] != collections[scope] else { return }
+                let plan = MutationPlan(
+                    collections: updated,
+                    pending: pendingPaneNotes,
+                    imports: importedIDs,
+                    changedScopes: [scope],
+                    mutatedNoteID: nil,
+                    contentMutated: true
+                )
                 if try await persistAndPublish(plan) {
                     return
                 }
@@ -1371,6 +1550,18 @@ final class AgentNotesStore {
         return try await operation()
     }
 
+    private func planDiffersFromCurrent(_ plan: MutationPlan) -> Bool {
+        if let scopes = plan.changedScopes {
+            if plan.pending != pendingPaneNotes {
+                return true
+            }
+            return scopes.contains { scope in
+                plan.collections[scope] != collections[scope] || plan.imports[scope] != importedIDs[scope]
+            }
+        }
+        return plan.collections != collections || plan.pending != pendingPaneNotes || plan.imports != importedIDs
+    }
+
     private func persistAndPublish(
         _ plan: MutationPlan,
         expectedRevision: UUID? = nil,
@@ -1379,7 +1570,7 @@ final class AgentNotesStore {
         if let issue {
             throw NoteError(issue)
         }
-        guard plan.collections != collections || plan.pending != pendingPaneNotes || plan.imports != importedIDs else {
+        guard planDiffersFromCurrent(plan) else {
             return true
         }
         let baselineRevision = revision
@@ -1388,9 +1579,10 @@ final class AgentNotesStore {
             pending: plan.pending,
             imports: plan.imports
         )
+        let tokenResolution = resolveTokens(for: plan)
 
-        // Phase 1: Encode off @MainActor before touching disk.
-        let encoded = try await persistenceWriter.encode(archive)
+        // Phase 1: Assemble archive JSON off @MainActor using cached per-note fragments.
+        let encoded = try await persistenceWriter.encode(archive, contentTokens: tokenResolution.tokensByScope)
 
         if !pendingReconciles.isEmpty || diskDivergedFromMemory {
             await drainPendingReconciles()
@@ -1455,7 +1647,7 @@ final class AgentNotesStore {
 
             try staged.commit()
             diskDivergedFromMemory = false
-            publish(plan)
+            publish(plan, precomputed: tokenResolution)
             return true
         }
 
@@ -1479,7 +1671,7 @@ final class AgentNotesStore {
 
         if availableAfterWrite, revisionMatches, !reconcileChangesArchive, issue == nil {
             diskDivergedFromMemory = false
-            publish(plan)
+            publish(plan, precomputed: tokenResolution)
             return true
         }
 
@@ -1513,24 +1705,22 @@ final class AgentNotesStore {
         publish(MutationPlan(collections: updated, pending: pending, imports: imports))
     }
 
-    private func publish(_ plan: MutationPlan) {
-        clearMigratedLegacyPreferencesIfMatching()
-        let previousCollections = collections
-        collections = plan.collections
-        pendingPaneNotes = plan.pending
-        importedIDs = plan.imports
+    private func resolveTokens(for plan: MutationPlan) -> TokenResolution {
+        let candidateScopes = plan.changedScopes ?? Set(collections.keys).union(plan.collections.keys)
+        var nextTokensByScope = noteContentTokens
         var staleTokensByScope: [RoomNoteScope: Set<UUID>] = [:]
         var staleRevisions: Set<UUID> = []
-        for scope in Set(previousCollections.keys).union(plan.collections.keys)
-            where previousCollections[scope] != plan.collections[scope] {
+        var changedScopes: Set<RoomNoteScope> = []
+
+        for scope in candidateScopes where collections[scope] != plan.collections[scope] {
+            changedScopes.insert(scope)
             if let oldRevision = roomRevisions[scope] {
                 staleRevisions.insert(oldRevision)
             }
             let previousTokens = noteContentTokens[scope] ?? [:]
             if let nextNotes = plan.collections[scope] {
-                roomRevisions[scope] = UUID()
                 var previousByID: [UUID: AgentNote] = [:]
-                if let previousNotes = previousCollections[scope] {
+                if let previousNotes = collections[scope] {
                     previousByID.reserveCapacity(previousNotes.count)
                     for note in previousNotes {
                         previousByID[note.id] = note
@@ -1540,33 +1730,58 @@ final class AgentNotesStore {
                 nextTokens.reserveCapacity(nextNotes.count)
                 var retainedTokens: Set<UUID> = []
                 for note in nextNotes {
-                    if
-                        let previous = previousByID[note.id],
-                        previous.content == note.content,
-                        let token = previousTokens[note.id] {
-                        nextTokens[note.id] = token
-                        retainedTokens.insert(token)
-                    } else {
-                        nextTokens[note.id] = UUID()
+                    if let token = previousTokens[note.id] {
+                        if let mutatedID = plan.mutatedNoteID, note.id != mutatedID || !plan.contentMutated {
+                            nextTokens[note.id] = token
+                            retainedTokens.insert(token)
+                            continue
+                        }
+                        if let previous = previousByID[note.id], previous.content == note.content {
+                            nextTokens[note.id] = token
+                            retainedTokens.insert(token)
+                            continue
+                        }
                     }
+                    nextTokens[note.id] = UUID()
                 }
-                noteContentTokens[scope] = nextTokens
+                nextTokensByScope[scope] = nextTokens
                 let removed = Set(previousTokens.values).subtracting(retainedTokens)
                 if !removed.isEmpty {
                     staleTokensByScope[scope] = removed
                 }
             } else {
-                roomRevisions.removeValue(forKey: scope)
-                noteContentTokens.removeValue(forKey: scope)
+                nextTokensByScope.removeValue(forKey: scope)
                 let removed = Set(previousTokens.values)
                 if !removed.isEmpty {
                     staleTokensByScope[scope] = removed
                 }
             }
         }
-        if !staleTokensByScope.isEmpty || !staleRevisions.isEmpty {
-            let capturedTokens = staleTokensByScope
-            let capturedRevisions = staleRevisions
+        return TokenResolution(
+            tokensByScope: nextTokensByScope,
+            staleTokensByScope: staleTokensByScope,
+            staleRevisions: staleRevisions,
+            changedScopes: changedScopes
+        )
+    }
+
+    private func publish(_ plan: MutationPlan, precomputed: TokenResolution? = nil) {
+        clearMigratedLegacyPreferencesIfMatching()
+        let resolution = precomputed ?? resolveTokens(for: plan)
+        collections = plan.collections
+        pendingPaneNotes = plan.pending
+        importedIDs = plan.imports
+        noteContentTokens = resolution.tokensByScope
+        for scope in resolution.changedScopes {
+            if plan.collections[scope] != nil {
+                roomRevisions[scope] = UUID()
+            } else {
+                roomRevisions.removeValue(forKey: scope)
+            }
+        }
+        if !resolution.staleTokensByScope.isEmpty || !resolution.staleRevisions.isEmpty {
+            let capturedTokens = resolution.staleTokensByScope
+            let capturedRevisions = resolution.staleRevisions
             scheduleReadCacheSync {
                 await $0.evict(staleTokensByScope: capturedTokens, staleRevisions: capturedRevisions)
             }
@@ -1656,8 +1871,11 @@ final class AgentNotesStore {
     }
 }
 
-/// Runs archive loading, migration, JSON encoding, and atomic disk persistence off `@MainActor`.
+/// Runs archive loading, migration, incremental JSON encoding, and atomic disk persistence off `@MainActor`.
 private actor RoomNotesPersistenceWriter {
+    private var noteFragments: [AgentNotesStore.NoteFragmentKey: Data] = [:]
+    private let encoder = JSONEncoder()
+
     func loadAndMigrate(
         storage: RoomNotesStorageClient,
         preferences: PreferencesService,
@@ -1670,8 +1888,128 @@ private actor RoomNotesPersistenceWriter {
         )
     }
 
-    func encode(_ archive: AgentNotesStore.Archive?) throws -> Data? {
-        try archive.map { try JSONEncoder().encode($0) }
+    func prewarm(
+        collections: [RoomNoteScope: [AgentNote]],
+        contentTokens: [RoomNoteScope: [UUID: UUID]]
+    ) {
+        for (scope, notes) in collections {
+            guard let scopeTokens = contentTokens[scope] else { continue }
+            for note in notes where note.richContent != nil {
+                guard let token = scopeTokens[note.id] else { continue }
+                let key = AgentNotesStore.NoteFragmentKey(
+                    id: note.id,
+                    contentToken: token,
+                    text: note.text,
+                    createdAt: note.createdAt,
+                    updatedAt: note.updatedAt,
+                    completedAt: note.completedAt,
+                    status: note.status,
+                    pendingAcceptanceAt: note.pendingAcceptanceAt,
+                    reminderDateKey: note.reminderDate?.description,
+                    hasRichContent: true
+                )
+                if noteFragments[key] == nil, let encoded = try? encoder.encode(note) {
+                    noteFragments[key] = encoded
+                }
+            }
+        }
+    }
+
+    func encode(
+        _ archive: AgentNotesStore.Archive?,
+        contentTokens: [RoomNoteScope: [UUID: UUID]] = [:]
+    ) throws -> Data? {
+        guard let archive else {
+            noteFragments.removeAll(keepingCapacity: false)
+            return nil
+        }
+
+        // Pre-encode only cache-missed notes (unchanged rich image notes reuse cached UTF-8 JSON).
+        var usedKeys = Set<AgentNotesStore.NoteFragmentKey>()
+        var encodedCollections: [(scope: Data, notes: [Data], importedIDs: Data?)] = []
+        encodedCollections.reserveCapacity(archive.collections.count)
+        var estimatedBytes = 64
+
+        for collection in archive.collections {
+            let scopeData = try encoder.encode(collection.scope)
+            let importsData = try collection.importedIDs.map { try encoder.encode($0) }
+            let scopeTokens = contentTokens[collection.scope]
+            var noteDatas: [Data] = []
+            noteDatas.reserveCapacity(collection.notes.count)
+            estimatedBytes += scopeData.count + (importsData?.count ?? 0) + 48
+
+            for note in collection.notes {
+                let fragment: Data
+                if let token = scopeTokens?[note.id] {
+                    let key = AgentNotesStore.NoteFragmentKey(
+                        id: note.id,
+                        contentToken: token,
+                        text: note.text,
+                        createdAt: note.createdAt,
+                        updatedAt: note.updatedAt,
+                        completedAt: note.completedAt,
+                        status: note.status,
+                        pendingAcceptanceAt: note.pendingAcceptanceAt,
+                        reminderDateKey: note.reminderDate?.description,
+                        hasRichContent: note.richContent != nil
+                    )
+                    usedKeys.insert(key)
+                    if let cached = noteFragments[key] {
+                        fragment = cached
+                    } else {
+                        let fresh = try encoder.encode(note)
+                        noteFragments[key] = fresh
+                        fragment = fresh
+                    }
+                } else {
+                    fragment = try encoder.encode(note)
+                }
+                noteDatas.append(fragment)
+                estimatedBytes += fragment.count + 1
+            }
+            encodedCollections.append((scope: scopeData, notes: noteDatas, importedIDs: importsData))
+        }
+
+        if noteFragments.count > usedKeys.count {
+            noteFragments = noteFragments.filter { usedKeys.contains($0.key) }
+        }
+
+        let pendingData = try archive.pendingPaneCollections.map { try encoder.encode($0) }
+        if let pendingData {
+            estimatedBytes += pendingData.count + 32
+        }
+
+        var output = Data(capacity: estimatedBytes)
+        output.append(contentsOf: "{\"version\":".utf8)
+        output.append(contentsOf: String(archive.version).utf8)
+        output.append(contentsOf: ",\"collections\":[".utf8)
+        for (collectionIndex, entry) in encodedCollections.enumerated() {
+            if collectionIndex > 0 {
+                output.append(0x2C) // ,
+            }
+            output.append(contentsOf: "{\"scope\":".utf8)
+            output.append(entry.scope)
+            output.append(contentsOf: ",\"notes\":[".utf8)
+            for (noteIndex, noteData) in entry.notes.enumerated() {
+                if noteIndex > 0 {
+                    output.append(0x2C) // ,
+                }
+                output.append(noteData)
+            }
+            output.append(0x5D) // ]
+            if let importsData = entry.importedIDs {
+                output.append(contentsOf: ",\"importedIDs\":".utf8)
+                output.append(importsData)
+            }
+            output.append(0x7D) // }
+        }
+        output.append(0x5D) // ]
+        if let pendingData {
+            output.append(contentsOf: ",\"pendingPaneCollections\":".utf8)
+            output.append(pendingData)
+        }
+        output.append(0x7D) // }
+        return output
     }
 
     func decodeTransfer(_ data: Data, contentWrite: Bool) throws -> ManageRoomNotes.Operation {

@@ -16,17 +16,19 @@ public struct RoomNotesAccess {
     public let cachedCatalog: () -> LoadedCatalog?
     public let invalidateCatalog: () -> Void
     public let load: (ManageRoomNotes.Operation) async throws -> LoadedCatalog
+    public let loadBatch: (([ManageRoomNotes.Operation]) async throws -> LoadedCatalog)?
     public let content: (RoomNoteSummary) async throws -> RoomNote
     public let thumbnail: (RoomNoteSummary) async throws -> RoomNoteImage?
     public let perform: (ManageRoomNotes.Operation) async throws -> [RoomNote]
     public let update: (ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes
 
-    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, supportsDates: @escaping () -> Bool = { true }, cachedCatalog: @escaping () -> LoadedCatalog? = { nil }, invalidateCatalog: @escaping () -> Void = { }, update: ((ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes)? = nil, load: ((ManageRoomNotes.Operation) async throws -> LoadedCatalog)? = nil, content: ((RoomNoteSummary) async throws -> RoomNote)? = nil, thumbnail: ((RoomNoteSummary) async throws -> RoomNoteImage?)? = nil, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
+    public init(revision: @escaping () -> UUID?, isAvailable: @escaping () -> Bool = { true }, supportsImages: @escaping () -> Bool = { true }, supportsCompletion: @escaping () -> Bool = { true }, supportsStatus: @escaping () -> Bool = { true }, supportsDates: @escaping () -> Bool = { true }, cachedCatalog: @escaping () -> LoadedCatalog? = { nil }, invalidateCatalog: @escaping () -> Void = { }, update: ((ManageRoomNotes.Operation, [RoomNote]) async throws -> LoadedNotes)? = nil, load: ((ManageRoomNotes.Operation) async throws -> LoadedCatalog)? = nil, loadBatch: (([ManageRoomNotes.Operation]) async throws -> LoadedCatalog)? = nil, content: ((RoomNoteSummary) async throws -> RoomNote)? = nil, thumbnail: ((RoomNoteSummary) async throws -> RoomNoteImage?)? = nil, perform: @escaping (ManageRoomNotes.Operation) async throws -> [RoomNote]) {
         self.isAvailable = isAvailable
         self.revision = revision
         self.cachedCatalog = cachedCatalog
         self.invalidateCatalog = invalidateCatalog
         self.perform = perform
+        self.loadBatch = loadBatch
         let update = update ?? { operation, _ in try (await perform(operation), nil) }
         self.update = update
         let cache = RoomNotesMemoryCache(), roomID = UUID()
