@@ -452,7 +452,8 @@ struct AgentWorkflowRoundLimitContinueTests {
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .terminal,
+                     .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: "Done", nextOffset: nil, totalBytes: 4)
@@ -679,7 +680,8 @@ struct AgentWorkflowRoundLimitContinueTests {
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .terminal,
+                     .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: "Done", nextOffset: nil, totalBytes: 4)
@@ -848,7 +850,8 @@ struct AgentWorkflowRoundLimitContinueTests {
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .terminal,
+                     .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: "Done", nextOffset: nil, totalBytes: 4)
@@ -934,7 +937,8 @@ struct AgentWorkflowRoundLimitContinueTests {
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .terminal,
+                     .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: "Done", nextOffset: nil, totalBytes: 4)
@@ -1018,7 +1022,8 @@ struct AgentWorkflowRoundLimitContinueTests {
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .terminal,
+                     .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: "Done", nextOffset: nil, totalBytes: 4)
@@ -1126,7 +1131,8 @@ struct AgentWorkflowRoundLimitContinueTests {
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .terminal,
+                     .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: "Done", nextOffset: nil, totalBytes: 4)
@@ -1209,7 +1215,8 @@ struct AgentWorkflowRoundLimitContinueTests {
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .terminal,
+                     .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: "Done", nextOffset: nil, totalBytes: 4)
@@ -1298,7 +1305,8 @@ struct AgentWorkflowRoundLimitContinueTests {
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
+                case .terminal,
+                     .run: response.run = .init(fixture.run, currentInstances: [fixture.instance])
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: "Done", nextOffset: nil, totalBytes: 4)

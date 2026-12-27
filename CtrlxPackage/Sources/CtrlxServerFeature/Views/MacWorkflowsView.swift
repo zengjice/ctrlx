@@ -102,7 +102,7 @@
                 let nav = navigation ?? coordinator.makeAuxiliaryWorkflowNavigation()
                 navigation = nav
                 if !showing {
-                    nav.open(for: pane, route: endpoint.id)
+                    nav.open(for: pane, route: endpoint.id, autoOpenActiveRun: true)
                 }
                 showing.toggle()
             }
@@ -115,6 +115,11 @@
             .onAppear {
                 if let navigation {
                     coordinator.registerAuxiliaryWorkflowNavigation(navigation)
+                }
+            }
+            .onChange(of: showing) { _, isShowing in
+                if !isShowing {
+                    navigation?.cancelPendingAutoOpenActiveRun(for: endpoint.id, pane: pane)
                 }
             }
             .onChange(of: coordinator.settings.pairedHosts.map(\.id)) { _, hostIDs in

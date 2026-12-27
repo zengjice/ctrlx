@@ -30,7 +30,8 @@
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(fixture.run, includingAgents: true)], nextOffset: nil)
-                case .run: break
+                case .terminal,
+                     .run: break
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: text, nextOffset: nil, totalBytes: text.utf8.count)

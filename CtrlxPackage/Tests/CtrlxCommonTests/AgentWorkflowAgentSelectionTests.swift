@@ -1301,6 +1301,414 @@ struct AgentWorkflowAgentSelectionTests {
         let deepLinkHandoff = try #require(sheetNav.consumeReadyExternalNotificationHandoff())
         #expect(deepLinkHandoff.externalTag == "deep-link")
     }
+
+    @Test("Prebind resolves entry role directly and via BFS across non-agent entry nodes")
+    func prebindResolvesEntryRoleDirectlyAndViaBFS() throws {
+        let hostID = UUID()
+        let devRole = UUID(), revRole = UUID()
+        let brief = AgentWorkflowNode(name: "Brief", content: .init(text: "Context"))
+        let implement = AgentWorkflowNode(name: "Implement", agentInstanceID: devRole, input: .init(text: "Execute work"))
+        let review = AgentWorkflowNode(name: "Review", agentInstanceID: revRole)
+        var def = AgentWorkflowDefinition(
+            name: "Gated Feature",
+            hostID: hostID,
+            nodes: [brief, implement, review],
+            edges: [
+                .init(source: brief.id, target: implement.id),
+                .init(source: implement.id, target: review.id),
+            ],
+            entryNodeID: brief.id
+        )
+        def.participants = [
+            .init(agentInstanceID: revRole, name: "Reviewer"),
+            .init(agentInstanceID: devRole, name: "Developer"),
+        ]
+        def.usesRoles = true
+
+        // Even though Reviewer is listed first in `participants`, BFS from `entryNodeID` resolves Developer.
+        #expect(AgentWorkflowRoleMatcher.entryRoleID(in: def) == devRole)
+
+        // Verify BFS across approval nodes and cycle safety on graphs containing back-edges.
+        let gate = AgentWorkflowNode(name: "Approve", approval: "Confirm before implementing")
+        var gatedDef = AgentWorkflowDefinition(
+            name: "Approval Gated",
+            hostID: hostID,
+            nodes: [brief, gate, implement, review],
+            edges: [
+                .init(source: brief.id, target: gate.id),
+                .init(source: gate.id, target: implement.id),
+                .init(source: implement.id, target: review.id),
+                .init(source: review.id, target: brief.id),
+            ],
+            entryNodeID: brief.id
+        )
+        gatedDef.participants = def.participants
+        gatedDef.usesRoles = true
+        #expect(AgentWorkflowRoleMatcher.entryRoleID(in: gatedDef) == devRole)
+
+        let room = UUID()
+        let current = makeInstance(hostID: hostID, sessionID: room, pid: 10, roomName: "ctrlx", tabName: "dev", pluginID: "codex")
+        let peer = makeInstance(hostID: hostID, sessionID: room, pid: 11, roomName: "ctrlx", tabName: "rev", pluginID: "claude-code")
+        def.setLaunchSpec(.init(pluginID: "codex", destination: .newRoom, workingDirectory: "/work"), for: devRole)
+        def.nodes[1].modelSelection = .init(model: "gpt-5", effort: nil)
+
+        let result = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: def,
+            target: current.target,
+            instances: [current, peer],
+            occupancy: .known([])
+        )
+        #expect(!result.blockedByInactiveRoleConflict)
+        #expect(result.entryRoleID == devRole)
+        #expect(result.definition.agentTargets?[devRole] == current.target)
+        #expect(result.definition.launchSpec(for: devRole) == nil)
+        #expect(result.definition.nodes[1].modelSelection == nil)
+        #expect(result.definition.agentTargets?[revRole] == peer.target)
+        #expect(result.unfilledRoleIDs.isEmpty)
+        let applied = try def.applyingRoleOverrides(
+            bindings: result.definition.agentTargets,
+            launchSpecs: result.definition.agentLaunchSpecs
+        )
+        #expect(applied.agentTargets?[devRole] == current.target)
+        #expect(applied.agentTargets?[revRole] == peer.target)
+    }
+
+    @Test("Prebind honors A3 policy: preserves Auto-create, matches same-Room peers, keeps non-colliding saved bindings, clears collisions, and guards occupancy/inactive roles")
+    func prebindMultiRolePolicyAndEdgeCases() throws {
+        let hostID = UUID()
+        let oldRoom = UUID(), curRoom = UUID()
+        let oldDev = makeInstance(hostID: hostID, sessionID: oldRoom, pid: 1, roomName: "old", tabName: "dev", pluginID: "antigravity", directory: "/Users/dev/old")
+        let oldRev = makeInstance(hostID: hostID, sessionID: oldRoom, pid: 2, roomName: "old", tabName: "rev", pluginID: "codex", directory: "/Users/dev/old")
+        let curDev = makeInstance(hostID: hostID, sessionID: curRoom, pid: 3, roomName: "ctrlx", tabName: "dev", pluginID: "antigravity", directory: "/Users/dev/ctrlx")
+        let curBusyCodex = makeInstance(hostID: hostID, sessionID: curRoom, pid: 4, roomName: "ctrlx", tabName: "busy-codex", pluginID: "codex", directory: "/Users/dev/ctrlx")
+        let curIdleClaude = makeInstance(hostID: hostID, sessionID: curRoom, pid: 5, roomName: "ctrlx", tabName: "claude", pluginID: "claude-code", directory: "/Users/dev/ctrlx")
+        let curIdleCodexOtherDir = makeInstance(hostID: hostID, sessionID: curRoom, pid: 6, roomName: "ctrlx", tabName: "codex-other", pluginID: "codex", directory: "/Users/dev/other")
+        let curIdleCodexSameDir = makeInstance(hostID: hostID, sessionID: curRoom, pid: 7, roomName: "ctrlx", tabName: "codex-same", pluginID: "codex", directory: "/Users/dev/ctrlx")
+
+        // 1. Auto-create (`followBoundRole`) on Reviewer is preserved untouched.
+        var (autoDef, devRole, revRole) = makeTwoRoleDefinition(hostID: hostID)
+        autoDef.bind(oldDev.target, to: devRole)
+        let followSpec = AgentWorkflowAgentLaunchSpec(pluginID: "codex", destination: .followBoundRole)
+        autoDef.setLaunchSpec(followSpec, for: revRole)
+        let autoResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: autoDef,
+            target: curDev.target,
+            instances: [oldDev, curDev, curIdleCodexSameDir],
+            occupancy: .known([]),
+            homeDirectory: "/Users/dev"
+        )
+        #expect(autoResult.definition.agentTargets?[devRole] == curDev.target)
+        #expect(autoResult.definition.launchSpec(for: revRole) == followSpec)
+        #expect(autoResult.matchedPeerRoleIDs.isEmpty)
+        #expect(autoResult.unfilledRoleIDs.isEmpty)
+        _ = try autoDef.applyingRoleOverrides(bindings: autoResult.definition.agentTargets, launchSpecs: autoResult.definition.agentLaunchSpecs)
+
+        // 2. Non-auto-create Reviewer matches same-Room idle peer preferring original engine + same directory and skipping busy peers.
+        var (peerDef, pDev, pRev) = makeTwoRoleDefinition(hostID: hostID)
+        peerDef.bind(oldDev.target, to: pDev)
+        peerDef.bind(oldRev.target, to: pRev)
+        var busyRun = AgentWorkflowRun(definition: peerDef, instances: [curBusyCodex], createdAt: Date(), authorizationExpiresAt: Date().addingTimeInterval(3_600))
+        busyRun.status = .running
+        let knownOccupancy = AgentWorkflowOccupancy(runs: [AgentWorkflowRunSummary(busyRun, includingAgents: true)])
+        let peerResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: peerDef,
+            target: curDev.target,
+            instances: [oldDev, oldRev, curDev, curBusyCodex, curIdleClaude, curIdleCodexOtherDir, curIdleCodexSameDir],
+            occupancy: knownOccupancy,
+            homeDirectory: "/Users/dev"
+        )
+        #expect(peerResult.definition.agentTargets?[pDev] == curDev.target)
+        #expect(peerResult.definition.agentTargets?[pRev] == curIdleCodexSameDir.target)
+        #expect(peerResult.matchedPeerRoleIDs == [pRev])
+        #expect(peerResult.unfilledRoleIDs.isEmpty)
+        _ = try peerDef.applyingRoleOverrides(bindings: peerResult.definition.agentTargets, launchSpecs: peerResult.definition.agentLaunchSpecs)
+
+        // 3. When current Room has NO idle peers, preserve non-colliding saved Reviewer binding.
+        let soloResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: peerDef,
+            target: curDev.target,
+            instances: [oldDev, oldRev, curDev, curBusyCodex],
+            occupancy: knownOccupancy,
+            homeDirectory: "/Users/dev"
+        )
+        #expect(soloResult.definition.agentTargets?[pDev] == curDev.target)
+        #expect(soloResult.definition.agentTargets?[pRev] == oldRev.target)
+        #expect(soloResult.unfilledRoleIDs.isEmpty)
+        _ = try peerDef.applyingRoleOverrides(bindings: soloResult.definition.agentTargets, launchSpecs: soloResult.definition.agentLaunchSpecs)
+
+        // 4. Collision case: current Agent was previously saved as Reviewer and its Room has no idle peer -> clear Reviewer into unfilledRoleIDs.
+        var (collisionDef, cDev, cRev) = makeTwoRoleDefinition(hostID: hostID)
+        collisionDef.bind(oldDev.target, to: cDev)
+        collisionDef.bind(curDev.target, to: cRev)
+        let collisionResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: collisionDef,
+            target: curDev.target,
+            instances: [oldDev, curDev, curBusyCodex],
+            occupancy: knownOccupancy,
+            homeDirectory: "/Users/dev"
+        )
+        #expect(collisionResult.definition.agentTargets?[cDev] == curDev.target)
+        #expect(collisionResult.definition.agentTargets?[cRev] == nil)
+        #expect(collisionResult.unfilledRoleIDs == [cRev])
+        #expect(collisionResult.clearedConflictingRoleIDs == [cRev])
+
+        // 5. Unknown occupancy pauses automatic peer matching while still binding entry role and clearing collisions.
+        let unknownResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: peerDef,
+            target: curDev.target,
+            instances: [oldDev, oldRev, curDev, curIdleCodexSameDir],
+            occupancy: .unknown,
+            homeDirectory: "/Users/dev"
+        )
+        #expect(unknownResult.definition.agentTargets?[pDev] == curDev.target)
+        #expect(unknownResult.definition.agentTargets?[pRev] == oldRev.target)
+        #expect(unknownResult.matchedPeerRoleIDs.isEmpty)
+        #expect(unknownResult.unfilledRoleIDs.isEmpty)
+
+        let unknownCollision = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: collisionDef,
+            target: curDev.target,
+            instances: [oldDev, curDev, curIdleCodexSameDir],
+            occupancy: .unknown,
+            homeDirectory: "/Users/dev"
+        )
+        #expect(unknownCollision.definition.agentTargets?[cDev] == curDev.target)
+        #expect(unknownCollision.definition.agentTargets?[cRev] == nil)
+        #expect(unknownCollision.unfilledRoleIDs == [cRev])
+
+        // 6. Inactive role holding current Agent blocks prebinding instead of creating duplicate AgentIDs.
+        let unusedRole = UUID()
+        var inactiveDef = peerDef
+        inactiveDef.participants?.append(.init(agentInstanceID: unusedRole, name: "Unused"))
+        inactiveDef.bind(curDev.target, to: unusedRole)
+        let inactiveResult = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: inactiveDef,
+            target: curDev.target,
+            instances: [oldDev, oldRev, curDev],
+            occupancy: .known([])
+        )
+        #expect(inactiveResult.blockedByInactiveRoleConflict)
+        #expect(inactiveResult.definition == inactiveDef)
+        try inactiveResult.definition.validate()
+    }
+
+    @Test("Agent workflow open arms one-shot auto-open token on Mac & iOS and clears on consume or navigation")
+    @MainActor
+    func agentWorkflowOpenAutoOpenTokenLifecycle() throws {
+        let pane = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+        let nav = AgentWorkflowNavigation()
+
+        // Default open(for:route:) does not arm auto-open.
+        nav.open(for: pane, route: "local")
+        #expect(nav.path == [.host("local"), .agent(route: "local", pane: pane)])
+        #expect(nav.pendingAutoOpenActiveRun == nil)
+
+        // Mac toolbar open(for:route:autoOpenActiveRun: true) arms one-shot token.
+        nav.open(for: pane, route: "local", autoOpenActiveRun: true)
+        let firstToken = try #require(nav.pendingAutoOpenActiveRun)
+        #expect(firstToken.route == "local" && firstToken.pane == pane)
+
+        // Mismatched route/pane or wrong tokenID cannot consume it.
+        #expect(!nav.consumePendingAutoOpenActiveRun(tokenID: UUID(), route: "local", pane: pane))
+        #expect(!nav.consumePendingAutoOpenActiveRun(tokenID: firstToken.id, route: "remote", pane: pane))
+        #expect(nav.pendingAutoOpenActiveRun == firstToken)
+
+        // Matching consume succeeds exactly once.
+        #expect(nav.consumePendingAutoOpenActiveRun(tokenID: firstToken.id, route: "local", pane: pane))
+        #expect(nav.pendingAutoOpenActiveRun == nil)
+        #expect(!nav.consumePendingAutoOpenActiveRun(tokenID: firstToken.id, route: "local", pane: pane))
+
+        // iOS openAgentSheet arms one-shot token and manual navigation clears it.
+        let sheetNav = AgentWorkflowNavigation(handoffsExternalNotificationsToParent: true)
+        IOSWorkflowTabRouting.openAgentSheet(sheetNavigation: sheetNav, pane: pane, route: "host-1")
+        let iosToken = try #require(sheetNav.pendingAutoOpenActiveRun)
+        #expect(sheetNav.path == [.host("host-1"), .agent(route: "host-1", pane: pane)])
+        #expect(iosToken.route == "host-1" && iosToken.pane == pane)
+
+        // Any explicit navigation immediately cancels pending auto-open.
+        sheetNav.applyNavigationImmediately(to: [.host("host-1")])
+        #expect(sheetNav.pendingAutoOpenActiveRun == nil)
+
+        // Re-opening mints a distinct token ID.
+        IOSWorkflowTabRouting.openAgentSheet(sheetNavigation: sheetNav, pane: pane, route: "host-1")
+        let secondToken = try #require(sheetNav.pendingAutoOpenActiveRun)
+        #expect(secondToken.id != iosToken.id)
+
+        // Finding #6: Dismissing the sheet (`isPresented = false`) synchronously cancels auto-open
+        // across Workflow notification, Dashboard, Agent deep link, or swipe dismiss.
+        sheetNav.isPresented = false
+        #expect(sheetNav.pendingAutoOpenActiveRun == nil)
+    }
+
+    @Test("Finding #4: Legacy usesRoles != true cleared roles stay unassigned across instance lookup, double swap, Room Quick-Fill, and Reset")
+    func legacyDefinitionClearedRolesStayUnassignedAcrossSwapAndRoomFill() throws {
+        let hostID = UUID()
+        let roomA = UUID(), roomB = UUID()
+        let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 21, roomName: "room-a", tabName: "dev", pluginID: "codex")
+        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 22, roomName: "room-b", tabName: "rev", pluginID: "claude-code")
+        let devNode = AgentWorkflowNode(name: "Developer", agentInstanceID: agentA.id)
+        let revNode = AgentWorkflowNode(name: "Reviewer", agentInstanceID: agentB.id)
+        let legacyDef = AgentWorkflowDefinition(
+            name: "Legacy Two Role",
+            hostID: hostID,
+            nodes: [devNode, revNode],
+            edges: [.init(source: devNode.id, target: revNode.id)],
+            entryNodeID: devNode.id
+        )
+        #expect(legacyDef.usesRoles != true)
+
+        // 1. Prebinding from Reviewer B with no idle peer in Room B clears Reviewer and disables legacy fallback.
+        let instances = [agentA, agentB]
+        let prebound = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: legacyDef.resolvingAgents(in: instances),
+            target: agentB.target,
+            instances: instances,
+            occupancy: .known([])
+        )
+        #expect(prebound.unfilledRoleIDs == [agentB.id])
+        #expect(prebound.definition.agentTargets?[agentA.id] == agentB.target)
+        #expect(prebound.definition.agentTargets?[agentB.id] == nil)
+        #expect(prebound.definition.instance(for: agentB.id, in: instances) == nil)
+        #expect(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: prebound.definition, instances: instances) == [agentB.id])
+
+        // Double Swap must preserve the unassigned role instead of reviving legacy instance B.
+        var swapped = prebound.definition
+        #expect(AgentWorkflowRoleMatcher.swapTwoActiveRoles(in: &swapped))
+        #expect(swapped.instance(for: agentA.id, in: instances) == nil)
+        #expect(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: swapped, instances: instances) == [agentA.id])
+        #expect(AgentWorkflowRoleMatcher.swapTwoActiveRoles(in: &swapped))
+        #expect(swapped.instance(for: agentB.id, in: instances) == nil)
+        #expect(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: swapped, instances: instances) == [agentB.id])
+
+        // Reset restores legacy flag and original bindings cleanly.
+        let resolvedSaved = legacyDef.resolvingAgents(in: instances)
+        AgentWorkflowRoleMatcher.resetRoles(in: &swapped, to: resolvedSaved)
+        #expect(swapped.usesRoles == resolvedSaved.usesRoles)
+        #expect(swapped.agentTargets?[agentA.id] == agentA.target)
+        #expect(swapped.agentTargets?[agentB.id] == agentB.target)
+        #expect(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: swapped, instances: instances).isEmpty)
+
+        // 2. Sibling path: Partial Room Quick-Fill on legacy definition also keeps unfilled role unassigned.
+        let roomBGroup = try #require(AgentWorkflowRoomGroup.buildGroups(
+            instances: instances,
+            sessions: [],
+            occupancy: .known([]),
+            homeDirectory: nil
+        ).first { $0.name == "room-b" })
+        guard case let .planned(plan) = AgentWorkflowRoleMatcher.plan(
+            for: resolvedSaved,
+            room: roomBGroup,
+            instances: instances,
+            occupancy: .known([]),
+            homeDirectory: nil
+        ) else {
+            Issue.record("Expected partial Room Quick-Fill plan")
+            return
+        }
+        #expect(plan.unfilledRoleIDs.count == 1)
+        var roomFilled = resolvedSaved
+        AgentWorkflowRoleMatcher.apply(plan, to: &roomFilled)
+        let unfilledID = try #require(plan.unfilledRoleIDs.first)
+        #expect(roomFilled.instance(for: unfilledID, in: instances) == nil)
+        #expect(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: roomFilled, instances: instances) == [unfilledID])
+    }
+
+    @Test("Round 2 #4: Legacy mergeDraftRoles, prebindForAgent, and partial Room Quick-Fill preserve untouched and inactive legacy role bindings before disabling fallback")
+    func legacyMergeDraftAndInactiveRoleRetention() throws {
+        let hostID = UUID()
+        let roomA = UUID(), roomB = UUID(), roomC = UUID()
+        let agentA = makeInstance(hostID: hostID, sessionID: roomA, pid: 31, roomName: "room-a", tabName: "dev", pluginID: "codex")
+        let agentB = makeInstance(hostID: hostID, sessionID: roomB, pid: 32, roomName: "room-b", tabName: "rev", pluginID: "claude-code")
+        let agentC = makeInstance(hostID: hostID, sessionID: roomC, pid: 33, roomName: "room-c", tabName: "extra", pluginID: "codex")
+        let devNode = AgentWorkflowNode(name: "Developer", agentInstanceID: agentA.id)
+        let revNode = AgentWorkflowNode(name: "Reviewer", agentInstanceID: agentB.id)
+        let rawLegacyDef = AgentWorkflowDefinition(
+            name: "Raw Legacy Two Role",
+            hostID: hostID,
+            nodes: [devNode, revNode],
+            edges: [.init(source: devNode.id, target: revNode.id)],
+            entryNodeID: devNode.id
+        )
+        #expect(rawLegacyDef.usesRoles != true && rawLegacyDef.agentTargets == nil)
+        let instances = [agentA, agentB, agentC]
+
+        // 1. mergeDraftRoles on unresolved legacy definition with B cleared preserves A's legacy target.
+        let merged = AgentWorkflowRoleMatcher.mergeDraftRoles(
+            draftTargets: [agentA.id: agentA.target],
+            draftLaunchSpecs: nil,
+            modifiedRoleIDs: [agentB.id],
+            unfilledRoleIDs: [agentB.id],
+            into: rawLegacyDef,
+            instances: instances
+        )
+        #expect(merged.definition.usesRoles == true)
+        #expect(merged.definition.agentTargets?[agentA.id] == agentA.target)
+        #expect(merged.definition.instance(for: agentA.id, in: instances)?.agentID == agentA.agentID)
+        #expect(merged.definition.agentTargets?[agentB.id] == nil)
+        #expect(merged.definition.instance(for: agentB.id, in: instances) == nil)
+        #expect(merged.unfilledRoleIDs == [agentB.id])
+        #expect(merged.conflictedRoleIDs.isEmpty)
+
+        // 2. mergeDraftRoles detects collision between modified B -> A and untouched legacy role A.
+        let collided = AgentWorkflowRoleMatcher.mergeDraftRoles(
+            draftTargets: [agentB.id: agentA.target],
+            draftLaunchSpecs: nil,
+            modifiedRoleIDs: [agentB.id],
+            unfilledRoleIDs: [],
+            into: rawLegacyDef,
+            instances: instances
+        )
+        #expect(collided.definition.agentTargets?[agentA.id] == agentA.target)
+        #expect(collided.definition.agentTargets?[agentB.id] == nil)
+        #expect(collided.conflictedRoleIDs == [agentB.id])
+        #expect(collided.unfilledRoleIDs == [agentB.id])
+
+        // 3. Sibling paths with an inactive legacy participant C (`usesRoles == nil`, `agentTargets == nil`):
+        var legacyWithInactive = rawLegacyDef
+        legacyWithInactive.participants = [
+            .init(agentInstanceID: agentA.id, name: "Developer"),
+            .init(agentInstanceID: agentB.id, name: "Reviewer"),
+            .init(agentInstanceID: agentC.id, name: "Unused"),
+        ]
+        #expect(legacyWithInactive.usesRoles != true && legacyWithInactive.agentTargets == nil)
+
+        // 3a. prebindForAgent from B clears Reviewer but materializes untouched inactive role C before flipping usesRoles.
+        let prebound = AgentWorkflowRoleMatcher.prebindForAgent(
+            definition: legacyWithInactive,
+            target: agentB.target,
+            instances: [agentA, agentB, agentC],
+            occupancy: .known([])
+        )
+        #expect(prebound.definition.usesRoles == true)
+        #expect(prebound.unfilledRoleIDs == [agentB.id])
+        #expect(prebound.definition.agentTargets?[agentC.id] == agentC.target)
+        #expect(prebound.definition.instance(for: agentC.id, in: instances)?.agentID == agentC.agentID)
+
+        // 3b. Partial Room Quick-Fill (`apply(_:to:instances:)`) also preserves inactive legacy role C.
+        let roomAGroup = try #require(AgentWorkflowRoomGroup.buildGroups(
+            instances: instances,
+            sessions: [],
+            occupancy: .known([]),
+            homeDirectory: nil
+        ).first { $0.name == "room-a" })
+        guard case let .planned(plan) = AgentWorkflowRoleMatcher.plan(
+            for: legacyWithInactive,
+            room: roomAGroup,
+            instances: instances,
+            occupancy: .known([]),
+            homeDirectory: nil
+        ) else {
+            Issue.record("Expected partial plan for room-a")
+            return
+        }
+        var applied = legacyWithInactive
+        AgentWorkflowRoleMatcher.apply(plan, to: &applied, instances: instances)
+        #expect(applied.usesRoles == true)
+        #expect(applied.agentTargets?[agentA.id] == agentA.target)
+        #expect(applied.agentTargets?[agentB.id] == nil)
+        #expect(applied.agentTargets?[agentC.id] == agentC.target)
+        #expect(applied.instance(for: agentC.id, in: instances)?.agentID == agentC.agentID)
+    }
 }
 
 #if os(macOS)
@@ -6491,6 +6899,1928 @@ struct AgentWorkflowAgentSelectionTests {
             #expect(nav.localStartDraft(for: key) == nil)
             #expect(nav.activeStartDraft == nil)
             #expect(nav.path == [.host("local"), otherDest])
+        }
+
+        @Test("Agent toolbar open auto-jumps to active run once, stays on list after Back, re-opens on second open, and stays on list for terminal runs", arguments: ["running", "paused", "completed"])
+        func agentListAutoOpenActiveRunAndBackNavigation(status: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let pane = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let inst = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 41,
+                processRuntimeID: "rt-41",
+                workspacePane: pane,
+                paneID: "%41",
+                conversationID: "conv-41",
+                displayName: "ctrlx · dev",
+                workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000),
+                readiness: .ready
+            )
+            let node = AgentWorkflowNode(name: "Implement", agentInstanceID: inst.id)
+            let def = AgentWorkflowDefinition(name: "Feature", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id).resolvingAgents(in: [inst])
+            var run = AgentWorkflowRun(definition: def, instances: [inst], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+            run.status = AgentWorkflowRunStatus(rawValue: status) ?? .running
+
+            let clock = TestClock()
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .terminal,
+                     .run:
+                    response.run = .init(run, currentInstances: [inst])
+                case .definitions:
+                    response.definitions = .init(items: [.init(def, includingAgents: true)], nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
+                case .runDefinition:
+                    response.definition = def
+                case .invocations:
+                    response.invocations = .init(items: [], nextOffset: nil)
+                default:
+                    break
+                }
+                return response
+            }
+
+            let nav = AgentWorkflowNavigation()
+            nav.open(for: pane, route: "local", autoOpenActiveRun: true)
+            let win = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
+            win.contentView = NSHostingView(rootView: AgentWorkflowsView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                close: { },
+                navigation: nav,
+                usesSplitView: false
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, clock))
+            win.orderBack(nil)
+            defer { win.close() }
+
+            if status == "completed" {
+                try await waitUntil("Terminal run stays on Agent list and consumes auto-open token") {
+                    nav.pendingAutoOpenActiveRun == nil
+                        && element("workflow-agent-recent-\(run.id)", in: win) != nil
+                        && element("workflow-agent-start-\(def.id)", in: win) != nil
+                }
+                #expect(nav.path == [.host("local"), .agent(route: "local", pane: pane)])
+                return
+            }
+
+            let expectedRunDest = AgentWorkflowNavigation.Destination.run(route: "local", hostID: hostID, id: run.id)
+            try await waitUntil("Active run auto-jumps directly into run detail") {
+                nav.path == [.host("local"), .agent(route: "local", pane: pane), expectedRunDest]
+                    && nav.pendingAutoOpenActiveRun == nil
+            }
+
+            // Simulate user clicking Back to return to Agent list.
+            nav.path = [.host("local"), .agent(route: "local", pane: pane)]
+            try await waitUntil("Agent list is visible after Back") {
+                element("workflow-agent-start-\(def.id)", in: win) != nil
+            }
+            // Advance polling clock and verify Back does NOT loop back into the run.
+            await clock.advance(by: .seconds(6))
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(nav.path == [.host("local"), .agent(route: "local", pane: pane)])
+
+            // Re-opening via toolbar button mints a fresh token and auto-opens the active run again.
+            nav.open(for: pane, route: "local", autoOpenActiveRun: true)
+            try await waitUntil("Second toolbar open auto-jumps to active run again") {
+                nav.path == [.host("local"), .agent(route: "local", pane: pane), expectedRunDest]
+                    && nav.pendingAutoOpenActiveRun == nil
+            }
+        }
+
+        @Test("Delayed .terminal(pane) response never hijacks the page after user searches, opens Start, or navigates manually", arguments: ["search", "start", "all-workflows"])
+        func agentListSlowRunQueryDoesNotHijackAfterUserInteraction(action: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let roomID = UUID()
+            let pane = WorkspacePaneIdentity(serverID: "srv", sessionID: roomID, windowID: UUID(), paneID: UUID())
+            let inst = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 51,
+                processRuntimeID: "rt-51",
+                workspacePane: pane,
+                paneID: "%51",
+                conversationID: "conv-51",
+                displayName: "ctrlx · dev",
+                workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000),
+                readiness: .ready
+            )
+            let defs: [AgentWorkflowDefinition] = (0..<5).map { idx in
+                let roleID = UUID()
+                let node = AgentWorkflowNode(name: "Run \(idx)", agentInstanceID: roleID)
+                var def = AgentWorkflowDefinition(name: idx == 0 ? "Feature Flow" : "Workflow \(idx)", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+                def.participants = [.init(agentInstanceID: roleID, name: "Developer")]
+                def.usesRoles = true
+                def.tags = idx == 0 ? ["release"] : nil
+                return def
+            }
+            var activeRun = AgentWorkflowRun(definition: defs[0], instances: [inst], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+            activeRun.status = .running
+
+            final class Gate: @unchecked Sendable {
+                var continuation: CheckedContinuation<Void, Never>?
+                var requested = false
+            }
+            let gate = Gate()
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .terminal:
+                    await MainActor.run { gate.requested = true }
+                    await withCheckedContinuation { cont in
+                        Task { @MainActor in gate.continuation = cont }
+                    }
+                    response.run = .init(activeRun, currentInstances: [inst])
+                case .definitions:
+                    response.definitions = .init(items: defs.map { .init($0, includingAgents: true) }, nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: [.init(activeRun, includingAgents: true)], nextOffset: nil)
+                case let .definition(id):
+                    response.definition = defs.first { $0.id == id }
+                case .catalog:
+                    response.instances = .init(items: [inst], nextOffset: nil)
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                default:
+                    break
+                }
+                return response
+            }
+
+            let nav = AgentWorkflowNavigation()
+            nav.open(for: pane, route: "local", autoOpenActiveRun: true)
+            var openedAll = false
+            let win = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
+            win.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(
+                    endpoint: endpoint,
+                    pane: pane,
+                    navigation: nav,
+                    openAgent: { _ in },
+                    createAgent: nil,
+                    openAllWorkflows: { openedAll = true }
+                )
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win.orderBack(nil)
+            defer {
+                gate.continuation?.resume()
+                win.close()
+            }
+
+            // Wait for catalog to load while .terminal(pane) is still suspended in flight.
+            try await waitUntil("Catalog rendered while slow .terminal(pane) is pending") {
+                gate.requested
+                    && gate.continuation != nil
+                    && element("workflow-agent-start-\(defs[0].id)", in: win) != nil
+                    && element("workflow-agent-search", in: win) != nil
+            }
+
+            switch action {
+            case "search":
+                let searchField = try #require(AgentWorkflowUITestHelpers.textField("workflow-agent-search", in: win))
+                searchField.stringValue = "release"
+                searchField.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: searchField))
+                try await waitUntil("Search filtered to matching tag and cancelled auto-open") {
+                    nav.pendingAutoOpenActiveRun == nil
+                        && element("workflow-agent-start-\(defs[0].id)", in: win) != nil
+                        && element("workflow-agent-start-\(defs[1].id)", in: win) == nil
+                }
+                gate.continuation?.resume()
+                gate.continuation = nil
+                try await waitUntil("Delayed run still updates Current run card without hijacking navigation") {
+                    element("workflow-agent-run-\(activeRun.id)", in: win) != nil
+                }
+                #expect(nav.path == [.host("local"), .agent(route: "local", pane: pane)])
+            case "start":
+                _ = try press(#require(element("workflow-agent-start-\(defs[0].id)", in: win)))
+                try await waitUntil("Start sheet presented and auto-open cancelled") {
+                    nav.pendingAutoOpenActiveRun == nil
+                        && win.sheets.contains { element("workflow-start-confirm", in: $0) != nil }
+                }
+                gate.continuation?.resume()
+                gate.continuation = nil
+                try await Task.sleep(for: .milliseconds(80))
+                #expect(nav.path == [.host("local"), .agent(route: "local", pane: pane)])
+                #expect(win.sheets.contains { element("workflow-start-confirm", in: $0) != nil })
+            default:
+                _ = try press(#require(element("workflow-agent-open-all", in: win)))
+                #expect(openedAll)
+                #expect(nav.pendingAutoOpenActiveRun == nil)
+                gate.continuation?.resume()
+                gate.continuation = nil
+                try await Task.sleep(for: .milliseconds(80))
+                #expect(nav.path == [.host("local"), .agent(route: "local", pane: pane)])
+            }
+        }
+
+        @Test("Run query and catalog load fail independently without blocking the other section", arguments: ["run-fails", "catalog-fails", "runs-fails"])
+        func agentListIndependentFailureIsolation(mode: String) async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let pane = WorkspacePaneIdentity(serverID: "srv", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let inst = AgentWorkflowInstance(
+                hostID: hostID,
+                pluginID: "codex",
+                processID: 61,
+                processRuntimeID: "rt-61",
+                workspacePane: pane,
+                paneID: "%61",
+                conversationID: "conv-61",
+                displayName: "ctrlx · dev",
+                workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000),
+                readiness: .ready
+            )
+            let roleID = UUID()
+            let node = AgentWorkflowNode(name: "Implement", agentInstanceID: roleID)
+            var def = AgentWorkflowDefinition(name: "Quick Bugfix", hostID: hostID, nodes: [node], edges: [], entryNodeID: node.id)
+            def.participants = [.init(agentInstanceID: roleID, name: "Developer")]
+            def.usesRoles = true
+            var activeRun = AgentWorkflowRun(definition: def, instances: [inst], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+            activeRun.status = .running
+
+            let startedBindings = LockIsolated<[UUID: AgentWorkflowTarget]?>(nil)
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .terminal:
+                    if mode == "run-fails" {
+                        throw AgentWorkflowError("Terminal run lookup failed")
+                    }
+                    response.run = mode == "runs-fails" ? nil : .init(activeRun, currentInstances: [inst])
+                case .definitions:
+                    if mode == "catalog-fails" {
+                        throw AgentWorkflowError("Workflow catalog unavailable")
+                    }
+                    response.definitions = .init(items: [.init(def, includingAgents: true)], nextOffset: nil)
+                case .runs:
+                    if mode == "catalog-fails" || mode == "runs-fails" {
+                        throw AgentWorkflowError("Run history timed out")
+                    }
+                    response.runs = .init(items: [], nextOffset: nil)
+                case .definition:
+                    response.definition = def
+                case .catalog:
+                    response.instances = .init(items: [inst], nextOffset: nil)
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                case let .start(_, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                    startedBindings.setValue(roleBindings)
+                    let created = AgentWorkflowRun(id: reqID, definition: def, instances: [inst], createdAt: Date(), authorizationExpiresAt: expiresAt)
+                    response.run = .init(created, currentInstances: [inst])
+                default:
+                    break
+                }
+                return response
+            }
+
+            let nav = AgentWorkflowNavigation()
+            nav.open(for: pane, route: "local", autoOpenActiveRun: mode == "catalog-fails")
+            let win = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
+            win.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: nav, openAgent: { _ in }, createAgent: nil)
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win.orderBack(nil)
+            defer { win.close() }
+
+            if mode == "run-fails" || mode == "runs-fails" {
+                try await waitUntil("Workflow list renders despite run/runs failure") {
+                    element("workflow-agent-start-\(def.id)", in: win).map(isEnabled) == true
+                        && (mode == "runs-fails" || element("workflow-agent-run-error", in: win) != nil)
+                }
+                // Tapping workflow opens Start prebound to current Agent and starts cleanly!
+                _ = try press(#require(element("workflow-agent-start-\(def.id)", in: win)))
+                try await waitUntil("Prebound Start sheet ready despite run/runs failure") {
+                    win.sheets.contains { sheet in
+                        element("workflow-start-confirm", in: sheet).map(isEnabled) == true
+                            && (mode != "runs-fails" || element("workflow-start-occupancy-unknown", in: sheet) != nil)
+                    }
+                }
+                let startBtn = try #require(win.sheets.compactMap { element("workflow-start-confirm", in: $0) }.first)
+                _ = press(startBtn)
+                try await waitUntil("Workflow started with current Agent bound to entry role") {
+                    startedBindings.value?[roleID] == inst.target && win.sheets.isEmpty
+                }
+            } else {
+                // Catalog fails, but .terminal(pane) succeeds and STILL auto-opens active run!
+                try await waitUntil("Catalog failure still allows active run auto-open and shows current run") {
+                    nav.path == [.host("local"), .agent(route: "local", pane: pane), .run(route: "local", hostID: hostID, id: activeRun.id)]
+                        && element("workflow-agent-catalog-error", in: win) != nil
+                        && element("workflow-agent-run-\(activeRun.id)", in: win) != nil
+                }
+            }
+        }
+
+        @Test("Agent Start prebinding matches same-Room peer, keeps untouched sheet clean, supports Reset, handles collision, and preserves existing shared unconfirmed start")
+        func agentStartPrebindingDraftProtectionCollisionAndUnconfirmedPrecedence() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let oldRoom = UUID(), curRoom = UUID()
+            let oldDev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "antigravity", processID: 71, processRuntimeID: "rt-71",
+                workspacePane: .init(serverID: "s1", sessionID: oldRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%71", conversationID: "c-71", displayName: "old · dev", workingDirectory: "/work/old",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let oldRev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 72, processRuntimeID: "rt-72",
+                workspacePane: .init(serverID: "s1", sessionID: oldRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%72", conversationID: "c-72", displayName: "old · rev", workingDirectory: "/work/old",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let curDev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "antigravity", processID: 73, processRuntimeID: "rt-73",
+                workspacePane: .init(serverID: "s1", sessionID: curRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%73", conversationID: "c-73", displayName: "ctrlx · dev", workingDirectory: "/work/ctrlx",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let curRev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 74, processRuntimeID: "rt-74",
+                workspacePane: .init(serverID: "s1", sessionID: curRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%74", conversationID: "c-74", displayName: "ctrlx · rev", workingDirectory: "/work/ctrlx",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+
+            let devRole = UUID(), revRole = UUID()
+            let devNode = AgentWorkflowNode(name: "Implement", agentInstanceID: devRole)
+            let revNode = AgentWorkflowNode(name: "Review", agentInstanceID: revRole)
+            var multiDef = AgentWorkflowDefinition(
+                name: "Shared Feature",
+                hostID: hostID,
+                nodes: [devNode, revNode],
+                edges: [.init(source: devNode.id, target: revNode.id)],
+                entryNodeID: devNode.id
+            )
+            multiDef.participants = [
+                .init(agentInstanceID: devRole, name: "Developer"),
+                .init(agentInstanceID: revRole, name: "Reviewer"),
+            ]
+            multiDef.usesRoles = true
+            multiDef.bind(oldDev.target, to: devRole)
+            multiDef.bind(oldRev.target, to: revRole)
+            let originalSavedDef = multiDef
+
+            var collisionDef = multiDef
+            let collisionID = UUID()
+            collisionDef = AgentWorkflowDefinition(
+                id: collisionID,
+                revision: 1,
+                name: "Collision Workflow",
+                hostID: hostID,
+                nodes: [devNode, revNode],
+                edges: [.init(source: devNode.id, target: revNode.id)],
+                entryNodeID: devNode.id
+            )
+            collisionDef.participants = [
+                .init(agentInstanceID: devRole, name: "Developer"),
+                .init(agentInstanceID: revRole, name: "Reviewer"),
+            ]
+            collisionDef.usesRoles = true
+            collisionDef.bind(oldDev.target, to: devRole)
+            collisionDef.bind(curDev.target, to: revRole)
+
+            let includeCurRev = LockIsolated(true)
+            let lastSubmittedBindings = LockIsolated<[UUID: AgentWorkflowTarget]?>(nil)
+            let lastSubmittedRequestID = LockIsolated<UUID?>(nil)
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .terminal:
+                    response.run = nil
+                case .definitions:
+                    response.definitions = .init(items: [.init(multiDef, includingAgents: true), .init(collisionDef, includingAgents: true)], nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: [], nextOffset: nil)
+                case let .definition(id):
+                    response.definition = id == collisionDef.id ? collisionDef : multiDef
+                case .catalog:
+                    response.instances = .init(items: includeCurRev.value ? [oldDev, oldRev, curDev, curRev] : [oldDev, curDev], nextOffset: nil)
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                    lastSubmittedBindings.setValue(roleBindings)
+                    lastSubmittedRequestID.setValue(reqID)
+                    let chosen = id == collisionDef.id ? collisionDef : multiDef
+                    let started = AgentWorkflowRun(id: reqID, definition: chosen, instances: [curDev], createdAt: Date(), authorizationExpiresAt: expiresAt)
+                    response.run = .init(started, currentInstances: [curDev])
+                default:
+                    break
+                }
+                return response
+            }
+
+            func findTextView(_ view: NSView) -> AgentWorkflowTextInput.TextView? {
+                (view as? AgentWorkflowTextInput.TextView) ?? view.subviews.lazy.compactMap { findTextView($0) }.first
+            }
+
+            // 1. Prebinding binds curDev -> Developer and auto-matches curRev -> Reviewer in same Room;
+            //    untouched prebound sheet does NOT falsely mark dirty draft; editing marks dirty; Start submits prebound bindings.
+            let sharedStore = AgentWorkflowUnconfirmedStartStore()
+            let nav1 = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
+            nav1.open(for: curDev.workspacePane, route: "local")
+            let win1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+            win1.isReleasedWhenClosed = false
+            win1.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: curDev.workspacePane, navigation: nav1, openAgent: { _ in }, createAgent: nil)
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win1.orderBack(nil)
+            defer { win1.close() }
+
+            try await waitUntil("Unrelated multi-role workflow appears in Agent list") {
+                element("workflow-agent-start-\(multiDef.id)", in: win1) != nil
+            }
+            _ = try press(#require(element("workflow-agent-start-\(multiDef.id)", in: win1)))
+            try await waitUntil("Prebound Start sheet loaded with Reset enabled and matched peer") {
+                win1.sheets.contains { sheet in
+                    element("workflow-start-confirm", in: sheet).map(isEnabled) == true
+                        && element("workflow-start-reset-roles", in: sheet).map(isEnabled) == true
+                        && element("workflow-start-room-fill-notice", in: sheet) != nil
+                }
+            }
+            // Untouched prebound sheet must not spuriously block external navigation as a dirty draft.
+            #expect(!nav1.hasBlockingInternalSheet)
+            #expect(nav1.activeSheetStartDrafts.isEmpty)
+
+            // Typing a task marks the sheet dirty and protects it.
+            let sheet1 = try #require(win1.sheets.first { element("workflow-start-confirm", in: $0) != nil })
+            let tv1 = try #require(sheet1.contentView.flatMap { findTextView($0) })
+            tv1.string = "Ship quick start"
+            tv1.didChangeText()
+            try await waitUntil("Typing task marks prebound sheet dirty") {
+                nav1.hasBlockingInternalSheet
+                    && nav1.activeSheetStartDrafts.values.contains { $0.stored?.input.text == "Ship quick start" }
+            }
+
+            // Start submits overridden bindings (curDev + curRev) without mutating saved configuration.
+            _ = try press(#require(element("workflow-start-confirm", in: sheet1)))
+            try await waitUntil("Start submitted with prebound curDev and matched curRev") {
+                lastSubmittedBindings.value?[devRole] == curDev.target
+                    && lastSubmittedBindings.value?[revRole] == curRev.target
+                    && win1.sheets.isEmpty
+            }
+            #expect(multiDef == originalSavedDef)
+
+            // 2. Collision case (curDev was saved as Reviewer, no idle peer in curRoom):
+            //    Start is blocked until Reset restores saved defaults (or user assigns Reviewer).
+            includeCurRev.setValue(false)
+            let nav2 = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
+            nav2.open(for: curDev.workspacePane, route: "local")
+            let win2 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+            win2.isReleasedWhenClosed = false
+            win2.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: curDev.workspacePane, navigation: nav2, openAgent: { _ in }, createAgent: nil)
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win2.orderBack(nil)
+            defer { win2.close() }
+
+            try await waitUntil("Collision workflow appears") {
+                element("workflow-agent-start-\(collisionDef.id)", in: win2) != nil
+            }
+            _ = try press(#require(element("workflow-agent-start-\(collisionDef.id)", in: win2)))
+            try await waitUntil("Collision clears Reviewer and disables Start while offering Reset") {
+                win2.sheets.contains { sheet in
+                    element("workflow-start-confirm", in: sheet).map { !isEnabled($0) } == true
+                        && element("workflow-start-reset-roles", in: sheet).map(isEnabled) == true
+                        && element("workflow-start-room-fill-notice", in: sheet) != nil
+                }
+            }
+            let sheet2 = try #require(win2.sheets.first { element("workflow-start-confirm", in: $0) != nil })
+            // Clicking Reset restores saved defaults and re-enables Start.
+            _ = try press(#require(element("workflow-start-reset-roles", in: sheet2)))
+            try await waitUntil("Reset restores saved defaults and unlocks Start") {
+                element("workflow-start-confirm", in: sheet2).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: sheet2)))
+            try await waitUntil("Reset Start submitted original saved roles") {
+                lastSubmittedBindings.value?[devRole] == oldDev.target
+                    && lastSubmittedBindings.value?[revRole] == curDev.target
+                    && win2.sheets.isEmpty
+            }
+
+            // 3. Shared unconfirmed start takes strict precedence over prebinding (preserves original requestID & task).
+            let existingRequestID = UUID()
+            let existingKey = AgentWorkflowNavigation.StartDraftKey(route: "local", hostID: hostID, definitionID: multiDef.id)
+            let pendingOp = ManageAgentWorkflows.Operation.start(
+                definitionID: multiDef.id,
+                expectedRevision: multiDef.revision,
+                requestID: existingRequestID,
+                authorizationExpiresAt: Date().addingTimeInterval(3_600),
+                initialInput: .init(text: "Pending unconfirmed task"),
+                roleBindings: [devRole: oldDev.target, revRole: oldRev.target],
+                roleLaunchSpecs: nil
+            )
+            let existingDraft = AgentWorkflowNavigation.StoredStartDraft(
+                input: .init(text: "Pending unconfirmed task"),
+                taskInputModified: true,
+                attachments: [:],
+                importedIDs: [],
+                roleTargets: [devRole: oldDev.target, revRole: oldRev.target],
+                roleLaunchSpecs: nil,
+                modifiedRoleIDs: [devRole, revRole],
+                unfilledRoleIDs: [],
+                selectedRoomID: nil,
+                roomFillNotice: nil,
+                roomFillUnavailableEngineNotice: nil,
+                expiresAt: Date().addingTimeInterval(3_600),
+                expiresAtModified: false,
+                pendingStart: pendingOp
+            )
+            #expect(sharedStore.claimStart(existingDraft, for: existingKey) == .claimed)
+
+            includeCurRev.setValue(true)
+            let nav3 = AgentWorkflowNavigation(unconfirmedStartStore: sharedStore)
+            nav3.open(for: curDev.workspacePane, route: "local")
+            let win3 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+            win3.isReleasedWhenClosed = false
+            win3.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: curDev.workspacePane, navigation: nav3, openAgent: { _ in }, createAgent: nil)
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win3.orderBack(nil)
+            defer { win3.close() }
+
+            try await waitUntil("Workflow appears for unconfirmed-start precedence check") {
+                element("workflow-agent-start-\(multiDef.id)", in: win3) != nil
+            }
+            _ = try press(#require(element("workflow-agent-start-\(multiDef.id)", in: win3)))
+            try await waitUntil("Shared unconfirmed start is restored instead of overwritten by prebinding") {
+                win3.sheets.contains { sheet in
+                    element("workflow-start-unconfirmed", in: sheet) != nil
+                        && sheet.contentView.flatMap { findTextView($0)?.string } == "Pending unconfirmed task"
+                }
+            }
+            let sheet3 = try #require(win3.sheets.first { element("workflow-start-unconfirmed", in: $0) != nil })
+            _ = try press(#require(element("workflow-start-confirm", in: sheet3)))
+            try await waitUntil("Retry reuses original requestID and original roleBindings") {
+                lastSubmittedRequestID.value == existingRequestID
+                    && lastSubmittedBindings.value?[devRole] == oldDev.target
+                    && lastSubmittedBindings.value?[revRole] == oldRev.target
+                    && win3.sheets.isEmpty
+            }
+        }
+
+        @Test("Round 1 #1/#3/#4: Inactive-role prebind conflict blocks Start until explicit opt-in, fresh occupancy avoids occupied peer P for Q, and legacy cleared role stays Needs Agent across double swap")
+        func round1PrebindConflictBlockFreshOccupancyAndLegacyClearedRole() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let oldRoom = UUID(), curRoom = UUID()
+            let agentA = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 81, processRuntimeID: "rt-81",
+                workspacePane: .init(serverID: "s1", sessionID: oldRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%81", conversationID: "c-81", displayName: "old · dev", workingDirectory: "/work/old",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let oldRev = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 82, processRuntimeID: "rt-82",
+                workspacePane: .init(serverID: "s1", sessionID: oldRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%82", conversationID: "c-82", displayName: "old · rev", workingDirectory: "/work/old",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let agentB = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 83, processRuntimeID: "rt-83",
+                workspacePane: .init(serverID: "s1", sessionID: curRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%83", conversationID: "c-83", displayName: "cur · dev", workingDirectory: "/work/cur",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let peerP = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 84, processRuntimeID: "rt-84",
+                workspacePane: .init(serverID: "s1", sessionID: curRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%84", conversationID: "c-84", displayName: "cur · peer-p", workingDirectory: "/work/cur",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            let peerQ = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 85, processRuntimeID: "rt-85",
+                workspacePane: .init(serverID: "s1", sessionID: curRoom, windowID: UUID(), paneID: UUID()),
+                paneID: "%85", conversationID: "c-85", displayName: "cur · peer-q", workingDirectory: "/work/cur",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+
+            // 1. Finding #1: Inactive role holds agentB while active entry role holds agentA.
+            let devRole = UUID(), unusedRole = UUID()
+            let devNode = AgentWorkflowNode(name: "Implement", agentInstanceID: devRole)
+            var inactiveConflictDef = AgentWorkflowDefinition(
+                name: "Inactive Conflict",
+                hostID: hostID,
+                nodes: [devNode],
+                edges: [],
+                entryNodeID: devNode.id
+            )
+            inactiveConflictDef.participants = [
+                .init(agentInstanceID: devRole, name: "Developer"),
+                .init(agentInstanceID: unusedRole, name: "Unused"),
+            ]
+            inactiveConflictDef.usesRoles = true
+            inactiveConflictDef.bind(agentA.target, to: devRole)
+            inactiveConflictDef.bind(agentB.target, to: unusedRole)
+
+            // 2. Finding #3: Two-role workflow where list snapshot had peerP idle, then fresh `.runs` occupies peerP.
+            let rDev = UUID(), rRev = UUID()
+            let rDevNode = AgentWorkflowNode(name: "Implement", agentInstanceID: rDev)
+            let rRevNode = AgentWorkflowNode(name: "Review", agentInstanceID: rRev)
+            var occupancyDef = AgentWorkflowDefinition(
+                name: "Fresh Occupancy",
+                hostID: hostID,
+                nodes: [rDevNode, rRevNode],
+                edges: [.init(source: rDevNode.id, target: rRevNode.id)],
+                entryNodeID: rDevNode.id
+            )
+            occupancyDef.participants = [
+                .init(agentInstanceID: rDev, name: "Developer"),
+                .init(agentInstanceID: rRev, name: "Reviewer"),
+            ]
+            occupancyDef.usesRoles = true
+            occupancyDef.bind(agentA.target, to: rDev)
+            occupancyDef.bind(oldRev.target, to: rRev)
+            var runOccupyingP = AgentWorkflowRun(definition: occupancyDef, instances: [peerP], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+            runOccupyingP.status = .running
+
+            // 3. Finding #4: Legacy `usesRoles != true` two-role workflow (`Developer = agentA, Reviewer = agentB`).
+            let legDevNode = AgentWorkflowNode(name: "Developer", agentInstanceID: agentA.id)
+            let legRevNode = AgentWorkflowNode(name: "Reviewer", agentInstanceID: agentB.id)
+            let legacyCollisionDef = AgentWorkflowDefinition(
+                name: "Legacy Collision",
+                hostID: hostID,
+                nodes: [legDevNode, legRevNode],
+                edges: [.init(source: legDevNode.id, target: legRevNode.id)],
+                entryNodeID: legDevNode.id
+            )
+
+            let failFreshRuns = LockIsolated(false)
+            let includePeers = LockIsolated(true)
+            let submittedStarts = LockIsolated<[[UUID: AgentWorkflowTarget]]>([])
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case let .definition(id):
+                    if id == inactiveConflictDef.id {
+                        response.definition = inactiveConflictDef
+                    } else if id == occupancyDef.id {
+                        response.definition = occupancyDef
+                    } else {
+                        response.definition = legacyCollisionDef
+                    }
+                case .catalog:
+                    response.instances = .init(
+                        items: includePeers.value ? [agentA, oldRev, agentB, peerP, peerQ] : [agentA, agentB],
+                        nextOffset: nil
+                    )
+                case .runs:
+                    if failFreshRuns.value {
+                        throw AgentWorkflowError("Occupancy unavailable")
+                    }
+                    response.runs = .init(items: [.init(runOccupyingP, includingAgents: true)], nextOffset: nil)
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                    submittedStarts.withValue { $0.append(roleBindings ?? [:]) }
+                    let chosen = id == inactiveConflictDef.id ? inactiveConflictDef : (id == occupancyDef.id ? occupancyDef : legacyCollisionDef)
+                    let started = AgentWorkflowRun(id: reqID, definition: chosen, instances: [agentA], createdAt: Date(), authorizationExpiresAt: expiresAt)
+                    response.run = .init(started, currentInstances: [agentA])
+                default:
+                    break
+                }
+                return response
+            }
+
+            // Verify #1: Start is disabled on inactive-role prebind conflict; explicit "Use saved roles" unlocks it.
+            let nav1 = AgentWorkflowNavigation()
+            let win1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            win1.isReleasedWhenClosed = false
+            win1.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: inactiveConflictDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: nav1,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win1.orderBack(nil)
+            defer { win1.close() }
+
+            try await waitUntil("#1: Inactive-role prebind conflict disables Start and shows explicit opt-in") {
+                element("workflow-start-confirm", in: win1).map { !isEnabled($0) } == true
+                    && element("workflow-start-use-saved-roles", in: win1).map(isEnabled) == true
+            }
+            #expect(submittedStarts.value.isEmpty)
+            _ = try press(#require(element("workflow-start-use-saved-roles", in: win1)))
+            try await waitUntil("#1: Explicit Use saved roles unlocks Start") {
+                element("workflow-start-confirm", in: win1).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: win1)))
+            try await waitUntil("#1: Unlocked Start submits saved role A") {
+                submittedStarts.value.count == 1 && submittedStarts.value[0][devRole] == agentA.target
+            }
+
+            // Verify #3a: Stale initialActiveRuns=[] saw peerP idle, but fresh `.runs` occupies peerP -> picks peerQ!
+            let nav3a = AgentWorkflowNavigation()
+            let win3a = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            win3a.isReleasedWhenClosed = false
+            win3a.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: occupancyDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: nav3a,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win3a.orderBack(nil)
+            defer { win3a.close() }
+
+            try await waitUntil("#3a: Prebound Start loaded with fresh occupancy") {
+                element("workflow-start-confirm", in: win3a).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: win3a)))
+            try await waitUntil("#3a: Submitted peerQ instead of newly-occupied peerP") {
+                submittedStarts.value.count == 2
+                    && submittedStarts.value[1][rDev] == agentB.target
+                    && submittedStarts.value[1][rRev] == peerQ.target
+            }
+
+            // Verify #3b: Fresh `.runs` fails -> occupancy degrades to `.unknown` -> pauses peer auto-match, keeps oldRev!
+            failFreshRuns.setValue(true)
+            let nav3b = AgentWorkflowNavigation()
+            let win3b = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            win3b.isReleasedWhenClosed = false
+            win3b.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: occupancyDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: nav3b,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win3b.orderBack(nil)
+            defer { win3b.close() }
+
+            try await waitUntil("#3b: Failed fresh runs pauses peer matching with unknown occupancy") {
+                element("workflow-start-confirm", in: win3b).map(isEnabled) == true
+                    && element("workflow-start-occupancy-unknown", in: win3b) != nil
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: win3b)))
+            try await waitUntil("#3b: Keeps non-colliding saved oldRev instead of stale peerP") {
+                submittedStarts.value.count == 3
+                    && submittedStarts.value[2][rDev] == agentB.target
+                    && submittedStarts.value[2][rRev] == oldRev.target
+            }
+
+            // Verify #4 UI: Legacy `usesRoles != true` collision clears Reviewer to `Needs Agent`, stays disabled across double Swap, unlocks on Reset.
+            failFreshRuns.setValue(false)
+            includePeers.setValue(false)
+            let nav4 = AgentWorkflowNavigation()
+            let win4 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 640, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            win4.isReleasedWhenClosed = false
+            win4.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: legacyCollisionDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: nav4,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win4.orderBack(nil)
+            defer { win4.close() }
+
+            try await waitUntil("#4: Legacy cleared Reviewer shows Needs Agent and blocks Start") {
+                element("workflow-start-confirm", in: win4).map { !isEnabled($0) } == true
+                    && element("workflow-role-needs-agent-\(agentB.id)", in: win4) != nil
+                    && element("workflow-start-swap-roles", in: win4).map(isEnabled) == true
+            }
+            // Double Swap must NOT unlock Start or revive legacy instance B!
+            _ = try press(#require(element("workflow-start-swap-roles", in: win4)))
+            try await waitUntil("#4: First swap moves Needs Agent to Developer") {
+                element("workflow-role-needs-agent-\(agentA.id)", in: win4) != nil
+                    && element("workflow-start-confirm", in: win4).map { !isEnabled($0) } == true
+            }
+            _ = try press(#require(element("workflow-start-swap-roles", in: win4)))
+            try await waitUntil("#4: Second swap keeps Needs Agent on Reviewer and Start disabled") {
+                element("workflow-role-needs-agent-\(agentB.id)", in: win4) != nil
+                    && element("workflow-start-confirm", in: win4).map { !isEnabled($0) } == true
+            }
+            // Reset restores original saved bindings and unlocks Start.
+            _ = try press(#require(element("workflow-start-reset-roles", in: win4)))
+            try await waitUntil("#4: Reset unlocks Start on legacy workflow") {
+                element("workflow-start-confirm", in: win4).map(isEnabled) == true
+            }
+        }
+
+        @Test("Round 1 #5/#6: Normal legacy Quick Start stays clean after instance resolution, and dismissing iOS Agent sheet cancels delayed auto-open without re-presenting")
+        func round1LegacyQuickStartNotDirtyAndDismissingSheetNeverRePresents() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let pane = WorkspacePaneIdentity(serverID: "s1", sessionID: UUID(), windowID: UUID(), paneID: UUID())
+            let inst = AgentWorkflowInstance(
+                hostID: hostID, pluginID: "codex", processID: 91, processRuntimeID: "rt-91",
+                workspacePane: pane, paneID: "%91", conversationID: "c-91",
+                displayName: "ctrlx · dev", workingDirectory: "/work",
+                capabilities: .init(maximumInputBytes: 100_000), readiness: .ready
+            )
+            // Legacy definition with `usesRoles == nil` and `agentTargets == nil`.
+            let node = AgentWorkflowNode(name: "Implement", agentInstanceID: inst.id)
+            let legacyDef = AgentWorkflowDefinition(
+                name: "Legacy Quick Start",
+                hostID: hostID,
+                nodes: [node],
+                edges: [],
+                entryNodeID: node.id
+            )
+            #expect(legacyDef.usesRoles != true && legacyDef.agentTargets == nil)
+            var activeRun = AgentWorkflowRun(definition: legacyDef.resolvingAgents(in: [inst]), instances: [inst], createdAt: Date(), authorizationExpiresAt: .distantFuture)
+            activeRun.status = .running
+
+            final class TerminalGate: @unchecked Sendable {
+                var continuation: CheckedContinuation<Void, Never>?
+                var requested = false
+            }
+            let gate = TerminalGate()
+            let endpoint = AgentWorkflowEndpoint(id: "host-1", name: "Host", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case .terminal:
+                    await MainActor.run { gate.requested = true }
+                    await withCheckedContinuation { cont in
+                        Task { @MainActor in gate.continuation = cont }
+                    }
+                    response.run = .init(activeRun, currentInstances: [inst])
+                case .definitions:
+                    response.definitions = .init(items: [.init(legacyDef, includingAgents: true)], nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: [], nextOffset: nil)
+                case .definition:
+                    response.definition = legacyDef
+                case .catalog:
+                    response.instances = .init(items: [inst], nextOffset: nil)
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                default:
+                    break
+                }
+                return response
+            }
+
+            // 1. Finding #5: Normal embedded Quick Start with legacy `usesRoles != true` & `agentTargets == nil`
+            //    must remain clean (NOT dirty) after `refreshInstances()` resolves `agentTargets`.
+            let nav5 = AgentWorkflowNavigation()
+            nav5.applyNavigationImmediately(to: [.host("host-1"), .configuration(route: "host-1", hostID: hostID, id: legacyDef.id)])
+            let win5 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+            win5.isReleasedWhenClosed = false
+            win5.contentView = NSHostingView(rootView: AgentWorkflowDetailPaneView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                navigation: nav5
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win5.orderBack(nil)
+            defer { win5.close() }
+
+            try await waitUntil("#5: Legacy embedded Quick Start loaded and resolved instances") {
+                element("workflow-start-confirm", in: win5).map(isEnabled) == true
+                    && element("workflow-role-status-\(inst.id)", in: win5) != nil
+            }
+            #expect(nav5.activeStartDraft?.hasUncommittedChanges != true)
+            #expect(!nav5.hasBlockingWork)
+            // Switching away must happen immediately without triggering a discard confirmation dialog.
+            let nextDest = AgentWorkflowNavigation.Destination.run(route: "host-1", hostID: hostID, id: activeRun.id)
+            nav5.requestNavigation(to: [.host("host-1"), nextDest], source: .userSelection)
+            #expect(nav5.pendingUserNavigation == nil)
+            #expect(nav5.path == [.host("host-1"), nextDest])
+
+            // 2. Finding #6: iOS single-Agent sheet dismissed (`isPresented = false`) while `.terminal(pane)` is
+            //    still in flight must NEVER re-set `isPresented = true` or push `.run(...)` when response arrives.
+            let sheetNav = AgentWorkflowNavigation(handoffsExternalNotificationsToParent: true)
+            IOSWorkflowTabRouting.openAgentSheet(sheetNavigation: sheetNav, pane: pane, route: "host-1")
+            #expect(sheetNav.isPresented)
+            #expect(sheetNav.pendingAutoOpenActiveRun != nil)
+
+            let win6 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 560, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+            win6.isReleasedWhenClosed = false
+            win6.contentView = NSHostingView(rootView: NavigationStack {
+                AgentWorkflowAgentListView(endpoint: endpoint, pane: pane, navigation: sheetNav, openAgent: { _ in }, createAgent: nil)
+            }.environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win6.orderBack(nil)
+            defer {
+                gate.continuation?.resume()
+                win6.close()
+            }
+
+            try await waitUntil("#6: Slow .terminal(pane) query is in flight") {
+                gate.requested && gate.continuation != nil
+            }
+
+            // Simulate notification / Dashboard / deep-link dismissal BEFORE onDisappear fires.
+            let interrupt = IOSWorkflowTabRouting.routeNonWorkflowInterruption(tag: "dashboard", agentSheetNavigation: sheetNav)
+            #expect(interrupt == .dismissCleanAgentSheet)
+            sheetNav.isPresented = false
+            #expect(sheetNav.pendingAutoOpenActiveRun == nil)
+
+            // Release delayed active-run response while the view is still mounted (before onDisappear).
+            gate.continuation?.resume()
+            gate.continuation = nil
+            try await Task.sleep(for: .milliseconds(100))
+
+            #expect(!sheetNav.isPresented)
+            #expect(sheetNav.pendingAutoOpenActiveRun == nil)
+            #expect(sheetNav.path == [.host("host-1"), .agent(route: "host-1", pane: pane)])
+        }
+
+        @Test("Round 2 #1 & #4: Re-selecting/inactive-role edits and All Rooms keep prebind conflict blocked and visible, and legacy partial fill preserves untouched role across Edit->Close, remount, and late catalog retry")
+        func round2PrebindConflictReselectAllRoomsAndLegacyPartialFillReload() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let room1 = UUID(), room2 = UUID(), room3 = UUID()
+            func inst(_ pid: Int32, room: UUID, name: String, dir: String) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: "codex",
+                    processID: pid,
+                    processRuntimeID: "rt-r2-\(pid)",
+                    workspacePane: .init(serverID: "s1", sessionID: room, windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "conv-r2-\(pid)",
+                    displayName: name,
+                    workingDirectory: dir,
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: .ready
+                )
+            }
+            let agentA = inst(101, room: room1, name: "room-1 · dev", dir: "/work/r1")
+            let agentB = inst(102, room: room2, name: "room-2 · rev", dir: "/work/r2")
+            let agentC = inst(103, room: room3, name: "room-3 · spare", dir: "/work/r3")
+
+            // Part A (#1 P1 & P2): Active role bound to A, unused/inactive role bound to B, spare C available.
+            let devRole = UUID(), unusedRole = UUID()
+            let devNode = AgentWorkflowNode(name: "Implement", agentInstanceID: devRole)
+            var conflictDef = AgentWorkflowDefinition(
+                name: "Inactive Conflict R2",
+                hostID: hostID,
+                nodes: [devNode],
+                edges: [],
+                entryNodeID: devNode.id
+            )
+            conflictDef.participants = [
+                .init(agentInstanceID: devRole, name: "Developer"),
+                .init(agentInstanceID: unusedRole, name: "Unused"),
+            ]
+            conflictDef.usesRoles = true
+            conflictDef.bind(agentA.target, to: devRole)
+            conflictDef.bind(agentB.target, to: unusedRole)
+
+            // Part B (#4 P2): Raw legacy 2-role workflow (`usesRoles == nil`, `agentTargets == nil`) across Room 1 & Room 2.
+            let legDevNode = AgentWorkflowNode(name: "Developer", agentInstanceID: agentA.id)
+            let legRevNode = AgentWorkflowNode(name: "Reviewer", agentInstanceID: agentB.id)
+            let rawLegacyDef = AgentWorkflowDefinition(
+                name: "Raw Legacy Partial Fill",
+                hostID: hostID,
+                nodes: [legDevNode, legRevNode],
+                edges: [.init(source: legDevNode.id, target: legRevNode.id)],
+                entryNodeID: legDevNode.id
+            )
+            #expect(rawLegacyDef.usesRoles != true && rawLegacyDef.agentTargets == nil)
+
+            let failCatalogOnce = LockIsolated(false)
+            let definitionReads = LockIsolated(0)
+            let submittedStarts = LockIsolated<[[UUID: AgentWorkflowTarget]]>([])
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case let .definition(id):
+                    definitionReads.withValue { $0 += 1 }
+                    response.definition = id == conflictDef.id ? conflictDef : rawLegacyDef
+                case .definitions:
+                    response.definitions = .init(items: [.init(rawLegacyDef, includingAgents: true)], nextOffset: nil)
+                case .catalog:
+                    let shouldFail = failCatalogOnce.withValue { value -> Bool in
+                        if value {
+                            value = false
+                            return true
+                        }
+                        return false
+                    }
+                    if shouldFail {
+                        throw AgentWorkflowError("Temporary catalog failure")
+                    }
+                    response.instances = .init(items: [agentA, agentB, agentC], nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: [], nextOffset: nil)
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                    submittedStarts.withValue { $0.append(roleBindings ?? [:]) }
+                    let chosen = id == conflictDef.id ? conflictDef : rawLegacyDef
+                    let started = AgentWorkflowRun(id: reqID, definition: chosen, instances: [agentB], createdAt: Date(), authorizationExpiresAt: expiresAt)
+                    response.run = .init(started, currentInstances: [agentB])
+                default:
+                    break
+                }
+                return response
+            }
+
+            @MainActor
+            final class MenuItemPicker: NSObject {
+                let targetTitlePrefix: String
+                var selected = false
+                init(prefix: String) {
+                    targetTitlePrefix = prefix
+                }
+                @objc
+                func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    if let index = menu.items.firstIndex(where: { $0.title.hasPrefix(targetTitlePrefix) }) {
+                        selected = true
+                        menu.performActionForItem(at: index)
+                    }
+                    menu.cancelTracking()
+                }
+            }
+
+            func chooseRoomMenuItem(prefix: String, in window: NSWindow) async throws {
+                let picker = MenuItemPicker(prefix: prefix)
+                NotificationCenter.default.addObserver(
+                    picker,
+                    selector: #selector(MenuItemPicker.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(picker) }
+                let button = try #require(element("workflow-start-room-picker", in: window))
+                _ = press(button)
+                try await waitUntil("Selected room menu item '\(prefix)'") { picker.selected }
+            }
+
+            // --- Part A: #1 [P1] & #1 [P2] ---
+            let navA = AgentWorkflowNavigation()
+            let winA = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            winA.isReleasedWhenClosed = false
+            winA.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: conflictDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: navA,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winA.orderBack(nil)
+            defer { winA.close() }
+
+            try await waitUntil("#1: Prebind conflict disables Start and shows independent conflict banner + Use saved roles") {
+                element("workflow-start-confirm", in: winA).map { !isEnabled($0) } == true
+                    && element("workflow-start-prebind-conflict-notice", in: winA) != nil
+                    && element("workflow-start-use-saved-roles", in: winA).map(isEnabled) == true
+                    && element("workflow-start-room-picker", in: winA).map(isEnabled) == true
+            }
+
+            // A1: Re-selecting agentB on unusedRole is a no-op and MUST NOT bypass prebind conflict block.
+            _ = try press(#require(element("workflow-role-agent-\(unusedRole)", in: winA)))
+            try await waitUntil("Picker opened for unusedRole with agentB selectable") {
+                winA.sheets.contains { element("workflow-choose-agent-\(agentB.id)", in: $0) != nil }
+            }
+            let unusedSheet1 = try #require(winA.sheets.first { element("workflow-choose-agent-\(agentB.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentB.id)", in: unusedSheet1)))
+            try await waitUntil("Picker dismissed after re-selecting B on unusedRole") { winA.sheets.isEmpty }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(try !isEnabled(#require(element("workflow-start-confirm", in: winA))))
+            #expect(element("workflow-start-prebind-conflict-notice", in: winA) != nil)
+            #expect(try isEnabled(#require(element("workflow-start-use-saved-roles", in: winA))))
+
+            // A2: Re-selecting agentA on active devRole is also a no-op and MUST NOT bypass prebind conflict block.
+            _ = try press(#require(element("workflow-role-agent-\(devRole)", in: winA)))
+            try await waitUntil("Picker opened for devRole with agentA selectable") {
+                winA.sheets.contains { element("workflow-choose-agent-\(agentA.id)", in: $0) != nil }
+            }
+            let devSheet1 = try #require(winA.sheets.first { element("workflow-choose-agent-\(agentA.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentA.id)", in: devSheet1)))
+            try await waitUntil("Picker dismissed after re-selecting A on devRole") { winA.sheets.isEmpty }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(try !isEnabled(#require(element("workflow-start-confirm", in: winA))))
+            #expect(element("workflow-start-prebind-conflict-notice", in: winA) != nil)
+
+            // A3 (#1 P2): Selecting "All Rooms (custom)" clears roomFillNotice but MUST keep conflict banner & Use saved roles visible.
+            try await chooseRoomMenuItem(prefix: "All Rooms (custom)", in: winA)
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(element("workflow-start-prebind-conflict-notice", in: winA) != nil)
+            #expect(try isEnabled(#require(element("workflow-start-use-saved-roles", in: winA))))
+            #expect(try !isEnabled(#require(element("workflow-start-confirm", in: winA))))
+
+            // A4: Changing unusedRole to agentC (while active devRole stays A) keeps Start blocked, even after clicking Reset.
+            _ = try press(#require(element("workflow-role-agent-\(unusedRole)", in: winA)))
+            try await waitUntil("Picker opened for unusedRole with agentC") {
+                winA.sheets.contains { element("workflow-choose-agent-\(agentC.id)", in: $0) != nil }
+            }
+            let unusedSheet2 = try #require(winA.sheets.first { element("workflow-choose-agent-\(agentC.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentC.id)", in: unusedSheet2)))
+            try await waitUntil("unusedRole changed to C and Reset visible") {
+                winA.sheets.isEmpty && element("workflow-start-reset-roles", in: winA) != nil
+            }
+            #expect(try !isEnabled(#require(element("workflow-start-confirm", in: winA))))
+            _ = try press(#require(element("workflow-start-reset-roles", in: winA)))
+            try await waitUntil("Reset hid after restoring saved roles while keeping conflict blocked") {
+                element("workflow-start-reset-roles", in: winA) == nil
+            }
+            #expect(try !isEnabled(#require(element("workflow-start-confirm", in: winA))))
+            #expect(element("workflow-start-prebind-conflict-notice", in: winA) != nil)
+
+            // A5: Resolving the conflict by freeing B on unusedRole and assigning B to active devRole unlocks Start & runs on B.
+            _ = try press(#require(element("workflow-role-agent-\(unusedRole)", in: winA)))
+            try await waitUntil("Picker opened for unusedRole to free B") {
+                winA.sheets.contains { element("workflow-choose-agent-\(agentC.id)", in: $0) != nil }
+            }
+            let unusedSheet3 = try #require(winA.sheets.first { element("workflow-choose-agent-\(agentC.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentC.id)", in: unusedSheet3)))
+            try await waitUntil("Picker dismissed after freeing B") { winA.sheets.isEmpty }
+
+            _ = try press(#require(element("workflow-role-agent-\(devRole)", in: winA)))
+            try await waitUntil("Picker opened for devRole with freed agentB") {
+                winA.sheets.contains { element("workflow-choose-agent-\(agentB.id)", in: $0) != nil }
+            }
+            let devSheet2 = try #require(winA.sheets.first { element("workflow-choose-agent-\(agentB.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentB.id)", in: devSheet2)))
+            try await waitUntil("Assigning freed agentB to active devRole clears conflict and enables Start") {
+                winA.sheets.isEmpty
+                    && element("workflow-start-prebind-conflict-notice", in: winA) == nil
+                    && element("workflow-start-confirm", in: winA).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: winA)))
+            try await waitUntil("Start submitted with newly bound agentB on devRole") {
+                submittedStarts.value.count == 1 && submittedStarts.value[0][devRole] == agentB.target
+            }
+            winA.close()
+
+            // --- Part B: #4 [P2] Legacy partial fill across Edit -> Close, remount, and late catalog Retry ---
+            let navB = AgentWorkflowNavigation()
+            navB.applyNavigationImmediately(to: [.host("local"), .configuration(route: "local", hostID: hostID, id: rawLegacyDef.id)])
+            let winB1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            winB1.isReleasedWhenClosed = false
+            winB1.contentView = NSHostingView(rootView: AgentWorkflowDetailPaneView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                navigation: navB
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winB1.orderBack(nil)
+            defer { winB1.close() }
+
+            try await waitUntil("#4: Embedded legacy Quick Start loaded with Room picker and both roles bound") {
+                element("workflow-start-room-picker", in: winB1).map(isEnabled) == true
+                    && element("workflow-role-status-\(agentA.id)", in: winB1) != nil
+                    && element("workflow-role-status-\(agentB.id)", in: winB1) != nil
+                    && element("workflow-edit-configuration", in: winB1) != nil
+            }
+
+            // Partial Room Quick-Fill with room-1: keeps A, clears B.
+            try await chooseRoomMenuItem(prefix: "room-1", in: winB1)
+            try await waitUntil("#4: room-1 partial fill keeps A bound and marks only B as Needs Agent") {
+                element("workflow-role-status-\(agentA.id)", in: winB1) != nil
+                    && element("workflow-role-needs-agent-\(agentA.id)", in: winB1) == nil
+                    && element("workflow-role-needs-agent-\(agentB.id)", in: winB1) != nil
+                    && element("workflow-start-confirm", in: winB1).map { !isEnabled($0) } == true
+            }
+
+            // B1: Edit -> Close reloads raw legacy definition via reloadToken; A must remain bound and only B Needs Agent.
+            let readsBeforeEdit = definitionReads.value
+            _ = try press(#require(element("workflow-edit-configuration", in: winB1)))
+            try await waitUntil("Editor opened for legacy definition") {
+                winB1.sheets.contains { element("Cancel", in: $0, attributeName: "accessibilityLabel") != nil }
+            }
+            let editSheet = try #require(winB1.sheets.first { element("Cancel", in: $0, attributeName: "accessibilityLabel") != nil })
+            _ = try press(#require(element("Cancel", in: editSheet, attributeName: "accessibilityLabel")))
+            try await waitUntil("#4 B1: Reloaded after Edit -> Close keeping A bound and only B Needs Agent") {
+                winB1.sheets.isEmpty
+                    && definitionReads.value >= readsBeforeEdit + 2
+                    && element("workflow-role-status-\(agentA.id)", in: winB1) != nil
+                    && element("workflow-role-needs-agent-\(agentA.id)", in: winB1) == nil
+                    && element("workflow-role-needs-agent-\(agentB.id)", in: winB1) != nil
+            }
+            winB1.close()
+
+            // B2: Full view remount (`hasLoadedInstances == false` initially) preserves A and keeps only B Needs Agent.
+            let winB2 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            winB2.isReleasedWhenClosed = false
+            winB2.contentView = NSHostingView(rootView: AgentWorkflowDetailPaneView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                navigation: navB
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winB2.orderBack(nil)
+            defer { winB2.close() }
+
+            try await waitUntil("#4 B2: Remounted legacy Quick Start keeps A bound and only B Needs Agent") {
+                element("workflow-role-status-\(agentA.id)", in: winB2) != nil
+                    && element("workflow-role-needs-agent-\(agentA.id)", in: winB2) == nil
+                    && element("workflow-role-needs-agent-\(agentB.id)", in: winB2) != nil
+                    && element("workflow-start-confirm", in: winB2).map { !isEnabled($0) } == true
+            }
+            winB2.close()
+
+            // B3: Remount when initial .catalog fails once, then Refresh in picker succeeds -> A is backfilled while only B stays Needs Agent.
+            failCatalogOnce.setValue(true)
+            let winB3 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            winB3.isReleasedWhenClosed = false
+            winB3.contentView = NSHostingView(rootView: AgentWorkflowDetailPaneView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                navigation: navB
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winB3.orderBack(nil)
+            defer { winB3.close() }
+
+            try await waitUntil("#4 B3: Remounted view rendered after transient catalog error") {
+                element("workflow-role-needs-agent-\(agentB.id)", in: winB3) != nil
+                    && element("workflow-role-agent-\(agentB.id)", in: winB3) != nil
+            }
+            _ = try press(#require(element("workflow-role-agent-\(agentB.id)", in: winB3)))
+            try await waitUntil("Agent picker popover/sheet opened with Refresh button") {
+                element("workflow-agent-picker-refresh", in: winB3) != nil
+                    || NSApp.windows.contains { element("workflow-agent-picker-refresh", in: $0) != nil }
+            }
+            let refreshBtn = try #require(
+                element("workflow-agent-picker-refresh", in: winB3)
+                    ?? NSApp.windows.compactMap { element("workflow-agent-picker-refresh", in: $0) }.first
+            )
+            _ = press(refreshBtn)
+            try await waitUntil("#4 B3: Refresh backfilled untouched legacy role A while keeping only B Needs Agent") {
+                element("workflow-role-status-\(agentA.id)", in: winB3) != nil
+                    && element("workflow-role-needs-agent-\(agentA.id)", in: winB3) == nil
+                    && element("workflow-role-needs-agent-\(agentB.id)", in: winB3) != nil
+                    && element("workflow-start-confirm", in: winB3).map { !isEnabled($0) } == true
+            }
+        }
+
+        @Test("Round 3 #1 & #4: Same-Room quick-fill and non-entry active role edit keep prebind conflict blocked, and complete legacy draft refresh never self-collides while still catching real conflicts")
+        func round3PrebindRoomFillNonEntryRoleAndLegacyCompleteDraftRefresh() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let room1 = UUID(), room2 = UUID(), room3 = UUID()
+            func inst(_ pid: Int32, room: UUID, name: String, dir: String) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: "codex",
+                    processID: pid,
+                    processRuntimeID: "rt-r3-\(pid)",
+                    workspacePane: .init(serverID: "s1", sessionID: room, windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "conv-r3-\(pid)",
+                    displayName: name,
+                    workingDirectory: dir,
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: .ready
+                )
+            }
+            // A and B share room-1 so Room Quick-Fill on room-1 excludes unused B and re-picks A.
+            let agentA = inst(201, room: room1, name: "room-1 · dev", dir: "/work/r1")
+            let agentB = inst(202, room: room1, name: "room-1 · unused", dir: "/work/r1")
+            let agentC = inst(203, room: room2, name: "room-2 · rev", dir: "/work/r2")
+            let agentD = inst(204, room: room3, name: "room-3 · spare", dir: "/work/r3")
+
+            // 1. Single active role (devRole = A) + unusedRole = B in same room-1.
+            let singleDevRole = UUID(), singleUnusedRole = UUID()
+            let singleDevNode = AgentWorkflowNode(name: "Implement", agentInstanceID: singleDevRole)
+            var sameRoomConflictDef = AgentWorkflowDefinition(
+                name: "Same Room Conflict R3",
+                hostID: hostID,
+                nodes: [singleDevNode],
+                edges: [],
+                entryNodeID: singleDevNode.id
+            )
+            sameRoomConflictDef.participants = [
+                .init(agentInstanceID: singleDevRole, name: "Developer"),
+                .init(agentInstanceID: singleUnusedRole, name: "Unused"),
+            ]
+            sameRoomConflictDef.usesRoles = true
+            sameRoomConflictDef.bind(agentA.target, to: singleDevRole)
+            sameRoomConflictDef.bind(agentB.target, to: singleUnusedRole)
+
+            // 2. Two active roles (entryRole = A -> peerRole = C) + unusedRole = B.
+            let twoEntryRole = UUID(), twoPeerRole = UUID(), twoUnusedRole = UUID()
+            let twoEntryNode = AgentWorkflowNode(name: "Implement", agentInstanceID: twoEntryRole)
+            let twoPeerNode = AgentWorkflowNode(name: "Review", agentInstanceID: twoPeerRole)
+            var twoRoleConflictDef = AgentWorkflowDefinition(
+                name: "Two Active Roles Conflict R3",
+                hostID: hostID,
+                nodes: [twoEntryNode, twoPeerNode],
+                edges: [.init(source: twoEntryNode.id, target: twoPeerNode.id)],
+                entryNodeID: twoEntryNode.id
+            )
+            twoRoleConflictDef.participants = [
+                .init(agentInstanceID: twoEntryRole, name: "Developer"),
+                .init(agentInstanceID: twoPeerRole, name: "Reviewer"),
+                .init(agentInstanceID: twoUnusedRole, name: "Unused"),
+            ]
+            twoRoleConflictDef.usesRoles = true
+            twoRoleConflictDef.bind(agentA.target, to: twoEntryRole)
+            twoRoleConflictDef.bind(agentC.target, to: twoPeerRole)
+            twoRoleConflictDef.bind(agentB.target, to: twoUnusedRole)
+
+            // 3. Raw legacy 2-role workflow (`usesRoles == nil`, `agentTargets == nil`) with A and C.
+            let legDevNode = AgentWorkflowNode(name: "Developer", agentInstanceID: agentA.id)
+            let legRevNode = AgentWorkflowNode(name: "Reviewer", agentInstanceID: agentC.id)
+            let rawLegacyDef = AgentWorkflowDefinition(
+                name: "Raw Legacy Complete Draft",
+                hostID: hostID,
+                nodes: [legDevNode, legRevNode],
+                edges: [.init(source: legDevNode.id, target: legRevNode.id)],
+                entryNodeID: legDevNode.id
+            )
+            #expect(rawLegacyDef.usesRoles != true && rawLegacyDef.agentTargets == nil)
+
+            let failCatalogOnce = LockIsolated(false)
+            let submittedStarts = LockIsolated<[(UUID, [UUID: AgentWorkflowTarget])]>([])
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case let .definition(id):
+                    if id == sameRoomConflictDef.id {
+                        response.definition = sameRoomConflictDef
+                    } else if id == twoRoleConflictDef.id {
+                        response.definition = twoRoleConflictDef
+                    } else {
+                        response.definition = rawLegacyDef
+                    }
+                case .definitions:
+                    response.definitions = .init(items: [.init(rawLegacyDef, includingAgents: true)], nextOffset: nil)
+                case .catalog:
+                    let shouldFail = failCatalogOnce.withValue { value -> Bool in
+                        if value {
+                            value = false
+                            return true
+                        }
+                        return false
+                    }
+                    if shouldFail {
+                        throw AgentWorkflowError("Temporary catalog failure")
+                    }
+                    response.instances = .init(items: [agentA, agentB, agentC, agentD], nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: [], nextOffset: nil)
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, _, _, _, _, _):
+                    submittedStarts.withValue { $0.append((id, roleBindings ?? [:])) }
+                    let chosen: AgentWorkflowDefinition = if id == sameRoomConflictDef.id {
+                        sameRoomConflictDef
+                    } else if id == twoRoleConflictDef.id {
+                        twoRoleConflictDef
+                    } else {
+                        rawLegacyDef
+                    }
+                    let started = AgentWorkflowRun(id: reqID, definition: chosen, instances: [agentA], createdAt: Date(), authorizationExpiresAt: expiresAt)
+                    response.run = .init(started, currentInstances: [agentA])
+                default:
+                    break
+                }
+                return response
+            }
+
+            @MainActor
+            final class RoomMenuPicker: NSObject {
+                let targetPrefix: String
+                var selected = false
+                init(prefix: String) {
+                    targetPrefix = prefix
+                }
+                @objc
+                func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    if let index = menu.items.firstIndex(where: { $0.title.hasPrefix(targetPrefix) }) {
+                        selected = true
+                        menu.performActionForItem(at: index)
+                    }
+                    menu.cancelTracking()
+                }
+            }
+
+            func chooseRoomMenuItem(prefix: String, in window: NSWindow) async throws {
+                let picker = RoomMenuPicker(prefix: prefix)
+                NotificationCenter.default.addObserver(
+                    picker,
+                    selector: #selector(RoomMenuPicker.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(picker) }
+                let button = try #require(element("workflow-start-room-picker", in: window))
+                _ = press(button)
+                try await waitUntil("Selected room menu item '\(prefix)'") { picker.selected }
+            }
+
+            // --- Part A1 (#1 P1): Room Quick-Fill re-selecting identical entry binding A MUST keep conflict blocked ---
+            let navA1 = AgentWorkflowNavigation()
+            let winA1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            winA1.isReleasedWhenClosed = false
+            winA1.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: sameRoomConflictDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: navA1,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winA1.orderBack(nil)
+            defer { winA1.close() }
+
+            try await waitUntil("#1 A1: Prebind conflict active with room-1 selectable") {
+                element("workflow-start-confirm", in: winA1).map { !isEnabled($0) } == true
+                    && element("workflow-start-prebind-conflict-notice", in: winA1) != nil
+                    && element("workflow-start-room-picker", in: winA1).map(isEnabled) == true
+            }
+            try await chooseRoomMenuItem(prefix: "room-1", in: winA1)
+            try await waitUntil("#1 A1: Room Quick-Fill notice rendered while entry role stayed A") {
+                element("workflow-start-room-fill-notice", in: winA1) != nil
+            }
+            #expect(element("workflow-start-prebind-conflict-notice", in: winA1) != nil)
+            #expect(try isEnabled(#require(element("workflow-start-use-saved-roles", in: winA1))))
+            #expect(try !isEnabled(#require(element("workflow-start-confirm", in: winA1))))
+
+            // Explicit "Use saved roles" still unlocks cleanly.
+            _ = try press(#require(element("workflow-start-use-saved-roles", in: winA1)))
+            try await waitUntil("#1 A1: Explicit Use saved roles unlocks Start") {
+                element("workflow-start-confirm", in: winA1).map(isEnabled) == true
+            }
+            winA1.close()
+
+            // --- Part A2 (#1 P1): Editing non-entry active role C -> D keeps conflict blocked; editing entry role A -> D unlocks ---
+            let navA2 = AgentWorkflowNavigation()
+            let winA2 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            winA2.isReleasedWhenClosed = false
+            winA2.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: twoRoleConflictDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: navA2,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winA2.orderBack(nil)
+            defer { winA2.close() }
+
+            try await waitUntil("#1 A2: Two-role prebind conflict active") {
+                element("workflow-start-confirm", in: winA2).map { !isEnabled($0) } == true
+                    && element("workflow-start-prebind-conflict-notice", in: winA2) != nil
+                    && element("workflow-role-agent-\(twoPeerRole)", in: winA2).map(isEnabled) == true
+            }
+            // Change non-entry active role (Reviewer C -> D): entry role is still A, so Start MUST remain disabled.
+            _ = try press(#require(element("workflow-role-agent-\(twoPeerRole)", in: winA2)))
+            try await waitUntil("Picker opened for non-entry peerRole with agentD") {
+                winA2.sheets.contains { element("workflow-choose-agent-\(agentD.id)", in: $0) != nil }
+            }
+            let peerSheet = try #require(winA2.sheets.first { element("workflow-choose-agent-\(agentD.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentD.id)", in: peerSheet)))
+            try await waitUntil("Picker dismissed after editing non-entry active role") { winA2.sheets.isEmpty }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(element("workflow-start-prebind-conflict-notice", in: winA2) != nil)
+            #expect(try !isEnabled(#require(element("workflow-start-confirm", in: winA2))))
+
+            // Now change the entry role (Developer A -> C): entry role actually changed, so conflict unlocks and Start submits C!
+            _ = try press(#require(element("workflow-role-agent-\(twoEntryRole)", in: winA2)))
+            try await waitUntil("Picker opened for entry role with freed agentC") {
+                winA2.sheets.contains { element("workflow-choose-agent-\(agentC.id)", in: $0) != nil }
+            }
+            let entrySheet = try #require(winA2.sheets.first { element("workflow-choose-agent-\(agentC.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentC.id)", in: entrySheet)))
+            try await waitUntil("#1 A2: Changing entry role clears conflict and enables Start") {
+                winA2.sheets.isEmpty
+                    && element("workflow-start-prebind-conflict-notice", in: winA2) == nil
+                    && element("workflow-start-confirm", in: winA2).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: winA2)))
+            try await waitUntil("#1 A2: Start submitted with changed entry role C and peer role D") {
+                submittedStarts.value.count == 1
+                    && submittedStarts.value[0].0 == twoRoleConflictDef.id
+                    && submittedStarts.value[0].1[twoEntryRole] == agentC.target
+                    && submittedStarts.value[0].1[twoPeerRole] == agentD.target
+            }
+            winA2.close()
+
+            // --- Part B1 (#4 P2): Complete legacy draft (keep A, change C -> D, usesRoles == nil) remount + late catalog Refresh ---
+            let navB1 = AgentWorkflowNavigation()
+            navB1.applyNavigationImmediately(to: [.host("local"), .configuration(route: "local", hostID: hostID, id: rawLegacyDef.id)])
+            let winB1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            winB1.isReleasedWhenClosed = false
+            winB1.contentView = NSHostingView(rootView: AgentWorkflowDetailPaneView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                navigation: navB1
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winB1.orderBack(nil)
+            defer { winB1.close() }
+
+            try await waitUntil("#4 B1: Embedded legacy Quick Start loaded with both roles bound") {
+                element("workflow-role-status-\(agentA.id)", in: winB1) != nil
+                    && element("workflow-role-status-\(agentC.id)", in: winB1) != nil
+                    && element("workflow-role-agent-\(agentC.id)", in: winB1).map(isEnabled) == true
+            }
+            // Edit Reviewer (agentC.id) -> agentD while leaving Developer (agentA.id) untouched; all roles remain filled (`usesRoles == nil`).
+            _ = try press(#require(element("workflow-role-agent-\(agentC.id)", in: winB1)))
+            try await waitUntil("Visible picker popover/sheet opened with agentD") {
+                NSApp.windows.filter(\.isVisible).contains { element("workflow-choose-agent-\(agentD.id)", in: $0) != nil }
+            }
+            let pickD = try #require(
+                NSApp.windows.filter(\.isVisible).compactMap { element("workflow-choose-agent-\(agentD.id)", in: $0) }.first
+            )
+            _ = press(pickD)
+            let draftKey = AgentWorkflowNavigation.StartDraftKey(route: "local", hostID: hostID, definitionID: rawLegacyDef.id)
+            try await waitUntil("#4 B1: Draft saved with modified Reviewer=D and untouched Developer=A") {
+                navB1.localStartDraft(for: draftKey)?.modifiedRoleIDs == [agentC.id]
+                    && navB1.localStartDraft(for: draftKey)?.unfilledRoleIDs.isEmpty == true
+                    && navB1.localStartDraft(for: draftKey)?.roleTargets?[agentC.id] == agentD.target
+            }
+            winB1.close()
+
+            // Remount with initial .catalog failing once, then Refresh in picker.
+            failCatalogOnce.setValue(true)
+            let winB2 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            winB2.isReleasedWhenClosed = false
+            winB2.contentView = NSHostingView(rootView: AgentWorkflowDetailPaneView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                navigation: navB1
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winB2.orderBack(nil)
+            defer { winB2.close() }
+
+            try await waitUntil("#4 B1: Remounted after transient catalog failure") {
+                element("workflow-role-agent-\(agentC.id)", in: winB2) != nil
+            }
+            _ = try press(#require(element("workflow-role-agent-\(agentC.id)", in: winB2)))
+            try await waitUntil("Picker opened with Refresh button on complete legacy draft") {
+                NSApp.windows.filter(\.isVisible).contains { element("workflow-agent-picker-refresh", in: $0) != nil }
+            }
+            let refreshBtn1 = try #require(
+                NSApp.windows.filter(\.isVisible).compactMap { element("workflow-agent-picker-refresh", in: $0) }.first
+            )
+            _ = press(refreshBtn1)
+            try await waitUntil("#4 B1: Refresh backfills A without self-collision and keeps Start enabled") {
+                element("workflow-role-status-\(agentA.id)", in: winB2) != nil
+                    && element("workflow-role-needs-agent-\(agentA.id)", in: winB2) == nil
+                    && element("workflow-role-needs-agent-\(agentC.id)", in: winB2) == nil
+                    && element("workflow-start-confirm", in: winB2).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: winB2)))
+            try await waitUntil("#4 B1: Complete legacy draft submits A and D after refresh") {
+                submittedStarts.value.count == 2
+                    && submittedStarts.value[1].0 == rawLegacyDef.id
+                    && submittedStarts.value[1].1[agentA.id] == agentA.target
+                    && submittedStarts.value[1].1[agentC.id] == agentD.target
+            }
+            winB2.close()
+
+            // --- Part B2 (#4 P2 sibling): Real cross-role conflict (modified Reviewer=A colliding with untouched legacy Developer=A) on late catalog refresh ---
+            let navB3 = AgentWorkflowNavigation()
+            navB3.storeStartDraft(
+                .init(
+                    input: rawLegacyDef.initialInput,
+                    taskInputModified: false,
+                    attachments: [:],
+                    importedIDs: [],
+                    roleTargets: [agentC.id: agentA.target],
+                    roleLaunchSpecs: nil,
+                    modifiedRoleIDs: [agentC.id],
+                    unfilledRoleIDs: [],
+                    selectedRoomID: nil,
+                    roomFillNotice: nil,
+                    roomFillUnavailableEngineNotice: nil,
+                    expiresAt: Date().addingTimeInterval(3_600),
+                    expiresAtModified: false,
+                    pendingStart: nil
+                ),
+                for: draftKey
+            )
+            navB3.applyNavigationImmediately(to: [.host("local"), .configuration(route: "local", hostID: hostID, id: rawLegacyDef.id)])
+            failCatalogOnce.setValue(true)
+            let winB3 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 680, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            winB3.isReleasedWhenClosed = false
+            winB3.contentView = NSHostingView(rootView: AgentWorkflowDetailPaneView(
+                endpoints: { [endpoint] },
+                openAgent: { _, _ in },
+                navigation: navB3
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            winB3.orderBack(nil)
+            defer { winB3.close() }
+
+            try await waitUntil("#4 B2: Conflicting legacy draft mounted after transient catalog failure") {
+                element("workflow-role-agent-\(agentC.id)", in: winB3) != nil
+            }
+            _ = try press(#require(element("workflow-role-agent-\(agentC.id)", in: winB3)))
+            try await waitUntil("Picker opened with Refresh button on conflicting legacy draft") {
+                NSApp.windows.filter(\.isVisible).contains { element("workflow-agent-picker-refresh", in: $0) != nil }
+            }
+            let refreshBtn2 = try #require(
+                NSApp.windows.filter(\.isVisible).compactMap { element("workflow-agent-picker-refresh", in: $0) }.first
+            )
+            _ = press(refreshBtn2)
+            try await waitUntil("#4 B2: Real conflict clears modified Reviewer to Needs Agent, preserves untouched Developer A, and disables Start") {
+                element("workflow-role-status-\(agentA.id)", in: winB3) != nil
+                    && element("workflow-role-needs-agent-\(agentA.id)", in: winB3) == nil
+                    && element("workflow-role-needs-agent-\(agentC.id)", in: winB3) != nil
+                    && element("workflow-start-room-fill-notice", in: winB3) != nil
+                    && element("workflow-start-confirm", in: winB3).map { !isEnabled($0) } == true
+            }
+        }
+
+        @Test("Round 4 #1: Use saved roles restores modified targets, cleared Room quick-fill roles, and saved roleLaunchSpecs before submitting")
+        func round4UseSavedRolesRestoresModifiedTargetsAndLaunchSpecs() async throws {
+            _ = NSApplication.shared
+            NSApp.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
+            let hostID = UUID()
+            let room1 = UUID(), room2 = UUID(), room3 = UUID()
+            func inst(_ pid: Int32, room: UUID, name: String, dir: String) -> AgentWorkflowInstance {
+                .init(
+                    hostID: hostID,
+                    pluginID: "codex",
+                    processID: pid,
+                    processRuntimeID: "rt-r4-\(pid)",
+                    workspacePane: .init(serverID: "s1", sessionID: room, windowID: UUID(), paneID: UUID()),
+                    paneID: "%\(pid)",
+                    conversationID: "conv-r4-\(pid)",
+                    displayName: name,
+                    workingDirectory: dir,
+                    capabilities: .init(maximumInputBytes: 100_000),
+                    readiness: .ready
+                )
+            }
+            // A and B share room-1 so room-1 quick-fill keeps A and clears Reviewer to Needs Agent.
+            let agentA = inst(301, room: room1, name: "room-1 · dev", dir: "/work/r1")
+            let agentB = inst(302, room: room1, name: "room-1 · unused", dir: "/work/r1")
+            let agentC = inst(303, room: room2, name: "room-2 · rev", dir: "/work/r2")
+            let agentD = inst(304, room: room3, name: "room-3 · spare", dir: "/work/r3")
+
+            // 1. Live-target two-role workflow: Developer=A, Reviewer=C, Unused=B.
+            let devRole = UUID(), revRole = UUID(), unusedRole = UUID()
+            let devNode = AgentWorkflowNode(name: "Implement", agentInstanceID: devRole)
+            let revNode = AgentWorkflowNode(name: "Review", agentInstanceID: revRole)
+            var liveTwoRoleDef = AgentWorkflowDefinition(
+                name: "Saved Live Roles R4",
+                hostID: hostID,
+                nodes: [devNode, revNode],
+                edges: [.init(source: devNode.id, target: revNode.id)],
+                entryNodeID: devNode.id
+            )
+            liveTwoRoleDef.participants = [
+                .init(agentInstanceID: devRole, name: "Developer"),
+                .init(agentInstanceID: revRole, name: "Reviewer"),
+                .init(agentInstanceID: unusedRole, name: "Unused"),
+            ]
+            liveTwoRoleDef.usesRoles = true
+            liveTwoRoleDef.bind(agentA.target, to: devRole)
+            liveTwoRoleDef.bind(agentC.target, to: revRole)
+            liveTwoRoleDef.bind(agentB.target, to: unusedRole)
+
+            // 2. Auto-create launchSpec two-role workflow: Developer=A, Reviewer=Auto-create(codex), Unused=B.
+            let specDevRole = UUID(), specRevRole = UUID(), specUnusedRole = UUID()
+            let specDevNode = AgentWorkflowNode(name: "Implement", agentInstanceID: specDevRole)
+            let specRevNode = AgentWorkflowNode(name: "Review", agentInstanceID: specRevRole)
+            let savedLaunchSpec = AgentWorkflowAgentLaunchSpec(
+                pluginID: "codex",
+                destination: .newRoom,
+                workingDirectory: "/work/r1"
+            )
+            var specTwoRoleDef = AgentWorkflowDefinition(
+                name: "Saved Auto-Create Roles R4",
+                hostID: hostID,
+                nodes: [specDevNode, specRevNode],
+                edges: [.init(source: specDevNode.id, target: specRevNode.id)],
+                entryNodeID: specDevNode.id
+            )
+            specTwoRoleDef.participants = [
+                .init(agentInstanceID: specDevRole, name: "Developer"),
+                .init(agentInstanceID: specRevRole, name: "Reviewer"),
+                .init(agentInstanceID: specUnusedRole, name: "Unused"),
+            ]
+            specTwoRoleDef.usesRoles = true
+            specTwoRoleDef.bind(agentA.target, to: specDevRole)
+            specTwoRoleDef.setLaunchSpec(savedLaunchSpec, for: specRevRole)
+            specTwoRoleDef.bind(agentB.target, to: specUnusedRole)
+
+            struct SubmittedPayload: Sendable {
+                let definitionID: UUID
+                let roleBindings: [UUID: AgentWorkflowTarget]?
+                let roleLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]?
+            }
+            let submitted = LockIsolated<[SubmittedPayload]>([])
+            let endpoint = AgentWorkflowEndpoint(id: "local", name: "This Mac", connected: { true }, supported: { true }) { request in
+                var response = AgentWorkflowResponse(hostID: hostID)
+                switch request.operation {
+                case let .definition(id):
+                    response.definition = id == liveTwoRoleDef.id ? liveTwoRoleDef : specTwoRoleDef
+                case .catalog:
+                    response.instances = .init(items: [agentA, agentB, agentC, agentD], nextOffset: nil)
+                case .runs:
+                    response.runs = .init(items: [], nextOffset: nil)
+                case .attachments:
+                    response.attachments = []
+                case .launchCatalog:
+                    response.launchCatalog = .init(engines: [], sessions: [])
+                case let .start(id, _, reqID, expiresAt, _, roleBindings, roleLaunchSpecs, _, _, _, _):
+                    submitted.withValue {
+                        $0.append(.init(definitionID: id, roleBindings: roleBindings, roleLaunchSpecs: roleLaunchSpecs))
+                    }
+                    let chosen = id == liveTwoRoleDef.id ? liveTwoRoleDef : specTwoRoleDef
+                    let started = AgentWorkflowRun(id: reqID, definition: chosen, instances: [agentA], createdAt: Date(), authorizationExpiresAt: expiresAt)
+                    response.run = .init(started, currentInstances: [agentA])
+                default:
+                    break
+                }
+                return response
+            }
+
+            @MainActor
+            final class RoomMenuPicker: NSObject {
+                let targetPrefix: String
+                var selected = false
+                init(prefix: String) {
+                    targetPrefix = prefix
+                }
+                @objc
+                func opened(_ notification: Notification) {
+                    guard let menu = notification.object as? NSMenu else { return }
+                    if let index = menu.items.firstIndex(where: { $0.title.hasPrefix(targetPrefix) }) {
+                        selected = true
+                        menu.performActionForItem(at: index)
+                    }
+                    menu.cancelTracking()
+                }
+            }
+
+            func chooseRoomMenuItem(prefix: String, in window: NSWindow) async throws {
+                let picker = RoomMenuPicker(prefix: prefix)
+                NotificationCenter.default.addObserver(
+                    picker,
+                    selector: #selector(RoomMenuPicker.opened(_:)),
+                    name: NSMenu.didBeginTrackingNotification,
+                    object: nil
+                )
+                defer { NotificationCenter.default.removeObserver(picker) }
+                let button = try #require(element("workflow-start-room-picker", in: window))
+                _ = press(button)
+                try await waitUntil("Selected room menu item '\(prefix)'") { picker.selected }
+            }
+
+            // 1. Modify Reviewer C -> D, then click "Use saved roles": must restore A + C (not A + D).
+            let nav1 = AgentWorkflowNavigation()
+            let win1 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            win1.isReleasedWhenClosed = false
+            win1.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: liveTwoRoleDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: nav1,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win1.orderBack(nil)
+            defer { win1.close() }
+
+            try await waitUntil("#1 R4 Case 1: Prebind conflict active on live two-role workflow") {
+                element("workflow-start-confirm", in: win1).map { !isEnabled($0) } == true
+                    && element("workflow-start-use-saved-roles", in: win1).map(isEnabled) == true
+                    && element("workflow-role-agent-\(revRole)", in: win1).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-role-agent-\(revRole)", in: win1)))
+            try await waitUntil("Picker opened for revRole with agentD") {
+                win1.sheets.contains { element("workflow-choose-agent-\(agentD.id)", in: $0) != nil }
+            }
+            let revSheet1 = try #require(win1.sheets.first { element("workflow-choose-agent-\(agentD.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentD.id)", in: revSheet1)))
+            try await waitUntil("Reviewer temporarily changed to D while conflict remains blocked") {
+                win1.sheets.isEmpty
+                    && element("workflow-start-reset-roles", in: win1) != nil
+                    && element("workflow-start-confirm", in: win1).map { !isEnabled($0) } == true
+            }
+            _ = try press(#require(element("workflow-start-use-saved-roles", in: win1)))
+            try await waitUntil("Use saved roles restores saved roles and unlocks Start") {
+                element("workflow-start-prebind-conflict-notice", in: win1) == nil
+                    && element("workflow-start-reset-roles", in: win1) == nil
+                    && element("workflow-start-confirm", in: win1).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: win1)))
+            try await waitUntil("Submitted exact saved live roles A + C + B") {
+                submitted.value.count == 1
+                    && submitted.value[0].definitionID == liveTwoRoleDef.id
+                    && submitted.value[0].roleBindings == liveTwoRoleDef.agentTargets
+                    && submitted.value[0].roleLaunchSpecs == nil
+            }
+            win1.close()
+
+            // 2. Partial Room Quick-Fill on room-1 keeps A and clears Reviewer to Needs Agent; "Use saved roles" must restore Reviewer and unlock Start.
+            let nav2 = AgentWorkflowNavigation()
+            let win2 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            win2.isReleasedWhenClosed = false
+            win2.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: liveTwoRoleDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: nav2,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win2.orderBack(nil)
+            defer { win2.close() }
+
+            try await waitUntil("#1 R4 Case 2: Room picker enabled under conflict") {
+                element("workflow-start-room-picker", in: win2).map(isEnabled) == true
+                    && element("workflow-start-use-saved-roles", in: win2).map(isEnabled) == true
+            }
+            try await chooseRoomMenuItem(prefix: "room-1", in: win2)
+            try await waitUntil("Partial Room Quick-Fill cleared Reviewer to Needs Agent while keeping conflict active") {
+                element("workflow-role-needs-agent-\(revRole)", in: win2) != nil
+                    && element("workflow-start-prebind-conflict-notice", in: win2) != nil
+                    && element("workflow-start-confirm", in: win2).map { !isEnabled($0) } == true
+            }
+            _ = try press(#require(element("workflow-start-use-saved-roles", in: win2)))
+            try await waitUntil("Use saved roles restores cleared Reviewer and unlocks Start") {
+                element("workflow-role-needs-agent-\(revRole)", in: win2) == nil
+                    && element("workflow-start-prebind-conflict-notice", in: win2) == nil
+                    && element("workflow-start-confirm", in: win2).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: win2)))
+            try await waitUntil("Submitted restored saved live roles A + C + B after partial Room fill") {
+                submitted.value.count == 2
+                    && submitted.value[1].definitionID == liveTwoRoleDef.id
+                    && submitted.value[1].roleBindings == liveTwoRoleDef.agentTargets
+                    && submitted.value[1].roleLaunchSpecs == nil
+            }
+            win2.close()
+
+            // 3. Overwrite saved Auto-create launchSpec on Reviewer with live agentD, then click "Use saved roles": must restore saved roleLaunchSpecs.
+            let nav3 = AgentWorkflowNavigation()
+            let win3 = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 660, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+            win3.isReleasedWhenClosed = false
+            win3.contentView = NSHostingView(rootView: AgentWorkflowStartView(
+                endpoint: endpoint,
+                hostID: hostID,
+                definitionID: specTwoRoleDef.id,
+                initialActiveRuns: [],
+                preboundAgent: agentB.target,
+                navigation: nav3,
+                openAgent: { _ in }
+            ).environment(\.scenePhase, .active).dependency(\.continuousClock, TestClock()))
+            win3.orderBack(nil)
+            defer { win3.close() }
+
+            try await waitUntil("#1 R4 Case 3: Auto-create Reviewer workflow under conflict") {
+                element("workflow-role-autocreate-badge-\(specRevRole)", in: win3) != nil
+                    && element("workflow-start-use-saved-roles", in: win3).map(isEnabled) == true
+                    && element("workflow-start-confirm", in: win3).map { !isEnabled($0) } == true
+            }
+            _ = try press(#require(element("workflow-role-agent-\(specRevRole)", in: win3)))
+            try await waitUntil("Picker opened for auto-create revRole with agentD") {
+                win3.sheets.contains { element("workflow-choose-agent-\(agentD.id)", in: $0) != nil }
+            }
+            let specSheet = try #require(win3.sheets.first { element("workflow-choose-agent-\(agentD.id)", in: $0) != nil })
+            _ = try press(#require(element("workflow-choose-agent-\(agentD.id)", in: specSheet)))
+            try await waitUntil("Auto-create Reviewer overwritten with live agentD while conflict remains blocked") {
+                win3.sheets.isEmpty
+                    && element("workflow-role-autocreate-badge-\(specRevRole)", in: win3) == nil
+                    && element("workflow-start-confirm", in: win3).map { !isEnabled($0) } == true
+            }
+            _ = try press(#require(element("workflow-start-use-saved-roles", in: win3)))
+            try await waitUntil("Use saved roles restores saved Auto-create badge and unlocks Start") {
+                element("workflow-role-autocreate-badge-\(specRevRole)", in: win3) != nil
+                    && element("workflow-start-prebind-conflict-notice", in: win3) == nil
+                    && element("workflow-start-confirm", in: win3).map(isEnabled) == true
+            }
+            _ = try press(#require(element("workflow-start-confirm", in: win3)))
+            try await waitUntil("Submitted exact saved roleBindings and roleLaunchSpecs") {
+                submitted.value.count == 3
+                    && submitted.value[2].definitionID == specTwoRoleDef.id
+                    && submitted.value[2].roleBindings == specTwoRoleDef.agentTargets
+                    && submitted.value[2].roleLaunchSpecs == specTwoRoleDef.agentLaunchSpecs
+            }
         }
     }
 #endif

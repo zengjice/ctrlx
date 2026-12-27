@@ -6,7 +6,7 @@ import SwiftUI
 struct AgentWorkflowAgentListView: View {
     private enum ConfigurationAction: Hashable, Identifiable {
         case edit(UUID)
-        case start(UUID, expectedRevision: Int? = nil)
+        case start(UUID, expectedRevision: Int? = nil, prebindCurrentAgent: Bool = true)
 
         var id: Self {
             self
@@ -25,21 +25,31 @@ struct AgentWorkflowAgentListView: View {
     let createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
     var openAllWorkflows: (() -> Void)?
     @Environment(\.scenePhase) private var scenePhase
-    @State private var overview: AgentWorkflowOverview?
+    @State private var definitions: [AgentWorkflowDefinitionSummary]?
+    @State private var catalogHostID: UUID?
+    @State private var runsSnapshot: [AgentWorkflowRunSummary]?
     @State private var configurationAction: ConfigurationAction?
     @State private var showingNewWorkflowPicker = false
     @State private var savedForStart: SavedConfigurationStart?
     @State private var reviewingApprovalRun: AgentWorkflowRunState?
-    @State private var loading = false
+    @State private var activeRunRefreshCount = 0
+    @State private var activeCatalogRefreshCount = 0
+    @State private var hasLoadedRun = false
     @State private var featuredRun: AgentWorkflowRunState?
+    @State private var featuredRunHostID: UUID?
     @State private var changing = false
     @State private var continuePrompt: AgentWorkflowContinuePrompt?
     @State private var reviewingBackgroundResult: AgentWorkflowInvocationSummary?
     @State private var backgroundResultIDs: [UUID] = []
     @State private var pendingContinueRetry: AgentWorkflowRetryConfirmation?
-    @State private var refreshGeneration = 0
-    @State private var error: String?
+    @State private var runRefreshGeneration = 0
+    @State private var catalogRefreshGeneration = 0
+    @State private var runError: String?
+    @State private var catalogError: String?
     @State private var controlError: String?
+    @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
+    @State private var userInteractedSinceOpen = false
     @State private var creationSheetID = UUID()
     @State private var editSheetID = UUID()
     @State private var approvalSheetID = UUID()
@@ -48,10 +58,53 @@ struct AgentWorkflowAgentListView: View {
     @Environment(\.agentWorkflowNow) private var now
     @Dependency(\.continuousClock) private var clock
 
-    private var configurations: [AgentWorkflowDefinitionSummary] {
-        guard let overview else { return [] }
-        let id = AgentID(hostID: overview.hostID, paneID: pane.paneID)
-        return overview.definitions.filter { $0.agentIDs?.contains(id) == true }
+    private var resolvedHostID: UUID? {
+        catalogHostID ?? featuredRunHostID
+    }
+
+    private var loadingRun: Bool {
+        activeRunRefreshCount > 0
+    }
+
+    private var loadingCatalog: Bool {
+        activeCatalogRefreshCount > 0
+    }
+
+    private var loading: Bool {
+        loadingRun || loadingCatalog
+    }
+
+    private var matchingAutoOpenToken: AgentWorkflowNavigation.AutoOpenActiveRunToken? {
+        guard
+            let token = navigation.pendingAutoOpenActiveRun,
+            token.route == endpoint.id,
+            token.pane == pane else { return nil }
+        return token
+    }
+
+    private var currentAgentID: AgentID? {
+        resolvedHostID.map { AgentID(hostID: $0, paneID: pane.paneID) }
+    }
+
+    private func isAssignedToCurrentAgent(_ definition: AgentWorkflowDefinitionSummary) -> Bool {
+        guard let currentAgentID else { return false }
+        return definition.agentIDs?.contains(currentAgentID) == true
+    }
+
+    private var allConfigurations: [AgentWorkflowDefinitionSummary] {
+        guard let definitions else { return [] }
+        let assigned = definitions.filter { isAssignedToCurrentAgent($0) }
+        let others = definitions.filter { !isAssignedToCurrentAgent($0) }
+        return assigned + others
+    }
+
+    private var filteredConfigurations: [AgentWorkflowDefinitionSummary] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return allConfigurations }
+        return allConfigurations.filter { definition in
+            definition.name.localizedCaseInsensitiveContains(query)
+                || (definition.tags ?? []).contains { $0.localizedCaseInsensitiveContains(query) }
+        }
     }
 
     private enum ActiveRunNotice {
@@ -60,7 +113,7 @@ struct AgentWorkflowAgentListView: View {
     }
 
     private var activeRuns: [AgentWorkflowRunSummary] {
-        (overview?.runs.filter { !$0.status.isTerminal } ?? []).sorted { $0.createdAt > $1.createdAt }
+        (runsSnapshot?.filter { !$0.status.isTerminal } ?? []).sorted { $0.createdAt > $1.createdAt }
     }
 
     private func currentAgentTarget(hostID: UUID) -> AgentWorkflowTarget {
@@ -68,12 +121,14 @@ struct AgentWorkflowAgentListView: View {
     }
 
     private func activeRunNotice(for definition: AgentWorkflowDefinitionSummary) -> ActiveRunNotice? {
-        let agents = Set(definition.agentIDs ?? [])
-        if let reserved = activeRuns.first(where: { !agents.isDisjoint(with: $0.agentIDs ?? []) }) {
-            return .defaultAgentReserved(reserved)
-        }
         if let active = activeRuns.first(where: { $0.definitionID == definition.id }) {
             return .activeOnOtherAgents(active)
+        }
+        if isAssignedToCurrentAgent(definition) {
+            let agents = Set(definition.agentIDs ?? [])
+            if let reserved = activeRuns.first(where: { !agents.isDisjoint(with: $0.agentIDs ?? []) }) {
+                return .defaultAgentReserved(reserved)
+            }
         }
         return nil
     }
@@ -84,23 +139,63 @@ struct AgentWorkflowAgentListView: View {
         case nil:
             return steps
         case let .defaultAgentReserved(run):
-            if run.definitionID == definition.id {
-                return "\(steps) · Default Agent in use · \(run.status.title)"
-            }
             return "\(steps) · Default Agent in use by \(run.name) · \(run.status.title)"
         case let .activeOnOtherAgents(run):
             return "\(steps) · Active run · \(run.status.title)"
         }
     }
 
+    private func markUserInteracted() {
+        userInteractedSinceOpen = true
+        navigation.cancelPendingAutoOpenActiveRun(for: endpoint.id, pane: pane)
+    }
+
+    private var hasActiveModal: Bool {
+        continuePrompt != nil
+            || pendingContinueRetry != nil
+            || configurationAction != nil
+            || reviewingBackgroundResult != nil
+            || showingNewWorkflowPicker
+            || reviewingApprovalRun != nil
+    }
+
+    private var searchFieldBar: some View {
+        HStack(spacing: 6) {
+            Symbols.magnifyingglass.image
+                .foregroundStyle(.secondary)
+                .font(.caption)
+            TextField("Search workflows by name or tag", text: $searchQuery)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .accessibilityIdentifier("workflow-agent-search")
+            if !searchQuery.isEmpty {
+                Button {
+                    markUserInteracted()
+                    searchQuery = ""
+                } label: {
+                    Symbols.xmarkCircleFill.image
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("workflow-agent-search-clear")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+    }
+
     var body: some View {
         List {
-            if let overview {
+            if !endpoint.isConnected && definitions == nil && featuredRun == nil {
+                Text("Connect to the Host to list this Agent's workflows.").foregroundStyle(.secondary)
+            } else {
                 Section(featuredRun?.summary.status.isTerminal == true ? "Latest result" : "Current run") {
-                    if let run = featuredRun {
+                    if let run = featuredRun, let hostID = resolvedHostID {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 12) {
-                                AgentWorkflowListLink(destination: .run(route: endpoint.id, hostID: overview.hostID, id: run.summary.id), navigation: navigation) {
+                                AgentWorkflowListLink(destination: .run(route: endpoint.id, hostID: hostID, id: run.summary.id), navigation: navigation) {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(run.summary.name)
                                         Text(run.progressDetail).font(.caption).foregroundStyle(run.summary.requiresActionReview || run.summary.awaitingStepCompletion == true || run.hasPendingApprovalNotification ? Color.orange : .secondary)
@@ -121,93 +216,202 @@ struct AgentWorkflowAgentListView: View {
                                 .accessibilityIdentifier("workflow-agent-\(run.summary.status.isTerminal ? "recent" : "run")-\(run.summary.id)")
                                 if !run.summary.status.isTerminal, !run.summary.requiresActionReview {
                                     let paused = run.summary.status == .paused
-                                    Button(action: change) {
+                                    Button {
+                                        markUserInteracted()
+                                        change()
+                                    } label: {
                                         Label(paused ? "Continue workflow" : "Pause workflow", symbol: paused ? .play : .pause)
                                             .labelStyle(.iconOnly)
                                             .frame(minWidth: 44, minHeight: 44)
                                             .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.borderless)
-                                    .disabled(changing || error != nil || !endpoint.isConnected)
+                                    .disabled(changing || runError != nil || !endpoint.isConnected)
                                     .help(paused ? "Continue workflow" : "Pause workflow")
                                     .accessibilityValue(run.summary.status.title)
                                     .accessibilityIdentifier("workflow-agent-control")
                                 }
                             }
                             if let approvalID = run.summary.pendingApprovalID, run.approvals?[approvalID] != nil {
-                                Button("Review proposed action…") { reviewingApprovalRun = run }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.orange)
-                                    .controlSize(.small)
-                                    .disabled(changing || !endpoint.isConnected)
-                                    .accessibilityIdentifier("workflow-agent-review-approval")
+                                Button("Review proposed action…") {
+                                    markUserInteracted()
+                                    reviewingApprovalRun = run
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
+                                .controlSize(.small)
+                                .disabled(changing || !endpoint.isConnected)
+                                .accessibilityIdentifier("workflow-agent-review-approval")
                             }
                         }
                         #if os(macOS)
                         .frame(minHeight: 56)
                         .fixedSize(horizontal: false, vertical: true)
                         #endif
+                    } else if let runError {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(runError)
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("workflow-agent-run-error")
+                            Button("Retry") {
+                                markUserInteracted()
+                                Task { await refreshCurrentRun(autoOpenTokenID: nil) }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(loadingRun || changing || !endpoint.isConnected)
+                            .accessibilityIdentifier("workflow-agent-run-retry")
+                        }
+                    } else if !hasLoadedRun && endpoint.isConnected {
+                        ProgressView("Checking current run…")
                     } else {
                         Text("This Agent has no active workflow.").foregroundStyle(.secondary)
                     }
+                    if featuredRun != nil, let runError {
+                        Text(runError)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("workflow-agent-run-error")
+                    }
                 }
                 Section {
-                    ForEach(configurations) { definition in
-                        HStack {
-                            Button { configurationAction = .edit(definition.id) } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(definition.name)
-                                    Text(configurationSubtitle(for: definition))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(changing || !endpoint.isConnected)
-                            .accessibilityHint("Edit workflow")
-                            .accessibilityIdentifier("workflow-agent-edit-\(definition.id)")
-                            Button { configurationAction = .start(definition.id) } label: {
-                                Label("Start workflow", symbol: .playFill).labelStyle(.iconOnly)
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(changing || error != nil || !endpoint.isConnected)
-                            .help("Start workflow")
-                            .accessibilityIdentifier("workflow-agent-start-\(definition.id)")
+                    if definitions != nil {
+                        if allConfigurations.count >= 5 || !searchQuery.isEmpty {
+                            searchFieldBar
                         }
-                        #if os(macOS)
-                        .frame(minHeight: 56)
-                        .fixedSize(horizontal: false, vertical: true)
-                        #endif
-                    }
-                    if configurations.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("No saved workflows assign a role to this Agent.").foregroundStyle(.secondary)
-                            Button { showingNewWorkflowPicker = true } label: {
+                        ForEach(filteredConfigurations) { definition in
+                            HStack(spacing: 8) {
+                                Button {
+                                    markUserInteracted()
+                                    configurationAction = .start(definition.id, prebindCurrentAgent: true)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 6) {
+                                            Text(definition.name)
+                                            if isAssignedToCurrentAgent(definition) {
+                                                Text("Assigned")
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(.quaternary, in: Capsule())
+                                            }
+                                        }
+                                        Text(configurationSubtitle(for: definition))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(changing || !endpoint.isConnected)
+                                .accessibilityHint("Start workflow with this Agent")
+                                .accessibilityIdentifier("workflow-agent-start-\(definition.id)")
+
+                                Button {
+                                    markUserInteracted()
+                                    configurationAction = .edit(definition.id)
+                                } label: {
+                                    Label("Edit workflow", symbol: .pencil).labelStyle(.iconOnly)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(changing || !endpoint.isConnected)
+                                .help("Edit workflow")
+                                .accessibilityIdentifier("workflow-agent-edit-\(definition.id)")
+                            }
+                            .contextMenu {
+                                Button {
+                                    markUserInteracted()
+                                    configurationAction = .start(definition.id, prebindCurrentAgent: true)
+                                } label: {
+                                    Label("Start with this Agent", symbol: .playFill)
+                                }
+                                .disabled(changing || !endpoint.isConnected)
+
+                                Button {
+                                    markUserInteracted()
+                                    configurationAction = .edit(definition.id)
+                                } label: {
+                                    Label("Edit workflow", symbol: .pencil)
+                                }
+                                .disabled(changing || !endpoint.isConnected)
+                            }
+                            #if os(macOS)
+                            .frame(minHeight: 56)
+                            .fixedSize(horizontal: false, vertical: true)
+                            #endif
+                        }
+                        if allConfigurations.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("No saved workflows on \(endpoint.name).").foregroundStyle(.secondary)
+                                Button {
+                                    markUserInteracted()
+                                    showingNewWorkflowPicker = true
+                                } label: {
+                                    Label("New workflow with this Agent…", symbol: .plus)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(changing || !endpoint.isConnected || !endpoint.isSupported)
+                                .accessibilityIdentifier("workflow-agent-create")
+                            }
+                            .padding(.vertical, 4)
+                        } else {
+                            if filteredConfigurations.isEmpty {
+                                HStack {
+                                    Text("No matching workflows.").foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("Clear search") {
+                                        markUserInteracted()
+                                        searchQuery = ""
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                            Button {
+                                markUserInteracted()
+                                showingNewWorkflowPicker = true
+                            } label: {
                                 Label("New workflow with this Agent…", symbol: .plus)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
                             .disabled(changing || !endpoint.isConnected || !endpoint.isSupported)
                             .accessibilityIdentifier("workflow-agent-create")
                         }
-                        .padding(.vertical, 4)
-                    } else {
-                        Button { showingNewWorkflowPicker = true } label: {
-                            Label("New workflow with this Agent…", symbol: .plus)
+                        if let catalogError {
+                            Text(catalogError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("workflow-agent-catalog-error")
                         }
-                        .disabled(changing || !endpoint.isConnected || !endpoint.isSupported)
-                        .accessibilityIdentifier("workflow-agent-create")
+                    } else if let catalogError {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(catalogError)
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                                .accessibilityIdentifier("workflow-agent-catalog-error")
+                            Button("Retry") {
+                                markUserInteracted()
+                                Task { await refreshCatalog() }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(loadingCatalog || changing || !endpoint.isConnected)
+                            .accessibilityIdentifier("workflow-agent-catalog-retry")
+                        }
+                    } else if endpoint.isConnected {
+                        ProgressView("Loading workflows…")
                     }
-                } header: { Text("Participating workflows") } footer: {
-                    Text("One active run per Agent. Paused runs still reserve their Agents. You can choose different Agents when starting.")
+                } header: { Text("Workflows") } footer: {
+                    Text("Tap a workflow to start with this Agent as the execution role. Saved defaults stay unchanged.")
                         .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Section {
                     Button {
+                        markUserInteracted()
                         if let openAllWorkflows {
                             openAllWorkflows()
                         } else {
@@ -224,52 +428,67 @@ struct AgentWorkflowAgentListView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("workflow-agent-open-all")
                 }
-            } else if !endpoint.isConnected {
-                Text("Connect to the Host to list this Agent's workflows.").foregroundStyle(.secondary)
-            } else if error == nil {
-                ProgressView("Loading workflows…")
             }
-            if overview != nil, !endpoint.isConnected {
+            if definitions != nil || featuredRun != nil, !endpoint.isConnected {
                 Section { Text("Host offline · showing the last received state").foregroundStyle(.secondary) }
-            }
-            if let error {
-                Section { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
             }
         }
         #if os(macOS)
         // Popovers can retain the loading row's height after the catalog arrives.
-        .id(overview?.hostID)
+        .id(catalogHostID)
         #endif
         .navigationTitle("Agent workflows")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { Task { await refresh() } } label: { Label("Refresh", symbol: .arrowClockwise) }
+                Button {
+                    markUserInteracted()
+                    Task { await refresh(autoOpenTokenID: nil) }
+                } label: { Label("Refresh", symbol: .arrowClockwise) }
                     .disabled(loading || changing || !endpoint.isConnected)
                     .accessibilityIdentifier("workflow-agent-refresh")
             }
         }
-        .refreshable { await refresh() }
+        .refreshable {
+            markUserInteracted()
+            await refresh(autoOpenTokenID: nil)
+        }
+        .onChange(of: searchQuery) { _, newValue in
+            if !newValue.isEmpty {
+                markUserInteracted()
+            }
+        }
+        .onChange(of: searchFocused) { _, focused in
+            if focused {
+                markUserInteracted()
+            }
+        }
+        .onChange(of: matchingAutoOpenToken?.id) { _, newTokenID in
+            guard let newTokenID else { return }
+            userInteractedSinceOpen = false
+            guard scenePhase == .active, endpoint.isConnected else { return }
+            Task { await refreshCurrentRun(autoOpenTokenID: newTokenID, force: true) }
+        }
         .sheet(isPresented: $showingNewWorkflowPicker, onDismiss: {
             navigation.unregisterInternalSheet(creationSheetID)
             if let saved = savedForStart {
                 savedForStart = nil
-                configurationAction = .start(saved.id, expectedRevision: saved.revision)
+                configurationAction = .start(saved.id, expectedRevision: saved.revision, prebindCurrentAgent: false)
             } else {
                 navigation.flushQueuedExternalNavigationIfClean()
             }
-            Task { await refresh() }
+            Task { await refresh(autoOpenTokenID: nil) }
         }) {
-            if let overview {
+            if let hostID = catalogHostID, let definitions {
                 AgentWorkflowCreationSheet(
                     endpoint: endpoint,
-                    hostID: overview.hostID,
+                    hostID: hostID,
                     title: "New workflow with this Agent",
                     createAgent: createAgent,
-                    existingConfigurations: overview.definitions,
-                    initialActiveRuns: overview.runs,
+                    existingConfigurations: definitions,
+                    initialActiveRuns: runsSnapshot,
                     navigation: navigation,
                     openAgent: openAgent,
-                    preboundAgent: currentAgentTarget(hostID: overview.hostID),
+                    preboundAgent: currentAgentTarget(hostID: hostID),
                     onStartSaved: { savedForStart = .init(id: $0.id, revision: $0.revision) }
                 )
                 .onAppear { navigation.registerInternalSheet(creationSheetID, route: endpoint.id, blocksAutoDismiss: true) }
@@ -278,21 +497,28 @@ struct AgentWorkflowAgentListView: View {
         .sheet(item: $configurationAction, onDismiss: {
             navigation.unregisterInternalSheet(editSheetID)
             navigation.flushQueuedExternalNavigationIfClean()
-            Task { await refresh() }
+            Task { await refresh(autoOpenTokenID: nil) }
         }) { action in
-            if let overview {
+            if let hostID = resolvedHostID {
                 switch action {
                 case let .edit(id):
-                    AgentWorkflowEditSheet(endpoint: endpoint, hostID: overview.hostID, definitionID: id, createAgent: createAgent, initialActiveRuns: overview.runs)
-                        .onAppear { navigation.registerInternalSheet(editSheetID, route: endpoint.id, blocksAutoDismiss: true) }
-                case let .start(id, expectedRevision):
+                    AgentWorkflowEditSheet(
+                        endpoint: endpoint,
+                        hostID: hostID,
+                        definitionID: id,
+                        createAgent: createAgent,
+                        initialActiveRuns: runsSnapshot
+                    )
+                    .onAppear { navigation.registerInternalSheet(editSheetID, route: endpoint.id, blocksAutoDismiss: true) }
+                case let .start(id, expectedRevision, prebindCurrentAgent):
                     AgentWorkflowStartView(
                         endpoint: endpoint,
-                        hostID: overview.hostID,
+                        hostID: hostID,
                         definitionID: id,
                         expectedRevision: expectedRevision,
                         createAgent: createAgent,
-                        initialActiveRuns: overview.runs,
+                        initialActiveRuns: runsSnapshot,
+                        preboundAgent: prebindCurrentAgent ? currentAgentTarget(hostID: hostID) : nil,
                         navigation: navigation,
                         openAgent: openAgent
                     )
@@ -307,10 +533,10 @@ struct AgentWorkflowAgentListView: View {
             navigation.unregisterInternalSheet(approvalSheetID)
             navigation.flushQueuedExternalNavigationIfClean()
         }) { item in
-            if let overview, let approvalID = item.run.summary.pendingApprovalID, let approval = item.run.approvals?[approvalID] {
-                AgentWorkflowApprovalView(endpoint: endpoint, hostID: overview.hostID, summary: item.run.summary, invocationID: approvalID, approval: approval) { updated in
+            if let hostID = resolvedHostID, let approvalID = item.run.summary.pendingApprovalID, let approval = item.run.approvals?[approvalID] {
+                AgentWorkflowApprovalView(endpoint: endpoint, hostID: hostID, summary: item.run.summary, invocationID: approvalID, approval: approval) { updated in
                     featuredRun = updated
-                    refreshGeneration += 1
+                    runRefreshGeneration += 1
                 }
                 .onAppear { navigation.registerInternalSheet(approvalSheetID, route: endpoint.id, blocksAutoDismiss: true) }
             }
@@ -345,11 +571,11 @@ struct AgentWorkflowAgentListView: View {
             navigation.unregisterInternalSheet(backgroundSheetID)
             navigation.flushQueuedExternalNavigationIfClean()
         }) { invocation in
-            if let run = featuredRun, let overview {
+            if let run = featuredRun, let hostID = resolvedHostID {
                 NavigationStack {
-                    AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: overview.hostID, runID: run.summary.id, invocationID: invocation.id, accepted: { updated in
+                    AgentWorkflowBackgroundResultView(endpoint: endpoint, hostID: hostID, runID: run.summary.id, invocationID: invocation.id, accepted: { updated in
                         featuredRun = updated
-                        refreshGeneration += 1
+                        runRefreshGeneration += 1
                     })
                 }
                 .onAppear { navigation.registerInternalSheet(backgroundSheetID, route: endpoint.id, blocksAutoDismiss: true) }
@@ -383,6 +609,7 @@ struct AgentWorkflowAgentListView: View {
             continuePrompt = nil
         }
         .onDisappear {
+            navigation.cancelPendingAutoOpenActiveRun(for: endpoint.id, pane: pane)
             navigation.unregisterInternalSheet(creationSheetID)
             navigation.unregisterInternalSheet(editSheetID)
             navigation.unregisterInternalSheet(approvalSheetID)
@@ -391,8 +618,10 @@ struct AgentWorkflowAgentListView: View {
         }
         .task(id: "\(scenePhase):\(endpoint.isConnected)") {
             guard scenePhase == .active, endpoint.isConnected else { return }
+            var initialAutoOpenTokenID = matchingAutoOpenToken?.id
             while !Task.isCancelled {
-                await refresh()
+                await refresh(autoOpenTokenID: initialAutoOpenTokenID)
+                initialAutoOpenTokenID = nil
                 do { try await clock.sleep(for: .seconds(5)) } catch { return }
             }
         }
@@ -405,52 +634,116 @@ struct AgentWorkflowAgentListView: View {
         }
     }
 
-    private func refresh() async {
-        guard !loading, !changing, continuePrompt == nil, pendingContinueRetry == nil, configurationAction == nil, reviewingBackgroundResult == nil, !showingNewWorkflowPicker, reviewingApprovalRun == nil else { return }
-        refreshGeneration += 1
-        let generation = refreshGeneration
-        loading = true
-        defer { loading = false }
+    private func refresh(autoOpenTokenID: UUID?) async {
+        async let runTask: Void = refreshCurrentRun(autoOpenTokenID: autoOpenTokenID)
+        async let catalogTask: Void = refreshCatalog()
+        _ = await (runTask, catalogTask)
+    }
+
+    private func refreshCurrentRun(autoOpenTokenID: UUID?, force: Bool = false) async {
+        guard force || !loadingRun, !changing, !hasActiveModal else { return }
+        runRefreshGeneration += 1
+        let generation = runRefreshGeneration
+        activeRunRefreshCount += 1
+        defer { activeRunRefreshCount -= 1 }
         do {
-            let value = try await endpoint.overview(hostID: overview?.hostID)
-            guard value.definitions.allSatisfy({ $0.agentIDs != nil }), value.runs.allSatisfy({ $0.agentIDs != nil }) else {
-                throw AgentWorkflowError("Update the Host to list this Agent's participating workflows.")
-            }
-            let agentID = AgentID(hostID: value.hostID, paneID: pane.paneID)
-            let runs = value.runs.filter { $0.agentIDs?.contains(agentID) == true }.sorted { $0.createdAt > $1.createdAt }
-            let selected = runs.first(where: { !$0.status.isTerminal }) ?? runs.first
-            let detail: AgentWorkflowRunState?
-            let bgIDs: [UUID]
-            if let selected {
-                let response = try await endpoint.request(.run(selected.id), hostID: value.hostID)
-                guard let state = response.run else {
-                    throw AgentWorkflowError("The Host did not return this workflow.")
-                }
-                detail = state
-                bgIDs = response.backgroundResultInvocationIDs ?? []
-            } else {
-                detail = nil
-                bgIDs = []
-            }
+            let response = try await endpoint.request(.terminal(pane), hostID: resolvedHostID)
             try Task.checkCancellation()
-            guard generation == refreshGeneration else { return }
-            featuredRun = detail
-            backgroundResultIDs = bgIDs
-            overview = value
-            error = nil
+            guard generation == runRefreshGeneration else { return }
+            featuredRun = response.run
+            featuredRunHostID = response.hostID
+            backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
+            hasLoadedRun = true
+            runError = nil
+            if let tokenID = autoOpenTokenID {
+                let canAutoOpen = !userInteractedSinceOpen
+                    && !changing
+                    && !hasActiveModal
+                    && navigation.isPresented
+                    && navigation.path.last == .agent(route: endpoint.id, pane: pane)
+                let consumed = navigation.consumePendingAutoOpenActiveRun(
+                    tokenID: tokenID,
+                    route: endpoint.id,
+                    pane: pane
+                )
+                if canAutoOpen, consumed, let activeRun = response.run, !activeRun.summary.status.isTerminal {
+                    navigation.applyNavigationImmediately(
+                        to: navigation.path + [.run(route: endpoint.id, hostID: response.hostID, id: activeRun.summary.id)]
+                    )
+                }
+            }
         } catch is CancellationError {
             // Navigation and connection changes cancel the old read.
         } catch {
-            if !Task.isCancelled, generation == refreshGeneration {
-                self.error = error.localizedDescription
+            if !Task.isCancelled, generation == runRefreshGeneration {
+                hasLoadedRun = true
+                runError = error.localizedDescription
+                if let tokenID = autoOpenTokenID {
+                    _ = navigation.consumePendingAutoOpenActiveRun(
+                        tokenID: tokenID,
+                        route: endpoint.id,
+                        pane: pane
+                    )
+                }
+            }
+        }
+    }
+
+    private func refreshCatalog() async {
+        guard !loadingCatalog, !changing, !hasActiveModal else { return }
+        catalogRefreshGeneration += 1
+        let generation = catalogRefreshGeneration
+        activeCatalogRefreshCount += 1
+        defer { activeCatalogRefreshCount -= 1 }
+
+        if let knownHostID = resolvedHostID {
+            async let configsTask: UUID? = fetchConfigurations(hostID: knownHostID, generation: generation)
+            async let runsTask: Void = fetchRunsSnapshot(hostID: knownHostID, generation: generation)
+            _ = await (configsTask, runsTask)
+        } else if let loadedHostID = await fetchConfigurations(hostID: nil, generation: generation) {
+            await fetchRunsSnapshot(hostID: loadedHostID, generation: generation)
+        }
+    }
+
+    @discardableResult
+    private func fetchConfigurations(hostID: UUID?, generation: Int) async -> UUID? {
+        do {
+            let loaded = try await endpoint.configurations(hostID: hostID)
+            try Task.checkCancellation()
+            guard generation == catalogRefreshGeneration else { return nil }
+            catalogHostID = loaded.hostID
+            definitions = loaded.items
+            catalogError = nil
+            return loaded.hostID
+        } catch is CancellationError {
+            return nil
+        } catch {
+            if !Task.isCancelled, generation == catalogRefreshGeneration {
+                catalogError = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    private func fetchRunsSnapshot(hostID: UUID, generation: Int) async {
+        do {
+            let loadedRuns = try await endpoint.runs(hostID: hostID)
+            try Task.checkCancellation()
+            guard generation == catalogRefreshGeneration else { return }
+            runsSnapshot = loadedRuns
+        } catch is CancellationError {
+            // Navigation and connection changes cancel the old read.
+        } catch {
+            if !Task.isCancelled, generation == catalogRefreshGeneration {
+                runsSnapshot = nil
             }
         }
     }
 
     private func change() {
-        guard !changing, let run = featuredRun, let overview else { return }
+        guard !changing, let run = featuredRun, let hostID = resolvedHostID else { return }
         if run.summary.status == .paused {
-            if backgroundResultIDs.isEmpty, let confirmation = run.retryConfirmation(hostID: overview.hostID) {
+            if backgroundResultIDs.isEmpty, let confirmation = run.retryConfirmation(hostID: hostID) {
                 pendingContinueRetry = confirmation
                 return
             }
@@ -458,14 +751,14 @@ struct AgentWorkflowAgentListView: View {
             return
         }
         changing = true
-        refreshGeneration += 1
+        runRefreshGeneration += 1
         Task {
             do {
-                featuredRun = try await endpoint.setWorkflowPaused(run.summary.status != .paused, runID: run.summary.id, hostID: overview.hostID)
-                error = nil
+                featuredRun = try await endpoint.setWorkflowPaused(run.summary.status != .paused, runID: run.summary.id, hostID: hostID)
+                runError = nil
             } catch { controlError = error.localizedDescription }
             changing = false
-            await refresh()
+            await refresh(autoOpenTokenID: nil)
         }
     }
 
@@ -475,22 +768,22 @@ struct AgentWorkflowAgentListView: View {
         authorizationExpiresAt: Date? = nil,
         confirmedRetry: AgentWorkflowRetryConfirmation? = nil
     ) {
-        guard !changing, let run = featuredRun, let overview else { return }
-        if let confirmedRetry, confirmedRetry.hostID != overview.hostID || confirmedRetry.runID != run.summary.id {
-            if let fresh = run.retryConfirmation(hostID: overview.hostID) {
+        guard !changing, let run = featuredRun, let hostID = resolvedHostID else { return }
+        if let confirmedRetry, confirmedRetry.hostID != hostID || confirmedRetry.runID != run.summary.id {
+            if let fresh = run.retryConfirmation(hostID: hostID) {
                 pendingContinueRetry = fresh
             }
             return
         }
         changing = true
-        refreshGeneration += 1
+        runRefreshGeneration += 1
         let pinnedRevision = fromPrompt?.expectedRevision ?? (run.requiresRoundLimitIncreaseToContinue ? run.summary.revision : nil)
         Task {
             defer { changing = false }
             do {
                 let response = try await endpoint.continueWorkflow(
                     runID: run.summary.id,
-                    hostID: overview.hostID,
+                    hostID: hostID,
                     expectedRevision: pinnedRevision,
                     roundLimit: roundLimit,
                     authorizationExpiresAt: authorizationExpiresAt,
@@ -501,7 +794,7 @@ struct AgentWorkflowAgentListView: View {
                 featuredRun = response.run
                 backgroundResultIDs = response.backgroundResultInvocationIDs ?? []
                 controlError = nil
-                error = nil
+                runError = nil
                 if let invocation = response.backgroundResultInvocation {
                     continuePrompt = nil
                     reviewingBackgroundResult = invocation
@@ -524,12 +817,12 @@ struct AgentWorkflowAgentListView: View {
                         controlError = AgentWorkflowEndpoint.staleContinueMessage(for: updated)
                     } else if updated.summary.requiresActionReview {
                         controlError = "Open the workflow and review the protected action."
-                    } else if let freshRetry = updated.retryConfirmation(hostID: overview.hostID), freshRetry != confirmedRetry {
+                    } else if let freshRetry = updated.retryConfirmation(hostID: hostID), freshRetry != confirmedRetry {
                         pendingContinueRetry = freshRetry
                     } else if
                         let prompt = AgentWorkflowContinuePrompt.make(
                             from: updated,
-                            hostID: overview.hostID,
+                            hostID: hostID,
                             requestedRoundLimit: roundLimit,
                             confirmedRetry: confirmedRetry,
                             now: now()
@@ -558,7 +851,7 @@ struct AgentWorkflowAgentListView: View {
                         continuePrompt = nil
                         if
                             let latestRun = latest.run,
-                            let freshRetry = latestRun.retryConfirmation(hostID: overview.hostID),
+                            let freshRetry = latestRun.retryConfirmation(hostID: hostID),
                             freshRetry != confirmedRetry {
                             pendingContinueRetry = freshRetry
                         } else {

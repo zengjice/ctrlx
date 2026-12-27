@@ -1668,7 +1668,7 @@
                         } else {
                             workflowNavigation.map { navigation in
                                 {
-                                    navigation.open(for: identity, route: host.id)
+                                    navigation.open(for: identity, route: host.id, autoOpenActiveRun: true)
                                     isKeyboardActive = false
                                 }
                             }

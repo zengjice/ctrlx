@@ -32,6 +32,7 @@ struct AgentWorkflowStartView: View {
     var createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)?
     var initialActiveRuns: [AgentWorkflowRunSummary]?
     var initialInputOverride: AgentWorkflowInput?
+    var preboundAgent: AgentWorkflowTarget?
     var sourceRunID: UUID?
     var fromSplitSidebar = false
     var presentationStyle: PresentationStyle = .sheet
@@ -43,6 +44,10 @@ struct AgentWorkflowStartView: View {
     @Environment(\.agentWorkflowNow) private var now
     @State private var definition: AgentWorkflowDefinition?
     @State private var savedDefinition: AgentWorkflowDefinition?
+    @State private var initialPreparedDefinition: AgentWorkflowDefinition?
+    @State private var initialPreparedUnfilledRoleIDs: Set<UUID> = []
+    @State private var blockedByPrebindConflict = false
+    @State private var didPreloadOccupancyInInitialLoad = false
     @State private var savedInitialInput = AgentWorkflowInput()
     @State private var taskInputModified = false
     @State private var modifiedRoleIDs: Set<UUID> = []
@@ -106,6 +111,7 @@ struct AgentWorkflowStartView: View {
         createAgent: ((UUID) async throws -> AgentWorkflowAgentCreation)? = nil,
         initialActiveRuns: [AgentWorkflowRunSummary]? = nil,
         initialInputOverride: AgentWorkflowInput? = nil,
+        preboundAgent: AgentWorkflowTarget? = nil,
         sourceRunID: UUID? = nil,
         fromSplitSidebar: Bool = false,
         presentationStyle: PresentationStyle = .sheet,
@@ -120,6 +126,7 @@ struct AgentWorkflowStartView: View {
         self.createAgent = createAgent
         self.initialActiveRuns = initialActiveRuns
         self.initialInputOverride = initialInputOverride
+        self.preboundAgent = preboundAgent
         self.sourceRunID = sourceRunID
         self.fromSplitSidebar = fromSplitSidebar
         self.presentationStyle = presentationStyle
@@ -145,6 +152,10 @@ struct AgentWorkflowStartView: View {
         pendingStart == nil && !unfilledRoleIDs.isEmpty
     }
 
+    private var blocksStartForPrebindConflict: Bool {
+        pendingStart == nil && blockedByPrebindConflict
+    }
+
     private var rolesModifiedFromSaved: Bool {
         guard let definition, let savedDefinition else { return false }
         return definition.agentTargets != savedDefinition.agentTargets
@@ -152,12 +163,21 @@ struct AgentWorkflowStartView: View {
             || !unfilledRoleIDs.isEmpty
     }
 
+    private var rolesModifiedFromInitial: Bool {
+        guard let definition else { return false }
+        let baseline = initialPreparedDefinition ?? savedDefinition
+        guard let baseline else { return false }
+        return definition.agentTargets != baseline.agentTargets
+            || definition.agentLaunchSpecs != baseline.agentLaunchSpecs
+            || unfilledRoleIDs != initialPreparedUnfilledRoleIDs
+    }
+
     private var hasUncommittedDraftChanges: Bool {
         guard definition != nil else { return !importedIDs.isEmpty }
         return taskInputModified
             || input != savedInitialInput
             || !importedIDs.isEmpty
-            || rolesModifiedFromSaved
+            || rolesModifiedFromInitial
             || expiresAtModified
     }
 
@@ -295,6 +315,7 @@ struct AgentWorkflowStartView: View {
             || blocksInitialStartForNewAgent
             || blocksStartForDirectoryMismatch
             || blocksStartForUnassignedRoles
+            || blocksStartForPrebindConflict
     }
 
     private var usePopoverPicker: Bool {
@@ -636,6 +657,10 @@ struct AgentWorkflowStartView: View {
             }
             .task(id: "\(definition?.agents.isEmpty ?? true):\(occupancyRefreshRequest)") {
                 guard definition?.agents.isEmpty == false else { return }
+                if occupancyRefreshRequest == 0, didPreloadOccupancyInInitialLoad {
+                    didPreloadOccupancyInInitialLoad = false
+                    return
+                }
                 await refreshOccupancy()
             }
             .task(id: "\(loadRetry):\(reloadToken)") {
@@ -1054,6 +1079,24 @@ struct AgentWorkflowStartView: View {
                 }
             }
 
+            if blockedByPrebindConflict, pendingStart == nil {
+                HStack(spacing: 8) {
+                    Text("This Agent is bound to an unused role in the saved configuration. Edit the workflow to reassign it.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("workflow-start-prebind-conflict-notice")
+                    Spacer(minLength: 4)
+                    Button("Use saved roles") {
+                        resetRoleAssignments()
+                        blockedByPrebindConflict = false
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(busy || importing || isDiscardingDraft)
+                    .accessibilityIdentifier("workflow-start-use-saved-roles")
+                }
+            }
+
             if let roomFillNotice {
                 HStack(spacing: 8) {
                     Text(roomFillNotice)
@@ -1112,10 +1155,14 @@ struct AgentWorkflowStartView: View {
             roomFillNotice = "Agent availability is still being verified. Choose Agents manually or retry."
             return
         case let .planned(plan):
+            let previous = updated
             roleEditGeneration &+= 1
             createdAgent = nil
             creatingRoleID = nil
-            AgentWorkflowRoleMatcher.apply(plan, to: &updated)
+            AgentWorkflowRoleMatcher.apply(plan, to: &updated, instances: instances)
+            if blockedByPrebindConflict, entryRoleBindingChanged(from: previous, to: updated) {
+                blockedByPrebindConflict = false
+            }
             definition = updated
             selectedRoomID = room.id
             unfilledRoleIDs = Set(plan.unfilledRoleIDs)
@@ -1169,6 +1216,7 @@ struct AgentWorkflowStartView: View {
             roomID: latestRoom.id,
             generation: ticket.generation
         )
+        let previous = updated
         let outcome = AgentWorkflowRoleMatcher.applyAutoCreateRemaining(
             ticket: resolvedTicket,
             currentRoomID: selectedRoomID,
@@ -1184,6 +1232,9 @@ struct AgentWorkflowStartView: View {
         createdAgent = nil
         creatingRoleID = nil
         roleEditGeneration &+= 1
+        if blockedByPrebindConflict, entryRoleBindingChanged(from: previous, to: updated) {
+            blockedByPrebindConflict = false
+        }
         definition = updated
         unfilledRoleIDs = outcome.stillUnfilled
         reconcileModifiedRoleIDs()
@@ -1199,11 +1250,14 @@ struct AgentWorkflowStartView: View {
     }
 
     private func swapActiveRoles() {
-        guard var updated = definition, pendingStart == nil else { return }
+        guard let previous = definition, var updated = definition, pendingStart == nil else { return }
         guard AgentWorkflowRoleMatcher.swapTwoActiveRoles(in: &updated) else { return }
         roleEditGeneration &+= 1
         createdAgent = nil
         creatingRoleID = nil
+        if blockedByPrebindConflict, entryRoleBindingChanged(from: previous, to: updated) {
+            blockedByPrebindConflict = false
+        }
         definition = updated
         // Recompute unfilled roles and actual delta against savedDefinition cleanly after swap.
         unfilledRoleIDs = Set(AgentWorkflowRoleMatcher.unassignedActiveRoleIDs(in: updated, instances: instances))
@@ -1380,6 +1434,9 @@ struct AgentWorkflowStartView: View {
         roomFillNotice = nil
         roomFillUnavailableEngineNotice = nil
         unfilledRoleIDs.removeAll()
+        initialPreparedDefinition = nil
+        initialPreparedUnfilledRoleIDs.removeAll()
+        blockedByPrebindConflict = false
         expiresAt = Date().addingTimeInterval(86_400)
         expiresAtModified = false
         startRejection = nil
@@ -1614,8 +1671,66 @@ struct AgentWorkflowStartView: View {
             let metadata = try await endpoint.attachments(Array(attachmentIDs), hostID: hostID)
             try Task.checkCancellation()
 
+            var preloadedInstances: [AgentWorkflowInstance]?
+            var preloadedInstancesError: String?
+            var preloadedOccupancy: AgentWorkflowOccupancy?
+            var didAttemptPreloadInstances = false
+            let shouldPreloadInstancesForPrebind = preboundAgent != nil
+                && !value.agents.isEmpty
+                && !presentationStyle.isEmbedded
+                && navigation.unconfirmedStartStore.draft(for: draftKey)?.hasUnconfirmedStart != true
+            let shouldPreloadInstancesForLegacyDraft = !shouldPreloadInstancesForPrebind
+                && value.usesRoles != true
+                && !value.agents.isEmpty
+                && !hasLoadedInstances
+                && preFetchDraft != nil
+            if shouldPreloadInstancesForPrebind {
+                didAttemptPreloadInstances = true
+                async let instancesResult: Result<[AgentWorkflowInstance], Error> = {
+                    do {
+                        return .success(try await endpoint.instances(hostID: hostID))
+                    } catch {
+                        return .failure(error)
+                    }
+                }()
+                async let runsResult: Result<[AgentWorkflowRunSummary], Error> = {
+                    do {
+                        return .success(try await endpoint.runs(hostID: hostID))
+                    } catch {
+                        return .failure(error)
+                    }
+                }()
+                let (loadedInstances, loadedRuns) = await (instancesResult, runsResult)
+                try Task.checkCancellation()
+                switch loadedInstances {
+                case let .success(values):
+                    preloadedInstances = values
+                case let .failure(error):
+                    if error is CancellationError { throw CancellationError() }
+                    preloadedInstancesError = error.localizedDescription
+                }
+                switch loadedRuns {
+                case let .success(runs):
+                    preloadedOccupancy = AgentWorkflowOccupancy(runs: runs)
+                case let .failure(error):
+                    if error is CancellationError { throw CancellationError() }
+                    preloadedOccupancy = .unknown
+                }
+            } else if shouldPreloadInstancesForLegacyDraft {
+                didAttemptPreloadInstances = true
+                do {
+                    let values = try await endpoint.instances(hostID: hostID)
+                    try Task.checkCancellation()
+                    preloadedInstances = values
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    preloadedInstancesError = error.localizedDescription
+                }
+            }
+
             // Re-evaluate live form state and shared unconfirmed starts AFTER all awaits
-            // so delayed attachment metadata can never overwrite edits or starts made in-flight.
+            // so delayed attachment metadata or catalog reads can never overwrite edits or starts made in-flight.
             if unresolvedPendingStart != nil {
                 for item in metadata {
                     attachments[item.id] = item
@@ -1645,26 +1760,45 @@ struct AgentWorkflowStartView: View {
             let shouldRestoreInput = persisted.map { $0.taskInputModified || !$0.importedIDs.isEmpty || $0.hasUnconfirmedStart } ?? false
 
             isRestoringState = true
-            savedDefinition = value
+            if let preloadedInstances {
+                instances = preloadedInstances
+                hasLoadedInstances = true
+                agentError = nil
+            } else if let preloadedInstancesError {
+                agentError = preloadedInstancesError
+            }
+            if let preloadedOccupancy {
+                occupancyGeneration += 1
+                occupancy = preloadedOccupancy
+                didPreloadOccupancyInInitialLoad = true
+            } else {
+                didPreloadOccupancyInInitialLoad = false
+            }
+            let resolvedSaved = (value.usesRoles != true && hasLoadedInstances) ? value.resolvingAgents(in: instances) : value
+            savedDefinition = resolvedSaved
             savedInitialInput = effectiveInput
             if let persisted {
                 let draftModifiedRoles = persisted.hasUnconfirmedStart
-                    ? persisted.modifiedRoleIDs.union(Set(value.agents.map(\.id)))
+                    ? persisted.modifiedRoleIDs.union(Set(resolvedSaved.agents.map(\.id)))
                     : persisted.modifiedRoleIDs
                 let mergedRoles = AgentWorkflowRoleMatcher.mergeDraftRoles(
                     draftTargets: draftModifiedRoles.isEmpty ? nil : persisted.roleTargets,
                     draftLaunchSpecs: draftModifiedRoles.isEmpty ? nil : persisted.roleLaunchSpecs,
                     modifiedRoleIDs: draftModifiedRoles,
                     unfilledRoleIDs: persisted.unfilledRoleIDs,
-                    into: value
+                    into: resolvedSaved,
+                    instances: hasLoadedInstances ? instances : []
                 )
                 definition = mergedRoles.definition
+                initialPreparedDefinition = nil
+                initialPreparedUnfilledRoleIDs = []
+                blockedByPrebindConflict = false
                 unfilledRoleIDs = mergedRoles.unfilledRoleIDs
                 modifiedRoleIDs = persisted.modifiedRoleIDs
-                    .intersection(Set(value.agents.map(\.id)))
+                    .intersection(Set(resolvedSaved.agents.map(\.id)))
                     .filter { roleID in
-                        mergedRoles.definition.agentTargets?[roleID] != value.agentTargets?[roleID]
-                            || mergedRoles.definition.launchSpec(for: roleID) != value.launchSpec(for: roleID)
+                        mergedRoles.definition.agentTargets?[roleID] != resolvedSaved.agentTargets?[roleID]
+                            || mergedRoles.definition.launchSpec(for: roleID) != resolvedSaved.launchSpec(for: roleID)
                             || mergedRoles.unfilledRoleIDs.contains(roleID)
                     }
                 input = shouldRestoreInput ? persisted.input : effectiveInput
@@ -1685,9 +1819,46 @@ struct AgentWorkflowStartView: View {
                 }
                 pendingStart = persisted.pendingStart
                 attachments = persisted.attachments
+            } else if let preboundAgent, !resolvedSaved.agents.isEmpty {
+                let prebound = AgentWorkflowRoleMatcher.prebindForAgent(
+                    definition: resolvedSaved,
+                    target: preboundAgent,
+                    instances: instances,
+                    occupancy: occupancy,
+                    sessions: launchCatalog?.sessions ?? [],
+                    homeDirectory: endpoint.hostHomeDirectory
+                )
+                roleEditGeneration &+= 1
+                definition = prebound.definition
+                initialPreparedDefinition = prebound.definition
+                unfilledRoleIDs = Set(prebound.unfilledRoleIDs)
+                initialPreparedUnfilledRoleIDs = Set(prebound.unfilledRoleIDs)
+                blockedByPrebindConflict = prebound.blockedByInactiveRoleConflict
+                reconcileModifiedRoleIDs()
+                input = effectiveInput
+                taskInputModified = false
+                importedIDs = []
+                selectedRoomID = prebound.blockedByInactiveRoleConflict ? nil : prebound.matchedRoom?.id
+                if prebound.blockedByInactiveRoleConflict {
+                    roomFillNotice = nil
+                } else if !prebound.unfilledRoleIDs.isEmpty {
+                    let count = prebound.unfilledRoleIDs.count
+                    roomFillNotice = "\(count) role(s) still need an Agent. Choose an Agent, Auto-create remaining, or Reset."
+                } else if !prebound.matchedPeerRoleIDs.isEmpty, let room = prebound.matchedRoom {
+                    roomFillNotice = "Using this Agent and matched peer role(s) in \(room.name)."
+                } else {
+                    roomFillNotice = nil
+                }
+                roomFillUnavailableEngineNotice = nil
+                expiresAtModified = false
+                pendingStart = nil
+                attachments = [:]
             } else {
                 roleEditGeneration &+= 1
-                definition = value
+                definition = resolvedSaved
+                initialPreparedDefinition = nil
+                initialPreparedUnfilledRoleIDs = []
+                blockedByPrebindConflict = false
                 input = effectiveInput
                 taskInputModified = false
                 modifiedRoleIDs = []
@@ -1706,9 +1877,9 @@ struct AgentWorkflowStartView: View {
             isRestoringState = false
             syncActiveStartDraft()
             syncInternalSheetRegistration()
-            if value.agents.isEmpty {
+            if resolvedSaved.agents.isEmpty {
                 hasLoadedInstances = true
-            } else {
+            } else if !didAttemptPreloadInstances {
                 _ = await refreshInstances(clearingDirectoryRejection: false)
             }
         } catch {
@@ -1733,6 +1904,67 @@ struct AgentWorkflowStartView: View {
                 savedDefinition = resolvedSaved
                 if definition == saved {
                     definition = resolvedSaved
+                } else if var current = definition {
+                    var updatedUntouchedLegacyRoles = false
+                    var resolvedConflict = false
+                    for role in current.agents {
+                        guard
+                            !modifiedRoleIDs.contains(role.id),
+                            !unfilledRoleIDs.contains(role.id),
+                            current.agentTargets?[role.id] == nil,
+                            current.launchSpec(for: role.id) == nil,
+                            let resolvedTarget = resolvedSaved.agentTargets?[role.id] else { continue }
+                        let otherOwners = current.agents.filter { other in
+                            guard other.id != role.id else { return false }
+                            let otherAgentID = current.agentTargets?[other.id]?.agentID
+                                ?? current.instance(for: other.id, in: values)?.agentID
+                            return otherAgentID == resolvedTarget.agentID
+                        }
+                        if otherOwners.isEmpty {
+                            current.bind(resolvedTarget, to: role.id)
+                            updatedUntouchedLegacyRoles = true
+                        } else {
+                            let collidingModified = otherOwners.filter { modifiedRoleIDs.contains($0.id) }
+                            if collidingModified.count == otherOwners.count {
+                                for colliding in collidingModified {
+                                    AgentWorkflowRoleMatcher.clearAssignment(for: colliding.id, in: &current)
+                                    if current.agentInstanceIDs.contains(colliding.id) {
+                                        unfilledRoleIDs.insert(colliding.id)
+                                    }
+                                }
+                                if !unfilledRoleIDs.isEmpty, current.usesRoles != true {
+                                    current.rememberTargets(from: values)
+                                    for unfilledID in unfilledRoleIDs {
+                                        AgentWorkflowRoleMatcher.clearAssignment(for: unfilledID, in: &current)
+                                    }
+                                    current.usesRoles = true
+                                }
+                                current.bind(resolvedTarget, to: role.id)
+                                updatedUntouchedLegacyRoles = true
+                                resolvedConflict = true
+                            } else if current.agentInstanceIDs.contains(role.id) {
+                                unfilledRoleIDs.insert(role.id)
+                                if current.usesRoles != true {
+                                    current.rememberTargets(from: values)
+                                    for unfilledID in unfilledRoleIDs {
+                                        AgentWorkflowRoleMatcher.clearAssignment(for: unfilledID, in: &current)
+                                    }
+                                    current.usesRoles = true
+                                }
+                                updatedUntouchedLegacyRoles = true
+                            }
+                        }
+                    }
+                    if updatedUntouchedLegacyRoles {
+                        definition = current
+                        reconcileModifiedRoleIDs()
+                        if resolvedConflict {
+                            roomFillNotice = "A configuration update assigned the same Agent to another role. Choose a different Agent or Reset before starting."
+                        }
+                    }
+                }
+                if initialPreparedDefinition == saved {
+                    initialPreparedDefinition = resolvedSaved
                 }
             }
             if let target = createdAgent, let instance = values.first(where: { target.matches($0) }) {
@@ -1820,8 +2052,22 @@ struct AgentWorkflowStartView: View {
         }
     }
 
+    private func entryRoleBindingChanged(
+        from previous: AgentWorkflowDefinition,
+        to updated: AgentWorkflowDefinition
+    ) -> Bool {
+        guard let entryRoleID = AgentWorkflowRoleMatcher.entryRoleID(in: updated) else { return false }
+        let previousAgentID = previous.instance(for: entryRoleID, in: instances)?.agentID
+            ?? previous.agentTargets?[entryRoleID]?.agentID
+        let currentAgentID = updated.instance(for: entryRoleID, in: instances)?.agentID
+            ?? updated.agentTargets?[entryRoleID]?.agentID
+        let previousSpec = previous.launchSpec(for: entryRoleID)
+        let currentSpec = updated.launchSpec(for: entryRoleID)
+        return previousAgentID != currentAgentID || previousSpec != currentSpec
+    }
+
     private func updateRoleAssignment(for roleID: UUID, _ mutate: (inout AgentWorkflowDefinition) -> Void) {
-        guard var updated = definition else { return }
+        guard let previous = definition, var updated = definition else { return }
         roleEditGeneration &+= 1
         if creatingRoleID == roleID {
             createdAgent = nil
@@ -1832,12 +2078,16 @@ struct AgentWorkflowStartView: View {
         mutate(&updated)
         let currentAgentID = updated.instance(for: roleID, in: instances)?.agentID ?? updated.agentTargets?[roleID]?.agentID
         let currentSpec = updated.launchSpec(for: roleID)
+        let bindingChanged = previousAgentID != currentAgentID || previousSpec != currentSpec
         definition = updated
+        if blockedByPrebindConflict, entryRoleBindingChanged(from: previous, to: updated) {
+            blockedByPrebindConflict = false
+        }
         if updated.agentTargets?[roleID] != nil || updated.launchSpec(for: roleID) != nil {
             unfilledRoleIDs.remove(roleID)
         }
         reconcileModifiedRoleIDs()
-        if previousAgentID != currentAgentID || previousSpec != currentSpec {
+        if bindingChanged {
             startRejection = nil
             rejectedDirectoryFallback = nil
             confirmedDirectoryFingerprint = nil

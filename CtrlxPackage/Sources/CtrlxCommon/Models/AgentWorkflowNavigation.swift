@@ -382,7 +382,13 @@ final public class AgentWorkflowNavigation {
 
     public let unconfirmedStartStore: AgentWorkflowUnconfirmedStartStore
     public var path: [Destination] = []
-    public var isPresented = false
+    public var isPresented = false {
+        didSet {
+            if !isPresented {
+                pendingAutoOpenActiveRun = nil
+            }
+        }
+    }
     public var configurationPresentation: ConfigurationPresentation = .quickStart
     public var pendingTaskFocus: TaskFocusRequest?
     private var nextTaskFocusID = 0
@@ -395,6 +401,22 @@ final public class AgentWorkflowNavigation {
     /// True while an approved draft discard (`discardAttachments` cleanup) is in flight.
     /// Locks form edits and blocks duplicate navigation/close actions until cleanup settles.
     public private(set) var isDiscardingActiveDraft = false
+    public struct AutoOpenActiveRunToken: Equatable, Sendable {
+        public let id: UUID
+        public let route: String
+        public let pane: WorkspacePaneIdentity
+
+        public init(id: UUID = UUID(), route: String, pane: WorkspacePaneIdentity) {
+            self.id = id
+            self.route = route
+            self.pane = pane
+        }
+    }
+
+    /// One-shot auto-open token minted when the user taps an Agent's toolbar Workflow
+    /// button. Consumed on the first `.terminal(pane)` check or cancelled immediately on
+    /// any user interaction or navigation so delayed responses never hijack the panel.
+    public private(set) var pendingAutoOpenActiveRun: AutoOpenActiveRunToken?
     public var activeInternalSheets: [UUID: Bool] = [:]
     private var internalSheetRoutes: [UUID: String] = [:]
     public private(set) var activeSheetStartDrafts: [UUID: ActiveSheetStartDraft] = [:]
@@ -1191,6 +1213,7 @@ final public class AgentWorkflowNavigation {
         focusTaskInput: Bool = false
     ) {
         let destinationChanged = path.last != newPath.last
+        pendingAutoOpenActiveRun = nil
         path = newPath
         if activeStartDraft?.isPromotedRemovedHostDraft != true {
             returnHostRouteAfterPromotedDraft = nil
@@ -1403,8 +1426,33 @@ final public class AgentWorkflowNavigation {
         )
     }
 
-    public func open(for pane: WorkspacePaneIdentity, route: String) {
+    public func open(for pane: WorkspacePaneIdentity, route: String, autoOpenActiveRun: Bool = false) {
         applyNavigationImmediately(to: [.host(route), .agent(route: route, pane: pane)])
+        pendingAutoOpenActiveRun = autoOpenActiveRun
+            ? AutoOpenActiveRunToken(route: route, pane: pane)
+            : nil
+    }
+
+    public func cancelPendingAutoOpenActiveRun(for route: String? = nil, pane: WorkspacePaneIdentity? = nil) {
+        guard let token = pendingAutoOpenActiveRun else { return }
+        if let route, token.route != route { return }
+        if let pane, token.pane != pane { return }
+        pendingAutoOpenActiveRun = nil
+    }
+
+    @discardableResult
+    public func consumePendingAutoOpenActiveRun(
+        tokenID: UUID,
+        route: String,
+        pane: WorkspacePaneIdentity
+    ) -> Bool {
+        guard
+            let token = pendingAutoOpenActiveRun,
+            token.id == tokenID,
+            token.route == route,
+            token.pane == pane else { return false }
+        pendingAutoOpenActiveRun = nil
+        return true
     }
 
     func startRun(
@@ -1646,7 +1694,7 @@ public enum IOSWorkflowTabRouting {
     ) {
         sheetNavigation.dismissQueuedExternalNavigation()
         sheetNavigation.readyExternalNotificationHandoff = nil
-        sheetNavigation.open(for: pane, route: route)
+        sheetNavigation.open(for: pane, route: route, autoOpenActiveRun: true)
     }
 
     public static func completeAgentSheetAllWorkflows(

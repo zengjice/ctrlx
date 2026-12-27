@@ -62,6 +62,11 @@
                 #expect(request.expectedHostID == nil || request.expectedHostID == hostID)
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
+                case .terminal:
+                    let matches = runs.reversed().filter { $0.instances.contains { $0.workspacePane.isSamePane(as: a.workspacePane) } }
+                    if let selected = matches.first(where: { !$0.status.isTerminal }) ?? matches.first {
+                        response.run = .init(selected, currentInstances: instances)
+                    }
                 case .definitions:
                     reads += 1
                     response.definitions = .init(items: definitions.map { .init($0, includingAgents: mode != "legacy") }, nextOffset: nil)
@@ -73,8 +78,8 @@
                     }
                     response.run = .init(found, currentInstances: instances)
                 case let .definition(id):
-                    #expect(id == primary.id)
-                    response.definition = primary
+                    #expect(id == primary.id || id == unrelated.id)
+                    response.definition = id == unrelated.id ? unrelated : primary
                 case .catalog: response.instances = .init(items: instances, nextOffset: nil)
                 case .launchCatalog: break
                 case let .save(definition, expectedRevision, _):
@@ -101,13 +106,21 @@
             window.contentView = hosting
             window.orderBack(nil)
             defer { window.close() }
+            let primaryID = "workflow-agent-start-\(primary.id)", secondaryID = "workflow-agent-start-\(secondary.id)", unrelatedID = "workflow-agent-start-\(unrelated.id)"
+            try await waitUntil {
+                element(primaryID, in: window) != nil
+                    && element(secondaryID, in: window) != nil
+                    && element(unrelatedID, in: window) != nil
+            }
             if mode == "legacy" {
-                try await waitUntil { element("Update the Host to list this Agent's participating workflows.", in: window, attributeName: "accessibilityValue") != nil }
-                #expect(element("workflow-agent-start-\(primary.id)", in: window) == nil && starts == 0)
+                // Legacy Hosts omit `agentIDs` on list items, but `.terminal(pane)` still resolves
+                // the current run and all Host workflows remain available to start.
+                #expect(element("workflow-agent-recent-\(active.id)", in: window) != nil)
+                #expect(try isEnabled(#require(element(primaryID, in: window))))
+                #expect(try isEnabled(#require(element(unrelatedID, in: window))))
+                #expect(starts == 0)
                 return
             }
-            let primaryID = "workflow-agent-start-\(primary.id)", secondaryID = "workflow-agent-start-\(secondary.id)"
-            try await waitUntil { element(primaryID, in: window) != nil && element(secondaryID, in: window) != nil }
             hosting.layoutSubtreeIfNeeded()
             func buttonFrame(_ identifier: String) throws -> CGRect {
                 let button = try #require(element(identifier, in: window))
@@ -115,24 +128,34 @@
                 let implementation = try #require(button.method(for: selector))
                 return unsafeBitCast(implementation, to: (@convention(c) (AnyObject, Selector) -> CGRect).self)(button, selector)
             }
-            let primaryFrame = try buttonFrame(primaryID), secondaryFrame = try buttonFrame(secondaryID)
-            #expect(primaryFrame.height >= 44 && secondaryFrame.height >= 44)
-            #expect(!primaryFrame.intersects(secondaryFrame), "Adjacent workflow rows must fully contain their start buttons")
+            let primaryFrame = try buttonFrame(primaryID), secondaryFrame = try buttonFrame(secondaryID), unrelatedFrame = try buttonFrame(unrelatedID)
+            let primaryEditFrame = try buttonFrame("workflow-agent-edit-\(primary.id)"), secondaryEditFrame = try buttonFrame("workflow-agent-edit-\(secondary.id)")
+            #expect(primaryEditFrame.height >= 44 && secondaryEditFrame.height >= 44)
+            #expect(!primaryEditFrame.intersects(secondaryEditFrame), "Adjacent workflow rows must fully contain their edit buttons")
+            // Assigned workflows appear before unrelated Host workflows.
+            #expect(primaryFrame.minY > unrelatedFrame.minY || primaryFrame.maxY > unrelatedFrame.maxY)
             let occupied = ["running", "paused", "finishing"].contains(mode)
-            // AC1 + D1: Start button stays enabled in Participating workflows across all active-run modes,
-            // showing non-blocking status hints instead of "Start unavailable".
+            // Start row stays enabled across all active-run modes, showing non-blocking status hints.
             #expect(try isEnabled(#require(element(primaryID, in: window))))
             #expect(try isEnabled(#require(element(secondaryID, in: window))))
+            #expect(try isEnabled(#require(element(unrelatedID, in: window))))
             #expect(!containsText("Start unavailable", in: window))
-            let primaryRow = try #require(element("workflow-agent-edit-\(primary.id)", in: window))
-            let secondaryRow = try #require(element("workflow-agent-edit-\(secondary.id)", in: window))
+            let primaryRow = try #require(element(primaryID, in: window))
+            let secondaryRow = try #require(element(secondaryID, in: window))
+            let unrelatedRow = try #require(element(unrelatedID, in: window))
+            let foreignRow = try #require(element("workflow-agent-start-\(foreign.id)", in: window))
+            #expect(containsText("Assigned", in: primaryRow))
+            #expect(containsText("Assigned", in: secondaryRow))
+            #expect(!containsText("Assigned", in: unrelatedRow))
+            #expect(!containsText("Assigned", in: foreignRow))
             if occupied {
-                #expect(containsText("Default Agent in use · \(active.status.title)", in: primaryRow))
+                #expect(containsText("Active run · \(active.status.title)", in: primaryRow))
                 #expect(containsText("Default Agent in use by Primary workflow · \(active.status.title)", in: secondaryRow))
             } else if mode == "shared-agent" {
                 #expect(containsText("1 steps", in: primaryRow))
                 #expect(!containsText("Default Agent in use", in: primaryRow))
                 #expect(containsText("Default Agent in use by Other Agent workflow · Running", in: secondaryRow))
+                #expect(containsText("Active run · Running", in: unrelatedRow))
             } else if mode == "rebound" {
                 #expect(containsText("Active run · Running", in: primaryRow))
                 #expect(!containsText("Default Agent in use", in: primaryRow))
@@ -142,8 +165,6 @@
                 #expect(!containsText("in use", in: primaryRow))
                 #expect(!containsText("Active run", in: primaryRow))
             }
-            #expect(element("workflow-agent-start-\(unrelated.id)", in: window) == nil)
-            #expect(element("workflow-agent-start-\(foreign.id)", in: window) == nil)
             #expect(starts == 0)
             if mode == "available" || mode == "paused" {
                 let edit = try #require(element("workflow-agent-edit-\(primary.id)", in: window))
@@ -177,6 +198,7 @@
                 let priorRunID = active.id
                 _ = try press(#require(element(primaryID, in: window)))
                 let confirm = try await waitForElement("workflow-start-confirm")
+                try await waitUntil("Prebound start enabled") { isEnabled(confirm) }
                 #expect(starts == 0)
                 _ = press(confirm)
                 try await waitUntil { starts == 1 && window.sheets.isEmpty }
@@ -258,6 +280,11 @@
             let endpoint = AgentWorkflowEndpoint(id: "concurrent-agent-list", name: "Office", connected: { true }, supported: { true }) { request in
                 var response = AgentWorkflowResponse(hostID: hostID)
                 switch request.operation {
+                case .terminal:
+                    let matches = runs.reversed().filter { $0.instances.contains { $0.workspacePane.isSamePane(as: a.workspacePane) } }
+                    if let selected = matches.first(where: { !$0.status.isTerminal }) ?? matches.first {
+                        response.run = .init(selected, currentInstances: instances)
+                    }
                 case .definitions:
                     response.definitions = .init(items: [.init(primary, includingAgents: true)], nextOffset: nil)
                 case .runs:
@@ -318,13 +345,12 @@
             defer { window.close() }
 
             let startButtonID = "workflow-agent-start-\(primary.id)"
-            let editRowID = "workflow-agent-edit-\(primary.id)"
-            try await waitUntil("Agent list loads with enabled Start and prioritized default-Agent notice") {
+            try await waitUntil("Agent list loads with enabled Start and active-run notice") {
                 element(startButtonID, in: window).map(isEnabled) == true
                     && element("workflow-agent-run-\(reservingRun.id)", in: window) != nil
             }
-            let primaryRow = try #require(element(editRowID, in: window))
-            #expect(containsText("Default Agent in use · Running", in: primaryRow))
+            let primaryRow = try #require(element(startButtonID, in: window))
+            #expect(containsText("Active run · Running", in: primaryRow))
             #expect(!containsText("Start unavailable", in: window))
 
             // Open Start sheet from Agent workflows popover while `primary` already has active runs.
@@ -397,7 +423,8 @@
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
-                case .run:
+                case .terminal,
+                     .run:
                     reads += 1
                     response.run = .init(run, currentInstances: [instance])
                     if reads == 2 {
@@ -421,7 +448,10 @@
             defer { pending?.resume()
                 window.close()
             }
-            try await waitUntil { element("workflow-agent-control", in: window) != nil }
+            try await waitUntil {
+                element("workflow-agent-control", in: window) != nil
+                    && element("workflow-agent-refresh", in: window).map(isEnabled) == true
+            }
             _ = try press(#require(element("workflow-agent-refresh", in: window)))
             try await waitUntil { pending != nil }
             _ = try press(#require(element("workflow-agent-control", in: window)))
@@ -1364,7 +1394,8 @@
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
-                case .run: response.run = .init(run, currentInstances: [])
+                case .terminal,
+                     .run: response.run = .init(run, currentInstances: [])
                 case .runDefinition: response.definition = run.definition
                 case .invocations: response.invocations = .init(items: [], nextOffset: nil)
                 case let .renewAndResume(id, revision, _, expiresAt):
@@ -1469,6 +1500,7 @@
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
+                case .terminal: break
                 case let .run(id): #expect(id == run.id)
                 case let .pause(id, revision):
                     #expect(id == run.id && revision == run.revision)

@@ -349,12 +349,24 @@ public enum AgentWorkflowRoleMatcher {
     /// Applies a match plan to `definition`: binds matched roles and clears BOTH
     /// `agentTargets` and `agentLaunchSpecs` for unfilled roles so stale bindings
     /// from another Room are never silently retained.
-    public static func apply(_ plan: Plan, to definition: inout AgentWorkflowDefinition) {
+    public static func apply(
+        _ plan: Plan,
+        to definition: inout AgentWorkflowDefinition,
+        instances: [AgentWorkflowInstance] = []
+    ) {
+        if !plan.unfilledRoleIDs.isEmpty, definition.usesRoles != true, !instances.isEmpty {
+            // Preserve untouched/inactive legacy role bindings before disabling fallback.
+            definition.rememberTargets(from: instances)
+        }
         for (roleID, target) in plan.assignedTargets {
             definition.bind(target, to: roleID)
         }
         for roleID in plan.unfilledRoleIDs {
             clearAssignment(for: roleID, in: &definition)
+        }
+        if !plan.unfilledRoleIDs.isEmpty, definition.usesRoles != true {
+            // Prevent legacy `instance(for:in:)` fallback from reviving explicitly cleared roles.
+            definition.usesRoles = true
         }
     }
 
@@ -481,12 +493,12 @@ public enum AgentWorkflowRoleMatcher {
         return true
     }
 
-    /// Restores BOTH live targets and auto-create specs for all active roles from `saved`.
+    /// Restores BOTH live targets and auto-create specs for all roles from `saved`.
     public static func resetRoles(
         in definition: inout AgentWorkflowDefinition,
         to saved: AgentWorkflowDefinition
     ) {
-        for role in activeRoles(in: definition) {
+        for role in definition.agents {
             clearAssignment(for: role.id, in: &definition)
             if let target = saved.agentTargets?[role.id] {
                 definition.bind(target, to: role.id)
@@ -494,6 +506,7 @@ public enum AgentWorkflowRoleMatcher {
                 definition.setLaunchSpec(spec, for: role.id)
             }
         }
+        definition.usesRoles = saved.usesRoles
     }
 
     public struct AutoCreateTicket: Equatable, Sendable {
@@ -553,25 +566,29 @@ public enum AgentWorkflowRoleMatcher {
         draftLaunchSpecs: [UUID: AgentWorkflowAgentLaunchSpec]?,
         modifiedRoleIDs: Set<UUID>,
         unfilledRoleIDs: Set<UUID>,
-        into reloaded: AgentWorkflowDefinition
+        into reloaded: AgentWorkflowDefinition,
+        instances: [AgentWorkflowInstance] = []
     ) -> (definition: AgentWorkflowDefinition, unfilledRoleIDs: Set<UUID>, conflictedRoleIDs: Set<UUID>) {
-        var merged = reloaded
-        let reloadedRoleIDs = Set(reloaded.agents.map(\.id))
-        let activeRoleIDs = reloaded.agentInstanceIDs
+        let resolvedReloaded = (reloaded.usesRoles != true && !instances.isEmpty)
+            ? reloaded.resolvingAgents(in: instances)
+            : reloaded
+        var merged = resolvedReloaded
+        let reloadedRoleIDs = Set(resolvedReloaded.agents.map(\.id))
+        let activeRoleIDs = resolvedReloaded.agentInstanceIDs
         let applicableModified = modifiedRoleIDs.intersection(reloadedRoleIDs)
 
         // AgentIDs owned by roles the user did NOT override in StartView (including
         // editor-updated untouched roles and newly added roles).
         var reservedAgentIDs = Set(
-            reloaded.agents
+            resolvedReloaded.agents
                 .filter { !applicableModified.contains($0.id) }
-                .compactMap { reloaded.agentTargets?[$0.id]?.agentID }
+                .compactMap { resolvedReloaded.agentTargets?[$0.id]?.agentID }
         )
 
         var remainingUnfilled: Set<UUID> = []
         var conflictedRoleIDs: Set<UUID> = []
 
-        for role in reloaded.agents where applicableModified.contains(role.id) {
+        for role in resolvedReloaded.agents where applicableModified.contains(role.id) {
             let roleID = role.id
             if let spec = draftLaunchSpecs?[roleID] {
                 merged.setLaunchSpec(spec, for: roleID)
@@ -593,7 +610,252 @@ public enum AgentWorkflowRoleMatcher {
                 }
             }
         }
+        if !remainingUnfilled.isEmpty, merged.usesRoles != true {
+            merged.usesRoles = true
+        }
         return (merged, remainingUnfilled, conflictedRoleIDs)
+    }
+
+    public struct PrebindResult: Equatable, Sendable {
+        public let definition: AgentWorkflowDefinition
+        public let entryRoleID: UUID?
+        public let matchedRoom: AgentWorkflowRoomGroup?
+        public let matchedPeerRoleIDs: [UUID]
+        public let unfilledRoleIDs: [UUID]
+        public let clearedConflictingRoleIDs: [UUID]
+        public let blockedByInactiveRoleConflict: Bool
+    }
+
+    /// Resolves the workflow's primary execution role: the entry node's Agent role when
+    /// it is an active role, else the first reachable Agent node's role in BFS order from
+    /// `entryNodeID`, falling back to the first active role.
+    public static func entryRoleID(in definition: AgentWorkflowDefinition) -> UUID? {
+        let roles = activeRoles(in: definition)
+        guard !roles.isEmpty else { return nil }
+        let activeRoleIDs = Set(roles.map(\.id))
+        let nodesByID = Dictionary(uniqueKeysWithValues: definition.nodes.map { ($0.id, $0) })
+        var outgoing: [UUID: [UUID]] = [:]
+        for edge in definition.edges {
+            outgoing[edge.source, default: []].append(edge.target)
+        }
+        var visited: Set<UUID> = []
+        var queue: [UUID] = [definition.entryNodeID]
+        var cursor = 0
+        while cursor < queue.count {
+            let nodeID = queue[cursor]
+            cursor += 1
+            guard visited.insert(nodeID).inserted, let node = nodesByID[nodeID] else { continue }
+            if node.kind == .agent, let roleID = node.agentInstanceID, activeRoleIDs.contains(roleID) {
+                return roleID
+            }
+            for next in outgoing[nodeID] ?? [] where !visited.contains(next) {
+                queue.append(next)
+            }
+        }
+        return roles.first?.id
+    }
+
+    /// Pre-binds `target` to the workflow's entry execution role for a one-off run started
+    /// from that Agent:
+    /// - Preserves existing auto-create (`agentLaunchSpecs`) on remaining active roles.
+    /// - For remaining non-auto-create active roles, matches idle ready peers in the
+    ///   current Agent's Room when occupancy is verified (preserving an already-matching
+    ///   saved peer in that Room, then preferring preferred engine + same directory).
+    /// - When no Room peer matches (or occupancy is unknown), keeps any non-colliding
+    ///   saved binding and clears only colliding or missing roles into `unfilledRoleIDs`.
+    /// - Refuses to introduce duplicate bindings when an inactive role already owns `target`.
+    public static func prebindForAgent(
+        definition: AgentWorkflowDefinition,
+        target: AgentWorkflowTarget,
+        instances: [AgentWorkflowInstance],
+        occupancy: AgentWorkflowOccupancy,
+        sessions: [AgentWorkflowLaunchCatalog.Session] = [],
+        homeDirectory: String? = nil
+    ) -> PrebindResult {
+        let roles = activeRoles(in: definition)
+        guard let entryID = entryRoleID(in: definition) else {
+            return PrebindResult(
+                definition: definition,
+                entryRoleID: nil,
+                matchedRoom: nil,
+                matchedPeerRoleIDs: [],
+                unfilledRoleIDs: [],
+                clearedConflictingRoleIDs: [],
+                blockedByInactiveRoleConflict: false
+            )
+        }
+
+        let uniqueInstances = AgentWorkflowRoomGroup.deduplicated(instances)
+        let activeRoleIDs = Set(roles.map(\.id))
+        let inactiveAgentIDs = Set(
+            definition.agents
+                .filter { !activeRoleIDs.contains($0.id) }
+                .compactMap { inactive -> AgentID? in
+                    if let inactiveTarget = definition.agentTargets?[inactive.id] {
+                        return inactiveTarget.agentID
+                    }
+                    return definition.instance(for: inactive.id, in: uniqueInstances)?.agentID
+                }
+        )
+
+        if inactiveAgentIDs.contains(target.agentID) {
+            return PrebindResult(
+                definition: definition,
+                entryRoleID: entryID,
+                matchedRoom: nil,
+                matchedPeerRoleIDs: [],
+                unfilledRoleIDs: unassignedActiveRoleIDs(in: definition, instances: uniqueInstances),
+                clearedConflictingRoleIDs: [],
+                blockedByInactiveRoleConflict: true
+            )
+        }
+
+        var updated = definition
+        updated.bind(target, to: entryID)
+
+        var usedAgentIDs = inactiveAgentIDs
+        usedAgentIDs.insert(target.agentID)
+
+        let currentInstance = uniqueInstances.first { $0.agentID == target.agentID }
+        let currentRoom: AgentWorkflowRoomGroup?
+        if let currentInstance {
+            let groups = AgentWorkflowRoomGroup.buildGroups(
+                instances: uniqueInstances,
+                sessions: sessions,
+                occupancy: occupancy,
+                homeDirectory: homeDirectory,
+                includeEmptySessions: false
+            )
+            currentRoom = groups.first { group in
+                group.instances.contains { $0.agentID == currentInstance.agentID }
+            }
+        } else {
+            currentRoom = nil
+        }
+
+        let preferredDirectoryNorm: String? = {
+            if let dir = currentInstance?.workingDirectory {
+                let norm = AgentWorkflowDirectoryPath.normalize(dir, homeDirectory: homeDirectory)
+                if !norm.isEmpty {
+                    return norm
+                }
+            }
+            return currentRoom?.normalizedDirectory
+        }()
+
+        func matchesPreferredDirectory(_ instance: AgentWorkflowInstance) -> Bool {
+            guard let preferredDirectoryNorm else { return false }
+            let norm = AgentWorkflowDirectoryPath.normalize(instance.workingDirectory, homeDirectory: homeDirectory)
+            return !norm.isEmpty && norm == preferredDirectoryNorm
+        }
+
+        func savedTarget(for roleID: UUID) -> AgentWorkflowTarget? {
+            if let existing = definition.agentTargets?[roleID] {
+                return existing
+            }
+            if definition.usesRoles != true {
+                return definition.instance(for: roleID, in: uniqueInstances)?.target
+            }
+            return nil
+        }
+
+        func preferredPlugin(for roleID: UUID) -> String? {
+            definition.instance(for: roleID, in: uniqueInstances)?.pluginID
+        }
+
+        // Remaining active roles that do not already use Auto-create (`launchSpec`).
+        let peerRoles = roles.filter { $0.id != entryID && definition.launchSpec(for: $0.id) == nil }
+
+        let eligiblePeersInRoom: [AgentWorkflowInstance] = if occupancy.isKnown, let currentRoom {
+            currentRoom.instances.compactMap { roomInstance in
+                guard let live = uniqueInstances.first(where: { $0.agentID == roomInstance.agentID }) else { return nil }
+                guard !usedAgentIDs.contains(live.agentID) else { return nil }
+                return AgentWorkflowRoomGroup.isVerifiedReadyAndFree(live, occupancy: occupancy) ? live : nil
+            }
+        } else {
+            []
+        }
+
+        var assigned: [UUID: AgentWorkflowTarget] = [:]
+        var newlyMatchedPeers: [UUID] = []
+
+        // Pass 0: keep any peer role whose saved binding is already ready & free in this Room.
+        for role in peerRoles {
+            guard
+                let saved = savedTarget(for: role.id),
+                !usedAgentIDs.contains(saved.agentID),
+                eligiblePeersInRoom.contains(where: { $0.agentID == saved.agentID }) else { continue }
+            updated.bind(saved, to: role.id)
+            usedAgentIDs.insert(saved.agentID)
+            assigned[role.id] = saved
+        }
+
+        // Pass 1: honor each remaining peer role's original engine in this Room.
+        for role in peerRoles where assigned[role.id] == nil {
+            guard let preferred = preferredPlugin(for: role.id) else { continue }
+            let candidates = eligiblePeersInRoom.filter { !usedAgentIDs.contains($0.agentID) && $0.pluginID == preferred }
+            if let chosen = candidates.first(where: matchesPreferredDirectory) ?? candidates.first {
+                updated.bind(chosen.target, to: role.id)
+                usedAgentIDs.insert(chosen.agentID)
+                assigned[role.id] = chosen.target
+                newlyMatchedPeers.append(role.id)
+            }
+        }
+
+        // Pass 2: fill any remaining peer role with any ready & free Agent in this Room.
+        for role in peerRoles where assigned[role.id] == nil {
+            let candidates = eligiblePeersInRoom.filter { !usedAgentIDs.contains($0.agentID) }
+            if let chosen = candidates.first(where: matchesPreferredDirectory) ?? candidates.first {
+                updated.bind(chosen.target, to: role.id)
+                usedAgentIDs.insert(chosen.agentID)
+                assigned[role.id] = chosen.target
+                newlyMatchedPeers.append(role.id)
+            }
+        }
+
+        // Pass 3: keep non-colliding saved bindings; clear only colliding or missing roles.
+        var unfilled: [UUID] = []
+        var clearedConflicting: [UUID] = []
+        for role in peerRoles where assigned[role.id] == nil {
+            if let saved = savedTarget(for: role.id) {
+                if !usedAgentIDs.contains(saved.agentID) {
+                    updated.bind(saved, to: role.id)
+                    usedAgentIDs.insert(saved.agentID)
+                } else {
+                    clearAssignment(for: role.id, in: &updated)
+                    unfilled.append(role.id)
+                    clearedConflicting.append(role.id)
+                }
+            } else {
+                clearAssignment(for: role.id, in: &updated)
+                unfilled.append(role.id)
+            }
+        }
+
+        if !unfilled.isEmpty, updated.usesRoles != true {
+            // Materialize any untouched legacy role bindings (e.g. inactive roles)
+            // before disabling legacy instance-ID fallback so cleared roles stay
+            // unassigned across rendering, directory checks, and repeated swaps.
+            for role in definition.agents where !activeRoleIDs.contains(role.id) {
+                if
+                    updated.agentTargets?[role.id] == nil,
+                    updated.launchSpec(for: role.id) == nil,
+                    let legacyTarget = definition.instance(for: role.id, in: uniqueInstances)?.target {
+                    updated.bind(legacyTarget, to: role.id)
+                }
+            }
+            updated.usesRoles = true
+        }
+
+        return PrebindResult(
+            definition: updated,
+            entryRoleID: entryID,
+            matchedRoom: currentRoom,
+            matchedPeerRoleIDs: newlyMatchedPeers,
+            unfilledRoleIDs: unfilled,
+            clearedConflictingRoleIDs: clearedConflicting,
+            blockedByInactiveRoleConflict: false
+        )
     }
 
     /// Finds a single-click same-directory ready & free Agent suggestion when `roleID`

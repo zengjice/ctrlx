@@ -75,7 +75,8 @@
                 response.recoverableUncertainInvocationIDs = uncertain ? [callID] : nil
                 response.latestReplyInvocationIDs = uncertain ? [callID] : nil
                 switch request.operation {
-                case .run: break
+                case .terminal,
+                     .run: break
                 case .runDefinition: response.definition = fixture.run.definition
                 case .invocations: response.invocations = .init(items: fixture.run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .text: response.text = .init(text: replyText, nextOffset: nil, totalBytes: replyText.utf8.count)
@@ -204,7 +205,8 @@
                 switch request.operation {
                 case .definitions: response.definitions = .init(items: [], nextOffset: nil)
                 case .runs: response.runs = .init(items: [.init(run, includingAgents: true)], nextOffset: nil)
-                case .run: break
+                case .terminal,
+                     .run: break
                 case .runDefinition: response.definition = run.definition
                 case .invocations: response.invocations = .init(items: run.invocations.map(AgentWorkflowInvocationSummary.init), nextOffset: nil)
                 case .resume:

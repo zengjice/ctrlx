@@ -161,7 +161,7 @@ public struct AgentWorkflowControlButton: View {
             if let openWorkflows {
                 openWorkflows()
             } else {
-                navigation?.open(for: pane, route: endpoint.id)
+                navigation?.open(for: pane, route: endpoint.id, autoOpenActiveRun: true)
             }
         } label: {
             if let run, let hostID, endpoint.isConnected, error == nil {
