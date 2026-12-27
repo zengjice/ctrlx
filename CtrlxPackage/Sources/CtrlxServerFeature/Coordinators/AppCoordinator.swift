@@ -359,17 +359,38 @@
                     windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
                     await refreshAgentCommandIdentity()
                 },
+                refreshScan: { [weak self] in
+                    guard let self else { return nil }
+                    windowManager.updatePaneStates(from: await tmuxService.refreshPanes())
+                    return await refreshAgentCommandIdentity()
+                },
                 inherit: { [weak self] source, projectPath in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
                     return try await inheritedAgentForkLaunch(source, projectPath: projectPath)
+                },
+                inheritWithOptions: { [weak self] source, projectPath, scanMode in
+                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    return try await inheritedAgentForkLaunch(source, projectPath: projectPath, scanMode: scanMode)
                 },
                 sourceSettings: { [weak self] source in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
                     return try await prepareAgentForkSourceSettings(source)
                 },
+                sourceContextWithScan: { [weak self] source, scanMode in
+                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    return try await prepareAgentForkSourceContext(source, scanMode: scanMode)
+                },
                 sourceInvocation: { [weak self] source in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
                     return try await agentForkSourceInvocation(source)
+                },
+                sourceInvocationWithOptions: { [weak self] source, scanMode, includeLiveModels in
+                    guard let self else { throw AgentForkError("Host is shutting down.") }
+                    return try await agentForkSourceInvocation(
+                        source,
+                        scanMode: scanMode,
+                        includeLiveModels: includeLiveModels
+                    )
                 },
                 providerOptions: { [weak self] pluginID in
                     guard let self else { return [] }
@@ -433,6 +454,13 @@
                 },
                 prepareHandoff: { [weak self] source, expectedWorkspacePane in
                     await self?.agentHandoffService?.prepare(source, expectedWorkspacePane: expectedWorkspacePane)
+                },
+                prepareHandoffWithOptions: { [weak self] source, expectedWorkspacePane, includePreview in
+                    await self?.agentHandoffService?.prepare(
+                        source,
+                        expectedWorkspacePane: expectedWorkspacePane,
+                        includePreview: includePreview
+                    )
                 },
                 executeHandoff: { [weak self] request, expectedWorkspacePane in
                     guard let self else { throw AgentForkError("Host is shutting down.") }
@@ -527,14 +555,21 @@
                 vaultLaunch.cleanup()
                 throw error
             }
-            for attempt in 0..<PaneSurfaceRetry.attempts {
-                let panes = await tmuxService.refreshPanes()
-                windowManager.updatePaneStates(from: panes)
-                if panes.contains(where: { $0.paneId == paneID }) {
-                    break
-                }
-                if attempt < PaneSurfaceRetry.attempts - 1 {
-                    try await Task.sleep(for: PaneSurfaceRetry.delay)
+            // `tmuxService.newWindow` already refreshed panes; reuse that snapshot
+            // immediately if the new pane is already visible, avoiding an extra
+            // `tmux list-clients` + `list-panes -a` round-trip.
+            if tmuxService.panes.contains(where: { $0.paneId == paneID }) {
+                windowManager.updatePaneStates(from: tmuxService.panes)
+            } else {
+                for attempt in 0..<PaneSurfaceRetry.attempts {
+                    let panes = await tmuxService.refreshPanes()
+                    windowManager.updatePaneStates(from: panes)
+                    if panes.contains(where: { $0.paneId == paneID }) {
+                        break
+                    }
+                    if attempt < PaneSurfaceRetry.attempts - 1 {
+                        try await Task.sleep(for: PaneSurfaceRetry.delay)
+                    }
                 }
             }
             if let captured = try? await tmuxService.captureWorkspacePane(target: paneID) {
@@ -556,8 +591,16 @@
             return paneID
         }
 
-        func prepareAgentFork(_ source: AgentForkSource, expectedWorkspacePane: WorkspacePaneIdentity? = nil) async throws -> AgentForkPreparation {
-            try await agentForkService.prepare(source, expectedWorkspacePane: expectedWorkspacePane)
+        func prepareAgentFork(
+            _ source: AgentForkSource,
+            expectedWorkspacePane: WorkspacePaneIdentity? = nil,
+            includeHandoffPreview: Bool = true
+        ) async throws -> AgentForkPreparation {
+            try await agentForkService.prepare(
+                source,
+                expectedWorkspacePane: expectedWorkspacePane,
+                includeHandoffPreview: includeHandoffPreview
+            )
         }
 
         func forkAgentSession(_ request: ForkAgentSession, expectedWorkspacePane: WorkspacePaneIdentity? = nil, creationID: UUID? = nil) async throws -> String {
@@ -1598,9 +1641,10 @@
             return Array(detected.keys)
         }
 
-        func refreshAgentCommandIdentity() async {
-            guard let processNames = pluginRegistry?.processNamesByPlugin else { return }
-            await windowManager.refreshDetectedAgentSessions(
+        @discardableResult
+        func refreshAgentCommandIdentity() async -> [String: TmuxService.DetectedAgentPane]? {
+            guard let processNames = pluginRegistry?.processNamesByPlugin else { return nil }
+            return await windowManager.refreshDetectedAgentSessions(
                 processNamesByPlugin: processNames, refreshSnapshot: true
             )
         }
@@ -5511,7 +5555,11 @@
                 if case let .prepareAgentFork(spec) = command.command {
                     guard let self else { return .failure(for: command.id, error: "Host is shutting down.") }
                     do {
-                        let preparation = try await prepareAgentFork(spec.source, expectedWorkspacePane: command.expectedWorkspacePane)
+                        let preparation = try await prepareAgentFork(
+                            spec.source,
+                            expectedWorkspacePane: command.expectedWorkspacePane,
+                            includeHandoffPreview: spec.includeHandoffPreview ?? true
+                        )
                         return CommandResponseMessage(commandId: command.id, success: true, forkPreparation: preparation)
                     } catch { return .failure(for: command.id, error: error.localizedDescription) }
                 }

@@ -167,5 +167,113 @@ import Testing
                 #expect(result.outputTruncated)
             }
         }
+
+        @Test("R08: DarwinProcessTable matches /bin/ps basenames directly for native binaries, versioned Claude symlinks, and argv[0] overrides inside isolated tmux")
+        func darwinProcessTableMatchesPSForAgentLaunchShapes() async throws {
+            let fm = FileManager.default
+            // 1. Direct DarwinProcessTable call (cannot pass by silently falling back to /bin/ps).
+            let directData = try #require(DarwinProcessTable.psOutput())
+            let directLines = String(decoding: directData, as: UTF8.self).split(separator: "\n")
+            let myPID = String(getpid())
+            let myPPID = String(getppid())
+            #expect(directLines.contains { line in
+                let cols = line.split(whereSeparator: \.isWhitespace)
+                return cols.count >= 3 && String(cols[0]) == myPID && String(cols[1]) == myPPID
+            })
+
+            // 2. Compare DarwinProcessTable vs real /bin/ps inside an isolated tmux server
+            //    with short binary (`codex`), versioned symlink (`claude -> versions/2.1.999`),
+            //    and `exec -a pi` argv[0] override.
+            let tmuxCandidates = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
+            guard let tmuxPath = tmuxCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) else {
+                return
+            }
+            let tmpDir = URL(fileURLWithPath: "/tmp/cx-r08-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            let versionsDir = tmpDir.appendingPathComponent("versions")
+            let binDir = tmpDir.appendingPathComponent("bin")
+            try fm.createDirectory(at: versionsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmpDir) }
+
+            let sockName = "ctrlx-r08-\(UUID().uuidString.prefix(8))"
+            func runRaw(_ exe: String, _ args: [String]) throws -> String {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: exe)
+                p.arguments = args
+                let out = Pipe()
+                p.standardOutput = out
+                p.standardError = FileHandle.nullDevice
+                try p.run()
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                return String(decoding: data, as: UTF8.self)
+            }
+            defer { _ = try? runRaw(tmuxPath, ["-L", sockName, "kill-server"]) }
+
+            // Build a tiny real Mach-O sleeper (copying platform-signed `/bin/sleep`
+            // gets SIGKILLed by AMFI on Apple Silicon arm64e).
+            let sleepSource = tmpDir.appendingPathComponent("s.c")
+            let codexBin = binDir.appendingPathComponent("codex")
+            let versionedBin = versionsDir.appendingPathComponent("2.1.999")
+            let claudeSymlink = binDir.appendingPathComponent("claude")
+            try Data("int sleep(unsigned int); int main(void) { sleep(30); return 0; }\n".utf8).write(to: sleepSource)
+            _ = try runRaw("/usr/bin/cc", [sleepSource.path, "-o", codexBin.path])
+            try fm.copyItem(at: codexBin, to: versionedBin)
+            try fm.createSymbolicLink(at: claudeSymlink, withDestinationURL: versionedBin)
+
+            let codexPIDFile = tmpDir.appendingPathComponent("codex.pid").path
+            let claudePIDFile = tmpDir.appendingPathComponent("claude.pid").path
+            let piPIDFile = tmpDir.appendingPathComponent("pi.pid").path
+
+            _ = try runRaw(tmuxPath, [
+                "-L", sockName, "new-session", "-d", "-s", "r08",
+                "/bin/sh", "-c", "echo $$ > '\(codexPIDFile)'; exec '\(codexBin.path)' 30",
+            ])
+            _ = try runRaw(tmuxPath, [
+                "-L", sockName, "new-window", "-d", "-t", "r08:",
+                "/bin/sh", "-c", "echo $$ > '\(claudePIDFile)'; exec '\(claudeSymlink.path)' 30",
+            ])
+            _ = try runRaw(tmuxPath, [
+                "-L", sockName, "new-window", "-d", "-t", "r08:",
+                "/bin/bash", "-c", "echo $$ > '\(piPIDFile)'; exec -a pi /bin/bash -c 'sleep 30; true'",
+            ])
+
+            func waitPID(_ path: String) async throws -> String {
+                for _ in 0..<100 {
+                    if let text = try? String(contentsOfFile: path, encoding: .utf8)
+                        .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                        return text
+                    }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                throw ProcessRunnerError.timeout
+            }
+            let codexPID = try await waitPID(codexPIDFile)
+            let claudePID = try await waitPID(claudePIDFile)
+            let piPID = try await waitPID(piPIDFile)
+            // Let `exec` complete before sampling process tables.
+            try await Task.sleep(for: .milliseconds(100))
+
+            func parseBasenames(_ output: String) -> [String: String] {
+                var result: [String: String] = [:]
+                for line in output.split(separator: "\n") {
+                    let cols = line.split(whereSeparator: \.isWhitespace)
+                    guard cols.count >= 3 else { continue }
+                    let comm = String(cols[cols.count - 1])
+                    result[String(cols[0])] = comm.split(separator: "/").last.map(String.init) ?? comm
+                }
+                return result
+            }
+
+            let psMap = parseBasenames(try runRaw("/bin/ps", ["-eo", "pid,ppid,comm"]))
+            let fastMap = parseBasenames(String(decoding: try #require(DarwinProcessTable.psOutput()), as: UTF8.self))
+
+            #expect(fastMap[codexPID] == "codex")
+            #expect(psMap[codexPID] == "codex")
+            #expect(fastMap[claudePID] == "claude")
+            #expect(psMap[claudePID] == "claude")
+            #expect(fastMap[piPID] == "pi")
+            #expect(psMap[piPID] == "pi")
+        }
     }
 #endif

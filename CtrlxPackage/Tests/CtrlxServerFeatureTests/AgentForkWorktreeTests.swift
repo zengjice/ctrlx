@@ -464,4 +464,189 @@ struct AgentForkWorktreeTests {
             #expect(cleanup.isSuccess)
         }
     }
+
+    @Test("R06: Read-only Git probes cancel promptly when source preflight or parallel ref validation fails")
+    func readOnlyGitProbesCancelPromptlyOnPreflightOrParallelCheckFailure() async throws {
+        let fixture = try await ForkGitFixture.make()
+        defer { try? fixture.cleanUp() }
+
+        // 1. Source preflight fails immediately while `worktrees.inspect` blocks in a slow `git status`.
+        let gitStatusCancelled = LockIsolated(false)
+        let recordedCancellableArgs = LockIsolated<[[String]]>([])
+        let enteredStatus = AsyncStream<Void>.makeStream()
+        let manager = AgentForkWorktreeManager()
+        let source = try #require(AgentForkSource(pane: PaneState(
+            paneId: "%61",
+            sessionName: "r06",
+            tmuxWindowId: "@6",
+            currentPath: fixture.source,
+            agentSession: .init(paneId: "%61", pluginID: "codex"),
+            claudeSessionID: UUID().uuidString
+        )))
+
+        let preflightStart = ContinuousClock.now
+        await withDependencies {
+            $0.continuousClock = ContinuousClock()
+            $0[LoginShellPath.self] = LoginShellPath(resolve: { "/usr/bin:/bin" })
+            $0[ProcessRunner.self] = ProcessRunner(
+                run: { executable, arguments, env, timeout in
+                    try await ProcessRunner.liveValue.run(executable, arguments, env, timeout)
+                }
+            )
+            $0[ProcessRunner.self].runCancellable = { executable, arguments, env, timeout in
+                recordedCancellableArgs.withValue { $0.append(arguments) }
+                if arguments.contains("status") {
+                    enteredStatus.continuation.yield(())
+                    enteredStatus.continuation.finish()
+                    do {
+                        try await Task.sleep(for: .seconds(15))
+                    } catch is CancellationError {
+                        gitStatusCancelled.setValue(true)
+                        throw CancellationError()
+                    }
+                }
+                return try await ProcessRunner.liveValue.runCancellable(executable, arguments, env, timeout)
+            }
+            $0[AgentForkWorktreeClient.self].inspect = { dir in
+                try await manager.inspect(dir)
+            }
+        } operation: {
+            let service = AgentForkService(
+                source: { _ in source },
+                core: { _ in CodexPluginCore(distribution: .codex) },
+                refresh: { },
+                sourceContext: { _ in
+                    // Wait until `worktrees.inspect` has actually entered `git status`, then fail fast.
+                    for await _ in enteredStatus.stream { break }
+                    throw AgentForkError("The source conversation history is unavailable.")
+                },
+                launch: { _, _, _, _, _, _ in "%99" }
+            )
+            await #expect(throws: AgentForkError.self) {
+                _ = try await service.prepare(source)
+            }
+        }
+        #expect(ContinuousClock.now - preflightStart < .seconds(2))
+        #expect(gitStatusCancelled.value)
+        #expect(!recordedCancellableArgs.value.isEmpty)
+        let firstPhaseAllNoOptionalLocks = recordedCancellableArgs.value.allSatisfy { $0.first == "--no-optional-locks" }
+        #expect(firstPhaseAllNoOptionalLocks)
+
+        // 2. Parallel `check-ref-format` fails while sibling `show-ref` / `check-ignore` blocks.
+        let siblingCancelled = LockIsolated(false)
+        let enteredCheckIgnore = AsyncStream<Void>.makeStream()
+        let plan = try await live { try await manager.inspect(fixture.source) }
+        let createStart = ContinuousClock.now
+        await withDependencies {
+            $0.continuousClock = ContinuousClock()
+            $0[LoginShellPath.self] = LoginShellPath(resolve: { "/usr/bin:/bin" })
+            $0[ProcessRunner.self] = ProcessRunner(
+                run: { executable, arguments, env, timeout in
+                    try await ProcessRunner.liveValue.run(executable, arguments, env, timeout)
+                }
+            )
+            $0[ProcessRunner.self].runCancellable = { executable, arguments, env, timeout in
+                recordedCancellableArgs.withValue { $0.append(arguments) }
+                if arguments.contains("check-ref-format") {
+                    for await _ in enteredCheckIgnore.stream { break }
+                    return ProcessResult(exitCode: 1, stdout: Data(), stderr: Data("invalid branch".utf8))
+                }
+                if arguments.contains("check-ignore") {
+                    enteredCheckIgnore.continuation.yield(())
+                    enteredCheckIgnore.continuation.finish()
+                    do {
+                        try await Task.sleep(for: .seconds(15))
+                    } catch is CancellationError {
+                        siblingCancelled.setValue(true)
+                        throw CancellationError()
+                    }
+                }
+                return try await ProcessRunner.liveValue.runCancellable(executable, arguments, env, timeout)
+            }
+        } operation: {
+            await #expect(throws: Error.self) {
+                _ = try await manager.create(fixture.source, request: .init(name: "bad-ref", expectedHead: plan.head))
+            }
+        }
+        #expect(ContinuousClock.now - createStart < .seconds(2))
+        #expect(siblingCancelled.value)
+        let allProbesNoOptionalLocks = recordedCancellableArgs.value.allSatisfy { $0.first == "--no-optional-locks" }
+        #expect(allProbesNoOptionalLocks)
+
+        // 3. R06 (Round 2): Cancelling real `git --no-optional-locks status` mid-flight while index
+        //    entries have stale mtimes never leaves `.git/index.lock` behind and keeps subsequent
+        //    Git writes (`add`, `commit`, `worktree add`) working; dirty detection remains preserved.
+        try await live {
+            let filesDir = fixture.root.appendingPathComponent("bulk", isDirectory: true)
+            try FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
+            for idx in 0..<250 {
+                try "tracked-\(idx)\n".write(
+                    to: filesDir.appendingPathComponent("f-\(idx).txt"),
+                    atomically: true,
+                    encoding: .utf8
+                )
+            }
+            _ = try await fixture.git(["add", "bulk"])
+            _ = try await fixture.git(["commit", "-m", "Add bulk tracked files"])
+            // Rewrite mtimes so default `git status` would attempt an index stat-cache refresh.
+            let futureDate = Date().addingTimeInterval(120)
+            for idx in 0..<250 {
+                try FileManager.default.setAttributes(
+                    [.modificationDate: futureDate],
+                    ofItemAtPath: filesDir.appendingPathComponent("f-\(idx).txt").path
+                )
+            }
+
+            let sawStatusWithNoOptionalLocks = LockIsolated(false)
+            let realStatusStarted = AsyncStream<Void>.makeStream()
+            await withDependencies {
+                $0.continuousClock = ContinuousClock()
+                $0[LoginShellPath.self] = LoginShellPath(resolve: { "/usr/bin:/bin" })
+                $0[ProcessRunner.self] = ProcessRunner.liveValue
+                $0[ProcessRunner.self].runCancellable = { executable, arguments, env, timeout in
+                    if arguments.contains("status") {
+                        #expect(arguments.first == "--no-optional-locks")
+                        sawStatusWithNoOptionalLocks.setValue(true)
+                        realStatusStarted.continuation.yield(())
+                        realStatusStarted.continuation.finish()
+                    }
+                    return try await ProcessRunner.liveValue.runCancellable(executable, arguments, env, timeout)
+                }
+            } operation: {
+                let inspectTask = Task { try await manager.inspect(fixture.source) }
+                for await _ in realStatusStarted.stream { break }
+                inspectTask.cancel()
+                _ = try? await inspectTask.value
+            }
+            #expect(sawStatusWithNoOptionalLocks.value)
+
+            // Repeated rapid cancellation of real `inspect()` against stale-mtime index entries.
+            for _ in 0..<5 {
+                let task = Task { try await manager.inspect(fixture.source) }
+                try await Task.sleep(for: .milliseconds(3))
+                task.cancel()
+                _ = try? await task.value
+            }
+
+            let indexLockPath = fixture.root.appendingPathComponent(".git/index.lock").path
+            #expect(!FileManager.default.fileExists(atPath: indexLockPath))
+
+            // Preserved dirty detection under `--no-optional-locks` + working subsequent Git writes.
+            let dirtyFile = fixture.root.appendingPathComponent("dirty-after-cancel.txt")
+            try "after-cancel\n".write(to: dirtyFile, atomically: true, encoding: .utf8)
+            let dirtyPlan = try await manager.inspect(fixture.source)
+            #expect(dirtyPlan.hasUncommittedChanges)
+
+            _ = try await fixture.git(["add", "dirty-after-cancel.txt"])
+            _ = try await fixture.git(["commit", "-m", "Commit succeeds without stale index.lock"])
+            let cleanPlan = try await manager.inspect(fixture.source)
+            #expect(!cleanPlan.hasUncommittedChanges)
+
+            let createdPath = try await manager.create(
+                fixture.source,
+                request: .init(name: "r06-after-cancel", expectedHead: cleanPlan.head)
+            )
+            #expect(FileManager.default.fileExists(atPath: createdPath))
+        }
+    }
 }

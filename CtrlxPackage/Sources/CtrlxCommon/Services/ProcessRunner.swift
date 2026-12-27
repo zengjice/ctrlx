@@ -252,7 +252,17 @@ extension ProcessRunner: DependencyKey {
     public static var liveValue: ProcessRunner {
         #if os(macOS)
             return ProcessRunner(
-                run: { try await execute($0, $1, $2, $3, maximumBytes: nil) },
+                run: { executable, arguments, environment, timeout in
+                    if environment == nil,
+                       executable == "/bin/ps",
+                       arguments == ["-eo", "pid,ppid,comm"],
+                       let fast = await Task.detached(priority: .userInitiated, operation: {
+                           DarwinProcessTable.psOutput()
+                       }).value {
+                        return ProcessResult(exitCode: 0, stdout: fast, stderr: Data())
+                    }
+                    return try await execute(executable, arguments, environment, timeout, maximumBytes: nil)
+                },
                 runWithLaunch: { executable, arguments, environment, timeout, launch in
                     try await execute(executable, arguments, environment, timeout, maximumBytes: nil, launch: launch)
                 },
@@ -574,6 +584,146 @@ extension ProcessRunner: DependencyKey {
 
         func markTimedOut() {
             lock.withLock { _timedOut = true }
+        }
+    }
+
+    /// Fast in-process equivalent of `/bin/ps -eo pid,ppid,comm` backed by
+    /// Darwin `sysctl(KERN_PROC_ALL)`. Avoids spawning `/bin/ps` (~75 ms on
+    /// busy hosts) while preserving exact `argv[0]` / `process.title` fidelity
+    /// via `KERN_PROCARGS2` for all terminal/tmux-attached process subtrees.
+    enum DarwinProcessTable {
+        static func psOutput() -> Data? {
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+            var procs: [kinfo_proc] = []
+            var actualCount = 0
+
+            for _ in 0..<3 {
+                var size = 0
+                guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+                let stride = MemoryLayout<kinfo_proc>.stride
+                let capacity = (size / stride) + 64
+                procs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+                var actualSize = capacity * stride
+                if sysctl(&mib, 4, &procs, &actualSize, nil, 0) == 0 {
+                    actualCount = actualSize / stride
+                    break
+                }
+                if errno != ENOMEM {
+                    return nil
+                }
+            }
+            guard actualCount > 0 else { return nil }
+
+            struct Entry {
+                let pid: Int32
+                let ppid: Int32
+                let uid: uid_t
+                let hasTTY: Bool
+                let pcomm: String
+            }
+
+            var entries: [Entry] = []
+            entries.reserveCapacity(actualCount)
+            var childrenOf: [Int32: [Int32]] = [:]
+            childrenOf.reserveCapacity(actualCount)
+            var rootPIDs: [Int32] = []
+            rootPIDs.reserveCapacity(128)
+
+            for i in 0..<actualCount {
+                let pid = procs[i].kp_proc.p_pid
+                let ppid = procs[i].kp_eproc.e_ppid
+                let uid = procs[i].kp_eproc.e_ucred.cr_uid
+                let hasTTY = procs[i].kp_eproc.e_tdev != -1
+                let pcomm = withUnsafeBytes(of: procs[i].kp_proc.p_comm) { raw -> String in
+                    let bytes = raw.prefix { $0 != 0 }
+                    return String(decoding: bytes, as: UTF8.self)
+                }
+                entries.append(Entry(pid: pid, ppid: ppid, uid: uid, hasTTY: hasTTY, pcomm: pcomm))
+                childrenOf[ppid, default: []].append(pid)
+                if hasTTY || pcomm == "tmux" || pcomm.hasPrefix("tmux:") {
+                    rootPIDs.append(pid)
+                }
+            }
+
+            // Mark every process attached to a TTY or descended from a TTY/tmux
+            // process (including children that called `setsid()`). Only those
+            // same-UID PIDs need `KERN_PROCARGS2` to resolve `argv[0]` / Node
+            // `process.title` overrides such as `pi` or `claude`.
+            var resolveArgv0: Set<Int32> = []
+            resolveArgv0.reserveCapacity(rootPIDs.count * 2)
+            var stack = rootPIDs
+            while let pid = stack.popLast() {
+                guard resolveArgv0.insert(pid).inserted else { continue }
+                if let children = childrenOf[pid] {
+                    stack.append(contentsOf: children)
+                }
+            }
+
+            // Only resolve `KERN_PROCARGS2` for same-UID TTY/tmux-subtree processes
+            // whose kernel `p_comm` can differ from `argv[0]` / `process.title`
+            // (interpreters/runtimes such as `node`/`bun`/`MainThread`, `/bin/sh`
+            // running as `bash`, versioned native binaries such as Claude Code's
+            // `versions/2.1.x`, or `p_comm` truncated at MAXCOMLEN-1 = 15 bytes).
+            let mayOverrideArgv0: Set<String> = [
+                "node", "bun", "deno", "python", "python3", "ruby", "perl",
+                "env", "bash", "sh", "MainThread", "Electron",
+            ]
+            let myUID = getuid()
+            var output = "  PID  PPID COMM\n"
+            output.reserveCapacity(actualCount * 28)
+            for entry in entries {
+                var comm = entry.pcomm
+                if entry.uid == myUID,
+                   resolveArgv0.contains(entry.pid),
+                   entry.pcomm.utf8.count >= 15
+                   || mayOverrideArgv0.contains(entry.pcomm)
+                   || isVersionedBinaryName(entry.pcomm),
+                   let resolved = argv0(pid: entry.pid) {
+                    comm = resolved
+                }
+                if comm.isEmpty {
+                    comm = "-"
+                }
+                output += "\(entry.pid) \(entry.ppid) \(comm)\n"
+            }
+            return Data(output.utf8)
+        }
+
+        private static func isVersionedBinaryName(_ name: String) -> Bool {
+            guard let first = name.utf8.first else { return false }
+            if first >= 0x30, first <= 0x39 {
+                return true
+            }
+            if (first == 0x76 || first == 0x56), name.utf8.count >= 2 {
+                let second = name.utf8[name.utf8.index(after: name.utf8.startIndex)]
+                return second >= 0x30 && second <= 0x39
+            }
+            return false
+        }
+
+        private static func argv0(pid: Int32) -> String? {
+            var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+            var length = 0
+            guard sysctl(&mib, 3, nil, &length, nil, 0) == 0, length > 4, length <= 2 * 1_024 * 1_024 else {
+                return nil
+            }
+            var bytes = [UInt8](repeating: 0, count: length)
+            guard sysctl(&mib, 3, &bytes, &length, nil, 0) == 0, length > 4 else {
+                return nil
+            }
+            var index = 4
+            while index < length, bytes[index] != 0 { index += 1 }
+            while index < length, bytes[index] == 0 { index += 1 }
+            guard index < length else { return nil }
+            let start = index
+            while index < length, bytes[index] != 0 { index += 1 }
+            guard index > start else { return nil }
+            // Never allow control-character line breaks in argv[0] to inject fake rows.
+            for byte in bytes[start..<index] where byte == 0x0A || byte == 0x0D {
+                return nil
+            }
+            let raw = String(decoding: bytes[start..<index], as: UTF8.self)
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : raw
         }
     }
 #endif

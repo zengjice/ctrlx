@@ -17,6 +17,7 @@ public struct AgentForkConfiguration: Identifiable {
     let hostSupportsForkModelCustomization: Bool
     let hostForkModelCustomizationPluginIDs: Set<String>
     let prepare: @MainActor (AgentForkSource) async throws -> AgentForkPreparation
+    let prepareHandoffPreview: (@MainActor (AgentForkSource) async throws -> AgentForkPreparation)?
     let fork: @MainActor (ForkAgentSession) async throws -> Void
 
     public init(
@@ -27,6 +28,7 @@ public struct AgentForkConfiguration: Identifiable {
         hostSupportsForkModelCustomization: Bool = false,
         hostForkModelCustomizationPluginIDs: Set<String>? = nil,
         prepare: @escaping @MainActor (AgentForkSource) async throws -> AgentForkPreparation,
+        prepareHandoffPreview: (@MainActor (AgentForkSource) async throws -> AgentForkPreparation)? = nil,
         fork: @escaping @MainActor (ForkAgentSession) async throws -> Void
     ) {
         self.sources = sources
@@ -37,6 +39,7 @@ public struct AgentForkConfiguration: Identifiable {
         self.hostForkModelCustomizationPluginIDs = hostForkModelCustomizationPluginIDs
             ?? (hostSupportsForkModelCustomization ? ["codex", "claude-code"] : [])
         self.prepare = prepare
+        self.prepareHandoffPreview = prepareHandoffPreview
         self.fork = fork
     }
 
@@ -294,8 +297,12 @@ public struct AgentForkPanel: View {
     @State private var showsDirectoryBrowser = false
     @State private var isCreatingDirectory = false
     @State private var isLoading = false
+    @State private var isLoadingHandoffPreview = false
+    @State private var loadedHandoffPreviewSourceID: String?
+    @State private var handoffPreviewError: String?
     @State private var isLaunching = false
     @State private var errorMessage: String?
+    @State private var staleReturnTargetMessage: String?
     @State private var request: ForkAgentSession?
 
     public init(configuration: AgentForkConfiguration) {
@@ -373,8 +380,31 @@ public struct AgentForkPanel: View {
         return isCrossAgentHandoff ? "Hand Off" : "Fork"
     }
 
+    private var needsDeferredHandoffPreview: Bool {
+        guard
+            isCrossAgentHandoff,
+            !isLoading,
+            let source,
+            let preparation,
+            preparation.source == source,
+            preparation.handoffPreview == nil,
+            preparation.handoffUnavailableReason == nil,
+            loadedHandoffPreviewSourceID != source.paneID,
+            handoffPreviewError == nil,
+            configuration.prepareHandoffPreview != nil
+        else { return false }
+        return true
+    }
+
+    private var handoffPreviewTaskID: String {
+        needsDeferredHandoffPreview ? "\(sourceID):handoff" : ""
+    }
+
     private var canLaunch: Bool {
         guard let source, preparation?.source == source, !isLoading, !isLaunching, !isCreatingDirectory else { return false }
+        if isCrossAgentHandoff, isLoadingHandoffPreview || needsDeferredHandoffPreview || handoffPreviewError != nil {
+            return false
+        }
         do {
             _ = try makeRequest()
             return true
@@ -424,6 +454,10 @@ public struct AgentForkPanel: View {
             showsContextPreview = false
             preparation = nil
             errorMessage = nil
+            staleReturnTargetMessage = nil
+            isLoadingHandoffPreview = false
+            loadedHandoffPreviewSourceID = nil
+            handoffPreviewError = nil
             guard let source else { return }
             targetPluginID = source.pluginID
             isLoading = true
@@ -446,15 +480,61 @@ public struct AgentForkPanel: View {
                 errorMessage = error.localizedDescription
             }
         }
+        .task(id: handoffPreviewTaskID) {
+            guard
+                needsDeferredHandoffPreview,
+                let source,
+                let loadPreview = configuration.prepareHandoffPreview
+            else { return }
+            isLoadingHandoffPreview = true
+            defer {
+                if sourceID == source.paneID {
+                    isLoadingHandoffPreview = false
+                }
+            }
+            do {
+                let full = try await loadPreview(source)
+                try Task.checkCancellation()
+                guard full.source == source else {
+                    throw AgentForkError("The source Agent changed. Reopen Fork for the current Agent.")
+                }
+                if sourceID == source.paneID {
+                    let merged = Self.mergingDeferredHandoffPreview(full, into: preparation)
+                    preparation = merged
+                    loadedHandoffPreviewSourceID = source.paneID
+                    handoffPreviewError = nil
+                    if let selectedReturnID = returnToHandoffID {
+                        let stillOffered = (merged.handoffReturnTargets ?? []).contains {
+                            $0.id == selectedReturnID && $0.source.pluginID == targetPluginID
+                        }
+                        if !stillOffered {
+                            returnToHandoffID = nil
+                            request = nil
+                            let staysInCrossAgent = useContextFork || targetPluginID != source.pluginID || !source.supportsFork
+                            if !staysInCrossAgent || merged.handoffUnavailableReason == nil {
+                                staleReturnTargetMessage = merged.handoffUnavailableReason
+                                    ?? "The previous conversation can no longer be continued from this session. Start a new conversation instead."
+                            }
+                        }
+                    }
+                }
+            } catch is CancellationError { return }
+            catch {
+                guard !Task.isCancelled, sourceID == source.paneID else { return }
+                handoffPreviewError = error.localizedDescription
+            }
+        }
         .onChange(of: targetPluginID) { _, next in
             request = nil
             useContextFork = false
             returnToHandoffID = nil
+            handoffPreviewError = nil
             // Only clear errors and reapply provider defaults after preparation for the
             // active source has loaded, so programmatic resets during `sourceID` switches
             // never wipe an immediate preparation error.
             if !isLoading, let source, let preparation, preparation.source == source {
                 errorMessage = nil
+                staleReturnTargetMessage = nil
                 applyDefaultProvider(for: next, source: source, preparation: preparation)
             }
         }
@@ -462,11 +542,13 @@ public struct AgentForkPanel: View {
             if request != nil {
                 errorMessage = nil
             }
+            staleReturnTargetMessage = nil
             request = nil
         }
         .onChange(of: acceptsCleanWorktree) { request = nil }
         .onChange(of: destination) {
             errorMessage = nil
+            staleReturnTargetMessage = nil
             request = nil
         }
         .onChange(of: targetProviderID) { _, next in
@@ -494,12 +576,15 @@ public struct AgentForkPanel: View {
             errorMessage = nil
             destination = .currentDirectory
             if returnToHandoffID != nil {
+                staleReturnTargetMessage = nil
                 useContextFork = false
             }
         }
         .onChange(of: useContextFork) { _, next in
             request = nil
             errorMessage = nil
+            staleReturnTargetMessage = nil
+            handoffPreviewError = nil
             if let source, let preparation, preparation.source == source {
                 targetProviderID = Self.resolvedTargetProviderOnContextForkToggle(
                     currentTargetProviderID: targetProviderID,
@@ -513,6 +598,30 @@ public struct AgentForkPanel: View {
                 }
             }
         }
+    }
+
+    /// Merges on-demand Handoff preview data into an existing preparation without
+    /// replacing user-reviewed Worktree (`expectedHead`), Provider, or Source
+    /// Settings snapshots (R03).
+    static func mergingDeferredHandoffPreview(
+        _ full: AgentForkPreparation,
+        into existing: AgentForkPreparation?
+    ) -> AgentForkPreparation {
+        guard let existing, existing.source == full.source else {
+            return full
+        }
+        return AgentForkPreparation(
+            source: existing.source,
+            worktree: existing.worktree,
+            worktreeUnavailableReason: existing.worktreeUnavailableReason,
+            providers: existing.providers,
+            sourceSettings: existing.sourceSettings,
+            handoffTargets: full.handoffTargets ?? existing.handoffTargets,
+            handoffPreview: full.handoffPreview,
+            handoffUnavailableReason: full.handoffUnavailableReason,
+            handoffReturnTargets: full.handoffReturnTargets,
+            providerModelOptions: existing.providerModelOptions
+        )
     }
 
     static func resolvedTargetProviderOnContextForkToggle(
@@ -713,8 +822,8 @@ public struct AgentForkPanel: View {
                 ProgressView(isLaunching ? (isCrossAgentHandoff ? "Starting Handoff…" : "Creating Fork…") : "Checking source…")
                     .controlSize(.small)
             }
-            if let errorMessage {
-                Text(errorMessage).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            if let message = errorMessage ?? staleReturnTargetMessage {
+                Text(message).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             }
         }
     }
@@ -815,7 +924,23 @@ public struct AgentForkPanel: View {
     @ViewBuilder
     private var handoffFields: some View {
         if let preparation, preparation.source == source {
-            if let unavailable = preparation.handoffUnavailableReason {
+            if isLoadingHandoffPreview {
+                ProgressView("Loading context preview…")
+                    .controlSize(.small)
+                    .accessibilityIdentifier("agentFork.handoffLoading")
+            } else if let previewError = handoffPreviewError {
+                HStack(alignment: .top, spacing: 8) {
+                    Symbols.exclamationmarkTriangle.image
+                        .foregroundStyle(.orange)
+                    Text(previewError)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityIdentifier("agentFork.handoffUnavailable")
+            } else if let unavailable = preparation.handoffUnavailableReason {
                 HStack(alignment: .top, spacing: 8) {
                     Symbols.exclamationmarkTriangle.image
                         .foregroundStyle(.orange)
@@ -1185,6 +1310,7 @@ public struct AgentForkPanel: View {
         guard canLaunch else { return }
         isLaunching = true
         errorMessage = nil
+        staleReturnTargetMessage = nil
         defer { isLaunching = false }
         do {
             let next = try request ?? makeRequest()

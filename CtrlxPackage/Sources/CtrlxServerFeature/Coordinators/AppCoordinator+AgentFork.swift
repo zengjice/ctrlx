@@ -19,29 +19,62 @@ extension AppCoordinator {
         return .init(pluginID: pluginID, mode: mode, directory: directory)
     }
 
-    func agentForkSourceInvocation(_ source: AgentForkSource) async throws -> AgentResumeInvocation {
-        let (identity, invocation, _, _, _) = try await forkSourceInvocation(source)
+    func agentForkSourceInvocation(
+        _ source: AgentForkSource,
+        scanMode: AgentCommandScanMode = .fresh,
+        includeLiveModels: Bool = true
+    ) async throws -> AgentResumeInvocation {
+        let (identity, invocation, _, _, _) = try await forkSourceInvocation(
+            source,
+            scanMode: scanMode,
+            includeLiveModels: includeLiveModels
+        )
+        // Always re-verify active conversation identity after reading startup
+        // invocation (which can await version resolution), even when skipping
+        // live model discovery for `.targetDefault` / `.custom` requests (R01).
         try await validateForkProcess(identity)
         return invocation
     }
 
-    func prepareAgentForkSourceSettings(_ source: AgentForkSource) async throws -> AgentForkPreparation.SourceSettings {
-        let (identity, invocation, modelName, modelSource, modelOptions) = try await forkSourceInvocation(source)
+    func prepareAgentForkSourceContext(
+        _ source: AgentForkSource,
+        scanMode: AgentCommandScanMode = .fresh
+    ) async throws -> AgentForkService.PreparedSourceContext {
+        let (identity, invocation, modelName, modelSource, modelOptions) = try await forkSourceInvocation(
+            source,
+            scanMode: scanMode,
+            includeLiveModels: true
+        )
         try await validateForkProcess(identity)
         return .init(
-            providerID: invocation.providerID,
-            modelSelection: invocation.modelSelection,
-            modelName: modelName,
-            modelSource: modelSource,
-            modelOptions: modelOptions
+            settings: .init(
+                providerID: invocation.providerID,
+                modelSelection: invocation.modelSelection,
+                modelName: modelName,
+                modelSource: modelSource,
+                modelOptions: modelOptions
+            ),
+            invocation: invocation
         )
     }
 
-    func inheritedAgentForkLaunch(_ source: AgentForkSource, projectPath: String) async throws -> AgentForkLaunch {
+    func prepareAgentForkSourceSettings(_ source: AgentForkSource) async throws -> AgentForkPreparation.SourceSettings {
+        try await prepareAgentForkSourceContext(source, scanMode: .fresh).settings
+    }
+
+    func inheritedAgentForkLaunch(
+        _ source: AgentForkSource,
+        projectPath: String,
+        scanMode: AgentCommandScanMode = .fresh
+    ) async throws -> AgentForkLaunch {
         let identity: AgentSessionIdentity
         let invocation: AgentResumeInvocation
         do {
-            (identity, invocation, _, _, _) = try await forkSourceInvocation(source)
+            (identity, invocation, _, _, _) = try await forkSourceInvocation(
+                source,
+                scanMode: scanMode,
+                includeLiveModels: true
+            )
         } catch {
             throw AgentForkPreflightError(error)
         }
@@ -55,21 +88,25 @@ extension AppCoordinator {
         return launch
     }
 
-    private func forkSourceInvocation(_ source: AgentForkSource) async throws -> (
+    private func forkSourceInvocation(
+        _ source: AgentForkSource,
+        scanMode: AgentCommandScanMode = .fresh,
+        includeLiveModels: Bool = true
+    ) async throws -> (
         identity: AgentSessionIdentity,
         invocation: AgentResumeInvocation,
         modelName: String?,
         modelSource: AgentForkPreparation.SourceSettings.ModelSource?,
         modelOptions: [AgentModelOption]?
     ) {
-        let identity = try await captureAgentForkIdentity(source)
+        let identity = try await captureAgentForkIdentity(source, scanMode: scanMode)
         @Dependency(WorkspaceAgentProcessClient.self) var processes
         var invocation = try await processes.invocation(identity.processID, identity.runtimeID)
         invocation.workingDirectory = identity.source.workingDirectory
         var modelName: String?
         var modelSource: AgentForkPreparation.SourceSettings.ModelSource?
         var modelOptions: [AgentModelOption]?
-        if let workspace = identity.source.workspaceIdentity, pluginRegistry?.core(source.pluginID) is any AgentModelProviding {
+        if includeLiveModels, let workspace = identity.source.workspaceIdentity, pluginRegistry?.core(source.pluginID) is any AgentModelProviding {
             // A CLI can lack live model reporting. Its recorded startup options
             // remain available for the inherited launch.
             let models = try? await handleAgentModels(.init(workspacePane: workspace), paneID: source.paneID, expectedConversationID: source.sessionID)
